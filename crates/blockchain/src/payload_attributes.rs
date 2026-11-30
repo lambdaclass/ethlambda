@@ -37,7 +37,9 @@ use ethlambda_engine::{CustodyColumns, EngineClient, ForkchoiceStateV1};
 use ethlambda_state_transition::beacon::block_production::{
     PayloadInputs, advance_to_slot, payload_inputs,
 };
-use ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket;
+use ethlambda_state_transition::beacon::builder_market::{
+    PqBuilderMarket, SharedBuilderMarket, SharedPqBuilderMarket,
+};
 use ethlambda_state_transition::beacon::fork_choice::{
     advance_to_epoch_start, get_head_node, should_build_on_full,
 };
@@ -105,6 +107,9 @@ pub fn prepared_fee_recipient(
 pub struct PayloadPreparation {
     pub fee_recipients: FeeRecipients,
     pub builder_market: SharedBuilderMarket,
+    /// The PQ fork's proposer preferences, which PQ block production reads
+    /// its gas target from (see [`prepare_pq_proposal`]).
+    pub pq_builder_market: SharedPqBuilderMarket,
     /// `--always-prepare-payload`.
     pub always_prepare: bool,
     /// The payload builds the actor started ahead of their slots, shared
@@ -466,9 +471,11 @@ fn prepare_gloas_proposal_on(
 }
 
 /// Everything a PQ block at a slot builds on: [`GloasProposal`]'s
-/// counterpart for PQ's own production endpoint (`pq_blocks/{slot}`). PQ has
-/// no proposer preferences in production, so the fee recipient is
-/// `prepare_beacon_proposer`'s, else the zero address.
+/// counterpart for PQ's own production endpoint (`pq_blocks/{slot}`). The fee
+/// recipient is `prepare_beacon_proposer`'s, else the zero address. The gas
+/// target is the one the proposer's own signed PQ preferences for the slot
+/// name, when this node holds them, else the parent's gas limit (see
+/// [`pq_preferred_gas_limit`]).
 pub struct PqProposal {
     /// The head state advanced to the proposal slot.
     pub state: BeaconState,
@@ -487,6 +494,7 @@ pub struct PqProposal {
 /// preparation ahead of the slot, so the two compute the same attributes.
 pub fn prepare_pq_proposal(
     store: &Store,
+    market: &PqBuilderMarket,
     head_root: H256,
     head_state: &BeaconState,
     slot: Slot,
@@ -495,12 +503,13 @@ pub fn prepare_pq_proposal(
         return Err(ProposalError::NotAfterHead);
     }
     let build_on_full = parent_builds_on_full(store, head_root, slot)?;
-    prepare_pq_proposal_on(store, head_root, head_state, slot, build_on_full)
+    prepare_pq_proposal_on(store, market, head_root, head_state, slot, build_on_full)
 }
 
 /// [`prepare_pq_proposal`] with the parent payload branch already chosen.
 fn prepare_pq_proposal_on(
     store: &Store,
+    market: &PqBuilderMarket,
     head_root: H256,
     head_state: &BeaconState,
     slot: Slot,
@@ -535,8 +544,14 @@ fn prepare_pq_proposal_on(
         })?;
     let proposer = get_beacon_proposer_index(&state)
         .map_err(|_| ProposalError::Internal("no proposer for the slot"))?;
-    let inputs = pq_payload_inputs(&state, build_on_full, &parent_requests, &config)
+    let mut inputs = pq_payload_inputs(&state, build_on_full, &parent_requests, &config)
         .map_err(|_| ProposalError::Internal("computing the payload attributes failed"))?;
+    // As gloas's self-build does: without this the payload is built toward
+    // the parent's gas limit, so the network's `GAS_LIMIT_SCHEDULE`, which
+    // the validator client signs into its preferences, never moved it.
+    if let Some(target) = pq_preferred_gas_limit(market, head_state, head_root, slot, proposer) {
+        inputs.target_gas_limit = target;
+    }
     Ok(PqProposal {
         state,
         inputs,
@@ -544,6 +559,23 @@ fn prepare_pq_proposal_on(
         build_on_full,
         parent_requests,
     })
+}
+
+/// The target gas limit of `proposer`'s own signed PQ preferences for
+/// `slot`, under the dependent root `head_root`'s chain gives the slot, when
+/// this node holds them. Preferences another validator signed for the slot
+/// (the slot moved to it in a reorg) do not count.
+fn pq_preferred_gas_limit(
+    market: &PqBuilderMarket,
+    head_state: &BeaconState,
+    head_root: H256,
+    slot: Slot,
+    proposer: ValidatorIndex,
+) -> Option<u64> {
+    dependent_root_at(head_state, head_root, slot)
+        .and_then(|dependent_root| market.preferences(slot, dependent_root))
+        .filter(|signed| signed.message.validator_index == proposer)
+        .map(|signed| signed.message.target_gas_limit)
 }
 
 // ---------------------------------------------------------------------------
@@ -690,9 +722,15 @@ pub(crate) fn next_payload(
         // whose preparation this is too ([`prepare_pq_proposal`]).
         ForkName::Pq => {
             let build_on_full = choose_build_on_full()?;
-            let proposal =
-                prepare_pq_proposal_on(store, head_root, head_state, proposal_slot, build_on_full)
-                    .map_err(|err| format!("preparing the proposal failed: {err:?}"))?;
+            let proposal = prepare_pq_proposal_on(
+                store,
+                &preparation.pq_builder_market,
+                head_root,
+                head_state,
+                proposal_slot,
+                build_on_full,
+            )
+            .map_err(|err| format!("preparing the proposal failed: {err:?}"))?;
             if !prepares_for(proposal.proposer) {
                 return Ok(None);
             }
@@ -761,8 +799,10 @@ pub(crate) struct AttributesKey {
     /// gloas, and while no status is recorded for the head, in which case the
     /// worker chooses.
     pub(crate) build_on_full: Option<bool>,
-    /// Gloas: the fee recipient and gas target of the proposer's signed
-    /// preferences for the slot, once this node holds them.
+    /// Gloas and PQ: the fee recipient and gas target of the proposer's
+    /// signed preferences for the slot, once this node holds them. PQ
+    /// production reads only the gas target, but a change to either starts
+    /// another build, which is harmless.
     pub(crate) preferences: Option<(ExecutionAddress, u64)>,
 }
 
@@ -801,8 +841,23 @@ pub(crate) fn attributes_key(
                 });
             (build_on_full(), preferences)
         }
-        // PQ production takes no proposer preferences.
-        ForkName::Pq => (build_on_full(), None),
+        // PQ production takes the gas target from them
+        // ([`prepare_pq_proposal`]), so their arrival starts another build.
+        ForkName::Pq => {
+            let preferences = dependent_root_at(head_state, head_root, proposal_slot)
+                .and_then(|root| {
+                    preparation
+                        .pq_builder_market
+                        .preferences(proposal_slot, root)
+                })
+                .map(|signed| {
+                    (
+                        signed.message.fee_recipient,
+                        signed.message.target_gas_limit,
+                    )
+                });
+            (build_on_full(), preferences)
+        }
         _ => (None, None),
     };
     AttributesKey {
@@ -1193,6 +1248,49 @@ mod tests {
             always_prepare,
             ..PayloadPreparation::default()
         }
+    }
+
+    /// PQ block production builds toward the gas target of the proposer's
+    /// own signed PQ preferences for the slot, under the dependent root the
+    /// head's chain gives it: the network's `GAS_LIMIT_SCHEDULE` reaches the
+    /// payload through them. Without them, another validator's, or ones
+    /// under another dependent root, it keeps the parent's gas limit.
+    #[test]
+    fn a_pq_proposal_takes_the_gas_target_of_its_proposers_own_preferences() {
+        use ethlambda_types::beacon::containers::gloas::ProposerPreferences;
+
+        let (_, head_root, head_state) = fulu_store();
+        let slot = head_state.slot() + 1;
+        let dependent_root = dependent_root_at(&head_state, head_root, slot).expect("in range");
+        let proposer = 7;
+        let preferences = |validator_index, dependent_root| pq::SignedProposerPreferences {
+            message: ProposerPreferences {
+                dependent_root,
+                proposal_slot: slot,
+                validator_index,
+                fee_recipient: ExecutionAddress::ZERO,
+                target_gas_limit: 200_000_000,
+            },
+            signature: Default::default(),
+        };
+        let lookup = |market: &PqBuilderMarket| {
+            pq_preferred_gas_limit(market, &head_state, head_root, slot, proposer)
+        };
+
+        let market = PqBuilderMarket::default();
+        assert_eq!(lookup(&market), None, "none held");
+        assert!(market.record_preferences(preferences(proposer, dependent_root), slot - 1));
+        assert_eq!(lookup(&market), Some(200_000_000));
+
+        let another_validators = PqBuilderMarket::default();
+        let theirs = preferences(proposer + 1, dependent_root);
+        assert!(another_validators.record_preferences(theirs, slot - 1));
+        assert_eq!(lookup(&another_validators), None, "another validator's");
+
+        let another_root = PqBuilderMarket::default();
+        let stale = preferences(proposer, H256::repeat_byte(0x99));
+        assert!(another_root.record_preferences(stale, slot - 1));
+        assert_eq!(lookup(&another_root), None, "under another dependent root");
     }
 
     #[test]

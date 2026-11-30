@@ -59,6 +59,8 @@ pub struct MockBeaconNode {
     /// When set, every method fails with this message, regardless of `failures`.
     pub fail_everything: Option<String>,
     pub genesis: Option<Genesis>,
+    /// What `spec` answers; `Config::mainnet()` while unset.
+    pub spec: Mutex<Option<Config>>,
     pub syncing: bool,
     /// Tracking a head its execution client has not validated. Separate from
     /// `syncing`, because the pair a real node can report and this client must
@@ -457,6 +459,17 @@ impl MockBeaconNode {
     /// `fail_everything` rejects is not counted.
     pub fn proposer_duties_v2_call_count(&self) -> usize {
         *self.proposer_duties_v2_calls.lock().expect("lock")
+    }
+
+    /// Answers `spec` with `config` rather than `Config::mainnet()`.
+    pub fn with_spec(self, config: Config) -> Self {
+        self.set_spec(config);
+        self
+    }
+
+    /// What `spec` answers from now on.
+    pub fn set_spec(&self, config: Config) {
+        *self.spec.lock().expect("lock") = Some(config);
     }
 
     pub fn with_attestation_data(mut self, slot: Slot) -> Self {
@@ -962,7 +975,8 @@ impl BeaconNodeApi for MockBeaconNode {
 
     async fn spec(&self) -> Result<Config> {
         self.guard("spec")?;
-        Ok(Config::mainnet())
+        let spec = self.spec.lock().expect("lock").clone();
+        Ok(spec.unwrap_or_else(Config::mainnet))
     }
 
     async fn is_optimistic_or_syncing(&self) -> Result<bool> {

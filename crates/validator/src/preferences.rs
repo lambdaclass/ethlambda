@@ -491,9 +491,11 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                 None => Before::Unsent,
             };
             // One read for both, so a keymanager write between two reads
-            // cannot pair an old address with a new gas limit.
+            // cannot pair an old address with a new gas limit. The gas limit
+            // is the one for the proposal's epoch, `target`, which is the next
+            // epoch's for a preference signed ahead.
             let Some((fee_recipient, target_gas_limit)) =
-                self.settings.fee_recipient_and_gas_limit(&pubkey)
+                self.settings.fee_recipient_and_gas_limit(&pubkey, target)
             else {
                 no_fee_recipient += 1;
                 continue;
@@ -574,8 +576,10 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                 }) if done >= round => continue,
                 Some(PqSent { signed, .. }) => (signed, false),
                 None => {
+                    // The gas limit for the proposal's epoch, `target`, as at
+                    // a BLS epoch.
                     let Some((fee_recipient, target_gas_limit)) =
-                        self.settings.fee_recipient_and_gas_limit(&pubkey)
+                        self.settings.fee_recipient_and_gas_limit(&pubkey, target)
                     else {
                         no_fee_recipient += 1;
                         continue;
@@ -996,6 +1000,52 @@ mod tests {
         }
     }
 
+    /// Without `--gas-limit` or an override, each preference carries the gas
+    /// limit the schedule names for its proposal's epoch, not the wall
+    /// clock's: the next epoch's preference is signed now, at its own
+    /// epoch's limit.
+    #[tokio::test]
+    async fn the_target_gas_limit_is_the_one_scheduled_for_the_proposal_epoch() {
+        use crate::proposer_settings::DEFAULT_GAS_LIMIT;
+        use ethlambda_types::beacon::config::GasLimitScheduleEntry;
+
+        let (store, pubkeys) = store_with_keys(1);
+        let store = Arc::new(RwLock::new(store));
+        let settings = settings(Some(FEE_RECIPIENT));
+        settings.set_gas_limit_schedule(
+            vec![GasLimitScheduleEntry {
+                epoch: GLOAS_EPOCH + 1,
+                gas_limit: 200_000_000,
+            }]
+            .into(),
+        );
+        let node = MockBeaconNode::new()
+            .with_proposers_v2(
+                GLOAS_EPOCH,
+                Root::repeat_byte(0x11),
+                vec![duty(&pubkeys[0], 3, slot_in(GLOAS_EPOCH, 10))],
+            )
+            .with_proposers_v2(
+                GLOAS_EPOCH + 1,
+                Root::repeat_byte(0x22),
+                vec![duty(&pubkeys[0], 3, slot_in(GLOAS_EPOCH + 1, 4))],
+            );
+        let (service, node) = service(node, settings);
+
+        service.poll(slot_in(GLOAS_EPOCH, 1), store).await;
+
+        let mut entries: Vec<_> = submitted(&node)
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
+            .collect();
+        entries.sort_by_key(|entry| entry.message.proposal_slot);
+        let gas_limits: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.message.target_gas_limit)
+            .collect();
+        assert_eq!(gas_limits, [DEFAULT_GAS_LIMIT, 200_000_000]);
+    }
+
     #[tokio::test]
     async fn a_second_poll_does_not_resubmit() {
         let (store, pubkeys) = store_with_keys(1);
@@ -1102,6 +1152,49 @@ mod tests {
         );
         service.poll(current + 2, store).await;
         assert_eq!(node.submitted_pq_preferences.lock().expect("lock").len(), 1);
+    }
+
+    /// A PQ preference carries the gas limit the schedule names for its
+    /// proposal's epoch, as a BLS one does, rather than `DEFAULT_GAS_LIMIT`:
+    /// pq-devnet-1 schedules 200M from epoch 0, and a validator left on the
+    /// default pulled every proposal toward 60M.
+    #[tokio::test]
+    async fn a_pq_preference_carries_the_scheduled_gas_limit() {
+        use ethlambda_types::beacon::config::GasLimitScheduleEntry;
+
+        let (store, pubkeys) = store_with_keys(1);
+        let store = Arc::new(RwLock::new(store));
+        let slot = slot_in(GLOAS_EPOCH, 12);
+        let current = slot_in(GLOAS_EPOCH, 1);
+        // The other PQ test's key and secret, so the shared registry holds
+        // one key whichever runs first; another slot, so another leaf.
+        crate::pq::derive_and_register(pubkeys[0], &[21; 32], current, None);
+        let config = context()
+            .config
+            .clone()
+            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
+        let context = Arc::new(SigningContext::new(config, Root::repeat_byte(0x42)));
+        let node = Arc::new(MockBeaconNode::new().with_proposers_v2(
+            GLOAS_EPOCH,
+            Root::repeat_byte(0x11),
+            vec![duty(&pubkeys[0], 3, slot)],
+        ));
+        let settings = settings(Some(FEE_RECIPIENT));
+        settings.set_gas_limit_schedule(
+            vec![GasLimitScheduleEntry {
+                epoch: GLOAS_EPOCH,
+                gas_limit: 200_000_000,
+            }]
+            .into(),
+        );
+        let service = Arc::new(PreferencesService::new(node.clone(), context, settings));
+
+        service.poll(current, store).await;
+
+        let sent = node.submitted_pq_preferences.lock().expect("lock").clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].message.target_gas_limit, 200_000_000);
     }
 
     /// A reorg that moves a slot from one of this client's validators to

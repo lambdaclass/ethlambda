@@ -45,6 +45,7 @@ use ethlambda_blockchain::{
 };
 use ethlambda_engine::{EngineClient, types::ClientVersionV1};
 use ethlambda_state_transition::beacon::{
+    builder_market::SharedPqBuilderMarket,
     helpers::pq::is_valid_vrf_proof,
     pq_block_production::{PqBlockInputs, assemble_pq_block, parse_pq_execution_requests},
 };
@@ -132,6 +133,7 @@ async fn post_produce_pq_block(
     Extension(custody): Extension<NodeCustodyColumns>,
     Extension(OwnVersion(own_version)): Extension<OwnVersion>,
     Extension(sync_status): Extension<SyncStatusController>,
+    Extension(pq_market): Extension<SharedPqBuilderMarket>,
     blob_cache: Option<Extension<PqBlobs>>,
     ahead: Option<Extension<PreparedPayloads>>,
     ahead_attestations: Option<Extension<PreparedPqAttestations>>,
@@ -163,6 +165,7 @@ async fn post_produce_pq_block(
         &store,
         &engine,
         &fee_recipients,
+        &pq_market,
         &custody,
         ahead.as_ref().map(|Extension(ahead)| ahead),
         ahead_attestations.as_ref().map(|Extension(ahead)| ahead),
@@ -194,6 +197,7 @@ async fn produce(
     store: &Store,
     engine: &EngineClient,
     fee_recipients: &FeeRecipients,
+    pq_market: &SharedPqBuilderMarket,
     custody: &NodeCustodyColumns,
     ahead: Option<&PreparedPayloads>,
     ahead_attestations: Option<&PreparedPqAttestations>,
@@ -212,13 +216,15 @@ async fn produce(
         proposer,
         build_on_full,
         parent_requests,
-    } = prepare_pq_proposal(store, head_root, &head_state, slot).map_err(|err| match err {
-        ProposalError::NotAfterHead => ApiError::BadRequest("slot is not after the head block"),
-        ProposalError::ParentEnvelopeMissing => {
-            ApiError::ServiceUnavailable("the parent's payload envelope is not held to build on")
-        }
-        ProposalError::Internal(message) => ApiError::Internal(message),
-    })?;
+    } = prepare_pq_proposal(store, pq_market, head_root, &head_state, slot).map_err(
+        |err| match err {
+            ProposalError::NotAfterHead => ApiError::BadRequest("slot is not after the head block"),
+            ProposalError::ParentEnvelopeMissing => ApiError::ServiceUnavailable(
+                "the parent's payload envelope is not held to build on",
+            ),
+            ProposalError::Internal(message) => ApiError::Internal(message),
+        },
+    )?;
     if !is_valid_vrf_proof(&state, proposer, slot, &randao_reveal).unwrap_or(false) {
         return Err(ApiError::BadRequest("invalid randao_reveal"));
     }

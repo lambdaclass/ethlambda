@@ -435,7 +435,10 @@ asks for again.
 - **Proposing**: the client sends its VRF proof for the slot (the RANDAO
   reveal) to `POST /eth/v1/validator/pq_blocks/{slot}`, signs the block and
   the envelope revealing its self-built payload at their leaves, and publishes
-  both. The block's attestations are packed a third of a slot ahead, when
+  both. The payload is built toward the gas target of the proposer's own PQ
+  preferences for the slot (the network's `GAS_LIMIT_SCHEDULE`, unless
+  `--gas-limit` or the keymanager says otherwise), else the parent's gas
+  limit, which would hold the chain's limit where it is. The block's attestations are packed a third of a slot ahead, when
   the chain actor starts the slot's payload build for a proposer a validator
   client registered here (`ethlambda_blockchain::pq_attestation_packing`):
   it picks, from the aggregates it validated, what `process_attestation`

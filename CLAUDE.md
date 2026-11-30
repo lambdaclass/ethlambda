@@ -554,7 +554,15 @@ the next fork the node cannot follow: the first refuses such an anchor with
 `UnsupportedFork`, the second warns once per scheduled fork for which
 `ForkName::is_followed` answers no (the one place that says which forks the
 node follows). The ignored-keys warning only ever names heze's keys and
-`GAS_LIMIT_SCHEDULE`/`INCLUSION_LIST_DUE_BPS`.
+`INCLUSION_LIST_DUE_BPS`. `GAS_LIMIT_SCHEDULE` (EIP-8261) is a `Config` field
+served on `/eth/v1/config/spec` and stored in a `Metadata` row of its own
+(`config_gas_limit_schedule`), not in `Metadata["config"]`'s encoding, where it
+takes zero bytes. That is the pattern for every `Config` key added after
+`DB_VERSION` 10 (`CONFIG_ROWS` in `store.rs`): no version bump, and a directory
+that predates the key resumes, with a beacon resume adding the config file's
+value (`Store::fill_missing_config_keys`) instead of failing. `ConfigFile::parse`
+refuses a schedule with an entry before `GLOAS_FORK_EPOCH`, two at one epoch,
+or more than 32 entries.
 Platåberget (the Glamsterdam testnet) is already past its `GLOAS_FORK_EPOCH`,
 so its checkpoint anchor is a gloas state: it is accepted, starts with no
 payload known (head EMPTY), and its first FULL child is held until the anchor's
@@ -1033,7 +1041,14 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   client do), unconditionally, re-sending each kept one once an epoch (a node
   holds them in memory only), and `produceBlockV4` carries the boost factor and
   `--builder-min-bid`. `--gas-limit` sets the target gas limit the preferences
-  carry, which the node's own gloas payload is built toward.
+  carry, which the node's own gloas payload is built toward; without it, the
+  one the beacon node's `GAS_LIMIT_SCHEDULE` names for the proposal's epoch,
+  else 60M (`gas_limit_schedule`: every node's `/eth/v1/config/spec` is read
+  at startup and again every epoch, the first non-empty schedule in
+  `--beacon-nodes` order is handed to `ProposerSettings`, one held is kept
+  while no node serves one, and a missing one is warned about while gloas is
+  scheduled and `--gas-limit` unset; an unusable schedule reads as empty, with
+  a warning).
   It keeps EIP-3076 minimal-watermark slashing protection in
   `--validators-dir/slashing_protection.json` (`crate::slashing_protection`),
   durable before every block (blinded ones included) and attestation signature;
