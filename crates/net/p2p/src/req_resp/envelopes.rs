@@ -2,19 +2,118 @@
 //! (`execution_payload_envelopes_by_range/1` and `_by_root/1`): the server side,
 //! answering peers out of `Table::ExecutionPayloadEnvelopes`.
 
-use ethlambda_storage::Store;
+use ethlambda_storage::{CanonicalEnvelopes, Store, StoredEnvelope};
 use ethlambda_types::beacon::containers::gloas;
 use ethlambda_types::primitives::H256;
 use libp2p::PeerId;
 use libp2p::request_response::ResponseChannel;
 use tracing::{debug, error, trace, warn};
 
+use super::encoding::MAX_PAYLOAD_SIZE;
 use super::handlers::{beacon_block_store_or_refuse, refuse, respond};
 use super::messages::ResponseCode;
 use super::{Response, ResponsePayload};
 use crate::P2PServer;
+use crate::beacon::encoding::fits_one_chunk;
 use crate::beacon::messages::ExecutionPayloadEnvelopesByRangeRequest;
 use crate::beacon::protocols::MAX_REQUEST_PAYLOADS;
+
+/// How many bytes of envelopes one `ExecutionPayloadEnvelopesByRange` answer
+/// sends before it stops, counted as SSZ, before compression.
+///
+/// `MAX_REQUEST_PAYLOADS` bounds an answer by count alone, and an execution
+/// block may be 8 MiB of RLP (EIP-7934), so a full window can be over a
+/// gigabyte. The requester's whole exchange has the request-response layer's
+/// timeout to finish in (ten seconds, libp2p's default, which this node does
+/// not change), and an answer that does not make it is lost entire, so
+/// sending less per answer and being asked again costs a round trip where
+/// sending too much costs the answer. "Clients MAY limit the number of
+/// payload envelopes in the response."
+///
+/// The answer stops once this much has gone out, so it overshoots by less
+/// than one envelope and always carries the first one, which the
+/// specification requires ("Clients MUST respond with at least the first
+/// [...] that exists in the range"). The most one answer can send is
+/// therefore below `ENVELOPES_BY_RANGE_BYTE_BUDGET + MAX_PAYLOAD_SIZE`.
+pub(crate) const ENVELOPES_BY_RANGE_BYTE_BUDGET: usize = 16 * 1024 * 1024;
+
+// The largest envelope a chunk can carry leaves budget for another, so an
+// answer that is cut short still carries more than the one it must.
+const _: () = assert!(ENVELOPES_BY_RANGE_BYTE_BUDGET > MAX_PAYLOAD_SIZE);
+
+/// An `ExecutionPayloadEnvelopesByRange` answer that is still in the store.
+///
+/// The handler decides which envelopes answer the request; the codec then
+/// takes them out one at a time as it writes each chunk
+/// ([`Self::next_envelope`]). So the answer is never in memory as a whole,
+/// the P2P actor reads no envelope, and a peer that stops reading stops the
+/// reads too.
+///
+/// A [`ResponsePayload`] variant of its own
+/// ([`ResponsePayload::ExecutionPayloadEnvelopesByRange`]), which only the
+/// write side has: an answer read off the wire is the envelopes themselves.
+#[derive(Debug, Clone)]
+pub struct EnvelopesByRange {
+    envelopes: CanonicalEnvelopes,
+    /// The bytes still to send before the answer stops; zero once it has.
+    budget: usize,
+}
+
+impl EnvelopesByRange {
+    fn new(envelopes: CanonicalEnvelopes, budget: usize) -> Self {
+        Self { envelopes, budget }
+    }
+
+    /// How many envelopes the answer may still carry: the blocks left to
+    /// read, or none once the byte budget is spent.
+    pub(crate) fn remaining(&self) -> usize {
+        if self.budget == 0 {
+            0
+        } else {
+            self.envelopes.remaining()
+        }
+    }
+
+    /// The next envelope to send, or `None` when the answer is over: the
+    /// window is exhausted, the byte budget is spent, or the store failed.
+    ///
+    /// Never panics and never fails the stream. A row that cannot be read
+    /// ends the answer where it is, so the peer keeps the envelopes already
+    /// sent and asks again for the rest, where an aborted stream would cost
+    /// it all of them.
+    pub(crate) fn next_envelope(&mut self) -> Option<StoredEnvelope> {
+        if self.budget == 0 {
+            return None;
+        }
+        loop {
+            let envelope = match self.envelopes.next()? {
+                Ok(envelope) => envelope,
+                Err(err) => {
+                    error!(%err, "Stored execution payload envelope failed to read; ending the answer");
+                    self.budget = 0;
+                    return None;
+                }
+            };
+            let size = envelope.ssz.len();
+            if !fits_one_chunk(size) {
+                warn!(
+                    slot = envelope.slot,
+                    size, "Skipping oversized execution payload envelope in response"
+                );
+                continue;
+            }
+            self.budget = self.budget.saturating_sub(size);
+            if self.budget == 0 {
+                debug!(
+                    last_slot = envelope.slot,
+                    left = self.envelopes.remaining(),
+                    "ExecutionPayloadEnvelopesByRange answer stopped at its byte budget"
+                );
+            }
+            return Some(envelope);
+        }
+    }
+}
 
 /// Answer `execution_payload_envelopes_by_range/1` off the canonical chain.
 ///
@@ -25,8 +124,13 @@ use crate::beacon::protocols::MAX_REQUEST_PAYLOADS;
 /// specification's "Clients MAY limit the number of payload envelopes in the
 /// response" allows; the block handler refuses a `count` past its phase0
 /// ceiling instead, because a request that wide is a protocol violation there.
-/// A window before gloas simply holds no envelopes, so it is an empty answer. Which envelopes count as
-/// canonical is [`Store::canonical_execution_payload_envelopes`]'s business.
+/// The same sentence is what lets the answer stop at
+/// [`ENVELOPES_BY_RANGE_BYTE_BUDGET`]. A window before gloas simply holds no
+/// envelopes, so it is an empty answer. Which envelopes count as canonical is
+/// [`Store::canonical_execution_payload_envelopes`]'s business.
+///
+/// No envelope is read here: the answer handed to the codec is a plan, and
+/// the codec reads each envelope as it writes it ([`EnvelopesByRange`]).
 pub(super) async fn handle_execution_payload_envelopes_by_range_request(
     server: &mut P2PServer,
     peer: PeerId,
@@ -37,24 +141,17 @@ pub(super) async fn handle_execution_payload_envelopes_by_range_request(
         return;
     };
 
-    if request.count == 0 {
-        refuse(
-            server,
-            channel,
-            ResponseCode::INVALID_REQUEST,
-            "invalid ExecutionPayloadEnvelopesByRange request",
-        );
-        return;
-    }
-    let envelopes = match envelopes_by_range(&server.store, request.start_slot, request.count) {
-        Ok(envelopes) => envelopes,
-        Err(reason) => {
+    let answer = match envelopes_by_range(&server.store, request.start_slot, request.count) {
+        Ok(answer) => answer,
+        Err(refusal) => {
             debug!(
                 %peer,
                 start_slot = request.start_slot,
-                "ExecutionPayloadEnvelopesByRange request starts before this node's chain"
+                count = request.count,
+                reason = refusal.reason(),
+                "Refusing an ExecutionPayloadEnvelopesByRange request"
             );
-            refuse(server, channel, ResponseCode::RESOURCE_UNAVAILABLE, reason);
+            refuse(server, channel, refusal.code(), refusal.reason());
             return;
         }
     };
@@ -63,51 +160,75 @@ pub(super) async fn handle_execution_payload_envelopes_by_range_request(
         %peer,
         start_slot = request.start_slot,
         count = request.count,
-        found = envelopes.len(),
+        planned = answer.remaining(),
         "Responding to ExecutionPayloadEnvelopesByRange request"
     );
 
     respond(
         server,
         channel,
-        ResponsePayload::ExecutionPayloadEnvelopes(envelopes),
+        ResponsePayload::ExecutionPayloadEnvelopesByRange(answer),
     );
 }
 
-/// The envelopes `ExecutionPayloadEnvelopesByRange` answers a non-empty window
-/// with: the canonical ones in `[start_slot, start_slot + count)`, truncated
-/// to `MAX_REQUEST_PAYLOADS` slots.
-///
-/// `Err` carries the `RESOURCE_UNAVAILABLE` reason for a `start_slot` below
-/// the store's anchor, which this chain does not reach back to.
+/// Why an `ExecutionPayloadEnvelopesByRange` request gets an error rather
+/// than an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeRefusal {
+    /// A `count` of zero asks for nothing.
+    EmptyWindow,
+    /// The `start_slot` is below the store's anchor, which this chain does
+    /// not reach back to.
+    BeforeAnchor,
+}
+
+impl RangeRefusal {
+    fn code(self) -> ResponseCode {
+        match self {
+            Self::EmptyWindow => ResponseCode::INVALID_REQUEST,
+            Self::BeforeAnchor => ResponseCode::RESOURCE_UNAVAILABLE,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::EmptyWindow => "invalid ExecutionPayloadEnvelopesByRange request",
+            Self::BeforeAnchor => {
+                "requested range starts before this node's earliest available slot"
+            }
+        }
+    }
+}
+
+/// The answer to `ExecutionPayloadEnvelopesByRange`: the canonical envelopes
+/// in `[start_slot, start_slot + count)`, truncated to `MAX_REQUEST_PAYLOADS`
+/// slots, and cut off once [`ENVELOPES_BY_RANGE_BYTE_BUDGET`] has been sent.
 fn envelopes_by_range(
     store: &Store,
     start_slot: u64,
     count: u64,
-) -> Result<Vec<gloas::SignedExecutionPayloadEnvelope>, &'static str> {
-    if start_slot < store.anchor_slot() {
-        return Err("requested range starts before this node's earliest available slot");
-    }
-    let count = count.min(MAX_REQUEST_PAYLOADS);
-    // An overflowing window is attacker-supplied and answered empty, as is a
-    // zero `count`, which has no last offset to add.
-    let Some(end_slot) = count
-        .checked_sub(1)
-        .and_then(|last_offset| start_slot.checked_add(last_offset))
-    else {
-        return Ok(Vec::new());
+) -> Result<EnvelopesByRange, RangeRefusal> {
+    envelopes_by_range_within(store, start_slot, count, ENVELOPES_BY_RANGE_BYTE_BUDGET)
+}
+
+/// [`envelopes_by_range`] under a byte budget of the caller's choosing.
+fn envelopes_by_range_within(
+    store: &Store,
+    start_slot: u64,
+    count: u64,
+    budget: usize,
+) -> Result<EnvelopesByRange, RangeRefusal> {
+    let Some(last_offset) = count.min(MAX_REQUEST_PAYLOADS).checked_sub(1) else {
+        return Err(RangeRefusal::EmptyWindow);
     };
-    Ok(store
-        .canonical_execution_payload_envelopes(start_slot, end_slot)
-        .inspect_err(|err| {
-            warn!(
-                start_slot,
-                end_slot,
-                ?err,
-                "Failed to get execution payload envelopes by slot range"
-            )
-        })
-        .unwrap_or_default())
+    if start_slot < store.anchor_slot() {
+        return Err(RangeRefusal::BeforeAnchor);
+    }
+    // A window running past the last slot is attacker-supplied. It is cut at
+    // that slot, which answers it empty: no block is anywhere near there.
+    let end_slot = start_slot.saturating_add(last_offset);
+    let envelopes = store.canonical_execution_payload_envelopes(start_slot, end_slot);
+    Ok(EnvelopesByRange::new(envelopes, budget))
 }
 
 /// Answer `execution_payload_envelopes_by_root/1` with whichever of the named
@@ -169,12 +290,20 @@ fn envelopes_by_root(store: &Store, roots: &[H256]) -> Vec<gloas::SignedExecutio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::beacon::BeaconContext;
     use crate::beacon::encoding::test_support;
-    use ethlambda_storage::{ForkCheckpoints, backend::InMemoryBackend};
+    use crate::beacon::protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1;
+    use crate::req_resp::Codec;
+    use ethlambda_storage::{ForkCheckpoints, StorageBackend, Table, backend::InMemoryBackend};
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::containers::SignedBeaconBlock;
     use ethlambda_types::beacon::fork_choice::PayloadStatus;
+    use ethlambda_types::beacon::preset;
     use ethlambda_types::checkpoint::Checkpoint;
+    use futures::io::Cursor;
+    use libp2p::StreamProtocol;
+    use libp2p::request_response::Codec as _;
+    use libssz::{SszDecode as _, SszEncode as _};
     use std::sync::Arc;
 
     /// A gloas block whose bid builds on the payload `parent_block_hash`.
@@ -199,18 +328,84 @@ mod tests {
     }
 
     fn beacon_store() -> Store {
+        beacon_store_on(Arc::new(InMemoryBackend::new()), 0)
+    }
+
+    /// A store on `backend` whose anchor block, of root zero, is at
+    /// `anchor_slot`.
+    fn beacon_store_on(backend: Arc<InMemoryBackend>, anchor_slot: u64) -> Store {
         let mut store = Store::init_beacon(
-            Arc::new(InMemoryBackend::new()),
+            backend,
             0,
             Config::mainnet(),
             H256::ZERO,
             Checkpoint::default(),
-            0,
+            anchor_slot,
         );
+        let anchor = gloas_block(anchor_slot, H256::ZERO, H256::ZERO);
         store
-            .insert_signed_block(H256::ZERO, gloas_block(0, H256::ZERO, H256::ZERO))
+            .insert_signed_block(H256::ZERO, anchor)
             .expect("insert anchor");
         store
+    }
+
+    /// Every envelope `answer` sends, decoded, in the order sent.
+    fn drain(mut answer: EnvelopesByRange) -> Vec<gloas::SignedExecutionPayloadEnvelope> {
+        let mut sent = Vec::new();
+        while let Some(stored) = answer.next_envelope() {
+            let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&stored.ssz)
+                .expect("a served envelope decodes");
+            assert_eq!(stored.slot, envelope.message.payload.slot_number);
+            sent.push(envelope);
+        }
+        sent
+    }
+
+    /// What `ExecutionPayloadEnvelopesByRange` sends for the window.
+    fn served(
+        store: &Store,
+        start_slot: u64,
+        count: u64,
+    ) -> Vec<gloas::SignedExecutionPayloadEnvelope> {
+        drain(envelopes_by_range(store, start_slot, count).expect("answered"))
+    }
+
+    /// The same, under a byte budget of `budget`.
+    fn served_within(
+        store: &Store,
+        start_slot: u64,
+        count: u64,
+        budget: usize,
+    ) -> Vec<gloas::SignedExecutionPayloadEnvelope> {
+        drain(envelopes_by_range_within(store, start_slot, count, budget).expect("answered"))
+    }
+
+    /// Canonical slots `first..first + total` above `parent`, every payload
+    /// revealed and built on by the next block. Returns the envelopes; the
+    /// head's is served because the head is FULL.
+    fn extend_with_full_slots(
+        store: &mut Store,
+        mut parent: H256,
+        first: u64,
+        total: u64,
+    ) -> Vec<gloas::SignedExecutionPayloadEnvelope> {
+        // A payload hash per slot, distinct from the anchor's zero.
+        let payload_hash = |slot: u64| {
+            let mut bytes = [0u8; 32];
+            bytes[24..].copy_from_slice(&(slot + 1).to_be_bytes());
+            H256::from_slice(&bytes)
+        };
+        let mut envelopes = Vec::new();
+        for slot in first..first + total {
+            let builds_on = if slot == first {
+                H256::ZERO
+            } else {
+                payload_hash(slot - 1)
+            };
+            parent = extend_chain(store, gloas_block(slot, parent, builds_on));
+            envelopes.push(reveal(store, slot, parent, payload_hash(slot)));
+        }
+        envelopes
     }
 
     /// Inserts `block` and moves the head to it; returns its root.
@@ -266,13 +461,8 @@ mod tests {
     fn by_range_serves_only_canonical_envelopes_in_slot_order() {
         let (store, envelopes) = chain_with_every_payload_built_on();
 
-        let served = envelopes_by_range(&store, 1, 3).expect("in window");
-
-        assert_eq!(served, envelopes);
-        assert_eq!(
-            envelopes_by_range(&store, 2, 1).expect("in window"),
-            envelopes[1..2]
-        );
+        assert_eq!(served(&store, 1, 3), envelopes);
+        assert_eq!(served(&store, 2, 1), envelopes[1..2]);
     }
 
     #[test]
@@ -284,9 +474,7 @@ mod tests {
         reveal(&mut store, 1, root_1, hash(1));
         let head_envelope = reveal(&mut store, 2, root_2, hash(2));
 
-        let served = envelopes_by_range(&store, 1, 2).expect("in window");
-
-        assert_eq!(served, vec![head_envelope]);
+        assert_eq!(served(&store, 1, 2), vec![head_envelope]);
     }
 
     #[test]
@@ -297,10 +485,7 @@ mod tests {
         extend_chain(&mut store, gloas_block(3, root_1, hash(1)));
         let envelope = reveal(&mut store, 1, root_1, hash(1));
 
-        assert_eq!(
-            envelopes_by_range(&store, 1, 1).expect("in window"),
-            vec![envelope]
-        );
+        assert_eq!(served(&store, 1, 1), vec![envelope]);
     }
 
     /// A phase0 block, standing in for any block before gloas.
@@ -342,10 +527,10 @@ mod tests {
             reveal(&mut store, slot, parent, payload_hash(slot));
         }
 
-        let served = envelopes_by_range(&store, 1, total).expect("in window");
+        let capped = served(&store, 1, total);
 
-        assert_eq!(served.len() as u64, MAX_REQUEST_PAYLOADS);
-        let last_slot = served
+        assert_eq!(capped.len() as u64, MAX_REQUEST_PAYLOADS);
+        let last_slot = capped
             .last()
             .expect("non-empty")
             .message
@@ -353,8 +538,7 @@ mod tests {
             .slot_number;
         assert_eq!(last_slot, MAX_REQUEST_PAYLOADS);
         // A count past the cap is cut to it, not refused.
-        let wide = envelopes_by_range(&store, 1, u64::MAX).expect("in window");
-        assert_eq!(wide, served);
+        assert_eq!(served(&store, 1, u64::MAX), capped);
     }
 
     #[test]
@@ -365,44 +549,222 @@ mod tests {
         let root_3 = extend_chain(&mut store, gloas_block(3, root_2, hash(0)));
         let envelope = reveal(&mut store, 3, root_3, hash(3));
 
-        assert!(
-            envelopes_by_range(&store, 1, 2)
-                .expect("in window")
-                .is_empty()
-        );
-        assert_eq!(
-            envelopes_by_range(&store, 1, 3).expect("in window"),
-            vec![envelope]
-        );
+        assert!(served(&store, 1, 2).is_empty());
+        assert_eq!(served(&store, 1, 3), vec![envelope]);
     }
 
     #[test]
     fn by_range_answers_empty_for_an_overflowing_window() {
         let (store, _) = chain_with_every_payload_built_on();
 
-        assert!(
-            envelopes_by_range(&store, u64::MAX, 5)
-                .expect("in window")
-                .is_empty()
-        );
+        assert!(served(&store, u64::MAX, 5).is_empty());
+        assert!(served(&store, u64::MAX - 2, 5).is_empty());
     }
 
     #[test]
-    fn by_range_refuses_a_start_below_the_anchor() {
-        let mut store = Store::init_beacon(
-            Arc::new(InMemoryBackend::new()),
-            0,
-            Config::mainnet(),
-            H256::ZERO,
-            Checkpoint::default(),
-            10,
-        );
-        store
-            .insert_signed_block(H256::ZERO, gloas_block(10, H256::ZERO, H256::ZERO))
-            .expect("insert anchor");
+    fn by_range_refuses_a_start_below_the_anchor_and_an_empty_window() {
+        let store = beacon_store_on(Arc::new(InMemoryBackend::new()), 10);
 
-        assert!(envelopes_by_range(&store, 9, 1).is_err());
-        assert!(envelopes_by_range(&store, 10, 1).is_ok());
+        let refusal = |start_slot, count| envelopes_by_range(&store, start_slot, count).err();
+        assert_eq!(refusal(9, 1), Some(RangeRefusal::BeforeAnchor));
+        assert_eq!(refusal(10, 1), None);
+        // An empty window is refused wherever it starts.
+        assert_eq!(refusal(10, 0), Some(RangeRefusal::EmptyWindow));
+        assert_eq!(refusal(9, 0), Some(RangeRefusal::EmptyWindow));
+        assert_eq!(
+            RangeRefusal::BeforeAnchor.code(),
+            ResponseCode::RESOURCE_UNAVAILABLE
+        );
+        assert_eq!(
+            RangeRefusal::EmptyWindow.code(),
+            ResponseCode::INVALID_REQUEST
+        );
+    }
+
+    /// The answer stops once the budget has gone out: it overshoots by less
+    /// than one envelope, and what it sends is a prefix of the window.
+    #[test]
+    fn by_range_stops_once_the_byte_budget_is_spent() {
+        let mut store = beacon_store();
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, 1, 5);
+        let size = envelopes[0].to_ssz().len();
+        assert!(envelopes.iter().all(|e| e.to_ssz().len() == size));
+
+        // Two envelopes spend a budget of exactly two.
+        assert_eq!(served_within(&store, 1, 5, 2 * size), envelopes[..2]);
+        // One byte short of that is still two; one byte over takes a third.
+        assert_eq!(served_within(&store, 1, 5, 2 * size - 1), envelopes[..2]);
+        assert_eq!(served_within(&store, 1, 5, 2 * size + 1), envelopes[..3]);
+        // A budget the window fits under changes nothing.
+        assert_eq!(served_within(&store, 1, 5, 5 * size), envelopes);
+        assert_eq!(served(&store, 1, 5), envelopes);
+    }
+
+    /// "Clients MUST respond with at least the first [...] that exists in the
+    /// range": however small the budget, an answer is never cut to nothing.
+    #[test]
+    fn by_range_sends_the_first_envelope_whatever_the_budget() {
+        let mut store = beacon_store();
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, 1, 3);
+
+        assert_eq!(served_within(&store, 1, 3, 1), envelopes[..1]);
+        // The first that exists, which need not be at the first slot asked.
+        assert_eq!(served_within(&store, 2, 2, 1), envelopes[1..2]);
+    }
+
+    /// A requester that asks again from the slot after the last envelope it
+    /// got collects the whole window, whatever the budget cut each answer to.
+    #[test]
+    fn asking_again_after_each_short_answer_collects_the_window() {
+        let mut store = beacon_store();
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, 1, 7);
+        let size = envelopes[0].to_ssz().len();
+        let end_slot = 7;
+
+        let mut collected = Vec::new();
+        let mut requests = 0;
+        let mut start_slot = 1;
+        while start_slot <= end_slot {
+            let answer = served_within(&store, start_slot, end_slot - start_slot + 1, 2 * size);
+            requests += 1;
+            let Some(last) = answer.last() else {
+                break;
+            };
+            start_slot = last.message.payload.slot_number + 1;
+            collected.extend(answer);
+        }
+
+        assert_eq!(collected, envelopes);
+        // Two per answer: three full answers and the last envelope alone.
+        assert_eq!(requests, 4);
+    }
+
+    /// The answer is a plan until it is sent: an envelope is read when its
+    /// chunk is due, not when the request was answered.
+    #[test]
+    fn by_range_reads_each_envelope_as_it_is_sent() {
+        let mut store = beacon_store();
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, 1, 3);
+        let mut answer = envelopes_by_range(&store, 1, 3).expect("answered");
+        assert_eq!(answer.remaining(), 3);
+
+        let first = answer.next_envelope().expect("the first envelope");
+        assert_eq!(first.ssz, envelopes[0].to_ssz());
+        assert_eq!(answer.remaining(), 2);
+
+        // Slot 2's row is rewritten after the request was answered and before
+        // its chunk is due. Same payload, so the chain still builds on it.
+        let mut rewritten = envelopes[1].clone();
+        rewritten.message.builder_index = 7;
+        store.insert_verified_payload(2, &rewritten);
+
+        let second = answer.next_envelope().expect("the second envelope");
+        assert_eq!(second.ssz, rewritten.to_ssz());
+    }
+
+    fn envelope_key(slot: u64, root: &H256) -> Vec<u8> {
+        let mut key = slot.to_be_bytes().to_vec();
+        key.extend_from_slice(&root.0);
+        key
+    }
+
+    /// A row that does not read ends the answer where it is, without a panic
+    /// and without failing the stream: the peer keeps what it was sent.
+    #[test]
+    fn by_range_ends_the_answer_at_a_row_that_fails_to_read() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_store_on(backend.clone(), 0);
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, 1, 3);
+        let corrupt = envelope_key(2, &envelopes[1].message.beacon_block_root);
+        let mut batch = backend.begin_write().expect("write batch");
+        let rows = vec![(corrupt, vec![0xff; 16])];
+        batch
+            .put_batch(Table::ExecutionPayloadEnvelopes, rows)
+            .expect("put");
+        batch.commit().expect("commit");
+
+        let mut answer = envelopes_by_range(&store, 1, 3).expect("answered");
+        let first = answer.next_envelope().expect("the first envelope");
+        assert_eq!(first.ssz, envelopes[0].to_ssz());
+        assert_eq!(answer.next_envelope(), None);
+        // Over for good: slot 3's envelope is not sent past the gap.
+        assert_eq!(answer.remaining(), 0);
+        assert_eq!(answer.next_envelope(), None);
+    }
+
+    /// An envelope no chunk can carry is left out, and the budget is spent
+    /// only on what is sent.
+    #[test]
+    fn by_range_skips_an_envelope_too_large_for_a_chunk_without_charging_it() {
+        let mut store = beacon_store();
+        let root_1 = extend_chain(&mut store, gloas_block(1, H256::ZERO, hash(0)));
+        let root_2 = extend_chain(&mut store, gloas_block(2, root_1, hash(1)));
+        let root_3 = extend_chain(&mut store, gloas_block(3, root_2, hash(2)));
+        let mut oversized = test_support::envelope(root_1, 1, hash(1));
+        oversized.message.payload.transactions = vec![vec![0u8; MAX_PAYLOAD_SIZE].into()].into();
+        assert!(!fits_one_chunk(oversized.to_ssz().len()));
+        store.insert_verified_payload(1, &oversized);
+        let sendable = vec![
+            reveal(&mut store, 2, root_2, hash(2)),
+            reveal(&mut store, 3, root_3, hash(3)),
+        ];
+        let size = sendable[0].to_ssz().len();
+
+        assert_eq!(served(&store, 1, 3), sendable);
+        // One byte more than an envelope: had the oversized one been charged,
+        // the budget would be gone before the second.
+        assert_eq!(served_within(&store, 1, 3, size + 1), sendable);
+        assert_eq!(served_within(&store, 1, 3, size), sendable[..1]);
+    }
+
+    /// The whole path a peer sees: the answer goes through the codec's
+    /// `write_response`, and reads back as the envelopes themselves.
+    #[tokio::test]
+    async fn a_by_range_answer_reads_back_as_its_envelopes() {
+        // Gloas scheduled after mainnet's fulu, so the chunks carry a digest
+        // only a gloas slot has.
+        let base = Config::mainnet();
+        let config = Config {
+            gloas_fork_epoch: base.fulu_fork_epoch + 64,
+            ..base
+        };
+        let first_slot = config.gloas_fork_epoch * preset::slots_per_epoch();
+        let mut store = beacon_store_on(Arc::new(InMemoryBackend::new()), first_slot);
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, first_slot + 1, 4);
+        let size = envelopes[0].to_ssz().len();
+        let protocol = StreamProtocol::new(EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1);
+        let codec = || {
+            Codec::beacon(BeaconContext {
+                config: config.clone(),
+                genesis_validators_root: H256::repeat_byte(0x4b),
+            })
+        };
+
+        for (budget, expected) in [
+            (ENVELOPES_BY_RANGE_BYTE_BUDGET, &envelopes[..]),
+            (2 * size, &envelopes[..2]),
+        ] {
+            let answer =
+                envelopes_by_range_within(&store, first_slot + 1, 4, budget).expect("answered");
+            let response =
+                Response::success(ResponsePayload::ExecutionPayloadEnvelopesByRange(answer));
+            let mut wire = Cursor::new(Vec::new());
+            codec()
+                .write_response(&protocol, &mut wire, response)
+                .await
+                .expect("writes");
+
+            let read = codec()
+                .read_response(&protocol, &mut Cursor::new(wire.into_inner()))
+                .await
+                .expect("reads");
+            match read {
+                Response::Success {
+                    payload: ResponsePayload::ExecutionPayloadEnvelopes(read),
+                } => assert_eq!(read, expected),
+                other => panic!("read as {other}"),
+            }
+        }
     }
 
     #[test]

@@ -383,7 +383,9 @@ impl libp2p::request_response::Codec for Codec {
     {
         let label = protocol_label(protocol.as_ref());
         match resp {
-            Response::Success { payload } => match &payload {
+            // By `&mut`: the by-range envelope answer is consumed as it is
+            // written. Every other payload is only read.
+            Response::Success { mut payload } => match &mut payload {
                 ResponsePayload::LeanStatus(status) => {
                     write_success_chunk(io, label, NO_CONTEXT, lean_encoding::encode_status(status))
                         .await
@@ -437,6 +439,17 @@ impl libp2p::request_response::Codec for Codec {
                         &context.config,
                         context.genesis_validators_root,
                         envelopes,
+                    )
+                    .await
+                }
+                ResponsePayload::ExecutionPayloadEnvelopesByRange(answer) => {
+                    let context = self.beacon_context(protocol.as_ref())?;
+                    beacon_encoding::write_envelopes_by_range_response(
+                        io,
+                        label,
+                        &context.config,
+                        context.genesis_validators_root,
+                        answer,
                     )
                     .await
                 }

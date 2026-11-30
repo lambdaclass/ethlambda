@@ -55,6 +55,7 @@ use super::protocols::{self, MAX_REQUEST_BLOCKS_DENEB};
 use super::size_bounds;
 use crate::req_resp::codec::write_success_chunk;
 use crate::req_resp::encoding::{ChunkLimits, MAX_PAYLOAD_SIZE, invalid, read_chunked_response};
+use crate::req_resp::envelopes::EnvelopesByRange;
 use crate::req_resp::messages::BlocksByRangeRequest;
 
 /// This chain's wire body for a slot window. Every field is shared, since this
@@ -351,13 +352,40 @@ where
     .await
 }
 
+/// Whether an SSZ payload of `size` bytes is one this node sends as a response
+/// chunk: `MAX_PAYLOAD_SIZE` less a margin, the cut the block and sidecar
+/// writers use too.
+pub(crate) fn fits_one_chunk(size: usize) -> bool {
+    size <= MAX_PAYLOAD_SIZE - 1024
+}
+
+/// Write one envelope chunk: the result code, the `ForkDigest` of the epoch
+/// `slot` is in, and the envelope's SSZ.
+///
+/// The spec keys the context epoch off the block the envelope fulfills, so
+/// `slot` is that block's.
+async fn write_execution_payload_envelope_chunk<T>(
+    io: &mut T,
+    label: &'static str,
+    config: &Config,
+    genesis_validators_root: Root,
+    slot: u64,
+    encoded: Vec<u8>,
+) -> io::Result<()>
+where
+    T: AsyncWrite + Unpin + Send,
+{
+    let epoch = slot / preset::slots_per_epoch();
+    let digest = compute_fork_digest(config, genesis_validators_root, epoch);
+    write_success_chunk(io, label, &digest, encoded).await
+}
+
 /// Write an envelope response: one result code, one `ForkDigest` and one
 /// payload per envelope.
 ///
-/// The counterpart of [`write_blocks_response`]. The spec keys the context
-/// epoch off the block the envelope fulfills; an envelope carries no slot of
-/// its own, but `verify_execution_payload_envelope` pins
-/// `payload.slot_number` to that block's slot, so a stored envelope's
+/// The counterpart of [`write_blocks_response`]. An envelope carries no slot
+/// of its own for the context epoch, but `verify_execution_payload_envelope`
+/// pins `payload.slot_number` to its block's slot, so a stored envelope's
 /// `slot_number` is the block's slot.
 pub async fn write_execution_payload_envelopes_response<T>(
     io: &mut T,
@@ -372,7 +400,7 @@ where
     for envelope in envelopes {
         let encoded = envelope.to_ssz();
         let slot = envelope.message.payload.slot_number;
-        if encoded.len() > MAX_PAYLOAD_SIZE - 1024 {
+        if !fits_one_chunk(encoded.len()) {
             warn!(
                 slot,
                 size = encoded.len(),
@@ -380,12 +408,47 @@ where
             );
             continue;
         }
-        let digest = compute_fork_digest(
+        write_execution_payload_envelope_chunk(
+            io,
+            label,
             config,
             genesis_validators_root,
-            slot / preset::slots_per_epoch(),
-        );
-        write_success_chunk(io, label, &digest, encoded).await?;
+            slot,
+            encoded,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Write this node's own `ExecutionPayloadEnvelopesByRange` answer, reading
+/// each envelope out of the store just before its chunk goes out.
+///
+/// Same chunks as [`write_execution_payload_envelopes_response`], without the
+/// answer ever being in memory whole: one envelope is held at a time, and the
+/// next is read only once the peer has taken this one. Which envelopes there
+/// are, and where the answer stops, is [`EnvelopesByRange`]'s business. The
+/// rows go out as stored, with no decode and re-encode in between.
+pub async fn write_envelopes_by_range_response<T>(
+    io: &mut T,
+    label: &'static str,
+    config: &Config,
+    genesis_validators_root: Root,
+    answer: &mut EnvelopesByRange,
+) -> io::Result<()>
+where
+    T: AsyncWrite + Unpin + Send,
+{
+    while let Some(envelope) = answer.next_envelope() {
+        write_execution_payload_envelope_chunk(
+            io,
+            label,
+            config,
+            genesis_validators_root,
+            envelope.slot,
+            envelope.ssz,
+        )
+        .await?;
     }
     Ok(())
 }

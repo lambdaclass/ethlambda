@@ -449,11 +449,16 @@ actual_slot = finalized_slot + 1 + relative_index
     mailbox) and the store's head (which gossip imports move and the watermark never sees).
     Fetched blocks reach the actor as `BlockSource::Sync`.
   - Gloas adds `execution_payload_envelopes_by_{range,root}/1`. Server: canonical FULL
-    envelopes only, and the head's envelope only when the head node is FULL. Client: by root
+    envelopes only, and the head's envelope only when the head node is FULL. A by-range
+    answer stops once `ENVELOPES_BY_RANGE_BYTE_BUDGET` (16 MiB of SSZ) has gone out, always
+    carrying the first envelope, and is never in memory whole: the handler plans it and the
+    codec reads each row as it writes that chunk (`EnvelopesByRange`). Client: by root
     on `needs_envelope` (same dedup and retry ladder as block fetches) and on a gossip vote
     for a payload not verified here (at most once a slot per root), by range after a
     gloas span's blocks were handed to the actor, with range sync holding the next batch
-    until the envelope answer is forwarded (the actor keeps unmatched envelopes only briefly)
+    until the envelope answer is forwarded (the actor keeps unmatched envelopes only briefly);
+    an answer that stops short of the span is followed by a request for the slots after its
+    last envelope, the batch still held, for up to `ENVELOPE_FOLLOW_UP_WINDOW` (30 s).
     Their chunks carry four `<context-bytes>` (the block's own epoch's fork digest), which is why
     `BeaconWire` and the codec carry `genesis_validators_root`. See [`docs/beacon_wire.md`](docs/beacon_wire.md)
 

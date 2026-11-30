@@ -769,7 +769,8 @@ the client (`req_resp/envelope_client.rs`) asks. A chunk carries one
 `SignedExecutionPayloadEnvelope` under the fork digest of its block's epoch.
 The envelope has no slot of its own, so the epoch comes from
 `payload.slot_number`, which `verify_execution_payload_envelope` pins to the
-block's slot. A chunk whose digest names no gloas-or-later scheduled fork, or
+block's slot (a by-range answer takes it from the row's key, which is that
+block's slot). A chunk whose digest names no gloas-or-later scheduled fork, or
 not the digest its slot implies, ends the stream.
 
 | Protocol | Served from |
@@ -783,6 +784,28 @@ decode, and a by-range `count` over it is truncated, which the specification's
 A by-range request starting below `Store::anchor_slot` gets
 `RESOURCE_UNAVAILABLE`, and a window before gloas is simply empty.
 
+A by-range answer is also bounded by bytes, under the same sentence of the
+specification. An execution block may be 8 MiB of RLP (EIP-7934), so 128
+envelopes can be over a gigabyte, and the requester has the request-response
+layer's ten seconds for the whole exchange. The answer stops once
+`ENVELOPES_BY_RANGE_BYTE_BUDGET` (16 MiB of SSZ, before compression) has gone
+out. It always carries the first envelope the window has, as the specification
+requires, and overshoots the budget by less than one envelope, so one answer
+sends under 26 MiB. What it sends is a prefix of the window, in slot order.
+
+Nor is the answer ever in memory whole. The handler only plans it
+(`Store::canonical_execution_payload_envelopes`: the canonical blocks of the
+window and the `parent_block_hash` each successor builds on, from one view),
+and the codec reads each envelope row as it writes that chunk
+(`EnvelopesByRange`, `ResponsePayload::ExecutionPayloadEnvelopesByRange`).
+Planning does not touch `Table::ExecutionPayloadEnvelopes` at all, not even to
+ask whether a block has a row: on RocksDB an existence check loads the value it
+finds. A block without an envelope is passed over when its turn comes, for one
+point read that misses. The P2P actor reads no envelope, one envelope is held
+per stream, and a peer that stops reading stops the reads. A row that fails to read ends the answer where it is rather than
+failing the stream, so the peer keeps what it was sent. The by-root answer is
+still collected before it is sent.
+
 The client asks in two situations. By root: the chain actor's
 `FetchRequest.needs_envelope` (a block whose child waits on its payload) starts
 a lookup with the block fetch's dedup, peer choice and retry ladder; a give-up
@@ -792,7 +815,28 @@ to the actor, the same peer is asked for that span's envelopes, and range sync
 holds the next block request until that answer is checked and forwarded (or has
 failed). The pause exists because the actor keeps an envelope whose block has
 not imported only briefly and in small numbers, so a batch's envelopes must
-arrive before the next batch's blocks do. Everything fetched goes through the
+arrive before the next batch's blocks do. An answer that stops before the end
+of the span is a server limiting its response (ours does, at the byte budget
+above), so once it is forwarded the same peer is asked for the slots after its
+last envelope, with range sync still held; that repeats until an answer
+reaches the end of the span or comes back empty. Each request starts past the
+last envelope received, so a span takes at most one request per slot. A tail of
+slots with no payload looks the same from the requester's side and costs one
+request that comes back empty.
+
+The follow-ups stop `ENVELOPE_FOLLOW_UP_WINDOW` (30 s) after the batch's
+envelopes were first asked for. They hold the next batch back, and what counts
+as progress is an envelope in the span before any check of it, so without the
+bound a peer answering one envelope per request, each just inside the request
+timeout, would hold a 128-slot batch for as long as the chain takes to produce
+one. With it the worst a peer can do is about a batch a minute.
+
+A session's last batch is followed up too. That batch exhausts the session, so
+no session is running when its envelopes arrive, and they are the ones nearest
+the head: the request is handed on (`release_envelope_requests_of`) and names
+no session from then. A session ended for cause (`end_range_session`) is not
+followed up, and neither is any span once another session is running. What is
+still missing after all that is asked for by root. Everything fetched goes through the
 same rules as an `execution_payload` gossip message
 (`beacon/envelope_checks.rs`) before the actor sees it; a `Queue` verdict is
 forwarded too.

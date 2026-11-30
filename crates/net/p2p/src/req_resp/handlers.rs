@@ -33,8 +33,9 @@ use ethlambda_types::{block::SignedBlock, primitives::H256};
 
 pub(crate) use super::envelope_client::release_envelope_gate;
 use super::envelope_client::{
-    handle_envelope_fetch_failure, handle_envelopes_by_range_response,
-    handle_envelopes_by_root_response, request_beacon_envelopes_by_range,
+    EnvelopeSpan, handle_envelope_fetch_failure, handle_envelopes_by_range_response,
+    handle_envelopes_by_root_response, release_envelope_requests_of,
+    request_beacon_envelopes_by_range,
 };
 use super::{
     Request, Response, ResponsePayload, envelopes,
@@ -325,8 +326,13 @@ pub async fn handle_req_resp_message(
                                     start_slot,
                                     end_slot,
                                     session,
+                                    follow_ups_until,
                                 }) => {
-                                    let span = (start_slot, end_slot);
+                                    let span = EnvelopeSpan {
+                                        start_slot,
+                                        end_slot,
+                                        follow_ups_until,
+                                    };
                                     handle_envelopes_by_range_response(
                                         server, peer, span, session, envelopes, ctx,
                                     )
@@ -357,6 +363,21 @@ pub async fn handle_req_resp_message(
                                         "Received envelopes response for unknown request_id"
                                     );
                                 }
+                            }
+                        }
+                        // Unreachable by construction: this is the shape of an
+                        // answer this node writes, and the codec reads a
+                        // peer's envelopes as `ExecutionPayloadEnvelopes`. The
+                        // request is retired all the same, for the reason
+                        // `retire_unanswered` gives.
+                        ResponsePayload::ExecutionPayloadEnvelopesByRange(_) => {
+                            error!(
+                                %peer,
+                                ?request_id,
+                                "A stored envelope answer arrived as a response"
+                            );
+                            if let Some(kind) = server.outbound_requests.remove(&request_id) {
+                                retire_unanswered(server, kind, peer, ctx).await;
                             }
                         }
                         ResponsePayload::Blocks(blocks) => {
@@ -543,6 +564,7 @@ pub async fn handle_req_resp_message(
                     start_slot,
                     end_slot,
                     session,
+                    ..
                 }) => {
                     debug!(
                         %peer,
@@ -3545,7 +3567,11 @@ async fn handle_beacon_blocks_by_range_response(
     if let Some(state) = &mut server.range_sync_state {
         state.complete_batch(end_slot);
         if range_session_exhausted(state) {
+            // The session is over, but its last batch's envelopes are still
+            // being asked for, and nothing waits on them any more.
+            let ended = state.id;
             server.range_sync_state = None;
+            release_envelope_requests_of(server, ended);
             return;
         }
     }
@@ -5704,6 +5730,7 @@ pub(crate) mod tests {
             start_slot: 1,
             end_slot: 10,
             session,
+            follow_ups_until: Instant::now(),
         };
         server
             .outbound_requests
