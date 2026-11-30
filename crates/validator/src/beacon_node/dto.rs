@@ -725,11 +725,9 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
 /// empty, with a warning, when the node serves one this client cannot decode
 /// or that breaks [`GasLimitSchedule::check_rules`]: the schedule only names
 /// a default and identifies no chain, so it is no reason to stop using the
-/// node, and an empty schedule has no say when the nodes' schedules are
-/// merged (see `chain_check::merge_schedule`).
+/// node.
 ///
-/// The spec is read every slot from every node, so the warning is given
-/// once per process and later ones are at `debug`.
+/// The warning is given once per process; any later one is at `debug`.
 fn gas_limit_schedule_of(value: &serde_json::Value, gloas_fork_epoch: Epoch) -> GasLimitSchedule {
     static WARNED: AtomicBool = AtomicBool::new(false);
     let Some(field) = value

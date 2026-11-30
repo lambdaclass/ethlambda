@@ -943,6 +943,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     let rpc_sync_status = sync_status.clone();
     let rpc_events = events.clone();
     let rpc_builder_market = builder_market.clone();
+    let rpc_pq_builder_market = pq_builder_market.clone();
     let rpc_fee_recipients = fee_recipients.clone();
     // The payload builds the chain actor starts ahead of their slots, which
     // block production collects.
@@ -993,7 +994,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     p2p: rpc_p2p,
                     payload_attestation_pool: payload_attestation_pool.clone(),
                     builder_market: rpc_builder_market,
-                    pq_builder_market: pq_builder_market.clone(),
+                    pq_builder_market: rpc_pq_builder_market,
                     sync_committee_pool: sync_committee_pool.clone(),
                     fee_recipients: rpc_fee_recipients,
                     prepared_payloads: rpc_prepared_payloads,
@@ -1051,6 +1052,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                 ethlambda_blockchain::PayloadPreparation {
                     fee_recipients,
                     builder_market,
+                    pq_builder_market,
                     always_prepare: always_prepare_payload,
                     prepared_payloads,
                     prepared_pq_attestations,
