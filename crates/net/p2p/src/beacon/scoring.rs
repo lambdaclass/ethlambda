@@ -1354,7 +1354,12 @@ mod tests {
         };
         peer.swarm.dial(node_addr).expect("dial is accepted");
 
-        let control = IdentTopic::new(topic_name([0xAB; 4], BEACON_BLOCK));
+        // The control topic is under the genesis digest: one the subscription
+        // filter lists, as it does every digest of the schedule, and far
+        // outside the window the rollover below opens, so nothing but this
+        // test joins it.
+        let control_digest = schedule.digest_at(0);
+        let control = IdentTopic::new(topic_name(control_digest, BEACON_BLOCK));
         let upcoming = IdentTopic::new(topic_name(schedule.digest_at(BPO), BEACON_BLOCK));
         for topic in [&control, &upcoming] {
             let gossipsub = &mut peer.swarm.behaviour_mut().gossipsub;
@@ -1378,7 +1383,11 @@ mod tests {
         // topic has parameters.
         let settings = ScoreSettings::new(&config, crate::MESH_N);
         let control_params = settings
-            .digest_topic_params([0xAB; 4], DigestRole::Upcoming, ScoreInputs::placeholder())
+            .digest_topic_params(
+                control_digest,
+                DigestRole::Upcoming,
+                ScoreInputs::placeholder(),
+            )
             .into_iter()
             .find(|(topic, _)| topic.hash() == control.hash())
             .expect("the block topic is scored")

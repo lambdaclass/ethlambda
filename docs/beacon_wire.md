@@ -368,6 +368,39 @@ goes through fanout), all under the digest the block's slot falls in. Operations
 posted to the `pool/*` routes are published on their topics the same way, under
 the digest of the wall-clock slot.
 
+### Which subscriptions are kept
+
+Gossipsub records every topic a peer subscribes to until the peer disconnects,
+and a topic is stored under its name. Accepting every subscription would let
+one connected peer grow that record without limit, with ever more topics or
+with names megabytes long, so the node runs a subscription filter
+(`p2p/src/subscription_filter.rs`) with two bounds:
+
+- **An allowlist.** A subscription is kept only for a topic this node could
+  subscribe or publish to: the global kinds, and every data column,
+  attestation and sync committee subnet, under every fork digest the chain's
+  schedule produces (fork and blob-parameter boundaries alike; gloas's four
+  kinds under gloas digests only). It is built once at startup from the whole
+  schedule, so the next digest's topics are listed before peers join them.
+  Every subnet is listed, not only the ones this node joins, because fanout
+  and flood publishing pick their peers from this record: publishing a column
+  or an attestation on a subnet this node has not joined needs to know who is
+  on it. A subscription to anything else (light client updates, another
+  chain's digest, a made-up name) is dropped and costs the peer nothing.
+- **A count limit.** One peer may hold four digests' worth of topics, the
+  most the schedule's own join and leave rules can have open at once
+  (`MAX_HELD_DIGESTS`; two around an ordinary boundary), and one RPC may carry
+  twice that many entries, counted before the allowlist drops any, and never
+  fewer than 500, the largest per-RPC cap the other clients enforce.
+
+A hello over either limit is ignored whole, listed topics included, and a
+hello is never sent again, so the limits are sized from the most an honest
+peer can hold rather than from what is typical: a peer on every subnet of two
+digests uses half of the first and a quarter of the second. The same filter
+gates this node's own `subscribe`, which is why the allowlist is built from
+what the topic code produces (`topics::every_topic`) rather than listed beside
+it. Lean runs the same filter over its three kinds and every committee subnet.
+
 ### Peer scoring
 
 Gossipsub peer scoring is on for this wire only

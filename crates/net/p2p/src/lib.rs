@@ -122,6 +122,7 @@ pub mod lean;
 pub mod metrics;
 mod peer_heads;
 mod req_resp;
+mod subscription_filter;
 pub(crate) mod swarm_adapter;
 
 pub use libp2p::PeerId;
@@ -1019,7 +1020,7 @@ pub(crate) struct Behaviour {
     req_resp: ReqResp,
 }
 
-/// Gossipsub with no cap on how many topics a peer may subscribe to.
+/// Gossipsub with this node's subscription filter in place of the default.
 ///
 /// libp2p-gossipsub 0.50 made `MaxCountSubscriptionFilter` the default, with
 /// upstream limits of 100 topics per peer and per RPC, and a peer over either
@@ -1027,11 +1028,15 @@ pub(crate) struct Behaviour {
 /// custodying every column subscribes to all `DATA_COLUMN_SIDECAR_SUBNET_COUNT`
 /// column subnets alone, and every peer doubles its topic set around a
 /// fork-digest rollover, so that default would leave such peers out of every
-/// mesh. Naming `AllowAllSubscriptionFilter` keeps the behaviour this node had
-/// before the default changed.
+/// mesh.
+///
+/// Accepting everything instead, as this node did before, let one connected
+/// peer grow its stored topic set without limit. [`subscription_filter`] is
+/// the middle: an allowlist of the topics this node could subscribe or publish
+/// to, inside a count limit sized from the most an honest peer holds.
 pub(crate) type Gossipsub = libp2p::gossipsub::Behaviour<
     libp2p::gossipsub::IdentityTransform,
-    libp2p::gossipsub::AllowAllSubscriptionFilter,
+    subscription_filter::SubscriptionFilter,
 >;
 
 /// No connection limits, which is what the lean network has always run with: a
@@ -1334,6 +1339,18 @@ pub(crate) fn gossipsub_config(
 /// between, the transport, the QUIC and TCP listeners and the static bootnode
 /// dialing, is the same on either wire.
 pub fn build_swarm(config: SwarmConfig) -> Result<BuiltSwarm, SwarmBuildError> {
+    let filter = subscription_filter::Allowlist::for_wire(&config.wire).into_filter();
+    build_swarm_with_filter(config, filter)
+}
+
+/// [`build_swarm`] with the subscription filter handed in rather than derived
+/// from the wire, which is the only thing a caller can vary here. A test uses
+/// it to stand up a peer that subscribes to topics this node does not list,
+/// as peers running other clients do.
+fn build_swarm_with_filter(
+    config: SwarmConfig,
+    subscription_filter: subscription_filter::SubscriptionFilter,
+) -> Result<BuiltSwarm, SwarmBuildError> {
     let SwarmConfig {
         node_key,
         bootnodes,
@@ -1367,9 +1384,10 @@ pub fn build_swarm(config: SwarmConfig) -> Result<BuiltSwarm, SwarmBuildError> {
     };
 
     let validate_messages = matches!(wire, WireConfig::Beacon(_));
-    let mut gossipsub = Gossipsub::new(
+    let mut gossipsub = Gossipsub::new_with_subscription_filter(
         MessageAuthenticity::Anonymous,
         gossipsub_config(seen_ttl, validate_messages),
+        subscription_filter,
     )
     .expect("failed to initiate behaviour");
     // Beacon only: the parameters are sized from the beacon chain's topics
@@ -4742,79 +4760,153 @@ mod tests {
         assert!(config.max_control_messages_sent() <= config.max_publish_messages());
     }
 
-    /// Every beacon topic under `fork_digest` for a node on every subnet: the
-    /// global topics, gloas's four, and every column, attestation and sync
-    /// committee subnet.
-    fn every_beacon_topic(fork_digest: [u8; 4]) -> Vec<libp2p::gossipsub::IdentTopic> {
-        use crate::beacon::topics::{
-            GLOAS_TOPIC_KINDS, SUBSCRIBED_TOPIC_KINDS, attestation_topic_name,
-            data_column_topic_name, sync_committee_topic_name, topic_name,
-        };
-        use ethlambda_types::beacon::constants::{
-            DATA_COLUMN_SIDECAR_SUBNET_COUNT, SYNC_COMMITTEE_SUBNET_COUNT,
-        };
+    /// Mainnet's schedule with gloas added after its last blob-parameter
+    /// boundary, so the last two digests are a fulu one and the gloas one: the
+    /// two a peer holds around the gloas boundary.
+    fn subscription_test_config() -> ethlambda_types::beacon::config::Config {
+        use ethlambda_types::beacon::fork::ForkName;
 
-        let attestation_subnets =
-            ethlambda_types::beacon::config::Config::mainnet().attestation_subnet_count;
-        let globals = SUBSCRIBED_TOPIC_KINDS
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let last_boundary = beacon::fork_schedule::ForkSchedule::new(
+            &config,
+            ethlambda_types::beacon::primitives::Root::ZERO,
+        )
+        .entries()
+        .last()
+        .expect("a schedule is never empty")
+        .activation_epoch;
+        config.with_fork_epoch(ForkName::Gloas, last_boundary + 1_000)
+    }
+
+    fn subscription_test_wire() -> WireConfig {
+        let config = subscription_test_config();
+        WireConfig::Beacon(Box::new(crate::beacon::swarm::BeaconWireConfig {
+            fork_digest: [0u8; 4],
+            fork: config.fork_at_epoch(0),
+            genesis_time: config.genesis_time,
+            config,
+            genesis_validators_root: ethlambda_types::beacon::primitives::Root::ZERO,
+            custody_columns: Vec::new(),
+            custody_group_count: ethlambda_types::beacon::constants::CUSTODY_REQUIREMENT,
+            custody_since_slot: 0,
+            attached_validators: Default::default(),
+            attestation_subnets: Vec::new(),
+        }))
+    }
+
+    fn subscription_test_swarm_config(node_key_byte: u8) -> SwarmConfig {
+        SwarmConfig {
+            node_key: vec![node_key_byte; 32],
+            bootnodes: Vec::new(),
+            listening_socket: "127.0.0.1:0".parse().expect("valid socket"),
+            target_peers: crate::discovery::DEFAULT_DISCOVERY_TARGET_PEERS,
+            agent_version: "ethlambda/test",
+            wire: subscription_test_wire(),
+        }
+    }
+
+    /// The filter a node on [`subscription_test_wire`] runs, for its limits.
+    fn subscription_test_filter() -> subscription_filter::SubscriptionFilter {
+        subscription_filter::Allowlist::for_wire(&subscription_test_wire()).into_filter()
+    }
+
+    /// Every topic of the last `count` digests of [`subscription_test_config`]'s
+    /// schedule, one list per digest, oldest first: what a peer on every
+    /// subnet subscribes to under each.
+    fn every_topic_of_the_last_digests(count: usize) -> Vec<Vec<libp2p::gossipsub::IdentTopic>> {
+        let config = subscription_test_config();
+        let schedule = beacon::fork_schedule::ForkSchedule::new(
+            &config,
+            ethlambda_types::beacon::primitives::Root::ZERO,
+        );
+        let entries = schedule.entries();
+        entries[entries.len() - count..]
             .iter()
-            .chain(&GLOAS_TOPIC_KINDS)
-            .map(|kind| topic_name(fork_digest, kind));
-        let columns = (0..DATA_COLUMN_SIDECAR_SUBNET_COUNT)
-            .map(|subnet| data_column_topic_name(fork_digest, subnet));
-        let attestations =
-            (0..attestation_subnets).map(|subnet| attestation_topic_name(fork_digest, subnet));
-        let sync_committees = (0..SYNC_COMMITTEE_SUBNET_COUNT as u64)
-            .map(|subnet| sync_committee_topic_name(fork_digest, subnet));
-        globals
-            .chain(columns)
-            .chain(attestations)
-            .chain(sync_committees)
-            .map(libp2p::gossipsub::IdentTopic::new)
+            .map(|entry| {
+                beacon::topics::every_topic(
+                    entry.fork,
+                    entry.digest,
+                    config.attestation_subnet_count,
+                )
+            })
             .collect()
     }
 
-    /// Connects a fresh peer subscribed to `topics` to a fresh node, both
-    /// beacon swarms, and answers whether the node learns every one of them.
+    /// Topics another client subscribes to under `fork_digest` and this node
+    /// does not list: light client updates, and the kinds of proposals this
+    /// node does not follow.
+    fn foreign_topics(fork_digest: [u8; 4]) -> Vec<libp2p::gossipsub::IdentTopic> {
+        [
+            "light_client_finality_update",
+            "light_client_optimistic_update",
+            "execution_proof",
+            "inclusion_list",
+            "blob_sidecar_0",
+            "blob_sidecar_1",
+        ]
+        .into_iter()
+        .map(|kind| beacon::topics::topic_name(fork_digest, kind))
+        .map(libp2p::gossipsub::IdentTopic::new)
+        .collect()
+    }
+
+    /// Connects a fresh peer subscribed to `hello` to a fresh node, has the
+    /// peer subscribe to `afterwards` once they are connected, and answers
+    /// with the peer's topics as the node recorded them once it has heard
+    /// every topic of `awaited`. `None` if that does not happen in time.
     ///
-    /// The peer subscribes before it dials, so its subscriptions reach the
-    /// node the way a connecting peer's do: all at once, in the one hello RPC
-    /// gossipsub sends a new connection (rust-libp2p since gossipsub 0.50,
-    /// go-libp2p-pubsub always; Teku's jvm-libp2p splits it into RPCs of at
-    /// most 200). That RPC is never resent.
-    async fn node_learns_every_subscription(topics: &[libp2p::gossipsub::IdentTopic]) -> bool {
-        use ethlambda_types::beacon::config::Config;
-        use ethlambda_types::beacon::primitives::Root;
-
-        fn build(node_key_byte: u8) -> BuiltSwarm {
-            let config = Config::mainnet();
-            build_swarm(SwarmConfig {
-                node_key: vec![node_key_byte; 32],
-                bootnodes: Vec::new(),
-                listening_socket: "127.0.0.1:0".parse().expect("valid socket"),
-                target_peers: crate::discovery::DEFAULT_DISCOVERY_TARGET_PEERS,
-                agent_version: "ethlambda/test",
-                wire: WireConfig::Beacon(Box::new(crate::beacon::swarm::BeaconWireConfig {
-                    fork_digest: [0u8; 4],
-                    fork: config.fork_at_epoch(0),
-                    config: config.clone(),
-                    genesis_time: config.genesis_time,
-                    genesis_validators_root: Root::ZERO,
-                    custody_columns: Vec::new(),
-                    custody_group_count: ethlambda_types::beacon::constants::CUSTODY_REQUIREMENT,
-                    custody_since_slot: 0,
-                    attached_validators: Default::default(),
-                    attestation_subnets: Vec::new(),
-                })),
-            })
-            .expect("beacon swarm builds")
-        }
-
-        let mut node = build(1);
-        let mut peer = build(2);
+    /// The peer subscribes to `hello` before it dials, so those subscriptions
+    /// reach the node the way a connecting peer's do: all at once, in the one
+    /// hello RPC gossipsub sends a new connection (rust-libp2p since gossipsub
+    /// 0.50, go-libp2p-pubsub always; Teku's jvm-libp2p splits it into RPCs of
+    /// at most 200). That RPC is never resent. `afterwards` travels in a later
+    /// RPC on the same stream, so a node that has heard it has already dealt
+    /// with the hello, whatever it did with it.
+    ///
+    /// The node runs the filter [`build_swarm`] gives it. The peer accepts
+    /// exactly the topics it is told to subscribe to, with no limit on their
+    /// number, so it can stand in for a peer running another client.
+    async fn recorded_subscriptions(
+        hello: &[libp2p::gossipsub::IdentTopic],
+        afterwards: &[libp2p::gossipsub::IdentTopic],
+        awaited: &[libp2p::gossipsub::IdentTopic],
+    ) -> Option<HashSet<libp2p::gossipsub::TopicHash>> {
+        let mut node =
+            build_swarm(subscription_test_swarm_config(1)).expect("the node's swarm builds");
+        let accepts_what_it_is_told = libp2p::gossipsub::MaxCountSubscriptionFilter {
+            filter: libp2p::gossipsub::WhitelistSubscriptionFilter(
+                hello
+                    .iter()
+                    .chain(afterwards)
+                    .map(|topic| topic.hash())
+                    // The topics the swarm joins by itself as it is built.
+                    .chain(
+                        beacon::topics::every_topic(
+                            subscription_test_config().fork_at_epoch(0),
+                            [0u8; 4],
+                            0,
+                        )
+                        .iter()
+                        .map(|topic| topic.hash()),
+                    )
+                    .collect(),
+            ),
+            max_subscribed_topics: usize::MAX,
+            max_subscriptions_per_request: usize::MAX,
+        };
+        let mut peer =
+            build_swarm_with_filter(subscription_test_swarm_config(2), accepts_what_it_is_told)
+                .expect("the peer's swarm builds");
         let peer_id = peer.local_peer_id;
-        for topic in topics {
-            let gossipsub = &mut peer.swarm.behaviour_mut().gossipsub;
+        // Leave the topics the swarm joined as it was built, so the hello
+        // carries `hello` and nothing else. Nothing is connected yet, so
+        // leaving them sends nothing.
+        let gossipsub = &mut peer.swarm.behaviour_mut().gossipsub;
+        let joined_at_build: Vec<_> = gossipsub.topics().cloned().collect();
+        for topic in joined_at_build {
+            gossipsub.unsubscribe(&libp2p::gossipsub::IdentTopic::new(topic.into_string()));
+        }
+        for topic in hello {
             gossipsub.subscribe(topic).expect("peer subscribes");
         }
 
@@ -4827,16 +4919,26 @@ mod tests {
         };
         peer.swarm.dial(node_addr).expect("dial is accepted");
 
-        let hears_all = |gossipsub: &Gossipsub| {
-            gossipsub.all_peers().any(|(id, subscribed)| {
-                *id == peer_id
-                    && topics
-                        .iter()
-                        .all(|topic| subscribed.contains(&&topic.hash()))
-            })
+        let recorded = |gossipsub: &Gossipsub| -> Option<HashSet<libp2p::gossipsub::TopicHash>> {
+            let (_, topics) = gossipsub.all_peers().find(|(id, _)| **id == peer_id)?;
+            Some(topics.into_iter().cloned().collect())
         };
         let heard = async {
-            while !hears_all(&node.swarm.behaviour().gossipsub) {
+            let mut sent_afterwards = false;
+            loop {
+                let connected = peer.swarm.is_connected(&node.local_peer_id);
+                if connected && !sent_afterwards {
+                    for topic in afterwards {
+                        let gossipsub = &mut peer.swarm.behaviour_mut().gossipsub;
+                        gossipsub.subscribe(topic).expect("peer subscribes");
+                    }
+                    sent_afterwards = true;
+                }
+                if let Some(topics) = recorded(&node.swarm.behaviour().gossipsub)
+                    && awaited.iter().all(|topic| topics.contains(&topic.hash()))
+                {
+                    return topics;
+                }
                 tokio::select! {
                     _ = node.swarm.select_next_some() => {}
                     _ = peer.swarm.select_next_some() => {}
@@ -4845,7 +4947,7 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(10), heard)
             .await
-            .is_ok()
+            .ok()
     }
 
     /// A peer on every subnet sends a hello of well over 16 KiB once it holds
@@ -4858,24 +4960,132 @@ mod tests {
     ///
     /// One digest's topics fit under that default, which is the control: a
     /// failure on two digests is the size and nothing else.
+    ///
+    /// The subscription filter must not refuse that hello either, and a peer
+    /// running another client adds topics this node does not list to it. With
+    /// those, every listed topic is still heard and none of the others is
+    /// kept.
     #[tokio::test]
     async fn a_peer_on_every_subnet_of_two_digests_is_heard_subscribing() {
-        let one_digest = every_beacon_topic([0xAA; 4]);
+        let digests = every_topic_of_the_last_digests(2);
+        let one_digest = digests[1].clone();
         assert!(
-            node_learns_every_subscription(&one_digest).await,
+            recorded_subscriptions(&one_digest, &[], &one_digest)
+                .await
+                .is_some(),
             "a peer on every subnet of one digest is heard"
         );
 
-        let mut two_digests = one_digest;
-        two_digests.extend(every_beacon_topic([0xBB; 4]));
+        let two_digests: Vec<_> = digests.concat();
         let topic_bytes: usize = two_digests
             .iter()
             .map(|topic| topic.hash().as_str().len())
             .sum();
         assert!(topic_bytes > 16 * 1024, "the names alone pass 16 KiB");
         assert!(
-            node_learns_every_subscription(&two_digests).await,
+            recorded_subscriptions(&two_digests, &[], &two_digests)
+                .await
+                .is_some(),
             "a peer on every subnet of two digests is heard"
+        );
+
+        let foreign: Vec<_> = digests
+            .iter()
+            .flat_map(|topics| {
+                let digest = beacon::topics::topic_digest(topics[0].hash().as_str())
+                    .expect("a beacon topic names its digest");
+                foreign_topics(digest)
+            })
+            .collect();
+        let mut hello = two_digests.clone();
+        hello.extend(foreign.iter().cloned());
+        let recorded = recorded_subscriptions(&hello, &[], &two_digests)
+            .await
+            .expect("the listed topics of a hello that carries others too are heard");
+        let listed: HashSet<_> = two_digests.iter().map(|topic| topic.hash()).collect();
+        assert_eq!(recorded, listed, "only the listed topics are kept");
+    }
+
+    /// A subscription to a topic outside the allowlist is dropped before it is
+    /// stored, which is what keeps a peer from growing this node's memory with
+    /// topics of its own invention, however long their names. The listed topic
+    /// in the same hello is the control: it is kept, so the hello was read.
+    #[tokio::test]
+    async fn a_subscription_to_an_unlisted_topic_is_not_stored() {
+        use ethlambda_types::beacon::constants::DATA_COLUMN_SIDECAR_SUBNET_COUNT;
+
+        let digests = every_topic_of_the_last_digests(1);
+        let listed = digests[0][0].clone();
+        let digest = beacon::topics::topic_digest(listed.hash().as_str())
+            .expect("a beacon topic names its digest");
+
+        let unlisted = [
+            // A kind this node has no use for.
+            beacon::topics::topic_name(digest, "light_client_finality_update"),
+            // A digest the schedule never produces.
+            beacon::topics::topic_name([0xde, 0xad, 0xbe, 0xef], "beacon_block"),
+            // The first subnet past a family.
+            beacon::topics::data_column_topic_name(digest, DATA_COLUMN_SIDECAR_SUBNET_COUNT),
+            // A name far longer than any real topic's.
+            beacon::topics::topic_name(digest, &"x".repeat(64 * 1024)),
+            // Not shaped like a topic at all.
+            "anything".to_owned(),
+        ]
+        .map(libp2p::gossipsub::IdentTopic::new);
+
+        let mut hello = unlisted.to_vec();
+        hello.push(listed.clone());
+        let recorded = recorded_subscriptions(&hello, &[], std::slice::from_ref(&listed))
+            .await
+            .expect("the listed topic is heard");
+        assert_eq!(recorded, HashSet::from([listed.hash()]));
+    }
+
+    /// Past either count limit gossipsub ignores the whole RPC, listed topics
+    /// included. That is the bound on a peer that sends more than an honest
+    /// one could, and the reason the limits have to clear every honest hello.
+    ///
+    /// Each case sends one hello over a limit and then, in a later RPC, one
+    /// listed topic. Hearing that one shows the hello was dealt with, and that
+    /// a peer whose hello was refused is not cut off from then on.
+    #[tokio::test]
+    async fn a_hello_over_a_count_limit_is_ignored_whole() {
+        let filter = subscription_test_filter();
+        let listed: Vec<_> =
+            every_topic_of_the_last_digests(beacon::fork_schedule::MAX_HELD_DIGESTS + 1).concat();
+        let (later, listed) = listed.split_first().expect("several topics");
+        let later = std::slice::from_ref(later);
+        let only_later = HashSet::from([later[0].hash()]);
+
+        // More listed topics than one peer may hold.
+        assert!(listed.len() > filter.max_subscribed_topics);
+        let too_many_held = &listed[..filter.max_subscribed_topics + 1];
+        assert!(too_many_held.len() <= filter.max_subscriptions_per_request);
+        let recorded = recorded_subscriptions(too_many_held, later, later)
+            .await
+            .expect("the later topic is heard");
+        assert_eq!(recorded, only_later, "more topics than a peer may hold");
+
+        // More entries than one RPC may carry, nearly all of them unlisted, so
+        // the peer would hold a single topic had the RPC been read.
+        let mut too_many_entries: Vec<_> = (0..filter.max_subscriptions_per_request)
+            .map(|n| libp2p::gossipsub::IdentTopic::new(format!("unlisted_{n}")))
+            .collect();
+        too_many_entries.push(listed[0].clone());
+        let recorded = recorded_subscriptions(&too_many_entries, later, later)
+            .await
+            .expect("the later topic is heard");
+        assert_eq!(recorded, only_later, "more entries than an RPC may carry");
+
+        // The control: one fewer of each is within the limits and is read.
+        let within = &listed[..filter.max_subscribed_topics - 1];
+        let recorded = recorded_subscriptions(within, later, later)
+            .await
+            .expect("the later topic is heard");
+        assert_eq!(
+            recorded.len(),
+            within.len() + 1,
+            "a hello within the limits"
         );
     }
 
