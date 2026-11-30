@@ -1043,8 +1043,12 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   `--builder-min-bid`. `--gas-limit` sets the target gas limit the preferences
   carry, which the node's own gloas payload is built toward; without it, the
   one the beacon node's `GAS_LIMIT_SCHEDULE` names for the proposal's epoch,
-  else 60M (read once at startup off `/eth/v1/config/spec` and handed to
-  `ProposerSettings`; an unusable schedule is ignored with a warning).
+  else 60M (`gas_limit_schedule`: every node's `/eth/v1/config/spec` is read
+  at startup and again every epoch, the first non-empty schedule in
+  `--beacon-nodes` order is handed to `ProposerSettings`, one held is kept
+  while no node serves one, and a missing one is warned about while gloas is
+  scheduled and `--gas-limit` unset; an unusable schedule reads as empty, with
+  a warning).
   It keeps EIP-3076 minimal-watermark slashing protection in
   `--validators-dir/slashing_protection.json` (`crate::slashing_protection`),
   durable before every block (blinded ones included) and attestation signature;

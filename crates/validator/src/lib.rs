@@ -32,6 +32,7 @@ pub mod doppelganger;
 pub mod duties;
 pub mod error;
 pub mod exit;
+mod gas_limit_schedule;
 pub mod head_monitor;
 pub mod http_api;
 pub(crate) mod in_flight;
@@ -315,7 +316,16 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     let spec = beacon_node.spec().await?;
     require_unread_preset()?;
     adopt_preset(&spec)?;
-    settings.set_gas_limit_schedule(spec.gas_limit_schedule.clone());
+    // The gas limit schedule is asked of every node, not only the one that
+    // answered above: the first that serves one names the default gas limit,
+    // and a background task asks again every epoch (see `gas_limit_schedule`).
+    let gloas_scheduled =
+        spec.gloas_fork_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
+    let mut schedule_follower = gas_limit_schedule::ScheduleFollower::new(
+        settings.clone(),
+        gloas_scheduled && config.gas_limit.is_none(),
+    );
+    schedule_follower.apply(gas_limit_schedule::read(beacon_node.nodes()).await);
     info!(
         preset = spec.preset_base.as_str(),
         genesis_time = genesis.genesis_time,
@@ -324,7 +334,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         aggregate_due_bps = spec.aggregate_due_bps,
         validators = store.read().await.len(),
         gas_limit = ?config.gas_limit,
-        gas_limit_schedule = %proposer_settings::gas_limit_schedule_text(&spec.gas_limit_schedule),
+        gas_limit_schedule = %proposer_settings::gas_limit_schedule_text(schedule_follower.held()),
         "Validator client starting"
     );
 
@@ -603,6 +613,14 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     // slow duty never delays it and a slow liveness query never delays a
     // duty. Its handle is kept: the duties race it below, and it is aborted
     // once the client stops.
+    // The gas limit schedule, read off every node once an epoch on its own
+    // task, so a node that hangs never delays a duty. Aborted once the client
+    // stops, like the doppelganger check.
+    let schedule_task = tokio::spawn(gas_limit_schedule::run(
+        beacon_node.clone(),
+        clock.clone(),
+        schedule_follower,
+    ));
     let mut check = doppelganger.as_ref().map(|doppelganger| {
         tokio::spawn(doppelganger::run(
             doppelganger.clone(),
@@ -908,6 +926,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     if let Some(check) = check {
         check.abort();
     }
+    schedule_task.abort();
     stopped
 }
 

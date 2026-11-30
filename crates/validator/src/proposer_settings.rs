@@ -260,9 +260,9 @@ impl ProposerSettings {
     /// `--gas-limit` from `schedule` (the network's `GAS_LIMIT_SCHEDULE`), at
     /// the epoch each reader names.
     ///
-    /// Set once, when the beacon node's `/eth/v1/config/spec` is in, which is
-    /// after these settings are built and before anything that signs reads
-    /// them. It leaves [`Self::generation`] alone: that counts override
+    /// Set by [`crate::gas_limit_schedule`]: at startup, after these settings
+    /// are built and before anything that signs reads them, and again whenever
+    /// its once-an-epoch read of every node finds another schedule. It leaves [`Self::generation`] alone: that counts override
     /// writes, and the full registration send each epoch compares every gas
     /// limit it signs anyway.
     pub fn set_gas_limit_schedule(&self, schedule: GasLimitSchedule) {

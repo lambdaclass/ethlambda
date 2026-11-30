@@ -50,9 +50,10 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
         Self { nodes }
     }
 
-    /// The nodes, in order, for a test outside this module that drives a
+    /// The nodes, in `--beacon-nodes` order: for a caller that must hear
+    /// every node rather than the first that answers (the gas limit schedule,
+    /// see [`crate::gas_limit_schedule`]), and for a test that drives a
     /// service through the fallback and then inspects each mock.
-    #[cfg(test)]
     pub(crate) fn nodes(&self) -> &[B] {
         &self.nodes
     }
