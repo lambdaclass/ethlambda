@@ -55,7 +55,7 @@ use super::protocols::{self, MAX_REQUEST_BLOCKS_DENEB};
 use super::size_bounds;
 use crate::req_resp::codec::write_success_chunk;
 use crate::req_resp::encoding::{ChunkLimits, MAX_PAYLOAD_SIZE, invalid, read_chunked_response};
-use crate::req_resp::envelopes::EnvelopesByRange;
+use crate::req_resp::envelopes::EnvelopeAnswer;
 use crate::req_resp::messages::BlocksByRangeRequest;
 
 /// This chain's wire body for a slot window. Every field is shared, since this
@@ -421,23 +421,24 @@ where
     Ok(())
 }
 
-/// Write this node's own `ExecutionPayloadEnvelopesByRange` answer, reading
-/// each envelope out of the store just before its chunk goes out.
+/// Write one of this node's own envelope answers (by range or by root),
+/// reading each envelope out of the store just before its chunk goes out.
 ///
 /// Same chunks as [`write_execution_payload_envelopes_response`], without the
 /// answer ever being in memory whole: one envelope is held at a time, and the
 /// next is read only once the peer has taken this one. Which envelopes there
-/// are, and where the answer stops, is [`EnvelopesByRange`]'s business. The
+/// are, and where the answer stops, is [`EnvelopeAnswer`]'s business. The
 /// rows go out as stored, with no decode and re-encode in between.
-pub async fn write_envelopes_by_range_response<T>(
+pub async fn write_stored_envelopes_response<T, I>(
     io: &mut T,
     label: &'static str,
     config: &Config,
     genesis_validators_root: Root,
-    answer: &mut EnvelopesByRange,
+    answer: &mut EnvelopeAnswer<I>,
 ) -> io::Result<()>
 where
     T: AsyncWrite + Unpin + Send,
+    I: Iterator<Item = Result<ethlambda_storage::StoredEnvelope, ethlambda_storage::Error>> + Send,
 {
     while let Some(envelope) = answer.next_envelope() {
         write_execution_payload_envelope_chunk(

@@ -775,7 +775,7 @@ not the digest its slot implies, ends the stream.
 
 | Protocol | Served from |
 | --- | --- |
-| `execution_payload_envelopes_by_root/1` | a point lookup per root in `Table::ExecutionPayloadEnvelopes`; unknown roots are left out, answers follow the order asked |
+| `execution_payload_envelopes_by_root/1` | a point lookup per root in `Table::ExecutionPayloadEnvelopes`; unknown roots are left out, a repeated root is answered once, answers follow the order asked |
 | `execution_payload_envelopes_by_range/1` | the canonical blocks of the window (`BlockRoots`), each envelope kept only when the next canonical block builds on its payload; the head's own envelope only when the head node is FULL (`Store::head_payload_status`, which pairs the status with the head root it describes, so a stale status reads as unknown and the envelope is withheld) |
 
 Both are bounded by `MAX_REQUEST_PAYLOADS`: a by-root list over it fails to
@@ -803,8 +803,18 @@ ask whether a block has a row: on RocksDB an existence check loads the value it
 finds. A block without an envelope is passed over when its turn comes, for one
 point read that misses. The P2P actor reads no envelope, one envelope is held
 per stream, and a peer that stops reading stops the reads. A row that fails to read ends the answer where it is rather than
-failing the stream, so the peer keeps what it was sent. The by-root answer is
-still collected before it is sent.
+failing the stream, so the peer keeps what it was sent.
+
+The by-root answer works the same way (`EnvelopesByRoot`,
+`Store::execution_payload_envelopes_of`): the handler resolves each root to its
+block's slot and the codec reads each row as it writes it, under
+`ENVELOPES_BY_ROOT_BYTE_BUDGET`, which is the range's 16 MiB. A request may
+name `MAX_REQUEST_PAYLOADS` roots, so by count alone its answer is as large as
+a range's. The specification's "Clients MUST respond with at least one payload
+envelope, if they have it" is kept by stopping only once the budget is spent.
+A root named more than once is answered once, at its first place: one stored
+envelope must not be able to fill a whole answer. This node's own by-root
+requests name a single root, so they are never cut short.
 
 The client asks in two situations. By root: the chain actor's
 `FetchRequest.needs_envelope` (a block whose child waits on its payload) starts

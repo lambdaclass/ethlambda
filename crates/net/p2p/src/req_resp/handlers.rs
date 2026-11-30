@@ -365,12 +365,13 @@ pub async fn handle_req_resp_message(
                                 }
                             }
                         }
-                        // Unreachable by construction: this is the shape of an
-                        // answer this node writes, and the codec reads a
+                        // Unreachable by construction: these are the shapes of
+                        // the answers this node writes, and the codec reads a
                         // peer's envelopes as `ExecutionPayloadEnvelopes`. The
                         // request is retired all the same, for the reason
                         // `retire_unanswered` gives.
-                        ResponsePayload::ExecutionPayloadEnvelopesByRange(_) => {
+                        ResponsePayload::ExecutionPayloadEnvelopesByRange(_)
+                        | ResponsePayload::ExecutionPayloadEnvelopesByRoot(_) => {
                             error!(
                                 %peer,
                                 ?request_id,

@@ -449,10 +449,12 @@ actual_slot = finalized_slot + 1 + relative_index
     mailbox) and the store's head (which gossip imports move and the watermark never sees).
     Fetched blocks reach the actor as `BlockSource::Sync`.
   - Gloas adds `execution_payload_envelopes_by_{range,root}/1`. Server: canonical FULL
-    envelopes only, and the head's envelope only when the head node is FULL. A by-range
-    answer stops once `ENVELOPES_BY_RANGE_BYTE_BUDGET` (16 MiB of SSZ) has gone out, always
-    carrying the first envelope, and is never in memory whole: the handler plans it and the
-    codec reads each row as it writes that chunk (`EnvelopesByRange`). Client: by root
+    envelopes only, and the head's envelope only when the head node is FULL. Either answer
+    stops once its byte budget (`ENVELOPES_BY_RANGE_BYTE_BUDGET`, 16 MiB of SSZ, and
+    `ENVELOPES_BY_ROOT_BYTE_BUDGET`, the same) has gone out, always carrying the first
+    envelope, and is never in memory whole: the handler plans it and the codec reads each
+    row as it writes that chunk (`EnvelopeAnswer`). A by-root request's repeated root is
+    answered once. Client: by root
     on `needs_envelope` (same dedup and retry ladder as block fetches) and on a gossip vote
     for a payload not verified here (at most once a slot per root), by range after a
     gloas span's blocks were handed to the actor, with range sync holding the next batch
