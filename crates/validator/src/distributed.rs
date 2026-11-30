@@ -126,6 +126,27 @@ struct Partials {
     by_duty: HashMap<(BlsPubkey, Slot), BlsSignature>,
 }
 
+impl Partials {
+    /// Bring the proofs held to `generation`, the schedule an exchange read,
+    /// and answer whether that exchange may send them again.
+    ///
+    /// They are forgotten when the schedule has moved on since they were
+    /// signed, and the generation only ever moves forward. An exchange reads
+    /// the schedule and then waits for the store, so one that read it before
+    /// a swap can get here after one that read it since. Following it back
+    /// would wipe the newer exchange's proofs and leave what that exchange
+    /// then keeps labelled with the old schedule. The late one reuses
+    /// nothing instead, and its answer is dropped all the same (see
+    /// [`Distributed::exchange_attester`]).
+    fn reusable_at(&mut self, generation: u64) -> bool {
+        if self.generation < generation {
+            self.by_duty.clear();
+            self.generation = generation;
+        }
+        self.generation == generation
+    }
+}
+
 /// How one seat of [`Distributed::exchange_sync`] came out.
 enum Seat {
     /// Nothing was asked: the duty names a key this client no longer
@@ -491,15 +512,12 @@ impl<B: BeaconNodeApi + 'static> Distributed<B> {
         let reused: Vec<Option<BlsSignature>> = {
             let held = store.read().await;
             let mut partials = self.partials();
-            if partials.generation != generation {
-                partials.by_duty.clear();
-                partials.generation = generation;
-            }
+            let reusable = partials.reusable_at(generation);
             keyed
                 .iter()
                 .map(|(duty, pubkey)| {
                     let partial = partials.by_duty.get(&(*pubkey, duty.slot)).copied()?;
-                    held.contains(pubkey).then_some(partial)
+                    (reusable && held.contains(pubkey)).then_some(partial)
                 })
                 .collect()
         };
@@ -1452,6 +1470,29 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_ne!(requests[0][0].selection_proof, kept, "signed anew");
         assert_partials_are_the_shares_own(&node, &pubkey, &context);
+    }
+
+    /// The kept partial proofs follow the schedule forward only. An exchange
+    /// that read it before a swap and arrives after one that read it since
+    /// neither wipes that one's proofs nor sends them as its own.
+    #[test]
+    fn the_kept_partial_proofs_never_follow_the_schedule_back() {
+        let mut partials = Partials::default();
+        let duty = (BlsPubkey([1; 48]), EPOCH_START);
+        assert!(partials.reusable_at(0));
+        partials.by_duty.insert(duty, BlsSignature([9; 96]));
+        assert!(partials.reusable_at(0), "the same schedule keeps them");
+        assert_eq!(partials.by_duty.len(), 1);
+
+        // A swap: the exchange that reads the new schedule forgets them.
+        assert!(partials.reusable_at(1));
+        assert!(partials.by_duty.is_empty());
+        partials.by_duty.insert(duty, BlsSignature([8; 96]));
+
+        // One that read the schedule before the swap, arriving late.
+        assert!(!partials.reusable_at(0));
+        assert_eq!(partials.generation, 1);
+        assert_eq!(partials.by_duty.get(&duty), Some(&BlsSignature([8; 96])));
     }
 
     /// A partial proof kept for a key the keymanager has since deleted is
