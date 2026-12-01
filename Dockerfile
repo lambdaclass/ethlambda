@@ -73,10 +73,12 @@ ARG GIT_COMMIT=unknown
 ARG GIT_BRANCH=unknown
 ARG VERSION=dev
 
-# A CA store. ethlambda's own HTTP clients use rustls with built-in roots, but
-# the `include-ethrex` build also compiles reqwest's native-tls backend in
-# (ethrex keeps reqwest's default features), and embedded ethrex's clients read
-# the system store. Without one, every HTTPS request they make fails (#944).
+# A CA store. ethlambda's own HTTP clients use rustls and trust it next to the
+# roots compiled into the binary, so they work without one, and a private CA
+# added to it (or named by `SSL_CERT_FILE`) is trusted. The `include-ethrex`
+# build also compiles reqwest's native-tls backend in (ethrex keeps reqwest's
+# default features), and embedded ethrex's clients read the system store alone:
+# without one, every HTTPS request they make fails (#944).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
