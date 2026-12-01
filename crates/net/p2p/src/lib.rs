@@ -1033,7 +1033,7 @@ pub(crate) struct Behaviour {
 /// Accepting everything instead, as this node did before, let one connected
 /// peer grow its stored topic set without limit. [`subscription_filter`] is
 /// the middle: an allowlist of the topics this node could subscribe or publish
-/// to, inside a count limit sized from the most an honest peer holds.
+/// to, which bounds what one peer holds, inside a limit on one RPC's entries.
 pub(crate) type Gossipsub = libp2p::gossipsub::Behaviour<
     libp2p::gossipsub::IdentityTransform,
     subscription_filter::SubscriptionFilter,
@@ -5041,52 +5041,60 @@ mod tests {
         assert_eq!(recorded, HashSet::from([listed.hash()]));
     }
 
-    /// Past either count limit gossipsub ignores the whole RPC, listed topics
-    /// included. That is the bound on a peer that sends more than an honest
-    /// one could, and the reason the limits have to clear every honest hello.
-    ///
-    /// Each case sends one hello over a limit and then, in a later RPC, one
-    /// listed topic. Hearing that one shows the hello was dealt with, and that
-    /// a peer whose hello was refused is not cut off from then on.
+    /// A peer that joins a digest while it still holds every topic of four
+    /// others is heard joining. Four is the most this node's own join and
+    /// leave rules ever hold at once (a boundary at every epoch), and both a
+    /// join counted before the leaves that follow it and another client that
+    /// holds digests longer than this node go past it. A refused join is never
+    /// resent, so a per-peer limit sized from this node's own window would
+    /// leave such a peer out of the new digest for good.
     #[tokio::test]
-    async fn a_hello_over_a_count_limit_is_ignored_whole() {
-        let filter = subscription_test_filter();
-        let listed: Vec<_> =
-            every_topic_of_the_last_digests(beacon::fork_schedule::MAX_HELD_DIGESTS + 1).concat();
-        let (later, listed) = listed.split_first().expect("several topics");
-        let later = std::slice::from_ref(later);
-        let only_later = HashSet::from([later[0].hash()]);
+    async fn a_peer_joining_a_digest_while_holding_four_others_is_heard() {
+        let digests = every_topic_of_the_last_digests(5);
+        let (joined, held) = digests.split_last().expect("five digests");
+        let held = held.concat();
+        let every: Vec<_> = held.iter().chain(joined).cloned().collect();
 
-        // More listed topics than one peer may hold.
-        assert!(listed.len() > filter.max_subscribed_topics);
-        let too_many_held = &listed[..filter.max_subscribed_topics + 1];
-        assert!(too_many_held.len() <= filter.max_subscriptions_per_request);
-        let recorded = recorded_subscriptions(too_many_held, later, later)
+        let recorded = recorded_subscriptions(&held, joined, &every)
             .await
-            .expect("the later topic is heard");
-        assert_eq!(recorded, only_later, "more topics than a peer may hold");
+            .expect("every topic of the fifth digest is heard");
+        assert_eq!(recorded.len(), every.len());
+    }
 
-        // More entries than one RPC may carry, nearly all of them unlisted, so
-        // the peer would hold a single topic had the RPC been read.
-        let mut too_many_entries: Vec<_> = (0..filter.max_subscriptions_per_request)
+    /// Past the per-RPC limit gossipsub ignores the whole RPC, listed topics
+    /// included. That is the bound on a peer that sends more than an honest
+    /// one could, and the reason the limit has to clear every honest hello.
+    ///
+    /// Each case sends a hello of one listed topic padded with unlisted ones,
+    /// then, in a later RPC, another listed topic. Hearing that one shows the
+    /// hello was dealt with, and that a peer whose hello was refused is not
+    /// cut off from then on.
+    #[tokio::test]
+    async fn a_hello_over_the_per_rpc_limit_is_ignored_whole() {
+        let filter = subscription_test_filter();
+        let listed = every_topic_of_the_last_digests(1).concat();
+        let later = &listed[..1];
+        let in_hello = listed[1].clone();
+
+        // Exactly at the limit: read, so the listed topic in it is kept.
+        let mut hello: Vec<_> = (1..filter.max_subscriptions_per_request)
             .map(|n| libp2p::gossipsub::IdentTopic::new(format!("unlisted_{n}")))
             .collect();
-        too_many_entries.push(listed[0].clone());
-        let recorded = recorded_subscriptions(&too_many_entries, later, later)
+        hello.push(in_hello.clone());
+        assert_eq!(hello.len(), filter.max_subscriptions_per_request);
+        let recorded = recorded_subscriptions(&hello, later, later)
             .await
             .expect("the later topic is heard");
-        assert_eq!(recorded, only_later, "more entries than an RPC may carry");
+        let both = HashSet::from([in_hello.hash(), later[0].hash()]);
+        assert_eq!(recorded, both, "a hello at the limit");
 
-        // The control: one fewer of each is within the limits and is read.
-        let within = &listed[..filter.max_subscribed_topics - 1];
-        let recorded = recorded_subscriptions(within, later, later)
+        // One entry more, unlisted: the whole hello is ignored.
+        hello.push(libp2p::gossipsub::IdentTopic::new("unlisted_0"));
+        let recorded = recorded_subscriptions(&hello, later, later)
             .await
             .expect("the later topic is heard");
-        assert_eq!(
-            recorded.len(),
-            within.len() + 1,
-            "a hello within the limits"
-        );
+        let only_later = HashSet::from([later[0].hash()]);
+        assert_eq!(recorded, only_later, "a hello one entry over the limit");
     }
 
     /// How many times [`concurrent_beacon_requests_on_different_protocols_never_cross`]

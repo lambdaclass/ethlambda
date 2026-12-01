@@ -35,16 +35,6 @@ pub const SUBSCRIBE_LEAD_EPOCHS: Epoch = 1;
 /// left.
 pub const UNSUBSCRIBE_LAG_EPOCHS: Epoch = 2;
 
-/// The most digests [`ForkSchedule::held_at`] can answer with.
-///
-/// A digest is held from [`SUBSCRIBE_LEAD_EPOCHS`] before it activates until
-/// [`UNSUBSCRIBE_LAG_EPOCHS`] after the next one does, so with a boundary at
-/// every epoch, the closest a schedule can pack them, the held set at epoch
-/// `e` is the digests activating from `e - UNSUBSCRIBE_LAG_EPOCHS` through
-/// `e + SUBSCRIBE_LEAD_EPOCHS`. On a real network boundaries are months apart
-/// and the count is one, or two inside a window.
-pub const MAX_HELD_DIGESTS: usize = (SUBSCRIBE_LEAD_EPOCHS + UNSUBSCRIBE_LAG_EPOCHS + 1) as usize;
-
 /// One digest and the epoch it becomes current.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScheduledDigest {
@@ -465,27 +455,5 @@ mod tests {
         let schedule = ForkSchedule::new(&config, gvr());
         // Three digests are live at once around 2_001; none is dropped early.
         assert_eq!(schedule.held_at(2_001).len(), 3);
-    }
-
-    /// A boundary at every epoch is the densest a schedule gets, and it is
-    /// what [`MAX_HELD_DIGESTS`] is derived from: the bound is reached and
-    /// never passed.
-    #[test]
-    fn a_boundary_at_every_epoch_holds_the_most_digests_there_can_be() {
-        let mut config = fulu_then_gloas();
-        let entries: Vec<BlobScheduleEntry> = (2_000..2_010)
-            .map(|epoch| BlobScheduleEntry {
-                epoch,
-                max_blobs_per_block: 15,
-            })
-            .collect();
-        config.blob_schedule = SszList::try_from(entries).expect("within capacity");
-        let schedule = ForkSchedule::new(&config, gvr());
-
-        let most = (1_990..2_020)
-            .map(|epoch| schedule.held_at(epoch).len())
-            .max()
-            .expect("a non-empty range");
-        assert_eq!(most, MAX_HELD_DIGESTS);
     }
 }

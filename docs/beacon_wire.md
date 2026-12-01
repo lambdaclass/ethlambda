@@ -387,19 +387,27 @@ with names megabytes long, so the node runs a subscription filter
   or an attestation on a subnet this node has not joined needs to know who is
   on it. A subscription to anything else (light client updates, another
   chain's digest, a made-up name) is dropped and costs the peer nothing.
-- **A count limit.** One peer may hold four digests' worth of topics, the
-  most the schedule's own join and leave rules can have open at once
-  (`MAX_HELD_DIGESTS`; two around an ordinary boundary), and one RPC may carry
-  twice that many entries, counted before the allowlist drops any, and never
-  fewer than 500, the largest per-RPC cap the other clients enforce.
+- **A count limit.** One RPC may carry twice as many entries as the allowlist
+  holds, counted before the allowlist drops any, and never fewer than 500, the
+  largest per-RPC cap the other clients enforce.
 
-A hello over either limit is ignored whole, listed topics included, and a
-hello is never sent again, so the limits are sized from the most an honest
-peer can hold rather than from what is typical: a peer on every subnet of two
-digests uses half of the first and a quarter of the second. The same filter
-gates this node's own `subscribe`, which is why the allowlist is built from
-what the topic code produces (`topics::every_topic`) rather than listed beside
-it. Lean runs the same filter over its three kinds and every committee subnet.
+The allowlist is also the bound on what one peer holds: at most every listed
+topic, about ten digests' worth on mainnet's schedule. No lower per-peer limit
+is set, because none is safe. A subscription refused for a count is never sent
+again, and how many digests a peer holds at once depends on its own client's
+join and leave timing, with each join counted before the leaves that follow it
+in later RPCs. A limit sized from this node's own window (four digests, on a
+schedule with a boundary at every epoch) would leave a peer that joins a fifth
+out of that digest's meshes and fanout until it reconnected.
+
+A hello over the per-RPC limit is ignored whole, listed topics included, and a
+hello is never sent again, so that limit is sized from the most an honest peer
+can send rather than from what is typical. The same filter gates this node's
+own `subscribe`, which is why the allowlist is built from what the topic code
+produces (`topics::every_topic`) rather than listed beside it. Lean runs the
+same filter over its three kinds and every attestation subnet a validator can
+publish on: below the committee count and below `VALIDATOR_REGISTRY_LIMIT`,
+since no validator id reaches it, plus the subnets the node was told to join.
 
 ### Peer scoring
 
