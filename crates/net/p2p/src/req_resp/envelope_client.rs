@@ -140,9 +140,11 @@ pub(crate) struct EnvelopeSpan {
 /// A server may end its answer anywhere after the first envelope: the
 /// specification's "Clients MAY limit the number of payload envelopes in the
 /// response", which this node's own server uses to stop at a byte budget
-/// ([`super::envelopes::ENVELOPES_BY_RANGE_BYTE_BUDGET`]). The answer is a
-/// prefix of the window either way ("MUST be sent in consecutive order"), so
-/// what it left out starts right after its last envelope.
+/// ([`super::envelopes::ENVELOPES_BY_RANGE_BYTE_BUDGET`]). A server following
+/// the specification sends a prefix of the window ("MUST be sent in
+/// consecutive order"), so what it left out starts right after its last
+/// envelope. That is the only part asked for again; see [`unanswered_tail`]
+/// for an answer that is not a prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UnansweredEnvelopes {
     pub(crate) peer: PeerId,
@@ -157,9 +159,41 @@ pub(crate) struct UnansweredEnvelopes {
 /// Whether the answer stopped at a limit or the remaining slots simply hold no
 /// payload cannot be told apart from here, so both are asked about; the second
 /// costs one request that comes back empty.
+///
+/// Only the tail, whatever the answer left out before its last envelope
+/// ([`unlinked_neighbours`] sees some of that; an answer missing the window's
+/// first envelopes looks like any other). The peer was asked for those slots
+/// and sent the envelopes on both sides of them, so it does not hold what is
+/// missing or will not send it, and asking it again would only keep range
+/// sync's next batch waiting. A peer set on withholding can answer empty just
+/// as well. What it left out comes from other peers, by root: the chain actor
+/// asks as soon as the child of a block missing its payload is held, and every
+/// slot after that.
 fn unanswered_tail(envelopes: &[SignedExecutionPayloadEnvelope], end_slot: u64) -> Option<u64> {
     let last_slot = envelopes.last()?.message.payload.slot_number;
     (last_slot < end_slot).then(|| last_slot + 1)
+}
+
+/// The first two neighbouring envelopes of a range answer, in slot order, of
+/// which the later does not build on the earlier: the slots of both.
+///
+/// What a server answers with is the canonical chain's payloads, and each of
+/// those builds on the one before it however many slots without a payload lie
+/// between: its `parent_hash` is the earlier one's `block_hash`. Two
+/// neighbours that do not link therefore have a payload missing between them,
+/// or one of them is not the canonical chain's, which the envelope checks
+/// decide. Either way the answer is not the prefix of the window the
+/// specification asks for.
+///
+/// Nothing is asked for again on the strength of this ([`unanswered_tail`]
+/// says why); it is what tells a batch that fell back to by-root lookups from
+/// one whose slots simply held no payload.
+fn unlinked_neighbours(envelopes: &[SignedExecutionPayloadEnvelope]) -> Option<(u64, u64)> {
+    envelopes.windows(2).find_map(|pair| {
+        let (earlier, later) = (&pair[0].message.payload, &pair[1].message.payload);
+        (later.parent_hash != earlier.block_hash)
+            .then_some((earlier.slot_number, later.slot_number))
+    })
 }
 
 /// Whether the rest of a span may be asked for on behalf of `session`, the
@@ -571,7 +605,10 @@ fn retain_envelopes_in_range(
 /// its last envelope ([`resume_range_after_envelopes`]), and range sync stays
 /// held meanwhile. An empty answer, or one that reaches the end, releases
 /// range sync; the envelopes still missing then are asked for by root, since
-/// the chain actor re-asks every slot for each parent still missing one.
+/// the chain actor re-asks every slot for each parent still missing one. That
+/// includes whatever the answer left out before its last envelope, which is
+/// noticed where it shows ([`unlinked_neighbours`]) and not asked of this peer
+/// again.
 pub(super) async fn handle_envelopes_by_range_response(
     server: &mut P2PServer,
     peer: PeerId,
@@ -597,6 +634,17 @@ pub(super) async fn handle_envelopes_by_range_response(
     let (envelopes, dropped) = retain_envelopes_in_range(envelopes, start_slot, end_slot);
     if dropped > 0 {
         debug!(%peer, start_slot, end_slot, dropped, "Dropping out-of-range envelopes");
+    }
+    if let Some((earlier_slot, later_slot)) = unlinked_neighbours(&envelopes) {
+        debug!(
+            %peer,
+            start_slot,
+            end_slot,
+            earlier_slot,
+            later_slot,
+            "ExecutionPayloadEnvelopesByRange answer is not a run of payloads built on one \
+             another; what it left out is asked for by root"
+        );
     }
     let rest = unanswered_tail(&envelopes, end_slot).map(|start_slot| UnansweredEnvelopes {
         peer,
@@ -693,12 +741,43 @@ mod tests {
         };
 
         assert_eq!(unanswered_tail(&answer(&[10, 11, 12]), 20), Some(13));
-        // The slots it skipped on the way are slots without a payload, not
-        // slots left out: only the tail is asked about.
+        // Only the tail is asked about. The slots between two envelopes held
+        // no payload, or held one this peer did not send, and it is not asked
+        // for those again either way.
         assert_eq!(unanswered_tail(&answer(&[10, 15]), 20), Some(16));
         assert_eq!(unanswered_tail(&answer(&[19]), 20), Some(20));
         assert_eq!(unanswered_tail(&answer(&[10, 20]), 20), None);
         assert_eq!(unanswered_tail(&[], 20), None);
+    }
+
+    /// A range answer that leaves a payload out between two it carries is told
+    /// apart from one whose slots in between held none: every payload builds
+    /// on the one before it, so the envelopes on either side do not link.
+    #[test]
+    fn a_range_answer_missing_a_payload_between_two_it_carries_is_noticed() {
+        let root = H256::repeat_byte(1);
+        let hash = |slot: u64| H256::repeat_byte(slot as u8);
+        // The canonical payloads of slots 10, 15 and 20, each built on the one
+        // before; the slots between hold none.
+        let payload = |slot: u64, built_on: u64| {
+            let mut envelope =
+                crate::beacon::encoding::test_support::envelope(root, slot, hash(slot));
+            envelope.message.payload.parent_hash = hash(built_on);
+            envelope
+        };
+        let (first, second, third) = (payload(10, 9), payload(15, 10), payload(20, 15));
+
+        let whole = [first.clone(), second.clone(), third.clone()];
+        assert_eq!(unlinked_neighbours(&whole), None);
+        assert_eq!(unlinked_neighbours(&whole[..1]), None);
+        assert_eq!(unlinked_neighbours(&[]), None);
+
+        // Slot 15's payload left out: slot 20's does not build on slot 10's.
+        let holed = [first, third];
+        assert_eq!(unlinked_neighbours(&holed), Some((10, 20)));
+        // The answer reached the end of the span, so the peer that left the
+        // payload out is not asked again: it comes by root.
+        assert_eq!(unanswered_tail(&holed, 20), None);
     }
 
     /// A beacon server on a chain that is gloas from genesis, with one
