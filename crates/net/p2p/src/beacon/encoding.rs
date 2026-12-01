@@ -55,7 +55,7 @@ use super::protocols::{self, MAX_REQUEST_BLOCKS_DENEB};
 use super::size_bounds;
 use crate::req_resp::codec::write_success_chunk;
 use crate::req_resp::encoding::{ChunkLimits, MAX_PAYLOAD_SIZE, invalid, read_chunked_response};
-use crate::req_resp::envelopes::EnvelopeAnswer;
+use crate::req_resp::envelopes::{ENVELOPE_RESPONSE_BYTE_BUDGET, EnvelopeAnswer};
 use crate::req_resp::messages::BlocksByRangeRequest;
 
 /// This chain's wire body for a slot window. Every field is shared, since this
@@ -209,6 +209,7 @@ where
         // The deneb ceiling rather than the phase0 one, because it bounds what
         // *this* node asks for and nothing else opens one of these streams.
         max_chunks: MAX_REQUEST_BLOCKS_DENEB as usize,
+        max_bytes: None,
     };
     read_chunked_response(io, protocol_label, limits, |context, payload| {
         let block = decode::decode_block(config, payload)
@@ -305,6 +306,7 @@ where
         // The widest a single request can legitimately ask for, on either
         // column protocol; see `protocols::max_request_data_column_sidecars`.
         max_chunks: protocols::max_request_data_column_sidecars() as usize,
+        max_bytes: None,
     };
     let schedule = ForkSchedule::new(config, genesis_validators_root);
     let gloas_bound = size_bounds::max_data_column_sidecar_size(config);
@@ -470,6 +472,12 @@ fn carries_envelopes(fork: ForkName) -> bool {
 /// refused too ([`carries_envelopes`]).
 /// The context is then checked against the digest the payload's own
 /// `slot_number` implies.
+///
+/// Reading stops once [`ENVELOPE_RESPONSE_BYTE_BUDGET`] of envelopes has been
+/// read: a peer may send `MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE`,
+/// over a gigabyte held until the stream ends, whatever was asked for. What
+/// was read is returned as the answer, and the rest of the peer's is left
+/// unread.
 pub async fn decode_execution_payload_envelopes_response<T>(
     io: &mut T,
     protocol_label: &str,
@@ -479,9 +487,32 @@ pub async fn decode_execution_payload_envelopes_response<T>(
 where
     T: AsyncRead + Unpin + Send,
 {
+    decode_execution_payload_envelopes_response_within(
+        io,
+        protocol_label,
+        config,
+        genesis_validators_root,
+        ENVELOPE_RESPONSE_BYTE_BUDGET,
+    )
+    .await
+}
+
+/// [`decode_execution_payload_envelopes_response`] under a byte budget of the
+/// caller's choosing.
+pub(crate) async fn decode_execution_payload_envelopes_response_within<T>(
+    io: &mut T,
+    protocol_label: &str,
+    config: &Config,
+    genesis_validators_root: Root,
+    budget: usize,
+) -> io::Result<Vec<SignedExecutionPayloadEnvelope>>
+where
+    T: AsyncRead + Unpin + Send,
+{
     let limits = ChunkLimits {
         has_context: true,
         max_chunks: protocols::MAX_REQUEST_PAYLOADS as usize,
+        max_bytes: Some(budget),
     };
     let schedule = ForkSchedule::new(config, genesis_validators_root);
     read_chunked_response(io, protocol_label, limits, |context, payload| {

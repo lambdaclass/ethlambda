@@ -829,6 +829,15 @@ envelope must not be able to fill a whole answer. This node's own by-root
 requests name a single root, so they are never cut short. A by-root row goes
 out as stored, without the decode a by-range row gets.
 
+Reading an answer is bounded the same way. A peer may send
+`MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE` to either protocol,
+whatever was asked, and the reader holds every decoded envelope until the
+stream ends. So it stops reading once `ENVELOPE_RESPONSE_BYTE_BUDGET` (the same
+16 MiB) of envelopes has come in, keeping the one that crosses the budget, and
+returns what it read: under 26 MiB an answer. An answer cut there reads as a
+short one, and a by-range requester asks again for the slots after its last
+envelope, as it does when the server stopped at its own budget.
+
 The client asks in two situations. By root: the chain actor's
 `FetchRequest.needs_envelope` (a block whose child waits on its payload) starts
 a lookup with the block fetch's dedup, peer choice and retry ladder; a give-up

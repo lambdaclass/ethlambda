@@ -50,6 +50,23 @@ const _: () = assert!(ENVELOPES_BY_RANGE_BYTE_BUDGET > MAX_PAYLOAD_SIZE);
 /// they have it", which stopping only after the budget is spent gives.
 pub(crate) const ENVELOPES_BY_ROOT_BYTE_BUDGET: usize = ENVELOPES_BY_RANGE_BYTE_BUDGET;
 
+/// How many bytes of envelopes this node reads out of one answer, to either
+/// envelope protocol, before it stops reading.
+///
+/// The serving budgets bound what this node sends; nothing bounds what a peer
+/// sends back but `MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE`, which
+/// is over a gigabyte decoded and held until the stream ends, whatever the
+/// request asked for. The reader stops at the same 16 MiB the servers do, by
+/// the same rule: the envelope that crosses the budget is kept, so the first
+/// always is and one answer holds under 26 MiB. An answer from a node with
+/// this serving budget is therefore read whole.
+///
+/// A longer answer is cut, not refused, and reads as a short one. By range,
+/// the requester asks again for the slots after the last envelope it read
+/// ([`ENVELOPE_FOLLOW_UP_WINDOW`](super::envelope_client::ENVELOPE_FOLLOW_UP_WINDOW)).
+/// By root this node names one root a request, so one envelope answers it.
+pub(crate) const ENVELOPE_RESPONSE_BYTE_BUDGET: usize = ENVELOPES_BY_RANGE_BYTE_BUDGET;
+
 /// An envelope answer that is still in the store, sent under a byte budget.
 ///
 /// The handler decides which envelopes answer the request; the codec then
@@ -829,6 +846,58 @@ mod tests {
                 } => assert_eq!(read, expected),
                 other => panic!("read as {other}"),
             }
+        }
+    }
+
+    /// The requester's side of the budget: an answer longer than it is read
+    /// up to the envelope that crosses it, and the rest is left on the wire,
+    /// so what a peer chooses to send does not decide what this node holds.
+    #[tokio::test]
+    async fn an_envelope_answer_is_read_up_to_the_readers_byte_budget() {
+        let base = Config::mainnet();
+        let config = Config {
+            gloas_fork_epoch: base.fulu_fork_epoch + 64,
+            ..base
+        };
+        let genesis_validators_root = H256::repeat_byte(0x4b);
+        let first_slot = config.gloas_fork_epoch * preset::slots_per_epoch();
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_store_with(backend, config.clone(), first_slot);
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, first_slot + 1, 4);
+        let size = envelopes[0].to_ssz().len();
+        let protocol = StreamProtocol::new(EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1);
+        // The peer sends all four, whatever this node would have sent.
+        let answer = envelopes_by_range(&store, first_slot + 1, 4).expect("answered");
+        let response = Response::success(ResponsePayload::ExecutionPayloadEnvelopesByRange(answer));
+        let mut wire = Cursor::new(Vec::new());
+        Codec::beacon(BeaconContext {
+            config: config.clone(),
+            genesis_validators_root,
+        })
+        .write_response(&protocol, &mut wire, response)
+        .await
+        .expect("writes");
+        let wire = wire.into_inner();
+
+        for (budget, read_count) in [
+            (usize::MAX, 4),
+            (2 * size + 1, 3),
+            (2 * size, 2),
+            (2 * size - 1, 2),
+            // The first envelope is read under any budget.
+            (1, 1),
+            (0, 1),
+        ] {
+            let read = crate::beacon::encoding::decode_execution_payload_envelopes_response_within(
+                &mut Cursor::new(wire.clone()),
+                "envelopes",
+                &config,
+                genesis_validators_root,
+                budget,
+            )
+            .await
+            .expect("reads");
+            assert_eq!(read, envelopes[..read_count], "budget {budget}");
         }
     }
 
