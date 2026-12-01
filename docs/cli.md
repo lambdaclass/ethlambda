@@ -173,9 +173,9 @@ already holds: `MetaData`'s `custody_group_count` rises (under a new sequence
 number) as far as the startup count's sampling size, which at the default is
 the 8 groups one attached validator requires. A requirement past that is
 recorded and logged as a warning, and the next start custodies and advertises
-it. The ENR's `cgc` keeps its startup value until a restart, the same
-limitation as the fork digest's `eth2` entry (ethrex's `DiscoveryServer`
-cannot replace the record it serves).
+it. The ENR's `cgc` keeps its startup value until a restart: the fork digest's
+`eth2` entry is republished at each boundary, but nothing writes `cgc` into the
+served record yet.
 
 With neither execution flag, what happens depends on the build. A build with
 the `include-ethrex` feature starts its embedded ethrex and validates payloads

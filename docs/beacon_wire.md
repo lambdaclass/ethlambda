@@ -1124,9 +1124,10 @@ Known gaps:
   at startup, so a requirement past the startup sampling size takes a restart.
   Advertising and custodying therefore never disagree: the runtime raise stays
   inside the held set.
-- **The ENR's `cgc` keeps its startup value until a restart.** ethrex's
-  `DiscoveryServer` cannot replace the record it serves, the same gap as the
-  `eth2` entry at a fork boundary. A runtime raise reaches `MetaData` only,
+- **The ENR's `cgc` keeps its startup value until a restart.** Nothing writes
+  it into the served record yet: `discovery::LocalEnrWriter` moves the `eth2`
+  entry at a fork boundary and could move `cgc` the same way. A runtime raise
+  reaches `MetaData` only,
   which understates nothing a peer relies on: a peer reading only the record
   asks this node for fewer columns than it holds.
 - **No backfill.** After a start that grew the set, `earliest_available_slot`

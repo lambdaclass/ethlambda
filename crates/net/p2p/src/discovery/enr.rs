@@ -160,9 +160,9 @@ pub(crate) struct LocalEnrParams {
     /// higher). This node's actual custody only ever meets or exceeds it
     /// (`sampling_size` never samples fewer groups than that), so advertising
     /// it never overstates what this node stores and serves. Fixed for the
-    /// process: ethrex's discovery server cannot replace the record, so a
-    /// runtime raise reaches `MetaData` only. `None` on lean, which has no
-    /// data-availability domain.
+    /// process: nothing writes it into the served record after startup
+    /// (`LocalEnrWriter` could, as it does `eth2`), so a runtime raise reaches
+    /// `MetaData` only. `None` on lean, which has no data-availability domain.
     pub(crate) custody_group_count: Option<u64>,
 }
 

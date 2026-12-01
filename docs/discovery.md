@@ -120,18 +120,22 @@ only at a strictly higher `seq`, so a restart that began again from a constant
 would serve a record behind the one peers cached from the previous run (which
 IP voting and every boundary bumped), and they would keep the cached copy, stale
 `eth2`, address and all. The same goes for an upgrade that changes which entries
-the record carries. Nothing is persisted, so the clock is the floor: the
-previous run would have had to edit its record more than once per millisecond of
-uptime to pass it. A clock stepped back past the previous run's last edit is the
-one case it does not cover.
+the record carries. The clock clears the previous run in every ordinary case:
+that run would have had to edit its record more than once per millisecond of
+uptime to pass it. The node also keeps the record it last served (the
+`local_enr` row of its data directory, written whenever the record's `seq`
+moves) and signs the next one above that record's `seq`, so a clock that reads
+earlier than it did then does not put the new record behind.
 
-That has a cost on a node started without `--discovery.advertise-ip`. Its first
-record carries the bind address (`0.0.0.0`) until IP voting finds the external
-one, and being newer it now replaces the voted record peers held from the
-previous run. A peer that takes it cannot dial this node from it until voting
-has settled again and the next record is out. A constant `seq` hid that by
-leaving the previous run's record in place, along with everything stale in it.
-Naming the address with the flag removes the window.
+The kept record is also where a node started without `--discovery.advertise-ip`
+gets its first address from. Such a node does not know its address until IP
+voting finds it, and a first record at the bind address (`0.0.0.0`), being
+newer, would replace the voted record peers held from the previous run with one
+they cannot dial. So the new record starts from the address the last one
+carried. If the address has changed since, voting replaces it as it would at
+runtime. A first start has no record to take one from and starts at the bind
+address, and so does a start under another node key, or one whose discovery
+socket is bound on the other address family.
 
 ## Which peers get dialed
 
