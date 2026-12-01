@@ -125,6 +125,14 @@ previous run would have had to edit its record more than once per millisecond of
 uptime to pass it. A clock stepped back past the previous run's last edit is the
 one case it does not cover.
 
+That has a cost on a node started without `--discovery.advertise-ip`. Its first
+record carries the bind address (`0.0.0.0`) until IP voting finds the external
+one, and being newer it now replaces the voted record peers held from the
+previous run. A peer that takes it cannot dial this node from it until voting
+has settled again and the next record is out. A constant `seq` hid that by
+leaving the previous run's record in place, along with everything stale in it.
+Naming the address with the flag removes the window.
+
 ## Which peers get dialed
 
 A discovered peer is admitted only if:
