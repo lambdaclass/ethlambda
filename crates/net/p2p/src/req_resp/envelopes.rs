@@ -360,13 +360,27 @@ mod tests {
         beacon_store_on(Arc::new(InMemoryBackend::new()), 0)
     }
 
-    /// A store on `backend` whose anchor block, of root zero, is at
-    /// `anchor_slot`.
+    /// Mainnet's configuration with gloas starting at `epoch`. Mainnet itself
+    /// schedules no gloas, and nothing is served from before the fork.
+    fn gloas_config_from(epoch: u64) -> Config {
+        Config {
+            gloas_fork_epoch: epoch,
+            ..Config::mainnet()
+        }
+    }
+
+    /// A store on `backend`, on a chain that is gloas from genesis, whose
+    /// anchor block, of root zero, is at `anchor_slot`.
     fn beacon_store_on(backend: Arc<InMemoryBackend>, anchor_slot: u64) -> Store {
+        beacon_store_with(backend, gloas_config_from(0), anchor_slot)
+    }
+
+    /// [`beacon_store_on`] under a configuration of the caller's choosing.
+    fn beacon_store_with(backend: Arc<InMemoryBackend>, config: Config, anchor_slot: u64) -> Store {
         let mut store = Store::init_beacon(
             backend,
             0,
-            Config::mainnet(),
+            config,
             H256::ZERO,
             Checkpoint::default(),
             anchor_slot,
@@ -575,14 +589,32 @@ mod tests {
 
     #[test]
     fn by_range_answers_empty_for_a_pre_gloas_window_that_has_blocks() {
-        let mut store = beacon_store();
+        // Gloas from epoch 1: slots 1 and 2 are before the fork.
+        let first_gloas = preset::slots_per_epoch();
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_store_with(backend, gloas_config_from(1), 0);
         let root_1 = extend_chain(&mut store, pre_gloas_block(1, H256::ZERO));
         let root_2 = extend_chain(&mut store, pre_gloas_block(2, root_1));
-        let root_3 = extend_chain(&mut store, gloas_block(3, root_2, hash(0)));
-        let envelope = reveal(&mut store, 3, root_3, hash(3));
+        let root_3 = extend_chain(&mut store, gloas_block(first_gloas, root_2, hash(0)));
+        let envelope = reveal(&mut store, first_gloas, root_3, hash(3));
 
         assert!(served(&store, 1, 2).is_empty());
-        assert_eq!(served(&store, 1, 3), vec![envelope]);
+        assert!(served(&store, 1, first_gloas - 1).is_empty());
+        assert_eq!(served(&store, 1, first_gloas), vec![envelope]);
+    }
+
+    /// A chain that never schedules gloas (mainnet today) answers every
+    /// window empty, whatever its store holds.
+    #[test]
+    fn by_range_answers_empty_where_gloas_is_not_scheduled() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_store_with(backend, Config::mainnet(), 0);
+        let root_1 = extend_chain(&mut store, pre_gloas_block(1, H256::ZERO));
+        extend_chain(&mut store, pre_gloas_block(2, root_1));
+
+        assert!(served(&store, 0, MAX_REQUEST_PAYLOADS).is_empty());
+        let answer = envelopes_by_range(&store, 0, MAX_REQUEST_PAYLOADS).expect("answered");
+        assert_eq!(answer.remaining(), 0);
     }
 
     #[test]
@@ -761,7 +793,8 @@ mod tests {
             ..base
         };
         let first_slot = config.gloas_fork_epoch * preset::slots_per_epoch();
-        let mut store = beacon_store_on(Arc::new(InMemoryBackend::new()), first_slot);
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_store_with(backend, config.clone(), first_slot);
         let envelopes = extend_with_full_slots(&mut store, H256::ZERO, first_slot + 1, 4);
         let size = envelopes[0].to_ssz().len();
         let protocol = StreamProtocol::new(EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1);

@@ -11,7 +11,9 @@
 //!
 //! The two gloas execution payload envelope protocols are registered for the
 //! same reason the column ones are: the server side answers out of
-//! `Table::ExecutionPayloadEnvelopes`. Nothing requests them yet.
+//! `Table::ExecutionPayloadEnvelopes`. The client side asks for them too: by
+//! range after a gloas span's blocks arrive, by root for a block held for its
+//! parent's payload.
 //!
 //! Only version 2 of the two block protocols is registered. Version 1 is
 //! deprecated by the spec, which lets a client answer it with an empty list,

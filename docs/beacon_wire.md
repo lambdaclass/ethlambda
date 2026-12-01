@@ -802,10 +802,20 @@ Planning does not touch `Table::ExecutionPayloadEnvelopes` at all, not even to
 ask whether a block has a row: on RocksDB an existence check loads the value it
 finds. A block without an envelope is passed over when its turn comes, for one
 point read that misses. The P2P actor reads no envelope, one envelope is held
-per stream, and a peer that stops reading stops the reads. A row that fails to read ends the answer where it is rather than
-failing the stream, so the peer keeps what it was sent.
+per stream, and a peer that stops reading stops the reads. A row that fails to
+read or to decode, the head's included, ends the answer where it is rather than
+failing the stream, so the peer keeps what it was sent: every row is decoded
+before it goes out, since a requester that cannot decode one chunk drops the
+whole answer.
 
-The by-root answer works the same way (`EnvelopesByRoot`,
+The plan starts at the gloas fork's first slot, whatever the request names.
+Planning a block decodes the block after it for its bid, and before gloas that
+block carries a whole execution payload, so a window down there would have the
+P2P actor decode megabytes a slot to answer nothing, outside the byte budget.
+A window that ends before gloas, and any window on a chain that does not
+schedule gloas, reads nothing.
+
+The by-root answer is read the same way (`EnvelopesByRoot`,
 `Store::execution_payload_envelopes_of`): the handler resolves each root to its
 block's slot and the codec reads each row as it writes it, under
 `ENVELOPES_BY_ROOT_BYTE_BUDGET`, which is the range's 16 MiB. A request may
@@ -814,7 +824,8 @@ a range's. The specification's "Clients MUST respond with at least one payload
 envelope, if they have it" is kept by stopping only once the budget is spent.
 A root named more than once is answered once, at its first place: one stored
 envelope must not be able to fill a whole answer. This node's own by-root
-requests name a single root, so they are never cut short.
+requests name a single root, so they are never cut short. A by-root row goes
+out as stored, without the decode a by-range row gets.
 
 The client asks in two situations. By root: the chain actor's
 `FetchRequest.needs_envelope` (a block whose child waits on its payload) starts

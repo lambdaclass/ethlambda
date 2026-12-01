@@ -453,8 +453,10 @@ actual_slot = finalized_slot + 1 + relative_index
     stops once its byte budget (`ENVELOPES_BY_RANGE_BYTE_BUDGET`, 16 MiB of SSZ, and
     `ENVELOPES_BY_ROOT_BYTE_BUDGET`, the same) has gone out, always carrying the first
     envelope, and is never in memory whole: the handler plans it and the codec reads each
-    row as it writes that chunk (`EnvelopeAnswer`). A by-root request's repeated root is
-    answered once. Client: by root
+    row as it writes that chunk (`EnvelopeAnswer`). A by-range row is decoded before it
+    goes out, and the range plan starts at gloas's first slot: planning decodes each next
+    block for its bid, and a pre-gloas block carries its whole payload. A by-root request's
+    repeated root is answered once. Client: by root
     on `needs_envelope` (same dedup and retry ladder as block fetches) and on a gossip vote
     for a payload not verified here (at most once a slot per root), by range after a
     gloas span's blocks were handed to the actor, with range sync holding the next batch
