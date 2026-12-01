@@ -836,6 +836,19 @@ last envelope received, so a span takes at most one request per slot. A tail of
 slots with no payload looks the same from the requester's side and costs one
 request that comes back empty.
 
+Only the tail is asked for again. An answer can also leave an envelope out
+before its last one, which a server following the specification does not do
+("MUST be sent in consecutive order"). Some of that shows: every canonical
+payload builds on the one before it, so two neighbouring envelopes whose
+`parent_hash` and `block_hash` do not link have one missing between them
+(`unlinked_neighbours`, logged at `debug`). An answer that skips the window's
+first envelopes looks like any other. Neither is asked of the same peer again:
+it was asked for those slots and sent what lies on both sides of them, so it
+does not hold the envelope or will not send it, and another request would only
+keep the next batch waiting. A peer set on withholding can answer empty just as
+well. What is left out comes by root from other peers, as soon as the chain
+actor holds the child of a block missing its payload.
+
 The follow-ups stop `ENVELOPE_FOLLOW_UP_WINDOW` (30 s) after the batch's
 envelopes were first asked for. They hold the next batch back, and what counts
 as progress is an envelope in the span before any check of it, so without the

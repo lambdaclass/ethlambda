@@ -298,7 +298,9 @@ pub enum ResponsePayload {
     /// protocols: which one produced the answer is known from the outbound
     /// request id, and the chunk framing is the same either way.
     DataColumnSidecars(Vec<DataColumnSidecar>),
-    /// The envelopes answering either gloas envelope protocol.
+    /// The envelopes of an answer read off the wire, from either gloas
+    /// envelope protocol, and this node's own answer to
+    /// `ExecutionPayloadEnvelopesByRoot`.
     ExecutionPayloadEnvelopes(Vec<SignedExecutionPayloadEnvelope>),
     /// This node's own answer to `ExecutionPayloadEnvelopesByRange`, still in
     /// the store: the codec reads each envelope as it writes it, and stops at
