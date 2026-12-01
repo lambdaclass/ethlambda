@@ -1942,9 +1942,7 @@ impl ColumnReport {
         };
         verdicts
             .iter()
-            .filter(|(column, verdict)| {
-                *verdict == ColumnVerdict::Delivered && self.request.columns.contains(column)
-            })
+            .filter(|(column, verdict)| verdict.is_here() && self.request.columns.contains(column))
             .map(|(column, _)| *column)
             .collect()
     }
@@ -1968,9 +1966,7 @@ impl ColumnReport {
         let ColumnReply::Answered(verdicts) = &self.reply else {
             return false;
         };
-        verdicts
-            .iter()
-            .any(|(_, verdict)| *verdict == ColumnVerdict::Rejected)
+        verdicts.iter().any(|(_, verdict)| verdict.is_rejected())
     }
 }
 
@@ -2947,9 +2943,11 @@ async fn handle_data_column_sidecars_by_root_request(
 /// code the specification names for exactly that peer, and the honest answer
 /// for a node that started custodying at a checkpoint rather than at genesis.
 ///
-/// The floor is where this directory's chain begins rather than the lowest
-/// slot a sidecar was actually written at, so it matches the
-/// `earliest_available_slot` this node advertises in `Status`. The two differ
+/// The floor is where this directory's chain begins, or the later slot from
+/// which a custody set grown at startup is complete, rather than the lowest
+/// slot a sidecar was actually written at: the same
+/// `earliest_available_slot` this node advertises in `Status`
+/// ([`beacon_handler::earliest_available_slot`]). The two differ
 /// only in the window between the anchor and the first column this node
 /// custodied, where a request is answered with an empty list rather than
 /// refused; a node that range-synced has already backfilled columns alongside
@@ -2975,7 +2973,10 @@ async fn handle_data_column_sidecars_by_range_request(
         return;
     }
 
-    let earliest = server.store.anchor_slot();
+    let earliest = match server.wire.beacon() {
+        Some(wire) => beacon_handler::earliest_available_slot(&server.store, wire),
+        None => server.store.anchor_slot(),
+    };
     if request.start_slot < earliest {
         debug!(
             %peer,
@@ -3596,6 +3597,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::ConnectionDirection;
     use ethlambda_network_api::sync::SyncThresholds;
+    use ethlambda_state_transition::beacon::gossip::{
+        IgnoreReason as GossipIgnoreReason, Outcome as GossipOutcome,
+        RejectReason as GossipRejectReason,
+    };
     use ethlambda_storage::{ForkCheckpoints, backend::InMemoryBackend};
     use ethlambda_types::beacon::containers::gloas;
     use ethlambda_types::constants::DEFAULT_MILLISECONDS_PER_SLOT;
@@ -3680,6 +3685,7 @@ pub(crate) mod tests {
             peer_custody: HashMap::new(),
             pending_root_requests: HashMap::new(),
             pending_envelope_requests: HashMap::new(),
+            payload_vote_fetches: Default::default(),
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
             range_sync_state: None,
@@ -3705,6 +3711,7 @@ pub(crate) mod tests {
             seen_block_columns: ethlambda_state_transition::beacon::gossip::SeenBlockColumns::new(
                 crate::SEEN_COLUMNS_CAPACITY,
             ),
+            deferred_columns: Default::default(),
             seen_envelopes: ethlambda_state_transition::beacon::gossip::SeenEnvelopes::new(
                 crate::SEEN_ENVELOPES_CAPACITY,
             ),
@@ -3731,6 +3738,9 @@ pub(crate) mod tests {
             attestation_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::ATTESTATION_VALIDATION_PERMITS,
             )),
+            recheck_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::RECHECK_PERMITS,
+            )),
             seen_sync_messages:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncCommitteeMessages::new(
                     crate::SEEN_SYNC_MESSAGES_CAPACITY,
@@ -3751,6 +3761,7 @@ pub(crate) mod tests {
             sync_committee_pool: Default::default(),
             gossip_events: None,
             aggregator_subnets: HashMap::new(),
+            parked_votes: Default::default(),
             peer_scoring: None,
         }
     }
@@ -4201,7 +4212,10 @@ pub(crate) mod tests {
         );
 
         // An invalid sidecar still writes its sender off for this root.
-        late.reply = ColumnReply::Answered(vec![(1, ColumnVerdict::Rejected)]);
+        late.reply = ColumnReply::Answered(vec![(
+            1,
+            ColumnVerdict::Dropped(GossipOutcome::Reject(GossipRejectReason::Kzg)),
+        )]);
         settle_column_report(&mut pending, &late);
         assert_eq!(pending.failed_peers, HashSet::from([old_peer]));
         assert_eq!(pending.asked.len(), 2);
@@ -4221,7 +4235,13 @@ pub(crate) mod tests {
         let custodian = PeerId::random();
         let mut pending = column_lookup(vec![1, 2], &[(1, custodian), (2, custodian)]);
 
-        let verdicts = vec![(1, ColumnVerdict::Delivered), (2, ColumnVerdict::Rejected)];
+        let verdicts = vec![
+            (1, ColumnVerdict::Delivered),
+            (
+                2,
+                ColumnVerdict::Dropped(GossipOutcome::Reject(GossipRejectReason::Kzg)),
+            ),
+        ];
         let answer = column_report(custodian, &[1, 2], ColumnReply::Answered(verdicts));
         assert_eq!(
             settle_column_report(&mut pending, &answer),
@@ -4239,7 +4259,7 @@ pub(crate) mod tests {
         let peer = PeerId::random();
         let mut pending = column_lookup(vec![1], &[(1, peer)]);
 
-        let verdicts = vec![(1, ColumnVerdict::Undecided)];
+        let verdicts = vec![(1, ColumnVerdict::Unjudged)];
         let answer = column_report(peer, &[1], ColumnReply::Answered(verdicts));
         assert!(matches!(
             settle_column_report(&mut pending, &answer),
@@ -4599,10 +4619,10 @@ pub(crate) mod tests {
         );
 
         let report = checked.recv().await.expect("the checks report back");
-        assert_eq!(
-            report.reply,
-            ColumnReply::Answered(vec![(1, ColumnVerdict::Delivered)])
-        );
+        // Already stored, which the lookup counts as here.
+        let stored =
+            ColumnVerdict::Dropped(GossipOutcome::Ignore(GossipIgnoreReason::AlreadyStored));
+        assert_eq!(report.reply, ColumnReply::Answered(vec![(1, stored)]));
         assert_eq!(
             report_column_request(&mut server, &report),
             Some(ColumnAttemptOutcome::Complete)

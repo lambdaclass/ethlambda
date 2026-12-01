@@ -44,8 +44,8 @@ use ethlambda_network_api::{
     ConnectedPeer, FetchRequest, GossipEventSink, InitBlockChain, MetaDataController,
     P2PToBlockChainRef, PeerDirection, PeerTableController, SidecarOrigin,
     block_chain_to_p2p::{
-        CheckDataColumnSidecars, FetchBlock, PublishAggregatedAttestation, PublishAttestation,
-        PublishBlock,
+        BlockStateReady, CheckDataColumnSidecars, FetchBlock, PublishAggregatedAttestation,
+        PublishAttestation, PublishBlock,
     },
     rpc_to_p2p::{
         PublishBeaconAggregate, PublishBeaconAttestation, PublishBeaconBlock,
@@ -287,6 +287,24 @@ const COLUMN_CHECK_PERMITS: usize = 16;
 /// `lean_beacon_gossip_validation_seconds{kind="beacon_aggregate_and_proof"}`
 /// has data from a follower.
 const ATTESTATION_VALIDATION_PERMITS: usize = 128;
+
+/// How many batches of parked votes may be checked again at once (see
+/// `beacon::parked_votes`).
+///
+/// A pool of its own, a quarter of [`ATTESTATION_VALIDATION_PERMITS`]: a
+/// block's votes are released together, and on the attestation pool a big
+/// release would take the permits of the votes arriving meanwhile, which
+/// would be ignored as overloaded. A batch waits for a permit here rather
+/// than failing without one.
+const RECHECK_PERMITS: usize = 32;
+
+/// Gossipsub's heartbeat. With [`GOSSIPSUB_HISTORY_LENGTH`] it bounds how long
+/// gossipsub holds a message awaiting its verdict, which parked votes must
+/// stay inside (see `beacon::parked_votes`).
+pub(crate) const GOSSIPSUB_HEARTBEAT: Duration = Duration::from_millis(700);
+
+/// How many heartbeats of message history gossipsub keeps.
+pub(crate) const GOSSIPSUB_HISTORY_LENGTH: usize = 6;
 
 /// How many `execution_payload_bid` and `proposer_preferences` stateful checks
 /// may run at once. A pool of its own, so a burst of bids (each costs a BLS
@@ -1000,9 +1018,24 @@ pub(crate) struct Behaviour {
     /// connection the swarm never had (libp2p/rust-libp2p#4773, #4870).
     connection_limits: libp2p::connection_limits::Behaviour,
     identify: libp2p::identify::Behaviour,
-    gossipsub: libp2p::gossipsub::Behaviour,
+    gossipsub: Gossipsub,
     req_resp: ReqResp,
 }
+
+/// Gossipsub with no cap on how many topics a peer may subscribe to.
+///
+/// libp2p-gossipsub 0.50 made `MaxCountSubscriptionFilter` the default, with
+/// upstream limits of 100 topics per peer and per RPC, and a peer over either
+/// limit has its whole subscription RPC ignored. A mainnet beacon peer
+/// custodying every column subscribes to all `DATA_COLUMN_SIDECAR_SUBNET_COUNT`
+/// column subnets alone, and every peer doubles its topic set around a
+/// fork-digest rollover, so that default would leave such peers out of every
+/// mesh. Naming `AllowAllSubscriptionFilter` keeps the behaviour this node had
+/// before the default changed.
+pub(crate) type Gossipsub = libp2p::gossipsub::Behaviour<
+    libp2p::gossipsub::IdentityTransform,
+    libp2p::gossipsub::AllowAllSubscriptionFilter,
+>;
 
 /// No connection limits, which is what the lean network has always run with: a
 /// devnet's peer count is bounded by the size of the devnet itself, so a cap
@@ -1205,6 +1238,32 @@ pub(crate) const MESH_N: usize = 8;
 /// one two epochs later does exactly that.
 const PRUNE_BACKOFF: Duration = Duration::from_secs(60);
 
+/// The most messages one inbound gossipsub RPC may carry.
+///
+/// libp2p-gossipsub refuses a bigger RPC whole and closes its stream, so this
+/// has to cover what an honest peer packs into one. Teku's jvm-libp2p merges
+/// the publishes it has queued for a peer into one RPC of up to 1000
+/// (`MAX_PUBLISHED_MESSAGES` in its `LibP2PParamsFactory`).
+const MAX_PUBLISH_MESSAGES_PER_RPC: usize = 1000;
+
+/// The most message ids this node asks one peer for with IWANT in a heartbeat,
+/// and names per topic in one IHAVE. Lighthouse's value.
+///
+/// It must not exceed [`MAX_PUBLISH_MESSAGES_PER_RPC`]: a peer that answers an
+/// IWANT in one RPC, as go-libp2p-pubsub does, would be refused for sending
+/// what was asked for.
+const MAX_IWANT_IDS_PER_HEARTBEAT: usize = 500;
+
+/// How long gossipsub is sure to hold a received message waiting for its
+/// verdict. A message enters the message cache's newest window and leaves
+/// when that window shifts out, `history_length` heartbeats after the first
+/// heartbeat that follows its arrival: between five and six heartbeats later,
+/// so five is what every message gets. A verdict reported after gossipsub
+/// dropped the message forwards nothing and penalizes nobody, and is counted
+/// as expired.
+pub(crate) const MESSAGE_CACHE_WINDOW: Duration =
+    GOSSIPSUB_HEARTBEAT.saturating_mul(GOSSIPSUB_HISTORY_LENGTH as u32 - 1);
+
 /// The gossipsub parameters both wires share.
 ///
 /// `mesh_n` 8, low 6, high 12, the 700ms heartbeat, and the 6/3 history already
@@ -1230,9 +1289,9 @@ pub(crate) fn gossipsub_config(
         .mesh_n_high(12)
         // d_lazy
         .gossip_lazy(6)
-        .heartbeat_interval(Duration::from_millis(700))
+        .heartbeat_interval(GOSSIPSUB_HEARTBEAT)
         .fanout_ttl(Duration::from_secs(60))
-        .history_length(6)
+        .history_length(GOSSIPSUB_HISTORY_LENGTH)
         .history_gossip(3)
         .prune_backoff(PRUNE_BACKOFF)
         .unsubscribe_backoff(PRUNE_BACKOFF)
@@ -1241,7 +1300,27 @@ pub(crate) fn gossipsub_config(
         .message_id_fn(compute_message_id)
         // Taken from ream
         .max_transmit_size(MAX_COMPRESSED_PAYLOAD_SIZE)
-        .max_messages_per_rpc(Some(500))
+        // Since libp2p-gossipsub 0.50, an RPC over this limit fails to decode
+        // and its inbound stream is closed; earlier releases processed
+        // messages up to the limit and dropped the rest.
+        .max_publish_messages(MAX_PUBLISH_MESSAGES_PER_RPC)
+        // How many message ids this node asks one peer for with IWANT in a
+        // heartbeat, and names per topic in one IHAVE. go-libp2p-pubsub
+        // (Prysm) answers an IWANT with every message it named in one RPC,
+        // split only by size, so asking for more than the cap above would
+        // have that answer refused whole: its stream closed, and every id in
+        // it left a broken promise that scoring charges to an honest peer.
+        // The default, 5000, is over it.
+        .max_control_messages_sent(MAX_IWANT_IDS_PER_HEARTBEAT)
+        // libp2p-gossipsub 0.50 refuses an RPC whose subscriptions and control
+        // messages add up to more than this, 16 KiB by default, as a decode
+        // error that closes the stream it came on. A beacon peer on every
+        // subnet passes that with the hello it sends on connecting once it
+        // holds two digests' topics, as every peer does around a fork or
+        // blob-parameter boundary, and an IHAVE naming more than about 700
+        // message ids passes it on its own. The frame bound above is the only
+        // one this node had before the cap existed, so the cap is set to it.
+        .max_control_message_size(MAX_COMPRESSED_PAYLOAD_SIZE)
         .allow_self_origin(true)
         .idontwant_message_size_threshold(1000);
     if validate_messages {
@@ -1291,7 +1370,7 @@ pub fn build_swarm(config: SwarmConfig) -> Result<BuiltSwarm, SwarmBuildError> {
     };
 
     let validate_messages = matches!(wire, WireConfig::Beacon(_));
-    let mut gossipsub = libp2p::gossipsub::Behaviour::new(
+    let mut gossipsub = Gossipsub::new(
         MessageAuthenticity::Anonymous,
         gossipsub_config(seen_ttl, validate_messages),
     )
@@ -1500,6 +1579,17 @@ pub fn build_swarm(config: SwarmConfig) -> Result<BuiltSwarm, SwarmBuildError> {
                 genesis_validators_root: beacon.genesis_validators_root,
                 metadata_seq_number: 0,
                 custody_columns: beacon.custody_columns,
+                custody_group_count: beacon.custody_group_count,
+                custody_since_slot: beacon.custody_since_slot,
+                // The startup count's sampling size: the same computation
+                // `custody_columns` came from, so the ceiling a runtime raise
+                // respects is exactly the set this node holds.
+                validator_custody: beacon::validator_custody::ValidatorCustody::new(
+                    beacon.attached_validators,
+                    ethlambda_state_transition::beacon::das::sampling_size(
+                        beacon.custody_group_count,
+                    ),
+                ),
                 attestation_subnets: beacon.attestation_subnets,
                 sync_committee_subnets: std::collections::BTreeMap::new(),
                 metadata: MetaDataController::default(),
@@ -1604,6 +1694,7 @@ impl P2P {
             peer_custody: HashMap::new(),
             pending_root_requests: HashMap::new(),
             pending_envelope_requests: HashMap::new(),
+            payload_vote_fetches: Default::default(),
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
             range_sync_state: None,
@@ -1620,6 +1711,7 @@ impl P2P {
                 SEEN_COLUMNS_CAPACITY,
             ),
             seen_block_columns: SeenBlockColumns::new(SEEN_COLUMNS_CAPACITY),
+            deferred_columns: Default::default(),
             seen_envelopes: SeenEnvelopes::new(SEEN_ENVELOPES_CAPACITY),
             seen_payload_attestations: SeenPayloadAttestations::new(
                 SEEN_PAYLOAD_ATTESTATIONS_CAPACITY,
@@ -1645,6 +1737,7 @@ impl P2P {
             attestation_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 ATTESTATION_VALIDATION_PERMITS,
             )),
+            recheck_permits: Arc::new(tokio::sync::Semaphore::new(RECHECK_PERMITS)),
             payload_attestation_pool,
             builder_market,
             builder_validation_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -1653,10 +1746,12 @@ impl P2P {
             sync_committee_pool,
             gossip_events,
             aggregator_subnets: HashMap::new(),
+            parked_votes: Default::default(),
             peer_scoring,
         };
         let scores_peers = server.peer_scoring.is_some();
         let discovery_enabled = server.discovery.is_some();
+        let runs_validator_custody = server.wire.beacon().is_some();
         let handle = server.start();
         // At once rather than a slot in: the swarm starts on placeholder
         // topic scores, and the head's are already known.
@@ -1672,6 +1767,14 @@ impl P2P {
             handle.context(),
             p2p_protocol::LeaveExpiredAggregatorSubnets,
         );
+        // Validator custody's first check, which then keeps itself scheduled.
+        if runs_validator_custody {
+            send_after(
+                Duration::ZERO,
+                handle.context(),
+                p2p_protocol::RefreshValidatorCustody,
+            );
+        }
         // The refresh timer's first tick. A peer is first due an interval
         // after its handshake, which `peer_heads` tracks per peer.
         send_after(
@@ -1777,6 +1880,9 @@ pub struct P2PServer {
     /// counterpart for envelopes, deduplicating a repeated ask and carrying
     /// the retry ladder.
     pub(crate) pending_envelope_requests: HashMap<H256, PendingRequest>,
+    /// Envelope lookups gossip votes started, at most one a slot per root.
+    /// See [`req_resp::PayloadVoteFetches`].
+    pub(crate) payload_vote_fetches: req_resp::PayloadVoteFetches,
     /// One entry per block root with an in-flight or backed-off
     /// `DataColumnsByRoot` lookup. Mirrors `pending_root_requests`'s role for
     /// the block path: `fetch_missing_columns` dedupes against it, and
@@ -1821,6 +1927,9 @@ pub struct P2PServer {
     /// Gloas's counterpart of [`Self::seen_columns`]: the first valid sidecar
     /// per `(block root, index)`, since a gloas sidecar names no proposer.
     pub(crate) seen_block_columns: SeenBlockColumns,
+    /// Gossip verdicts of gloas sidecars waiting on their deferred validation.
+    /// See [`beacon::deferred_columns`].
+    pub(crate) deferred_columns: beacon::deferred_columns::DeferredColumns,
     /// The first valid `execution_payload` per `(block root, builder index)`
     /// accepted from gossip.
     pub(crate) seen_envelopes: SeenEnvelopes,
@@ -1855,6 +1964,9 @@ pub struct P2PServer {
     /// [`Self::gossip_validation_permits`]; see
     /// [`ATTESTATION_VALIDATION_PERMITS`].
     pub(crate) attestation_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for batches of parked votes checked again once their block's
+    /// post-state is ready. See [`RECHECK_PERMITS`].
+    pub(crate) recheck_permits: Arc<tokio::sync::Semaphore>,
     /// Permits for sync committee message and contribution stateful gossip
     /// checks in flight on blocking threads. Separate from the other two
     /// pools; see [`SYNC_VALIDATION_PERMITS`].
@@ -1888,6 +2000,10 @@ pub struct P2PServer {
     /// advertised in `attnets`, and left once the slot has passed. The
     /// backbone subnets are separate and never left.
     pub(crate) aggregator_subnets: HashMap<u64, u64>,
+
+    /// Subnet attestations and aggregates whose verdict waits for the block
+    /// they vote for to have a post-state. See [`beacon::parked_votes`].
+    pub(crate) parked_votes: beacon::parked_votes::ParkedVotes,
 
     /// Gossipsub scoring's inputs and gate. `None` on lean, which runs
     /// without peer scoring. See [`beacon::scoring`].
@@ -2011,6 +2127,16 @@ pub(crate) trait P2PProtocol: Send + Sync {
     /// its lookup on what passed.
     #[allow(dead_code)] // sent by the column checks' completion callback
     fn column_answer_checked(&self, report: ColumnReport) -> Result<(), ActorError>;
+    /// A gloas gossip sidecar whose verdict is held has been through the
+    /// chain checks: report what they decided for the held verdicts they were
+    /// run for (`decides`, by gossip message). See [`beacon::deferred_columns`].
+    #[allow(dead_code)] // sent by the column checks' completion callback
+    fn deferred_columns_checked(
+        &self,
+        block_root: H256,
+        verdicts: Vec<(u64, beacon::column_checks::ColumnVerdict)>,
+        decides: beacon::deferred_columns::Decides,
+    ) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_envelope_fetch(&self, block_root: H256) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
@@ -2021,6 +2147,10 @@ pub(crate) trait P2PProtocol: Send + Sync {
     fn discover_peers(&self) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn leave_expired_aggregator_subnets(&self) -> Result<(), ActorError>;
+    /// Report the first verdict of the parked votes past their deadline; see
+    /// [`beacon::parked_votes`]. Scheduled only while votes are parked.
+    #[allow(dead_code)] // invoked via send_after, not called directly
+    fn sweep_parked_votes(&self) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_beacon_range_batch(&self) -> Result<(), ActorError>;
     /// Apply the fork schedule at the wall-clock epoch. Sent once at startup and
@@ -2029,6 +2159,19 @@ pub(crate) trait P2PProtocol: Send + Sync {
     fn advance_fork_schedule(&self) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn refresh_peer_scoring(&self) -> Result<(), ActorError>;
+    /// Run validator custody when the wall clock has entered an epoch it has
+    /// not run in yet. Beacon only, checked once a slot; see
+    /// [`beacon::validator_custody::refresh`].
+    #[allow(dead_code)] // invoked via send_after, not called directly
+    fn refresh_validator_custody(&self) -> Result<(), ActorError>;
+    /// A validator custody run's blocking task is done: act on what it
+    /// concluded. See [`beacon::validator_custody::finish`].
+    #[allow(dead_code)] // sent by the run's blocking task
+    fn validator_custody_computed(
+        &self,
+        epoch: u64,
+        run: beacon::validator_custody::CustodyRun,
+    ) -> Result<(), ActorError>;
     /// Re-ask the connected peers that are due for their `Status`; see
     /// [`peer_heads`].
     #[allow(dead_code)] // invoked via send_after, not called directly
@@ -2110,6 +2253,15 @@ impl P2PServer {
     }
 
     #[send_handler]
+    async fn handle_deferred_columns_checked(
+        &mut self,
+        msg: p2p_protocol::DeferredColumnsChecked,
+        _ctx: &Context<Self>,
+    ) {
+        beacon::deferred_columns::settle(self, msg.block_root, msg.verdicts, msg.decides);
+    }
+
+    #[send_handler]
     async fn handle_retry_peer_redial(
         &mut self,
         msg: p2p_protocol::RetryPeerRedial,
@@ -2149,13 +2301,30 @@ impl P2PServer {
     }
 
     #[send_handler]
+    async fn handle_sweep_parked_votes(
+        &mut self,
+        _msg: p2p_protocol::SweepParkedVotes,
+        ctx: &Context<Self>,
+    ) {
+        if beacon::verdict::sweep_parked_votes(self) {
+            beacon::verdict::schedule_parked_vote_sweep(ctx);
+        }
+    }
+
+    #[send_handler]
     async fn handle_advance_fork_schedule(
         &mut self,
         _msg: p2p_protocol::AdvanceForkSchedule,
         ctx: &Context<Self>,
     ) {
+        let digest = self.wire.beacon().map(|wire| wire.fork_digest);
         if let Some(delay) = beacon::transition::advance(self) {
             send_after(delay, ctx.clone(), p2p_protocol::AdvanceForkSchedule);
+        }
+        // A switch is when every peer following the fork has joined the new
+        // digest's topics, so what reached no peer before can now.
+        if self.wire.beacon().map(|wire| wire.fork_digest) != digest {
+            beacon::builder_market::publish_owed_proposer_preferences(self).await;
         }
     }
 
@@ -2203,6 +2372,38 @@ impl P2PServer {
             send_after(slot, ctx.clone(), p2p_protocol::RefreshPeerScoring);
         }
         beacon::scoring::refresh(self);
+        // Riding the same once-a-slot tick: held column verdicts are
+        // otherwise swept only when another is held or settled.
+        beacon::deferred_columns::report_expired(self, Instant::now());
+    }
+
+    /// Check once a slot whether a new epoch's validator custody run is due.
+    /// Beacon only: never scheduled on lean.
+    #[send_handler]
+    async fn handle_refresh_validator_custody(
+        &mut self,
+        _msg: p2p_protocol::RefreshValidatorCustody,
+        ctx: &Context<Self>,
+    ) {
+        let Some(wire) = self.wire.beacon() else {
+            return;
+        };
+        let slot = Duration::from_millis(wire.config.slot_duration_ms);
+        send_after(slot, ctx.clone(), p2p_protocol::RefreshValidatorCustody);
+        beacon::validator_custody::refresh(self, ctx);
+    }
+
+    /// A validator custody run's state read and computation, done off the
+    /// actor, came back.
+    #[send_handler]
+    async fn handle_validator_custody_computed(
+        &mut self,
+        msg: p2p_protocol::ValidatorCustodyComputed,
+        _ctx: &Context<Self>,
+    ) {
+        if let Wire::Beacon(wire) = &mut self.wire {
+            beacon::validator_custody::finish(wire, msg.epoch, msg.run);
+        }
     }
 
     /// Re-ask the connected peers whose `Status` is an interval old, so the
@@ -2292,13 +2493,13 @@ impl Handler<PublishExecutionPayloadEnvelope> for P2PServer {
 
 impl Handler<PublishExecutionPayloadBid> for P2PServer {
     async fn handle(&mut self, msg: PublishExecutionPayloadBid, _ctx: &Context<Self>) {
-        beacon::builder_market::publish_execution_payload_bid(self, msg.bid);
+        beacon::builder_market::publish_execution_payload_bid(self, msg.bid).await;
     }
 }
 
 impl Handler<PublishProposerPreferences> for P2PServer {
     async fn handle(&mut self, msg: PublishProposerPreferences, _ctx: &Context<Self>) {
-        beacon::builder_market::publish_proposer_preferences(self, msg.preferences);
+        beacon::builder_market::publish_proposer_preferences(self, msg.preferences).await;
     }
 }
 
@@ -2345,19 +2546,21 @@ impl Handler<FetchBlock> for P2PServer {
 }
 
 impl Handler<CheckDataColumnSidecars> for P2PServer {
-    async fn handle(&mut self, msg: CheckDataColumnSidecars, _ctx: &Context<Self>) {
+    async fn handle(&mut self, msg: CheckDataColumnSidecars, ctx: &Context<Self>) {
         match msg.origin {
             // Parked sidecars handed back once their block imported: their
             // arrival was recorded when they were parked.
-            SidecarOrigin::Parked => beacon::column_checks::check_and_forward(
-                self,
-                msg.sidecars,
-                beacon::column_checks::ColumnArrival::Recheck,
-            ),
+            SidecarOrigin::Parked => beacon::deferred_columns::recheck(self, ctx, msg.sidecars),
             SidecarOrigin::ExecutionLayer => {
                 beacon::engine_columns::publish_and_forward(self, msg.sidecars)
             }
         }
+    }
+}
+
+impl Handler<BlockStateReady> for P2PServer {
+    async fn handle(&mut self, msg: BlockStateReady, ctx: &Context<Self>) {
+        beacon::verdict::release_parked_votes(self, ctx, msg.block_root);
     }
 }
 
@@ -2983,7 +3186,7 @@ async fn handle_swarm_event(
 ///
 /// Deliberately exhaustive, with no wildcard arm: `handle_swarm_event`'s own
 /// catch-all would otherwise silently swallow a `BehaviourEvent` variant this
-/// function forgot to name, for the same reason the fork's own `DialError`
+/// function forgot to name, for the same reason libp2p's `DialError`
 /// conversion is matched exhaustively (see `DialOutcome`'s `From` impl in
 /// `swarm_adapter.rs`). Adding a fifteenth [`ReqResp`] field forces this to
 /// grow an arm rather than falling through unnoticed.
@@ -3012,6 +3215,11 @@ async fn handle_behaviour_event(
                 message,
             )
             .await;
+        }
+        // A peer joined a topic: proposer preferences whose publish found no
+        // peer on it go out now. This is how a publish waits for a peer.
+        BehaviourEvent::Gossipsub(libp2p::gossipsub::Event::Subscribed { topic, .. }) => {
+            return beacon::builder_market::on_peer_subscribed(server, topic.as_str()).await;
         }
         BehaviourEvent::Gossipsub(_) => return,
         BehaviourEvent::ReqResp(event) => match event {
@@ -3856,8 +4064,9 @@ pub(crate) mod test_support {
     use crate::{P2PServer, SwarmConfig, WireConfig, build_swarm};
 
     /// A chain actor stand-in recording what reaches it: each block's
-    /// announcement and each aggregate with its attesting indices. The rest
-    /// of the protocol is accepted and dropped.
+    /// announcement, each aggregate with its attesting indices, each column
+    /// batch and each proposer preferences report. The rest of the protocol is
+    /// accepted and dropped.
     #[derive(Default)]
     pub(crate) struct RecordingChain {
         pub(crate) announcements: std::sync::Mutex<Vec<ethlambda_network_api::BlockAnnouncement>>,
@@ -3870,6 +4079,8 @@ pub(crate) mod test_support {
         /// Each `new_data_column_sidecars` batch, in arrival order.
         pub(crate) sidecar_batches:
             std::sync::Mutex<Vec<Vec<ethlambda_types::beacon::containers::DataColumnSidecar>>>,
+        /// Each `new_proposer_preferences` proposal slot, in arrival order.
+        pub(crate) preference_slots: std::sync::Mutex<Vec<u64>>,
     }
 
     impl ethlambda_network_api::P2PToBlockChain for RecordingChain {
@@ -3938,8 +4149,9 @@ pub(crate) mod test_support {
         }
         fn new_proposer_preferences(
             &self,
-            _proposal_slot: u64,
+            proposal_slot: u64,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.preference_slots.lock().unwrap().push(proposal_slot);
             Ok(())
         }
     }
@@ -4014,6 +4226,9 @@ pub(crate) mod test_support {
                 genesis_time: config.genesis_time,
                 genesis_validators_root: Root::ZERO,
                 custody_columns: Vec::new(),
+                custody_group_count: ethlambda_types::beacon::constants::CUSTODY_REQUIREMENT,
+                custody_since_slot: 0,
+                attached_validators: Default::default(),
                 attestation_subnets: Vec::new(),
             })),
         })
@@ -4076,6 +4291,7 @@ pub(crate) mod test_support {
             peer_custody: HashMap::new(),
             pending_root_requests: HashMap::new(),
             pending_envelope_requests: HashMap::new(),
+            payload_vote_fetches: Default::default(),
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
             range_sync_state: None,
@@ -4101,6 +4317,7 @@ pub(crate) mod test_support {
             seen_block_columns: ethlambda_state_transition::beacon::gossip::SeenBlockColumns::new(
                 crate::SEEN_COLUMNS_CAPACITY,
             ),
+            deferred_columns: Default::default(),
             seen_envelopes: ethlambda_state_transition::beacon::gossip::envelope::SeenEnvelopes::new(
                 crate::SEEN_ENVELOPES_CAPACITY,
             ),
@@ -4127,6 +4344,9 @@ pub(crate) mod test_support {
             attestation_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::ATTESTATION_VALIDATION_PERMITS,
             )),
+            recheck_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::RECHECK_PERMITS,
+            )),
             seen_sync_messages:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncCommitteeMessages::new(
                     crate::SEEN_SYNC_MESSAGES_CAPACITY,
@@ -4147,6 +4367,7 @@ pub(crate) mod test_support {
             sync_committee_pool: Default::default(),
             gossip_events: None,
             aggregator_subnets: HashMap::new(),
+            parked_votes: Default::default(),
             peer_scoring: None,
         }
     }
@@ -4514,6 +4735,154 @@ mod tests {
         assert!(config.unsubscribe_backoff() >= config.prune_backoff());
     }
 
+    /// An honest go-libp2p-pubsub peer answers an IWANT with every message it
+    /// named in one RPC, and gossipsub refuses an RPC over
+    /// `max_publish_messages` whole. Asking one peer for more ids in a
+    /// heartbeat than that cap would have the answer refused and the peer
+    /// charged for the promises it did keep.
+    #[test]
+    fn an_iwant_never_asks_for_more_than_one_rpc_may_carry() {
+        let config = gossipsub_config(Duration::from_secs(1), true);
+        assert!(config.max_control_messages_sent() <= config.max_publish_messages());
+    }
+
+    /// Every beacon topic under `fork_digest` for a node on every subnet: the
+    /// global topics, gloas's four, and every column, attestation and sync
+    /// committee subnet.
+    fn every_beacon_topic(fork_digest: [u8; 4]) -> Vec<libp2p::gossipsub::IdentTopic> {
+        use crate::beacon::topics::{
+            GLOAS_TOPIC_KINDS, SUBSCRIBED_TOPIC_KINDS, attestation_topic_name,
+            data_column_topic_name, sync_committee_topic_name, topic_name,
+        };
+        use ethlambda_types::beacon::constants::{
+            DATA_COLUMN_SIDECAR_SUBNET_COUNT, SYNC_COMMITTEE_SUBNET_COUNT,
+        };
+
+        let attestation_subnets =
+            ethlambda_types::beacon::config::Config::mainnet().attestation_subnet_count;
+        let globals = SUBSCRIBED_TOPIC_KINDS
+            .iter()
+            .chain(&GLOAS_TOPIC_KINDS)
+            .map(|kind| topic_name(fork_digest, kind));
+        let columns = (0..DATA_COLUMN_SIDECAR_SUBNET_COUNT)
+            .map(|subnet| data_column_topic_name(fork_digest, subnet));
+        let attestations =
+            (0..attestation_subnets).map(|subnet| attestation_topic_name(fork_digest, subnet));
+        let sync_committees = (0..SYNC_COMMITTEE_SUBNET_COUNT as u64)
+            .map(|subnet| sync_committee_topic_name(fork_digest, subnet));
+        globals
+            .chain(columns)
+            .chain(attestations)
+            .chain(sync_committees)
+            .map(libp2p::gossipsub::IdentTopic::new)
+            .collect()
+    }
+
+    /// Connects a fresh peer subscribed to `topics` to a fresh node, both
+    /// beacon swarms, and answers whether the node learns every one of them.
+    ///
+    /// The peer subscribes before it dials, so its subscriptions reach the
+    /// node the way a connecting peer's do: all at once, in the one hello RPC
+    /// gossipsub sends a new connection (rust-libp2p since gossipsub 0.50,
+    /// go-libp2p-pubsub always; Teku's jvm-libp2p splits it into RPCs of at
+    /// most 200). That RPC is never resent.
+    async fn node_learns_every_subscription(topics: &[libp2p::gossipsub::IdentTopic]) -> bool {
+        use ethlambda_types::beacon::config::Config;
+        use ethlambda_types::beacon::primitives::Root;
+
+        fn build(node_key_byte: u8) -> BuiltSwarm {
+            let config = Config::mainnet();
+            build_swarm(SwarmConfig {
+                node_key: vec![node_key_byte; 32],
+                bootnodes: Vec::new(),
+                listening_socket: "127.0.0.1:0".parse().expect("valid socket"),
+                target_peers: crate::discovery::DEFAULT_DISCOVERY_TARGET_PEERS,
+                agent_version: "ethlambda/test",
+                wire: WireConfig::Beacon(Box::new(crate::beacon::swarm::BeaconWireConfig {
+                    fork_digest: [0u8; 4],
+                    fork: config.fork_at_epoch(0),
+                    config: config.clone(),
+                    genesis_time: config.genesis_time,
+                    genesis_validators_root: Root::ZERO,
+                    custody_columns: Vec::new(),
+                    custody_group_count: ethlambda_types::beacon::constants::CUSTODY_REQUIREMENT,
+                    custody_since_slot: 0,
+                    attached_validators: Default::default(),
+                    attestation_subnets: Vec::new(),
+                })),
+            })
+            .expect("beacon swarm builds")
+        }
+
+        let mut node = build(1);
+        let mut peer = build(2);
+        let peer_id = peer.local_peer_id;
+        for topic in topics {
+            let gossipsub = &mut peer.swarm.behaviour_mut().gossipsub;
+            gossipsub.subscribe(topic).expect("peer subscribes");
+        }
+
+        let node_addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = node.swarm.select_next_some().await {
+                break address
+                    .with_p2p(node.local_peer_id)
+                    .expect("failed to add peer ID to multiaddr");
+            }
+        };
+        peer.swarm.dial(node_addr).expect("dial is accepted");
+
+        let hears_all = |gossipsub: &Gossipsub| {
+            gossipsub.all_peers().any(|(id, subscribed)| {
+                *id == peer_id
+                    && topics
+                        .iter()
+                        .all(|topic| subscribed.contains(&&topic.hash()))
+            })
+        };
+        let heard = async {
+            while !hears_all(&node.swarm.behaviour().gossipsub) {
+                tokio::select! {
+                    _ = node.swarm.select_next_some() => {}
+                    _ = peer.swarm.select_next_some() => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), heard)
+            .await
+            .is_ok()
+    }
+
+    /// A peer on every subnet sends a hello of well over 16 KiB once it holds
+    /// two digests' topics, which every peer does for the epochs around a fork
+    /// or blob-parameter boundary. libp2p-gossipsub 0.50 caps the
+    /// subscriptions and control messages of one RPC at 16 KiB by default and
+    /// refuses a bigger one outright, closing the stream it came on, so such a
+    /// peer would be left out of every mesh. The lambdaclass fork had no such
+    /// cap; its only bound was the frame size.
+    ///
+    /// One digest's topics fit under that default, which is the control: a
+    /// failure on two digests is the size and nothing else.
+    #[tokio::test]
+    async fn a_peer_on_every_subnet_of_two_digests_is_heard_subscribing() {
+        let one_digest = every_beacon_topic([0xAA; 4]);
+        assert!(
+            node_learns_every_subscription(&one_digest).await,
+            "a peer on every subnet of one digest is heard"
+        );
+
+        let mut two_digests = one_digest;
+        two_digests.extend(every_beacon_topic([0xBB; 4]));
+        let topic_bytes: usize = two_digests
+            .iter()
+            .map(|topic| topic.hash().as_str().len())
+            .sum();
+        assert!(topic_bytes > 16 * 1024, "the names alone pass 16 KiB");
+        assert!(
+            node_learns_every_subscription(&two_digests).await,
+            "a peer on every subnet of two digests is heard"
+        );
+    }
+
     /// How many times [`concurrent_beacon_requests_on_different_protocols_never_cross`]
     /// repeats its connect-and-fire cycle.
     ///
@@ -4533,12 +4902,12 @@ mod tests {
     /// own protocol's framing, never swapped.
     ///
     /// Before the per-protocol split, both requests travelled through one
-    /// shared `req_resp: request_response::Behaviour<Codec>` field via the fork's
-    /// `send_request_with_protocol`, which only narrows the *offered*
-    /// protocol per call; the outbound `Handler` still pairs a negotiated
-    /// substream with the *next unpaired* queued request
-    /// (`requested_outbound.pop_front()` in the pinned fork's
-    /// `protocols/request-response/src/handler.rs`), which is the send
+    /// shared `req_resp: request_response::Behaviour<Codec>` field via the
+    /// since-dropped lambdaclass libp2p fork's `send_request_with_protocol`,
+    /// which only narrows the *offered* protocol per call; the outbound
+    /// `Handler` still pairs a negotiated substream with the *next unpaired*
+    /// queued request (`requested_outbound.pop_front()` in
+    /// libp2p-request-response's `src/handler.rs`), which is the send
     /// order only when negotiation happens to complete in send order too.
     /// When it doesn't, `write_request` is handed the wrong (protocol,
     /// request) pair: a `Status` value written under the `metadata/3`
@@ -4579,6 +4948,9 @@ mod tests {
                     genesis_time: 0,
                     genesis_validators_root: Root::ZERO,
                     custody_columns: Vec::new(),
+                    custody_group_count: ethlambda_types::beacon::constants::CUSTODY_REQUIREMENT,
+                    custody_since_slot: 0,
+                    attached_validators: Default::default(),
                     attestation_subnets: Vec::new(),
                 })),
             })
@@ -5703,6 +6075,9 @@ mod tests {
                 genesis_time: 0,
                 genesis_validators_root: Root::ZERO,
                 custody_columns: Vec::new(),
+                custody_group_count: ethlambda_types::beacon::constants::CUSTODY_REQUIREMENT,
+                custody_since_slot: 0,
+                attached_validators: Default::default(),
                 attestation_subnets: Vec::new(),
             })),
         })

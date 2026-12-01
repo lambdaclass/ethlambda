@@ -42,11 +42,12 @@ The discv5 socket always binds the wildcard `0.0.0.0`, since that is where we
 listen, not where peers should dial us. Without `--discovery.advertise-ip` the
 published ENR inherits that same `0.0.0.0`, which is not a dialable address:
 set the flag to `127.0.0.1` for a local devnet or to the host's public address
-so the ENR is usable as soon as it is published. Left unset, discv5's PONG-based
-IP voting replaces the advertised address once peers' responses agree on what
-the node's external address looks like. Set, the flag wins and voting cannot
-overwrite it: naming an address is the operator saying they know better than the
-vote.
+so the ENR is usable as soon as it is published. Left unset, or set to an
+unspecified address (`0.0.0.0`, `::`), discv5's PONG-based IP voting replaces
+the advertised address once peers' responses agree on what the node's external
+address looks like. Set to a real address, the flag wins and voting cannot
+overwrite it: naming an address is the operator saying they know better than
+the vote.
 
 ## The ENR
 

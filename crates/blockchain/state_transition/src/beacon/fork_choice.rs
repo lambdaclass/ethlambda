@@ -20,32 +20,25 @@
 //! which writes `store.proposer_boost_root` on [`on_block`]'s behalf:
 //! [`on_block`] is its only caller.
 //!
-//! # Units: one seconds-granularity clock, read out in milliseconds at the edges
+//! # Units: one millisecond clock
 //!
-//! This module's entry points speak the specification's unit: both [`on_tick`]
-//! and [`on_tick_per_slot`] take a `time: u64` in seconds, exactly like
-//! `BeaconState.genesis_time`. The store underneath keeps one clock in
-//! milliseconds,
-//! [`Store::time_ms`](ethlambda_storage::Store::time_ms), so those two convert
-//! on the way in and nothing else in this module reads the row directly:
-//! `get_slots_since_genesis` and `get_current_slot` reduce to
+//! The specification's store keeps `time_ms` and `genesis_time_ms` since
+//! consensus-specs #5667/#5668 (v1.7.0-beta.3), and [`on_tick_ms`] and
+//! [`on_tick_per_slot_ms`] take Unix milliseconds the way its `on_tick` and
+//! `on_tick_per_slot` do. The store underneath keeps that one clock,
+//! [`Store::time_ms`](ethlambda_storage::Store::time_ms), and nothing else in
+//! this module writes the row: `get_slots_since_genesis` and
+//! `get_current_slot` reduce to
 //! [`Store::current_slot`](ethlambda_storage::Store::current_slot), and the
-//! handlers that need to place a moment *within* the current slot against the
+//! handlers that place a moment *within* the current slot against the
 //! basis-point deadlines (`get_attestation_due_ms` and friends) read
 //! [`Store::ms_since_genesis`](ethlambda_storage::Store::ms_since_genesis).
+//! [`on_tick`] takes seconds, for the fixture formats, whose `tick` steps the
+//! generators still write in seconds.
 //!
 //! The lean chain shares that row and those derivations, and reads it on a
 //! third grid of its own, `Store::intervals_since_genesis`, which nothing here
 //! touches.
-//!
-//! Milliseconds only appear where a handler needs to place a moment *within*
-//! the current slot against the basis-point deadlines
-//! (`get_attestation_due_ms` and friends, fractions of
-//! `Config::slot_duration_ms`): [`seconds_to_milliseconds`] converts the
-//! coarse seconds-since-genesis value at exactly that point, and nowhere else.
-//! So this is not two clocks running at different rates; it is one
-//! seconds-resolution clock with a millisecond-resolution read-out computed on
-//! demand, purely for comparing against the sub-slot deadlines.
 //!
 //! # Why `Store::block_index` never needs to be a `BTreeMap`
 //!
@@ -54,7 +47,8 @@
 //! [`Store::block_index`](ethlambda_storage::Store::block_index)
 //! (`get_filtered_block_tree`, `walk_head`, `invalidate_subtree`), and
 //! [`compute_head`]'s scan of the tree `filter_block_tree` already filtered
-//! down. A child map's `Vec`s hold the children in whatever order the map
+//! down. The node filter (`filter_node_tree_with`) visits every child too and
+//! returns a set. A child map's `Vec`s hold the children in whatever order the map
 //! yielded them, and every reader either visits all of them or reduces them
 //! to a single winner via an explicit, fully-ordered sort key
 //! (`(weight, root)`, with `root` breaking ties the same way Python compares
@@ -2109,6 +2103,131 @@ pub fn get_filtered_block_tree(
     Ok(blocks)
 }
 
+/// The specification's `filter_node_tree` from `base`: every node on a branch
+/// whose leaf passes `leaf_viable`, `base` included when any does.
+/// consensus-specs #5509 (v1.7.0-beta.3) moved the filter from blocks to
+/// nodes, so under gloas a block's EMPTY and FULL variants are judged apart:
+/// a variant with no child is a leaf of its own, and one whose children are
+/// all unviable is dropped even when its sibling stays.
+///
+/// Before gloas a block has one node per root and the node filter is the
+/// block filter ([`filter_block_tree`]), which the pre-gloas reference
+/// [`compute_head`] keeps. A PENDING node is never a leaf here, since every
+/// block has a payload node below it.
+///
+/// `children` supplies [`get_node_children`]'s answer (the head walk answers
+/// it from the payload links, the spec-literal reference by decoding), and
+/// `leaf_viable` the leaf rule, [`is_viable_leaf`]. Iterative for the reason
+/// [`filter_block_tree`] is: the path is as long as the chain below the
+/// justified block.
+fn filter_node_tree_with(
+    base: ForkChoiceNode,
+    mut children: impl FnMut(ForkChoiceNode) -> Result<Vec<ForkChoiceNode>>,
+    mut leaf_viable: impl FnMut(Root) -> Result<bool>,
+) -> Result<HashSet<ForkChoiceNode>> {
+    /// A node on the path from `base` to the node in hand: its children, which
+    /// of them is next, and whether any visited so far is viable.
+    struct Frame {
+        node: ForkChoiceNode,
+        children: Vec<ForkChoiceNode>,
+        next_child: usize,
+        any_viable: bool,
+    }
+
+    let mut viable = HashSet::new();
+    let mut path = vec![Frame {
+        node: base,
+        children: children(base)?,
+        next_child: 0,
+        any_viable: false,
+    }];
+    // The leaf rule reads only the root, and a block's EMPTY and FULL
+    // variants can both be leaves.
+    let mut leaf_verdicts: HashMap<Root, bool> = HashMap::new();
+    loop {
+        let top = path
+            .last_mut()
+            .expect("the walk returns once the path is empty");
+        let is_viable = if top.children.is_empty() {
+            let root = top.node.root;
+            match leaf_verdicts.get(&root) {
+                Some(&verdict) => verdict,
+                None => {
+                    let verdict = leaf_viable(root)?;
+                    leaf_verdicts.insert(root, verdict);
+                    verdict
+                }
+            }
+        } else if let Some(&child) = top.children.get(top.next_child) {
+            top.next_child += 1;
+            let grandchildren = children(child)?;
+            path.push(Frame {
+                node: child,
+                children: grandchildren,
+                next_child: 0,
+                any_viable: false,
+            });
+            continue;
+        } else {
+            top.any_viable
+        };
+
+        let done = path.pop().expect("`top` was on the path");
+        if is_viable {
+            viable.insert(done.node);
+        }
+        match path.last_mut() {
+            Some(parent) => parent.any_viable |= is_viable,
+            None => return Ok(viable),
+        }
+    }
+}
+
+/// The specification's `get_filtered_node_tree` (gloas `fork-choice.md`,
+/// modified): [`filter_node_tree_with`] from the justified root's PENDING
+/// node, over [`get_node_children`] on the whole block index.
+///
+/// **A reference, not the node's head computation**: [`get_node_children`]
+/// decodes a block per node. [`walk_head`] filters the same tree from the
+/// payload links. The fork-choice fixture harness reads this for
+/// `viable_for_head_roots_and_weights`, and [`gloas_get_head`] descends
+/// through it.
+pub fn get_filtered_node_tree(
+    store: &Store,
+    index: &HashMap<Root, (Slot, Root)>,
+    config: &Config,
+) -> Result<HashSet<ForkChoiceNode>> {
+    let base = store.beacon_justified_checkpoint().root;
+    if !index.contains_key(&base) {
+        return Err(Error::SpecAssert("block_root in store.blocks"));
+    }
+    filter_node_tree_with(
+        ForkChoiceNode {
+            root: base,
+            payload_status: PayloadStatus::Pending,
+        },
+        |node| get_node_children(store, index, node),
+        |root| is_viable_leaf(store, index, root, config),
+    )
+}
+
+/// The head when no node is viable: gloas's `get_head` returns the justified
+/// root's EMPTY node rather than its PENDING one (consensus-specs #5509), so a
+/// PENDING head is never reported. A pre-gloas justified block, under either
+/// rules, is the single FULL node this crate models it as; before gloas that
+/// is also what the walk reached when nothing was viable.
+fn head_without_viable_nodes(tree: PayloadTree, justified_root: Root) -> Result<ForkChoiceNode> {
+    let payload_status = if tree.link(justified_root)?.is_gloas() {
+        PayloadStatus::Empty
+    } else {
+        PayloadStatus::Full
+    };
+    Ok(ForkChoiceNode {
+        root: justified_root,
+        payload_status,
+    })
+}
+
 /// The pre-gloas LMD GHOST head: starting from the justified checkpoint,
 /// repeatedly step to the child with the greatest weight until a leaf is
 /// reached.
@@ -2710,9 +2829,9 @@ pub fn cached_node_weights(
 }
 
 /// The nodes directly under `node` in the payload-aware tree, for the head
-/// descent: [`get_node_children`], answered from `children_of` (the filtered
-/// tree's parent-to-children map) and the payload links instead of decoding
-/// every block it touches.
+/// walk's filter and descent: [`get_node_children`], answered from
+/// `children_of` (the block index's parent-to-children map) and the payload
+/// links instead of decoding every block it touches.
 fn walk_children(
     tree: PayloadTree,
     children_of: &HashMap<Root, Vec<Root>>,
@@ -2759,6 +2878,11 @@ fn walk_children(
 /// root, so neither of the last two keys can decide, and the answer is the
 /// pre-gloas head, reported as `(root, Full)`.
 ///
+/// The candidates are the viable nodes of [`filter_node_tree_with`]
+/// (consensus-specs #5509), filtered over the payload-aware tree: before gloas
+/// that is the block filter, and from gloas on a payload variant whose own
+/// branch is unviable is skipped even when its block's other variant is not.
+///
 /// Takes `index` rather than building it, like [`get_filtered_block_tree`]:
 /// [`on_block`] already holds one.
 fn walk_head(
@@ -2769,22 +2893,40 @@ fn walk_head(
     rules: ForkRules,
 ) -> Result<ForkChoiceNode> {
     let tree = PayloadTree { store, rules };
-    let blocks = get_filtered_block_tree(store, index, config)?;
+    let justified_root = store.beacon_justified_checkpoint().root;
+    // The filter's own assertion, first, as the block filter did: an
+    // invalidated justified checkpoint fails the head here.
+    if !index.contains_key(&justified_root) {
+        return Err(Error::SpecAssert("block_root in store.blocks"));
+    }
+    // Before the filter: under gloas this records the payload links it reads.
     let weights = cached_node_weights(store, index, config, committees, rules)?;
     let current_slot = get_current_slot(store, config);
 
     let mut children_of: HashMap<Root, Vec<Root>> = HashMap::new();
-    for (&root, &(_, parent_root)) in &blocks {
+    for (&root, &(_, parent_root)) in index {
         children_of.entry(parent_root).or_default().push(root);
     }
     let block_entry = |root: Root| index.get(&root).copied();
 
+    // The viable nodes (consensus-specs #5509): each payload variant is
+    // filtered on its own, so the descent never steps onto a variant whose
+    // branch ends only in unviable leaves.
     let mut head = ForkChoiceNode {
-        root: store.beacon_justified_checkpoint().root,
+        root: justified_root,
         payload_status: PayloadStatus::Pending,
     };
+    let viable = filter_node_tree_with(
+        head,
+        |node| walk_children(tree, &children_of, node),
+        |root| is_viable_leaf(store, index, root, config),
+    )?;
+    if viable.is_empty() {
+        return head_without_viable_nodes(tree, justified_root);
+    }
     loop {
-        let children = walk_children(tree, &children_of, head)?;
+        let mut children = walk_children(tree, &children_of, head)?;
+        children.retain(|child| viable.contains(child));
         if children.len() <= 1 {
             let Some(only) = children.first() else {
                 return Ok(head);
@@ -2977,9 +3119,15 @@ pub fn seconds_to_milliseconds(seconds: u64) -> u64 {
 }
 
 /// The duration, in milliseconds, that `basis_points` out of
-/// [`constants::BASIS_POINTS`] of a slot spans.
+/// [`constants::BASIS_POINTS`] of a slot spans, rounded to the nearest
+/// millisecond (half up) since consensus-specs #5756 (v1.7.0-beta.5), which
+/// truncated before. The validator client's `SlotClock::offset_into` computes
+/// the same and must stay equal to it.
 pub fn get_slot_component_duration_ms(basis_points: u64, config: &Config) -> u64 {
-    basis_points.saturating_mul(config.slot_duration_ms) / constants::BASIS_POINTS
+    basis_points
+        .saturating_mul(config.slot_duration_ms)
+        .saturating_add(constants::BASIS_POINTS / 2)
+        / constants::BASIS_POINTS
 }
 
 /// How far into a slot, in milliseconds, an attestation is due.
@@ -3183,12 +3331,13 @@ pub fn is_parent_strong(store: &Store, root: Root, config: &Config) -> Result<bo
 /// Whether `root`'s proposer has published more than one block for its slot.
 ///
 /// The specification scans every known block for one sharing `root`'s slot
-/// and proposer. `index` is not free (it is a `Store::block_index` call, a
-/// full `LiveChain` scan), but every caller here has already paid for one for
-/// its own purposes and passes that same result on, so this answers the slot
-/// half with no *further* scan, and pays for [`Store::get_signed_block`] only
-/// on the handful of blocks that actually compete at that one slot, not the
-/// whole indexed history.
+/// and proposer. `index` must hold at least every live block at `root`'s
+/// slot: the whole [`Store::block_index`], or just
+/// [`Store::block_index_at_slot`] for that slot, which the bid gossip rule
+/// passes so that an unauthenticated message never costs a full `LiveChain`
+/// scan. Either way this answers the slot half with no scan of its own, and
+/// pays for [`Store::get_signed_block`] only on the handful of blocks that
+/// actually compete at that one slot, not the whole indexed history.
 pub fn is_proposer_equivocation(
     store: &Store,
     index: &HashMap<Root, (Slot, Root)>,
@@ -3644,11 +3793,11 @@ pub fn is_parent_node_full(store: &Store, block: &SignedBeaconBlock) -> Result<b
 /// only `.root`, has no gloas function here: it answers what the pre-gloas,
 /// index-only [`get_checkpoint_block`] does on any chain both could answer.
 /// Every caller of [`get_checkpoint_block`] in this file
-/// ([`filter_block_tree`]'s leaf check, `validate_on_attestation_indexed` and
-/// [`on_block`]; [`get_voting_source`] never calls it) therefore keeps calling
-/// the pre-gloas version, and the leaf check doing so is what lets
-/// [`get_filtered_block_tree`] serve [`gloas_get_head`] with no per-block
-/// fetch.
+/// ([`is_viable_leaf`], `validate_on_attestation_indexed` and [`on_block`];
+/// [`get_voting_source`] never calls it) therefore keeps calling the
+/// pre-gloas version, and the leaf check doing so is what lets the node
+/// filter ([`get_filtered_node_tree`], the head walk's own) judge a gloas
+/// leaf with no per-block fetch.
 pub fn gloas_get_ancestor(
     store: &Store,
     node: ForkChoiceNode,
@@ -4238,9 +4387,10 @@ pub fn get_node_children(
 /// empty branches with [`get_payload_status_tiebreaker`] rather than weight
 /// alone.
 ///
-/// Reuses the pre-gloas, index-only [`get_filtered_block_tree`] for the
-/// candidate tree: see [`gloas_get_ancestor`]'s own doc for why that
-/// is sound rather than a shortcut.
+/// The candidates are [`get_filtered_node_tree`]'s viable nodes, and with
+/// none the head is the justified root's EMPTY node, never its PENDING one
+/// (consensus-specs #5509, v1.7.0-beta.3). A pre-gloas justified block is the
+/// single FULL node [`get_node_children`] models it as.
 ///
 /// **A reference, not the node's head computation.** [`get_head_node`] runs
 /// [`walk_head`], which reaches the same node from one bottom-up weight table;
@@ -4251,13 +4401,30 @@ pub fn gloas_get_head(
     committees: &CommitteeCache,
 ) -> Result<ForkChoiceNode> {
     let index = store.block_index();
-    let blocks = get_filtered_block_tree(store, &index, config)?;
+    let nodes = get_filtered_node_tree(store, &index, config)?;
+    let justified_root = store.beacon_justified_checkpoint().root;
+    if nodes.is_empty() {
+        let justified_block = store
+            .get_signed_block(&justified_root)
+            .expect("get")
+            .ok_or(Error::SpecAssert("block_root in store.blocks"))?;
+        let payload_status = if is_pre_gloas(&justified_block) {
+            PayloadStatus::Full
+        } else {
+            PayloadStatus::Empty
+        };
+        return Ok(ForkChoiceNode {
+            root: justified_root,
+            payload_status,
+        });
+    }
     let mut head = ForkChoiceNode {
-        root: store.beacon_justified_checkpoint().root,
+        root: justified_root,
         payload_status: PayloadStatus::Pending,
     };
     loop {
-        let children = get_node_children(store, &blocks, head)?;
+        let mut children = get_node_children(store, &index, head)?;
+        children.retain(|child| nodes.contains(child));
         if children.is_empty() {
             return Ok(head);
         }
@@ -4588,23 +4755,34 @@ pub fn verify_data_column_sidecar_inclusion_proof(sidecar: &fulu::DataColumnSide
 }
 
 /// The specification's `is_data_available` for fulu
-/// (`specs/fulu/fork-choice.md`): every column sidecar sampled for this
-/// block must be individually valid.
+/// (`specs/fulu/fork-choice.md`): every column sidecar sampled for the block
+/// at `beacon_block_root` must be individually valid and must belong to that
+/// block.
 ///
 /// Unlike deneb's version, this takes no commitments of its own: fulu's
 /// `is_data_available` does not either, since sampling checks each sidecar
 /// against the commitment list it itself carries
 /// ([`verify_data_column_sidecar`]) rather than the caller cross-checking a
-/// separate list. An evidence value with no sidecars is vacuously
-/// available, matching the specification's `all(... for ... in
-/// column_sidecars)` over an empty sequence; a caller simulating "not all
-/// required columns have been sampled" must reject the block itself rather
-/// than relying on this to do it, since nothing about an empty list is
-/// distinguishable here from "this block needed no sampling at all".
+/// separate list. That list is tied to the block by the two checks
+/// consensus-specs #5765 (v1.7.0-beta.5) added here: the sidecar's header
+/// must hash to `beacon_block_root`, and its inclusion proof must place the
+/// commitments under that header's body root. Without them a valid sidecar of
+/// any other block passed, KZG batch and all.
+///
+/// An evidence value with no sidecars is vacuously available, matching the
+/// specification's `all(... for ... in column_sidecars)` over an empty
+/// sequence; a caller simulating "not all required columns have been sampled"
+/// must reject the block itself rather than relying on this to do it, since
+/// nothing about an empty list is distinguishable here from "this block
+/// needed no sampling at all".
 ///
 /// [`DataAvailability::ColumnsVerified`] is accepted without running anything:
 /// its constructor promised the same checks already ran on each sidecar.
-pub fn is_data_available_columns(evidence: &DataAvailability, config: &Config) -> Result<bool> {
+pub fn is_data_available_columns(
+    beacon_block_root: Root,
+    evidence: &DataAvailability,
+    config: &Config,
+) -> Result<bool> {
     let sidecars = match evidence {
         DataAvailability::Columns(sidecars) => sidecars,
         DataAvailability::NotRequired | DataAvailability::ColumnsVerified => return Ok(true),
@@ -4615,7 +4793,9 @@ pub fn is_data_available_columns(evidence: &DataAvailability, config: &Config) -
         }
     };
     for sidecar in sidecars {
-        if !(verify_data_column_sidecar(sidecar, config)
+        if !(sidecar.signed_block_header.message.hash_tree_root() == beacon_block_root
+            && verify_data_column_sidecar(sidecar, config)
+            && verify_data_column_sidecar_inclusion_proof(sidecar)
             && verify_data_column_sidecar_kzg_proofs(sidecar)?)
         {
             return Ok(false);
@@ -4664,16 +4844,17 @@ pub fn is_data_available_gloas_columns(
 /// rather than being stuck with whatever its post-state's
 /// `current_justified_checkpoint` was at the moment it was imported.
 ///
-/// `extended_totals` is the block's unslashed target balances when the caller
-/// derived them from its parent's cached totals (see
-/// [`totals_from_parent`]); `None` makes this scan the registry once and
-/// cache the result.
+/// `target_totals` is the block's unslashed target balances when the caller
+/// has them: derived from its parent's cached totals (see
+/// [`totals_from_parent`]), or scanned while the execution client was asked
+/// (see [`speculate_transition`]). `None` makes this scan the registry once.
+/// Either way the totals are cached under `block_root`.
 pub fn compute_pulled_up_tip(
     store: &mut Store,
     block_root: Root,
     block_slot: Slot,
     config: &Config,
-    extended_totals: Option<TargetBalances>,
+    target_totals: Option<TargetBalances>,
 ) -> Result<()> {
     let state = store
         .get_state(&block_root)
@@ -4681,7 +4862,7 @@ pub fn compute_pulled_up_tip(
         .ok_or(Error::SpecAssert("block_root in store.block_states"))?;
 
     let (current_justified, finalized) =
-        pulled_up_checkpoints(store, &state, block_root, config, extended_totals)?;
+        pulled_up_checkpoints(store, &state, block_root, config, target_totals)?;
 
     store.set_unrealized_justification(block_root, block_slot, current_justified);
     update_unrealized_checkpoints(store, current_justified, finalized);
@@ -4704,7 +4885,7 @@ pub fn compute_pulled_up_tip(
 /// From altair on this clones nothing: the step reads and writes a handful of
 /// fields, so it runs on a [`JustificationState`] extracted from `state` and
 /// reads the total active balance from the store's cache. The registry is
-/// scanned only when `extended_totals` could not supply the two target
+/// scanned only when `target_totals` could not supply the two target
 /// balances. Phase0 keeps the specification's own shape, since it replays
 /// stored pending attestations instead of reading flags.
 ///
@@ -4716,7 +4897,7 @@ fn pulled_up_checkpoints(
     state: &BeaconState,
     block_root: Root,
     config: &Config,
-    extended_totals: Option<TargetBalances>,
+    target_totals: Option<TargetBalances>,
 ) -> Result<(Checkpoint, Checkpoint)> {
     if state.fork_name() == ForkName::Phase0 {
         return full_pulled_up_checkpoints(state, config);
@@ -4724,9 +4905,10 @@ fn pulled_up_checkpoints(
 
     let mut justification = JustificationState::from_state(state);
     if tracks_epoch(justification.current_epoch) {
-        let totals = match extended_totals {
+        let totals = match target_totals {
             Some(totals) => {
-                // Only an extended total is checked: a scanned one would be
+                // Only a total the caller brought is checked (extended, or
+                // scanned during the speculation): one scanned here would be
                 // compared with a second copy of the same scan.
                 #[cfg(debug_assertions)]
                 assert_eq!(
@@ -4958,19 +5140,18 @@ pub(crate) fn update_proposer_boost_root(
 // on_tick helpers
 // ---------------------------------------------------------------------------
 
-/// Advances `store` to `time`, one slot boundary at a time from where it was.
+/// The specification's `on_tick_per_slot(store, time_ms)`: advances `store`
+/// to `time_ms` (Unix milliseconds), one slot boundary at a time from where
+/// it was.
 ///
-/// `on_tick` is what actually calls this in a loop to catch up more than one
-/// slot at once; called directly, `time` must already be at most one slot
-/// ahead of `store`'s current slot for the "new slot" resets below to fire at
-/// the right boundary.
-pub fn on_tick_per_slot(store: &mut Store, time: u64, config: &Config) {
+/// [`on_tick_ms`] is what actually calls this in a loop to catch up more than
+/// one slot at once; called directly, `time_ms` must already be at most one
+/// slot ahead of `store`'s current slot for the "new slot" resets below to
+/// fire at the right boundary.
+pub fn on_tick_per_slot_ms(store: &mut Store, time_ms: u64, config: &Config) {
     let previous_slot = get_current_slot(store, config);
 
-    // `time` is the specification's seconds; the store's row is milliseconds.
-    store
-        .set_time_ms(seconds_to_milliseconds(time))
-        .expect("set time");
+    store.set_time_ms(time_ms).expect("set time");
 
     let current_slot = get_current_slot(store, config);
 
@@ -5185,19 +5366,35 @@ pub fn update_latest_messages(
 // the same checks as [`on_payload_attestation_message`]; a failure partway
 // leaves the votes of the messages before it, which no valid block can cause.
 
-/// Advances `store` to `time` (Unix seconds), running [`on_tick_per_slot`]
-/// once per slot boundary crossed so that none of them are skipped even if
-/// `time` jumps forward by more than one slot since the last call.
-pub fn on_tick(store: &mut Store, time: u64, config: &Config) {
-    let genesis_time = store.config().genesis_time;
-    let tick_slot = time.saturating_sub(genesis_time) / config.seconds_per_slot;
+/// The specification's `on_tick(store, time_ms)`: advances `store` to
+/// `time_ms` (Unix milliseconds), running [`on_tick_per_slot_ms`] once per
+/// slot boundary crossed so that none of them are skipped even if `time_ms`
+/// jumps forward by more than one slot since the last call.
+///
+/// Milliseconds since consensus-specs #5667/#5668 (v1.7.0-beta.3), which
+/// moved `Store.time` and `Store.genesis_time` to `time_ms` and
+/// `genesis_time_ms`: the sub-slot deadlines (block timeliness, the proposer
+/// reorg cutoff, gloas's payload deadlines) are judged on the millisecond an
+/// event arrived at, not the second. Slot boundaries are
+/// `compute_time_at_slot_ms`, so a slot need not last a whole number of
+/// seconds.
+pub fn on_tick_ms(store: &mut Store, time_ms: u64, config: &Config) {
+    let genesis_time_ms = seconds_to_milliseconds(store.config().genesis_time);
+    let tick_slot = time_ms.saturating_sub(genesis_time_ms) / config.slot_duration_ms;
     while get_current_slot(store, config) < tick_slot {
         let next_slot = get_current_slot(store, config).saturating_add(1);
-        let previous_time =
-            genesis_time.saturating_add(next_slot.saturating_mul(config.seconds_per_slot));
-        on_tick_per_slot(store, previous_time, config);
+        let next_slot_time_ms =
+            genesis_time_ms.saturating_add(next_slot.saturating_mul(config.slot_duration_ms));
+        on_tick_per_slot_ms(store, next_slot_time_ms, config);
     }
-    on_tick_per_slot(store, time, config);
+    on_tick_per_slot_ms(store, time_ms, config);
+}
+
+/// [`on_tick_ms`] at `time`, in Unix seconds: the unit the fixture formats'
+/// `tick` steps still write (the generators convert with
+/// `milliseconds_to_seconds`), and what this crate's tests tick in.
+pub fn on_tick(store: &mut Store, time: u64, config: &Config) {
+    on_tick_ms(store, seconds_to_milliseconds(time), config);
 }
 
 /// Validates and applies `signed_block`, adding it and its resulting
@@ -5243,17 +5440,20 @@ pub fn on_block(
     )
 }
 
-/// The state transition of one block, computed before the execution client's
-/// verdict on its payload is known.
+/// The state transition of one block, computed ahead of [`on_block`]: while the
+/// execution client is asked about its payload, when there is one to ask
+/// about, and on its own otherwise, which keeps the import's store writes a
+/// step of their own (the chain actor's `cl` and `store` sections).
 ///
 /// Opaque on purpose: the only thing a holder can do with one is hand it to
 /// [`on_block_speculative`], which decides whether it may stand in for the
 /// transition `on_block` would otherwise run. Until then it is a local value:
 /// the block, its post-state and its fork choice records have not reached the
-/// store, and dropping it costs only the work. Computing it may still write one
-/// content-keyed cache entry, the boundary balances of an epoch-crossing block's
-/// checkpoint (see [`speculate_transition`]), which is the entry `on_block`'s
-/// own transition would write and is correct whether or not the block imports.
+/// store, and dropping it costs only the work. Computing it may still write
+/// content-keyed cache entries, the checkpoint balances an epoch-crossing or
+/// epoch-first block brings (see [`speculate_transition`]), which are the
+/// entries `on_block` would write and are correct whether or not the block
+/// imports.
 ///
 /// # Why it is the transition `on_block` would run
 ///
@@ -5297,6 +5497,13 @@ pub struct SpeculativeTransition {
     /// speculation's transition never runs again, so its delta has to come
     /// with it.
     target_delta: TargetBalanceDelta,
+    /// The post-state's unslashed target balances, which
+    /// [`compute_pulled_up_tip`] weighs justification with: the parent's
+    /// cached totals plus `target_delta` when they extend, or else one
+    /// registry scan, made here so it overlaps the execution client's answer
+    /// (see [`speculated_target_totals`]). `None` where the import reads no
+    /// totals, or the scan failed, which leaves it to `on_block`.
+    target_totals: Option<TargetBalances>,
 }
 
 impl SpeculativeTransition {
@@ -5354,6 +5561,34 @@ impl SpeculativeTransition {
     }
 }
 
+/// [New in Gloas:EIP7732] The check [`on_block`] makes right after finding the
+/// parent's post-state: a gloas block that builds on its parent's full payload
+/// needs that payload verified by `on_execution_payload_envelope`. Returns the
+/// parent's payload status for a gloas block and `None` before gloas.
+///
+/// One function for both callers, so [`speculate_transition`] refuses exactly
+/// the blocks `on_block` would refuse here.
+fn check_parent_payload(
+    store: &Store,
+    signed_block: &SignedBeaconBlock,
+    parent_root: Root,
+    rules: ForkRules,
+) -> Result<Option<PayloadStatus>> {
+    match rules {
+        ForkRules::Gloas => {
+            let parent_status = get_parent_payload_status(store, signed_block)?;
+            if parent_status == PayloadStatus::Full {
+                verify(
+                    is_payload_verified(store, parent_root),
+                    "is_payload_verified(store, block.parent_root)",
+                )?;
+            }
+            Ok(Some(parent_status))
+        }
+        ForkRules::PreGloas => Ok(None),
+    }
+}
+
 /// The checks [`on_block`] makes between finding the parent's post-state and
 /// the data-availability check: the block is not from the future, it is later
 /// than the finalized epoch's first slot, and its parent descends from the
@@ -5400,12 +5635,23 @@ fn check_timely_and_on_the_finalized_chain(
 /// Runs `signed_block`'s state transition against its parent's post-state with
 /// the execution engine assumed valid, without importing anything.
 ///
-/// The store is only read, with one exception: an epoch-crossing block's
+/// It also makes the two registry passes `on_block` would otherwise make after
+/// the transition, since both read the post-state alone and so need no
+/// verdict: at an epoch's first slot, the balances of the checkpoint the block
+/// is ([`cache_first_slot_balances`]), and, when the parent's cached totals do
+/// not extend to the block, its unslashed target balances
+/// ([`speculated_target_totals`]). Both cost a pass over the registry, which on
+/// mainnet is tens of milliseconds, and made here they overlap the execution
+/// client's answer instead of following it. Done for a block that never
+/// imports (an `INVALID` verdict, a block held), the work is wasted, and the
+/// first leaves one entry nothing will read in a bounded cache.
+///
+/// The store is only read, with two exceptions, both keyed by a checkpoint
+/// and so right whatever becomes of the block: an epoch-crossing block's
 /// transition caches its boundary checkpoint's balances
 /// ([`cache_boundary_balances`]) and counts a precomputed-state lookup, exactly
-/// as `on_block`'s own transition would. The entry is keyed by the checkpoint
-/// and built from the parent's state alone, so it is right whatever becomes of
-/// the block.
+/// as `on_block`'s own transition would, and an epoch's first block caches its
+/// own checkpoint's balances, as `on_block` would after the transition.
 ///
 /// `None` when the parent has no post-state, the same condition under which
 /// `on_block` fails with `block.parent_root in store.block_states`; the caller
@@ -5415,20 +5661,22 @@ fn check_timely_and_on_the_finalized_chain(
 /// on its own lookup and reports it there.
 ///
 /// Also `None` for a block `on_block` would refuse before its own transition:
-/// one that already has a post-state, one from the future, one at or before
-/// the finalized epoch's first slot, or one whose parent does not descend from
-/// the finalized checkpoint (see [`check_timely_and_on_the_finalized_chain`],
-/// which both run). A block arriving over req/resp carries no gossip-checked
+/// one that already has a post-state, a gloas block whose parent's full
+/// payload is not verified (see [`check_parent_payload`]), one from the
+/// future, one at or before the finalized epoch's first slot, or one whose
+/// parent does not descend from the finalized checkpoint (see
+/// [`check_timely_and_on_the_finalized_chain`]); both functions are the ones
+/// `on_block` runs. A block arriving over req/resp carries no gossip-checked
 /// signature, and the transition checks it only after advancing the parent's
 /// state to the block's slot, so without this a block `on_block` rejects for
-/// free could make the actor run that advance first. Two of `on_block`'s
-/// guards are left to the caller, since neither can fire for a block the actor
+/// free could make the actor run that advance first. One of `on_block`'s
+/// guards is left to the caller, since it cannot fire for a block the actor
 /// speculates on: data availability, which `process_block` checks before it
-/// asks the execution client, and gloas's parent-payload check, since a gloas
-/// block carries no payload to ask about. An error the store reports for the
-/// known-root, parent-state or `LiveChain` read is `None` too, for the reason
-/// above. The finalized checkpoint and the store's clock are read the way the
-/// import path already reads them before it gets here
+/// gets here. An error the store reports for the known-root, parent-state or
+/// `LiveChain` read is `None` too, for the reason above; the gloas check's
+/// parent-block read panics on one, as the same read in `on_block` does,
+/// which runs next. The finalized checkpoint and the store's clock are
+/// read the way the import path already reads them before it gets here
 /// (`process_or_pend_block`, `process_block`), so this adds no panic that path
 /// lacks.
 ///
@@ -5447,6 +5695,8 @@ pub fn speculate_transition(
         return None;
     }
     let parent_state = store.get_state(&parent_root).ok().flatten()?;
+    let rules = ForkRules::of(signed_block.fork_name());
+    check_parent_payload(store, signed_block, parent_root, rules).ok()?;
     let index = store.get_live_chain().ok()?;
     check_timely_and_on_the_finalized_chain(store, signed_block, parent_root, config, &index)
         .ok()?;
@@ -5476,13 +5726,47 @@ pub fn speculate_transition(
             ..Default::default()
         },
     );
+    let target_totals = transition.as_ref().ok().and_then(|post_state| {
+        cache_first_slot_balances(store, post_state, block_root);
+        speculated_target_totals(store, signed_block, &target_delta, post_state)
+    });
     Some(SpeculativeTransition {
         block_root,
         parent_root,
         engine,
         transition,
         target_delta,
+        target_totals,
     })
+}
+
+/// The unslashed target balances of `post_state`, `block`'s post-state, as
+/// [`compute_pulled_up_tip`] would find them: the parent's cached totals plus
+/// `delta` when they extend to the block ([`totals_from_parent`]), and
+/// otherwise one scan of the registry. The scan is what an epoch's first block
+/// costs, since its parent's totals belong to the epoch before.
+///
+/// `None` where [`pulled_up_checkpoints`] reads no totals (phase0, and the
+/// first two epochs, see [`tracks_epoch`]), and when the scan fails: that is
+/// optional work done ahead of the import, so the import repeats the scan and
+/// reports the failure itself.
+fn speculated_target_totals(
+    store: &Store,
+    block: &SignedBeaconBlock,
+    delta: &TargetBalanceDelta,
+    post_state: &BeaconState,
+) -> Option<TargetBalances> {
+    let parent_root = block.parent_root();
+    let extended = totals_from_parent(&store.target_balance_cache(), &parent_root, block, delta);
+    if extended.is_some() {
+        return extended;
+    }
+    let reads_totals =
+        post_state.fork_name() != ForkName::Phase0 && tracks_epoch(get_current_epoch(post_state));
+    if !reads_totals {
+        return None;
+    }
+    compute_target_balances(post_state).ok()
 }
 
 /// [`on_block`] with an optional transition computed ahead of time.
@@ -5558,19 +5842,7 @@ pub fn on_block_speculative(
     // (recorded once the block is stored, below) rather than decoded again on
     // every head computation.
     let rules = ForkRules::of(signed_block.fork_name());
-    let parent_status = match rules {
-        ForkRules::Gloas => {
-            let parent_status = get_parent_payload_status(store, &signed_block)?;
-            if parent_status == PayloadStatus::Full {
-                verify(
-                    is_payload_verified(store, parent_root),
-                    "is_payload_verified(store, block.parent_root)",
-                )?;
-            }
-            Some(parent_status)
-        }
-        ForkRules::PreGloas => None,
-    };
+    let parent_status = check_parent_payload(store, &signed_block, parent_root, rules)?;
     let payload_link = rules.payload_link(parent_status);
 
     // `mut`, and kept alive for the rest of this function: the finalized-chain
@@ -5612,7 +5884,7 @@ pub fn on_block_speculative(
         }
         SignedBeaconBlock::Fulu(_) => {
             verify(
-                is_data_available_columns(blob_evidence, config)?,
+                is_data_available_columns(block_root, blob_evidence, config)?,
                 "is_data_available(hash_tree_root(block))",
             )?;
             None
@@ -5680,20 +5952,25 @@ pub fn on_block_speculative(
             },
         )
     };
-    // A used speculation brings the delta its own transition collected.
-    let (transition, target_delta) = match usable {
+    // A used speculation brings the delta its own transition collected, and
+    // the totals it worked out from it (scanned, at an epoch's first block).
+    let (transition, target_delta, speculated_totals) = match usable {
         Some(speculation) => {
             #[cfg(debug_assertions)]
             {
                 let fresh_delta = TargetBalanceDelta::default();
                 speculation.assert_agrees_with(&fresh_transition(&fresh_delta), &fresh_delta);
             }
-            (speculation.transition, speculation.target_delta)
+            (
+                speculation.transition,
+                speculation.target_delta,
+                speculation.target_totals,
+            )
         }
         None => {
             let target_delta = TargetBalanceDelta::default();
             let transition = fresh_transition(&target_delta);
-            (transition, target_delta)
+            (transition, target_delta, None)
         }
     };
 
@@ -5739,19 +6016,22 @@ pub fn on_block_speculative(
 
     let mut state = transition?;
 
-    // The block's target balances when its parent's are cached for this epoch
-    // and the block slashes no one. Read before `signed_block` moves into the
-    // store.
-    let extended_totals = totals_from_parent(
-        &store.target_balance_cache(),
-        &parent_root,
-        &signed_block,
-        &target_delta,
-    );
+    // The block's target balances: the speculation's, or, when its parent's
+    // are cached for this epoch and the block slashes no one, those extended.
+    // Read before `signed_block` moves into the store.
+    let target_totals = speculated_totals.or_else(|| {
+        totals_from_parent(
+            &store.target_balance_cache(),
+            &parent_root,
+            &signed_block,
+            &target_delta,
+        )
+    });
 
     // A block at its epoch's first slot is its own epoch-boundary block: its
     // post-state is the checkpoint state. Cached at import so the tick that
-    // justifies it finds the balances built; see `justified_balances`.
+    // justifies it finds the balances built; see `justified_balances`. A used
+    // speculation built them already, which makes this a lookup.
     cache_first_slot_balances(store, &state, block_root);
 
     // Cache the state root in the latest block header. Sound because the
@@ -5892,7 +6172,7 @@ pub fn on_block_speculative(
     update_checkpoints(store, current_justified, finalized);
 
     // Eagerly compute unrealized justification and finality.
-    compute_pulled_up_tip(store, block_root, block_slot, config, extended_totals)?;
+    compute_pulled_up_tip(store, block_root, block_slot, config, target_totals)?;
 
     Ok(())
 }
@@ -7905,10 +8185,16 @@ mod tests {
     /// signatures over [`test_state::secret_key_for`]'s key, so the real,
     /// signature-checking [`on_block`] accepts it.
     fn store_with_valid_child() -> (Config, Store, SignedBeaconBlock) {
+        store_with_valid_child_after(1)
+    }
+
+    /// [`store_with_valid_child`] with the child `slots` after the anchor,
+    /// so a test can put it at an epoch's first slot.
+    fn store_with_valid_child_after(slots: Slot) -> (Config, Store, SignedBeaconBlock) {
         let config = Config::active();
         let (anchor_state, anchor_block) = anchor_pair_with(1);
         let anchor_root = anchor_block.message_hash_tree_root();
-        let target_slot = anchor_state.slot() + 1;
+        let target_slot = anchor_state.slot() + slots;
 
         // The proposer and signing domain for `target_slot` only depend on
         // advancing the slot clock, not on the block itself, so these are
@@ -8135,6 +8421,120 @@ mod tests {
                  block index must be identical"
             );
         }
+    }
+
+    /// An epoch's first block is its own checkpoint, whose balances its import
+    /// builds. The speculation builds them, while the execution client is
+    /// asked, and the import that uses it finds them cached rather than
+    /// building them again, leaving the store as an import without one does.
+    #[test]
+    fn a_speculation_builds_an_epoch_first_blocks_checkpoint_balances() {
+        let config = Config::active();
+        let first_slot_child = || store_with_valid_child_after(preset::slots_per_epoch());
+        let (_, mut store, block) = first_slot_child();
+        let root = block.message_hash_tree_root();
+        let epoch = compute_epoch_at_slot(block.slot());
+        assert_eq!(
+            block.slot(),
+            compute_start_slot_at_epoch(epoch),
+            "the premise: the block is its epoch's first"
+        );
+        let checkpoint = Checkpoint { epoch, root };
+        assert!(store.justified_balances(&checkpoint).is_none());
+
+        let speculation = honest_speculation(&store, &block, &config).expect("speculated");
+        let built = store
+            .justified_balances(&checkpoint)
+            .expect("the speculation built the checkpoint's balances");
+        on_block_speculative(
+            &mut store,
+            block,
+            &config,
+            &DataAvailability::NotRequired,
+            &PayloadValidity::Validated,
+            &CommitteeCache::default(),
+            Some(speculation),
+        )
+        .expect("the speculated import succeeds");
+        let cached = store
+            .justified_balances(&checkpoint)
+            .expect("still cached after the import");
+        assert!(
+            Arc::ptr_eq(&built, &cached),
+            "the import reused the speculation's balances"
+        );
+
+        let (_, mut plain, block) = first_slot_child();
+        on_block(
+            &mut plain,
+            block,
+            &config,
+            &DataAvailability::NotRequired,
+            &PayloadValidity::Validated,
+            &CommitteeCache::default(),
+        )
+        .expect("the plain import succeeds");
+        assert!(plain.justified_balances(&checkpoint).is_some());
+        assert_eq!(
+            observed(&mut store, root, &config),
+            observed(&mut plain, root, &config)
+        );
+        assert_eq!(
+            store.unrealized_justification(&root),
+            plain.unrealized_justification(&root)
+        );
+    }
+
+    /// The totals a speculation carries are the parent's extended when they
+    /// can be, a scan when they cannot, and none where the import reads none.
+    #[test]
+    fn speculated_target_totals_extend_the_parent_or_scan() {
+        let (_, store, _) = store_with_valid_child();
+        let tracked_slot = compute_start_slot_at_epoch(2);
+        let mut state = test_state::with_validators_at(ForkName::Altair, 4);
+        *state.slot_mut() = tracked_slot;
+        let delta = TargetBalanceDelta::default();
+        delta.record_new_target(true, 5, false);
+
+        // No entry for the parent, as at an epoch's first block: the scan.
+        let parent = Root::repeat_byte(0x11);
+        let child = block(tracked_slot, parent);
+        let scanned = compute_target_balances(&state).expect("the scan succeeds");
+        assert_eq!(
+            speculated_target_totals(&store, &child, &delta, &state),
+            Some(scanned)
+        );
+
+        // The parent's totals for the block's own epoch: extended by the delta.
+        let parent_totals = TargetBalances {
+            epoch: 2,
+            previous: 7,
+            current: 11,
+        };
+        store.target_balance_cache().insert(parent, parent_totals);
+        assert_eq!(
+            speculated_target_totals(&store, &child, &delta, &state),
+            Some(TargetBalances {
+                current: 16,
+                ..parent_totals
+            })
+        );
+
+        // Where justification weighs no totals: the first two epochs, and
+        // phase0, which replays attestations instead.
+        let orphan = block(tracked_slot, Root::repeat_byte(0x22));
+        let early = test_state::with_validators_at(ForkName::Altair, 4);
+        assert!(!tracks_epoch(get_current_epoch(&early)), "the premise");
+        assert_eq!(
+            speculated_target_totals(&store, &orphan, &delta, &early),
+            None
+        );
+        let mut phase0 = test_state::with_validators(4);
+        *phase0.slot_mut() = tracked_slot;
+        assert_eq!(
+            speculated_target_totals(&store, &orphan, &delta, &phase0),
+            None
+        );
     }
 
     /// A speculation whose outcome is a marker nothing else produces, so the
@@ -10524,6 +10924,7 @@ mod tests {
         let config = Config::active();
         assert!(
             is_data_available_columns(
+                Root::ZERO,
                 &DataAvailability::Blobs {
                     blobs: Vec::new(),
                     proofs: Vec::new(),
