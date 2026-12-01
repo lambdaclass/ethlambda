@@ -1245,13 +1245,20 @@ wrote for local keystores loads as it is; those fields are not kept when the
 file is next rewritten. The `url` must not carry credentials, a query string
 or a fragment.
 
-The signer is reached over HTTP or HTTPS. HTTPS is verified against the Mozilla
-root store bundled into the binary (`webpki-roots`), **not** the operating
-system's trust store, and no other CA can be added: a signer behind an internal
-or self-signed CA fails every TLS handshake, and every signature for its keys
-is then counted as a signing failure. Client certificates are not supported
-either. Put such a signer behind a certificate from a public CA, or reach it
-over plain HTTP on a private network.
+The signer is reached over HTTP or HTTPS. HTTPS is verified against the
+operating system's trust store plus the Mozilla root store bundled into the
+binary (`webpki-roots`), as is every HTTPS request ethlambda itself makes
+(checkpoint sync, the Engine API, a builder relay, the beacon node API,
+ClickHouse telemetry; embedded ethrex's own requests read the system store
+alone). A signer behind an internal CA is therefore reached once
+that CA is in the system store, or in a PEM file named by `SSL_CERT_FILE` (or a
+directory named by `SSL_CERT_DIR`), which then stands in for the system store.
+The store is read when a client is built, which for all but a signer added
+through the keymanager API is at startup, so a CA added later takes a restart.
+There is no per-signer CA option (Lighthouse's
+`root_certificate_path`), and a signer whose CA is in neither store fails every
+TLS handshake, every signature for its keys then counting as a signing failure.
+Client certificates are not supported.
 
 ### The keymanager API
 
