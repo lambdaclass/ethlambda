@@ -28,7 +28,7 @@ use spawned_concurrency::tasks::Context;
 use tracing::{debug, error, info, trace, warn};
 
 use super::{
-    encoding::{compress_message, decompress_message},
+    encoding::{DecompressError, compress_message, decompress_message, decompress_message_within},
     messages::{
         AGGREGATION_TOPIC_KIND, ATTESTATION_SUBNET_TOPIC_PREFIX, BLOCK_TOPIC_KIND,
         attestation_subnet_topic, topic_kind,
@@ -38,7 +38,8 @@ use crate::beacon::column_checks::{ColumnArrival, check_and_forward, passed_rows
 use crate::beacon::constants::ATTESTATION_SUBNET_COUNT;
 use crate::beacon::decode::BeaconGossip;
 use crate::beacon::verdict::{self, Dispatch, GossipId, Validated};
-use crate::beacon::{BeaconWire, decode as beacon_decode, topics as beacon_topics};
+use crate::beacon::{BeaconWire, decode as beacon_decode, size_bounds, topics as beacon_topics};
+use crate::swarm_adapter::PublishOutcome;
 use crate::{P2PServer, metrics};
 
 /// What `P2PServer` does with a gossip message, whichever chain it came from.
@@ -90,11 +91,19 @@ pub async fn handle_gossip_message(
     );
 
     let compressed_len = message.data.len();
-    let Some(payload) = decompress(&message.data, kind) else {
-        if let Some(id) = beacon_id {
-            verdict::report(server, id, Outcome::Reject(RejectReason::Decompress));
+    let bound = beacon_payload_bound(server, message.topic.as_str(), kind);
+    let payload = match decompress(&message.data, kind, bound) {
+        Ok(payload) => payload,
+        Err(err) => {
+            if let Some(id) = beacon_id {
+                let reason = match err {
+                    DecompressError::TooLarge { .. } => RejectReason::Oversized,
+                    DecompressError::Snap(_) => RejectReason::Decompress,
+                };
+                verdict::report(server, id, Outcome::Reject(reason));
+            }
+            return;
         }
-        return;
     };
 
     match kind {
@@ -125,15 +134,32 @@ pub async fn handle_gossip_message(
 /// verbatim would give the metric one label value per subnet rather than one
 /// per family, the same collapse every other beacon gossip counter already
 /// does for those two families.
-fn decompress(data: &[u8], kind: &str) -> Option<Vec<u8>> {
-    decompress_message(data)
-        .inspect_err(|err| {
-            error!(%err, kind, "Failed to decompress gossipped message");
-            if let Some(metric_kind) = beacon_topics::metric_kind(kind) {
-                metrics::inc_beacon_gossip(metric_kind, "decompress_failed");
-            }
-        })
-        .ok()
+///
+/// `bound` is the topic's type-specific byte bound, when it has one the SSZ
+/// decoder does not enforce (see [`beacon_payload_bound`]).
+fn decompress(data: &[u8], kind: &str, bound: Option<usize>) -> Result<Vec<u8>, DecompressError> {
+    let decompressed = match bound {
+        Some(bound) => decompress_message_within(data, bound),
+        None => decompress_message(data),
+    };
+    decompressed.inspect_err(|err| {
+        error!(%err, kind, "Failed to decompress gossipped message");
+        if let Some(metric_kind) = beacon_topics::metric_kind(kind) {
+            metrics::inc_beacon_gossip(metric_kind, "decompress_failed");
+        }
+    })
+}
+
+/// The byte bound a beacon gossip payload on `topic` must decompress within,
+/// below `MAX_PAYLOAD_SIZE`: gloas's EIP-7688 bounds, by the fork of the
+/// topic's own digest (see [`crate::beacon::size_bounds`]). `None` on a lean
+/// node, and for every topic whose type bounds itself at decode.
+fn beacon_payload_bound(server: &P2PServer, topic: &str, kind: &str) -> Option<usize> {
+    let wire = server.wire.beacon()?;
+    let topic_fork = beacon_topics::topic_digest(topic)
+        .and_then(|digest| wire.schedule.fork_for_digest(digest))
+        .unwrap_or(wire.fork);
+    size_bounds::gossip_payload_bound(topic_fork, kind, &wire.config)
 }
 
 /// SSZ-decode a lean gossip payload, or `None` after logging why.
@@ -270,7 +296,7 @@ fn handle_beacon_gossip(
             | beacon_topics::ATTESTER_SLASHING
             | beacon_topics::BLS_TO_EXECUTION_CHANGE
     ) {
-        triage_operation(server, wire, kind, payload)
+        triage_operation(server, wire, topic_fork, kind, payload)
     } else if let Some(subnet_id) = beacon_topics::sync_committee_subnet(kind) {
         triage_sync_committee_message(server, payload, subnet_id)
     } else if kind == beacon_topics::SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF {
@@ -568,8 +594,24 @@ fn triage_payload_attestation(server: &P2PServer, payload: &[u8]) -> Dispatch {
 /// `proposer_slashing`, `attester_slashing`, `bls_to_execution_change`) and run
 /// its cheap gossip checks: a verdict already, or the operation for
 /// [`verdict::spawn_stateful_checks`] to take further.
-fn triage_operation(server: &P2PServer, wire: &BeaconWire, kind: &str, payload: &[u8]) -> Dispatch {
-    let operation = match beacon_decode::decode_gossip(&wire.config, kind, payload) {
+///
+/// An attester slashing is decoded in the container of `topic_fork`, the fork
+/// of the topic's digest, since that, not the slot of the votes it carries,
+/// sets the payload's type.
+fn triage_operation(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    topic_fork: ForkName,
+    kind: &str,
+    payload: &[u8],
+) -> Dispatch {
+    let decoded = if kind == beacon_topics::ATTESTER_SLASHING {
+        beacon_decode::decode_attester_slashing(topic_fork, payload)
+            .map(|slashing| BeaconGossip::AttesterSlashing(Box::new(slashing)))
+    } else {
+        beacon_decode::decode_gossip(&wire.config, kind, payload)
+    };
+    let operation = match decoded {
         Ok(BeaconGossip::VoluntaryExit(exit)) => BeaconOperation::VoluntaryExit(exit),
         Ok(BeaconGossip::ProposerSlashing(slashing)) => {
             BeaconOperation::ProposerSlashing(*slashing)
@@ -578,11 +620,22 @@ fn triage_operation(server: &P2PServer, wire: &BeaconWire, kind: &str, payload: 
             beacon_decode::AttesterSlashing::Electra(slashing) => {
                 BeaconOperation::AttesterSlashing(slashing)
             }
-            // The pool and the block builder only hold electra's shape:
-            // electra is the earliest fork this node produces blocks for, and
-            // it produces none for gloas.
-            beacon_decode::AttesterSlashing::Phase0(_)
-            | beacon_decode::AttesterSlashing::Gloas(_) => {
+            // The pool, the rules and block production hold electra's shape,
+            // which every gloas slashing converts to unless one of its
+            // attestations names more than `MAX_VALIDATORS_PER_SLOT`
+            // attesters, which gloas's `is_valid_indexed_attestation` rejects.
+            beacon_decode::AttesterSlashing::Gloas(slashing) => {
+                match ethlambda_types::beacon::containers::electra::AttesterSlashing::try_from(
+                    &slashing,
+                ) {
+                    Ok(slashing) => BeaconOperation::AttesterSlashing(slashing),
+                    Err(_) => {
+                        return Dispatch::Report(Outcome::Reject(RejectReason::InvalidOperation));
+                    }
+                }
+            }
+            // Electra is the earliest fork this node validates operations for.
+            beacon_decode::AttesterSlashing::Phase0(_) => {
                 return Dispatch::Report(Outcome::Ignore(IgnoreReason::NoConsumer));
             }
         },
@@ -1057,15 +1110,12 @@ pub async fn publish_execution_payload_envelope(
         digest,
         beacon_topics::EXECUTION_PAYLOAD,
     ));
-    server
+    // Read once the columns and the chain actor have their share: the publish
+    // is queued now, in order, and only its answer waits.
+    let envelope_published = server
         .swarm_handle
-        .publish(topic, compress_message(&envelope.to_ssz()));
-    info!(
-        slot,
-        builder_index = envelope.message.builder_index,
-        block_root = %ShortRoot(&block_root.0),
-        "Published execution payload envelope to gossipsub"
-    );
+        .publish_reporting(topic, compress_message(&envelope.to_ssz()));
+    let builder_index = envelope.message.builder_index;
 
     let mut published_columns = 0usize;
     for sidecar in &sidecars {
@@ -1103,6 +1153,27 @@ pub async fn publish_execution_payload_envelope(
         sidecars,
         ColumnArrival::received("local", Instant::now()),
     );
+    match envelope_published.outcome().await {
+        PublishOutcome::Published => info!(
+            slot,
+            builder_index,
+            block_root = %ShortRoot(&block_root.0),
+            "Published execution payload envelope to gossipsub"
+        ),
+        PublishOutcome::Duplicate => debug!(
+            slot,
+            builder_index,
+            block_root = %ShortRoot(&block_root.0),
+            "Gossipsub already holds this execution payload envelope; not sent again"
+        ),
+        PublishOutcome::Failed(err) => warn!(
+            slot,
+            builder_index,
+            block_root = %ShortRoot(&block_root.0),
+            %err,
+            "Failed to publish execution payload envelope to gossipsub"
+        ),
+    }
 }
 
 /// Gossip a payload attestation message a validator client signed, handed
@@ -1138,23 +1209,44 @@ pub async fn publish_payload_attestation_message(
         digest,
         beacon_topics::PAYLOAD_ATTESTATION_MESSAGE,
     ));
-    server
+    // Read once the chain actor has the vote: the publish is queued now, and
+    // only its answer waits.
+    let published = server
         .swarm_handle
-        .publish(topic, compress_message(&message.to_ssz()));
+        .publish_reporting(topic, compress_message(&message.to_ssz()));
     server.seen_payload_attestations.record(slot, validator);
-    info!(
-        slot,
-        validator,
-        block_root = %ShortRoot(&message.data.beacon_block_root.0),
-        payload_present = message.data.payload_present,
-        "Published payload attestation to gossipsub"
-    );
+    let block_root = message.data.beacon_block_root;
+    let payload_present = message.data.payload_present;
     if let Some(ref blockchain) = server.blockchain {
         let _ = blockchain
             .new_payload_attestation_message(message, BlockArrival::now())
             .inspect_err(
                 |err| error!(%err, "Failed to hand the published payload attestation to the chain"),
             );
+    }
+    match published.outcome().await {
+        PublishOutcome::Published => info!(
+            slot,
+            validator,
+            block_root = %ShortRoot(&block_root.0),
+            payload_present,
+            "Published payload attestation to gossipsub"
+        ),
+        PublishOutcome::Duplicate => debug!(
+            slot,
+            validator,
+            block_root = %ShortRoot(&block_root.0),
+            payload_present,
+            "Gossipsub already holds this payload attestation; not sent again"
+        ),
+        PublishOutcome::Failed(err) => warn!(
+            slot,
+            validator,
+            block_root = %ShortRoot(&block_root.0),
+            payload_present,
+            %err,
+            "Failed to publish payload attestation to gossipsub"
+        ),
     }
 }
 
@@ -1707,9 +1799,56 @@ mod tests {
             .expect("a beacon server has a beacon wire");
 
         assert!(matches!(
-            triage_operation(&server, wire, beacon_topics::VOLUNTARY_EXIT, &[0xff; 3]),
+            triage_operation(
+                &server,
+                wire,
+                wire.fork,
+                beacon_topics::VOLUNTARY_EXIT,
+                &[0xff; 3]
+            ),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
+    }
+
+    /// A gloas topic carries gloas's container whatever the slot of the votes
+    /// in it, and the slashing reaches the rules in electra's shape.
+    #[tokio::test]
+    async fn a_gloas_attester_slashing_is_decoded_by_the_topics_fork() {
+        use ethlambda_types::beacon::containers::{electra, gloas};
+        let server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let wire = server
+            .wire
+            .beacon()
+            .expect("a beacon server has a beacon wire");
+        // Two votes for one target epoch over different blocks: a double vote,
+        // which the cheap checks pass on. Slot 0 is a phase0 slot by mainnet's
+        // schedule, so decoding by the votes' slot would have read phase0's
+        // container, which nothing consumes.
+        let indexed = |indices: Vec<u64>, block: u8| electra::IndexedAttestation {
+            attesting_indices: indices.try_into().unwrap(),
+            data: ethlambda_types::beacon::containers::shared::AttestationData {
+                beacon_block_root: ethlambda_types::beacon::primitives::Root::repeat_byte(block),
+                ..Default::default()
+            },
+            signature: Default::default(),
+        };
+        let slashing = electra::AttesterSlashing {
+            attestation_1: indexed(vec![1, 2], 1),
+            attestation_2: indexed(vec![2, 3], 2),
+        };
+        let payload = gloas::AttesterSlashing::from(&slashing).to_ssz();
+
+        let dispatch = triage_operation(
+            &server,
+            wire,
+            ForkName::Gloas,
+            beacon_topics::ATTESTER_SLASHING,
+            &payload,
+        );
+        let Dispatch::Validate(Validated::Operation(operation)) = dispatch else {
+            panic!("a decodable slashing goes on to the stateful checks");
+        };
+        assert_eq!(*operation, BeaconOperation::AttesterSlashing(slashing));
     }
 
     #[tokio::test]
@@ -1729,7 +1868,13 @@ mod tests {
         let payload = exit.to_ssz();
 
         assert!(matches!(
-            triage_operation(&server, wire, beacon_topics::VOLUNTARY_EXIT, &payload),
+            triage_operation(
+                &server,
+                wire,
+                wire.fork,
+                beacon_topics::VOLUNTARY_EXIT,
+                &payload
+            ),
             Dispatch::Validate(Validated::Operation(_))
         ));
     }

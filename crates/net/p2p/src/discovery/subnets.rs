@@ -44,6 +44,7 @@ use tokio::task::JoinHandle;
 use tracing::debug;
 
 use super::admission::{DiscoveredPeer, LeanFilter};
+use super::dial::connected_peers_per_id;
 use super::enr::{ATTNETS_ENR_KEY, attnets_has};
 use crate::ConnectionDirection;
 
@@ -195,25 +196,18 @@ impl Drop for SubnetHunt {
 /// The subscribed subnets fewer than [`TARGET_SUBNET_PEERS`] connected peers
 /// advertise.
 ///
-/// Counted from `peer_attnets`, which holds the `attnets` of peers this node
-/// dialed from discovery: an inbound peer never shows us its ENR, so it covers
-/// nothing here. That undercounts, which makes the hunt more eager than it has
-/// to be, never blind to a real gap.
+/// Counted from `peer_attnets`: what each connected peer's record said when
+/// this node dialed it, or its `MetaData` answer once it has given one, which
+/// every beacon peer does, one that dialed us included. A peer that has told
+/// us neither covers nothing here, which on lean is every peer not dialed from
+/// discovery. That undercounts, which makes the hunt more eager than it has to
+/// be, never blind to a real gap.
 fn short_subnets(
     subscribed: &HashSet<u64>,
     peer_attnets: &HashMap<PeerId, Vec<u64>>,
     connected_peers: &HashMap<PeerId, ConnectionDirection>,
 ) -> BTreeSet<u64> {
-    let mut peers_on: HashMap<u64, usize> = HashMap::new();
-    for subnets in peer_attnets
-        .iter()
-        .filter(|(peer, _)| connected_peers.contains_key(peer))
-        .map(|(_, subnets)| subnets)
-    {
-        for subnet in subnets.iter().filter(|subnet| subscribed.contains(subnet)) {
-            *peers_on.entry(*subnet).or_insert(0) += 1;
-        }
-    }
+    let peers_on = connected_peers_per_id(peer_attnets, connected_peers);
     subscribed
         .iter()
         .copied()

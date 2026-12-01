@@ -36,8 +36,8 @@ use ethlambda_types::beacon::constants;
 use ethlambda_types::beacon::primitives::ForkDigest;
 
 use super::enr::{
-    ATTNETS_ENR_KEY, CGC_ENR_KEY, ETH2_ENR_KEY, EnrForkId, node_id_from_peer_id, read_ip,
-    read_public_key, read_quic_port, read_tcp_port, subnets_from_attnets,
+    ATTNETS_ENR_KEY, CGC_ENR_KEY, ETH2_ENR_KEY, EnrForkId, read_ip, read_public_key,
+    read_quic_port, read_tcp_port, subnets_from_attnets,
 };
 use super::node_id::node_id_from_public_key;
 use crate::dial_addrs;
@@ -125,12 +125,22 @@ impl DialTargets {
     /// its place in line, as ethrex's connection pool does: moving it to the
     /// back would mean finding it in `order` first, a linear scan on every
     /// republished record.
+    ///
+    /// An older record than the one filed changes nothing. Discovery runs the
+    /// filter on every sighting of a node it holds no contact for, whatever
+    /// the record's `seq`, and that is most of the nodes it knows: a lagging
+    /// peer relaying a node's previous record would otherwise put the node's
+    /// old address back over its current one.
     fn record(&self, peer: DiscoveredPeer) {
         let mut targets = self.lock();
         let node_id = peer.node_id;
-        if targets.by_id.insert(node_id, peer).is_some() {
+        if let Some(filed) = targets.by_id.get_mut(&node_id) {
+            if filed.record.seq <= peer.record.seq {
+                *filed = peer;
+            }
             return;
         }
+        targets.by_id.insert(node_id, peer);
         targets.order.push_back(node_id);
         if targets.order.len() > MAX_DIAL_TARGETS
             && let Some(oldest) = targets.order.pop_front()
@@ -143,18 +153,28 @@ impl DialTargets {
         }
     }
 
-    /// Forget a peer whose latest record no longer passes admission.
+    /// Forget a peer whose latest record no longer passes admission. `seq` is
+    /// the rejected record's.
     ///
     /// Discovery stops offering it either way, so this is about not keeping a
     /// stale multiaddr for a peer that moved off our network.
-    fn forget(&self, node_id: &H256) {
+    ///
+    /// A rejected record older than the one filed is not the node's latest, and
+    /// says nothing about where the node is now, so the target stays: see
+    /// [`Self::record`] for how such a record gets here.
+    fn forget(&self, node_id: &H256, seq: u64) {
         let mut targets = self.lock();
         // Every rejected record lands here, but only one that used to pass is
         // filed, which is rare enough to afford the linear scan of `order`.
         // The id cannot stay there: `order` would then outnumber the map and
         // evict before it is full, and a node filed again later would hold two
         // places in line and be evicted at the older one.
-        if targets.by_id.remove(node_id).is_some() {
+        let superseded = targets
+            .by_id
+            .get(node_id)
+            .is_some_and(|filed| filed.record.seq <= seq);
+        if superseded {
+            targets.by_id.remove(node_id);
             targets.order.retain(|id| id != node_id);
         }
     }
@@ -309,11 +329,14 @@ impl PeerFilter for LeanFilter {
                     "Rejecting discovered peer"
                 );
                 // A peer that used to pass and no longer does must not leave a
-                // dialable address behind: this is the same record being judged
-                // afresh at a higher `seq`, which is how a node announces it
-                // moved. Nothing to remove for a peer that never passed.
+                // dialable address behind. A node announces that it moved by
+                // publishing a record at a higher `seq`, and that record being
+                // turned down is what this is for; an older one than the record
+                // filed is left to say nothing ([`DialTargets::forget`]).
+                // Nothing to remove for a peer that never passed.
                 if let Some(key) = read_public_key(record.pairs()) {
-                    self.dial_targets.forget(&node_id_from_public_key(&key));
+                    let node_id = node_id_from_public_key(&key);
+                    self.dial_targets.forget(&node_id, record.seq);
                 }
                 false
             }
@@ -398,17 +421,13 @@ impl DiscoveredPeer {
     /// How many of `wanted` this record's advertised `custody_group_count`
     /// puts it in custody of.
     ///
-    /// Zero for a record carrying no `cgc`, and zero for one whose peer id the
-    /// node id cannot be recovered from: an unknown custody set covers
+    /// Zero for a record carrying no `cgc`: an unknown custody set covers
     /// nothing, which is the same way an unknown `attnets` is treated.
     fn custody_coverage(&self, wanted: &HashSet<u64>) -> usize {
         let Some(count) = self.custody_group_count else {
             return 0;
         };
-        let Some(node_id) = node_id_from_peer_id(&self.peer_id) else {
-            return 0;
-        };
-        let Ok(columns) = das::custody_columns(node_id, count) else {
+        let Ok(columns) = das::custody_columns(self.node_id.0, count) else {
             return 0;
         };
         columns
@@ -912,6 +931,79 @@ mod tests {
         assert_eq!(filed_target(&policy, &record), None);
     }
 
+    /// Two records of one node: an admissible one, and the one it republished
+    /// after changing its QUIC port, at the next `seq`.
+    fn a_record_and_its_successor() -> (NodeRecord, NodeRecord) {
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let public_key = public_key_from_signing_key(&signer);
+        let node = Node::new(IpAddr::from(Ipv4Addr::LOCALHOST), 9010, 0, public_key);
+        let mut record = NodeRecord::from_node(&node, 1, &signer).unwrap();
+        record
+            .edit(&signer, |pairs| {
+                pairs.tcp_port = None;
+                set_admissible_entries(pairs);
+            })
+            .unwrap();
+        let older = record.clone();
+        record.edit(&signer, |pairs| set_quic(pairs, 9777)).unwrap();
+        assert!(record.seq > older.seq);
+        (older, record)
+    }
+
+    #[test]
+    fn an_older_record_does_not_replace_the_target_filed_from_a_newer_one() {
+        // Discovery runs the filter on every sighting of a node it holds no
+        // contact for, whatever the `seq`. A lagging peer relaying the node's
+        // previous record must not put its old address back.
+        let (older, newer) = a_record_and_its_successor();
+        let policy = filter();
+
+        assert!(policy.accepts(&newer));
+        assert!(policy.accepts(&older), "admissible in itself");
+
+        let filed = filed_target(&policy, &newer).expect("still filed");
+        assert_eq!(filed.record.seq, newer.seq);
+        assert_eq!(filed.addrs, admit_record(&newer).expect("accepted").addrs);
+    }
+
+    #[test]
+    fn a_newer_record_replaces_the_target_filed_from_an_older_one() {
+        let (older, newer) = a_record_and_its_successor();
+        let policy = filter();
+
+        assert!(policy.accepts(&older));
+        assert!(policy.accepts(&newer));
+
+        let filed = filed_target(&policy, &newer).expect("filed");
+        assert_eq!(filed.record.seq, newer.seq);
+    }
+
+    #[test]
+    fn an_older_record_that_is_turned_down_leaves_the_newer_target_filed() {
+        // The node's previous record was on another network; its current one
+        // is on ours. The old one arriving late is not the node leaving.
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let public_key = public_key_from_signing_key(&signer);
+        let node = Node::new(IpAddr::from(Ipv4Addr::LOCALHOST), 9010, 0, public_key);
+        let mut record = NodeRecord::from_node(&node, 1, &signer).unwrap();
+        let mut foreign = EnrForkId::local();
+        foreign.fork_digest = [0xde, 0xad, 0xbe, 0xef];
+        record
+            .edit(&signer, |pairs| {
+                set_admissible_entries(pairs);
+                set_eth2(pairs, foreign);
+            })
+            .unwrap();
+        let older = record.clone();
+        record.edit(&signer, set_admissible_entries).unwrap();
+
+        let policy = filter();
+        assert!(policy.accepts(&record));
+        assert!(!policy.accepts(&older));
+
+        assert!(filed_target(&policy, &record).is_some());
+    }
+
     /// A target filed under the node id `n`. Nothing below reads anything else.
     fn numbered_target(n: u64) -> DiscoveredPeer {
         DiscoveredPeer {
@@ -957,7 +1049,7 @@ mod tests {
             targets.record(numbered_target(n));
         }
 
-        targets.forget(&H256::from_low_u64_be(1));
+        targets.forget(&H256::from_low_u64_be(1), numbered_target(1).record.seq);
         targets.record(numbered_target(1));
 
         let order: Vec<H256> = targets.lock().order.iter().copied().collect();
@@ -1064,10 +1156,8 @@ mod tests {
         assert_eq!(candidates[0].peer_id, supernode.peer_id);
     }
 
-    /// A candidate whose peer id is a real secp256k1 key, so the node id
-    /// behind it can be recovered and its custody set computed. `PeerId::random`
-    /// is not that: it is an arbitrary multihash, which is exactly the case
-    /// `custody_coverage` scores as covering nothing.
+    /// A candidate with the node id its key derives, as admission files one,
+    /// so the custody set computed for it is the one the peer itself keeps.
     fn custodian(custody_group_count: u64) -> DiscoveredPeer {
         let secret = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
         let keypair = libp2p::identity::secp256k1::SecretKey::try_from_bytes(

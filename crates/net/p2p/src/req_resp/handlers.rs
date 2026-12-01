@@ -45,12 +45,13 @@ use crate::beacon::column_checks::{self, ColumnVerdict};
 use crate::beacon::decode::fork_at_slot;
 use crate::beacon::handler::{self as beacon_handler, StatusVersion};
 use crate::beacon::messages::{
-    BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest, Goodbye, Ping,
+    AttnetsBits, BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest, Goodbye, Ping,
 };
 use crate::beacon::protocols::{
     MAX_REQUEST_BLOCKS as MAX_BEACON_REQUEST_BLOCKS, MAX_REQUEST_BLOCKS_DENEB,
 };
 use crate::beacon::transition;
+use crate::discovery::dial::record_peer_attnets;
 use crate::discovery::enr::node_id_from_peer_id;
 use crate::lean::messages::{BlocksByRootRequest, RequestedBlockRoots, Status};
 use crate::lean::protocols::MAX_REQUEST_BLOCKS;
@@ -1942,9 +1943,7 @@ impl ColumnReport {
         };
         verdicts
             .iter()
-            .filter(|(column, verdict)| {
-                *verdict == ColumnVerdict::Delivered && self.request.columns.contains(column)
-            })
+            .filter(|(column, verdict)| verdict.is_here() && self.request.columns.contains(column))
             .map(|(column, _)| *column)
             .collect()
     }
@@ -1968,9 +1967,7 @@ impl ColumnReport {
         let ColumnReply::Answered(verdicts) = &self.reply else {
             return false;
         };
-        verdicts
-            .iter()
-            .any(|(_, verdict)| *verdict == ColumnVerdict::Rejected)
+        verdicts.iter().any(|(_, verdict)| verdict.is_rejected())
     }
 }
 
@@ -2713,7 +2710,13 @@ fn handle_pong(peer: PeerId, ping: Ping) {
 }
 
 /// Record a peer's metadata. Nothing is driven off one yet.
-/// Take delivery of a peer's `MetaData`, and learn its custody from it.
+/// Take delivery of a peer's `MetaData`, and learn from it the attestation
+/// subnets it is on and its custody.
+///
+/// Every version carries `attnets`. For a peer that dialed us it is the only
+/// place the peer names its subnets, since it never shows us an ENR, and
+/// without it the dial loop would go looking for subnet peers this node
+/// already has.
 ///
 /// Only v3 carries `custody_group_count`; v1 and v2 predate data availability
 /// sampling and say nothing about it, so a peer answering in those versions
@@ -2721,9 +2724,22 @@ fn handle_pong(peer: PeerId, ping: Ping) {
 /// the same graceful handling lighthouse gives a metadata/v2 peer.
 fn handle_metadata_response(server: &mut P2PServer, peer: PeerId, metadata: BeaconMetaData) {
     debug!(%peer, "Peer metadata received");
+    let attnets = match &metadata {
+        BeaconMetaData::V1(v1) => &v1.attnets,
+        BeaconMetaData::V2(v2) => &v2.attnets,
+        BeaconMetaData::V3(v3) => &v3.attnets,
+    };
+    record_peer_attnets(server, peer, subnets_in(attnets));
     if let BeaconMetaData::V3(v3) = metadata {
         record_peer_custody(server, peer, v3.custody_group_count);
     }
+}
+
+/// The subnets `attnets` sets, ascending.
+fn subnets_in(attnets: &AttnetsBits) -> Vec<u64> {
+    (0..crate::beacon::constants::ATTESTATION_SUBNET_COUNT)
+        .filter(|subnet| attnets.get(*subnet as usize).unwrap_or(false))
+        .collect()
 }
 
 /// The beacon store this node can serve blocks and data column sidecars out
@@ -2947,9 +2963,11 @@ async fn handle_data_column_sidecars_by_root_request(
 /// code the specification names for exactly that peer, and the honest answer
 /// for a node that started custodying at a checkpoint rather than at genesis.
 ///
-/// The floor is where this directory's chain begins rather than the lowest
-/// slot a sidecar was actually written at, so it matches the
-/// `earliest_available_slot` this node advertises in `Status`. The two differ
+/// The floor is where this directory's chain begins, or the later slot from
+/// which a custody set grown at startup is complete, rather than the lowest
+/// slot a sidecar was actually written at: the same
+/// `earliest_available_slot` this node advertises in `Status`
+/// ([`beacon_handler::earliest_available_slot`]). The two differ
 /// only in the window between the anchor and the first column this node
 /// custodied, where a request is answered with an empty list rather than
 /// refused; a node that range-synced has already backfilled columns alongside
@@ -2975,7 +2993,10 @@ async fn handle_data_column_sidecars_by_range_request(
         return;
     }
 
-    let earliest = server.store.anchor_slot();
+    let earliest = match server.wire.beacon() {
+        Some(wire) => beacon_handler::earliest_available_slot(&server.store, wire),
+        None => server.store.anchor_slot(),
+    };
     if request.start_slot < earliest {
         debug!(
             %peer,
@@ -3596,6 +3617,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::ConnectionDirection;
     use ethlambda_network_api::sync::SyncThresholds;
+    use ethlambda_state_transition::beacon::gossip::{
+        IgnoreReason as GossipIgnoreReason, Outcome as GossipOutcome,
+        RejectReason as GossipRejectReason,
+    };
     use ethlambda_storage::{ForkCheckpoints, backend::InMemoryBackend};
     use ethlambda_types::beacon::containers::gloas;
     use ethlambda_types::constants::DEFAULT_MILLISECONDS_PER_SLOT;
@@ -3639,21 +3664,24 @@ pub(crate) mod tests {
             crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new());
         crate::test_support::drain_swarm_events(swarm_stream);
 
-        let discovery = crate::discovery::spawn_discovery(crate::discovery::DiscoverySpawnConfig {
-            node_key: secp256k1::SecretKey::new(&mut rand::rngs::OsRng)
-                .secret_bytes()
-                .to_vec(),
-            bind_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
-            discovery_port: 0,
-            p2p_port: 0,
-            subscription_subnets: HashSet::new(),
-            attestation_committee_count: 1,
-            bootnodes: Vec::new(),
-            advertise_ip: None,
-            target_peers: 0,
-            fork_id: EnrForkId::local(),
-            custody_group_count: None,
-        })
+        let discovery = crate::discovery::spawn_discovery(
+            crate::discovery::DiscoverySpawnConfig {
+                node_key: secp256k1::SecretKey::new(&mut rand::rngs::OsRng)
+                    .secret_bytes()
+                    .to_vec(),
+                bind_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+                discovery_port: 0,
+                p2p_port: 0,
+                subscription_subnets: HashSet::new(),
+                attestation_committee_count: 1,
+                bootnodes: Vec::new(),
+                advertise_ip: None,
+                target_peers: 0,
+                fork_id: EnrForkId::local(),
+                custody_group_count: None,
+            },
+            0,
+        )
         .await
         .expect("discovery spawns");
 
@@ -3680,6 +3708,7 @@ pub(crate) mod tests {
             peer_custody: HashMap::new(),
             pending_root_requests: HashMap::new(),
             pending_envelope_requests: HashMap::new(),
+            payload_vote_fetches: Default::default(),
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
             range_sync_state: None,
@@ -3705,6 +3734,7 @@ pub(crate) mod tests {
             seen_block_columns: ethlambda_state_transition::beacon::gossip::SeenBlockColumns::new(
                 crate::SEEN_COLUMNS_CAPACITY,
             ),
+            deferred_columns: Default::default(),
             seen_envelopes: ethlambda_state_transition::beacon::gossip::SeenEnvelopes::new(
                 crate::SEEN_ENVELOPES_CAPACITY,
             ),
@@ -3731,6 +3761,9 @@ pub(crate) mod tests {
             attestation_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::ATTESTATION_VALIDATION_PERMITS,
             )),
+            recheck_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::RECHECK_PERMITS,
+            )),
             seen_sync_messages:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncCommitteeMessages::new(
                     crate::SEEN_SYNC_MESSAGES_CAPACITY,
@@ -3751,6 +3784,7 @@ pub(crate) mod tests {
             sync_committee_pool: Default::default(),
             gossip_events: None,
             aggregator_subnets: HashMap::new(),
+            parked_votes: Default::default(),
             peer_scoring: None,
         }
     }
@@ -4201,7 +4235,10 @@ pub(crate) mod tests {
         );
 
         // An invalid sidecar still writes its sender off for this root.
-        late.reply = ColumnReply::Answered(vec![(1, ColumnVerdict::Rejected)]);
+        late.reply = ColumnReply::Answered(vec![(
+            1,
+            ColumnVerdict::Dropped(GossipOutcome::Reject(GossipRejectReason::Kzg)),
+        )]);
         settle_column_report(&mut pending, &late);
         assert_eq!(pending.failed_peers, HashSet::from([old_peer]));
         assert_eq!(pending.asked.len(), 2);
@@ -4221,7 +4258,13 @@ pub(crate) mod tests {
         let custodian = PeerId::random();
         let mut pending = column_lookup(vec![1, 2], &[(1, custodian), (2, custodian)]);
 
-        let verdicts = vec![(1, ColumnVerdict::Delivered), (2, ColumnVerdict::Rejected)];
+        let verdicts = vec![
+            (1, ColumnVerdict::Delivered),
+            (
+                2,
+                ColumnVerdict::Dropped(GossipOutcome::Reject(GossipRejectReason::Kzg)),
+            ),
+        ];
         let answer = column_report(custodian, &[1, 2], ColumnReply::Answered(verdicts));
         assert_eq!(
             settle_column_report(&mut pending, &answer),
@@ -4239,7 +4282,7 @@ pub(crate) mod tests {
         let peer = PeerId::random();
         let mut pending = column_lookup(vec![1], &[(1, peer)]);
 
-        let verdicts = vec![(1, ColumnVerdict::Undecided)];
+        let verdicts = vec![(1, ColumnVerdict::Unjudged)];
         let answer = column_report(peer, &[1], ColumnReply::Answered(verdicts));
         assert!(matches!(
             settle_column_report(&mut pending, &answer),
@@ -4599,10 +4642,10 @@ pub(crate) mod tests {
         );
 
         let report = checked.recv().await.expect("the checks report back");
-        assert_eq!(
-            report.reply,
-            ColumnReply::Answered(vec![(1, ColumnVerdict::Delivered)])
-        );
+        // Already stored, which the lookup counts as here.
+        let stored =
+            ColumnVerdict::Dropped(GossipOutcome::Ignore(GossipIgnoreReason::AlreadyStored));
+        assert_eq!(report.reply, ColumnReply::Answered(vec![(1, stored)]));
         assert_eq!(
             report_column_request(&mut server, &report),
             Some(ColumnAttemptOutcome::Complete)
@@ -5187,6 +5230,58 @@ pub(crate) mod tests {
         assert!(server.range_sync_state.is_some());
         peer_heads::drop_claim(&mut server, &peer);
         assert!(server.range_sync_state.is_none());
+    }
+
+    /// A `MetaData` v2 answer naming `subnets`.
+    fn metadata_on(subnets: &[usize]) -> BeaconMetaData {
+        let mut attnets = AttnetsBits::default();
+        for subnet in subnets {
+            attnets.set(*subnet, true).expect("a subnet in range");
+        }
+        BeaconMetaData::V2(crate::beacon::messages::MetaDataV2 {
+            seq_number: 1,
+            attnets,
+            syncnets: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_metadata_answer_names_the_subnets_of_a_peer_that_dialed_us() {
+        // Such a peer never shows us an ENR, so this answer is the only place
+        // it names its subnets. Left unread, every inbound peer counts for
+        // nothing and the subnet hunt looks for peers this node already has.
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+
+        handle_metadata_response(&mut server, peer, metadata_on(&[3, 41]));
+
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&peer), Some([3, 41].as_slice()));
+    }
+
+    #[tokio::test]
+    async fn a_later_metadata_answer_replaces_the_subnets_recorded_before() {
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+
+        handle_metadata_response(&mut server, peer, metadata_on(&[3, 41]));
+        handle_metadata_response(&mut server, peer, metadata_on(&[7]));
+
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&peer), Some([7].as_slice()));
+    }
+
+    #[tokio::test]
+    async fn a_metadata_answer_from_a_peer_already_gone_records_no_subnets() {
+        // The peer's bookkeeping was dropped when it left; an answer handled
+        // after that must not put an entry back that nothing would remove.
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let gone = PeerId::random();
+
+        handle_metadata_response(&mut server, gone, metadata_on(&[3]));
+
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&gone), None);
     }
 
     #[tokio::test]

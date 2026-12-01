@@ -29,7 +29,7 @@ use super::{
     LocalEnrWriter, SpawnedDiscovery,
 };
 use crate::swarm_adapter::DialOutcome;
-use crate::{ConnectionDirection, P2PServer, metrics};
+use crate::{ConnectionDirection, P2PServer, Wire, metrics};
 
 /// Everything the dial loop needs from a running discovery server.
 pub(crate) struct DiscoveryState {
@@ -49,7 +49,11 @@ pub(crate) struct DiscoveryState {
     candidates: VecDeque<DiscoveredPeer>,
     /// The search for peers on subscribed subnets this node is short of.
     hunt: SubnetHunt,
-    /// Subnets advertised by peers we dialed from discovery.
+    /// The attestation subnets each peer says it is on: the `attnets` of its
+    /// record for a peer dialed from discovery, replaced by its `MetaData`
+    /// answer once that arrives ([`record_peer_attnets`]). The answer is also
+    /// what gives an entry to a peer we never read a record for: one that
+    /// dialed us, or one dialed from the static bootnode list.
     peer_attnets: HashMap<PeerId, Vec<u64>>,
     /// The ENR of each peer we dialed from discovery, until its connection
     /// ends or its dial fails. Read once, when the connection is established,
@@ -109,26 +113,88 @@ impl DiscoveryState {
     pub(crate) fn enr_of(&self, peer_id: &PeerId) -> Option<String> {
         self.peer_enrs.get(peer_id).cloned()
     }
+
+    /// The attestation subnets recorded for `peer_id`, if any.
+    #[cfg(test)]
+    pub(crate) fn attnets_of(&self, peer_id: &PeerId) -> Option<&[u64]> {
+        self.peer_attnets.get(peer_id).map(Vec::as_slice)
+    }
 }
 
-/// Tell discovery we are connected to `peer_id`.
+/// Tell discovery we are connected to `peer_id`, when the connection is one
+/// its lookups are paced on ([`paces_lookups`]).
 ///
-/// Two things follow upstream: the peer stops being offered as a dial
-/// candidate, and it counts towards the completion figure that paces discv5
-/// lookups, which eases off the startup rate as we approach `target_peers`.
-/// Without this a libp2p node looks permanently peerless to discovery and keeps
+/// Two things follow upstream for a peer reported here: it stops being offered
+/// as a dial candidate, and it counts towards the completion figure that paces
+/// discv5 lookups, which ease off the startup rate as the count approaches the
+/// target discovery was started with ([`lookup_target`]). With nothing
+/// reported, a libp2p node looks permanently peerless to discovery, which keeps
 /// looking at the startup rate for the life of the process.
 ///
 /// A no-op when discovery is off, or for a peer whose id carries no secp256k1
 /// key to name it by; see [`node_id_from_peer_id`].
-pub(crate) fn report_peer_connected(server: &P2PServer, peer_id: &PeerId) {
-    report(server, peer_id, PeerEvent::Connected);
+pub(crate) fn report_peer_connected(
+    server: &P2PServer,
+    peer_id: &PeerId,
+    direction: ConnectionDirection,
+) {
+    if paces_lookups(direction, server.wire.beacon().is_some()) {
+        report(server, peer_id, PeerEvent::Connected);
+    }
 }
 
 /// Tell discovery our connection to `peer_id` is gone, so it is dialable again
 /// and no longer counted.
+///
+/// Sent for every peer, reported as connected or not. Discovery only drops the
+/// id from a set, so naming one it never held changes nothing, and no report
+/// can then be left standing by a direction read differently on the way out.
 pub(crate) fn report_peer_disconnected(server: &P2PServer, peer_id: &PeerId) {
     report(server, peer_id, PeerEvent::Disconnected);
+}
+
+/// Whether a connection opened in `direction` is one discovery is told about.
+///
+/// Discovery has a single count to pace its lookups on, so which connections
+/// reach it decides what it takes for "enough". The crawl exists to feed the
+/// dial loop, and on beacon what the dial loop is short of is outbound slots,
+/// which inbound peers do not fill. So only outbound connections are reported
+/// there, against the outbound reservation ([`lookup_target`]).
+///
+/// Reporting every connection against `target_peers` instead reads a table of
+/// 140 inbound peers and no outbound one as 70% complete, and discovery slows
+/// to a lookup about every nine seconds while the dial loop, which
+/// [`dial_progress`] paces on the smaller of the two ratios, still dials at
+/// full rate with nothing new to dial. That is the state [`dial_progress`] and
+/// [`dial_budget`] are written to stay out of.
+///
+/// The price is that discovery goes on offering a peer connected inbound. That
+/// costs a draw: [`dial_tick`] never dials a peer it is connected to.
+///
+/// Lean reserves no outbound slots (`reserves_outbound` is false), so every
+/// connection counts there, against `target_peers`.
+fn paces_lookups(direction: ConnectionDirection, reserves_outbound: bool) -> bool {
+    !reserves_outbound || direction == ConnectionDirection::Outbound
+}
+
+/// The connection count discovery paces its lookups against, given the count
+/// the dial loop aims for: the outbound reservation where there is one, since
+/// only outbound connections are reported then ([`paces_lookups`]), and
+/// `target_peers` itself on lean.
+pub(crate) fn lookup_target(wire: &Wire, target_peers: usize) -> usize {
+    outbound_reservation(wire, target_peers).unwrap_or(target_peers)
+}
+
+/// The outbound connections the swarm keeps room for at `target_peers`, or
+/// `None` on lean, which reserves nothing.
+fn outbound_reservation(wire: &Wire, target_peers: usize) -> Option<usize> {
+    // The share of the *target* the swarm reserves, not a fixed slot count:
+    // `build_swarm` derived the limits libp2p enforces from the same number, so
+    // a shortfall read here is one the swarm has somewhere to put. A flat
+    // reservation is what made a target of 50 keep dialing to 60 outbound
+    // peers, and a target of 0, meaning "do not dial", still have 60 to chase.
+    wire.beacon()
+        .map(|_| crate::beacon::swarm::max_outbound_connections(target_peers) as usize)
 }
 
 fn report(server: &P2PServer, peer_id: &PeerId, event: PeerEvent) {
@@ -154,6 +220,28 @@ fn report(server: &P2PServer, peer_id: &PeerId, event: PeerEvent) {
 /// dial loop previously re-asked on every 20ms tick and this task is the only
 /// thing asking at all.
 const CONTACT_POLL_IDLE: Duration = Duration::from_millis(250);
+
+/// Record the attestation subnets `peer` says it is on, from its `MetaData`
+/// answer.
+///
+/// Every beacon peer is asked for its `MetaData` right after the handshake,
+/// whichever side dialed, so this is what lets a peer that dialed us count
+/// towards a subnet: it never shows us an ENR, and neither does a peer dialed
+/// from the static bootnode list. For a peer dialed from discovery it replaces
+/// the `attnets` its record carried at dial time with the peer's own current
+/// answer, as `metadata/3` does for custody.
+///
+/// Only for a connected peer, so an answer handled after its peer left cannot
+/// leave an entry [`forget_discovered_peer`] has already run for. A no-op
+/// without discovery, where nothing reads the map.
+pub(crate) fn record_peer_attnets(server: &mut P2PServer, peer: PeerId, subnets: Vec<u64>) {
+    if !server.connected_peers.contains_key(&peer) {
+        return;
+    }
+    if let Some(discovery) = server.discovery.as_mut() {
+        discovery.peer_attnets.insert(peer, subnets);
+    }
+}
 
 /// Drop a peer's discovery bookkeeping.
 ///
@@ -226,16 +314,7 @@ fn outbound_standing(server: &P2PServer, target_peers: usize) -> (usize, Option<
         .values()
         .filter(|direction| **direction == ConnectionDirection::Outbound)
         .count();
-    // The share of the *target* the swarm reserves, not a fixed slot count:
-    // `build_swarm` derived the limits libp2p enforces from the same number, so
-    // a shortfall read here is one the swarm has somewhere to put. A flat
-    // reservation is what made a target of 50 keep dialing to 60 outbound
-    // peers, and a target of 0, meaning "do not dial", still have 60 to chase.
-    let reservation = server
-        .wire
-        .beacon()
-        .map(|_| crate::beacon::swarm::max_outbound_connections(target_peers) as usize);
-    (outbound, reservation)
+    (outbound, outbound_reservation(&server.wire, target_peers))
 }
 
 /// How long to wait before the next dial, given how full the peer table is.
@@ -555,8 +634,7 @@ fn undersupplied_custody_columns(server: &P2PServer) -> HashSet<u64> {
     let Some(wire) = server.wire.beacon() else {
         return HashSet::new();
     };
-    let custodian_counts =
-        custodian_counts_by_column(&server.peer_custody, &server.connected_peers);
+    let custodian_counts = connected_peers_per_id(&server.peer_custody, &server.connected_peers);
     wire.custody_columns
         .iter()
         .copied()
@@ -566,23 +644,27 @@ fn undersupplied_custody_columns(server: &P2PServer) -> HashSet<u64> {
         .collect()
 }
 
-/// Distinct connected-peer custodian counts per column, the custody
-/// counterpart of [`covered_subnets`] and read the same way.
+/// How many connected peers list each id in `by_peer`.
 ///
-/// A peer's own column list is deduplicated before it contributes, so a
-/// column listed twice for the same peer (which should not happen, but
-/// `metadata/3` is peer-supplied) still counts that peer once.
-fn custodian_counts_by_column(
-    peer_custody: &HashMap<PeerId, Vec<u64>>,
+/// The one counting rule behind both gaps the dial loop fills: custodians per
+/// column ([`undersupplied_custody_columns`]) and peers per attestation subnet
+/// (the subnet hunt's `short_subnets`). The counting counterpart of
+/// [`covered_subnets`], and read the same way.
+///
+/// A peer's own list is deduplicated before it contributes, so an id listed
+/// twice for the same peer (which should not happen, but both lists are
+/// peer-supplied) still counts that peer once.
+pub(crate) fn connected_peers_per_id(
+    by_peer: &HashMap<PeerId, Vec<u64>>,
     connected_peers: &HashMap<PeerId, ConnectionDirection>,
 ) -> HashMap<u64, usize> {
     let mut counts = HashMap::new();
-    for (_, columns) in peer_custody
+    for (_, ids) in by_peer
         .iter()
         .filter(|(peer, _)| connected_peers.contains_key(peer))
     {
-        for column in columns.iter().copied().collect::<HashSet<_>>() {
-            *counts.entry(column).or_insert(0) += 1;
+        for id in ids.iter().copied().collect::<HashSet<_>>() {
+            *counts.entry(id).or_insert(0) += 1;
         }
     }
     counts
@@ -590,9 +672,12 @@ fn custodian_counts_by_column(
 
 /// Attestation subnets covered by peers we are currently connected to.
 ///
-/// Only peers dialed from discovery contribute, since an inbound peer never
-/// tells us its `attnets`. Treating an unknown peer as covering nothing makes
-/// the ranking more eager, never wrong.
+/// A peer contributes once its subnets are known: from its record when it was
+/// dialed from discovery, from its `MetaData` answer otherwise
+/// ([`record_peer_attnets`]). Lean has no `MetaData`, so there a peer that
+/// dialed us, or that was dialed from the bootnode list, covers nothing.
+/// Treating an unknown peer as covering nothing makes the ranking more eager,
+/// never wrong.
 fn covered_subnets(
     peer_attnets: &HashMap<PeerId, Vec<u64>>,
     connected_peers: &HashMap<PeerId, ConnectionDirection>,
@@ -611,6 +696,59 @@ mod tests {
 
     fn random_peer() -> PeerId {
         PeerId::from_public_key(&Keypair::generate_ed25519().public())
+    }
+
+    /// How complete discovery reads this node as, the way ethrex computes it:
+    /// the connections reported to it over the target it was started with.
+    fn lookup_completion(
+        inbound: usize,
+        outbound: usize,
+        target_peers: usize,
+        beacon: bool,
+    ) -> f64 {
+        use crate::beacon::swarm::max_outbound_connections;
+
+        let reservation = beacon.then(|| max_outbound_connections(target_peers) as usize);
+        let reported = [
+            (ConnectionDirection::Inbound, inbound),
+            (ConnectionDirection::Outbound, outbound),
+        ]
+        .into_iter()
+        .filter(|(direction, _)| paces_lookups(*direction, reservation.is_some()))
+        .map(|(_, count)| count)
+        .sum::<usize>();
+        let target = reservation.unwrap_or(target_peers);
+        if target == 0 {
+            return 1.0;
+        }
+        (reported as f64 / target as f64).min(1.0)
+    }
+
+    #[test]
+    fn inbound_peers_do_not_slow_the_crawl_while_outbound_slots_are_empty() {
+        // The state that stalled the mainnet follower: inbound demand fills its
+        // share of the table and no outbound slot is used. The dial loop is at
+        // full rate there, so discovery has to keep finding it peers to dial.
+        assert_eq!(lookup_completion(140, 0, 200, true), 0.0);
+        // Half the reservation is half way, whatever the inbound share holds.
+        assert_eq!(lookup_completion(140, 30, 200, true), 0.5);
+        assert_eq!(lookup_completion(0, 30, 200, true), 0.5);
+        // A full reservation is as far as the crawl can help: the swarm turns
+        // away any further outbound connection.
+        assert_eq!(lookup_completion(0, 60, 200, true), 1.0);
+    }
+
+    #[test]
+    fn lean_paces_the_crawl_on_every_connection() {
+        // No reservation, so nothing sets an inbound peer apart.
+        assert_eq!(lookup_completion(50, 50, 200, false), 0.5);
+        assert_eq!(lookup_completion(200, 0, 200, false), 1.0);
+    }
+
+    #[test]
+    fn a_target_of_zero_asks_discovery_for_nothing() {
+        assert_eq!(lookup_completion(0, 0, 0, true), 1.0);
+        assert_eq!(lookup_completion(0, 0, 0, false), 1.0);
     }
 
     #[test]
@@ -638,7 +776,7 @@ mod tests {
         let gone = random_peer();
         let peer_custody = HashMap::from([(connected, vec![47u64, 63]), (gone, vec![97u64])]);
 
-        let counts = custodian_counts_by_column(
+        let counts = connected_peers_per_id(
             &peer_custody,
             &HashMap::from([(connected, ConnectionDirection::Inbound)]),
         );
@@ -656,7 +794,7 @@ mod tests {
             (second, ConnectionDirection::Outbound),
         ]);
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert_eq!(counts, HashMap::from([(47, 2)]));
     }
@@ -669,7 +807,7 @@ mod tests {
         let peer_custody = HashMap::from([(peer, vec![47u64, 47u64])]);
         let connected = HashMap::from([(peer, ConnectionDirection::Inbound)]);
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert_eq!(counts, HashMap::from([(47, 1)]));
     }
@@ -687,7 +825,7 @@ mod tests {
             .map(|peer| (*peer, ConnectionDirection::Inbound))
             .collect();
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert_eq!(
             counts.get(&9).copied().unwrap_or(0),
@@ -708,7 +846,7 @@ mod tests {
             .map(|peer| (*peer, ConnectionDirection::Inbound))
             .collect();
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert!(counts.get(&9).copied().unwrap_or(0) < CUSTODY_REDUNDANCY_TARGET);
     }

@@ -42,11 +42,12 @@ The discv5 socket always binds the wildcard `0.0.0.0`, since that is where we
 listen, not where peers should dial us. Without `--discovery.advertise-ip` the
 published ENR inherits that same `0.0.0.0`, which is not a dialable address:
 set the flag to `127.0.0.1` for a local devnet or to the host's public address
-so the ENR is usable as soon as it is published. Left unset, discv5's PONG-based
-IP voting replaces the advertised address once peers' responses agree on what
-the node's external address looks like. Set, the flag wins and voting cannot
-overwrite it: naming an address is the operator saying they know better than the
-vote.
+so the ENR is usable as soon as it is published. Left unset, or set to an
+unspecified address (`0.0.0.0`, `::`), discv5's PONG-based IP voting replaces
+the advertised address once peers' responses agree on what the node's external
+address looks like. Set to a real address, the flag wins and voting cannot
+overwrite it: naming an address is the operator saying they know better than
+the vote.
 
 ## The ENR
 
@@ -201,9 +202,13 @@ A peer scoring zero on all three, such as one whose record carries neither `cgc`
 nor `attnets`, is ranked last but never dropped.
 
 Dialing stops once `--discovery.target-peers` peers are connected, and resumes if
-that count drops. The same number also paces discovery itself: every connection
-the swarm opens or closes is reported to it, so it knows how close to the target
-we are and eases its lookups off the startup rate accordingly.
+that count drops. The same number also paces discovery itself: connections the
+swarm opens and closes are reported to it, so it knows how close to its target
+this node is and eases its lookups off the startup rate accordingly. On `beacon`
+only outbound connections are reported, counted against the outbound reservation
+below. Discovery's crawl is what feeds the dial loop, so it keeps looking for as
+long as the slots the dial loop fills are short, however many peers have dialed
+in.
 
 On `beacon` the flag is more than the dial loop's cutoff: the swarm's connection
 limits are derived from it too, so what this node refuses and what it goes
@@ -252,9 +257,11 @@ ethrex's predicate queries (Lighthouse does the same with sigp/discv5's
 ```
 
 - **What is short.** A subscribed subnet with fewer than `TARGET_SUBNET_PEERS`
-  (3, Lighthouse's number) connected peers advertising it. Counted from the
-  `attnets` of peers dialed from discovery, so an inbound peer covers nothing
-  here, as in ranking.
+  (3, Lighthouse's number) connected peers advertising it. A peer's subnets
+  are the `attnets` of its record when it was dialed from discovery, replaced
+  by its `MetaData` answer once it gives one. Every `beacon` peer does, so
+  there a peer that dialed us counts too; on lean it covers nothing, as in
+  ranking.
 - **What matches.** A record that passes admission and sets at least one short
   subnet's `attnets` bit. A match the walk finds counts only once its node has
   answered the walk, so dead records stay out of that step. The first step has
@@ -393,9 +400,11 @@ mainnet's fork schedule and `genesis_validators_root`, so its `eth2` check
 separates mainnet from every other beacon network; see
 [`beacon_wire.md`](./beacon_wire.md).
 
-### Only peers dialed from discovery contribute to subnet ranking and the hunt
+### On lean, only peers dialed from discovery contribute to subnet ranking and the hunt
 
-An inbound peer never tells us its `attnets`, so a subnet it covers is not
+A peer that dialed us never shows us an ENR, and neither does one dialed from
+the bootnode list. `beacon` learns such a peer's `attnets` from its `MetaData`
+answer; lean has no `MetaData`, so there a subnet such a peer covers is not
 credited when the dial loop ranks candidates or when the subnet hunt counts what
 is short. Treating an unknown peer as covering nothing makes both more eager
 than they need to be, never wrong.

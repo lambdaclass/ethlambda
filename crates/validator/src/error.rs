@@ -155,6 +155,11 @@ pub enum Error {
     /// values here, or a different one from what this process already runs.
     #[error("cannot run the beacon node's preset: {0}")]
     Preset(String),
+    /// The client was configured with settings that cannot run together.
+    /// The binary's flags refuse such a pair before [`crate::run`] is
+    /// reached; this is what any other caller is told. Never retryable.
+    #[error("conflicting configuration: {0}")]
+    ConflictingConfig(String),
 
     #[error("keystore {path}: {reason}")]
     Keystore { path: String, reason: String },
@@ -205,6 +210,16 @@ pub enum Error {
     /// does when the doppelganger check stops. Never retryable.
     #[error("the beacon node chain check stopped: {reason}")]
     ChainCheckStopped { reason: String },
+    /// The chain reports these loaded validators slashed, and
+    /// `--shut-down-when-slashed` asked for that to stop the client. What it
+    /// stops with, and what `ethlambda validator` exits with
+    /// [`crate::slashed::EXIT_CODE`] for. Never retryable: every start finds
+    /// the same keys slashed, and the cause takes an operator to find.
+    #[error(
+        "validators {validators:?} are slashed, and --shut-down-when-slashed stops the client for \
+         it"
+    )]
+    ValidatorSlashed { validators: Vec<ValidatorIndex> },
 
     /// The slashing-protection record could not be opened, read or written,
     /// or refuses to start: a key with no record, another chain's record,
@@ -294,6 +309,7 @@ impl Error {
             Self::ProposalRefused { .. }
             | Self::ExitRefused(_)
             | Self::Preset(_)
+            | Self::ConflictingConfig(_)
             | Self::UnreadableSpec(_)
             | Self::Keystore { .. }
             | Self::KeystoreVersion(_)
@@ -304,6 +320,7 @@ impl Error {
             | Self::DoppelgangerDetected { .. }
             | Self::DoppelgangerCheckStopped { .. }
             | Self::ChainCheckStopped { .. }
+            | Self::ValidatorSlashed { .. }
             | Self::SlashingProtection { .. }
             | Self::SlashingProtectionUnusable { .. }
             | Self::Io { .. }

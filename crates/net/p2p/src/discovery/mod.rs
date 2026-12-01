@@ -125,9 +125,9 @@ pub struct DiscoverySpawnConfig {
     /// [`DEFAULT_DISCOVERY_TARGET_PEERS`]; a target of 0 leaves the dial loop
     /// ticking without ever dialing.
     ///
-    /// The same number governs how hard discovery looks: it eases its lookups
-    /// off the startup rate as our connected count approaches this, which it can
-    /// only do because we report those connections to it.
+    /// How hard discovery looks follows from the same number: it eases its
+    /// lookups off the startup rate as the connections we report to it approach
+    /// the count [`dial::lookup_target`] derives from this one.
     pub target_peers: usize,
     /// The `eth2` entry to publish and to compare discovered peers against.
     pub fork_id: EnrForkId,
@@ -171,8 +171,14 @@ pub struct SpawnedDiscovery {
 /// separate question from whether `build_swarm` dials one statically, which
 /// turns on its `quic`/`tcp` entries: a bootnode can do both, either, or
 /// neither.
+///
+/// `lookup_target` is the connection count discovery paces its lookups
+/// against, [`dial::lookup_target`]'s answer for this node's wire. A separate
+/// argument because the wire decides it, and the configuration does not say
+/// which wire it is for.
 pub async fn spawn_discovery(
     config: DiscoverySpawnConfig,
+    lookup_target: usize,
 ) -> Result<SpawnedDiscovery, DiscoveryError> {
     let signer = SecretKey::from_slice(&config.node_key).map_err(DiscoveryError::NodeKey)?;
 
@@ -264,16 +270,21 @@ pub async fn spawn_discovery(
         DiscoveryConfig {
             discv4_enabled: false,
             discv5_enabled: true,
-            // The real target, unlike the placeholder this replaces: discovery
-            // divides our reported connection count by it to decide how hard to
-            // keep looking. A target of 0 is answered as "complete" upstream, so
-            // it no longer has to be worked around here.
-            target_peers: config.target_peers,
+            // What discovery divides the connections we report by to decide how
+            // hard to keep looking. Not always `config.target_peers`, since not
+            // every connection is reported; see `dial::lookup_target`. A target
+            // of 0 is answered as "complete" upstream, so it does not have to be
+            // worked around here.
+            target_peers: lookup_target,
             // `--discovery.advertise-ip` is this node's `--nat extip:`: an
             // operator naming the address peers should reach it on. Locking the
             // predictor keeps discv5's PONG voting from overwriting it, which is
-            // the whole point of having said it.
-            nat_extip_set: config.advertise_ip.is_some(),
+            // the whole point of having said it. An unspecified one (`0.0.0.0`,
+            // `::`, `::ffff:0.0.0.0`) names no address, so voting stays on to
+            // find one, as it does with no advertise IP at all.
+            nat_extip_set: config
+                .advertise_ip
+                .is_some_and(|ip| !unspecified_as_published(ip)),
         },
         fork_id_rx,
     )
@@ -288,7 +299,7 @@ pub async fn spawn_discovery(
     discovery.set(server);
 
     info!(enr = %startup_enr, "Local ENR");
-    if advertise_ip.is_unspecified() {
+    if unspecified_as_published(advertise_ip) {
         warn!(
             "Local ENR advertises an unspecified IP; peers can still reach us once \
              discv5 IP voting resolves our external address, but this ENR is not \
@@ -328,7 +339,12 @@ impl LocalEnr {
     /// Encoding cannot fail for a record `spawn_discovery` already encoded,
     /// since the edits after it only replace entries it already carried.
     /// Takes no lock: [`SharedLocalNode::load`] is a snapshot.
-    pub fn current(&self) -> Option<String> {
+    ///
+    /// For tests: everything else reads the record through
+    /// [`Self::advertised`], which gives the same string and the addresses
+    /// that go with it from one read.
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> Option<String> {
         self.0
             .load()
             .record
@@ -411,6 +427,15 @@ impl LocalEnrWriter {
     }
 }
 
+/// Whether `ip` is the unspecified address once read the way the ENR
+/// publishes it, an IPv4-mapped IPv6 address as the IPv4 address it maps
+/// (`LocalEnrParams::local_pairs`): `0.0.0.0`, `::` and `::ffff:0.0.0.0`
+/// alike. `IpAddr::is_unspecified` alone answers no for the last, which the
+/// record still publishes as `0.0.0.0`.
+fn unspecified_as_published(ip: IpAddr) -> bool {
+    ip.to_canonical().is_unspecified()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,6 +463,12 @@ mod tests {
         }
     }
 
+    /// Spawn with the lookup target a lean wire would give `config`.
+    async fn spawn(config: DiscoverySpawnConfig) -> Result<SpawnedDiscovery, DiscoveryError> {
+        let lookup_target = config.target_peers;
+        spawn_discovery(config, lookup_target).await
+    }
+
     fn decode_enr(local_enr: &str) -> NodeRecord {
         NodeRecord::decode(&ethrex_common::base64::decode(
             local_enr
@@ -452,9 +483,7 @@ mod tests {
     async fn spawn_binds_the_socket_and_returns_the_local_enr() {
         // Port 0 asks the OS for a free port, so the test cannot collide with a
         // running node or a sibling test.
-        let handle = spawn_discovery(config(0, None))
-            .await
-            .expect("discovery spawns");
+        let handle = spawn(config(0, None)).await.expect("discovery spawns");
 
         let local_enr = handle.local_enr.current().expect("the served ENR encodes");
         assert!(local_enr.starts_with("enr:"));
@@ -483,7 +512,7 @@ mod tests {
         // locally. The ENR must reflect the advertised address, not the bind
         // address.
         let advertised = Ipv4Addr::new(203, 0, 113, 7);
-        let handle = spawn_discovery(config(0, Some(IpAddr::from(advertised))))
+        let handle = spawn(config(0, Some(IpAddr::from(advertised))))
             .await
             .expect("discovery spawns");
 
@@ -493,9 +522,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_fork_id_is_what_discovery_serves_next() {
-        let handle = spawn_discovery(config(0, None))
-            .await
-            .expect("discovery spawns");
+        let handle = spawn(config(0, None)).await.expect("discovery spawns");
         let before = decode_enr(&handle.local_enr.current().expect("the served ENR encodes"));
         let next = EnrForkId {
             fork_digest: [0x8c, 0x9f, 0x62, 0xfe],
@@ -525,9 +552,7 @@ mod tests {
 
     #[tokio::test]
     async fn republishing_the_served_fork_id_leaves_the_record_alone() {
-        let handle = spawn_discovery(config(0, None))
-            .await
-            .expect("discovery spawns");
+        let handle = spawn(config(0, None)).await.expect("discovery spawns");
         let before = handle.local_enr.current().expect("the served ENR encodes");
 
         // `config` publishes `EnrForkId::local()`, and `transition::apply`
@@ -546,8 +571,23 @@ mod tests {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let busy = socket.local_addr().unwrap().port();
 
-        let result = spawn_discovery(config(busy, None)).await;
+        let result = spawn(config(busy, None)).await;
 
         assert!(result.is_err(), "a busy discovery port must not be silent");
+    }
+
+    /// The IPv4-mapped form of `0.0.0.0` is published as `0.0.0.0`, so it must
+    /// leave IP voting on like the other two spellings, where the raw
+    /// `is_unspecified` would have locked it.
+    #[test]
+    fn every_spelling_of_the_unspecified_address_counts_as_unspecified() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+
+        for unspecified in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            assert!(unspecified_as_published(ip(unspecified)), "{unspecified}");
+        }
+        for specified in ["203.0.113.7", "::1", "::ffff:203.0.113.7"] {
+            assert!(!unspecified_as_published(ip(specified)), "{specified}");
+        }
     }
 }

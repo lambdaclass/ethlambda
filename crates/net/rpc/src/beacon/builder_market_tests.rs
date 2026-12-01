@@ -245,6 +245,13 @@ impl World {
         Self::at_clock(SLOT)
     }
 
+    /// [`World::new`] on a clock where [`SLOT`] is running too: a bid for a
+    /// slot is ignored until the previous slot's payload attestation deadline
+    /// (consensus-specs #5803), which slot 32's first second is before.
+    fn bidding() -> Self {
+        Self::at_clock(SLOT)
+    }
+
     fn at_clock(clock_slot: u64) -> Self {
         Self::build(chain_config(), chain_state(), clock_slot)
     }
@@ -423,11 +430,14 @@ impl World {
             fee_recipient,
             target_gas_limit: gas,
         };
-        let domain = get_domain(
-            &self.state,
-            DOMAIN_PROPOSER_PREFERENCES,
-            Some(compute_epoch_at_slot(SLOT)),
-        );
+        // The proposal epoch's fork version off the schedule, as the spec's
+        // `get_signed_proposer_preferences` signs and the gossip rule verifies.
+        let domain =
+            ethlambda_state_transition::beacon::gossip::proposer_preferences::proposer_preferences_domain(
+                &self.config,
+                self.state.genesis_validators_root(),
+                compute_epoch_at_slot(SLOT),
+            );
         let signing_root = compute_signing_root(message.hash_tree_root(), domain);
         SignedProposerPreferences {
             signature: sign_for(validator as usize, signing_root),
@@ -942,7 +952,7 @@ fn bid_request(bid: &SignedExecutionPayloadBid) -> Request<Body> {
 /// A world where a bid of builder 0 passes every rule: the preferences for the
 /// slot are cached and the parent payload is known.
 fn world_ready_for_bids() -> World {
-    let world = World::new();
+    let world = World::bidding();
     world.prime_preferences(address(0xaa), 30_000_000);
     world.reveal_parent_payload();
     world
@@ -1022,7 +1032,7 @@ async fn a_bid_with_a_bad_signature_is_a_400_naming_the_verdict() {
 
 #[tokio::test]
 async fn a_bid_for_a_slot_without_preferences_is_a_400() {
-    let world = World::new();
+    let world = World::bidding();
     world.reveal_parent_payload();
     let bid = world.bid(5, address(0xaa));
 
@@ -1141,6 +1151,61 @@ async fn valid_preferences_are_cached_and_published_once() {
     assert_eq!(world.network.proposer_preferences.lock().unwrap().len(), 1);
 }
 
+/// `GET /eth/v1/beacon/proposer_preferences` serves what the market holds,
+/// filtered by slot and dependent root, in JSON or SSZ.
+#[tokio::test]
+async fn held_preferences_are_listed_and_filtered() {
+    let world = World::new();
+    let app = world.app(None);
+    let signed = world.preferences(address(0xaa), 30_000_000);
+    let reply = send(
+        &app,
+        preferences_request(std::slice::from_ref(&signed), Some("gloas")),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    // One for a slot the clock has passed, which the market keeps until it
+    // next records preferences: not upcoming, so never listed.
+    let mut stale = signed.clone();
+    stale.message.proposal_slot = HEAD_SLOT - 1;
+    assert!(world.market.record_preferences(stale, 0));
+
+    let get = |query: String, accept: &'static str| {
+        Request::get(format!("/eth/v1/beacon/proposer_preferences{query}"))
+            .header("accept", accept)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let json = "application/json";
+    let root = format!("0x{}", hex::encode(signed.message.dependent_root.0));
+
+    let reply = send(&app, get(String::new(), json)).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["version"], "gloas");
+    assert_eq!(body["data"], serde_json::json!([signed.clone()]));
+
+    let reply = send(
+        &app,
+        get(format!("?slot={SLOT}&dependent_root={root}"), json),
+    )
+    .await;
+    let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    let reply = send(&app, get(format!("?slot={}", SLOT + 1), json)).await;
+    let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert!(body["data"].as_array().unwrap().is_empty());
+
+    let reply = send(&app, get(String::new(), "application/octet-stream")).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, signed.to_ssz());
+
+    for bad in ["?slot=soon", "?dependent_root=0x1234"] {
+        let reply = send(&app, get(bad.to_string(), json)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
 /// The validator client's own path for a proposal at `slot`, end to end
 /// against `world`'s node: it reads the proposer duty and its v2
 /// `dependent_root` from the served duties route, signs with
@@ -1237,13 +1302,13 @@ async fn preferences_signed_by_the_validator_client_pass_this_nodes_gossip_rules
 
 /// The same across a fulu-to-gloas boundary, for a slot in the first gloas
 /// epoch: the one case where the fork of the proposal's epoch (gloas, what
-/// consensus-specs v1.7.0-beta.4 and every client sign and verify with) and
-/// the fork of the epoch before it (fulu, beta.2's gossip rule) differ.
+/// consensus-specs since v1.7.0-beta.4 and every client sign and verify with)
+/// and the fork of the epoch before it (fulu, beta.2's gossip rule) differ.
 ///
-/// This node accepts both, so its verdict alone would also pass a client still
-/// signing by beta.2. The signature is therefore also checked against the two
-/// domains directly: it must verify under gloas's version, which Lighthouse
-/// and the others demand, and not under fulu's, which Lighthouse refused.
+/// The signature is also checked against the two domains directly, so the
+/// test says which one the client used rather than only that this node
+/// accepted it: gloas's version, which this node's rule and Lighthouse and the
+/// others demand, and not fulu's, which Lighthouse refused.
 #[tokio::test]
 async fn a_first_gloas_epoch_preference_from_the_validator_client_passes_this_nodes_gossip_rules() {
     let world = World::at_the_gloas_fork();

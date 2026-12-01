@@ -45,18 +45,20 @@ use libssz::SszDecode as _;
 
 use crate::beacon_node::block_contents::{ProducedBlock, Producer};
 use crate::beacon_node::dto::{
-    AttestationDataDto, AttestationDto, AttesterDutyDto, BlockRootResponse,
-    CommitteeSubscriptionDto, DataResponse, DutiesResponse, ErrorMessageDto, GenesisDto,
-    IndexedErrorResponse, LivenessDto, ProduceBlockV3Response, ProposerDutyDto,
+    AttestationDataDto, AttestationDto, AttesterDutyDto, BeaconCommitteeSelectionDto,
+    BlockRootResponse, CommitteeSubscriptionDto, DataResponse, DutiesResponse, ErrorMessageDto,
+    GenesisDto, IndexedErrorResponse, LivenessDto, ProduceBlockV3Response, ProposerDutyDto,
     ProposerPreparationDto, PtcDutyDto, SignedAggregateAndProofOutDto, SingleAttestationDto,
-    SyncCommitteeSubscriptionDto, SyncDutyDto, SyncingDto, ValidatorDetailsDto, ValidatorEntryDto,
-    VersionedResponse, config_from_spec_response, encode_hex, parse_pubkey, parse_root,
+    SyncCommitteeSelectionDto, SyncCommitteeSubscriptionDto, SyncDutyDto, SyncingDto,
+    ValidatorDetailsDto, ValidatorEntryDto, VersionedResponse, config_from_spec_response,
+    encode_hex, parse_pubkey, parse_root,
 };
 use crate::beacon_node::health::SyncStatus;
 use crate::beacon_node::{
-    AggregateAttestation, AggregateKind, AttesterDuties, BeaconNodeApi, BlockRequest, Delivery,
-    Genesis, Liveness, ProposerDuties, PtcDuties, Published, SignedAggregates, ValidatorDetails,
-    ValidatorEntry, validate_attestation_data, validate_liveness, validate_produced_block,
+    AggregateAttestation, AggregateKind, AttesterDuties, BeaconCommitteeSelection, BeaconNodeApi,
+    BlockRequest, Delivery, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
+    SignedAggregates, SyncCommitteeSelection, ValidatorDetails, ValidatorEntry,
+    validate_attestation_data, validate_liveness, validate_produced_block, validate_selections,
     validate_sync_contribution,
 };
 use crate::error::{BeaconNodeFailure, Error, Result};
@@ -148,7 +150,7 @@ fn error_text(text: &str) -> String {
 /// can quote the node's own text, the whole of an unexpected string among
 /// it, so it is bounded and written out like a failed answer's body before
 /// it reaches an error and the log line that prints it.
-fn decode_text(err: &serde_json::Error) -> String {
+pub(crate) fn decode_text(err: &serde_json::Error) -> String {
     error_text(&err.to_string())
 }
 
@@ -213,6 +215,15 @@ fn is_media_type(content_type: &str, media_type: &str) -> bool {
 fn builder_config(boost_factor: Option<u64>, min_bid: u64) -> String {
     let factor = boost_factor.unwrap_or(0);
     format!(r#"{{"min_bid":"{min_bid}","builder_boost_factor":"{factor}","builders":[]}}"#)
+}
+
+/// A block request's `&graffiti=` parameter, or nothing when the request
+/// carries no graffiti, so the beacon node applies its own default.
+fn graffiti_param(request: &BlockRequest) -> String {
+    request
+        .graffiti
+        .map(|graffiti| format!("&graffiti={}", encode_hex(&graffiti.0)))
+        .unwrap_or_default()
 }
 
 /// A [`BeaconNodeApi`] backed by one beacon node's standard REST Beacon API.
@@ -814,10 +825,10 @@ impl HttpBeaconNode {
     /// container the bytes are.
     async fn produce_gloas_block(&self, request: &BlockRequest) -> Result<ProducedBlock> {
         let path = format!(
-            "/eth/v4/validator/blocks/{}?randao_reveal={}&graffiti={}&include_payload=true",
+            "/eth/v4/validator/blocks/{}?randao_reveal={}{}&include_payload=true",
             request.slot,
             encode_hex(&request.randao_reveal.0),
-            encode_hex(&request.graffiti.0),
+            graffiti_param(request),
         );
         let response = self
             .post_json_for_ssz(
@@ -1001,10 +1012,11 @@ impl BeaconNodeApi for HttpBeaconNode {
 
     /// Fetches the network's configuration, as far as this client reads it.
     ///
-    /// The spec endpoint returns every configuration value as a quoted
-    /// string. Only the keys [`config_from_spec_response`] names are read
-    /// (the fork schedule, the slot duration, the duty offsets and
-    /// `SHARD_COMMITTEE_PERIOD`); the rest of `Config` keeps its mainnet
+    /// The spec endpoint returns every scalar configuration value as a quoted
+    /// string, and a schedule as a list of objects. Only the keys
+    /// [`config_from_spec_response`] names are read (the fork schedule, the
+    /// slot duration, the duty offsets, `SHARD_COMMITTEE_PERIOD` and
+    /// `GAS_LIMIT_SCHEDULE`); the rest of `Config` keeps its mainnet
     /// defaults, so nothing in this client may rely on those.
     async fn spec(&self) -> Result<Config> {
         let response: DataResponse<serde_json::Value> = self.get("/eth/v1/config/spec").await?;
@@ -1081,6 +1093,7 @@ impl BeaconNodeApi for HttpBeaconNode {
                     index: entry.index,
                     pubkey: parse_pubkey(&entry.validator.pubkey)?,
                     status: entry.status,
+                    slashed: entry.validator.slashed,
                 })
             })
             .collect()
@@ -1156,10 +1169,10 @@ impl BeaconNodeApi for HttpBeaconNode {
             return self.produce_gloas_block(request).await;
         }
         let path = format!(
-            "/eth/v3/validator/blocks/{}?randao_reveal={}&graffiti={}&builder_boost_factor={}",
+            "/eth/v3/validator/blocks/{}?randao_reveal={}{}&builder_boost_factor={}",
             request.slot,
             encode_hex(&request.randao_reveal.0),
-            encode_hex(&request.graffiti.0),
+            graffiti_param(request),
             request.builder_boost_factor.unwrap_or(0),
         );
         // SSZ or JSON, the fork and blindedness settled either way; see
@@ -1614,6 +1627,30 @@ impl BeaconNodeApi for HttpBeaconNode {
         parse_root(&response.data.root)
     }
 
+    async fn canonical_block_root(&self, slot: Slot) -> Result<Option<Root>> {
+        // A 404 is this endpoint's "no block at that slot", per the
+        // specification.
+        let path = format!("/eth/v1/beacon/headers/{slot}");
+        let response: Option<crate::beacon_node::dto::BlockHeaderResponse> =
+            self.get_optional(&path, StatusCode::NOT_FOUND).await?;
+        let Some(response) = response else {
+            return Ok(None);
+        };
+        let answered = response.data.header.message.slot;
+        // A node may answer an empty slot with the last block before it
+        // rather than a 404. Either way the slot holds no block. A block from
+        // a later slot answers another question.
+        if answered < slot {
+            return Ok(None);
+        }
+        if answered > slot {
+            return Err(Error::InconsistentResponse(format!(
+                "asked for the block at slot {slot}, node answered with one at slot {answered}"
+            )));
+        }
+        parse_root(&response.data.root).map(Some)
+    }
+
     /// The same partial-success reading as attestations: see
     /// [`Self::handle_pool_submission`].
     async fn submit_sync_committee_messages(
@@ -1746,6 +1783,54 @@ impl BeaconNodeApi for HttpBeaconNode {
             Ok(answers)
         });
         futures_util::future::try_join_all(queries).await
+    }
+
+    async fn beacon_committee_selections(
+        &self,
+        selections: &[BeaconCommitteeSelection],
+    ) -> Result<Vec<BeaconCommitteeSelection>> {
+        if selections.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body: Vec<BeaconCommitteeSelectionDto> = selections.iter().map(Into::into).collect();
+        let response: DataResponse<Vec<BeaconCommitteeSelectionDto>> = self
+            .post("/eth/v1/validator/beacon_committee_selections", &body, None)
+            .await?;
+        let answers = response
+            .data
+            .into_iter()
+            .map(BeaconCommitteeSelection::try_from)
+            .collect::<Result<Vec<_>>>()?;
+        validate_selections(
+            "beacon_committee_selections",
+            selections.iter().map(BeaconCommitteeSelection::key),
+            answers.iter().map(BeaconCommitteeSelection::key),
+        )?;
+        Ok(answers)
+    }
+
+    async fn sync_committee_selections(
+        &self,
+        selections: &[SyncCommitteeSelection],
+    ) -> Result<Vec<SyncCommitteeSelection>> {
+        if selections.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body: Vec<SyncCommitteeSelectionDto> = selections.iter().map(Into::into).collect();
+        let response: DataResponse<Vec<SyncCommitteeSelectionDto>> = self
+            .post("/eth/v1/validator/sync_committee_selections", &body, None)
+            .await?;
+        let answers = response
+            .data
+            .into_iter()
+            .map(SyncCommitteeSelection::try_from)
+            .collect::<Result<Vec<_>>>()?;
+        validate_selections(
+            "sync_committee_selections",
+            selections.iter().map(SyncCommitteeSelection::key),
+            answers.iter().map(SyncCommitteeSelection::key),
+        )?;
+        Ok(answers)
     }
 }
 
@@ -2044,6 +2129,42 @@ mod tests {
                 "{} lacks {expected}",
                 seen[0].0
             );
+        }
+    }
+
+    /// `graffiti` is in the query only when the request carries one, at every
+    /// fork, so a node can tell "not set" from "set to empty" and apply its own
+    /// default to the first.
+    #[tokio::test]
+    async fn the_graffiti_is_sent_only_when_one_is_set() {
+        use ethlambda_types::beacon::primitives::Bytes32;
+
+        let chosen = Bytes32::repeat_byte(0xab);
+        let expected = format!("&graffiti={}", encode_hex(&chosen.0));
+        for fork in [ForkName::Fulu, ForkName::Gloas] {
+            for (graffiti, sent) in [
+                (None, None),
+                (
+                    Some(Bytes32::ZERO),
+                    Some(format!("&graffiti=0x{}", "00".repeat(32))),
+                ),
+                (Some(chosen), Some(expected.clone())),
+            ] {
+                let served = serve(500, vec![], vec![]).await;
+                let request = BlockRequest {
+                    fork,
+                    graffiti,
+                    ..block_request(None)
+                };
+                let _ = served.node.produce_block(&request).await;
+                let seen = served.seen.lock().expect("lock");
+                assert_eq!(seen.len(), 1);
+                let uri = &seen[0].0;
+                match &sent {
+                    Some(param) => assert!(uri.contains(param), "{uri} lacks {param}"),
+                    None => assert!(!uri.contains("graffiti"), "{uri} at {fork:?}"),
+                }
+            }
         }
     }
 
@@ -2559,6 +2680,67 @@ mod tests {
         // The two examples are independent, so the bundle's commitments are
         // not the block's; it carries one per blob all the same.
         assert_eq!(bundle.blobs_bundle.commitments.len(), blobs.len());
+    }
+
+    /// The header endpoint's answer, in the shape the specification gives
+    /// it, read for its root. A 404, or a header for an earlier slot, is no
+    /// block at the slot; a header for a later one is an answer to another
+    /// question.
+    #[tokio::test]
+    async fn a_canonical_block_root_is_read_off_the_header_at_the_slot() {
+        let root = format!("0x{}", "ab".repeat(32));
+        let header = |slot: u64| {
+            serde_json::json!({
+                "execution_optimistic": false,
+                "finalized": false,
+                "data": {
+                    "root": root,
+                    "canonical": true,
+                    "header": {
+                        "message": {
+                            "slot": slot.to_string(),
+                            "proposer_index": "7",
+                            "parent_root": format!("0x{}", "00".repeat(32)),
+                            "state_root": format!("0x{}", "00".repeat(32)),
+                            "body_root": format!("0x{}", "00".repeat(32)),
+                        },
+                        "signature": format!("0x{}", "00".repeat(96)),
+                    },
+                },
+            })
+            .to_string()
+            .into_bytes()
+        };
+        let json = vec![("content-type", "application/json")];
+
+        let served = serve(200, json.clone(), header(41)).await;
+        let answer = served.node.canonical_block_root(41).await.expect("answers");
+        assert_eq!(answer, Some(Root::from([0xab; 32])));
+        assert_eq!(
+            served.seen.lock().expect("lock")[0].0,
+            "/eth/v1/beacon/headers/41"
+        );
+
+        let served = serve(404, json.clone(), br#"{"code":404}"#.to_vec()).await;
+        assert_eq!(
+            served.node.canonical_block_root(41).await.expect("answers"),
+            None
+        );
+
+        let served = serve(200, json.clone(), header(40)).await;
+        assert_eq!(
+            served.node.canonical_block_root(41).await.expect("answers"),
+            None,
+            "the block before an empty slot"
+        );
+
+        let served = serve(200, json, header(42)).await;
+        let err = served
+            .node
+            .canonical_block_root(41)
+            .await
+            .expect_err("a header for a later slot");
+        assert!(matches!(err, Error::InconsistentResponse(_)), "got {err:?}");
     }
 
     #[tokio::test]
@@ -3077,6 +3259,141 @@ mod tests {
         let (node, seen) = serve_liveness(false, serde_json::json!({ "data": [] })).await;
         let answers = node.liveness(&[12], &[]).await.expect("empty");
         assert_eq!(answers, vec![Vec::new()]);
+        assert!(seen.lock().expect("lock").is_empty());
+    }
+
+    /// Every body a selections route received, by path.
+    type SelectionsSeen = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+    /// A middleware answering both selections routes with `reply`, recording
+    /// what it was sent.
+    async fn serve_selections(reply: serde_json::Value) -> (HttpBeaconNode, SelectionsSeen) {
+        use axum::extract::{Json, State};
+        use axum::http::Uri;
+        use axum::routing::post;
+
+        let seen: SelectionsSeen = Default::default();
+        let handler = |State((seen, reply)): State<(SelectionsSeen, serde_json::Value)>,
+                       uri: Uri,
+                       Json(body): Json<serde_json::Value>| async move {
+            seen.lock()
+                .expect("lock")
+                .push((uri.path().to_string(), body));
+            Json(reply)
+        };
+        let app = axum::Router::new()
+            .route(
+                "/eth/v1/validator/beacon_committee_selections",
+                post(handler),
+            )
+            .route("/eth/v1/validator/sync_committee_selections", post(handler))
+            .with_state((seen.clone(), reply));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let node = HttpBeaconNode::new(format!("http://{address}")).expect("builds");
+        (node, seen)
+    }
+
+    fn proof(byte: u8) -> ethlambda_types::beacon::primitives::BlsSignature {
+        ethlambda_types::beacon::primitives::BlsSignature([byte; 96])
+    }
+
+    /// The wire shape both ways: a bare array of entries with quoted
+    /// integers and a hex proof, and the answer's `data` read back.
+    #[tokio::test]
+    async fn beacon_committee_selections_post_partials_and_read_combined_proofs_back() {
+        let reply = serde_json::json!({ "data": [
+            { "validator_index": "7", "slot": "100", "selection_proof": encode_hex(&[2; 96]) },
+        ]});
+        let (node, seen) = serve_selections(reply).await;
+        let asked = [BeaconCommitteeSelection {
+            validator_index: 7,
+            slot: 100,
+            selection_proof: proof(1),
+        }];
+        let answers = node
+            .beacon_committee_selections(&asked)
+            .await
+            .expect("answers");
+        assert_eq!(
+            answers,
+            vec![BeaconCommitteeSelection {
+                selection_proof: proof(2),
+                ..asked[0]
+            }]
+        );
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "/eth/v1/validator/beacon_committee_selections");
+        assert_eq!(
+            seen[0].1,
+            serde_json::json!([
+                { "validator_index": "7", "slot": "100", "selection_proof": encode_hex(&[1; 96]) },
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_committee_selections_carry_the_subcommittee_both_ways() {
+        let reply = serde_json::json!({ "data": [
+            { "validator_index": "7", "slot": "100", "subcommittee_index": "3",
+              "selection_proof": encode_hex(&[2; 96]) },
+        ]});
+        let (node, seen) = serve_selections(reply).await;
+        let asked = [SyncCommitteeSelection {
+            validator_index: 7,
+            slot: 100,
+            subcommittee_index: 3,
+            selection_proof: proof(1),
+        }];
+        let answers = node
+            .sync_committee_selections(&asked)
+            .await
+            .expect("answers");
+        assert_eq!(answers[0].selection_proof, proof(2));
+        assert_eq!(answers[0].key(), (7, 100, 3));
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen[0].0, "/eth/v1/validator/sync_committee_selections");
+        assert_eq!(seen[0].1[0]["subcommittee_index"], "3");
+    }
+
+    /// An answer about another validator or slot is one to fail over from.
+    #[tokio::test]
+    async fn a_selections_answer_naming_an_entry_not_asked_is_refused() {
+        let reply = serde_json::json!({ "data": [
+            { "validator_index": "8", "slot": "100", "selection_proof": encode_hex(&[2; 96]) },
+        ]});
+        let (node, _) = serve_selections(reply).await;
+        let asked = [BeaconCommitteeSelection {
+            validator_index: 7,
+            slot: 100,
+            selection_proof: proof(1),
+        }];
+        let err = node
+            .beacon_committee_selections(&asked)
+            .await
+            .expect_err("not an answer");
+        assert!(matches!(err, Error::InconsistentResponse(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn no_selections_request_is_sent_for_no_entries() {
+        let (node, seen) = serve_selections(serde_json::json!({ "data": [] })).await;
+        assert!(
+            node.beacon_committee_selections(&[])
+                .await
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(
+            node.sync_committee_selections(&[])
+                .await
+                .expect("empty")
+                .is_empty()
+        );
         assert!(seen.lock().expect("lock").is_empty());
     }
 }
