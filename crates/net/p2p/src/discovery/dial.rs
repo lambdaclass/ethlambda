@@ -23,7 +23,7 @@ use tracing::trace;
 
 use super::admission::{DiscoveredPeer, LeanFilter, rank_candidates};
 use super::node_id::node_id_from_peer_id;
-use super::subnets::SubnetHunt;
+use super::subnets::{MAX_HUNT_RESULTS, SubnetHunt};
 use super::{
     DIAL_INTERVAL_AT_TARGET, DIAL_INTERVAL_AT_ZERO_PEERS, DISCOVERY_CANDIDATE_BATCH,
     SpawnedDiscovery,
@@ -288,6 +288,20 @@ pub(crate) fn forget_discovered_peer(server: &mut P2PServer, peer_id: &PeerId) {
     // grow it for the life of the process.
     server.peer_custody.remove(peer_id);
 }
+
+/// Candidates the queue holds at once: a full draw from the contact poll and
+/// four hunts' finds.
+///
+/// The contact poll cannot overfill the queue: its channel is bounded and it
+/// is drained only into an empty queue. The subnet hunt has no such limit. Each
+/// hunt adds up to [`MAX_HUNT_RESULTS`] whatever the queue already holds, and
+/// offers a peer again once it has been left out for a while, with its earlier
+/// copy possibly still waiting. While dialing keeps pace that never shows.
+/// When it does not, a queue without a bound grows for as long as the hunts
+/// run, every arrival ranks all of it again inside the P2P actor, and the
+/// contact poll, which waits for an empty queue, is never read. See
+/// [`keep_the_best`].
+const MAX_QUEUED_CANDIDATES: usize = DISCOVERY_CANDIDATE_BATCH + 4 * MAX_HUNT_RESULTS;
 
 /// Dials opened per tick.
 ///
@@ -557,9 +571,24 @@ fn refill_candidates(server: &mut P2PServer) {
     let wanted_subnets = discovery.hunt.wanted();
     let wanted_columns = undersupplied_custody_columns(server);
     rank_candidates(&mut admitted, &covered, &wanted_columns, &wanted_subnets);
+    keep_the_best(&mut admitted);
     if let Some(discovery) = server.discovery.as_mut() {
         discovery.candidates.extend(admitted);
     }
+}
+
+/// Cut a ranked queue down to one entry per peer and at most
+/// [`MAX_QUEUED_CANDIDATES`] entries.
+///
+/// The queue is ranked best first, so the copy of a peer that stays is its
+/// best placed one, and what is cut off the end is what would have been dialed
+/// last. A contact cut here was marked tried by discovery when it was drawn and
+/// comes round again with the next cycle; a hunt's find is offered again once
+/// the hunt stops leaving it out.
+fn keep_the_best(candidates: &mut Vec<DiscoveredPeer>) {
+    let mut queued = HashSet::new();
+    candidates.retain(|candidate| queued.insert(candidate.peer_id));
+    candidates.truncate(MAX_QUEUED_CANDIDATES);
 }
 
 /// Draw dialable peers from discovery, off the p2p actor's thread.
@@ -812,6 +841,38 @@ mod tests {
 
         report_peer_disconnected(&mut server, &peer);
         assert!(!has_reported(&server, &peer));
+    }
+
+    /// A queued candidate for `peer_id`. The queue reads nothing else.
+    fn candidate(peer_id: PeerId) -> DiscoveredPeer {
+        DiscoveredPeer {
+            node_id: ethrex_common::H256::zero(),
+            peer_id,
+            addrs: vec![libp2p::Multiaddr::empty()],
+            subnets: vec![],
+            custody_group_count: None,
+            record: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_queue_holds_a_peer_once_and_no_more_than_its_bound() {
+        // What a run of hunts leaves behind when dialing does not keep pace:
+        // more finds than the queue should hold, one of them offered twice.
+        let peers: Vec<PeerId> = (0..MAX_QUEUED_CANDIDATES + 5)
+            .map(|_| random_peer())
+            .collect();
+        let mut queue: Vec<DiscoveredPeer> = peers.iter().copied().map(candidate).collect();
+        queue.insert(3, candidate(peers[0]));
+
+        keep_the_best(&mut queue);
+
+        let kept: Vec<PeerId> = queue.iter().map(|candidate| candidate.peer_id).collect();
+        assert_eq!(
+            kept,
+            peers[..MAX_QUEUED_CANDIDATES],
+            "the best placed stay, in order, each once"
+        );
     }
 
     #[test]

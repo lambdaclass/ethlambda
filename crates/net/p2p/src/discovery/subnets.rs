@@ -61,7 +61,7 @@ pub(crate) const TARGET_SUBNET_PEERS: usize = 3;
 ///
 /// Not the shortfall itself: a match needs only one wanted bit, so the peers a
 /// hunt finds can all land on the same subnet. The next hunt recounts.
-const MAX_HUNT_RESULTS: usize = 6;
+pub(super) const MAX_HUNT_RESULTS: usize = 6;
 
 /// How long one network walk may run before it answers with what it found.
 ///
