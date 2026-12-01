@@ -10,7 +10,8 @@
 //!
 //! ```text
 //!  dial tick ── wanted subnets ──► watch ──► hunt task (one hunt at a time)
-//!      ▲                                       │ 1. records_matching: what discovery holds
+//!      ▲                                       │ 1. records_matching: what discovery holds,
+//!      │                                       │    for at most half the hunt
 //!      │                                       │ 2. find_nodes: walk the DHT for the rest
 //!      └──── admitted peers ◄──── mpsc ◄───────┘
 //! ```
@@ -62,6 +63,23 @@ pub(crate) const TARGET_SUBNET_PEERS: usize = 3;
 /// Not the shortfall itself: a match needs only one wanted bit, so the peers a
 /// hunt finds can all land on the same subnet. The next hunt recounts.
 pub(super) const MAX_HUNT_RESULTS: usize = 6;
+
+/// Most of a hunt's peers that may come from the records discovery already
+/// holds; the network walk is asked for the rest.
+///
+/// A cached record costs no round trip, but nothing says its node is there:
+/// `records_matching` asks no one, where a walk counts a match only once its
+/// node has answered. Were the cache allowed to fill a hunt, it would also
+/// decide whether the walk runs, and a cache of matches that cannot be
+/// connected to (nodes gone, or at their inbound cap) is refilled by
+/// [`REOFFER_AFTER`] faster than hunts drain it: six a hunt, a hunt every
+/// [`HUNT_INTERVAL`], is 120 records before the first is offered again. With
+/// that many unusable matches held the walk would never run, and the subnet
+/// would stay short for as long as they were. So every hunt walks.
+const MAX_CACHED_OFFERS: usize = MAX_HUNT_RESULTS / 2;
+
+// The walk always has places left to fill.
+const _: () = assert!(MAX_CACHED_OFFERS < MAX_HUNT_RESULTS);
 
 /// How long one network walk may run before it answers with what it found.
 ///
@@ -258,9 +276,10 @@ fn short_subnets(
 /// The hunt task: one hunt per [`HUNT_INTERVAL`] while anything is wanted,
 /// sooner while discovery has not reached the network yet ([`pause_after`]).
 ///
-/// A hunt first offers the matches discovery already holds, which costs no
-/// network round trip, and walks the network only for what that left short.
-/// Both answers go through the same predicate, [`hunt_predicate`].
+/// A hunt first offers matches discovery already holds, which cost no network
+/// round trip, up to [`MAX_CACHED_OFFERS`], and then walks the network for the
+/// rest, every time. Both answers go through the same predicate,
+/// [`hunt_predicate`].
 async fn hunt(
     handle: DiscoveryHandle,
     filter: LeanFilter,
@@ -291,57 +310,48 @@ async fn hunt(
         let mut handed = offer(
             &filter,
             cached,
-            MAX_HUNT_RESULTS,
+            MAX_CACHED_OFFERS,
             &mut offered,
             &connected.snapshot(),
             &found,
         );
 
-        let walk = if handed < MAX_HUNT_RESULTS {
-            // Rebuilt, so the walk does not count the peers just offered.
-            let predicate = hunt_predicate(&filter, &subnets, &offered, &connected.snapshot());
-            match handle
-                .find_nodes(predicate, MAX_HUNT_RESULTS - handed, HUNT_QUERY_TIMEOUT)
-                .await
-            {
-                Ok(result) => {
-                    let walked = offer(
-                        &filter,
-                        result.records,
-                        MAX_HUNT_RESULTS - handed,
-                        &mut offered,
-                        &connected.snapshot(),
-                        &found,
-                    );
-                    debug!(
-                        ?subnets,
-                        cached = handed,
-                        walked,
-                        outcome = ?result.outcome,
-                        nodes_seen = result.nodes_seen,
-                        findnodes_sent = result.findnodes_sent,
-                        "Subnet hunt finished"
-                    );
-                    handed += walked;
-                    Walk::Ran {
-                        nodes_seen: result.nodes_seen,
-                    }
-                }
-                // Not running is shutdown or a discovery that failed to start,
-                // and a refusal is a full query slot: either way, the next hunt
-                // asks again, and soon if this one handed nothing over.
-                Err(err) => {
-                    debug!(?subnets, cached = handed, %err, "Subnet hunt could not walk");
-                    Walk::Failed
+        // Rebuilt, so the walk does not count the peers just offered.
+        let predicate = hunt_predicate(&filter, &subnets, &offered, &connected.snapshot());
+        let walk = match handle
+            .find_nodes(predicate, MAX_HUNT_RESULTS - handed, HUNT_QUERY_TIMEOUT)
+            .await
+        {
+            Ok(result) => {
+                let walked = offer(
+                    &filter,
+                    result.records,
+                    MAX_HUNT_RESULTS - handed,
+                    &mut offered,
+                    &connected.snapshot(),
+                    &found,
+                );
+                debug!(
+                    ?subnets,
+                    cached = handed,
+                    walked,
+                    outcome = ?result.outcome,
+                    nodes_seen = result.nodes_seen,
+                    findnodes_sent = result.findnodes_sent,
+                    "Subnet hunt finished"
+                );
+                handed += walked;
+                Walk::Ran {
+                    nodes_seen: result.nodes_seen,
                 }
             }
-        } else {
-            debug!(
-                ?subnets,
-                cached = handed,
-                "Subnet hunt satisfied from known records"
-            );
-            Walk::Skipped
+            // Not running is shutdown or a discovery that failed to start,
+            // and a refusal is a full query slot: either way, the next hunt
+            // asks again, and soon if this one handed nothing over.
+            Err(err) => {
+                debug!(?subnets, cached = handed, %err, "Subnet hunt could not walk");
+                Walk::Failed
+            }
         };
         if found.is_closed() {
             return;
@@ -354,8 +364,6 @@ async fn hunt(
 /// How a hunt's network walk went, for [`pause_after`].
 #[derive(Debug, Clone, Copy)]
 enum Walk {
-    /// Not needed: what discovery already held filled the hunt.
-    Skipped,
     /// Ran to an answer, having seen this many distinct nodes' records.
     Ran { nodes_seen: usize },
     /// Could not run.
@@ -372,7 +380,6 @@ enum Walk {
 /// what a hunt run before any node has answered discovery looks like.
 fn pause_after(handed: usize, walk: Walk) -> Duration {
     match walk {
-        Walk::Skipped => HUNT_INTERVAL,
         _ if handed > 0 => HUNT_INTERVAL,
         Walk::Ran { nodes_seen } if nodes_seen > 0 => HUNT_INTERVAL,
         Walk::Ran { .. } | Walk::Failed => HUNT_RETRY,
@@ -597,7 +604,6 @@ mod tests {
             "cached finds are being dialed, and the next hunt should count them"
         );
         assert_eq!(pause_after(2, Walk::Ran { nodes_seen: 0 }), HUNT_INTERVAL);
-        assert_eq!(pause_after(MAX_HUNT_RESULTS, Walk::Skipped), HUNT_INTERVAL);
     }
 
     #[tokio::test]

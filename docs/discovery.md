@@ -222,7 +222,10 @@ this node is and eases its lookups off the startup rate accordingly. On `beacon`
 only outbound connections are reported, counted against the outbound reservation
 below. Discovery's crawl is what feeds the dial loop, so it keeps looking for as
 long as the slots the dial loop fills are short, however many peers have dialed
-in.
+in. A peer may hold two connections, and its report stands for the outbound
+ones: it is made when the first of them opens and taken back when the last of
+them closes, even if an inbound connection stays, so a peer that keeps only its
+inbound connection does not go on counting as an outbound slot filled.
 
 On `beacon` the flag is more than the dial loop's cutoff: the swarm's connection
 limits are derived from it too, so what this node refuses and what it goes
@@ -265,8 +268,8 @@ ethrex's predicate queries (Lighthouse does the same with sigp/discv5's
 
 ```text
  dial tick ── subscribed subnets with < 3 connected peers ──► hunt task
-     ▲                                                          │ 1. records discovery already holds
-     │                                                          │ 2. a discv5 walk for the rest
+     ▲                                                          │ 1. records discovery already holds (at most 3)
+     │                                                          │ 2. a discv5 walk for the rest, every hunt
      └───────────── admitted peers, ranked with the rest ◄──────┘
 ```
 
@@ -275,7 +278,13 @@ ethrex's predicate queries (Lighthouse does the same with sigp/discv5's
   are the `attnets` of its record when it was dialed from discovery, replaced
   by its `MetaData` answer once it gives one. Every `beacon` peer does, so
   there a peer that dialed us counts too; on lean it covers nothing, as in
-  ranking.
+  ranking. The answer is kept current: a peer raises its `MetaData` sequence
+  number when its subnets change and sends the number in every ping, and a
+  ping naming a later one than the peer last gave has it asked again, at most
+  once every 30 s a peer (`METADATA_REFRESH_INTERVAL`). Without that, three
+  peers on a subnet when they connected would cover it for as long as they
+  stayed, whatever they did since. A peer that leaves a subnet without raising
+  the number is not noticed.
 - **What matches.** A record that passes admission and sets at least one short
   subnet's `attnets` bit. A match the walk finds counts only once its node has
   answered the walk, so dead records stay out of that step. The first step has
@@ -283,8 +292,11 @@ ethrex's predicate queries (Lighthouse does the same with sigp/discv5's
   their nodes anything, so a cached match may be a node that has gone, and the
   dial is what finds out.
 - **How it runs.** One hunt at a time, off the P2P actor: first the matches
-  discovery already holds, then a walk of up to 10 s for the rest, at most 6
-  peers per hunt, then a 30 s pause. A hunt that handed nothing over and never
+  discovery already holds, at most 3 of them (`MAX_CACHED_OFFERS`), then a walk
+  of up to 10 s for the rest, at most 6 peers per hunt, then a 30 s pause. The
+  walk runs every hunt: held records cost nothing to hand over, but nothing
+  says their nodes are there, and if they could fill a hunt, enough matches
+  that cannot be connected to would keep the walk from ever running. A hunt that handed nothing over and never
   reached the network (its walk failed, or saw no node at all) is retried after
   5 s instead: that is a hunt run before any bootnode has answered, since
   discovery starts out knowing them only as bare endpoints. Nothing is hunted while the dial loop has

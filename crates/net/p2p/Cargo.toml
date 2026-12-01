@@ -66,8 +66,8 @@ rand = "0.8"
 
 # Required for NodeEnr parsing.
 #
-# For the unified discovery module, the peer table, and the `PeerFilter` seam
-# this crate builds on. The pin lives in the workspace manifest, shared with the
+# For the unified discovery module and the `PeerFilter` seam this crate
+# builds on. The pin lives in the workspace manifest, shared with the
 # embedded execution client.
 ethrex-p2p.workspace = true
 ethrex-rlp.workspace = true
