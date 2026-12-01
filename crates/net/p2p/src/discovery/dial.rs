@@ -59,6 +59,10 @@ pub(crate) struct DiscoveryState {
     /// ends or its dial fails. Read once, when the connection is established,
     /// for the Beacon API's peer list.
     peer_enrs: HashMap<PeerId, String>,
+    /// The peers discovery has been told this node is connected to, so each
+    /// is reported once, however many connections it holds and whichever of
+    /// them came first. See [`report_peer_connected`].
+    reported: HashSet<PeerId>,
     /// Our own peer ID, so the loop never dials itself.
     local_peer_id: PeerId,
     /// Connected-peer count above which the loop stops dialing.
@@ -84,6 +88,7 @@ impl DiscoveryState {
             candidates: VecDeque::new(),
             peer_attnets: HashMap::new(),
             peer_enrs: HashMap::new(),
+            reported: HashSet::new(),
             local_peer_id,
             target_peers: spawned.target_peers,
             filter: spawned.filter,
@@ -110,10 +115,16 @@ impl DiscoveryState {
     pub(crate) fn attnets_of(&self, peer_id: &PeerId) -> Option<&[u64]> {
         self.peer_attnets.get(peer_id).map(Vec::as_slice)
     }
+
+    /// Whether discovery has been told this node is connected to `peer_id`.
+    #[cfg(test)]
+    fn has_reported(&self, peer_id: &PeerId) -> bool {
+        self.reported.contains(peer_id)
+    }
 }
 
-/// Tell discovery we are connected to `peer_id`, when the connection is one
-/// its lookups are paced on ([`paces_lookups`]).
+/// Tell discovery we are connected to `peer_id`, when the connection just
+/// opened in `direction` is one its lookups are paced on ([`paces_lookups`]).
 ///
 /// Two things follow upstream for a peer reported here: it stops being offered
 /// as a dial candidate, and it counts towards the completion figure that paces
@@ -122,26 +133,51 @@ impl DiscoveryState {
 /// reported, a libp2p node looks permanently peerless to discovery, which keeps
 /// looking at the startup rate for the life of the process.
 ///
+/// Called for every connection, not only a peer's first, and the peer is
+/// reported once. A peer may hold two connections, and on beacon the one that
+/// counts need not be the first: a peer that dialed us while our own dial to
+/// it was in flight is connected inbound first and outbound a moment later,
+/// and reporting only first connections would leave it out for as long as it
+/// stays.
+///
 /// A no-op when discovery is off, or for a peer whose id carries no secp256k1
 /// key to name it by; see [`node_id_from_peer_id`].
 pub(crate) fn report_peer_connected(
-    server: &P2PServer,
+    server: &mut P2PServer,
     peer_id: &PeerId,
     direction: ConnectionDirection,
 ) {
-    if paces_lookups(direction, server.wire.beacon().is_some()) {
-        report(server, peer_id, PeerEvent::Connected);
+    let reserves_outbound = server.wire.beacon().is_some();
+    let Some(discovery) = server.discovery.as_mut() else {
+        return;
+    };
+    let Some(node_id) = node_id_from_peer_id(peer_id) else {
+        return;
+    };
+    if paces_lookups(direction, reserves_outbound) && discovery.reported.insert(*peer_id) {
+        discovery
+            .handle
+            .record_peer_event(node_id, PeerEvent::Connected);
     }
 }
 
-/// Tell discovery our connection to `peer_id` is gone, so it is dialable again
-/// and no longer counted.
+/// Tell discovery our last connection to `peer_id` is gone, so it is dialable
+/// again and no longer counted.
 ///
 /// Sent for every peer, reported as connected or not. Discovery only drops the
 /// id from a set, so naming one it never held changes nothing, and no report
 /// can then be left standing by a direction read differently on the way out.
-pub(crate) fn report_peer_disconnected(server: &P2PServer, peer_id: &PeerId) {
-    report(server, peer_id, PeerEvent::Disconnected);
+pub(crate) fn report_peer_disconnected(server: &mut P2PServer, peer_id: &PeerId) {
+    let Some(discovery) = server.discovery.as_mut() else {
+        return;
+    };
+    discovery.reported.remove(peer_id);
+    let Some(node_id) = node_id_from_peer_id(peer_id) else {
+        return;
+    };
+    discovery
+        .handle
+        .record_peer_event(node_id, PeerEvent::Disconnected);
 }
 
 /// Whether a connection opened in `direction` is one discovery is told about.
@@ -150,7 +186,12 @@ pub(crate) fn report_peer_disconnected(server: &P2PServer, peer_id: &PeerId) {
 /// reach it decides what it takes for "enough". The crawl exists to feed the
 /// dial loop, and on beacon what the dial loop is short of is outbound slots,
 /// which inbound peers do not fill. So only outbound connections are reported
-/// there, against the outbound reservation ([`lookup_target`]).
+/// there, against the outbound reservation ([`lookup_target`]). A peer counts
+/// from its first outbound connection, which may be its second connection, so
+/// discovery can count a peer the dial loop's own figure does not:
+/// [`outbound_standing`] goes by the direction a peer's first connection had.
+/// That errs towards a crawl that eases off a little early, by the few peers
+/// that dialed us and that we reached as well.
 ///
 /// Reporting every connection against `target_peers` instead reads a table of
 /// 140 inbound peers and no outbound one as 70% complete, and discovery slows
@@ -186,16 +227,6 @@ fn outbound_reservation(wire: &Wire, target_peers: usize) -> Option<usize> {
     // peers, and a target of 0, meaning "do not dial", still have 60 to chase.
     wire.beacon()
         .map(|_| crate::beacon::swarm::max_outbound_connections(target_peers) as usize)
-}
-
-fn report(server: &P2PServer, peer_id: &PeerId, event: PeerEvent) {
-    let Some(discovery) = server.discovery.as_ref() else {
-        return;
-    };
-    let Some(node_id) = node_id_from_peer_id(peer_id) else {
-        return;
-    };
-    discovery.handle.record_peer_event(node_id, event);
 }
 
 /// How long the poll task waits after discovery offers nothing.
@@ -740,6 +771,41 @@ mod tests {
     fn a_target_of_zero_asks_discovery_for_nothing() {
         assert_eq!(lookup_completion(0, 0, 0, true), 1.0);
         assert_eq!(lookup_completion(0, 0, 0, false), 1.0);
+    }
+
+    /// A peer id discovery can name: one that carries a secp256k1 key.
+    fn discoverable_peer() -> PeerId {
+        PeerId::from_public_key(&Keypair::generate_secp256k1().public())
+    }
+
+    fn has_reported(server: &P2PServer, peer: &PeerId) -> bool {
+        server
+            .discovery
+            .as_ref()
+            .expect("the test server runs discovery")
+            .has_reported(peer)
+    }
+
+    #[tokio::test]
+    async fn a_peer_reached_outbound_after_it_dialed_us_is_reported_then() {
+        // Our dial was in flight when the peer's own landed, so its first
+        // connection is inbound and its second outbound. Reporting first
+        // connections only would leave it out for as long as it stays.
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        let peer = discoverable_peer();
+
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Inbound);
+        assert!(
+            !has_reported(&server, &peer),
+            "beacon paces its lookups on outbound connections alone"
+        );
+
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Outbound);
+        assert!(has_reported(&server, &peer));
+
+        report_peer_disconnected(&mut server, &peer);
+        assert!(!has_reported(&server, &peer));
     }
 
     #[test]

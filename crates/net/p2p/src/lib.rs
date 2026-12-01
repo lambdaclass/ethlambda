@@ -3016,6 +3016,10 @@ async fn handle_swarm_event(
                     }
                 }
             } else {
+                // A further connection to a peer already counted. Discovery
+                // hears of it all the same: on beacon it is told of a peer at
+                // its first outbound connection, which this one may be.
+                report_peer_connected(server, &peer_id, direction);
                 trace!(%peer_id, %direction, %transport, "Added peer connection");
             }
         }
