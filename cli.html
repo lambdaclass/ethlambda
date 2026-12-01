@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cab15cc6.js";
+            window.path_to_searchindex_js = "searchindex-6d0665ab.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1126,11 +1126,16 @@ request can go unanswered when the other operators’ clients do not look an
 epoch ahead; those duties are asked for again as the current epoch’s, and
 that request’s failure or short answer is logged at debug, not warned about.</p>
 <p><code>--enable-doppelganger-protection</code> is refused with it: the other operators
-keep the validator live, so the check would stop the client. Not yet run
-against real middleware. Builder registrations (each signed with its client’s
-own timestamp), gloas proposer preferences and payload envelopes, and
-voluntary exits are signed with the share as usual, and whether a middleware
-combines each of them is up to it.</p>
+keep the validator live, so the check would stop the client.</p>
+<p>Run behind a Charon v1.11.4 cluster on a local fulu devnet, with Lighthouse
+validator clients as the other operators and with ethlambda on every
+operator: attestations, proposals, aggregates and sync contributions all went
+out under the cluster’s combined signatures. Other middleware, and operators
+running Teku, Lodestar, Nimbus or Prysm, are untested. So are builder
+registrations (each signed with its client’s own timestamp), gloas proposer
+preferences and payload envelopes, and voluntary exits: they are signed with
+the share as usual, and whether a middleware combines each of them is up to
+it.</p>
 <h3 id="slashed-validators"><a class="header" href="#slashed-validators">Slashed validators</a></h3>
 <p>Each epoch’s refresh resolves every loaded key through
 <code>POST /eth/v1/beacon/states/head/validators</code>, and reads each one’s
