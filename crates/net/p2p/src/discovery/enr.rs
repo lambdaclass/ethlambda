@@ -267,6 +267,30 @@ pub(crate) fn read_public_key(
     libp2p::identity::secp256k1::PublicKey::try_from_bytes(bytes.as_bytes()).ok()
 }
 
+/// `node`'s public key in the compressed form a record's `secp256k1` entry
+/// carries, or `None` if the key is not a point on the curve.
+///
+/// What [`record_is_keyed_by`] compares against: discovery names a node by a
+/// `Node`, whose key is the uncompressed pair of coordinates.
+pub(crate) fn compressed_public_key(node: &Node) -> Option<[u8; 33]> {
+    let mut uncompressed = [0x04; 65];
+    uncompressed[1..].copy_from_slice(node.public_key.as_bytes());
+    secp256k1::PublicKey::from_slice(&uncompressed)
+        .ok()
+        .map(|key| key.serialize())
+}
+
+/// Whether `record` belongs to the node whose compressed public key is `key`.
+///
+/// A byte comparison and nothing else, so it can run over every record
+/// discovery holds without deriving a node id from each.
+pub(crate) fn record_is_keyed_by(record: &NodeRecord, key: &[u8; 33]) -> bool {
+    record
+        .pairs()
+        .secp256k1
+        .is_some_and(|entry| entry.as_bytes() == key)
+}
+
 /// The advertised libp2p QUIC port, if it is one we could dial.
 ///
 /// `None` covers an absent entry, an encoding `extra_int` cannot read (including
@@ -376,6 +400,18 @@ mod tests {
             node_id_from_secret_key(&signer.secret_bytes()).expect("a valid key"),
             expected
         );
+    }
+
+    #[test]
+    fn a_record_is_matched_to_its_node_by_key_alone() {
+        // How the dial loop finds the record of a node discovery offers it: by
+        // the key in the `Node` discovery hands back, compared as bytes.
+        let record = build();
+        let node = Node::from_enr(&record).expect("a node");
+        let key = compressed_public_key(&node).expect("a valid key");
+
+        assert!(record_is_keyed_by(&record, &key));
+        assert!(!record_is_keyed_by(&build(), &key), "another node's record");
     }
 
     #[test]

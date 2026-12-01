@@ -56,13 +56,14 @@ use crate::dial_addrs;
 /// first-in-first-out keeps the newest admissions instead, the same policy and
 /// the same bound as ethrex's own connection pool, which feeds us.
 ///
-/// Eviction has a cost too: discovery re-runs the filter only on a node it has
-/// no contact for or on a higher-`seq` record, so a live node evicted here
-/// while discovery still holds its contact is not filed again until it
-/// republishes, and the dial loop skips it until then like any node it has no
-/// target for. The cap itself is for a manufactured population: minting ENRs
-/// costs a signature, and an unbounded map would grow with however many an
-/// adversary cares to gossip.
+/// Eviction would have a cost of its own: discovery re-runs the filter only on
+/// a node it has no contact for or on a higher-`seq` record, so a live node
+/// evicted here while discovery still holds its contact is never filed again
+/// by discovery, and those are its longest-lived contacts, filed first. So the
+/// dial loop files such a node again itself the next time discovery offers it,
+/// from the record discovery holds ([`LeanFilter::file_again`]). The cap itself
+/// is for a manufactured population: minting ENRs costs a signature, and an
+/// unbounded map would grow with however many an adversary cares to gossip.
 const MAX_DIAL_TARGETS: usize = 10_000;
 
 /// A peer that passed admission and is ready to dial.
@@ -289,6 +290,24 @@ impl LeanFilter {
     pub(crate) fn dial_target_for(&self, node_id: &H256) -> Option<DiscoveredPeer> {
         let filed = self.dial_targets.get(node_id)?;
         self.dial_target(&filed.record)
+    }
+
+    /// Whether a dial target is filed for `node_id`, admitted by the policy in
+    /// force now or not.
+    pub(crate) fn is_filed(&self, node_id: &H256) -> bool {
+        self.dial_targets.get(node_id).is_some()
+    }
+
+    /// Judge `record` and, if it is admitted, file it and say what to dial.
+    ///
+    /// For a node discovery offers and nothing is filed for, with `record` the
+    /// one discovery holds for it: its target was evicted to make room
+    /// ([`MAX_DIAL_TARGETS`]), and discovery will not run the filter on a
+    /// record it has already judged.
+    pub(crate) fn file_again(&self, record: &NodeRecord) -> Option<DiscoveredPeer> {
+        let peer = self.judge(record).ok()?;
+        self.dial_targets.record(peer.clone());
+        Some(peer)
     }
 
     /// What to dial for `record`, or `None` if it would not be admitted.
@@ -1002,6 +1021,40 @@ mod tests {
         assert!(!policy.accepts(&older));
 
         assert!(filed_target(&policy, &record).is_some());
+    }
+
+    #[test]
+    fn an_evicted_target_is_filed_again_from_the_record_discovery_holds() {
+        // Enough admissions since to push the node's target out. Discovery
+        // still holds the node and offers it, but will not run the filter on a
+        // record it has judged, so the dial loop hands the record back itself.
+        let record = record_with(set_admissible_entries);
+        let policy = filter();
+        assert!(policy.accepts(&record));
+        for n in 1..=MAX_DIAL_TARGETS as u64 {
+            policy.dial_targets.record(numbered_target(n));
+        }
+        let node_id = admit_record(&record).expect("accepted").node_id;
+        assert!(!policy.is_filed(&node_id), "evicted");
+
+        let peer = policy.file_again(&record).expect("still admitted");
+
+        assert_eq!(peer.node_id, node_id);
+        assert_eq!(filed_target(&policy, &record), Some(peer));
+    }
+
+    #[test]
+    fn a_record_no_longer_admitted_is_not_filed_again() {
+        let mut foreign = EnrForkId::local();
+        foreign.fork_digest = [0xde, 0xad, 0xbe, 0xef];
+        let record = record_with(|pairs| {
+            set_admissible_entries(pairs);
+            set_eth2(pairs, foreign);
+        });
+        let policy = filter();
+
+        assert_eq!(policy.file_again(&record), None);
+        assert!(filed_target(&policy, &record).is_none());
     }
 
     /// A target filed under the node id `n`. Nothing below reads anything else.

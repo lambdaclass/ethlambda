@@ -16,12 +16,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use ethrex_p2p::discovery::{DiscoveryHandle, PeerEvent, lookup_interval_function};
+use ethrex_p2p::types::Node;
 use libp2p::PeerId;
 use libp2p::swarm::dial_opts::DialOpts;
 use tokio::sync::mpsc;
 use tracing::trace;
 
 use super::admission::{DiscoveredPeer, LeanFilter, rank_candidates};
+use super::enr::{compressed_public_key, record_is_keyed_by};
 use super::node_id::node_id_from_peer_id;
 use super::subnets::{MAX_HUNT_RESULTS, SubnetHunt};
 use super::{
@@ -638,18 +640,54 @@ fn spawn_contact_poll(
                 tokio::time::sleep(CONTACT_POLL_IDLE).await;
                 continue;
             };
-            // A node with no dial target filed is one whose ENR we never read,
-            // so it carries no address or peer id to dial; one whose filed
-            // record the policy no longer admits is on a digest this node has
-            // left. Skipping either costs nothing: it was marked tried on the
-            // way out either way. The permit is released with it, so the slot
-            // goes to the next node rather than to this one's absence.
-            if let Some(peer) = filter.dial_target_for(&node.node_id()) {
+            // A node whose filed record the policy no longer admits is on a
+            // digest this node has left. One with nothing filed is either a
+            // node whose ENR we never read, so there is no address or peer id
+            // to dial, or one whose target was evicted, which is filed again
+            // from the record discovery holds. Skipping a node costs nothing:
+            // it was marked tried on the way out either way. The permit is
+            // released with it, so the slot goes to the next node rather than
+            // to this one's absence.
+            let node_id = node.node_id();
+            let peer = if filter.is_filed(&node_id) {
+                filter.dial_target_for(&node_id)
+            } else {
+                refile_from_discovery(&handle, &filter, &node).await
+            };
+            if let Some(peer) = peer {
                 permit.send(peer);
             }
         }
     });
     receiver
+}
+
+/// The dial target for a node discovery offers and nothing is filed for, from
+/// the record discovery itself holds for it.
+///
+/// A target goes missing when [`DialTargets`](super::admission::DialTargets)
+/// evicts it to make room. Discovery does not file it again: it runs the
+/// filter on a contact's record once, and again only at a higher `seq`. So
+/// without this the node would be skipped at every draw until it republished,
+/// and the targets evicted first are the oldest, which are discovery's
+/// longest-lived contacts.
+///
+/// One scan of discovery's contacts comparing keys, for a draw that would
+/// otherwise be thrown away. `None` for a node discovery holds no record for,
+/// which is a bootnode it knows only as an endpoint, and for one whose record
+/// admission turns down.
+async fn refile_from_discovery(
+    handle: &DiscoveryHandle,
+    filter: &LeanFilter,
+    node: &Node,
+) -> Option<DiscoveredPeer> {
+    let key = compressed_public_key(node)?;
+    let held = handle
+        .records_matching(move |record| record_is_keyed_by(record, &key))
+        .await;
+    // The newest, should discovery hold the node in more than one list.
+    let record = held.into_iter().max_by_key(|record| record.seq)?;
+    filter.file_again(&record)
 }
 
 /// How many distinct custodians a sampled column needs before dialing stops
