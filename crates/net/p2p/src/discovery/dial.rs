@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use ethrex_p2p::discovery::{DiscoveryHandle, PeerEvent, lookup_interval_function};
 use ethrex_p2p::types::Node;
+use ethrex_rlp::encode::RLPEncode;
 use libp2p::PeerId;
 use libp2p::swarm::dial_opts::DialOpts;
 use tokio::sync::mpsc;
@@ -280,6 +281,25 @@ pub(crate) fn record_peer_attnets(server: &mut P2PServer, peer: PeerId, subnets:
     if let Some(discovery) = server.discovery.as_mut() {
         discovery.peer_attnets.insert(peer, subnets);
     }
+}
+
+/// Save the record discovery serves to the data directory, if it is not the
+/// one last saved.
+///
+/// Called on every dial tick, which runs for as long as discovery does. What
+/// is saved is what the next start takes its address and its `seq` floor from
+/// ([`enr::carried_over`](super::enr::carried_over)), so a restart does not
+/// put a record at `0.0.0.0` in place of the one peers hold.
+pub(crate) fn save_served_enr(server: &P2PServer) {
+    let Some(discovery) = server.discovery.as_ref() else {
+        return;
+    };
+    let writer = discovery.local_enr_writer();
+    let Some(record) = writer.unsaved_record() else {
+        return;
+    };
+    server.store.set_local_enr(&record.encode_to_vec());
+    writer.mark_saved(record.seq);
 }
 
 /// Drop a peer's discovery bookkeeping.
@@ -920,6 +940,40 @@ mod tests {
             peers[..MAX_QUEUED_CANDIDATES],
             "the best placed stay, in order, each once"
         );
+    }
+
+    #[tokio::test]
+    async fn the_served_record_is_saved_once_and_again_when_it_moves() {
+        use ethrex_p2p::types::NodeRecord;
+        use ethrex_rlp::decode::RLPDecode;
+
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        let saved = |server: &P2PServer| {
+            let bytes = server.store.local_enr()?;
+            Some(NodeRecord::decode(&bytes).expect("what was saved decodes"))
+        };
+        let writer = |server: &P2PServer| {
+            let discovery = server.discovery.as_ref().expect("discovery runs");
+            discovery.local_enr_writer().served_record()
+        };
+        assert_eq!(saved(&server), None);
+
+        save_served_enr(&server);
+        let first = saved(&server).expect("the startup record is saved");
+        assert_eq!(first, writer(&server));
+
+        // A fork boundary re-signs the record at the next `seq`, as IP voting
+        // does: the next tick saves that one over the first.
+        let mut moved = ethlambda_types::enr::EnrForkId::local();
+        moved.fork_digest = [0xde, 0xad, 0xbe, 0xef];
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        discovery.local_enr_writer().publish_fork_id(&moved);
+        save_served_enr(&server);
+
+        let second = saved(&server).expect("saved");
+        assert_eq!(second, writer(&server));
+        assert_eq!(second.seq, first.seq + 1);
     }
 
     #[test]

@@ -28,10 +28,11 @@ pub(crate) mod subnets;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ethrex_p2p::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoveryServer};
-use ethrex_p2p::types::{LocalNode, Node, SharedLocalNode};
+use ethrex_p2p::types::{LocalNode, Node, NodeRecord, SharedLocalNode};
 use libssz::SszEncode;
 use secp256k1::SecretKey;
 use tokio::net::UdpSocket;
@@ -40,7 +41,7 @@ use tracing::{info, warn};
 
 use crate::Bootnode;
 use admission::LeanFilter;
-use enr::{ETH2_ENR_KEY, EnrForkId, LocalEnrParams, build_local_enr};
+use enr::{ETH2_ENR_KEY, EnrForkId, LocalEnrParams, build_local_enr_after};
 
 /// Dials per second the loop opens when this node has no peers at all.
 ///
@@ -176,9 +177,15 @@ pub struct SpawnedDiscovery {
 /// against, [`dial::lookup_target`]'s answer for this node's wire. A separate
 /// argument because the wire decides it, and the configuration does not say
 /// which wire it is for.
+///
+/// `previous` is the record this node last served, kept in its data directory
+/// (`Store::local_enr`), or `None` on a first start. A start that names no
+/// address of its own takes that record's, and every start signs above its
+/// `seq`: see [`resumes_address`] and [`enr::carried_over`].
 pub async fn spawn_discovery(
     config: DiscoverySpawnConfig,
     lookup_target: usize,
+    previous: Option<NodeRecord>,
 ) -> Result<SpawnedDiscovery, DiscoveryError> {
     let signer = SecretKey::from_slice(&config.node_key).map_err(DiscoveryError::NodeKey)?;
 
@@ -191,7 +198,15 @@ pub async fn spawn_discovery(
         })?;
     let bound = socket.local_addr().map_err(DiscoveryError::SocketAddr)?;
 
-    let advertise_ip = config.advertise_ip.unwrap_or(config.bind_ip);
+    let configured_ip = config.advertise_ip.unwrap_or(config.bind_ip);
+    let carried = previous
+        .as_ref()
+        .map(|record| enr::carried_over(record, &signer))
+        .unwrap_or_default();
+    let resumed_ip = carried
+        .ip
+        .filter(|last| resumes_address(*last, configured_ip, config.bind_ip));
+    let advertise_ip = resumed_ip.unwrap_or(configured_ip);
     let subscription_subnets = config.subscription_subnets.clone();
     let params = LocalEnrParams {
         signer,
@@ -204,7 +219,7 @@ pub async fn spawn_discovery(
         custody_group_count: config.custody_group_count,
     };
     let local_node = params.local_node();
-    let local_record = build_local_enr(&params)?;
+    let local_record = build_local_enr_after(&params, carried.seq)?;
     // Encoded once up front so a record that cannot be is a startup error, not
     // an empty answer from the identity endpoint later. ethrex writes EIP-778's
     // unpadded base64, which lighthouse requires.
@@ -259,6 +274,7 @@ pub async fn spawn_discovery(
     let local_enr_writer = LocalEnrWriter {
         local_node: local_node.clone(),
         signer: params.signer,
+        saved_seq: AtomicU64::new(0),
     };
 
     let server = DiscoveryServer::spawn(
@@ -299,7 +315,13 @@ pub async fn spawn_discovery(
     discovery.set(server);
 
     info!(enr = %startup_enr, "Local ENR");
-    if unspecified_as_published(advertise_ip) {
+    if let Some(ip) = resumed_ip {
+        info!(
+            %ip,
+            "Local ENR starts from the address this node's last record carried; \
+             discv5 IP voting replaces it if it has changed"
+        );
+    } else if unspecified_as_published(advertise_ip) {
         warn!(
             "Local ENR advertises an unspecified IP; peers can still reach us once \
              discv5 IP voting resolves our external address, but this ENR is not \
@@ -368,6 +390,9 @@ impl LocalEnr {
 pub(crate) struct LocalEnrWriter {
     local_node: SharedLocalNode,
     signer: SecretKey,
+    /// The `seq` of the record last saved to the data directory, 0 before the
+    /// first save. See [`Self::unsaved_record`].
+    saved_seq: AtomicU64,
 }
 
 impl LocalEnrWriter {
@@ -422,12 +447,48 @@ impl LocalEnrWriter {
             });
     }
 
+    /// The served record, if it is not the one last saved.
+    ///
+    /// The record moves without this crate's doing whenever discv5's IP voting
+    /// re-signs it, so there is no event to save it on. Whoever saves it asks
+    /// here, which costs one lock-free read, and writes only when the `seq`
+    /// has moved: a handful of times in a process's life.
+    pub(crate) fn unsaved_record(&self) -> Option<NodeRecord> {
+        let served = self.local_node.load();
+        let unsaved = served.record.seq != self.saved_seq.load(Ordering::Relaxed);
+        unsaved.then(|| served.record.clone())
+    }
+
+    /// Note that the record at `seq` is the one now saved.
+    pub(crate) fn mark_saved(&self, seq: u64) {
+        self.saved_seq.store(seq, Ordering::Relaxed);
+    }
+
     /// The record discovery serves right now, for tests outside this module
     /// that hold a `DiscoveryState` rather than a [`LocalEnr`].
     #[cfg(test)]
     pub(crate) fn served_record(&self) -> ethrex_p2p::types::NodeRecord {
         self.local_node.load().record.clone()
     }
+}
+
+/// Whether a start takes `last`, the address its last record carried, as the
+/// one to advertise.
+///
+/// Only when this start names none. `configured` is `--discovery.advertise-ip`
+/// or else the bind address, and an address the operator gave stands. Without
+/// one the record would start at `0.0.0.0`, and since it is newer than the
+/// record peers hold from the previous run, they would swap a record they can
+/// dial for one they cannot until IP voting had settled again. Starting from
+/// the last address avoids that, and costs nothing when the address has
+/// changed: voting is on in this case and replaces it as it would at runtime.
+///
+/// And only within the family the discovery socket is bound on, since a
+/// record advertising the other one names an address this node cannot answer
+/// from.
+fn resumes_address(last: IpAddr, configured: IpAddr, bind: IpAddr) -> bool {
+    unspecified_as_published(configured)
+        && last.to_canonical().is_ipv4() == bind.to_canonical().is_ipv4()
 }
 
 /// Whether `ip` is the unspecified address once read the way the ENR
@@ -469,7 +530,7 @@ mod tests {
     /// Spawn with the lookup target a lean wire would give `config`.
     async fn spawn(config: DiscoverySpawnConfig) -> Result<SpawnedDiscovery, DiscoveryError> {
         let lookup_target = config.target_peers;
-        spawn_discovery(config, lookup_target).await
+        spawn_discovery(config, lookup_target, None).await
     }
 
     fn decode_enr(local_enr: &str) -> NodeRecord {
@@ -577,6 +638,80 @@ mod tests {
         let result = spawn(config(busy, None)).await;
 
         assert!(result.is_err(), "a busy discovery port must not be silent");
+    }
+
+    #[tokio::test]
+    async fn a_restart_serves_the_address_its_last_record_carried() {
+        // No address of its own to advertise, as on a node started without
+        // `--discovery.advertise-ip` and bound to the wildcard. The last run's
+        // record had the address IP voting found.
+        let voted = IpAddr::from(Ipv4Addr::new(203, 0, 113, 7));
+        let restart = config(0, Some(IpAddr::from(Ipv4Addr::UNSPECIFIED)));
+        let signer = SecretKey::from_slice(&restart.node_key).expect("a valid key");
+        let last = enr::build_local_enr(&LocalEnrParams {
+            signer,
+            ip: voted,
+            discovery_port: 9000,
+            p2p_port: restart.p2p_port,
+            subscription_subnets: restart.subscription_subnets.clone(),
+            attestation_committee_count: restart.attestation_committee_count,
+            fork_id: restart.fork_id,
+            custody_group_count: None,
+        })
+        .expect("the last record builds");
+
+        let handle = spawn_discovery(restart, DEFAULT_DISCOVERY_TARGET_PEERS, Some(last.clone()))
+            .await
+            .expect("discovery spawns");
+
+        let served = decode_enr(&handle.local_enr.current().expect("the served ENR encodes"));
+        assert_eq!(enr::read_ip(served.pairs()), Some(voted));
+        assert!(served.seq > last.seq, "and peers take it over the last one");
+    }
+
+    #[tokio::test]
+    async fn an_address_the_operator_names_is_not_replaced_by_the_last_records() {
+        let named = IpAddr::from(Ipv4Addr::new(198, 51, 100, 9));
+        let restart = config(0, Some(named));
+        let signer = SecretKey::from_slice(&restart.node_key).expect("a valid key");
+        let last = enr::build_local_enr(&LocalEnrParams {
+            signer,
+            ip: IpAddr::from(Ipv4Addr::new(203, 0, 113, 7)),
+            discovery_port: 9000,
+            p2p_port: restart.p2p_port,
+            subscription_subnets: restart.subscription_subnets.clone(),
+            attestation_committee_count: restart.attestation_committee_count,
+            fork_id: restart.fork_id,
+            custody_group_count: None,
+        })
+        .expect("the last record builds");
+
+        let handle = spawn_discovery(restart, DEFAULT_DISCOVERY_TARGET_PEERS, Some(last))
+            .await
+            .expect("discovery spawns");
+
+        let served = decode_enr(&handle.local_enr.current().expect("the served ENR encodes"));
+        assert_eq!(enr::read_ip(served.pairs()), Some(named));
+    }
+
+    #[test]
+    fn the_last_address_is_taken_only_within_the_bound_family() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+
+        assert!(resumes_address(
+            ip("203.0.113.7"),
+            ip("0.0.0.0"),
+            ip("0.0.0.0")
+        ));
+        assert!(resumes_address(ip("2001:db8::7"), ip("::"), ip("::")));
+        assert!(
+            !resumes_address(ip("2001:db8::7"), ip("0.0.0.0"), ip("0.0.0.0")),
+            "an IPv4 socket cannot answer at an IPv6 address"
+        );
+        assert!(
+            !resumes_address(ip("203.0.113.7"), ip("198.51.100.9"), ip("0.0.0.0")),
+            "an address the operator named stands"
+        );
     }
 
     /// The IPv4-mapped form of `0.0.0.0` is published as `0.0.0.0`, so it must

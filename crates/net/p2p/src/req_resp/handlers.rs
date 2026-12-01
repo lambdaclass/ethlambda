@@ -3681,6 +3681,7 @@ pub(crate) mod tests {
                 custody_group_count: None,
             },
             0,
+            None,
         )
         .await
         .expect("discovery spawns");

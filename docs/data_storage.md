@@ -298,6 +298,7 @@ different checkpoints.
 | `validator_custody_count`      | `u64`        | beacon | Highest custody group count attached validators have required; only ever raised, absent until one has (see [Validator custody](beacon_wire.md#validator-custody)) |
 | `custodied_group_count`        | `u64`        | beacon | Custody groups whose columns the last start held (its sampling size); written with `custody_since_slot`, just before the chain actor spawns |
 | `custody_since_slot`           | `u64`        | beacon | First slot from which every column of `custodied_group_count` is held; `Status` reports it when later than the anchor |
+| `local_enr`                    | RLP `NodeRecord` | both | The ENR this node last served over discovery; a restart starts its record from this one's address and above its `seq` (see [Peer discovery](discovery.md)). Absent until discovery has run |
 
 Rows marked for one chain are never written on the other, so reaching one
 through the wrong chain's accessor panics naming the key rather than reading a
