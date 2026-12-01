@@ -18,7 +18,8 @@ mod target_balance_cache;
 
 pub use active_balance_cache::{ActiveBalanceCache, ActiveBalanceKey};
 pub use api::{
-    ALL_TABLES, StorageBackend, StorageReadView, StorageReadViewExt, StorageWriteBatch, Table,
+    ALL_TABLES, Entry as StorageEntry, StorageBackend, StorageReadView, StorageReadViewExt,
+    StorageWriteBatch, Table,
 };
 pub use committee_cache::{CommitteeCache, Lookup, ShufflingKey};
 /// Error type returned by the fallible [`Store`] operations, exported so
