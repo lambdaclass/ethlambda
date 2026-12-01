@@ -177,7 +177,9 @@ old digest has left the admitted set. What the filter files is capped at 10,000 
 connection pool, and like that pool it evicts the oldest entry to make room rather
 than turning new ones away: nodes that leave mainnet are never forgotten otherwise,
 and a full map that refused newcomers would have the dial loop skip every node
-discovery offered it from then on.
+discovery offered it from then on. A node evicted while discovery still holds it
+is filed again, from discovery's own copy of its record, the next time discovery
+offers it.
 
 A peer's dial list carries every address it advertises, `quic` and `tcp` both,
 in one dial attempt, `quic` first. libp2p walks that list `dial_concurrency_factor`

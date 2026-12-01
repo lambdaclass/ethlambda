@@ -33,6 +33,7 @@
 //! [`rank_candidates`]: super::admission::rank_candidates
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ethrex_common::H256;
@@ -60,7 +61,7 @@ pub(crate) const TARGET_SUBNET_PEERS: usize = 3;
 ///
 /// Not the shortfall itself: a match needs only one wanted bit, so the peers a
 /// hunt finds can all land on the same subnet. The next hunt recounts.
-const MAX_HUNT_RESULTS: usize = 6;
+pub(super) const MAX_HUNT_RESULTS: usize = 6;
 
 /// How long one network walk may run before it answers with what it found.
 ///
@@ -110,8 +111,34 @@ pub(crate) struct SubnetHunt {
     wanted: watch::Sender<BTreeSet<u64>>,
     /// Peers the hunt found, already through admission.
     found: mpsc::UnboundedReceiver<DiscoveredPeer>,
+    /// The peers this node is connected to, which no hunt hands over.
+    connected: ConnectedNodes,
     /// The hunt task, aborted when this value is dropped.
     task: JoinHandle<()>,
+}
+
+/// The discv5 node ids of the peers this node is connected to, whichever side
+/// dialed: written by the dial loop on every connection and disconnection, and
+/// copied by the hunt task at each step of a hunt.
+///
+/// Discovery leaves out of its answers the peers it was told about, but on
+/// beacon that is the outbound ones only (`dial::paces_lookups`), and a peer
+/// that dialed us can well be on a wanted subnet. Without this a hunt would
+/// spend its handful of results on peers already connected, which the dial
+/// loop then drops, and skip the network walk it took them for.
+#[derive(Clone, Default)]
+struct ConnectedNodes(Arc<Mutex<HashSet<H256>>>);
+
+impl ConnectedNodes {
+    /// Every critical section is one set call, so a poisoned lock holds a set
+    /// that is still whole and is taken over, not propagated.
+    fn lock(&self) -> MutexGuard<'_, HashSet<H256>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn snapshot(&self) -> HashSet<H256> {
+        self.lock().clone()
+    }
 }
 
 impl SubnetHunt {
@@ -128,13 +155,26 @@ impl SubnetHunt {
     ) -> Self {
         let (wanted, wanted_rx) = watch::channel(BTreeSet::new());
         let (found_tx, found) = mpsc::unbounded_channel();
-        let task = tokio::spawn(hunt(handle, filter, wanted_rx, found_tx));
+        let connected = ConnectedNodes::default();
+        let task = tokio::spawn(hunt(handle, filter, wanted_rx, found_tx, connected.clone()));
         Self {
             subscribed,
             wanted,
             found,
+            connected,
             task,
         }
+    }
+
+    /// Note that this node is now connected to `node_id`, so hunts leave it
+    /// out. For every peer, whichever side dialed.
+    pub(crate) fn peer_connected(&self, node_id: H256) {
+        self.connected.lock().insert(node_id);
+    }
+
+    /// Note that this node's last connection to `node_id` is gone.
+    pub(crate) fn peer_disconnected(&self, node_id: &H256) {
+        self.connected.lock().remove(node_id);
     }
 
     /// Recount and publish which subscribed subnets are short of
@@ -226,6 +266,7 @@ async fn hunt(
     filter: LeanFilter,
     mut wanted: watch::Receiver<BTreeSet<u64>>,
     found: mpsc::UnboundedSender<DiscoveredPeer>,
+    connected: ConnectedNodes,
 ) {
     let mut offered: HashMap<H256, Instant> = HashMap::new();
     loop {
@@ -242,13 +283,23 @@ async fn hunt(
         };
         offered.retain(|_, at| at.elapsed() < REOFFER_AFTER);
 
-        let predicate = hunt_predicate(&filter, &subnets, &offered);
+        // The connected set is read again at every step: peers come and go
+        // while a hunt waits on discovery, a walk for up to
+        // `HUNT_QUERY_TIMEOUT`.
+        let predicate = hunt_predicate(&filter, &subnets, &offered, &connected.snapshot());
         let cached = handle.records_matching(predicate).await;
-        let mut handed = offer(&filter, cached, MAX_HUNT_RESULTS, &mut offered, &found);
+        let mut handed = offer(
+            &filter,
+            cached,
+            MAX_HUNT_RESULTS,
+            &mut offered,
+            &connected.snapshot(),
+            &found,
+        );
 
         let walk = if handed < MAX_HUNT_RESULTS {
             // Rebuilt, so the walk does not count the peers just offered.
-            let predicate = hunt_predicate(&filter, &subnets, &offered);
+            let predicate = hunt_predicate(&filter, &subnets, &offered, &connected.snapshot());
             match handle
                 .find_nodes(predicate, MAX_HUNT_RESULTS - handed, HUNT_QUERY_TIMEOUT)
                 .await
@@ -259,6 +310,7 @@ async fn hunt(
                         result.records,
                         MAX_HUNT_RESULTS - handed,
                         &mut offered,
+                        &connected.snapshot(),
                         &found,
                     );
                     debug!(
@@ -328,8 +380,8 @@ fn pause_after(handed: usize, walk: Walk) -> Duration {
 }
 
 /// Which records a hunt for `subnets` wants: one advertising at least one of
-/// them, that admission would dial, and that the hunt has not offered within
-/// [`REOFFER_AFTER`].
+/// them, that admission would dial, that the hunt has not offered within
+/// [`REOFFER_AFTER`], and whose node is not among the `connected`.
 ///
 /// Runs inside discovery's message loop on every record a walk sees, so the
 /// one-bit test goes first and turns most records away before admission
@@ -341,10 +393,11 @@ fn hunt_predicate(
     filter: &LeanFilter,
     subnets: &BTreeSet<u64>,
     offered: &HashMap<H256, Instant>,
+    connected: &HashSet<H256>,
 ) -> impl Fn(&NodeRecord) -> bool + Send + 'static {
     let filter = filter.clone();
     let subnets = subnets.clone();
-    let offered: HashSet<H256> = offered.keys().copied().collect();
+    let left_out: HashSet<H256> = offered.keys().chain(connected).copied().collect();
     move |record| {
         let advertises_one = record
             .pairs()
@@ -353,7 +406,7 @@ fn hunt_predicate(
         advertises_one
             && filter
                 .dial_target(record)
-                .is_some_and(|peer| !offered.contains(&peer.node_id))
+                .is_some_and(|peer| !left_out.contains(&peer.node_id))
     }
 }
 
@@ -362,12 +415,16 @@ fn hunt_predicate(
 ///
 /// Admission runs again here rather than trusting the predicate: a fork
 /// boundary can move the policy between discovery matching a record and the
-/// answer arriving, and a record it no longer admits has nothing to dial.
+/// answer arriving, and a record it no longer admits has nothing to dial. So
+/// does the `connected` test, on a set read after the answer: a peer that
+/// connected while discovery was working is not a find, and must not take one
+/// of the hunt's places.
 fn offer(
     filter: &LeanFilter,
     records: Vec<NodeRecord>,
     limit: usize,
     offered: &mut HashMap<H256, Instant>,
+    connected: &HashSet<H256>,
     found: &mpsc::UnboundedSender<DiscoveredPeer>,
 ) -> usize {
     let mut handed = 0;
@@ -378,7 +435,7 @@ fn offer(
         if handed == limit {
             break;
         }
-        if offered.contains_key(&peer.node_id) {
+        if offered.contains_key(&peer.node_id) || connected.contains(&peer.node_id) {
             continue;
         }
         offered.insert(peer.node_id, Instant::now());
@@ -427,7 +484,7 @@ mod tests {
     #[test]
     fn the_hunt_wants_an_admissible_peer_on_a_wanted_subnet() {
         let wanted = BTreeSet::from([2]);
-        let predicate = hunt_predicate(&filter(), &wanted, &HashMap::new());
+        let predicate = hunt_predicate(&filter(), &wanted, &HashMap::new(), &HashSet::new());
 
         assert!(predicate(&peer_record(EnrForkId::local(), &[2, 5])));
         assert!(
@@ -449,9 +506,49 @@ mod tests {
         let node_id = filter.dial_target(&record).expect("admitted").node_id;
         let offered = HashMap::from([(node_id, Instant::now())]);
 
-        let predicate = hunt_predicate(&filter, &BTreeSet::from([2]), &offered);
+        let predicate = hunt_predicate(&filter, &BTreeSet::from([2]), &offered, &HashSet::new());
 
         assert!(!predicate(&record));
+    }
+
+    #[test]
+    fn a_connected_peer_is_no_find_and_takes_none_of_the_hunts_places() {
+        // On beacon discovery is told about outbound connections only, so its
+        // answers can hold a peer that dialed us. Handing it over would spend
+        // one of the hunt's few results on a peer the dial loop drops.
+        let filter = filter();
+        let here = peer_record(EnrForkId::local(), &[2]);
+        let elsewhere = peer_record(EnrForkId::local(), &[2]);
+        let connected = HashSet::from([filter.dial_target(&here).expect("admitted").node_id]);
+
+        let predicate = hunt_predicate(&filter, &BTreeSet::from([2]), &HashMap::new(), &connected);
+        assert!(!predicate(&here));
+        assert!(predicate(&elsewhere));
+
+        // A peer that connected while discovery was answering is caught on the
+        // way out, and the place it would have taken goes to the next record.
+        let (found, mut received) = mpsc::unbounded_channel();
+        let mut offered = HashMap::new();
+        let records = vec![here, elsewhere.clone()];
+        assert_eq!(
+            offer(&filter, records, 1, &mut offered, &connected, &found),
+            1
+        );
+        let handed = received.try_recv().expect("one peer handed over");
+        assert_eq!(handed.record, elsewhere);
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn the_hunt_is_told_of_every_connection_and_disconnection() {
+        let hunt = SubnetHunt::spawn(DiscoveryHandle::new(), filter(), HashSet::from([1]));
+        let node_id = H256::repeat_byte(7);
+
+        hunt.peer_connected(node_id);
+        assert!(hunt.connected.snapshot().contains(&node_id));
+
+        hunt.peer_disconnected(&node_id);
+        assert!(hunt.connected.snapshot().is_empty());
     }
 
     #[test]
@@ -463,9 +560,13 @@ mod tests {
         let (found, mut received) = mpsc::unbounded_channel();
         let mut offered = HashMap::new();
 
-        assert_eq!(offer(&filter, records.clone(), 2, &mut offered, &found), 2);
+        let nobody = HashSet::new();
+        assert_eq!(
+            offer(&filter, records.clone(), 2, &mut offered, &nobody, &found),
+            2
+        );
         // The same three again: two were handed over already, one is left.
-        assert_eq!(offer(&filter, records, 2, &mut offered, &found), 1);
+        assert_eq!(offer(&filter, records, 2, &mut offered, &nobody, &found), 1);
 
         let mut handed = HashSet::new();
         while let Ok(peer) = received.try_recv() {
