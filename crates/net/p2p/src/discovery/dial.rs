@@ -154,6 +154,9 @@ pub(crate) fn report_peer_connected(
     let Some(node_id) = node_id_from_peer_id(peer_id) else {
         return;
     };
+    // Whichever side dialed: the hunt hands over no peer already connected,
+    // and discovery cannot leave out the ones it is not told about.
+    discovery.hunt.peer_connected(node_id);
     if paces_lookups(direction, reserves_outbound) && discovery.reported.insert(*peer_id) {
         discovery
             .handle
@@ -175,6 +178,7 @@ pub(crate) fn report_peer_disconnected(server: &mut P2PServer, peer_id: &PeerId)
     let Some(node_id) = node_id_from_peer_id(peer_id) else {
         return;
     };
+    discovery.hunt.peer_disconnected(&node_id);
     discovery
         .handle
         .record_peer_event(node_id, PeerEvent::Disconnected);
@@ -201,7 +205,9 @@ pub(crate) fn report_peer_disconnected(server: &mut P2PServer, peer_id: &PeerId)
 /// [`dial_budget`] are written to stay out of.
 ///
 /// The price is that discovery goes on offering a peer connected inbound. That
-/// costs a draw: [`dial_tick`] never dials a peer it is connected to.
+/// costs a draw: [`dial_tick`] never dials a peer it is connected to. The
+/// subnet hunt, whose few results are worth more than a draw, is told of every
+/// connection itself and leaves those peers out ([`SubnetHunt::peer_connected`]).
 ///
 /// Lean reserves no outbound slots (`reserves_outbound` is false), so every
 /// connection counts there, against `target_peers`.
