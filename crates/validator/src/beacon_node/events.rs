@@ -328,6 +328,8 @@ impl HttpEventSource {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let name = without_credentials(&base_url);
         let client = Client::builder()
+            // rustls, not whatever backend reqwest's unified features pick (#944).
+            .use_rustls_tls()
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .map_err(|err| transport(&name, &err))?;
