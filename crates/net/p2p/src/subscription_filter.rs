@@ -1,41 +1,44 @@
-//! Which gossipsub topics a peer may be recorded as subscribed to, and how
-//! many.
+//! Which gossipsub topics a peer may be recorded as subscribed to.
 //!
 //! Gossipsub keeps every topic a peer subscribes to in that peer's topic set
 //! until the peer disconnects, and a topic's hash is its name. With every
 //! subscription accepted, one connected peer could grow this node's memory
 //! without limit, by subscribing to ever more topics or to ones with
-//! megabyte-long names. Two bounds close that:
-//!
-//! - **An allowlist** ([`Allowlist`]) of the topics this node could subscribe
-//!   or publish to. A subscription to anything else is dropped before it is
-//!   stored, which bounds both a stored name's length and how many names one
-//!   peer can hold: at most the whole list. It covers the publish side because
-//!   gossipsub picks fanout and flood-publish peers from the stored sets:
-//!   without a subnet this node never joins on the list, publishing to it (a
-//!   gloas column sidecar, an attestation a validator client submitted) would
-//!   find no peer.
-//! - **A count limit** around it (`MaxCountSubscriptionFilter`) on the
-//!   entries one RPC carries, counted before the allowlist drops any, which
-//!   keeps the filter's own pass over one RPC short.
+//! megabyte-long names. An allowlist ([`Allowlist`]) of the topics this node
+//! could subscribe or publish to closes that. A subscription to anything else
+//! is dropped before it is stored, which bounds both a stored name's length
+//! and how many names one peer can hold: at most the whole list. It covers the
+//! publish side because gossipsub picks fanout and flood-publish peers from
+//! the stored sets: without a subnet this node never joins on the list,
+//! publishing to it (a gloas column sidecar, an attestation a validator client
+//! submitted) would find no peer.
 //!
 //! The same filter also gates this node's own `subscribe`, so a topic missing
 //! from the allowlist is one this node cannot join: the list is built from
 //! what the topic code itself produces, not written out beside it.
 //!
-//! A limit hit loses the whole RPC: gossipsub ignores every subscription in
-//! it, and neither a peer's hello nor a join is ever sent again, so that peer
-//! would be left out of those meshes for good. No limit is therefore sized
-//! from how many digests a peer is expected to hold at once: that depends on
-//! the peer's own join and leave timing, which other clients choose for
-//! themselves, and gossipsub sees a join before the leave that follows it.
+//! There is no count limit beside it, per peer or per RPC, as gossipsub's
+//! `MaxCountSubscriptionFilter` would add:
+//!
+//! - A per-peer limit could only refuse an honest peer. The allowlist already
+//!   bounds what a peer holds, and how many digests' topics an honest peer
+//!   holds at once depends on its own client's join and leave timing, with a
+//!   join counted before the leaves that follow it in later RPCs. A refused
+//!   join is never resent, so such a peer would stay out of that digest's
+//!   meshes and fanout until it reconnected.
+//! - A per-RPC limit buys little and costs a log flood. An RPC's entries are
+//!   already bounded by `max_control_message_size`, and the filter's pass
+//!   over them is one hash lookup each, no more than decoding them cost. An
+//!   RPC over the limit is refused with an error gossipsub logs at `ERROR`,
+//!   with no score penalty and no disconnect, so any connected peer could
+//!   write error lines at will. A filter of our own cannot turn that refusal
+//!   into a silent one either: the method it would override takes
+//!   gossipsub's `Subscription`, which the crate does not export.
 
 use std::collections::HashSet;
 
 use ethlambda_types::state::VALIDATOR_REGISTRY_LIMIT;
-use libp2p::gossipsub::{
-    IdentTopic, MaxCountSubscriptionFilter, TopicHash, WhitelistSubscriptionFilter,
-};
+use libp2p::gossipsub::{IdentTopic, TopicHash, TopicSubscriptionFilter};
 
 use crate::beacon::fork_schedule::ForkSchedule;
 use crate::beacon::swarm::BeaconWireConfig;
@@ -43,23 +46,16 @@ use crate::beacon::topics;
 use crate::gossipsub::{aggregation_topic, attestation_subnet_topic, block_topic};
 use crate::{LeanWireConfig, WireConfig};
 
-/// The subscription filter both wires run: the allowlist inside the count
-/// limit.
-pub(crate) type SubscriptionFilter = MaxCountSubscriptionFilter<WhitelistSubscriptionFilter>;
-
-/// The fewest subscription entries one RPC is allowed, whatever the allowlist's
-/// size.
-///
-/// 500 is the largest per-RPC cap the other clients enforce (Prysm's and
-/// Teku's), so no peer that talks to all of them sends more in one RPC.
-/// Never going below it means a hello they accept is one this node accepts.
-/// Only a lean network, whose whole topic set is a handful, is small enough
-/// for this floor to be the limit.
-const MIN_SUBSCRIPTIONS_PER_REQUEST: usize = 500;
-
-/// The topics a peer may be recorded as subscribed to.
+/// The topics a peer may be recorded as subscribed to, and the subscription
+/// filter both wires run.
 pub(crate) struct Allowlist {
     topics: HashSet<TopicHash>,
+}
+
+impl TopicSubscriptionFilter for Allowlist {
+    fn can_subscribe(&mut self, topic_hash: &TopicHash) -> bool {
+        self.topics.contains(topic_hash)
+    }
 }
 
 impl Allowlist {
@@ -70,27 +66,43 @@ impl Allowlist {
         }
     }
 
-    /// Every topic under every digest the chain's schedule can produce, fork
-    /// and blob-parameter boundaries alike.
+    /// Every topic under each digest still held at the first epoch of the
+    /// digest the node starts on, and under every later one in the chain's
+    /// schedule, fork and blob-parameter boundaries alike.
     ///
-    /// Built from the whole schedule, at startup, so the next digest's topics
-    /// are already listed when peers start subscribing to them ahead of its
-    /// boundary and the previous one's still are until they leave. A schedule
-    /// change needs a restart anyway.
+    /// Those are every digest this node can hold for the rest of the process.
+    /// It starts on `fork_digest`, the one current at the wall clock, so at an
+    /// epoch at or past that digest's activation, and an earlier digest is
+    /// held until `UNSUBSCRIBE_LAG_EPOCHS` after its successor activates. That
+    /// is always the previous digest, and on a schedule with boundaries closer
+    /// together than the lag (a devnet forking at consecutive epochs) older
+    /// ones too. From there the schedule only moves forward. A digest the
+    /// chain left before that is one this node never subscribes or publishes
+    /// under, so a peer's subscriptions to it are of no use here and are
+    /// dropped. Built once, at startup, so the next digest's topics are already
+    /// listed when peers start subscribing to them ahead of its boundary, and
+    /// the earlier ones' still are until they leave. A schedule change needs
+    /// a restart anyway.
     ///
-    /// The digest the node starts on is listed as well. It is one of the
+    /// The start digest is listed by name as well. It is one of the
     /// schedule's, so that adds nothing, except in a test that starts a swarm
-    /// on a digest it made up.
+    /// on a digest it made up. Such a digest cannot be placed on the schedule,
+    /// so every scheduled digest is listed then.
     fn beacon(beacon: &BeaconWireConfig) -> Self {
         let schedule = ForkSchedule::new(&beacon.config, beacon.genesis_validators_root);
-        let topics = schedule
-            .entries()
+        let entries = schedule.entries();
+        let first_held = entries
+            .iter()
+            .find(|entry| entry.digest == beacon.fork_digest)
+            .and_then(|start| schedule.held_at(start.activation_epoch).first().copied())
+            .and_then(|first| entries.iter().position(|entry| *entry == first))
+            .unwrap_or(0);
+        let attestation_subnet_count = beacon.config.attestation_subnet_count;
+        let topics = entries[first_held..]
             .iter()
             .map(|entry| (entry.fork, entry.digest))
             .chain([(beacon.fork, beacon.fork_digest)])
-            .flat_map(|(fork, digest)| {
-                topics::every_topic(fork, digest, beacon.config.attestation_subnet_count)
-            });
+            .flat_map(|(fork, digest)| topics::every_topic(fork, digest, attestation_subnet_count));
         Self::of(topics)
     }
 
@@ -117,7 +129,8 @@ impl Allowlist {
         Self::of(topics)
     }
 
-    fn of(topics: impl IntoIterator<Item = IdentTopic>) -> Self {
+    /// An allowlist of exactly `topics`.
+    pub(crate) fn of(topics: impl IntoIterator<Item = IdentTopic>) -> Self {
         let topics = topics.into_iter().map(|topic| topic.hash()).collect();
         Self { topics }
     }
@@ -125,46 +138,6 @@ impl Allowlist {
     #[cfg(test)]
     fn contains(&self, topic: &str) -> bool {
         self.topics.contains(&TopicHash::from_raw(topic))
-    }
-
-    /// The most listed topics one peer may hold: all of them.
-    ///
-    /// The allowlist already bounds what a peer holds, so this limit never
-    /// refuses anything. Any lower one could refuse an honest peer: it holds
-    /// as many digests' topics at once as its own client's join and leave
-    /// rules say, and gossipsub counts a join to a new digest before the
-    /// leaves from an old one that follow it in later RPCs. A refused join is
-    /// never resent, so the peer would stay out of the new digest's meshes and
-    /// fanout until it reconnected.
-    ///
-    /// On mainnet's schedule that is about ten digests' topics, a couple of
-    /// thousand short names per peer.
-    fn max_subscribed_topics(&self) -> usize {
-        self.topics.len()
-    }
-
-    /// The most subscription entries one RPC may carry.
-    ///
-    /// Counted before the allowlist drops anything, so it has to cover a whole
-    /// hello from another client, topics this node does not list included
-    /// (light client updates, execution proofs, inclusion lists). Twice the
-    /// whole allowlist leaves as much room for those again, and for a peer
-    /// that leaves and joins topics in one RPC. The frame size already bounds
-    /// what one RPC costs to parse; this only keeps the filter's own pass
-    /// short.
-    fn max_subscriptions_per_request(&self) -> usize {
-        self.topics
-            .len()
-            .saturating_mul(2)
-            .max(MIN_SUBSCRIPTIONS_PER_REQUEST)
-    }
-
-    pub(crate) fn into_filter(self) -> SubscriptionFilter {
-        MaxCountSubscriptionFilter {
-            max_subscribed_topics: self.max_subscribed_topics(),
-            max_subscriptions_per_request: self.max_subscriptions_per_request(),
-            filter: WhitelistSubscriptionFilter(self.topics),
-        }
     }
 }
 
@@ -178,7 +151,6 @@ mod tests {
     };
     use ethlambda_types::beacon::fork::ForkName;
     use ethlambda_types::beacon::primitives::{ForkDigest, Root};
-    use libp2p::gossipsub::TopicSubscriptionFilter;
 
     use crate::beacon::topics::{
         GLOAS_TOPIC_KINDS, SUBSCRIBED_TOPIC_KINDS, attestation_topic_name, data_column_topic_name,
@@ -201,10 +173,11 @@ mod tests {
         config
     }
 
-    fn beacon_wire(config: Config) -> BeaconWireConfig {
+    /// A wire started at `epoch`, on the digest current then.
+    fn beacon_wire_at(config: Config, epoch: u64) -> BeaconWireConfig {
         let genesis_validators_root = Root::repeat_byte(7);
         let schedule = ForkSchedule::new(&config, genesis_validators_root);
-        let current = schedule.current_at(0);
+        let current = schedule.current_at(epoch);
         BeaconWireConfig {
             fork_digest: current.digest,
             fork: current.fork,
@@ -217,6 +190,12 @@ mod tests {
             attached_validators: Default::default(),
             attestation_subnets: Vec::new(),
         }
+    }
+
+    /// A wire started at genesis, so on the first digest: every digest of the
+    /// schedule is listed.
+    fn beacon_wire(config: Config) -> BeaconWireConfig {
+        beacon_wire_at(config, 0)
     }
 
     fn lean_wire(attestation_committee_count: u64, subscription_subnets: &[u64]) -> LeanWireConfig {
@@ -317,30 +296,79 @@ mod tests {
         assert!(allowlist.contains(&topic_name([0u8; 4], "beacon_block")));
     }
 
+    /// Whatever epoch the node starts at, every digest it holds from then on
+    /// is listed: its own `subscribe` goes through the filter, so a digest
+    /// missing here is one it could not join. Checked over the dense start of
+    /// the schedule, where boundaries one epoch apart keep two earlier digests
+    /// held at once, and around the two sparse boundaries.
+    #[test]
+    fn every_digest_held_from_startup_on_is_listed() {
+        let config = scheduled_gloas();
+        let start_epochs = (0..12).chain(995..1_005).chain(4_995..5_005);
+        for start in start_epochs {
+            let wire = beacon_wire_at(config.clone(), start);
+            let allowlist = Allowlist::beacon(&wire);
+            let schedule = ForkSchedule::new(&wire.config, wire.genesis_validators_root);
+            for epoch in (start..start + 12).chain([1_000, 1_003, 5_000, 5_003]) {
+                let held = schedule.held_at(epoch.max(start));
+                for entry in held {
+                    let block = topic_name(entry.digest, "beacon_block");
+                    let fork = entry.fork;
+                    assert!(
+                        allowlist.contains(&block),
+                        "{fork:?} at {epoch}, from {start}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A node started after several boundaries lists no digest the chain left
+    /// before it started: it never subscribes or publishes under those again.
+    /// Started at electra's first epoch, with capella, deneb and electra one
+    /// epoch apart, it still holds capella and deneb, and so lists them.
+    #[test]
+    fn a_digest_left_before_startup_is_not_listed() {
+        let wire = beacon_wire_at(scheduled_gloas(), 5);
+        let allowlist = Allowlist::beacon(&wire);
+        let schedule = ForkSchedule::new(&wire.config, wire.genesis_validators_root);
+        assert_eq!(wire.fork_digest, digest_of(&schedule, ForkName::Electra));
+
+        let listed = [
+            ForkName::Capella,
+            ForkName::Deneb,
+            ForkName::Electra,
+            ForkName::Fulu,
+            ForkName::Gloas,
+        ];
+        let left = [ForkName::Phase0, ForkName::Altair, ForkName::Bellatrix];
+        for (forks, expected) in [(&listed[..], true), (&left[..], false)] {
+            for &fork in forks {
+                let block = topic_name(digest_of(&schedule, fork), "beacon_block");
+                assert_eq!(allowlist.contains(&block), expected, "{fork:?}");
+            }
+        }
+
+        // Past the sparse fulu boundary, only electra is still held of the
+        // earlier digests.
+        let wire = beacon_wire_at(scheduled_gloas(), 1_000);
+        let allowlist = Allowlist::beacon(&wire);
+        let electra = topic_name(digest_of(&schedule, ForkName::Electra), "beacon_block");
+        let deneb = topic_name(digest_of(&schedule, ForkName::Deneb), "beacon_block");
+        assert!(allowlist.contains(&electra));
+        assert!(!allowlist.contains(&deneb));
+    }
+
     #[test]
     fn the_filter_gates_this_nodes_own_subscriptions_by_the_allowlist() {
         let wire = beacon_wire(scheduled_gloas());
         let digest = wire.fork_digest;
-        let mut filter = Allowlist::beacon(&wire).into_filter();
+        let mut filter = Allowlist::beacon(&wire);
 
         let listed = IdentTopic::new(topic_name(digest, "beacon_block")).hash();
         let unlisted = IdentTopic::new(topic_name(digest, "light_client_finality_update")).hash();
         assert!(filter.can_subscribe(&listed));
         assert!(!filter.can_subscribe(&unlisted));
-    }
-
-    /// No set of listed topics is over the per-peer limit, however many
-    /// digests it spans, and an RPC may carry every listed topic with as many
-    /// unlisted ones again.
-    #[test]
-    fn no_set_of_listed_topics_is_over_a_limit() {
-        let wire = beacon_wire(scheduled_gloas());
-        let allowlist = Allowlist::beacon(&wire);
-        let listed = allowlist.topics.len();
-
-        assert_eq!(allowlist.max_subscribed_topics(), listed);
-        assert!(allowlist.max_subscriptions_per_request() >= 2 * listed);
-        assert!(allowlist.max_subscriptions_per_request() >= MIN_SUBSCRIPTIONS_PER_REQUEST);
     }
 
     #[test]
@@ -386,16 +414,5 @@ mod tests {
         let past_registry = VALIDATOR_REGISTRY_LIMIT as u64 + 5;
         let allowlist = Allowlist::lean(&lean_wire(u64::MAX, &[past_registry]));
         assert!(allowlist.contains(attestation_subnet_topic(past_registry).hash().as_str()));
-    }
-
-    /// A lean network's topic set is far smaller than any hello cap another
-    /// client enforces, so the floor is what limits one RPC there.
-    #[test]
-    fn a_lean_rpc_is_allowed_the_floor() {
-        let allowlist = Allowlist::lean(&lean_wire(1, &[0]));
-        assert_eq!(
-            allowlist.max_subscriptions_per_request(),
-            MIN_SUBSCRIPTIONS_PER_REQUEST
-        );
     }
 }
