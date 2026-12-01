@@ -7814,7 +7814,7 @@ mod tests {
             &self,
             table: Table,
             key: &[u8],
-        ) -> Result<Option<(Box<[u8]>, Box<[u8]>)>, BackendError> {
+        ) -> Result<Option<crate::api::Entry>, BackendError> {
             *self.counts.seeks.lock().unwrap().entry(table).or_default() += 1;
             self.inner.first_at_or_after(table, key)
         }

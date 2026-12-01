@@ -1,7 +1,8 @@
 //! RocksDB storage backend.
 
 use crate::api::{
-    ALL_TABLES, Error, PrefixResult, StorageBackend, StorageReadView, StorageWriteBatch, Table,
+    ALL_TABLES, Entry, Error, PrefixResult, StorageBackend, StorageReadView, StorageWriteBatch,
+    Table,
 };
 use rocksdb::{
     BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, DBWithThreadMode,
@@ -199,11 +200,7 @@ impl StorageReadView for RocksDBReadView {
         Ok(Box::new(iter))
     }
 
-    fn first_at_or_after(
-        &self,
-        table: Table,
-        key: &[u8],
-    ) -> Result<Option<(Box<[u8]>, Box<[u8]>)>, Error> {
+    fn first_at_or_after(&self, table: Table, key: &[u8]) -> Result<Option<Entry>, Error> {
         let cf = self
             .db
             .cf_handle(cf_name(table))

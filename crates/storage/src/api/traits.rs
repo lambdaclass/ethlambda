@@ -3,8 +3,11 @@ use super::Table;
 /// Storage error type.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// One table entry as a view hands it out: the key and the value, owned.
+pub type Entry = (Box<[u8]>, Box<[u8]>);
+
 /// Result type for prefix iterator operations.
-pub type PrefixResult = Result<(Box<[u8]>, Box<[u8]>), Error>;
+pub type PrefixResult = Result<Entry, Error>;
 
 /// A storage backend that can read and write data through views and batches.
 pub trait StorageBackend: Send + Sync {
@@ -70,11 +73,7 @@ pub trait StorageReadView {
     /// One seek, whatever the distance to that entry: over a table keyed by
     /// big-endian slot this finds the next slot that has a row without
     /// probing the empty slots in between.
-    fn first_at_or_after(
-        &self,
-        table: Table,
-        key: &[u8],
-    ) -> Result<Option<(Box<[u8]>, Box<[u8]>)>, Error>;
+    fn first_at_or_after(&self, table: Table, key: &[u8]) -> Result<Option<Entry>, Error>;
 }
 
 /// Generic conveniences over [`StorageReadView::read`].

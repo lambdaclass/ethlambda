@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use crate::api::{
-    ALL_TABLES, Error, PrefixResult, StorageBackend, StorageReadView, StorageWriteBatch, Table,
+    ALL_TABLES, Entry, Error, PrefixResult, StorageBackend, StorageReadView, StorageWriteBatch,
+    Table,
 };
 
 type TableData = HashMap<Vec<u8>, Vec<u8>>;
@@ -103,11 +104,7 @@ impl StorageReadView for InMemoryReadView<'_> {
         Ok(Box::new(iter))
     }
 
-    fn first_at_or_after(
-        &self,
-        table: Table,
-        key: &[u8],
-    ) -> Result<Option<(Box<[u8]>, Box<[u8]>)>, Error> {
+    fn first_at_or_after(&self, table: Table, key: &[u8]) -> Result<Option<Entry>, Error> {
         let table_data = self.guard.get(&table).expect("table exists");
         let first = table_data
             .iter()
