@@ -802,8 +802,18 @@ Planning does not touch `Table::ExecutionPayloadEnvelopes` at all, not even to
 ask whether a block has a row: on RocksDB an existence check loads the value it
 finds. A block without an envelope is passed over when its turn comes, for one
 point read that misses. The P2P actor reads no envelope, one envelope is held
-per stream, and a peer that stops reading stops the reads. A row that fails to read ends the answer where it is rather than
-failing the stream, so the peer keeps what it was sent. The by-root answer is
+per stream, and a peer that stops reading stops the reads. A row that fails to
+read or to decode, the head's included, ends the answer where it is rather than
+failing the stream, so the peer keeps what it was sent: every row is decoded
+before it goes out, since a requester that cannot decode one chunk drops the
+whole answer.
+
+The plan starts at the gloas fork's first slot, whatever the request names.
+Planning a block decodes the block after it for its bid, and before gloas that
+block carries a whole execution payload, so a window down there would have the
+P2P actor decode megabytes a slot to answer nothing, outside the byte budget.
+A window that ends before gloas, and any window on a chain that does not
+schedule gloas, reads nothing. The by-root answer is
 still collected before it is sent.
 
 The client asks in two situations. By root: the chain actor's

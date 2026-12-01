@@ -452,7 +452,9 @@ actual_slot = finalized_slot + 1 + relative_index
     envelopes only, and the head's envelope only when the head node is FULL. A by-range
     answer stops once `ENVELOPES_BY_RANGE_BYTE_BUDGET` (16 MiB of SSZ) has gone out, always
     carrying the first envelope, and is never in memory whole: the handler plans it and the
-    codec reads each row as it writes that chunk (`EnvelopesByRange`). Client: by root
+    codec reads each row as it writes that chunk (`EnvelopesByRange`), decoding every one
+    before it goes out. The plan starts at gloas's first slot: planning decodes each next
+    block for its bid, and a pre-gloas block carries its whole payload. Client: by root
     on `needs_envelope` (same dedup and retry ladder as block fetches) and on a gossip vote
     for a payload not verified here (at most once a slot per root), by range after a
     gloas span's blocks were handed to the actor, with range sync holding the next batch
