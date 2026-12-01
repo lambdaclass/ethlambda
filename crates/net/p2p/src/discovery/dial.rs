@@ -625,8 +625,7 @@ fn undersupplied_custody_columns(server: &P2PServer) -> HashSet<u64> {
     let Some(wire) = server.wire.beacon() else {
         return HashSet::new();
     };
-    let custodian_counts =
-        custodian_counts_by_column(&server.peer_custody, &server.connected_peers);
+    let custodian_counts = connected_peers_per_id(&server.peer_custody, &server.connected_peers);
     wire.custody_columns
         .iter()
         .copied()
@@ -636,23 +635,27 @@ fn undersupplied_custody_columns(server: &P2PServer) -> HashSet<u64> {
         .collect()
 }
 
-/// Distinct connected-peer custodian counts per column, the custody
-/// counterpart of [`covered_subnets`] and read the same way.
+/// How many connected peers list each id in `by_peer`.
 ///
-/// A peer's own column list is deduplicated before it contributes, so a
-/// column listed twice for the same peer (which should not happen, but
-/// `metadata/3` is peer-supplied) still counts that peer once.
-fn custodian_counts_by_column(
-    peer_custody: &HashMap<PeerId, Vec<u64>>,
+/// The one counting rule behind both gaps the dial loop fills: custodians per
+/// column ([`undersupplied_custody_columns`]) and peers per attestation subnet
+/// (the subnet hunt's `short_subnets`). The counting counterpart of
+/// [`covered_subnets`], and read the same way.
+///
+/// A peer's own list is deduplicated before it contributes, so an id listed
+/// twice for the same peer (which should not happen, but both lists are
+/// peer-supplied) still counts that peer once.
+pub(crate) fn connected_peers_per_id(
+    by_peer: &HashMap<PeerId, Vec<u64>>,
     connected_peers: &HashMap<PeerId, ConnectionDirection>,
 ) -> HashMap<u64, usize> {
     let mut counts = HashMap::new();
-    for (_, columns) in peer_custody
+    for (_, ids) in by_peer
         .iter()
         .filter(|(peer, _)| connected_peers.contains_key(peer))
     {
-        for column in columns.iter().copied().collect::<HashSet<_>>() {
-            *counts.entry(column).or_insert(0) += 1;
+        for id in ids.iter().copied().collect::<HashSet<_>>() {
+            *counts.entry(id).or_insert(0) += 1;
         }
     }
     counts
@@ -764,7 +767,7 @@ mod tests {
         let gone = random_peer();
         let peer_custody = HashMap::from([(connected, vec![47u64, 63]), (gone, vec![97u64])]);
 
-        let counts = custodian_counts_by_column(
+        let counts = connected_peers_per_id(
             &peer_custody,
             &HashMap::from([(connected, ConnectionDirection::Inbound)]),
         );
@@ -782,7 +785,7 @@ mod tests {
             (second, ConnectionDirection::Outbound),
         ]);
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert_eq!(counts, HashMap::from([(47, 2)]));
     }
@@ -795,7 +798,7 @@ mod tests {
         let peer_custody = HashMap::from([(peer, vec![47u64, 47u64])]);
         let connected = HashMap::from([(peer, ConnectionDirection::Inbound)]);
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert_eq!(counts, HashMap::from([(47, 1)]));
     }
@@ -813,7 +816,7 @@ mod tests {
             .map(|peer| (*peer, ConnectionDirection::Inbound))
             .collect();
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert_eq!(
             counts.get(&9).copied().unwrap_or(0),
@@ -834,7 +837,7 @@ mod tests {
             .map(|peer| (*peer, ConnectionDirection::Inbound))
             .collect();
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert!(counts.get(&9).copied().unwrap_or(0) < CUSTODY_REDUNDANCY_TARGET);
     }

@@ -44,6 +44,7 @@ use tokio::task::JoinHandle;
 use tracing::debug;
 
 use super::admission::{DiscoveredPeer, LeanFilter};
+use super::dial::connected_peers_per_id;
 use super::enr::{ATTNETS_ENR_KEY, attnets_has};
 use crate::ConnectionDirection;
 
@@ -206,16 +207,7 @@ fn short_subnets(
     peer_attnets: &HashMap<PeerId, Vec<u64>>,
     connected_peers: &HashMap<PeerId, ConnectionDirection>,
 ) -> BTreeSet<u64> {
-    let mut peers_on: HashMap<u64, usize> = HashMap::new();
-    for subnets in peer_attnets
-        .iter()
-        .filter(|(peer, _)| connected_peers.contains_key(peer))
-        .map(|(_, subnets)| subnets)
-    {
-        for subnet in subnets.iter().filter(|subnet| subscribed.contains(subnet)) {
-            *peers_on.entry(*subnet).or_insert(0) += 1;
-        }
-    }
+    let peers_on = connected_peers_per_id(peer_attnets, connected_peers);
     subscribed
         .iter()
         .copied()

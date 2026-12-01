@@ -36,8 +36,8 @@ use ethlambda_types::beacon::constants;
 use ethlambda_types::beacon::primitives::ForkDigest;
 
 use super::enr::{
-    ATTNETS_ENR_KEY, CGC_ENR_KEY, ETH2_ENR_KEY, EnrForkId, node_id_from_peer_id, read_ip,
-    read_public_key, read_quic_port, read_tcp_port, subnets_from_attnets,
+    ATTNETS_ENR_KEY, CGC_ENR_KEY, ETH2_ENR_KEY, EnrForkId, read_ip, read_public_key,
+    read_quic_port, read_tcp_port, subnets_from_attnets,
 };
 use super::node_id::node_id_from_public_key;
 use crate::dial_addrs;
@@ -421,17 +421,13 @@ impl DiscoveredPeer {
     /// How many of `wanted` this record's advertised `custody_group_count`
     /// puts it in custody of.
     ///
-    /// Zero for a record carrying no `cgc`, and zero for one whose peer id the
-    /// node id cannot be recovered from: an unknown custody set covers
+    /// Zero for a record carrying no `cgc`: an unknown custody set covers
     /// nothing, which is the same way an unknown `attnets` is treated.
     fn custody_coverage(&self, wanted: &HashSet<u64>) -> usize {
         let Some(count) = self.custody_group_count else {
             return 0;
         };
-        let Some(node_id) = node_id_from_peer_id(&self.peer_id) else {
-            return 0;
-        };
-        let Ok(columns) = das::custody_columns(node_id, count) else {
+        let Ok(columns) = das::custody_columns(self.node_id.0, count) else {
             return 0;
         };
         columns
@@ -1160,10 +1156,8 @@ mod tests {
         assert_eq!(candidates[0].peer_id, supernode.peer_id);
     }
 
-    /// A candidate whose peer id is a real secp256k1 key, so the node id
-    /// behind it can be recovered and its custody set computed. `PeerId::random`
-    /// is not that: it is an arbitrary multihash, which is exactly the case
-    /// `custody_coverage` scores as covering nothing.
+    /// A candidate with the node id its key derives, as admission files one,
+    /// so the custody set computed for it is the one the peer itself keeps.
     fn custodian(custody_group_count: u64) -> DiscoveredPeer {
         let secret = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
         let keypair = libp2p::identity::secp256k1::SecretKey::try_from_bytes(

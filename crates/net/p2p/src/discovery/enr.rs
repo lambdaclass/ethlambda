@@ -123,13 +123,8 @@ pub(crate) fn node_id_from_peer_id(peer_id: &libp2p::PeerId) -> Option<[u8; 32]>
         return None;
     }
     let public_key = libp2p::identity::PublicKey::try_decode_protobuf(multihash.digest()).ok()?;
-    let compressed = public_key.try_into_secp256k1().ok()?.to_bytes();
-    let uncompressed = secp256k1::PublicKey::from_slice(&compressed)
-        .ok()?
-        .serialize_uncompressed();
-    // `serialize_uncompressed` leads with SEC1's 0x04 tag; the node id is over
-    // the 64 coordinate bytes alone.
-    Some(node_id(&ethrex_common::H512::from_slice(&uncompressed[1..])).0)
+    let key = public_key.try_into_secp256k1().ok()?;
+    Some(super::node_id::node_id_from_public_key(&key).0)
 }
 
 /// Everything needed to build this node's ENR.

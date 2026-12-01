@@ -294,11 +294,14 @@ impl From<AdvertisedRecord> for RecordSource {
     }
 }
 
+/// Says whether there is a reader, not what it reads: running it from a
+/// formatter would take discovery's lock and encode the record for a log line.
 impl std::fmt::Debug for RecordSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("RecordSource")
-            .field(&self.current())
-            .finish()
+        f.write_str(match self.0 {
+            Some(_) => "RecordSource(..)",
+            None => "RecordSource(None)",
+        })
     }
 }
 

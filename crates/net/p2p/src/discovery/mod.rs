@@ -330,7 +330,12 @@ impl LocalEnr {
     /// since IP voting edits only the address. A poisoned lock means ethrex
     /// panicked mid-edit; this answers `None` rather than spread the panic
     /// into whichever caller asked.
-    pub fn current(&self) -> Option<String> {
+    ///
+    /// For tests: everything else reads the record through
+    /// [`Self::advertised`], which gives the same string and the addresses
+    /// that go with it from one read.
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> Option<String> {
         // Cloned out so the guard, which is `!Send`, is dropped right here.
         let record = self.0.read().ok()?.record.clone();
         record
