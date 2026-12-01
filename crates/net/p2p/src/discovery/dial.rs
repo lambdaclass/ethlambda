@@ -49,7 +49,11 @@ pub(crate) struct DiscoveryState {
     candidates: VecDeque<DiscoveredPeer>,
     /// The search for peers on subscribed subnets this node is short of.
     hunt: SubnetHunt,
-    /// Subnets advertised by peers we dialed from discovery.
+    /// The attestation subnets each peer says it is on: the `attnets` of its
+    /// record for a peer dialed from discovery, replaced by its `MetaData`
+    /// answer once that arrives ([`record_peer_attnets`]). The answer is also
+    /// what gives an entry to a peer we never read a record for: one that
+    /// dialed us, or one dialed from the static bootnode list.
     peer_attnets: HashMap<PeerId, Vec<u64>>,
     /// The ENR of each peer we dialed from discovery, until its connection
     /// ends or its dial fails. Read once, when the connection is established,
@@ -99,6 +103,12 @@ impl DiscoveryState {
     /// The ENR discovery supplied for a peer we dialed, if any.
     pub(crate) fn enr_of(&self, peer_id: &PeerId) -> Option<String> {
         self.peer_enrs.get(peer_id).cloned()
+    }
+
+    /// The attestation subnets recorded for `peer_id`, if any.
+    #[cfg(test)]
+    pub(crate) fn attnets_of(&self, peer_id: &PeerId) -> Option<&[u64]> {
+        self.peer_attnets.get(peer_id).map(Vec::as_slice)
     }
 }
 
@@ -201,6 +211,28 @@ fn report(server: &P2PServer, peer_id: &PeerId, event: PeerEvent) {
 /// dial loop previously re-asked on every 20ms tick and this task is the only
 /// thing asking at all.
 const CONTACT_POLL_IDLE: Duration = Duration::from_millis(250);
+
+/// Record the attestation subnets `peer` says it is on, from its `MetaData`
+/// answer.
+///
+/// Every beacon peer is asked for its `MetaData` right after the handshake,
+/// whichever side dialed, so this is what lets a peer that dialed us count
+/// towards a subnet: it never shows us an ENR, and neither does a peer dialed
+/// from the static bootnode list. For a peer dialed from discovery it replaces
+/// the `attnets` its record carried at dial time with the peer's own current
+/// answer, as `metadata/3` does for custody.
+///
+/// Only for a connected peer, so an answer handled after its peer left cannot
+/// leave an entry [`forget_discovered_peer`] has already run for. A no-op
+/// without discovery, where nothing reads the map.
+pub(crate) fn record_peer_attnets(server: &mut P2PServer, peer: PeerId, subnets: Vec<u64>) {
+    if !server.connected_peers.contains_key(&peer) {
+        return;
+    }
+    if let Some(discovery) = server.discovery.as_mut() {
+        discovery.peer_attnets.insert(peer, subnets);
+    }
+}
 
 /// Drop a peer's discovery bookkeeping.
 ///
@@ -628,9 +660,12 @@ fn custodian_counts_by_column(
 
 /// Attestation subnets covered by peers we are currently connected to.
 ///
-/// Only peers dialed from discovery contribute, since an inbound peer never
-/// tells us its `attnets`. Treating an unknown peer as covering nothing makes
-/// the ranking more eager, never wrong.
+/// A peer contributes once its subnets are known: from its record when it was
+/// dialed from discovery, from its `MetaData` answer otherwise
+/// ([`record_peer_attnets`]). Lean has no `MetaData`, so there a peer that
+/// dialed us, or that was dialed from the bootnode list, covers nothing.
+/// Treating an unknown peer as covering nothing makes the ranking more eager,
+/// never wrong.
 fn covered_subnets(
     peer_attnets: &HashMap<PeerId, Vec<u64>>,
     connected_peers: &HashMap<PeerId, ConnectionDirection>,

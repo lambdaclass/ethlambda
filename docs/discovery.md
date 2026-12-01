@@ -235,9 +235,11 @@ ethrex's predicate queries (Lighthouse does the same with sigp/discv5's
 ```
 
 - **What is short.** A subscribed subnet with fewer than `TARGET_SUBNET_PEERS`
-  (3, Lighthouse's number) connected peers advertising it. Counted from the
-  `attnets` of peers dialed from discovery, so an inbound peer covers nothing
-  here, as in ranking.
+  (3, Lighthouse's number) connected peers advertising it. A peer's subnets
+  are the `attnets` of its record when it was dialed from discovery, replaced
+  by its `MetaData` answer once it gives one. Every `beacon` peer does, so
+  there a peer that dialed us counts too; on lean it covers nothing, as in
+  ranking.
 - **What matches.** A record that passes admission and sets at least one short
   subnet's `attnets` bit. A match the walk finds counts only once its node has
   answered the walk, so dead records stay out of that step. The first step has
@@ -394,9 +396,11 @@ mainnet's fork schedule and `genesis_validators_root`, so its `eth2` check
 separates mainnet from every other beacon network; see
 [`beacon_wire.md`](./beacon_wire.md).
 
-### Only peers dialed from discovery contribute to subnet ranking and the hunt
+### On lean, only peers dialed from discovery contribute to subnet ranking and the hunt
 
-An inbound peer never tells us its `attnets`, so a subnet it covers is not
+A peer that dialed us never shows us an ENR, and neither does one dialed from
+the bootnode list. `beacon` learns such a peer's `attnets` from its `MetaData`
+answer; lean has no `MetaData`, so there a subnet such a peer covers is not
 credited when the dial loop ranks candidates or when the subnet hunt counts what
 is short. Treating an unknown peer as covering nothing makes both more eager
 than they need to be, never wrong.

@@ -45,12 +45,13 @@ use crate::beacon::column_checks::{self, ColumnVerdict};
 use crate::beacon::decode::fork_at_slot;
 use crate::beacon::handler::{self as beacon_handler, StatusVersion};
 use crate::beacon::messages::{
-    BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest, Goodbye, Ping,
+    AttnetsBits, BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest, Goodbye, Ping,
 };
 use crate::beacon::protocols::{
     MAX_REQUEST_BLOCKS as MAX_BEACON_REQUEST_BLOCKS, MAX_REQUEST_BLOCKS_DENEB,
 };
 use crate::beacon::transition;
+use crate::discovery::dial::record_peer_attnets;
 use crate::discovery::enr::node_id_from_peer_id;
 use crate::lean::messages::{BlocksByRootRequest, RequestedBlockRoots, Status};
 use crate::lean::protocols::MAX_REQUEST_BLOCKS;
@@ -2709,7 +2710,13 @@ fn handle_pong(peer: PeerId, ping: Ping) {
 }
 
 /// Record a peer's metadata. Nothing is driven off one yet.
-/// Take delivery of a peer's `MetaData`, and learn its custody from it.
+/// Take delivery of a peer's `MetaData`, and learn from it the attestation
+/// subnets it is on and its custody.
+///
+/// Every version carries `attnets`. For a peer that dialed us it is the only
+/// place the peer names its subnets, since it never shows us an ENR, and
+/// without it the dial loop would go looking for subnet peers this node
+/// already has.
 ///
 /// Only v3 carries `custody_group_count`; v1 and v2 predate data availability
 /// sampling and say nothing about it, so a peer answering in those versions
@@ -2717,9 +2724,22 @@ fn handle_pong(peer: PeerId, ping: Ping) {
 /// the same graceful handling lighthouse gives a metadata/v2 peer.
 fn handle_metadata_response(server: &mut P2PServer, peer: PeerId, metadata: BeaconMetaData) {
     debug!(%peer, "Peer metadata received");
+    let attnets = match &metadata {
+        BeaconMetaData::V1(v1) => &v1.attnets,
+        BeaconMetaData::V2(v2) => &v2.attnets,
+        BeaconMetaData::V3(v3) => &v3.attnets,
+    };
+    record_peer_attnets(server, peer, subnets_in(attnets));
     if let BeaconMetaData::V3(v3) = metadata {
         record_peer_custody(server, peer, v3.custody_group_count);
     }
+}
+
+/// The subnets `attnets` sets, ascending.
+fn subnets_in(attnets: &AttnetsBits) -> Vec<u64> {
+    (0..crate::beacon::constants::ATTESTATION_SUBNET_COUNT)
+        .filter(|subnet| attnets.get(*subnet as usize).unwrap_or(false))
+        .collect()
 }
 
 /// The beacon store this node can serve blocks and data column sidecars out
@@ -5210,6 +5230,58 @@ pub(crate) mod tests {
         assert!(server.range_sync_state.is_some());
         peer_heads::drop_claim(&mut server, &peer);
         assert!(server.range_sync_state.is_none());
+    }
+
+    /// A `MetaData` v2 answer naming `subnets`.
+    fn metadata_on(subnets: &[usize]) -> BeaconMetaData {
+        let mut attnets = AttnetsBits::default();
+        for subnet in subnets {
+            attnets.set(*subnet, true).expect("a subnet in range");
+        }
+        BeaconMetaData::V2(crate::beacon::messages::MetaDataV2 {
+            seq_number: 1,
+            attnets,
+            syncnets: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_metadata_answer_names_the_subnets_of_a_peer_that_dialed_us() {
+        // Such a peer never shows us an ENR, so this answer is the only place
+        // it names its subnets. Left unread, every inbound peer counts for
+        // nothing and the subnet hunt looks for peers this node already has.
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+
+        handle_metadata_response(&mut server, peer, metadata_on(&[3, 41]));
+
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&peer), Some([3, 41].as_slice()));
+    }
+
+    #[tokio::test]
+    async fn a_later_metadata_answer_replaces_the_subnets_recorded_before() {
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+
+        handle_metadata_response(&mut server, peer, metadata_on(&[3, 41]));
+        handle_metadata_response(&mut server, peer, metadata_on(&[7]));
+
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&peer), Some([7].as_slice()));
+    }
+
+    #[tokio::test]
+    async fn a_metadata_answer_from_a_peer_already_gone_records_no_subnets() {
+        // The peer's bookkeeping was dropped when it left; an answer handled
+        // after that must not put an entry back that nothing would remove.
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let gone = PeerId::random();
+
+        handle_metadata_response(&mut server, gone, metadata_on(&[3]));
+
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&gone), None);
     }
 
     #[tokio::test]
