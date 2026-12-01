@@ -236,6 +236,40 @@ pub fn data_column_subnet(kind: &str) -> Option<u64> {
     suffix.parse().ok()
 }
 
+/// Every topic that exists under `fork_digest`, for the fork that digest
+/// names: the global kinds, and every data column, attestation and sync
+/// committee subnet.
+///
+/// This is what a peer on every subnet subscribes to, and so the widest this
+/// node can subscribe or publish under one digest: a custody set grown by
+/// validator custody, an aggregator duty and a sync committee duty each join
+/// subnets inside these families, and the Beacon API publishes on subnets this
+/// node never joins. The subscription allowlist
+/// ([`crate::subscription_filter`]) is built from it.
+///
+/// The global kinds come from [`BeaconTopics::for_fork`], which stays the one
+/// place a fork changes which kinds exist. `sync_committee_{n}` is listed
+/// under every digest, phase0's included, where no peer uses it.
+pub fn every_topic(
+    fork: ForkName,
+    fork_digest: ForkDigest,
+    attestation_subnet_count: u64,
+) -> Vec<IdentTopic> {
+    use ethlambda_types::beacon::constants::{
+        DATA_COLUMN_SIDECAR_SUBNET_COUNT, SYNC_COMMITTEE_SUBNET_COUNT,
+    };
+
+    let column_subnets: Vec<u64> = (0..DATA_COLUMN_SIDECAR_SUBNET_COUNT).collect();
+    let attestation_subnets: Vec<u64> = (0..attestation_subnet_count).collect();
+    let mut topics =
+        BeaconTopics::for_fork(fork, fork_digest, &column_subnets, &attestation_subnets).topics;
+    topics.extend(
+        (0..SYNC_COMMITTEE_SUBNET_COUNT as u64)
+            .map(|subnet_id| IdentTopic::new(sync_committee_topic_name(fork_digest, subnet_id))),
+    );
+    topics
+}
+
 /// The subscribed topics for one fork digest, built once at startup.
 #[derive(Debug, Clone)]
 pub struct BeaconTopics {
