@@ -29,7 +29,7 @@ license = "LICENSE"
 readme = "README.md"
 repository = "https://github.com/lambdaclass/ethlambda"
 rust-version = "1.97.1"
-version = "1.0.0"
+version = "2.0.0"
 
 # Cross-crate inlining matters here: the hot paths (SSZ encode/decode, hashing,
 # fork choice traversal) are split across workspace crates and their
@@ -119,15 +119,15 @@ secp256k1 = { version = "0.30.0", default-features = false, features = ["global-
 # `init_network` and the binary's `server_shutdown` against
 # `crates/execution/ethrex/src/lib.rs`, which repeats them, then running
 # `make test-ethrex`.
-ethrex = { git = "https://github.com/lambdaclass/ethrex", tag = "v32.0.0", default-features = false }
-ethrex-blockchain = { git = "https://github.com/lambdaclass/ethrex", tag = "v32.0.0" }
-ethrex-common = { git = "https://github.com/lambdaclass/ethrex", tag = "v32.0.0" }
-ethrex-config = { git = "https://github.com/lambdaclass/ethrex", tag = "v32.0.0" }
-ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex", tag = "v32.0.0" }
-ethrex-p2p = { git = "https://github.com/lambdaclass/ethrex", tag = "v32.0.0" }
-ethrex-rlp = { git = "https://github.com/lambdaclass/ethrex", tag = "v32.0.0" }
-ethrex-rpc = { git = "https://github.com/lambdaclass/ethrex", tag = "v32.0.0" }
-ethrex-storage = { git = "https://github.com/lambdaclass/ethrex", tag = "v32.0.0" }
+ethrex = { git = "https://github.com/lambdaclass/ethrex", tag = "v33.0.0", default-features = false }
+ethrex-blockchain = { git = "https://github.com/lambdaclass/ethrex", tag = "v33.0.0" }
+ethrex-common = { git = "https://github.com/lambdaclass/ethrex", tag = "v33.0.0" }
+ethrex-config = { git = "https://github.com/lambdaclass/ethrex", tag = "v33.0.0" }
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex", tag = "v33.0.0" }
+ethrex-p2p = { git = "https://github.com/lambdaclass/ethrex", tag = "v33.0.0" }
+ethrex-rlp = { git = "https://github.com/lambdaclass/ethrex", tag = "v33.0.0" }
+ethrex-rpc = { git = "https://github.com/lambdaclass/ethrex", tag = "v33.0.0" }
+ethrex-storage = { git = "https://github.com/lambdaclass/ethrex", tag = "v33.0.0" }
 
 # Merkleizing a beacon state is almost entirely SHA-256 compressions, so which
 # implementation `sha2` picks matters. What `asm` actually buys is aarch64: on
@@ -203,7 +203,15 @@ rand = "0.10"
 lru = "0.16"
 rocksdb = "0.24"
 libc = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# TLS roots for every HTTP client this workspace builds (each one calls
+# `use_rustls_tls`, see #944): the operating system's trust store, read when a
+# client is built (`SSL_CERT_FILE` and `SSL_CERT_DIR` override where it is
+# looked for), plus the Mozilla roots compiled in. The system store is what
+# lets an operator reach an endpoint behind a private CA (an execution client,
+# a Web3Signer, a builder relay); the compiled-in roots keep public endpoints
+# reachable on a host or image with no CA store at all. `rustls-tls` alone is
+# only the second half.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 eyre = "0.6"
 
 # Allocator + heap profiling
