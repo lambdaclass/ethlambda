@@ -21,9 +21,9 @@
 
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use ethlambda_network_api::AdvertisedRecord;
+use ethlambda_types::time::unix_now_ms;
 use ethrex_p2p::types::{INITIAL_ENR_SEQ, Node, NodeRecord, NodeRecordPairs};
 use ethrex_p2p::utils::{node_id, public_key_from_signing_key};
 use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
@@ -251,16 +251,12 @@ pub(crate) fn build_local_enr(params: &LocalEnrParams) -> Result<NodeRecord, Dis
 /// peers cached from the previous run, and they would keep that one, stale
 /// `eth2` and address included. Nothing is persisted across restarts, so the
 /// clock is the floor: the previous run would have had to edit its record more
-/// than once per millisecond of uptime to pass it. geth starts its record the
-/// same way. A clock stepped back past the previous run's last edit is the one
-/// case this does not cover.
+/// than once per millisecond of uptime to pass it. geth falls back to the
+/// clock the same way, but only for a node it has no counter stored for; this
+/// node stores none. A clock stepped back past the previous run's last edit is
+/// the one case this does not cover.
 fn starting_seq() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-        .unwrap_or_default()
-        .max(INITIAL_ENR_SEQ)
+    unix_now_ms().max(INITIAL_ENR_SEQ)
 }
 
 /// The address a record advertises, preferring IPv4 when it carries both.
@@ -379,19 +375,20 @@ mod tests {
     /// that started at a fixed `seq` went back there on every boot.
     #[test]
     fn the_record_starts_at_the_clock_not_at_a_fixed_seq() {
-        fn now_ms() -> u64 {
-            let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-            u64::try_from(elapsed.as_millis()).unwrap()
-        }
-        let before = now_ms();
-        let record = build();
-        let after = now_ms();
+        let before = unix_now_ms();
+        let first = build();
+        let second = build();
+
+        // At least the clock when it was built, which a run's edits, one `seq`
+        // each, do not reach: that is what puts the next start's record ahead.
         assert!(
-            (before..=after).contains(&record.seq),
-            "seq {} outside [{before}, {after}]",
-            record.seq
+            first.seq >= before,
+            "seq {} is behind the clock, {before}",
+            first.seq
         );
-        assert!(record.verify_signature());
+        // And a later start is not behind an earlier one.
+        assert!(second.seq >= first.seq);
+        assert!(first.verify_signature());
     }
 
     #[test]

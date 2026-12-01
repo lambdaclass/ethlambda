@@ -403,20 +403,23 @@ impl LocalEnrWriter {
         });
         let fork_digest = hex::encode(fork_id.fork_digest);
         let next_fork_epoch = fork_id.next_fork_epoch;
-        match edited {
-            Ok(local_node) => info!(
-                %fork_digest,
-                next_fork_epoch,
-                enr_seq = local_node.record.seq,
-                "Serving a new eth2 entry in the local ENR"
-            ),
-            Err(err) => warn!(
-                %err,
-                %fork_digest,
-                next_fork_epoch,
-                "Could not republish the local ENR's eth2 entry; peers keep reading the old one"
-            ),
-        }
+        let _ = edited
+            .inspect(|local_node| {
+                info!(
+                    %fork_digest,
+                    next_fork_epoch,
+                    enr_seq = local_node.record.seq,
+                    "Serving a new eth2 entry in the local ENR"
+                )
+            })
+            .inspect_err(|err| {
+                warn!(
+                    %err,
+                    %fork_digest,
+                    next_fork_epoch,
+                    "Could not republish the local ENR's eth2 entry; peers keep reading the old one"
+                )
+            });
     }
 
     /// The record discovery serves right now, for tests outside this module
