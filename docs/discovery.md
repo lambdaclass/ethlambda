@@ -180,9 +180,13 @@ A peer scoring zero on all three, such as one whose record carries neither `cgc`
 nor `attnets`, is ranked last but never dropped.
 
 Dialing stops once `--discovery.target-peers` peers are connected, and resumes if
-that count drops. The same number also paces discovery itself: every connection
-the swarm opens or closes is reported to it, so it knows how close to the target
-we are and eases its lookups off the startup rate accordingly.
+that count drops. The same number also paces discovery itself: connections the
+swarm opens and closes are reported to it, so it knows how close to its target
+this node is and eases its lookups off the startup rate accordingly. On `beacon`
+only outbound connections are reported, counted against the outbound reservation
+below. Discovery's crawl is what feeds the dial loop, so it keeps looking for as
+long as the slots the dial loop fills are short, however many peers have dialed
+in.
 
 On `beacon` the flag is more than the dial loop's cutoff: the swarm's connection
 limits are derived from it too, so what this node refuses and what it goes

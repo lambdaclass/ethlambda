@@ -122,9 +122,9 @@ pub struct DiscoverySpawnConfig {
     /// [`DEFAULT_DISCOVERY_TARGET_PEERS`]; a target of 0 leaves the dial loop
     /// ticking without ever dialing.
     ///
-    /// The same number governs how hard discovery looks: it eases its lookups
-    /// off the startup rate as our connected count approaches this, which it can
-    /// only do because we report those connections to it.
+    /// How hard discovery looks follows from the same number: it eases its
+    /// lookups off the startup rate as the connections we report to it approach
+    /// the count [`dial::lookup_target`] derives from this one.
     pub target_peers: usize,
     /// The `eth2` entry to publish and to compare discovered peers against.
     pub fork_id: EnrForkId,
@@ -165,8 +165,14 @@ pub struct SpawnedDiscovery {
 /// separate question from whether `build_swarm` dials one statically, which
 /// turns on its `quic`/`tcp` entries: a bootnode can do both, either, or
 /// neither.
+///
+/// `lookup_target` is the connection count discovery paces its lookups
+/// against, [`dial::lookup_target`]'s answer for this node's wire. A separate
+/// argument because the wire decides it, and the configuration does not say
+/// which wire it is for.
 pub async fn spawn_discovery(
     config: DiscoverySpawnConfig,
+    lookup_target: usize,
 ) -> Result<SpawnedDiscovery, DiscoveryError> {
     let signer =
         secp256k1::SecretKey::from_slice(&config.node_key).map_err(DiscoveryError::NodeKey)?;
@@ -255,11 +261,12 @@ pub async fn spawn_discovery(
         DiscoveryConfig {
             discv4_enabled: false,
             discv5_enabled: true,
-            // The real target, unlike the placeholder this replaces: discovery
-            // divides our reported connection count by it to decide how hard to
-            // keep looking. A target of 0 is answered as "complete" upstream, so
-            // it no longer has to be worked around here.
-            target_peers: config.target_peers,
+            // What discovery divides the connections we report by to decide how
+            // hard to keep looking. Not always `config.target_peers`, since not
+            // every connection is reported; see `dial::lookup_target`. A target
+            // of 0 is answered as "complete" upstream, so it does not have to be
+            // worked around here.
+            target_peers: lookup_target,
             // `--discovery.advertise-ip` is this node's `--nat extip:`: an
             // operator naming the address peers should reach it on. Locking the
             // predictor keeps discv5's PONG voting from overwriting it, which is
@@ -410,6 +417,12 @@ mod tests {
         }
     }
 
+    /// Spawn with the lookup target a lean wire would give `config`.
+    async fn spawn(config: DiscoverySpawnConfig) -> Result<SpawnedDiscovery, DiscoveryError> {
+        let lookup_target = config.target_peers;
+        spawn_discovery(config, lookup_target).await
+    }
+
     fn decode_enr(local_enr: &str) -> NodeRecord {
         NodeRecord::decode(&ethrex_common::base64::decode(
             local_enr
@@ -424,9 +437,7 @@ mod tests {
     async fn spawn_binds_the_socket_and_returns_the_local_enr() {
         // Port 0 asks the OS for a free port, so the test cannot collide with a
         // running node or a sibling test.
-        let handle = spawn_discovery(config(0, None))
-            .await
-            .expect("discovery spawns");
+        let handle = spawn(config(0, None)).await.expect("discovery spawns");
 
         let local_enr = handle.local_enr.current().expect("the served ENR encodes");
         assert!(local_enr.starts_with("enr:"));
@@ -455,7 +466,7 @@ mod tests {
         // locally. The ENR must reflect the advertised address, not the bind
         // address.
         let advertised = Ipv4Addr::new(203, 0, 113, 7);
-        let handle = spawn_discovery(config(0, Some(IpAddr::from(advertised))))
+        let handle = spawn(config(0, Some(IpAddr::from(advertised))))
             .await
             .expect("discovery spawns");
 
@@ -468,7 +479,7 @@ mod tests {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let busy = socket.local_addr().unwrap().port();
 
-        let result = spawn_discovery(config(busy, None)).await;
+        let result = spawn(config(busy, None)).await;
 
         assert!(result.is_err(), "a busy discovery port must not be silent");
     }

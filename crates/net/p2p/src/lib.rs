@@ -99,7 +99,7 @@ use crate::{
         DIAL_INTERVAL_AT_TARGET, DIAL_INTERVAL_AT_ZERO_PEERS, DiscoveryError, DiscoverySpawnConfig,
         dial::{
             DiscoveryState, dial_interval, dial_progress, dial_tick, forget_discovered_peer,
-            report_peer_connected, report_peer_disconnected,
+            lookup_target, report_peer_connected, report_peer_disconnected,
         },
         enr::{dialable_port, read_ip, read_public_key, read_quic_port, read_tcp_port},
         spawn_discovery,
@@ -1651,7 +1651,8 @@ impl P2P {
     ) -> Result<P2P, DiscoveryError> {
         let (discovery, local_enr) = match discovery {
             Some(config) => {
-                let discovery = spawn_discovery(config).await?;
+                let lookup_target = lookup_target(&built.wire, config.target_peers);
+                let discovery = spawn_discovery(config, lookup_target).await?;
                 let local_enr = discovery.local_enr.clone();
                 (Some(discovery), Some(local_enr))
             }
@@ -2956,7 +2957,7 @@ async fn handle_swarm_event(
                 let wall_slot = wall_clock_slot(&server.store);
                 server.peer_heads.begin_status_request(peer_id, wall_slot);
                 server.refresh_peer_metrics();
-                report_peer_connected(server, &peer_id);
+                report_peer_connected(server, &peer_id, direction);
                 let peer_count = server.connected_peers.len();
                 metrics::notify_peer_connected(
                     server.resolve_node_name(Some(&peer_id)),
@@ -4238,21 +4239,24 @@ pub(crate) mod test_support {
             crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new());
         drain_swarm_events(swarm_stream);
 
-        let discovery = crate::discovery::spawn_discovery(crate::discovery::DiscoverySpawnConfig {
-            node_key: secp256k1::SecretKey::new(&mut rand::rngs::OsRng)
-                .secret_bytes()
-                .to_vec(),
-            bind_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
-            discovery_port: 0,
-            p2p_port: 0,
-            subscription_subnets: HashSet::new(),
-            attestation_committee_count: 1,
-            bootnodes: Vec::new(),
-            advertise_ip: None,
-            target_peers: 0,
-            fork_id: EnrForkId::local(),
-            custody_group_count: None,
-        })
+        let discovery = crate::discovery::spawn_discovery(
+            crate::discovery::DiscoverySpawnConfig {
+                node_key: secp256k1::SecretKey::new(&mut rand::rngs::OsRng)
+                    .secret_bytes()
+                    .to_vec(),
+                bind_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+                discovery_port: 0,
+                p2p_port: 0,
+                subscription_subnets: HashSet::new(),
+                attestation_committee_count: 1,
+                bootnodes: Vec::new(),
+                advertise_ip: None,
+                target_peers: 0,
+                fork_id: EnrForkId::local(),
+                custody_group_count: None,
+            },
+            0,
+        )
         .await
         .expect("discovery spawns");
 
