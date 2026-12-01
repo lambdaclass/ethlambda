@@ -7,6 +7,8 @@
 //! [`build_status`] and [`build_metadata`] for the bodies they cannot construct
 //! themselves.
 
+use std::time::{Duration, Instant};
+
 use ethlambda_network_api::AdvertisedMetaData;
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::primitives::Root;
@@ -239,17 +241,62 @@ pub async fn send_status(server: &P2PServer, peer_id: PeerId, wire_status: Beaco
         .await;
 }
 
-/// Ask `peer_id` for its `MetaData`, to learn the columns it custodies.
+/// How long after this node last asked a peer for its `MetaData` a ping from
+/// that peer may make it ask again.
 ///
-/// Version 3 specifically, because `custody_group_count` is the field this is
+/// The peer chooses the sequence number its pings carry, so without a floor
+/// one that raises it on every ping would have this node open a `MetaData`
+/// request for each. A peer that really changed its subnets is asked at its
+/// first ping after the interval, and beacon clients ping on a timer.
+pub(crate) const METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How current this node's copy of a peer's `MetaData` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MetaDataAge {
+    /// The `seq_number` of the peer's last answer, `None` until it gives one.
+    pub(crate) seq_number: Option<u64>,
+    /// When this node last asked.
+    pub(crate) asked_at: Instant,
+}
+
+impl MetaDataAge {
+    /// Whether a ping or pong naming `announced` as the peer's sequence
+    /// number is a reason to ask for its `MetaData` again at `now`.
+    ///
+    /// Only for a peer that has answered once and now names a later
+    /// `MetaData` than that answer: "the client MUST increment the
+    /// `seq_number` whenever its metadata changes" is what makes the number
+    /// worth reading. A peer that never answered (it refuses `metadata/3`,
+    /// say) has nothing recorded to go stale, and is not asked again.
+    pub(crate) fn refresh_due(&self, announced: u64, now: Instant) -> bool {
+        self.seq_number.is_some_and(|known| announced > known)
+            && now.saturating_duration_since(self.asked_at) >= METADATA_REFRESH_INTERVAL
+    }
+}
+
+/// Ask `peer_id` for its `MetaData`, to learn the subnets it is on and the
+/// columns it custodies.
+///
+/// Version 3 specifically, because `custody_group_count` is a field this is
 /// for and only v3 carries it. A peer that does not speak v3 refuses the
 /// stream, which costs one failed request and leaves its custody unknown —
 /// handled, and strictly better than the alternative of never asking.
 ///
-/// Sent once per connection, right behind `Status`: the count changes only
-/// when a peer changes its own validator load, and a stale entry aims requests
-/// no worse than the random choice it replaced.
-pub async fn request_metadata(server: &P2PServer, peer_id: PeerId) {
+/// Sent right behind `Status` when a peer connects, and again when one of its
+/// pings names a later `MetaData` than it last gave
+/// ([`refresh_metadata_if_newer`]). The time is noted in
+/// `P2PServer::peer_metadata` so the second cannot be made to follow the
+/// first at whatever rate the peer likes.
+pub async fn request_metadata(server: &mut P2PServer, peer_id: PeerId) {
+    let asked_at = Instant::now();
+    server
+        .peer_metadata
+        .entry(peer_id)
+        .and_modify(|age| age.asked_at = asked_at)
+        .or_insert(MetaDataAge {
+            seq_number: None,
+            asked_at,
+        });
     server
         .swarm_handle
         .send_request(
@@ -258,6 +305,57 @@ pub async fn request_metadata(server: &P2PServer, peer_id: PeerId) {
             ReqRespProtocol::BeaconMetadataV3,
         )
         .await;
+}
+
+/// Ask `peer` for its `MetaData` again when its ping or pong names a later
+/// one than it last gave, no sooner than [`METADATA_REFRESH_INTERVAL`] after
+/// the last time it was asked. Returns whether it was asked.
+///
+/// What a connected peer's answer said is what counts it towards a subnet's
+/// coverage and names the columns it custodies, for as long as it stays. A
+/// peer that leaves a subnet says so by raising its sequence number, which
+/// reaches this node in its next ping. Read and ignored, three peers that
+/// were on a subscribed subnet when they connected would go on covering it
+/// after all three had left, and the subnet hunt would not look for others.
+///
+/// A peer that changes its subnets without raising the number is not caught
+/// by this, or by anything else here.
+pub(crate) async fn refresh_metadata_if_newer(
+    server: &mut P2PServer,
+    peer: PeerId,
+    announced: u64,
+) -> bool {
+    // A ping can be handled after its peer's last connection closed, and the
+    // entry the request would leave is only dropped when a peer goes.
+    if !server.connected_peers.contains_key(&peer) {
+        return false;
+    }
+    let due = server
+        .peer_metadata
+        .get(&peer)
+        .is_some_and(|age| age.refresh_due(announced, Instant::now()));
+    if due {
+        debug!(%peer, announced, "Peer names a later MetaData; asking for it again");
+        request_metadata(server, peer).await;
+    }
+    due
+}
+
+/// Note the `seq_number` of a `MetaData` answer from `peer`, which later
+/// pings are read against. Only for a connected peer, as with what the answer
+/// carries.
+pub(crate) fn record_metadata_seq(server: &mut P2PServer, peer: PeerId, seq_number: u64) {
+    if !server.connected_peers.contains_key(&peer) {
+        return;
+    }
+    server
+        .peer_metadata
+        .entry(peer)
+        .and_modify(|age| age.seq_number = Some(seq_number))
+        .or_insert(MetaDataAge {
+            seq_number: Some(seq_number),
+            asked_at: Instant::now(),
+        });
 }
 
 /// Re-open a refused `status/1` request on `status/2`.

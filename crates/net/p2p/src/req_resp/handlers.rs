@@ -225,7 +225,7 @@ pub async fn handle_req_resp_message(
                         }
                         ResponsePayload::Pong(ping) => {
                             trace!(kind = "beacon_pong", peer_count, "P2P message received");
-                            handle_pong(peer, ping);
+                            handle_pong(server, peer, ping).await;
                         }
                         ResponsePayload::MetaData(metadata) => {
                             trace!(
@@ -2502,7 +2502,9 @@ async fn handle_status_request(
     }
 }
 
-/// Answer `ping/1` with our metadata sequence number.
+/// Answer `ping/1` with our metadata sequence number, and ask the peer for its
+/// `MetaData` again when the number it sent names a later one than it last
+/// gave.
 async fn handle_ping(
     server: &mut P2PServer,
     peer: PeerId,
@@ -2517,6 +2519,7 @@ async fn handle_ping(
         seq_number: wire.metadata_seq_number,
     };
     respond(server, channel, ResponsePayload::Pong(pong));
+    crate::beacon::handler::refresh_metadata_if_newer(server, peer, ping.seq_number).await;
 }
 
 /// Answer `metadata/N` in the version the peer negotiated.
@@ -2704,12 +2707,14 @@ async fn handle_status_response(
     }
 }
 
-/// Record a pong. Nothing is driven off one yet.
-fn handle_pong(peer: PeerId, ping: Ping) {
+/// Take delivery of a pong, which carries the peer's metadata sequence number
+/// as a ping does and is read the same way. This node sends no ping of its
+/// own yet, so none arrives.
+async fn handle_pong(server: &mut P2PServer, peer: PeerId, ping: Ping) {
     debug!(%peer, peer_seq_number = ping.seq_number, "Pong received");
+    crate::beacon::handler::refresh_metadata_if_newer(server, peer, ping.seq_number).await;
 }
 
-/// Record a peer's metadata. Nothing is driven off one yet.
 /// Take delivery of a peer's `MetaData`, and learn from it the attestation
 /// subnets it is on and its custody.
 ///
@@ -2724,11 +2729,12 @@ fn handle_pong(peer: PeerId, ping: Ping) {
 /// the same graceful handling lighthouse gives a metadata/v2 peer.
 fn handle_metadata_response(server: &mut P2PServer, peer: PeerId, metadata: BeaconMetaData) {
     debug!(%peer, "Peer metadata received");
-    let attnets = match &metadata {
-        BeaconMetaData::V1(v1) => &v1.attnets,
-        BeaconMetaData::V2(v2) => &v2.attnets,
-        BeaconMetaData::V3(v3) => &v3.attnets,
+    let (seq_number, attnets) = match &metadata {
+        BeaconMetaData::V1(v1) => (v1.seq_number, &v1.attnets),
+        BeaconMetaData::V2(v2) => (v2.seq_number, &v2.attnets),
+        BeaconMetaData::V3(v3) => (v3.seq_number, &v3.attnets),
     };
+    crate::beacon::handler::record_metadata_seq(server, peer, seq_number);
     record_peer_attnets(server, peer, subnets_in(attnets));
     if let BeaconMetaData::V3(v3) = metadata {
         record_peer_custody(server, peer, v3.custody_group_count);
@@ -3706,6 +3712,7 @@ pub(crate) mod tests {
             connected_peers: HashMap::new(),
             peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),
+            peer_metadata: HashMap::new(),
             pending_root_requests: HashMap::new(),
             pending_envelope_requests: HashMap::new(),
             payload_vote_fetches: Default::default(),
@@ -5257,6 +5264,90 @@ pub(crate) mod tests {
 
         let discovery = server.discovery.as_ref().expect("discovery runs");
         assert_eq!(discovery.attnets_of(&peer), Some([3, 41].as_slice()));
+    }
+
+    /// A `MetaData` v2 answer naming `subnets` under `seq_number`.
+    fn metadata_at(seq_number: u64, subnets: &[usize]) -> BeaconMetaData {
+        let BeaconMetaData::V2(mut metadata) = metadata_on(subnets) else {
+            unreachable!("metadata_on answers in v2");
+        };
+        metadata.seq_number = seq_number;
+        BeaconMetaData::V2(metadata)
+    }
+
+    /// Make the last `MetaData` request to `peer` look `ago` old.
+    fn age_metadata_request(server: &mut P2PServer, peer: &PeerId, ago: Duration) {
+        let age = server.peer_metadata.get_mut(peer).expect("a peer asked");
+        age.asked_at = Instant::now().checked_sub(ago).expect("a recent instant");
+    }
+
+    #[tokio::test]
+    async fn a_ping_naming_a_later_metadata_has_the_peer_asked_again() {
+        use crate::beacon::handler::{
+            METADATA_REFRESH_INTERVAL, refresh_metadata_if_newer, request_metadata,
+        };
+        // Three peers on a subscribed subnet when they connect would cover it
+        // for as long as they stayed, whatever they did afterwards, if the
+        // sequence number in their pings were only logged.
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+        request_metadata(&mut server, peer).await;
+        handle_metadata_response(&mut server, peer, metadata_at(4, &[3]));
+        age_metadata_request(&mut server, &peer, METADATA_REFRESH_INTERVAL);
+
+        // The number it already gave, or an older one, is no news.
+        assert!(!refresh_metadata_if_newer(&mut server, peer, 4).await);
+        assert!(!refresh_metadata_if_newer(&mut server, peer, 3).await);
+        // A later one is, and the answer replaces what was recorded.
+        assert!(refresh_metadata_if_newer(&mut server, peer, 5).await);
+        handle_metadata_response(&mut server, peer, metadata_at(5, &[]));
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&peer), Some([].as_slice()));
+        assert_eq!(server.peer_metadata[&peer].seq_number, Some(5));
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_have_its_metadata_asked_for_at_the_rate_it_pings() {
+        use crate::beacon::handler::{
+            METADATA_REFRESH_INTERVAL, refresh_metadata_if_newer, request_metadata,
+        };
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+        request_metadata(&mut server, peer).await;
+        handle_metadata_response(&mut server, peer, metadata_at(1, &[3]));
+
+        // Just asked: a ping raising the number is not answered with another
+        // request, however high it goes.
+        assert!(!refresh_metadata_if_newer(&mut server, peer, 2).await);
+        assert!(!refresh_metadata_if_newer(&mut server, peer, u64::MAX).await);
+
+        age_metadata_request(&mut server, &peer, METADATA_REFRESH_INTERVAL);
+        assert!(refresh_metadata_if_newer(&mut server, peer, 2).await);
+        // Asking restarts the interval, before any answer.
+        assert!(!refresh_metadata_if_newer(&mut server, peer, 3).await);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_never_answered_or_has_gone_is_not_asked_again() {
+        use crate::beacon::handler::{
+            METADATA_REFRESH_INTERVAL, refresh_metadata_if_newer, request_metadata,
+        };
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        // Asked at connection and silent since: it refuses `metadata/3`, say.
+        let silent = connected_peer(&mut server);
+        request_metadata(&mut server, silent).await;
+        age_metadata_request(&mut server, &silent, METADATA_REFRESH_INTERVAL);
+        assert!(!refresh_metadata_if_newer(&mut server, silent, 9).await);
+
+        // A ping handled after its peer left asks nothing and records nothing.
+        let gone = PeerId::random();
+        assert!(!refresh_metadata_if_newer(&mut server, gone, 9).await);
+        handle_metadata_response(&mut server, gone, metadata_at(9, &[3]));
+        assert!(!server.peer_metadata.contains_key(&gone));
+
+        // And a peer's entry goes with it.
+        crate::discovery::dial::forget_discovered_peer(&mut server, &silent);
+        assert!(!server.peer_metadata.contains_key(&silent));
     }
 
     #[tokio::test]

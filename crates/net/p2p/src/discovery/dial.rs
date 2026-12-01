@@ -4,9 +4,10 @@
 //! candidates, ranking them by subnet coverage, and dialing one per tick until
 //! [`DiscoveryState::target_peers`] are connected.
 //!
-//! Also the other direction: [`report_peer_connected`] and
-//! [`report_peer_disconnected`] tell discovery what the swarm did, which is the
-//! only way a libp2p connection becomes visible to it.
+//! Also the other direction: [`report_peer_connected`],
+//! [`report_connection_closed`] and [`report_peer_disconnected`] tell discovery
+//! what the swarm did, which is the only way a libp2p connection becomes
+//! visible to it.
 //!
 //! Every tick also tells the subnet hunt ([`SubnetHunt`]) which subscribed
 //! attestation subnets are short of peers, and ranks what it found in with the
@@ -61,10 +62,13 @@ pub(crate) struct DiscoveryState {
     /// ends or its dial fails. Read once, when the connection is established,
     /// for the Beacon API's peer list.
     peer_enrs: HashMap<PeerId, String>,
-    /// The peers discovery has been told this node is connected to, so each
-    /// is reported once, however many connections it holds and whichever of
-    /// them came first. See [`report_peer_connected`].
-    reported: HashSet<PeerId>,
+    /// The peers discovery has been told this node is connected to, each with
+    /// how many of its open connections are of the kind discovery is told
+    /// about ([`paces_lookups`]). A peer is reported when the first of those
+    /// opens, whichever of its connections that is, and taken back when the
+    /// last of them closes, though another connection may stay. See
+    /// [`report_peer_connected`] and [`report_connection_closed`].
+    reported: HashMap<PeerId, usize>,
     /// Our own peer ID, so the loop never dials itself.
     local_peer_id: PeerId,
     /// Connected-peer count above which the loop stops dialing.
@@ -90,7 +94,7 @@ impl DiscoveryState {
             candidates: VecDeque::new(),
             peer_attnets: HashMap::new(),
             peer_enrs: HashMap::new(),
-            reported: HashSet::new(),
+            reported: HashMap::new(),
             local_peer_id,
             target_peers: spawned.target_peers,
             filter: spawned.filter,
@@ -121,7 +125,7 @@ impl DiscoveryState {
     /// Whether discovery has been told this node is connected to `peer_id`.
     #[cfg(test)]
     fn has_reported(&self, peer_id: &PeerId) -> bool {
-        self.reported.contains(peer_id)
+        self.reported.contains_key(peer_id)
     }
 }
 
@@ -140,7 +144,8 @@ impl DiscoveryState {
 /// counts need not be the first: a peer that dialed us while our own dial to
 /// it was in flight is connected inbound first and outbound a moment later,
 /// and reporting only first connections would leave it out for as long as it
-/// stays.
+/// stays. Nor need it be the last: [`report_connection_closed`] takes the
+/// report back when the connections it stands for are gone and another stays.
 ///
 /// A no-op when discovery is off, or for a peer whose id carries no secp256k1
 /// key to name it by; see [`node_id_from_peer_id`].
@@ -159,10 +164,61 @@ pub(crate) fn report_peer_connected(
     // Whichever side dialed: the hunt hands over no peer already connected,
     // and discovery cannot leave out the ones it is not told about.
     discovery.hunt.peer_connected(node_id);
-    if paces_lookups(direction, reserves_outbound) && discovery.reported.insert(*peer_id) {
+    if !paces_lookups(direction, reserves_outbound) {
+        return;
+    }
+    let open = discovery.reported.entry(*peer_id).or_default();
+    *open += 1;
+    if *open == 1 {
         discovery
             .handle
             .record_peer_event(node_id, PeerEvent::Connected);
+    }
+}
+
+/// Tell discovery a connection to `peer_id` opened in `direction` has closed
+/// while another to the same peer stays open.
+///
+/// The report [`report_peer_connected`] made stands for the connections
+/// discovery is told about ([`paces_lookups`]), not for the peer: on beacon it
+/// says an outbound slot is filled. So it is taken back when the last such
+/// connection closes, whatever else the peer still holds. Left standing, a
+/// peer that keeps its inbound connection and drops the outbound one goes on
+/// counting towards the outbound reservation [`lookup_target`] paces lookups
+/// against, and enough of them make the crawl ease off while the slots it
+/// exists to fill are empty.
+///
+/// Discovery then offers the peer again, as it does any peer connected
+/// inbound, and [`dial_tick`] does not dial a peer it is connected to. The
+/// subnet hunt is not told: the peer is still connected.
+///
+/// The peer's last connection closing goes to [`report_peer_disconnected`]
+/// instead, which takes back whatever is left.
+pub(crate) fn report_connection_closed(
+    server: &mut P2PServer,
+    peer_id: &PeerId,
+    direction: ConnectionDirection,
+) {
+    let reserves_outbound = server.wire.beacon().is_some();
+    let Some(discovery) = server.discovery.as_mut() else {
+        return;
+    };
+    if !paces_lookups(direction, reserves_outbound) {
+        return;
+    }
+    let Some(open) = discovery.reported.get_mut(peer_id) else {
+        return;
+    };
+    *open = open.saturating_sub(1);
+    if *open > 0 {
+        return;
+    }
+    discovery.reported.remove(peer_id);
+    // A peer in `reported` has an id discovery can name: it was reported.
+    if let Some(node_id) = node_id_from_peer_id(peer_id) {
+        discovery
+            .handle
+            .record_peer_event(node_id, PeerEvent::Disconnected);
     }
 }
 
@@ -289,6 +345,7 @@ pub(crate) fn forget_discovered_peer(server: &mut P2PServer, peer_id: &PeerId) {
     // read for a connected peer, and keeping entries for departed ones would
     // grow it for the life of the process.
     server.peer_custody.remove(peer_id);
+    server.peer_metadata.remove(peer_id);
 }
 
 /// Candidates the queue holds at once: a full draw from the contact poll and
@@ -878,6 +935,51 @@ mod tests {
         assert!(has_reported(&server, &peer));
 
         report_peer_disconnected(&mut server, &peer);
+        assert!(!has_reported(&server, &peer));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_keeps_only_its_inbound_connection_is_no_longer_reported() {
+        // Reported for its outbound connection, a peer that closes that one
+        // and keeps the inbound one fills no outbound slot. Left reported, it
+        // would count towards the reservation lookups are paced against.
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        let peer = discoverable_peer();
+
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Outbound);
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Inbound);
+        assert!(has_reported(&server, &peer));
+
+        // The inbound one closing changes nothing: the outbound slot is held.
+        report_connection_closed(&mut server, &peer, ConnectionDirection::Inbound);
+        assert!(has_reported(&server, &peer));
+
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Inbound);
+        report_connection_closed(&mut server, &peer, ConnectionDirection::Outbound);
+        assert!(!has_reported(&server, &peer));
+
+        // Reaching it outbound again reports it again.
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Outbound);
+        assert!(has_reported(&server, &peer));
+    }
+
+    #[tokio::test]
+    async fn a_peer_with_two_outbound_connections_stays_reported_until_both_close() {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        let peer = discoverable_peer();
+
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Outbound);
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Outbound);
+        report_connection_closed(&mut server, &peer, ConnectionDirection::Outbound);
+        assert!(has_reported(&server, &peer));
+
+        // The last connection goes through the peer's disconnection.
+        report_peer_disconnected(&mut server, &peer);
+        assert!(!has_reported(&server, &peer));
+        // A close reported for a peer no longer held changes nothing.
+        report_connection_closed(&mut server, &peer, ConnectionDirection::Outbound);
         assert!(!has_reported(&server, &peer));
     }
 

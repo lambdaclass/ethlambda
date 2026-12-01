@@ -99,7 +99,8 @@ use crate::{
         DIAL_INTERVAL_AT_TARGET, DIAL_INTERVAL_AT_ZERO_PEERS, DiscoveryError, DiscoverySpawnConfig,
         dial::{
             DiscoveryState, dial_interval, dial_progress, dial_tick, forget_discovered_peer,
-            lookup_target, report_peer_connected, report_peer_disconnected,
+            lookup_target, report_connection_closed, report_peer_connected,
+            report_peer_disconnected,
         },
         enr::{dialable_port, read_ip, read_public_key, read_quic_port, read_tcp_port},
         spawn_discovery,
@@ -1693,6 +1694,7 @@ impl P2P {
             connected_peers: HashMap::new(),
             peer_table: peer_table.clone(),
             peer_custody: HashMap::new(),
+            peer_metadata: HashMap::new(),
             pending_root_requests: HashMap::new(),
             pending_envelope_requests: HashMap::new(),
             payload_vote_fetches: Default::default(),
@@ -1875,6 +1877,11 @@ pub struct P2PServer {
     /// no usable `cgc`; [`columns_custodied_by`] treats absent as "no opinion",
     /// never as "custodies nothing".
     pub(crate) peer_custody: HashMap<PeerId, Vec<u64>>,
+    /// For each connected beacon peer, the sequence number of the `MetaData`
+    /// it last gave and when it was last asked, so a ping naming a later one
+    /// has it asked again (`beacon::handler::refresh_metadata_if_newer`).
+    /// Dropped with the peer.
+    pub(crate) peer_metadata: HashMap<PeerId, beacon::handler::MetaDataAge>,
     pub(crate) pending_root_requests: HashMap<H256, PendingRequest>,
     /// One entry per block root with an in-flight or backed-off
     /// `ExecutionPayloadEnvelopesByRoot` lookup: `pending_root_requests`'s
@@ -3105,6 +3112,9 @@ async fn handle_swarm_event(
                     trace!(%peer_id, "Scheduled bootnode redial in {}s", PEER_REDIAL_INTERVAL_SECS);
                 }
             } else {
+                // The peer stays, but discovery's report of it may not: on
+                // beacon that report stands for its outbound connections.
+                report_connection_closed(server, &peer_id, closed_direction);
                 trace!(%peer_id, direction = %closed_direction, %reason, "Peer connection closed but other connections remain");
             }
         }
@@ -4297,6 +4307,7 @@ pub(crate) mod test_support {
             connected_peers: HashMap::new(),
             peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),
+            peer_metadata: HashMap::new(),
             pending_root_requests: HashMap::new(),
             pending_envelope_requests: HashMap::new(),
             payload_vote_fetches: Default::default(),
