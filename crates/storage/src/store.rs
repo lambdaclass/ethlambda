@@ -4560,8 +4560,10 @@ impl Store {
     /// [`get_signed_blocks_by_slot_range`](Self::get_signed_blocks_by_slot_range):
     /// canonical blocks come from `BlockRoots`, each paired with the
     /// `parent_block_hash` its successor builds on. The successor of the last
-    /// block in the window may lie past `end_slot`, so the index is read on
-    /// beyond it, up to the head, until one is found.
+    /// block in the window may lie past `end_slot`, so the index is sought
+    /// once for the next row after it, up to the head. A seek rather than a
+    /// read per slot: the gap to that block is the chain's, not the
+    /// request's, and can be any length.
     pub fn canonical_execution_payload_envelopes(
         &self,
         start_slot: u64,
@@ -4610,9 +4612,18 @@ impl Store {
             let head_slot = head_root
                 .and_then(|head| view.get(Table::BlockHeaders, &head.to_ssz()).expect("get"))
                 .map(|bytes| decode_beacon_block_value(&bytes).slot());
+            // One seek for the next canonical block, however far it is: the
+            // index has no row for an empty slot, and probing them one by
+            // one would cost a read per slot of whatever gap the chain has
+            // after the window, which no request count bounds.
             let successor = head_slot.and_then(|head_slot| {
-                (end_slot.saturating_add(1)..=head_slot)
-                    .find_map(|slot| canonical_root(slot).map(|root| (slot, root)))
+                let after = encode_block_root_key(end_slot.checked_add(1)?);
+                let (key, root) = view
+                    .first_at_or_after(Table::BlockRoots, &after)
+                    .expect("seek block root")?;
+                let slot = u64::from_be_bytes(key.as_ref().try_into().expect("slot key"));
+                let root = H256::from_ssz_bytes(&root).expect("valid block root");
+                (slot <= head_slot).then_some((slot, root))
             });
             window.extend(successor);
         }
@@ -7720,6 +7731,7 @@ mod tests {
     struct ReadCounts {
         gets: Mutex<HashMap<Table, usize>>,
         contains: Mutex<HashMap<Table, usize>>,
+        seeks: Mutex<HashMap<Table, usize>>,
     }
 
     impl ReadCounts {
@@ -7733,6 +7745,9 @@ mod tests {
                 .get(&table)
                 .copied()
                 .unwrap_or(0)
+        }
+        fn seeks(&self, table: Table) -> usize {
+            self.seeks.lock().unwrap().get(&table).copied().unwrap_or(0)
         }
     }
 
@@ -7793,6 +7808,15 @@ mod tests {
             prefix: &[u8],
         ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, BackendError> {
             self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: Table,
+            key: &[u8],
+        ) -> Result<Option<(Box<[u8]>, Box<[u8]>)>, BackendError> {
+            *self.counts.seeks.lock().unwrap().entry(table).or_default() += 1;
+            self.inner.first_at_or_after(table, key)
         }
     }
 
@@ -10098,6 +10122,62 @@ mod tests {
         assert_eq!(envelopes.next().expect("slot 1").expect("reads").slot, 1);
         assert!(envelopes.next().expect("the head").is_err());
         assert!(envelopes.next().is_none());
+    }
+
+    /// The block after the window is found with one seek, whatever the run
+    /// of empty slots before it: planning costs the same reads when that
+    /// block is a hundred thousand slots on as when it is the next slot.
+    #[test]
+    fn the_successor_past_the_window_is_sought_not_scanned_for() {
+        const GAP: u64 = 100_000;
+        let counts = Arc::new(ReadCounts::default());
+        let backend = Arc::new(CountingBackend {
+            inner: InMemoryBackend::new(),
+            counts: counts.clone(),
+        });
+        let mut store = Store::init_beacon(
+            backend,
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        // Blocks at slots 1 and 2, then nothing until the head.
+        let mut parent = H256::ZERO;
+        let mut roots = Vec::new();
+        for slot in [1, 2, 2 + GAP] {
+            let block = gloas_test_block(slot, parent);
+            parent = block.message_hash_tree_root();
+            store.insert_signed_block(parent, block).expect("insert");
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(parent))
+                .expect("advance head");
+            store.insert_verified_payload(slot, &test_envelope(parent));
+            roots.push(parent);
+        }
+
+        let gets_before = counts.gets(Table::BlockRoots);
+        let seeks_before = counts.seeks(Table::BlockRoots);
+        let envelopes = store.canonical_execution_payload_envelopes(1, 2);
+        // The window's own two slots, and nothing for the gap.
+        assert_eq!(counts.gets(Table::BlockRoots) - gets_before, 2);
+        assert_eq!(counts.seeks(Table::BlockRoots) - seeks_before, 1);
+        // Slot 2's payload is judged by the block across the gap.
+        let slots: Vec<u64> = envelopes
+            .map(|stored| stored.expect("reads").slot)
+            .collect();
+        assert_eq!(slots, vec![1, 2]);
+
+        // A window that ends at the head has no successor to find.
+        let envelopes = store.canonical_execution_payload_envelopes(2 + GAP, 2 + GAP);
+        assert_eq!(envelopes.remaining(), 0);
+        store.set_head_payload_status(roots[2], PayloadStatus::Full);
+        let envelopes = store.canonical_execution_payload_envelopes(2 + GAP, 2 + GAP);
+        assert_eq!(envelopes.remaining(), 1);
     }
 
     /// A window before gloas is answered without reading the chain, and one

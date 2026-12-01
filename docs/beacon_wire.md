@@ -795,7 +795,9 @@ sends under 26 MiB. What it sends is a prefix of the window, in slot order.
 
 Nor is the answer ever in memory whole. The handler only plans it
 (`Store::canonical_execution_payload_envelopes`: the canonical blocks of the
-window and the `parent_block_hash` each successor builds on, from one view),
+window and the `parent_block_hash` each successor builds on, from one view;
+the block after the window's last is found with one seek of `BlockRoots`, not a
+read per empty slot, since the gap to it is the chain's and has no bound),
 and the codec reads each envelope row as it writes that chunk
 (`EnvelopesByRange`, `ResponsePayload::ExecutionPayloadEnvelopesByRange`).
 Planning does not touch `Table::ExecutionPayloadEnvelopes` at all, not even to

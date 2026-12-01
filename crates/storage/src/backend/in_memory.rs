@@ -102,6 +102,20 @@ impl StorageReadView for InMemoryReadView<'_> {
 
         Ok(Box::new(iter))
     }
+
+    fn first_at_or_after(
+        &self,
+        table: Table,
+        key: &[u8],
+    ) -> Result<Option<(Box<[u8]>, Box<[u8]>)>, Error> {
+        let table_data = self.guard.get(&table).expect("table exists");
+        let first = table_data
+            .iter()
+            .filter(|(k, _)| k.as_slice() >= key)
+            .min_by(|a, b| a.0.cmp(b.0))
+            .map(|(k, v)| (k.clone().into_boxed_slice(), v.clone().into_boxed_slice()));
+        Ok(first)
+    }
 }
 
 /// Write batch that accumulates changes before committing.

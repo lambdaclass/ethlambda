@@ -63,6 +63,18 @@ pub trait StorageReadView {
         table: Table,
         prefix: &[u8],
     ) -> Result<Box<dyn Iterator<Item = PrefixResult> + '_>, Error>;
+
+    /// The first entry of a table whose key is at or after `key`, in the
+    /// table's byte-wise key order, or `None` when every key is before it.
+    ///
+    /// One seek, whatever the distance to that entry: over a table keyed by
+    /// big-endian slot this finds the next slot that has a row without
+    /// probing the empty slots in between.
+    fn first_at_or_after(
+        &self,
+        table: Table,
+        key: &[u8],
+    ) -> Result<Option<(Box<[u8]>, Box<[u8]>)>, Error>;
 }
 
 /// Generic conveniences over [`StorageReadView::read`].
