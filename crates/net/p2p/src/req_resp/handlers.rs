@@ -3579,13 +3579,16 @@ async fn handle_beacon_blocks_by_range_response(
     // envelopes of the same span only after that. On a gloas span the next
     // batch is then held back until the answer has been delivered (see
     // `RangeSyncState::envelopes_pending`).
-    let waiting_on_envelopes = request_beacon_envelopes_by_range(
-        server,
-        peer,
-        start_slot,
-        end_slot.saturating_sub(start_slot).saturating_add(1),
-    )
-    .await;
+    //
+    // The span ends at the highest block handed over, not at the end asked
+    // for: past it there is no block, so no envelope, and a span reaching
+    // into those slots would have every answer that stops at that block
+    // followed up with a request that can only come back empty (the batch at
+    // the peer's head, a batch ending in missed slots). The server still
+    // judges that block's payload by its successor past the span.
+    let envelope_slots = highest.saturating_sub(start_slot).saturating_add(1);
+    let waiting_on_envelopes =
+        request_beacon_envelopes_by_range(server, peer, start_slot, envelope_slots).await;
 
     // Highest slot *handed to* the actor, not the highest imported: see
     // [`range_sync_target`] for why range sync reads this beside the store's

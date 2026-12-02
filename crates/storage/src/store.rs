@@ -1263,6 +1263,7 @@ fn decode_stored_envelope(
     ssz: &[u8],
 ) -> Result<gloas::SignedExecutionPayloadEnvelope, Error> {
     gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(ssz).map_err(|err| {
+        let root = ShortRoot(&root.0);
         let reason = format!(
             "the stored execution payload envelope of block {root} at slot {slot} does not decode: {err:?}"
         );

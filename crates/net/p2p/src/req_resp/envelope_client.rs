@@ -155,10 +155,13 @@ pub(crate) struct UnansweredEnvelopes {
 /// envelopes it carried, in range and in slot order.
 ///
 /// `None` when the answer reached the end of the window, and when it carried
-/// nothing: a peer with nothing for the window has nothing for its tail.
-/// Whether the answer stopped at a limit or the remaining slots simply hold no
-/// payload cannot be told apart from here, so both are asked about; the second
-/// costs one request that comes back empty.
+/// nothing: a peer with nothing for the window has nothing for its tail. The
+/// window ends at the batch's highest block (see the caller of
+/// [`request_beacon_envelopes_by_range`]), so slots past it are never asked
+/// about. Within it, whether the answer stopped at a limit or the remaining
+/// blocks simply have no payload on the chain (one never revealed, or not
+/// built on) cannot be told apart from here, so both are asked about; the
+/// second costs one request that comes back empty.
 ///
 /// Only the tail, whatever the answer left out before its last envelope
 /// ([`unlinked_neighbours`] sees some of that; an answer missing the window's
@@ -490,7 +493,8 @@ fn range_reaches_gloas(config: &Config, span: &std::ops::RangeInclusive<u64>) ->
 }
 
 /// Ask `peer` for the envelopes in `[start_slot, start_slot + count)`, the span
-/// of a `BeaconBlocksByRange` answer that was just handed to the chain actor.
+/// of a `BeaconBlocksByRange` answer that was just handed to the chain actor,
+/// up to its highest block: no envelope lies past that.
 ///
 /// Sent after that answer rather than beside the blocks request, so the
 /// ordering the chain actor needs does not depend on which of two streams

@@ -939,8 +939,6 @@ mod tests {
         assert_eq!(drain(envelopes_by_root(&store, &[root_1])), vec![envelope]);
     }
 
-    /// A root named over and over is answered once, so one stored envelope
-    /// cannot fill a whole answer.
     /// A by-root row is checked before it is sent, like a by-range one: a
     /// row that does not decode ends the answer where it is, so the peer
     /// keeps the envelopes it was sent instead of failing to read the lot.
@@ -973,6 +971,8 @@ mod tests {
         assert!(drain(envelopes_by_root(&store, &roots[1..2])).is_empty());
     }
 
+    /// A root named over and over is answered once, so one stored envelope
+    /// cannot fill a whole answer.
     #[test]
     fn by_root_answers_a_repeated_root_once() {
         let (store, envelopes) = chain_with_every_payload_built_on();

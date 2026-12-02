@@ -430,7 +430,14 @@ where
 /// answer ever being in memory whole: one envelope is held at a time, and the
 /// next is read only once the peer has taken this one. Which envelopes there
 /// are, and where the answer stops, is [`EnvelopeAnswer`]'s business. The
-/// rows go out as stored, with no decode and re-encode in between.
+/// rows go out as stored, decoded as a check but never re-encoded.
+///
+/// Each read and its decode run here, on the connection's task, as every
+/// response's encoding and compression do (a block answer's blocks are
+/// encoded and compressed the same way). The next read waits on the peer
+/// taking this chunk, so the work is paced by this node's uplink, not by how
+/// much peers ask for. Moving it to the blocking pool would only pay off with
+/// the encoding and compression moved too, for every response type.
 pub async fn write_stored_envelopes_response<T, I>(
     io: &mut T,
     label: &'static str,

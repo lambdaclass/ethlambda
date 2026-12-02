@@ -463,8 +463,9 @@ actual_slot = finalized_slot + 1 + relative_index
     for a payload not verified here (at most once a slot per root), by range after a
     gloas span's blocks were handed to the actor, with range sync holding the next batch
     until the envelope answer is forwarded (the actor keeps unmatched envelopes only briefly);
-    an answer that stops short of the span is followed by a request for the slots after its
-    last envelope, the batch still held, for up to `ENVELOPE_FOLLOW_UP_WINDOW` (30 s).
+    the span ends at the batch's highest delivered block, and an answer that stops short of it
+    is followed by a request for the slots after its last envelope, the batch still held, for
+    up to `ENVELOPE_FOLLOW_UP_WINDOW` (30 s).
     The reader stops at `ENVELOPE_RESPONSE_BYTE_BUDGET` (16 MiB) too, so a peer's longer
     answer reads as a short one rather than being held whole.
     Their chunks carry four `<context-bytes>` (the block's own epoch's fork digest), which is why

@@ -845,7 +845,10 @@ Planning does not touch `Table::ExecutionPayloadEnvelopes` at all, not even to
 ask whether a block has a row: on RocksDB an existence check loads the value it
 finds. A block without an envelope is passed over when its turn comes, for one
 point read that misses. The P2P actor reads no envelope, one envelope is held
-per stream, and a peer that stops reading stops the reads. A row that fails to
+per stream, and a peer that stops reading stops the reads. The reads run on
+the connection's task, as every response's encoding and compression do: each
+waits on the peer taking the chunk before it, so the work is paced by this
+node's uplink rather than by how much peers ask for. A row that fails to
 read or to decode, the head's included, ends the answer where it is rather than
 failing the stream, so the peer keeps what it was sent: every row is decoded
 before it goes out, since a requester that cannot decode one chunk drops the
@@ -894,9 +897,14 @@ of the span is a server limiting its response (ours does, at the byte budget
 above), so once it is forwarded the same peer is asked for the slots after its
 last envelope, with range sync still held; that repeats until an answer
 reaches the end of the span or comes back empty. Each request starts past the
-last envelope received, so a span takes at most one request per slot. A tail of
-slots with no payload looks the same from the requester's side and costs one
-request that comes back empty.
+last envelope received, so a span takes at most one request per slot. The span
+runs from the batch's first slot to its highest block handed to the actor, not
+to the end the batch asked for: past that block there is no envelope, and a
+span reaching into those slots (the batch at the peer's head, one ending in
+missed slots) would have an answer that stops at that block followed up for
+nothing. Within the span, a last block whose payload is not on the chain (never
+revealed, or not built on) looks the same from the requester's side as an
+answer stopped at a limit, and costs one request that comes back empty.
 
 Only the tail is asked for again. An answer can also leave an envelope out
 before its last one, which a server following the specification does not do
