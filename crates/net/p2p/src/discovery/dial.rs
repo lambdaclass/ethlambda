@@ -1,70 +1,107 @@
 //! The dial loop: turn what discv5 found into libp2p connections.
 //!
-//! Runs as a `P2PServer` tick paced by [`dial_interval`], drawing candidates
-//! from the ethrex peer table, ranking them by subnet coverage, and dialing one
-//! per tick until [`DiscoveryState::target_peers`] are connected.
+//! Runs as a `P2PServer` tick paced by [`dial_interval`], asking discovery for
+//! candidates, ranking them by subnet coverage, and dialing one per tick until
+//! [`DiscoveryState::target_peers`] are connected.
+//!
+//! Also the other direction: [`report_peer_connected`],
+//! [`report_connection_closed`] and [`report_peer_disconnected`] tell discovery
+//! what the swarm did, which is the only way a libp2p connection becomes
+//! visible to it.
+//!
+//! Every tick also tells the subnet hunt ([`SubnetHunt`]) which subscribed
+//! attestation subnets are short of peers, and ranks what it found in with the
+//! rest.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
-use ethrex_p2p::discovery::lookup_interval_function;
-use ethrex_p2p::peer_table::{PeerTable, PeerTableServerProtocol as _};
+use ethrex_p2p::discovery::{DiscoveryHandle, PeerEvent, lookup_interval_function};
+use ethrex_p2p::types::Node;
 use libp2p::PeerId;
 use libp2p::swarm::dial_opts::DialOpts;
 use tokio::sync::mpsc;
 use tracing::trace;
 
 use super::admission::{DiscoveredPeer, LeanFilter, rank_candidates};
+use super::enr::{compressed_public_key, record_is_keyed_by};
+use super::node_id::node_id_from_peer_id;
+use super::subnets::{MAX_HUNT_RESULTS, SubnetHunt};
 use super::{
     DIAL_INTERVAL_AT_TARGET, DIAL_INTERVAL_AT_ZERO_PEERS, DISCOVERY_CANDIDATE_BATCH,
-    DiscoveryHandle,
+    SpawnedDiscovery,
 };
 use crate::swarm_adapter::DialOutcome;
-use crate::{ConnectionDirection, P2PServer, metrics};
+use crate::{ConnectionDirection, P2PServer, Wire, metrics};
 
 /// Everything the dial loop needs from a running discovery server.
 pub(crate) struct DiscoveryState {
-    /// Contacts [`spawn_contact_poll`]'s task has drawn from the peer table and
-    /// passed through admission, waiting to be ranked into `candidates`.
+    /// The running discovery server, kept for the connection reports; see
+    /// [`report_peer_connected`].
+    handle: DiscoveryHandle,
+    /// Nodes [`spawn_contact_poll`]'s task has drawn from discovery and found a
+    /// dial target for, waiting to be ranked into `candidates`.
     ///
-    /// A receiver rather than the `PeerTable` itself, because drawing a contact
-    /// is an actor round trip and this side of it must never await one: the dial
-    /// loop holds `&mut P2PServer` for the length of a tick.
+    /// A receiver rather than the handle itself, because drawing a node is an
+    /// actor round trip and this side of it must never await one: the dial loop
+    /// holds `&mut P2PServer` for the length of a tick.
     contacts: mpsc::Receiver<DiscoveredPeer>,
     /// Admitted candidates, best first, drained one per tick. Refilled from
-    /// `contacts` when empty.
+    /// `contacts` when empty, and joined by the subnet hunt's finds whenever
+    /// some arrive.
     candidates: VecDeque<DiscoveredPeer>,
-    /// Subnets advertised by peers we dialed from discovery.
+    /// The search for peers on subscribed subnets this node is short of.
+    hunt: SubnetHunt,
+    /// The attestation subnets each peer says it is on: the `attnets` of its
+    /// record for a peer dialed from discovery, replaced by its `MetaData`
+    /// answer once that arrives ([`record_peer_attnets`]). The answer is also
+    /// what gives an entry to a peer we never read a record for: one that
+    /// dialed us, or one dialed from the static bootnode list.
     peer_attnets: HashMap<PeerId, Vec<u64>>,
     /// The ENR of each peer we dialed from discovery, until its connection
     /// ends or its dial fails. Read once, when the connection is established,
     /// for the Beacon API's peer list.
     peer_enrs: HashMap<PeerId, String>,
+    /// The peers discovery has been told this node is connected to, each with
+    /// how many of its open connections are of the kind discovery is told
+    /// about ([`paces_lookups`]). A peer is reported when the first of those
+    /// opens, whichever of its connections that is, and taken back when the
+    /// last of them closes, though another connection may stay. See
+    /// [`report_peer_connected`] and [`report_connection_closed`].
+    reported: HashMap<PeerId, usize>,
     /// Our own peer ID, so the loop never dials itself.
     local_peer_id: PeerId,
     /// Connected-peer count above which the loop stops dialing.
     target_peers: usize,
-    /// A handle on the admission policy the peer table also runs, so a fork
+    /// A handle on the admission policy discovery also runs, so a fork
     /// boundary can move both with one call. See [`LeanFilter::set_fork_id`].
     filter: LeanFilter,
 }
 
 impl DiscoveryState {
-    /// Starts the contact poll task, so it must be called from inside a tokio
-    /// runtime. Every call site builds a `P2PServer` from an async context.
-    pub(crate) fn new(handle: DiscoveryHandle, local_peer_id: PeerId) -> Self {
+    /// Starts the contact poll and subnet hunt tasks, so it must be called from
+    /// inside a tokio runtime. Every call site builds a `P2PServer` from an
+    /// async context.
+    pub(crate) fn new(spawned: SpawnedDiscovery, local_peer_id: PeerId) -> Self {
         Self {
-            contacts: spawn_contact_poll(handle.peer_table, handle.filter.clone()),
+            contacts: spawn_contact_poll(spawned.handle.clone(), spawned.filter.clone()),
+            hunt: SubnetHunt::spawn(
+                spawned.handle.clone(),
+                spawned.filter.clone(),
+                spawned.subscription_subnets,
+            ),
+            handle: spawned.handle,
             candidates: VecDeque::new(),
             peer_attnets: HashMap::new(),
             peer_enrs: HashMap::new(),
+            reported: HashMap::new(),
             local_peer_id,
-            target_peers: handle.target_peers,
-            filter: handle.filter,
+            target_peers: spawned.target_peers,
+            filter: spawned.filter,
         }
     }
 
-    /// The admission policy shared with the peer table.
+    /// The admission policy shared with discovery.
     pub(crate) fn filter(&self) -> &LeanFilter {
         &self.filter
     }
@@ -78,9 +115,185 @@ impl DiscoveryState {
     pub(crate) fn enr_of(&self, peer_id: &PeerId) -> Option<String> {
         self.peer_enrs.get(peer_id).cloned()
     }
+
+    /// The attestation subnets recorded for `peer_id`, if any.
+    #[cfg(test)]
+    pub(crate) fn attnets_of(&self, peer_id: &PeerId) -> Option<&[u64]> {
+        self.peer_attnets.get(peer_id).map(Vec::as_slice)
+    }
+
+    /// Whether discovery has been told this node is connected to `peer_id`.
+    #[cfg(test)]
+    fn has_reported(&self, peer_id: &PeerId) -> bool {
+        self.reported.contains_key(peer_id)
+    }
 }
 
-/// How long the poll task waits after the peer table offers nothing.
+/// Tell discovery we are connected to `peer_id`, when the connection just
+/// opened in `direction` is one its lookups are paced on ([`paces_lookups`]).
+///
+/// Two things follow upstream for a peer reported here: it stops being offered
+/// as a dial candidate, and it counts towards the completion figure that paces
+/// discv5 lookups, which ease off the startup rate as the count approaches the
+/// target discovery was started with ([`lookup_target`]). With nothing
+/// reported, a libp2p node looks permanently peerless to discovery, which keeps
+/// looking at the startup rate for the life of the process.
+///
+/// Called for every connection, not only a peer's first, and the peer is
+/// reported once. A peer may hold two connections, and on beacon the one that
+/// counts need not be the first: a peer that dialed us while our own dial to
+/// it was in flight is connected inbound first and outbound a moment later,
+/// and reporting only first connections would leave it out for as long as it
+/// stays. Nor need it be the last: [`report_connection_closed`] takes the
+/// report back when the connections it stands for are gone and another stays.
+///
+/// A no-op when discovery is off, or for a peer whose id carries no secp256k1
+/// key to name it by; see [`node_id_from_peer_id`].
+pub(crate) fn report_peer_connected(
+    server: &mut P2PServer,
+    peer_id: &PeerId,
+    direction: ConnectionDirection,
+) {
+    let reserves_outbound = server.wire.beacon().is_some();
+    let Some(discovery) = server.discovery.as_mut() else {
+        return;
+    };
+    let Some(node_id) = node_id_from_peer_id(peer_id) else {
+        return;
+    };
+    // Whichever side dialed: the hunt hands over no peer already connected,
+    // and discovery cannot leave out the ones it is not told about.
+    discovery.hunt.peer_connected(node_id);
+    if !paces_lookups(direction, reserves_outbound) {
+        return;
+    }
+    let open = discovery.reported.entry(*peer_id).or_default();
+    *open += 1;
+    if *open == 1 {
+        discovery
+            .handle
+            .record_peer_event(node_id, PeerEvent::Connected);
+    }
+}
+
+/// Tell discovery a connection to `peer_id` opened in `direction` has closed
+/// while another to the same peer stays open.
+///
+/// The report [`report_peer_connected`] made stands for the connections
+/// discovery is told about ([`paces_lookups`]), not for the peer: on beacon it
+/// says an outbound slot is filled. So it is taken back when the last such
+/// connection closes, whatever else the peer still holds. Left standing, a
+/// peer that keeps its inbound connection and drops the outbound one goes on
+/// counting towards the outbound reservation [`lookup_target`] paces lookups
+/// against, and enough of them make the crawl ease off while the slots it
+/// exists to fill are empty.
+///
+/// Discovery then offers the peer again, as it does any peer connected
+/// inbound, and [`dial_tick`] does not dial a peer it is connected to. The
+/// subnet hunt is not told: the peer is still connected.
+///
+/// The peer's last connection closing goes to [`report_peer_disconnected`]
+/// instead, which takes back whatever is left.
+pub(crate) fn report_connection_closed(
+    server: &mut P2PServer,
+    peer_id: &PeerId,
+    direction: ConnectionDirection,
+) {
+    let reserves_outbound = server.wire.beacon().is_some();
+    let Some(discovery) = server.discovery.as_mut() else {
+        return;
+    };
+    if !paces_lookups(direction, reserves_outbound) {
+        return;
+    }
+    let Some(open) = discovery.reported.get_mut(peer_id) else {
+        return;
+    };
+    *open = open.saturating_sub(1);
+    if *open > 0 {
+        return;
+    }
+    discovery.reported.remove(peer_id);
+    // A peer in `reported` has an id discovery can name: it was reported.
+    if let Some(node_id) = node_id_from_peer_id(peer_id) {
+        discovery
+            .handle
+            .record_peer_event(node_id, PeerEvent::Disconnected);
+    }
+}
+
+/// Tell discovery our last connection to `peer_id` is gone, so it is dialable
+/// again and no longer counted.
+///
+/// Sent for every peer, reported as connected or not. Discovery only drops the
+/// id from a set, so naming one it never held changes nothing, and no report
+/// can then be left standing by a direction read differently on the way out.
+pub(crate) fn report_peer_disconnected(server: &mut P2PServer, peer_id: &PeerId) {
+    let Some(discovery) = server.discovery.as_mut() else {
+        return;
+    };
+    discovery.reported.remove(peer_id);
+    let Some(node_id) = node_id_from_peer_id(peer_id) else {
+        return;
+    };
+    discovery.hunt.peer_disconnected(&node_id);
+    discovery
+        .handle
+        .record_peer_event(node_id, PeerEvent::Disconnected);
+}
+
+/// Whether a connection opened in `direction` is one discovery is told about.
+///
+/// Discovery has a single count to pace its lookups on, so which connections
+/// reach it decides what it takes for "enough". The crawl exists to feed the
+/// dial loop, and on beacon what the dial loop is short of is outbound slots,
+/// which inbound peers do not fill. So only outbound connections are reported
+/// there, against the outbound reservation ([`lookup_target`]). A peer counts
+/// from its first outbound connection, which may be its second connection, so
+/// discovery can count a peer the dial loop's own figure does not:
+/// [`outbound_standing`] goes by the direction a peer's first connection had.
+/// That errs towards a crawl that eases off a little early, by the few peers
+/// that dialed us and that we reached as well.
+///
+/// Reporting every connection against `target_peers` instead reads a table of
+/// 140 inbound peers and no outbound one as 70% complete, and discovery slows
+/// to a lookup about every nine seconds while the dial loop, which
+/// [`dial_progress`] paces on the smaller of the two ratios, still dials at
+/// full rate with nothing new to dial. That is the state [`dial_progress`] and
+/// [`dial_budget`] are written to stay out of.
+///
+/// The price is that discovery goes on offering a peer connected inbound. That
+/// costs a draw: [`dial_tick`] never dials a peer it is connected to. The
+/// subnet hunt, whose few results are worth more than a draw, is told of every
+/// connection itself and leaves those peers out ([`SubnetHunt::peer_connected`]).
+///
+/// Lean reserves no outbound slots (`reserves_outbound` is false), so every
+/// connection counts there, against `target_peers`.
+fn paces_lookups(direction: ConnectionDirection, reserves_outbound: bool) -> bool {
+    !reserves_outbound || direction == ConnectionDirection::Outbound
+}
+
+/// The connection count discovery paces its lookups against, given the count
+/// the dial loop aims for: the outbound reservation where there is one, since
+/// only outbound connections are reported then ([`paces_lookups`]), and
+/// `target_peers` itself on lean.
+pub(crate) fn lookup_target(wire: &Wire, target_peers: usize) -> usize {
+    outbound_reservation(wire, target_peers).unwrap_or(target_peers)
+}
+
+/// The outbound connections the swarm keeps room for at `target_peers`, or
+/// `None` on lean, which reserves nothing.
+fn outbound_reservation(wire: &Wire, target_peers: usize) -> Option<usize> {
+    // The share of the *target* the swarm reserves, not a fixed slot count:
+    // `build_swarm` derived the limits libp2p enforces from the same number, so
+    // a shortfall read here is one the swarm has somewhere to put. A flat
+    // reservation is what made a target of 50 keep dialing to 60 outbound
+    // peers, and a target of 0, meaning "do not dial", still have 60 to chase.
+    wire.beacon()
+        .map(|_| crate::beacon::swarm::max_outbound_connections(target_peers) as usize)
+}
+
+/// How long the poll task waits after discovery offers nothing.
 ///
 /// Not an end: ethrex clears its tried set once a full scan finds nothing
 /// eligible, and discv5 keeps crawling underneath, so contacts reappear on
@@ -93,6 +306,28 @@ impl DiscoveryState {
 /// dial loop previously re-asked on every 20ms tick and this task is the only
 /// thing asking at all.
 const CONTACT_POLL_IDLE: Duration = Duration::from_millis(250);
+
+/// Record the attestation subnets `peer` says it is on, from its `MetaData`
+/// answer.
+///
+/// Every beacon peer is asked for its `MetaData` right after the handshake,
+/// whichever side dialed, so this is what lets a peer that dialed us count
+/// towards a subnet: it never shows us an ENR, and neither does a peer dialed
+/// from the static bootnode list. For a peer dialed from discovery it replaces
+/// the `attnets` its record carried at dial time with the peer's own current
+/// answer, as `metadata/3` does for custody.
+///
+/// Only for a connected peer, so an answer handled after its peer left cannot
+/// leave an entry [`forget_discovered_peer`] has already run for. A no-op
+/// without discovery, where nothing reads the map.
+pub(crate) fn record_peer_attnets(server: &mut P2PServer, peer: PeerId, subnets: Vec<u64>) {
+    if !server.connected_peers.contains_key(&peer) {
+        return;
+    }
+    if let Some(discovery) = server.discovery.as_mut() {
+        discovery.peer_attnets.insert(peer, subnets);
+    }
+}
 
 /// Drop a peer's discovery bookkeeping.
 ///
@@ -110,7 +345,22 @@ pub(crate) fn forget_discovered_peer(server: &mut P2PServer, peer_id: &PeerId) {
     // read for a connected peer, and keeping entries for departed ones would
     // grow it for the life of the process.
     server.peer_custody.remove(peer_id);
+    server.peer_metadata.remove(peer_id);
 }
+
+/// Candidates the queue holds at once: a full draw from the contact poll and
+/// four hunts' finds.
+///
+/// The contact poll cannot overfill the queue: its channel is bounded and it
+/// is drained only into an empty queue. The subnet hunt has no such limit. Each
+/// hunt adds up to [`MAX_HUNT_RESULTS`] whatever the queue already holds, and
+/// offers a peer again once it has been left out for a while, with its earlier
+/// copy possibly still waiting. While dialing keeps pace that never shows.
+/// When it does not, a queue without a bound grows for as long as the hunts
+/// run, every arrival ranks all of it again inside the P2P actor, and the
+/// contact poll, which waits for an empty queue, is never read. See
+/// [`keep_the_best`].
+const MAX_QUEUED_CANDIDATES: usize = DISCOVERY_CANDIDATE_BATCH + 4 * MAX_HUNT_RESULTS;
 
 /// Dials opened per tick.
 ///
@@ -165,16 +415,7 @@ fn outbound_standing(server: &P2PServer, target_peers: usize) -> (usize, Option<
         .values()
         .filter(|direction| **direction == ConnectionDirection::Outbound)
         .count();
-    // The share of the *target* the swarm reserves, not a fixed slot count:
-    // `build_swarm` derived the limits libp2p enforces from the same number, so
-    // a shortfall read here is one the swarm has somewhere to put. A flat
-    // reservation is what made a target of 50 keep dialing to 60 outbound
-    // peers, and a target of 0, meaning "do not dial", still have 60 to chase.
-    let reservation = server
-        .wire
-        .beacon()
-        .map(|_| crate::beacon::swarm::max_outbound_connections(target_peers) as usize);
-    (outbound, reservation)
+    (outbound, outbound_reservation(&server.wire, target_peers))
 }
 
 /// How long to wait before the next dial, given how full the peer table is.
@@ -256,7 +497,7 @@ fn dial_budget_from(
 /// shortfall permanently open. Pacing on the shortfall alone would then hold
 /// the loop at the floor forever, emptying the contact buffer tens of times a
 /// second for peers it is already connected to and keeping
-/// [`spawn_contact_poll`] drawing the peer table down to refill it.
+/// [`spawn_contact_poll`] drawing discovery's eligible set down to refill it.
 ///
 /// `target_peers` is the running loop's own [`DiscoveryState::target_peers`],
 /// read by the caller that already had to check discovery is on.
@@ -266,6 +507,13 @@ pub(crate) async fn dial_tick(server: &mut P2PServer, target_peers: usize) -> bo
     // borrow held across it keeps any swarm event from touching
     // `connected_peers` for the length of the tick.
     let budget = dial_budget(server, target_peers);
+    // Before the early return, so a loop with no budget tells the hunt to
+    // stand down rather than leaving it walking for peers nobody will dial.
+    if let Some(discovery) = server.discovery.as_ref() {
+        discovery
+            .hunt
+            .update(&discovery.peer_attnets, &server.connected_peers, budget > 0);
+    }
     if budget == 0 {
         return false;
     }
@@ -307,10 +555,14 @@ pub(crate) async fn dial_tick(server: &mut P2PServer, target_peers: usize) -> bo
         let opts = DialOpts::peer_id(candidate.peer_id)
             .addresses(candidate.addrs)
             .build();
-        // The candidate has already been popped and marked tried in the peer
-        // table, so this is the only chance to record its subnets: whatever
-        // happens here, it will not be offered again. Which makes the refusal
-        // the swarm gives back decide whether recording them is right.
+        // The candidate has already been popped, so this is the only chance to
+        // record its subnets for this draw: whatever happens here, the dial
+        // loop does not see it again unless it is offered anew. A contact-poll
+        // draw was marked tried in ethrex's contact table on the way out, so
+        // discovery holds it back until it has offered every other node in its
+        // pool; a subnet-hunt find was not, and a later hunt may hand it over
+        // again once `REOFFER_AFTER` has passed. Either way, the refusal the
+        // swarm gives back is what decides whether recording them is right.
         match server.swarm_handle.dial_outcome(opts).await {
             // Nothing in flight and nothing coming, so `forget_discovered_peer`
             // would never run: recording the subnets here would leave
@@ -350,50 +602,79 @@ pub(crate) async fn dial_tick(server: &mut P2PServer, target_peers: usize) -> bo
 }
 
 /// Rank whatever [`spawn_contact_poll`] has admitted since the last refill
-/// into the candidate queue, once that queue has run out.
+/// into the candidate queue, once that queue has run out, and whatever the
+/// subnet hunt found into it at once.
 ///
-/// Refilled only when empty, which is what leaves `spawn_contact_poll`'s
-/// bounded channel able to do its job: draining on every tick would move
-/// contacts into this unbounded queue as fast as the table could serve them,
-/// and the backpressure that stops it being drawn down for nobody would be
-/// gone. Ranking is per refill either way, since it scores a batch against
-/// coverage this node has right now.
+/// The poll's contacts are taken only when the queue is empty, which is what
+/// leaves `spawn_contact_poll`'s bounded channel able to do its job: draining
+/// on every tick would move contacts into this unbounded queue as fast as the
+/// table could serve them, and the backpressure that stops it being drawn down
+/// for nobody would be gone. The hunt's finds need no such wait, since a hunt
+/// hands over a handful at most, and they are worth more than what is queued:
+/// the queue is ranked again with them in it, so they go ahead of it.
 fn refill_candidates(server: &mut P2PServer) {
     let Some(discovery) = server.discovery.as_mut() else {
         return;
     };
-    if !discovery.candidates.is_empty() {
-        return;
-    }
-    let mut admitted = Vec::with_capacity(DISCOVERY_CANDIDATE_BATCH);
-    while let Ok(peer) = discovery.contacts.try_recv() {
-        admitted.push(peer);
+    let mut admitted = discovery.hunt.drain_found();
+    if discovery.candidates.is_empty() {
+        while let Ok(peer) = discovery.contacts.try_recv() {
+            admitted.push(peer);
+        }
     }
     if admitted.is_empty() {
         return;
     }
+    admitted.extend(discovery.candidates.drain(..));
     let covered = covered_subnets(&discovery.peer_attnets, &server.connected_peers);
-    let wanted = undersupplied_custody_columns(server);
-    rank_candidates(&mut admitted, &covered, &wanted);
+    let wanted_subnets = discovery.hunt.wanted();
+    let wanted_columns = undersupplied_custody_columns(server);
+    rank_candidates(&mut admitted, &covered, &wanted_columns, &wanted_subnets);
+    keep_the_best(&mut admitted);
     if let Some(discovery) = server.discovery.as_mut() {
         discovery.candidates.extend(admitted);
     }
 }
 
-/// Draw dialable peers from the peer table, off the p2p actor's thread.
+/// Cut a ranked queue down to one entry per peer and at most
+/// [`MAX_QUEUED_CANDIDATES`] entries.
 ///
-/// `get_contact_to_initiate` is an actor round trip, and the dial loop used to
+/// The queue is ranked best first, so the copy of a peer that stays is its
+/// best placed one, and what is cut off the end is what would have been dialed
+/// last. A contact cut here was marked tried by discovery when it was drawn and
+/// comes round again with the next cycle; a hunt's find is offered again once
+/// the hunt stops leaving it out.
+fn keep_the_best(candidates: &mut Vec<DiscoveredPeer>) {
+    let mut queued = HashSet::new();
+    candidates.retain(|candidate| queued.insert(candidate.peer_id));
+    candidates.truncate(MAX_QUEUED_CANDIDATES);
+}
+
+/// Draw dialable peers from discovery, off the p2p actor's thread.
+///
+/// `next_dial_candidate` is an actor round trip, and the dial loop used to
 /// await up to [`DISCOVERY_CANDIDATE_BATCH`] of them inline, holding
 /// `&mut P2PServer` across every one. That parked the entire actor — gossip
-/// forwarding, req/resp, swarm events, every tick — behind the peer table for
-/// the length of a refill. The round trips happen in this task now, and what
+/// forwarding, req/resp, swarm events, every tick — behind discovery for the
+/// length of a refill. The round trips happen in this task now, and what
 /// reaches the loop is a channel of already-admitted [`DiscoveredPeer`]s it can
 /// drain without awaiting anything.
 ///
-/// ethrex serves one contact per call, skipping anything its `PeerFilter`
-/// (ours: [`LeanFilter`]) already rejected, and records each as *tried* before
-/// returning it. So successive calls never repeat, and everything that arrives
-/// here has already passed admission.
+/// ethrex serves one node per call, skipping anything it has written off, is
+/// already connected to, or whose ENR our
+/// [`LeanFilter`](super::admission::LeanFilter) turned down, and records each
+/// as *tried* before returning it. So successive calls never repeat, and
+/// everything that arrives here has already passed admission, though under
+/// the policy in force when its record arrived.
+///
+/// What arrives is a `Node`, which knows an address and a key and nothing about
+/// `quic`, `tcp` or `attnets`, so the dial target is looked back up under the
+/// node's id in what the filter filed, and its record judged again under the
+/// policy in force now ([`LeanFilter::dial_target_for`]): after a fork
+/// boundary, discovery still offers the peers it admitted on the old digest. A
+/// miss is ordinary: bootnodes are dialable to ethrex before they have
+/// published an ENR, and one we never read a record for is one we cannot build
+/// a libp2p multiaddr for.
 ///
 /// That "marked tried on the way out" is why the channel is bounded and why the
 /// task reserves its slot before asking. A contact drawn with nowhere to put it
@@ -404,30 +685,66 @@ fn refill_candidates(server: &mut P2PServer) {
 ///
 /// The task ends when the receiver does, which is when the `P2PServer` holding
 /// [`DiscoveryState`] is dropped.
-fn spawn_contact_poll(peer_table: PeerTable, filter: LeanFilter) -> mpsc::Receiver<DiscoveredPeer> {
+fn spawn_contact_poll(
+    handle: DiscoveryHandle,
+    filter: LeanFilter,
+) -> mpsc::Receiver<DiscoveredPeer> {
     let (contacts, receiver) = mpsc::channel(DISCOVERY_CANDIDATE_BATCH);
     tokio::spawn(async move {
         while let Ok(permit) = contacts.reserve().await {
-            let Ok(Some(contact)) = peer_table.get_contact_to_initiate().await else {
+            let Some(node) = handle.next_dial_candidate().await else {
                 drop(permit);
                 tokio::time::sleep(CONTACT_POLL_IDLE).await;
                 continue;
             };
-            // A contact whose ENR has not arrived is unjudged, so the peer table
-            // still offers it, but it carries no address or peer id to dial.
-            // Skipping it costs nothing: it was marked tried on the way out
-            // either way. The permit is released with it, so the slot goes to
-            // the next contact rather than to this one's absence.
-            if let Some(peer) = contact
-                .record
-                .as_ref()
-                .and_then(|record| filter.dial_target(record))
-            {
+            // A node whose filed record the policy no longer admits is on a
+            // digest this node has left. One with nothing filed is either a
+            // node whose ENR we never read, so there is no address or peer id
+            // to dial, or one whose target was evicted, which is filed again
+            // from the record discovery holds. Skipping a node costs nothing:
+            // it was marked tried on the way out either way. The permit is
+            // released with it, so the slot goes to the next node rather than
+            // to this one's absence.
+            let node_id = node.node_id();
+            let peer = if filter.is_filed(&node_id) {
+                filter.dial_target_for(&node_id)
+            } else {
+                refile_from_discovery(&handle, &filter, &node).await
+            };
+            if let Some(peer) = peer {
                 permit.send(peer);
             }
         }
     });
     receiver
+}
+
+/// The dial target for a node discovery offers and nothing is filed for, from
+/// the record discovery itself holds for it.
+///
+/// A target goes missing when [`DialTargets`](super::admission::DialTargets)
+/// evicts it to make room. Discovery does not file it again: it runs the
+/// filter on a contact's record once, and again only at a higher `seq`. So
+/// without this the node would be skipped at every draw until it republished,
+/// and the targets evicted first are the oldest, which are discovery's
+/// longest-lived contacts.
+///
+/// One scan of discovery's contacts comparing keys, for a draw that would
+/// otherwise be thrown away. `None` for a node discovery holds no record for,
+/// which is a bootnode it knows only as an endpoint, and for one whose record
+/// admission turns down.
+async fn refile_from_discovery(
+    handle: &DiscoveryHandle,
+    filter: &LeanFilter,
+    node: &Node,
+) -> Option<DiscoveredPeer> {
+    let key = compressed_public_key(node)?;
+    let held = handle
+        .records_matching(move |record| record_is_keyed_by(record, &key))
+        .await;
+    // The newest, should discovery hold the node in more than one list.
+    let record = held.into_iter().max_by_key(|record| record.seq)?;
+    filter.file_again(&record)
 }
 
 /// How many distinct custodians a sampled column needs before dialing stops
@@ -469,8 +786,7 @@ fn undersupplied_custody_columns(server: &P2PServer) -> HashSet<u64> {
     let Some(wire) = server.wire.beacon() else {
         return HashSet::new();
     };
-    let custodian_counts =
-        custodian_counts_by_column(&server.peer_custody, &server.connected_peers);
+    let custodian_counts = connected_peers_per_id(&server.peer_custody, &server.connected_peers);
     wire.custody_columns
         .iter()
         .copied()
@@ -480,23 +796,27 @@ fn undersupplied_custody_columns(server: &P2PServer) -> HashSet<u64> {
         .collect()
 }
 
-/// Distinct connected-peer custodian counts per column, the custody
-/// counterpart of [`covered_subnets`] and read the same way.
+/// How many connected peers list each id in `by_peer`.
 ///
-/// A peer's own column list is deduplicated before it contributes, so a
-/// column listed twice for the same peer (which should not happen, but
-/// `metadata/3` is peer-supplied) still counts that peer once.
-fn custodian_counts_by_column(
-    peer_custody: &HashMap<PeerId, Vec<u64>>,
+/// The one counting rule behind both gaps the dial loop fills: custodians per
+/// column ([`undersupplied_custody_columns`]) and peers per attestation subnet
+/// (the subnet hunt's `short_subnets`). The counting counterpart of
+/// [`covered_subnets`], and read the same way.
+///
+/// A peer's own list is deduplicated before it contributes, so an id listed
+/// twice for the same peer (which should not happen, but both lists are
+/// peer-supplied) still counts that peer once.
+pub(crate) fn connected_peers_per_id(
+    by_peer: &HashMap<PeerId, Vec<u64>>,
     connected_peers: &HashMap<PeerId, ConnectionDirection>,
 ) -> HashMap<u64, usize> {
     let mut counts = HashMap::new();
-    for (_, columns) in peer_custody
+    for (_, ids) in by_peer
         .iter()
         .filter(|(peer, _)| connected_peers.contains_key(peer))
     {
-        for column in columns.iter().copied().collect::<HashSet<_>>() {
-            *counts.entry(column).or_insert(0) += 1;
+        for id in ids.iter().copied().collect::<HashSet<_>>() {
+            *counts.entry(id).or_insert(0) += 1;
         }
     }
     counts
@@ -504,9 +824,12 @@ fn custodian_counts_by_column(
 
 /// Attestation subnets covered by peers we are currently connected to.
 ///
-/// Only peers dialed from discovery contribute, since an inbound peer never
-/// tells us its `attnets`. Treating an unknown peer as covering nothing makes
-/// the ranking more eager, never wrong.
+/// A peer contributes once its subnets are known: from its record when it was
+/// dialed from discovery, from its `MetaData` answer otherwise
+/// ([`record_peer_attnets`]). Lean has no `MetaData`, so there a peer that
+/// dialed us, or that was dialed from the bootnode list, covers nothing.
+/// Treating an unknown peer as covering nothing makes the ranking more eager,
+/// never wrong.
 fn covered_subnets(
     peer_attnets: &HashMap<PeerId, Vec<u64>>,
     connected_peers: &HashMap<PeerId, ConnectionDirection>,
@@ -525,6 +848,171 @@ mod tests {
 
     fn random_peer() -> PeerId {
         PeerId::from_public_key(&Keypair::generate_ed25519().public())
+    }
+
+    /// How complete discovery reads this node as, the way ethrex computes it:
+    /// the connections reported to it over the target it was started with.
+    fn lookup_completion(
+        inbound: usize,
+        outbound: usize,
+        target_peers: usize,
+        beacon: bool,
+    ) -> f64 {
+        use crate::beacon::swarm::max_outbound_connections;
+
+        let reservation = beacon.then(|| max_outbound_connections(target_peers) as usize);
+        let reported = [
+            (ConnectionDirection::Inbound, inbound),
+            (ConnectionDirection::Outbound, outbound),
+        ]
+        .into_iter()
+        .filter(|(direction, _)| paces_lookups(*direction, reservation.is_some()))
+        .map(|(_, count)| count)
+        .sum::<usize>();
+        let target = reservation.unwrap_or(target_peers);
+        if target == 0 {
+            return 1.0;
+        }
+        (reported as f64 / target as f64).min(1.0)
+    }
+
+    #[test]
+    fn inbound_peers_do_not_slow_the_crawl_while_outbound_slots_are_empty() {
+        // The state that stalled the mainnet follower: inbound demand fills its
+        // share of the table and no outbound slot is used. The dial loop is at
+        // full rate there, so discovery has to keep finding it peers to dial.
+        assert_eq!(lookup_completion(140, 0, 200, true), 0.0);
+        // Half the reservation is half way, whatever the inbound share holds.
+        assert_eq!(lookup_completion(140, 30, 200, true), 0.5);
+        assert_eq!(lookup_completion(0, 30, 200, true), 0.5);
+        // A full reservation is as far as the crawl can help: the swarm turns
+        // away any further outbound connection.
+        assert_eq!(lookup_completion(0, 60, 200, true), 1.0);
+    }
+
+    #[test]
+    fn lean_paces_the_crawl_on_every_connection() {
+        // No reservation, so nothing sets an inbound peer apart.
+        assert_eq!(lookup_completion(50, 50, 200, false), 0.5);
+        assert_eq!(lookup_completion(200, 0, 200, false), 1.0);
+    }
+
+    #[test]
+    fn a_target_of_zero_asks_discovery_for_nothing() {
+        assert_eq!(lookup_completion(0, 0, 0, true), 1.0);
+        assert_eq!(lookup_completion(0, 0, 0, false), 1.0);
+    }
+
+    /// A peer id discovery can name: one that carries a secp256k1 key.
+    fn discoverable_peer() -> PeerId {
+        PeerId::from_public_key(&Keypair::generate_secp256k1().public())
+    }
+
+    fn has_reported(server: &P2PServer, peer: &PeerId) -> bool {
+        server
+            .discovery
+            .as_ref()
+            .expect("the test server runs discovery")
+            .has_reported(peer)
+    }
+
+    #[tokio::test]
+    async fn a_peer_reached_outbound_after_it_dialed_us_is_reported_then() {
+        // Our dial was in flight when the peer's own landed, so its first
+        // connection is inbound and its second outbound. Reporting first
+        // connections only would leave it out for as long as it stays.
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        let peer = discoverable_peer();
+
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Inbound);
+        assert!(
+            !has_reported(&server, &peer),
+            "beacon paces its lookups on outbound connections alone"
+        );
+
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Outbound);
+        assert!(has_reported(&server, &peer));
+
+        report_peer_disconnected(&mut server, &peer);
+        assert!(!has_reported(&server, &peer));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_keeps_only_its_inbound_connection_is_no_longer_reported() {
+        // Reported for its outbound connection, a peer that closes that one
+        // and keeps the inbound one fills no outbound slot. Left reported, it
+        // would count towards the reservation lookups are paced against.
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        let peer = discoverable_peer();
+
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Outbound);
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Inbound);
+        assert!(has_reported(&server, &peer));
+
+        // The inbound one closing changes nothing: the outbound slot is held.
+        report_connection_closed(&mut server, &peer, ConnectionDirection::Inbound);
+        assert!(has_reported(&server, &peer));
+
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Inbound);
+        report_connection_closed(&mut server, &peer, ConnectionDirection::Outbound);
+        assert!(!has_reported(&server, &peer));
+
+        // Reaching it outbound again reports it again.
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Outbound);
+        assert!(has_reported(&server, &peer));
+    }
+
+    #[tokio::test]
+    async fn a_peer_with_two_outbound_connections_stays_reported_until_both_close() {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        let peer = discoverable_peer();
+
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Outbound);
+        report_peer_connected(&mut server, &peer, ConnectionDirection::Outbound);
+        report_connection_closed(&mut server, &peer, ConnectionDirection::Outbound);
+        assert!(has_reported(&server, &peer));
+
+        // The last connection goes through the peer's disconnection.
+        report_peer_disconnected(&mut server, &peer);
+        assert!(!has_reported(&server, &peer));
+        // A close reported for a peer no longer held changes nothing.
+        report_connection_closed(&mut server, &peer, ConnectionDirection::Outbound);
+        assert!(!has_reported(&server, &peer));
+    }
+
+    /// A queued candidate for `peer_id`. The queue reads nothing else.
+    fn candidate(peer_id: PeerId) -> DiscoveredPeer {
+        DiscoveredPeer {
+            node_id: ethrex_common::H256::zero(),
+            peer_id,
+            addrs: vec![libp2p::Multiaddr::empty()],
+            subnets: vec![],
+            custody_group_count: None,
+            record: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_queue_holds_a_peer_once_and_no_more_than_its_bound() {
+        // What a run of hunts leaves behind when dialing does not keep pace:
+        // more finds than the queue should hold, one of them offered twice.
+        let peers: Vec<PeerId> = (0..MAX_QUEUED_CANDIDATES + 5)
+            .map(|_| random_peer())
+            .collect();
+        let mut queue: Vec<DiscoveredPeer> = peers.iter().copied().map(candidate).collect();
+        queue.insert(3, candidate(peers[0]));
+
+        keep_the_best(&mut queue);
+
+        let kept: Vec<PeerId> = queue.iter().map(|candidate| candidate.peer_id).collect();
+        assert_eq!(
+            kept,
+            peers[..MAX_QUEUED_CANDIDATES],
+            "the best placed stay, in order, each once"
+        );
     }
 
     #[test]
@@ -552,7 +1040,7 @@ mod tests {
         let gone = random_peer();
         let peer_custody = HashMap::from([(connected, vec![47u64, 63]), (gone, vec![97u64])]);
 
-        let counts = custodian_counts_by_column(
+        let counts = connected_peers_per_id(
             &peer_custody,
             &HashMap::from([(connected, ConnectionDirection::Inbound)]),
         );
@@ -570,7 +1058,7 @@ mod tests {
             (second, ConnectionDirection::Outbound),
         ]);
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert_eq!(counts, HashMap::from([(47, 2)]));
     }
@@ -583,7 +1071,7 @@ mod tests {
         let peer_custody = HashMap::from([(peer, vec![47u64, 47u64])]);
         let connected = HashMap::from([(peer, ConnectionDirection::Inbound)]);
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert_eq!(counts, HashMap::from([(47, 1)]));
     }
@@ -601,7 +1089,7 @@ mod tests {
             .map(|peer| (*peer, ConnectionDirection::Inbound))
             .collect();
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert_eq!(
             counts.get(&9).copied().unwrap_or(0),
@@ -622,7 +1110,7 @@ mod tests {
             .map(|peer| (*peer, ConnectionDirection::Inbound))
             .collect();
 
-        let counts = custodian_counts_by_column(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&peer_custody, &connected);
 
         assert!(counts.get(&9).copied().unwrap_or(0) < CUSTODY_REDUNDANCY_TARGET);
     }

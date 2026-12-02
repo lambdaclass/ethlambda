@@ -195,8 +195,7 @@ pub async fn start(config: EthrexConfig) -> Result<EmbeddedEthrex, StartError> {
         record: local_node_record,
     }));
 
-    let peer_table =
-        PeerTableServer::spawn(local_p2p_node.node_id(), opts.target_peers, store.clone());
+    let peer_table = PeerTableServer::spawn(opts.target_peers);
     let tracker = TaskTracker::new();
     let cancel_token = CancellationToken::new();
 
@@ -215,7 +214,8 @@ pub async fn start(config: EthrexConfig) -> Result<EmbeddedEthrex, StartError> {
     )
     .map_err(|err| StartError::P2p(err.to_string()))?;
     let initiator = RLPxInitiator::spawn(p2p_context.clone());
-    let peer_handler = PeerHandler::new(peer_table.clone(), initiator);
+    let peer_handler =
+        PeerHandler::new(peer_table.clone(), initiator, p2p_context.discovery.clone());
 
     // From here to the context is `init_rpc_api` and `bind_api`, minus the
     // listeners: the sync manager the engine handlers trigger, and the block
@@ -300,6 +300,7 @@ pub async fn start(config: EthrexConfig) -> Result<EmbeddedEthrex, StartError> {
         let discovery_config = DiscoveryConfig {
             discv4_enabled: opts.discv4_enabled,
             discv5_enabled: opts.discv5_enabled,
+            target_peers: opts.target_peers,
             nat_extip_set: opts.nat_extip.is_some(),
         };
         let started = ethrex_p2p::start_network(

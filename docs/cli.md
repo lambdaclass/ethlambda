@@ -971,11 +971,17 @@ epoch ahead; those duties are asked for again as the current epoch's, and
 that request's failure or short answer is logged at debug, not warned about.
 
 `--enable-doppelganger-protection` is refused with it: the other operators
-keep the validator live, so the check would stop the client. Not yet run
-against real middleware. Builder registrations (each signed with its client's
-own timestamp), gloas proposer preferences and payload envelopes, and
-voluntary exits are signed with the share as usual, and whether a middleware
-combines each of them is up to it.
+keep the validator live, so the check would stop the client.
+
+Run behind a Charon v1.11.4 cluster on a local fulu devnet, with Lighthouse
+validator clients as the other operators and with ethlambda on every
+operator: attestations, proposals, aggregates and sync contributions all went
+out under the cluster's combined signatures. Other middleware, and operators
+running Teku, Lodestar, Nimbus or Prysm, are untested. So are builder
+registrations (each signed with its client's own timestamp), gloas proposer
+preferences and payload envelopes, and voluntary exits: they are signed with
+the share as usual, and whether a middleware combines each of them is up to
+it.
 
 ### Slashed validators
 
