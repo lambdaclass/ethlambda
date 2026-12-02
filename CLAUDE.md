@@ -407,7 +407,9 @@ actual_slot = finalized_slot + 1 + relative_index
     one's left `UNSUBSCRIBE_LAG_EPOCHS` after, blob-parameter (BPO) boundaries included.
     **Known gap**: ethrex's `DiscoveryServer` cannot replace the served ENR at runtime, so its
     `eth2` entry keeps the startup digest until a restart; peers discovering the node after a
-    boundary reject the record
+    boundary reject the record. A restart publishes the new one because the record's `seq`
+    starts at the clock in milliseconds (`discovery::enr::starting_seq`), above the copy peers
+    hold; at a fixed starting `seq` they would keep that copy
   - Validator custody (fulu `validator.md`; `p2p/src/beacon/validator_custody.rs`): the Beacon
     API records every validator index named to `beacon_committee_subscriptions` and
     `prepare_beacon_proposer` in `AttachedValidators` (`net/api`; expires after two silent
@@ -461,6 +463,7 @@ actual_slot = finalized_slot + 1 + relative_index
 - Always on for `beacon` (mainnet bootnode ENRs are not statically dialable, so a crawl is its only way to find a peer); opt-in for `node` behind the lean-only `--discovery.enable`, off by default, so a lean node peers from `--bootnodes` alone and binds no discovery socket. `Network::discovery_enabled` is the one answer; `P2P::spawn` takes `Option<DiscoverySpawnConfig>` and `P2PServer.discovery` is an `Option`, `None` leaving the dial loop unscheduled
 - Where it runs: `DEFAULT_DISCOVERY_PORT` (9000) unless `--discovery.port` says otherwise (own UDP socket, must differ from `--gossipsub-port`; checked once by `Options::validate_ports`, which skips the discovery rules when it is off). Co-located nodes that run discovery must each pass `--discovery.port`
 - Reuses ethrex's `DiscoveryServer` + `PeerTable` with discv4 disabled; `spawn` takes the prepared lean ENR, so the record ethrex serves is the one we report
+- The served record is saved to `Metadata["local_enr"]` on the dial tick whenever its `seq` moves (`dial::save_served_enr`, read through `discovery::ServedEnr`), and a start reads it back: the new record is signed above its `seq`, and starts at its address when the node names none (`discovery::resumes_address`), so a restart does not replace the voted record peers hold with one at `0.0.0.0`. A record under another node key carries nothing over
 - ENR follows the beacon phase0 spec: `ip`/`udp`/`quic`/`tcp`/`secp256k1`/`eth2`/`attnets`
 - Admission mirrors lighthouse: `eth2.fork_digest` must match, `next_fork_*` may differ, a `quic` or `tcp` entry required. Handed to the peer table as `LeanFilter: PeerFilter`, so records are judged on arrival, not at dial time; a reject is re-judged on a higher-`seq` ENR
 - Candidates ranked by uncovered attestation subnets. See [`docs/discovery.md`](docs/discovery.md)

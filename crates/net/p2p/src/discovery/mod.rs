@@ -20,14 +20,14 @@ use std::time::Duration;
 
 use ethrex_p2p::discovery::{DiscoveryConfig, DiscoveryServer};
 use ethrex_p2p::peer_table::{PeerTable, PeerTableServer};
-use ethrex_p2p::types::{LocalNode, Node, SharedLocalNode};
+use ethrex_p2p::types::{LocalNode, Node, NodeRecord, SharedLocalNode};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::Bootnode;
 use admission::LeanFilter;
-use enr::{EnrForkId, LocalEnrParams, build_local_enr};
+use enr::{EnrForkId, LocalEnrParams, build_local_enr_after};
 
 /// Dials per second the loop opens when this node has no peers at all.
 ///
@@ -151,6 +151,37 @@ pub struct DiscoveryHandle {
     /// The configured [`DiscoverySpawnConfig::target_peers`], carried through to
     /// the dial loop, which is the only thing it governs.
     pub target_peers: usize,
+    /// The record discovery serves right now, for saving it; see [`ServedEnr`].
+    pub(crate) served: ServedEnr,
+}
+
+/// The record discovery serves right now.
+///
+/// discv5's IP voting re-signs the record at runtime with a new address and a
+/// higher `seq`, and ethrex writes every record it re-signs into the
+/// [`SharedLocalNode`] it was started with. This reads through that, which is
+/// how the dial loop notices the record has moved and saves it
+/// ([`dial::save_served_enr`]).
+#[derive(Clone)]
+pub(crate) struct ServedEnr(SharedLocalNode);
+
+impl ServedEnr {
+    /// The `seq` of the served record, or `None` if the lock is poisoned.
+    pub(crate) fn seq(&self) -> Option<u64> {
+        Some(self.0.read().ok()?.record.seq)
+    }
+
+    /// The served record itself, or `None` if the lock is poisoned.
+    pub(crate) fn record(&self) -> Option<NodeRecord> {
+        Some(self.0.read().ok()?.record.clone())
+    }
+
+    /// Put `record` where ethrex writes each record it re-signs, as discv5's
+    /// IP voting does.
+    #[cfg(test)]
+    pub(crate) fn replace_for_test(&self, record: NodeRecord) {
+        self.0.write().expect("local node lock").record = record;
+    }
 }
 
 /// Bind the discv5 socket, build the local ENR, and start ethrex's discovery
@@ -164,8 +195,14 @@ pub struct DiscoveryHandle {
 /// separate question from whether `build_swarm` dials one statically, which
 /// turns on its `quic`/`tcp` entries: a bootnode can do both, either, or
 /// neither.
+///
+/// `previous` is the record this node last served, kept in its data directory
+/// (`Store::local_enr`), or `None` on a first start. A start that names no
+/// address of its own takes that record's, and every start signs above its
+/// `seq`: see [`resumes_address`] and [`enr::carried_over`].
 pub async fn spawn_discovery(
     config: DiscoverySpawnConfig,
+    previous: Option<NodeRecord>,
 ) -> Result<DiscoveryHandle, DiscoveryError> {
     let signer =
         secp256k1::SecretKey::from_slice(&config.node_key).map_err(DiscoveryError::NodeKey)?;
@@ -179,7 +216,15 @@ pub async fn spawn_discovery(
         })?;
     let bound = socket.local_addr().map_err(DiscoveryError::SocketAddr)?;
 
-    let advertise_ip = config.advertise_ip.unwrap_or(config.bind_ip);
+    let configured_ip = config.advertise_ip.unwrap_or(config.bind_ip);
+    let carried = previous
+        .as_ref()
+        .map(|record| enr::carried_over(record, &signer))
+        .unwrap_or_default();
+    let resumed_ip = carried
+        .ip
+        .filter(|last| resumes_address(*last, configured_ip, config.bind_ip));
+    let advertise_ip = resumed_ip.unwrap_or(configured_ip);
     let params = LocalEnrParams {
         signer,
         ip: advertise_ip,
@@ -191,7 +236,7 @@ pub async fn spawn_discovery(
         custody_group_count: config.custody_group_count,
     };
     let local_node = params.local_node();
-    let local_record = build_local_enr(&params)?;
+    let local_record = build_local_enr_after(&params, carried.seq)?;
     // EIP-778's text form is URL-safe base64 *without* padding
     let local_enr = local_record
         .enr_url()
@@ -234,14 +279,16 @@ pub async fn spawn_discovery(
     // number, keeping the extra entries.
     //
     // ethrex mirrors each re-signed record into the shared identity for its own
-    // RPC and shutdown; nothing here reads it back, so it is handed over and
-    // dropped. The fork id channel republishes an execution chain's EIP-2124
-    // `eth` entry, which a consensus record does not carry: it starts at `None`
-    // and its sender is dropped at once, which ethrex reads as "never changes".
+    // RPC and shutdown. `ServedEnr` keeps a clone to read the served record
+    // back through, for saving it. The fork id channel republishes an execution
+    // chain's EIP-2124 `eth` entry, which a consensus record does not carry: it
+    // starts at `None` and its sender is dropped at once, which ethrex reads as
+    // "never changes".
     let shared_local_node: SharedLocalNode = Arc::new(RwLock::new(LocalNode {
         node: local_node.clone(),
         record: local_record.clone(),
     }));
+    let served = ServedEnr(shared_local_node.clone());
     let (_, no_fork_id) = watch::channel(None);
     DiscoveryServer::spawn(
         local_node,
@@ -269,7 +316,13 @@ pub async fn spawn_discovery(
     .map_err(|err| DiscoveryError::Server(err.to_string()))?;
 
     info!(enr = %local_enr, "Local ENR");
-    if unspecified_as_published(advertise_ip) {
+    if let Some(ip) = resumed_ip {
+        info!(
+            %ip,
+            "Local ENR starts from the address this node's last record carried; \
+             discv5 IP voting replaces it if it has changed"
+        );
+    } else if unspecified_as_published(advertise_ip) {
         warn!(
             "Local ENR advertises an unspecified IP; peers can still reach us once \
              discv5 IP voting resolves our external address, but this ENR is not \
@@ -283,6 +336,7 @@ pub async fn spawn_discovery(
         local_enr,
         filter,
         target_peers: config.target_peers,
+        served,
     })
 }
 
@@ -303,14 +357,35 @@ pub async fn spawn_discovery(
 /// `Status`, which does follow the switch) and the admission filter does move,
 /// but a peer that discovers this node after a boundary reads the stale digest
 /// and rejects the record, so a long-running node becomes harder to find until
-/// it is restarted.
+/// it is restarted. A restart signs a new record at a higher `seq`
+/// ([`enr::build_local_enr`]), which is what makes peers holding the old one
+/// fetch it.
 pub(crate) fn update_served_enr(fork_id: &EnrForkId) {
     warn!(
         fork_digest = %hex::encode(fork_id.fork_digest),
         next_fork_epoch = fork_id.next_fork_epoch,
         "The served ENR keeps its startup eth2 entry: the discovery server offers no way to \
-         replace its record at runtime"
+         replace its record at runtime. Restart the node to publish the new fork digest"
     );
+}
+
+/// Whether a start takes `last`, the address its last record carried, as the
+/// one to advertise.
+///
+/// Only when this start names none. `configured` is `--discovery.advertise-ip`
+/// or else the bind address, and an address the operator gave stands. Without
+/// one the record would start at `0.0.0.0`, and since it is newer than the
+/// record peers hold from the previous run, they would swap a record they can
+/// dial for one they cannot until IP voting had settled again. Starting from
+/// the last address avoids that, and costs nothing when the address has
+/// changed: voting is on in this case and replaces it as it would at runtime.
+///
+/// And only within the family the discovery socket is bound on, since a
+/// record advertising the other one names an address this node cannot answer
+/// from.
+fn resumes_address(last: IpAddr, configured: IpAddr, bind: IpAddr) -> bool {
+    unspecified_as_published(configured)
+        && last.to_canonical().is_ipv4() == bind.to_canonical().is_ipv4()
 }
 
 /// Whether `ip` is the unspecified address once read the way the ENR
@@ -362,7 +437,7 @@ mod tests {
     async fn spawn_binds_the_socket_and_returns_the_local_enr() {
         // Port 0 asks the OS for a free port, so the test cannot collide with a
         // running node or a sibling test.
-        let handle = spawn_discovery(config(0, None))
+        let handle = spawn_discovery(config(0, None), None)
             .await
             .expect("discovery spawns");
 
@@ -392,7 +467,7 @@ mod tests {
         // locally. The ENR must reflect the advertised address, not the bind
         // address.
         let advertised = Ipv4Addr::new(203, 0, 113, 7);
-        let handle = spawn_discovery(config(0, Some(IpAddr::from(advertised))))
+        let handle = spawn_discovery(config(0, Some(IpAddr::from(advertised))), None)
             .await
             .expect("discovery spawns");
 
@@ -404,9 +479,84 @@ mod tests {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let busy = socket.local_addr().unwrap().port();
 
-        let result = spawn_discovery(config(busy, None)).await;
+        let result = spawn_discovery(config(busy, None), None).await;
 
         assert!(result.is_err(), "a busy discovery port must not be silent");
+    }
+
+    #[tokio::test]
+    async fn a_restart_serves_the_address_its_last_record_carried() {
+        // No address of its own to advertise, as on a node started without
+        // `--discovery.advertise-ip` and bound to the wildcard. The last run's
+        // record had the address IP voting found.
+        let voted = IpAddr::from(Ipv4Addr::new(203, 0, 113, 7));
+        let restart = config(0, Some(IpAddr::from(Ipv4Addr::UNSPECIFIED)));
+        let signer = secp256k1::SecretKey::from_slice(&restart.node_key).expect("a valid key");
+        let last = enr::build_local_enr(&LocalEnrParams {
+            signer,
+            ip: voted,
+            discovery_port: 9000,
+            p2p_port: restart.p2p_port,
+            subscription_subnets: restart.subscription_subnets.clone(),
+            attestation_committee_count: restart.attestation_committee_count,
+            fork_id: restart.fork_id,
+            custody_group_count: None,
+        })
+        .expect("the last record builds");
+
+        let handle = spawn_discovery(restart, Some(last.clone()))
+            .await
+            .expect("discovery spawns");
+
+        let served = decode_enr(&handle.local_enr);
+        assert_eq!(enr::read_ip(served.pairs()), Some(voted));
+        assert!(served.seq > last.seq, "and peers take it over the last one");
+        assert_eq!(handle.served.record(), Some(served));
+    }
+
+    #[tokio::test]
+    async fn an_address_the_operator_names_is_not_replaced_by_the_last_records() {
+        let named = IpAddr::from(Ipv4Addr::new(198, 51, 100, 9));
+        let restart = config(0, Some(named));
+        let signer = secp256k1::SecretKey::from_slice(&restart.node_key).expect("a valid key");
+        let last = enr::build_local_enr(&LocalEnrParams {
+            signer,
+            ip: IpAddr::from(Ipv4Addr::new(203, 0, 113, 7)),
+            discovery_port: 9000,
+            p2p_port: restart.p2p_port,
+            subscription_subnets: restart.subscription_subnets.clone(),
+            attestation_committee_count: restart.attestation_committee_count,
+            fork_id: restart.fork_id,
+            custody_group_count: None,
+        })
+        .expect("the last record builds");
+
+        let handle = spawn_discovery(restart, Some(last))
+            .await
+            .expect("discovery spawns");
+
+        let served = decode_enr(&handle.local_enr);
+        assert_eq!(enr::read_ip(served.pairs()), Some(named));
+    }
+
+    #[test]
+    fn the_last_address_is_taken_only_within_the_bound_family() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+
+        assert!(resumes_address(
+            ip("203.0.113.7"),
+            ip("0.0.0.0"),
+            ip("0.0.0.0")
+        ));
+        assert!(resumes_address(ip("2001:db8::7"), ip("::"), ip("::")));
+        assert!(
+            !resumes_address(ip("2001:db8::7"), ip("0.0.0.0"), ip("0.0.0.0")),
+            "an IPv4 socket cannot answer at an IPv6 address"
+        );
+        assert!(
+            !resumes_address(ip("203.0.113.7"), ip("198.51.100.9"), ip("0.0.0.0")),
+            "an address the operator named stands"
+        );
     }
 
     /// The IPv4-mapped form of `0.0.0.0` is published as `0.0.0.0`, so it must

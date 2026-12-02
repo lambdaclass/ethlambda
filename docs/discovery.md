@@ -85,6 +85,31 @@ voting later changes our external address, ethrex edits and re-signs that record
 rather than rebuilding one, so the consensus entries survive the bump; only the
 sequence number and `ip` move, which the reported ENR then lags.
 
+The record starts each boot at `seq` = the current time in milliseconds, not at
+a constant. A peer identifies a record by (node id, seq) and takes a replacement
+only at a strictly higher `seq`, and ethrex's WHOAREYOU responder does not even
+send the record when the requester's `enr_seq` already matches. A restart that
+began again from a constant would therefore serve a record at or behind the one
+peers cached from the previous run (which IP voting may have bumped), and they
+would keep the cached copy, stale `eth2`, address and all. The same goes for an
+upgrade that changes which entries the record carries. The clock clears the
+previous run in every ordinary case: that run would have had to edit its record
+more than once per millisecond of uptime to pass it. The node also keeps the
+record it last served (the `local_enr` row of its data directory, written
+whenever the record's `seq` moves) and signs the next one above that record's
+`seq`, so a clock that reads earlier than it did then does not put the new
+record behind.
+
+The kept record is also where a node started without `--discovery.advertise-ip`
+gets its first address from. Such a node does not know its address until IP
+voting finds it, and a first record at the bind address (`0.0.0.0`), being
+newer, would replace the voted record peers held from the previous run with one
+they cannot dial. So the new record starts from the address the last one
+carried. If the address has changed since, voting replaces it as it would at
+runtime. A first start has no record to take one from and starts at the bind
+address, and so does a start under another node key, or one whose discovery
+socket is bound on the other address family.
+
 ## Which peers get dialed
 
 A discovered peer is admitted only if:
@@ -98,7 +123,9 @@ hardcoded dummy and `beacon` passes the digest it derived at startup and moves
 it at each fork-digest boundary, so one admission policy serves both chains. The
 record this node serves is not refreshed at a boundary (ethrex's
 `DiscoveryServer` cannot replace it at runtime), so its `eth2` entry keeps the
-startup digest until a restart; see [beacon_wire.md](./beacon_wire.md#the-fork-digest).
+startup digest until a restart, whose record peers take because it starts at a
+higher `seq` (see [The ENR](#the-enr)); see
+[beacon_wire.md](./beacon_wire.md#the-fork-digest).
 
 A differing `next_fork_version` or `next_fork_epoch` is *not* grounds for
 rejection: the spec permits connecting to a peer that is incompatible with an
@@ -268,24 +295,6 @@ another network's infrastructure is a configuration mistake, and the unbounded
 redial is what keeps a devnet's own bootnode reachable across its restarts.
 Splitting the flag into initial peers, dialed once, and bootnodes, seeded into
 discv5, is the real fix and is left to a follow-up.
-
-### An upgrade's new ENR entries are invisible to peers that stayed up
-
-The record is signed at ethrex's `INITIAL_ENR_SEQ`, a constant. A peer
-identifies a record by (node id, seq) and accepts a replacement only at a
-strictly higher seq, and ethrex's WHOAREYOU responder does not even send the
-record when the requester's `enr_seq` already matches. So when an ethlambda
-release changes which entries it publishes, as adding `tcp` did, a peer holding
-the previous record under the same seq keeps it: the new entries reach only
-peers that meet this node for the first time.
-
-A fixed local floor above `INITIAL_ENR_SEQ` does not close this. ethrex re-signs
-the record at `seq + 1` whenever discv5's IP voting moves the advertised
-address, so a node behind NAT may already be serving a seq above any constant
-the code could pick, which is exactly the case the floor was meant to cover.
-Closing it needs a seq that grows without bound across restarts: a persisted
-counter bumped on every content change, or one derived from the wall clock at
-startup, which is what several beacon clients do.
 
 ### One lean devnet is not separated from another
 

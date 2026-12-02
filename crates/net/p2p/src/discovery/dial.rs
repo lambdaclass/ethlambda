@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use ethrex_p2p::discovery::lookup_interval_function;
 use ethrex_p2p::peer_table::{PeerTable, PeerTableServerProtocol as _};
+use ethrex_rlp::encode::RLPEncode;
 use libp2p::PeerId;
 use libp2p::swarm::dial_opts::DialOpts;
 use tokio::sync::mpsc;
@@ -17,7 +18,7 @@ use tracing::trace;
 use super::admission::{DiscoveredPeer, LeanFilter, rank_candidates};
 use super::{
     DIAL_INTERVAL_AT_TARGET, DIAL_INTERVAL_AT_ZERO_PEERS, DISCOVERY_CANDIDATE_BATCH,
-    DiscoveryHandle,
+    DiscoveryHandle, ServedEnr,
 };
 use crate::swarm_adapter::DialOutcome;
 use crate::{ConnectionDirection, P2PServer, metrics};
@@ -40,6 +41,11 @@ pub(crate) struct DiscoveryState {
     /// ends or its dial fails. Read once, when the connection is established,
     /// for the Beacon API's peer list.
     peer_enrs: HashMap<PeerId, String>,
+    /// The record discovery serves, read live, and the `seq` it had when it
+    /// was last saved to the data directory (`None` before the first save).
+    /// See [`save_served_enr`].
+    served: ServedEnr,
+    saved_enr_seq: Option<u64>,
     /// Our own peer ID, so the loop never dials itself.
     local_peer_id: PeerId,
     /// Connected-peer count above which the loop stops dialing.
@@ -58,6 +64,8 @@ impl DiscoveryState {
             candidates: VecDeque::new(),
             peer_attnets: HashMap::new(),
             peer_enrs: HashMap::new(),
+            served: handle.served,
+            saved_enr_seq: None,
             local_peer_id,
             target_peers: handle.target_peers,
             filter: handle.filter,
@@ -93,6 +101,31 @@ impl DiscoveryState {
 /// dial loop previously re-asked on every 20ms tick and this task is the only
 /// thing asking at all.
 const CONTACT_POLL_IDLE: Duration = Duration::from_millis(250);
+
+/// Save the record discovery serves to the data directory, if it is not the
+/// one last saved.
+///
+/// Called on every dial tick, which runs for as long as discovery does. The
+/// record moves without this actor's doing whenever discv5's IP voting
+/// re-signs it, so there is no event to save it on: a tick reads the served
+/// `seq` and writes only when it has moved, a handful of times in a process's
+/// life. What is saved is what the next start takes its address and its `seq`
+/// floor from ([`enr::carried_over`](super::enr::carried_over)), so a restart
+/// does not put a record at `0.0.0.0` in place of the one peers hold.
+pub(crate) fn save_served_enr(server: &mut P2PServer) {
+    let Some(discovery) = server.discovery.as_mut() else {
+        return;
+    };
+    let served_seq = discovery.served.seq();
+    if served_seq.is_none() || served_seq == discovery.saved_enr_seq {
+        return;
+    }
+    let Some(record) = discovery.served.record() else {
+        return;
+    };
+    server.store.set_local_enr(&record.encode_to_vec());
+    discovery.saved_enr_seq = Some(record.seq);
+}
 
 /// Drop a peer's discovery bookkeeping.
 ///
@@ -525,6 +558,58 @@ mod tests {
 
     fn random_peer() -> PeerId {
         PeerId::from_public_key(&Keypair::generate_ed25519().public())
+    }
+
+    #[tokio::test]
+    async fn the_served_record_is_saved_once_and_again_when_it_moves() {
+        use super::super::enr::{EnrForkId, LocalEnrParams, build_local_enr_after};
+        use ethrex_p2p::types::NodeRecord;
+        use ethrex_rlp::decode::RLPDecode;
+
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        let saved = |server: &P2PServer| {
+            let bytes = server.store.local_enr()?;
+            Some(NodeRecord::decode(&bytes).expect("what was saved decodes"))
+        };
+        let served = |server: &P2PServer| {
+            let discovery = server.discovery.as_ref().expect("discovery runs");
+            discovery.served.record().expect("the served record reads")
+        };
+        assert_eq!(saved(&server), None);
+
+        save_served_enr(&mut server);
+        let first = saved(&server).expect("the startup record is saved");
+        assert_eq!(first, served(&server));
+
+        // discv5's IP voting re-signs the record at a higher `seq` and writes
+        // it where this node reads it: the next tick saves that one over the
+        // first.
+        let voted = build_local_enr_after(
+            &LocalEnrParams {
+                signer: secp256k1::SecretKey::new(&mut rand::rngs::OsRng),
+                ip: std::net::Ipv4Addr::new(203, 0, 113, 7).into(),
+                discovery_port: 9000,
+                p2p_port: 9001,
+                subscription_subnets: HashSet::new(),
+                attestation_committee_count: 1,
+                fork_id: EnrForkId::local(),
+                custody_group_count: None,
+            },
+            Some(first.seq),
+        )
+        .expect("a record builds");
+        assert!(voted.seq > first.seq);
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        discovery.served.replace_for_test(voted.clone());
+
+        save_served_enr(&mut server);
+        assert_eq!(saved(&server), Some(voted));
+
+        // Nothing moved: the tick after that writes nothing, and the saved
+        // record is still the served one.
+        save_served_enr(&mut server);
+        assert_eq!(saved(&server), Some(served(&server)));
     }
 
     #[test]

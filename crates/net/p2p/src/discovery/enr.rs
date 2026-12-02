@@ -22,6 +22,7 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+use ethlambda_types::time::unix_now_ms;
 use ethrex_p2p::types::{INITIAL_ENR_SEQ, Node, NodeRecord, NodeRecordPairs};
 use ethrex_p2p::utils::{node_id, public_key_from_signing_key};
 use libssz::SszEncode;
@@ -233,10 +234,85 @@ pub(crate) fn dialable_port(port: u16) -> Option<u16> {
     Some(port).filter(|port| *port != 0)
 }
 
-/// Build and sign this node's ENR.
+/// Build and sign this node's ENR with no earlier record of its own to
+/// follow, as on a first start. For tests, which build peers' records this
+/// way; discovery itself goes through [`build_local_enr_after`].
+#[cfg(test)]
 pub(crate) fn build_local_enr(params: &LocalEnrParams) -> Result<NodeRecord, DiscoveryError> {
-    NodeRecord::from_pairs(INITIAL_ENR_SEQ, &params.signer, params.local_pairs())
+    build_local_enr_after(params, None)
+}
+
+/// Build and sign this node's ENR, at [`starting_seq`]. `previous_seq` is the
+/// `seq` of the record this node last served, when it kept one.
+pub(crate) fn build_local_enr_after(
+    params: &LocalEnrParams,
+    previous_seq: Option<u64>,
+) -> Result<NodeRecord, DiscoveryError> {
+    let seq = starting_seq(previous_seq);
+    NodeRecord::from_pairs(seq, &params.signer, params.local_pairs())
         .map_err(DiscoveryError::BuildEnr)
+}
+
+/// The `seq` this node's record starts at: the current time in milliseconds,
+/// or one past `previous_seq`, the `seq` of the record it last served, where
+/// the clock has not got that far.
+///
+/// A peer fetches a record again only once its `seq` grows. Starting every boot
+/// from [`INITIAL_ENR_SEQ`] would serve a record at or behind the copy peers
+/// cached from the previous run, and they would keep that one. That is what
+/// makes a restart publish what the running node cannot: the served `eth2`
+/// entry keeps its startup fork digest across a boundary
+/// ([`update_served_enr`](super::update_served_enr)), and only a restart whose
+/// record peers take replaces it. An upgrade that changes which entries the
+/// record carries depends on it the same way.
+///
+/// The clock alone clears the previous run in every ordinary case: the only
+/// edits to a running record are discv5 IP voting's, one `seq` each, so that
+/// run would have had to edit its record more than once per millisecond of
+/// uptime to pass it. `previous_seq` is for the other case, a clock that reads
+/// earlier than it did while the previous run was serving. It is known when
+/// the node kept its last record ([`carried_over`]); a first start, or one
+/// under a new key, has the clock alone. geth does the same with the counter
+/// it stores, falling back to the clock for a node it has none for.
+fn starting_seq(previous_seq: Option<u64>) -> u64 {
+    let above_previous = previous_seq.map_or(INITIAL_ENR_SEQ, |seq| seq.saturating_add(1));
+    unix_now_ms().max(above_previous)
+}
+
+/// What a start takes over from the record this node last served.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CarriedOver {
+    /// The address that record advertised, if it names a host.
+    pub(crate) ip: Option<IpAddr>,
+    /// That record's `seq`, which the new record starts above.
+    pub(crate) seq: Option<u64>,
+}
+
+/// What this start may take over from `previous`, the record the last run
+/// served: nothing, unless the record is this node's own, signed by the key
+/// `signer` holds.
+///
+/// The record comes out of the node's own data directory, but a directory can
+/// be given another node key, and the record in it then describes another
+/// identity: its address is not this node's to advertise, and its `seq` counts
+/// another node's records.
+pub(crate) fn carried_over(previous: &NodeRecord, signer: &SecretKey) -> CarriedOver {
+    let key = signer.public_key(secp256k1::SECP256K1).serialize();
+    if !record_is_keyed_by(previous, &key) || !previous.verify_signature() {
+        return CarriedOver::default();
+    }
+    CarriedOver {
+        ip: read_ip(previous.pairs()).filter(|ip| !ip.to_canonical().is_unspecified()),
+        seq: Some(previous.seq),
+    }
+}
+
+/// Whether `record` belongs to the node whose compressed public key is `key`.
+fn record_is_keyed_by(record: &NodeRecord, key: &[u8; 33]) -> bool {
+    record
+        .pairs()
+        .secp256k1
+        .is_some_and(|entry| entry.as_bytes() == key)
 }
 
 /// The address a record advertises, preferring IPv4 when it carries both.
@@ -296,17 +372,97 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn build() -> NodeRecord {
-        build_local_enr(&LocalEnrParams {
-            signer: secp256k1::SecretKey::new(&mut rand::rngs::OsRng),
-            ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        build_local_enr(&params_of(signer, Ipv4Addr::LOCALHOST)).expect("ENR builds")
+    }
+
+    /// What `signer`'s node publishes when it advertises `ip`.
+    fn params_of(signer: SecretKey, ip: Ipv4Addr) -> LocalEnrParams {
+        LocalEnrParams {
+            signer,
+            ip: IpAddr::from(ip),
             discovery_port: 9010,
             p2p_port: 9001,
             subscription_subnets: HashSet::from([1u64, 4]),
             attestation_committee_count: 8,
             fork_id: EnrForkId::local(),
             custody_group_count: None,
-        })
-        .expect("ENR builds")
+        }
+    }
+
+    /// An address discv5's IP voting could have settled on.
+    const VOTED: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+
+    #[test]
+    fn a_start_takes_over_the_address_and_seq_of_this_nodes_last_record() {
+        // The record the last run was serving when it stopped, after IP voting
+        // had found the address. A start that began again at `0.0.0.0` would,
+        // being newer, take that address away from every peer that held it.
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let last = build_local_enr(&params_of(signer, VOTED)).expect("ENR builds");
+
+        let carried = carried_over(&last, &signer);
+
+        assert_eq!(carried.ip, Some(IpAddr::from(VOTED)));
+        assert_eq!(carried.seq, Some(last.seq));
+    }
+
+    #[test]
+    fn a_last_record_that_never_found_its_address_carries_only_its_seq() {
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let last = build_local_enr(&params_of(signer, Ipv4Addr::UNSPECIFIED)).expect("builds");
+
+        let carried = carried_over(&last, &signer);
+
+        assert_eq!(carried.ip, None);
+        assert_eq!(carried.seq, Some(last.seq));
+    }
+
+    #[test]
+    fn a_record_under_another_key_carries_nothing_over() {
+        // A data directory given a new node key still holds the old
+        // identity's record. Its address and its `seq` are not this node's.
+        let previous_key = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let last = build_local_enr(&params_of(previous_key, VOTED)).expect("ENR builds");
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+
+        assert_eq!(carried_over(&last, &signer), CarriedOver::default());
+    }
+
+    #[test]
+    fn a_record_starts_above_the_last_one_whatever_the_clock_says() {
+        // The last run served under a clock a day ahead of this one. The
+        // clock alone would put the new record behind it, and peers would keep
+        // the old one.
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let ahead_of_the_clock = unix_now_ms() + 24 * 60 * 60 * 1_000;
+
+        let record =
+            build_local_enr_after(&params_of(signer, VOTED), Some(ahead_of_the_clock)).unwrap();
+
+        assert_eq!(record.seq, ahead_of_the_clock + 1);
+        assert!(record.verify_signature());
+    }
+
+    /// A restart must not serve a `seq` at or below what the previous run
+    /// reached: peers would keep their cached copy, stale `eth2` included. A
+    /// record that started at a fixed `seq` went back there on every boot.
+    #[test]
+    fn the_record_starts_at_the_clock_not_at_a_fixed_seq() {
+        let before = unix_now_ms();
+        let first = build();
+        let second = build();
+
+        // At least the clock when it was built, which a run's edits, one `seq`
+        // each, do not reach: that is what puts the next start's record ahead.
+        assert!(
+            first.seq >= before,
+            "seq {} is behind the clock, {before}",
+            first.seq
+        );
+        // And a later start is not behind an earlier one.
+        assert!(second.seq >= first.seq);
+        assert!(first.verify_signature());
     }
 
     #[test]
