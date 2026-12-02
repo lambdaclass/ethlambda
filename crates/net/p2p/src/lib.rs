@@ -530,14 +530,22 @@ pub(crate) enum PendingRequestKind {
     /// asked for the slots a `BeaconBlocksByRange` answer just delivered.
     ///
     /// Like [`Self::ColumnRange`] it carries no per-root bookkeeping: a short
-    /// or empty answer is not a failure to retry, since the chain actor asks
-    /// again by root for every parent still missing its envelope.
+    /// or empty answer is not a failure to retry. An answer that stops short
+    /// of `end_slot` is followed by another of these for the slots after its
+    /// last envelope, and the chain actor asks by root for every parent
+    /// still missing its envelope after that.
     EnvelopeRange {
         start_slot: u64,
         end_slot: u64,
         /// The range session that asked, whose gate the answer (or its
-        /// failure) releases; see [`RangeSyncState::id`].
+        /// failure) releases; see [`RangeSyncState::id`]. `None` when no
+        /// session waits on the answer: there was none, or it ran out of
+        /// range with this request still out
+        /// (`release_envelope_requests_of`).
         session: Option<u64>,
+        /// Until when a short answer is still followed by a request for the
+        /// rest of the span; see `ENVELOPE_FOLLOW_UP_WINDOW`.
+        follow_ups_until: Instant,
     },
 }
 
@@ -2166,7 +2174,11 @@ pub(crate) trait P2PProtocol: Send + Sync {
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_envelope_fetch(&self, block_root: H256) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
-    fn resume_range_after_envelopes(&self, session: u64) -> Result<(), ActorError>;
+    fn resume_range_after_envelopes(
+        &self,
+        session: Option<u64>,
+        rest: Option<req_resp::UnansweredEnvelopes>,
+    ) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_peer_redial(&self, peer_id: PeerId) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
@@ -2227,17 +2239,19 @@ impl P2PServer {
         }
     }
 
-    /// A range answer's envelopes are checked and forwarded. The check runs
-    /// on its own task, so the session that asked for them may have ended
-    /// meanwhile (`end_range_session`), and a later one may be waiting on
-    /// envelopes of its own, which this must not release.
+    /// A range answer's envelopes are checked and forwarded: ask for the
+    /// slots the answer stopped short of, or let range sync go on. The check
+    /// runs on its own task, so the session that asked for them may have
+    /// ended meanwhile (`end_range_session`), and a later one may be waiting
+    /// on envelopes of its own, which this must neither release nor ask on
+    /// behalf of.
     #[send_handler]
     async fn handle_resume_range_after_envelopes(
         &mut self,
         msg: p2p_protocol::ResumeRangeAfterEnvelopes,
         ctx: &Context<Self>,
     ) {
-        req_resp::handlers::release_envelope_gate(self, ctx, Some(msg.session)).await;
+        req_resp::resume_range_after_envelopes(self, ctx, msg.session, msg.rest).await;
     }
 
     #[send_handler]

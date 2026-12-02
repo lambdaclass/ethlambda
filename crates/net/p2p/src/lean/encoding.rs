@@ -111,6 +111,7 @@ where
         // for: `blocks_by_range` is refused above it, and `blocks_by_root`
         // cannot name more roots than the request list holds.
         max_chunks: protocols::MAX_REQUEST_BLOCKS as usize,
+        max_bytes: None,
     };
     let blocks = read_chunked_response(io, protocol_label, limits, |_, payload| {
         SignedBlock::from_ssz_bytes(payload)

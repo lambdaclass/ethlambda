@@ -1,11 +1,12 @@
 //! RocksDB storage backend.
 
 use crate::api::{
-    ALL_TABLES, Error, PrefixResult, StorageBackend, StorageReadView, StorageWriteBatch, Table,
+    ALL_TABLES, Entry, Error, PrefixResult, StorageBackend, StorageReadView, StorageWriteBatch,
+    Table,
 };
 use rocksdb::{
     BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, DBWithThreadMode,
-    MultiThreaded, Options, WriteBatch, WriteOptions,
+    Direction, IteratorMode, MultiThreaded, Options, WriteBatch, WriteOptions,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -197,6 +198,19 @@ impl StorageReadView for RocksDBReadView {
             });
 
         Ok(Box::new(iter))
+    }
+
+    fn first_at_or_after(&self, table: Table, key: &[u8]) -> Result<Option<Entry>, Error> {
+        let cf = self
+            .db
+            .cf_handle(cf_name(table))
+            .ok_or_else(|| format!("Column family {} not found", cf_name(table)))?;
+
+        // No column family has a prefix extractor, so this seek is in total
+        // key order.
+        let mode = IteratorMode::From(key, Direction::Forward);
+        let first = self.db.iterator_cf(&cf, mode).next().transpose()?;
+        Ok(first)
     }
 }
 
