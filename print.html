@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-81ffe86c.js";
+            window.path_to_searchindex_js = "searchindex-1a5d4528.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -3126,39 +3126,68 @@ the digest of the wall-clock slot.</p>
 and a topic is stored under its name. Accepting every subscription would let
 one connected peer grow that record without limit, with ever more topics or
 with names megabytes long, so the node runs a subscription filter
-(<code>p2p/src/subscription_filter.rs</code>) with two bounds:</p>
-<ul>
-<li><strong>An allowlist.</strong> A subscription is kept only for a topic this node could
-subscribe or publish to: the global kinds, and every data column,
-attestation and sync committee subnet, under every fork digest the chain’s
-schedule produces (fork and blob-parameter boundaries alike; gloas’s four
-kinds under gloas digests only). It is built once at startup from the whole
-schedule, so the next digest’s topics are listed before peers join them.
-Every subnet is listed, not only the ones this node joins, because fanout
-and flood publishing pick their peers from this record: publishing a column
-or an attestation on a subnet this node has not joined needs to know who is
-on it. A subscription to anything else (light client updates, another
-chain’s digest, a made-up name) is dropped and costs the peer nothing.</li>
-<li><strong>A count limit.</strong> One RPC may carry twice as many entries as the allowlist
-holds, counted before the allowlist drops any, and never fewer than 500, the
-largest per-RPC cap the other clients enforce.</li>
-</ul>
+(<code>p2p/src/subscription_filter.rs</code>): an allowlist.</p>
+<p>A subscription is kept only for a topic this node could subscribe or publish
+to: the global kinds, and every data column, attestation and sync committee
+subnet, under every digest still held at the first epoch of the digest the
+node starts on, and every later digest of the chain’s schedule (fork and
+blob-parameter boundaries alike; gloas’s four kinds under gloas digests only).
+Those are every digest the node can hold for the rest of the process: an
+earlier digest is still held for a couple of epochs after its successor’s
+boundary (always the previous one, and older ones too on a devnet forking at
+consecutive epochs), and the schedule only moves forward. That holds while the
+clock does. A clock stepped back to before those digests has the rollover join
+one that is not listed, and the same filter gates this node’s own joins, so the
+rollover lists the digest first (<code>Allowlist::list</code>, on a handle the <code>P2PServer</code>
+keeps to the list gossipsub filters by) and logs a warning. Unlisted, gossipsub
+would refuse those joins while the rollover recorded them as held and left the
+topics the node was on, and the node would hear and publish nothing until a
+restart. A digest listed that late starts with no peer recorded on it: the
+subscriptions peers sent while it was unlisted were dropped and are not sent
+again, so its meshes fill as peers connect or subscribe again. The range is
+taken from the start digest’s first epoch, not the epoch the node starts at, so
+the previous digest stays listed however long ago the chain left it.
+The list is built at startup, so the next digest’s topics are listed
+before peers join them, and grows only by a digest the node itself joins. Every subnet is listed, not only the ones this node
+joins, because fanout and flood publishing pick their peers from this record:
+publishing a column or an attestation on a subnet this node has not joined
+needs to know who is on it. A subscription to anything else (light client
+updates, a digest the chain left before the node started, another chain’s
+digest, a made-up name) is dropped and costs the peer nothing.</p>
 <p>The allowlist is also the bound on what one peer holds: at most every listed
-topic, about ten digests’ worth on mainnet’s schedule. No lower per-peer limit
-is set, because none is safe. A subscription refused for a count is never sent
+topic, two digests’ worth on mainnet today. No count limit is set beside it,
+per peer or per RPC, because neither is worth its cost:</p>
+<ul>
+<li><strong>Per peer</strong>, none is safe. A subscription refused for a count is never sent
 again, and how many digests a peer holds at once depends on its own client’s
-join and leave timing, with each join counted before the leaves that follow it
-in later RPCs. A limit sized from this node’s own window (four digests, on a
-schedule with a boundary at every epoch) would leave a peer that joins a fifth
-out of that digest’s meshes and fanout until it reconnected.</p>
-<p>A hello over the per-RPC limit is ignored whole, listed topics included, and a
-hello is never sent again, so that limit is sized from the most an honest peer
-can send rather than from what is typical. The same filter gates this node’s
-own <code>subscribe</code>, which is why the allowlist is built from what the topic code
-produces (<code>topics::every_topic</code>) rather than listed beside it. Lean runs the
-same filter over its three kinds and every attestation subnet a validator can
-publish on: below the committee count and below <code>VALIDATOR_REGISTRY_LIMIT</code>,
-since no validator id reaches it, plus the subnets the node was told to join.</p>
+join and leave timing, with each join counted before the leaves that follow
+it in later RPCs. A limit sized from this node’s own window would leave a
+peer that holds one digest more out of that digest’s meshes and fanout until
+it reconnected.</li>
+<li><strong>Per RPC</strong>, gossipsub’s <code>MaxCountSubscriptionFilter</code> refuses an RPC over
+the limit whole, with an error it logs at <code>ERROR</code>, naming the peer, and no
+score penalty or disconnect, so any connected peer could write error lines
+at will. What it saves is the length of one stall, not the work. Before the
+allowlist sees an RPC’s subscriptions, gossipsub copies every topic name in
+it into a map, on the swarm task: about 0.15 µs an entry, so some 0.2 s for
+an RPC filled to <code>max_control_message_size</code> (12 MB here) with a million
+short names (measured on a copy of that pass, not in a running node). A
+limit would refuse that RPC after one length check, but the same names split
+over RPCs under the limit cost the same in total, so what a peer can make
+the swarm task spend is bounded by the bytes it sends either way. A lower
+<code>max_control_message_size</code> is what would shorten the stall; it is set to the
+frame bound, since an honest hello around a boundary and a large IHAVE both
+pass gossipsub’s 16 KiB default (<code>gossipsub_config</code>). A filter of our own
+that drops an over-limit RPC quietly is not possible, since the method it
+would override takes gossipsub’s <code>Subscription</code>, which the crate does not
+export.</li>
+</ul>
+<p>The same filter gates this node’s own <code>subscribe</code>, which is why the allowlist
+is built from what the topic code produces (<code>topics::every_topic</code>) rather than
+listed beside it. Lean runs the same filter over its three kinds and every
+attestation subnet a validator can publish on: below the committee count and
+below <code>VALIDATOR_REGISTRY_LIMIT</code>, since no validator id reaches it, plus the
+subnets the node was told to join.</p>
 <h3 id="peer-scoring"><a class="header" href="#peer-scoring">Peer scoring</a></h3>
 <p>Gossipsub peer scoring is on for this wire only
 (<code>crate::beacon::scoring</code>). The parameters are lighthouse’s
