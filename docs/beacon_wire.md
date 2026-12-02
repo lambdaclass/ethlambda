@@ -832,7 +832,11 @@ layer's ten seconds for the whole exchange. The answer stops once
 `ENVELOPES_BY_RANGE_BYTE_BUDGET` (16 MiB of SSZ, before compression) has gone
 out. It always carries the first envelope the window has, as the specification
 requires, and overshoots the budget by less than one envelope, so one answer
-sends under 26 MiB. What it sends is a prefix of the window, in slot order.
+sends under 26 MiB. What it sends is in slot order, and a prefix of the window
+except where a row was deleted after the answer was planned (a payload the
+execution client found invalid, `Store::remove_verified_payload`) or is too
+large for one chunk: such a row is passed over and the answer goes on past it,
+leaving a gap.
 
 Nor is the answer ever in memory whole. The handler only plans it
 (`Store::canonical_execution_payload_envelopes`: the canonical blocks of the
@@ -879,7 +883,10 @@ Reading an answer is bounded the same way. A peer may send
 whatever was asked, and the reader holds every decoded envelope until the
 stream ends. So it stops reading once `ENVELOPE_RESPONSE_BYTE_BUDGET` (the same
 16 MiB) of envelopes has come in, keeping the one that crosses the budget, and
-returns what it read: under 26 MiB an answer. An answer cut there reads as a
+returns what it read: under 26 MiB of SSZ an answer. That bounds bytes, not
+memory: decoded, an empty transaction is a 24-byte `Vec` where its SSZ is a
+4-byte offset, so envelopes packed with them hold about six times what was
+counted. An answer cut there reads as a
 short one, and a by-range requester asks again for the slots after its last
 envelope, as it does when the server stopped at its own budget.
 

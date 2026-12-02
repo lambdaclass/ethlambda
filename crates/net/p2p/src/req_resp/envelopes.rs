@@ -58,8 +58,13 @@ pub(crate) const ENVELOPES_BY_ROOT_BYTE_BUDGET: usize = ENVELOPES_BY_RANGE_BYTE_
 /// is over a gigabyte decoded and held until the stream ends, whatever the
 /// request asked for. The reader stops at the same 16 MiB the servers do, by
 /// the same rule: the envelope that crosses the budget is kept, so the first
-/// always is and one answer holds under 26 MiB. An answer from a node with
+/// always is and one answer is under 26 MiB of SSZ. An answer from a node with
 /// this serving budget is therefore read whole.
+///
+/// The budget counts SSZ bytes, and the answer is held decoded, which can be
+/// several times larger: an empty transaction is a 4-byte offset in SSZ and a
+/// 24-byte `Vec` decoded, so envelopes packed with them hold about six times
+/// what was counted.
 ///
 /// A longer answer is cut, not refused, and reads as a short one. By range,
 /// the requester asks again for the slots after the last envelope it read

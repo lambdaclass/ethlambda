@@ -1293,9 +1293,13 @@ pub struct StoredEnvelope {
 /// send, and holds one envelope at a time rather than the window.
 ///
 /// The rows are read after the view that planned them is gone. That is sound
-/// because an envelope row is written once under its block's `slot || root`
-/// and never rewritten: the plan fixes the chain, and a row read later is the
-/// one the plan saw. A row that has gone since is skipped.
+/// because the plan fixes the chain, and a row is judged only by its payload's
+/// `block_hash`, which a later write cannot change: a block's `slot || root`
+/// row only ever holds an envelope checked against that block's bid, which
+/// names the hash. A row may be written again (an envelope delivered again is
+/// recorded again), with the same payload. A row deleted since (a payload the
+/// execution client found invalid, [`Store::remove_verified_payload`]) is
+/// skipped, which leaves a gap in the answer.
 ///
 /// Reading never panics, unlike the plan: an answer is read on the stream's
 /// own task, where a panic takes the swarm down. A row that fails to read or
