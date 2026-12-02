@@ -1203,6 +1203,10 @@ pub struct BuiltSwarm {
     /// Every dial target per bootnode; see [`dial_addrs`]. Empty entries are never
     /// inserted; see [`bootnode_dial_addrs`].
     pub(crate) bootnode_addrs: HashMap<PeerId, Vec<Multiaddr>>,
+    /// A handle on the list the swarm's gossipsub filters subscriptions by,
+    /// which the fork rollover adds a digest to before joining one that is
+    /// not on it.
+    pub(crate) subscription_allowlist: subscription_filter::Allowlist,
 }
 
 /// Why [`build_swarm`] could not produce a usable swarm.
@@ -1391,7 +1395,7 @@ fn build_swarm_with_filter(
     let mut gossipsub = Gossipsub::new_with_subscription_filter(
         MessageAuthenticity::Anonymous,
         gossipsub_config(seen_ttl, validate_messages),
-        subscription_filter,
+        subscription_filter.clone(),
     )
     .expect("failed to initiate behaviour");
     // Beacon only: the parameters are sized from the beacon chain's topics
@@ -1623,6 +1627,7 @@ fn build_swarm_with_filter(
         swarm,
         wire,
         bootnode_addrs,
+        subscription_allowlist: subscription_filter,
     })
 }
 
@@ -1709,6 +1714,7 @@ impl P2P {
             store,
             blockchain: None,
             wire: built.wire,
+            subscription_allowlist: built.subscription_allowlist,
             connected_peers: HashMap::new(),
             peer_table: peer_table.clone(),
             peer_custody: HashMap::new(),
@@ -1867,6 +1873,12 @@ pub struct P2PServer {
     pub(crate) blockchain: Option<P2PToBlockChainRef>,
 
     pub(crate) wire: Wire,
+
+    /// A handle on the list the swarm's gossipsub filters subscriptions by.
+    /// The fork rollover lists a digest here before it joins one that is not
+    /// listed, which only a clock stepped back makes it do; see
+    /// [`subscription_filter::Allowlist`].
+    pub(crate) subscription_allowlist: subscription_filter::Allowlist,
 
     /// Every peer holding at least one established connection, and which side
     /// opened the first one.
@@ -4322,6 +4334,7 @@ pub(crate) mod test_support {
             store,
             blockchain: None,
             wire: built.wire,
+            subscription_allowlist: built.subscription_allowlist,
             connected_peers: HashMap::new(),
             peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),

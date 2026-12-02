@@ -385,14 +385,19 @@ Those are every digest the node can hold for the rest of the process: an
 earlier digest is still held for a couple of epochs after its successor's
 boundary (always the previous one, and older ones too on a devnet forking at
 consecutive epochs), and the schedule only moves forward. That holds while the
-clock does: a clock stepped back to before those digests would have the
-rollover join one that is not listed, which gossipsub refuses (the swarm
-adapter logs each refused topic at `ERROR`), and the node hears nothing on it
-until a restart. The range is taken from the start digest's first epoch, not
-the epoch the node starts at, so the previous digest stays listed however long
-ago the chain left it.
-The list is built once at startup, so the next digest's topics are listed
-before peers join them. Every subnet is listed, not only the ones this node
+clock does. A clock stepped back to before those digests has the rollover join
+one that is not listed, and the same filter gates this node's own joins, so the
+rollover lists the digest first (`Allowlist::list`, on a handle the `P2PServer`
+keeps to the list gossipsub filters by) and logs a warning. Unlisted, gossipsub
+would refuse those joins while the rollover recorded them as held and left the
+topics the node was on, and the node would hear and publish nothing until a
+restart. A digest listed that late starts with no peer recorded on it: the
+subscriptions peers sent while it was unlisted were dropped and are not sent
+again, so its meshes fill as peers connect or subscribe again. The range is
+taken from the start digest's first epoch, not the epoch the node starts at, so
+the previous digest stays listed however long ago the chain left it.
+The list is built at startup, so the next digest's topics are listed
+before peers join them, and grows only by a digest the node itself joins. Every subnet is listed, not only the ones this node
 joins, because fanout and flood publishing pick their peers from this record:
 publishing a column or an attestation on a subnet this node has not joined
 needs to know who is on it. A subscription to anything else (light client

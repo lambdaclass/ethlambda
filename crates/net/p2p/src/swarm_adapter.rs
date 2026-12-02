@@ -656,7 +656,9 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                 Ok(_) => {}
                 // The subscription filter gates this node's own joins too. A
                 // topic it refuses is one the node goes without, and nothing
-                // retries the join.
+                // retries the join. The fork rollover lists a digest before
+                // joining it, so this is a topic kind missing from
+                // `beacon::topics::every_topic`.
                 Err(SubscriptionError::NotAllowed) => error!(
                     %topic,
                     "Swarm adapter: subscribe refused, the topic is not on the subscription \

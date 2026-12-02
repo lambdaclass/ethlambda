@@ -45,6 +45,7 @@
 //!   `max_control_message_size`, which is sized in `gossipsub_config`.
 
 use std::collections::HashSet;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use ethlambda_types::state::VALIDATOR_REGISTRY_LIMIT;
 use libp2p::gossipsub::{IdentTopic, TopicHash, TopicSubscriptionFilter};
@@ -58,13 +59,23 @@ use crate::{LeanWireConfig, WireConfig};
 
 /// The topics a peer may be recorded as subscribed to, and the subscription
 /// filter both wires run.
+///
+/// A handle on one shared list: gossipsub owns a clone as its filter, and the
+/// `P2PServer` keeps another, so the node can list a digest before it joins
+/// one that is not listed ([`Self::list`]). The list is built for a clock that
+/// only moves forward, and the same filter gates this node's own joins, so
+/// without that a clock stepped back past the listed digests would have the
+/// rollover join topics gossipsub refuses, while recording them as held and
+/// leaving the ones it was on: a node that hears and publishes nothing until
+/// it is restarted.
+#[derive(Clone)]
 pub(crate) struct Allowlist {
-    topics: HashSet<TopicHash>,
+    topics: Arc<RwLock<HashSet<TopicHash>>>,
 }
 
 impl TopicSubscriptionFilter for Allowlist {
     fn can_subscribe(&mut self, topic_hash: &TopicHash) -> bool {
-        self.topics.contains(topic_hash)
+        self.read().contains(topic_hash)
     }
 }
 
@@ -87,10 +98,10 @@ impl Allowlist {
     /// is always the previous digest, and on a schedule with boundaries closer
     /// together than the lag (a devnet forking at consecutive epochs) older
     /// ones too. From there the schedule only moves forward, as long as the
-    /// clock does: a clock that stepped back to before those digests would
-    /// have the rollover (`beacon::transition`) join one that is not listed,
-    /// which gossipsub refuses, leaving the node deaf on it until a restart
-    /// (the swarm adapter logs each refused topic at `ERROR`). A digest the
+    /// clock does. A clock that stepped back to before those digests has the
+    /// rollover (`beacon::transition`) join one that is not listed, so it
+    /// lists the digest first ([`Self::list`]); gossipsub would refuse the
+    /// join otherwise. A digest the
     /// chain left before that is one this node never subscribes or publishes
     /// under, so a peer's subscriptions to it are of no use here and are
     /// dropped. The range is taken from the start digest's first epoch, not
@@ -158,12 +169,39 @@ impl Allowlist {
     /// An allowlist of exactly `topics`.
     pub(crate) fn of(topics: impl IntoIterator<Item = IdentTopic>) -> Self {
         let topics = topics.into_iter().map(|topic| topic.hash()).collect();
-        Self { topics }
+        Self {
+            topics: Arc::new(RwLock::new(topics)),
+        }
+    }
+
+    /// Add `topics` to the list, for every handle on it. Returns how many
+    /// were not listed already.
+    ///
+    /// For the topics this node is about to join, called before the join is
+    /// sent to the swarm: the list is what bounds a peer's stored
+    /// subscriptions, so it grows only by what the node itself holds, which
+    /// the fork schedule bounds. A topic listed late starts with no peer
+    /// recorded on it. Subscriptions peers sent while it was unlisted were
+    /// dropped, and gossipsub sends a subscription once, so its mesh fills as
+    /// peers connect or subscribe again.
+    pub(crate) fn list(&self, topics: impl IntoIterator<Item = IdentTopic>) -> usize {
+        let mut listed = self.topics.write().unwrap_or_else(PoisonError::into_inner);
+        topics
+            .into_iter()
+            .filter(|topic| listed.insert(topic.hash()))
+            .count()
+    }
+
+    /// Every critical section is one set call, so a poisoned lock holds a set
+    /// that is still whole and is read, not propagated: the filter runs on
+    /// the swarm task.
+    fn read(&self) -> RwLockReadGuard<'_, HashSet<TopicHash>> {
+        self.topics.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
-    fn contains(&self, topic: &str) -> bool {
-        self.topics.contains(&TopicHash::from_raw(topic))
+    pub(crate) fn contains(&self, topic: &str) -> bool {
+        self.read().contains(&TopicHash::from_raw(topic))
     }
 }
 
@@ -455,7 +493,7 @@ mod tests {
         }
         assert!(!allowlist.contains(attestation_subnet_topic(4).hash().as_str()));
         assert!(!allowlist.contains("/leanconsensus/12345678/something_else/ssz_snappy"));
-        assert_eq!(allowlist.topics.len(), 6);
+        assert_eq!(allowlist.read().len(), 6);
     }
 
     /// An aggregation subnet named past the committee count is still one this
@@ -475,7 +513,7 @@ mod tests {
         let allowlist = Allowlist::lean(&lean_wire(u64::MAX, &[]));
         let registry = VALIDATOR_REGISTRY_LIMIT as u64;
 
-        assert_eq!(allowlist.topics.len(), 2 + VALIDATOR_REGISTRY_LIMIT);
+        assert_eq!(allowlist.read().len(), 2 + VALIDATOR_REGISTRY_LIMIT);
         assert!(allowlist.contains(attestation_subnet_topic(registry - 1).hash().as_str()));
         assert!(!allowlist.contains(attestation_subnet_topic(registry).hash().as_str()));
     }
@@ -487,5 +525,37 @@ mod tests {
         let past_registry = VALIDATOR_REGISTRY_LIMIT as u64 + 5;
         let allowlist = Allowlist::lean(&lean_wire(u64::MAX, &[past_registry]));
         assert!(allowlist.contains(attestation_subnet_topic(past_registry).hash().as_str()));
+    }
+    /// The list is shared with the filter gossipsub owns: a topic listed
+    /// through one handle is one the behaviour holding another will join. A
+    /// join of an unlisted topic is refused, which is what the fork rollover
+    /// lists a digest to avoid.
+    #[test]
+    fn a_topic_listed_later_can_be_joined_by_the_behaviour_holding_the_filter() {
+        use libp2p::gossipsub::{
+            Behaviour, IdentityTransform, MessageAuthenticity, SubscriptionError,
+        };
+
+        let listed_at_start = IdentTopic::new("/eth2/aaaaaaaa/beacon_block/ssz_snappy");
+        let listed_later = IdentTopic::new("/eth2/bbbbbbbb/beacon_block/ssz_snappy");
+        let allowlist = Allowlist::of([listed_at_start.clone()]);
+        let mut gossipsub: Behaviour<IdentityTransform, Allowlist> =
+            Behaviour::new_with_subscription_filter(
+                MessageAuthenticity::Anonymous,
+                crate::gossipsub_config(std::time::Duration::from_secs(60), false),
+                allowlist.clone(),
+            )
+            .expect("the node's own gossipsub configuration");
+
+        assert!(matches!(gossipsub.subscribe(&listed_at_start), Ok(true)));
+        assert!(matches!(
+            gossipsub.subscribe(&listed_later),
+            Err(SubscriptionError::NotAllowed)
+        ));
+
+        assert_eq!(allowlist.list([listed_later.clone()]), 1);
+        assert!(matches!(gossipsub.subscribe(&listed_later), Ok(true)));
+        // Listing what is listed already adds nothing.
+        assert_eq!(allowlist.list([listed_later, listed_at_start]), 0);
     }
 }
