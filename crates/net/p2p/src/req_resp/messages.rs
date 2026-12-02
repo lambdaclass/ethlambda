@@ -6,6 +6,7 @@ use ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope;
 use ethlambda_types::beacon::primitives::Root;
 use libssz_types::SszList;
 
+use super::envelopes::{EnvelopesByRange, EnvelopesByRoot};
 use crate::beacon::messages::{
     BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest,
     ExecutionPayloadEnvelopesByRangeRequest, Goodbye, Ping,
@@ -204,6 +205,20 @@ impl std::fmt::Display for Response {
                 "Success(ExecutionPayloadEnvelopes count={})",
                 envelopes.len()
             ),
+            Self::Success {
+                payload: ResponsePayload::ExecutionPayloadEnvelopesByRange(answer),
+            } => write!(
+                f,
+                "Success(ExecutionPayloadEnvelopesByRange remaining={})",
+                answer.remaining()
+            ),
+            Self::Success {
+                payload: ResponsePayload::ExecutionPayloadEnvelopesByRoot(answer),
+            } => write!(
+                f,
+                "Success(ExecutionPayloadEnvelopesByRoot remaining={})",
+                answer.remaining()
+            ),
             Self::Error { code, message } => {
                 let message = String::from_utf8_lossy(message);
                 write!(f, "Error({code:?}: {message})")
@@ -290,8 +305,22 @@ pub enum ResponsePayload {
     /// protocols: which one produced the answer is known from the outbound
     /// request id, and the chunk framing is the same either way.
     DataColumnSidecars(Vec<DataColumnSidecar>),
-    /// The envelopes answering either gloas envelope protocol.
+    /// The envelopes answering either gloas envelope protocol, as a peer's
+    /// answer reads off the wire. This node's own answers are the two
+    /// variants below, which never hold the envelopes at once.
     ExecutionPayloadEnvelopes(Vec<SignedExecutionPayloadEnvelope>),
+    /// This node's own answer to `ExecutionPayloadEnvelopesByRange`, still in
+    /// the store: the codec reads each envelope as it writes it, and stops at
+    /// the answer's byte budget.
+    ///
+    /// Write-only. Reading a peer's answer off the wire yields
+    /// [`Self::ExecutionPayloadEnvelopes`], so this never arrives as a
+    /// response.
+    ExecutionPayloadEnvelopesByRange(EnvelopesByRange),
+    /// This node's own answer to `ExecutionPayloadEnvelopesByRoot`, still in
+    /// the store and write-only, like
+    /// [`Self::ExecutionPayloadEnvelopesByRange`].
+    ExecutionPayloadEnvelopesByRoot(EnvelopesByRoot),
 }
 
 /// Error message type for non-success responses.
