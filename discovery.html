@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9dc03558.js";
+            window.path_to_searchindex_js = "searchindex-86b875b4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -223,10 +223,12 @@ an explicit <code>--discovery.port</code> each, the same way they already need a
 listen, not where peers should dial us. Without <code>--discovery.advertise-ip</code> the
 published ENR inherits that same <code>0.0.0.0</code>, which is not a dialable address:
 set the flag to <code>127.0.0.1</code> for a local devnet or to the host’s public address
-so the ENR is usable as soon as it is published. An address set with the flag
-is kept. Without one, or with an unspecified one (<code>0.0.0.0</code>, <code>::</code>), discv5’s
-PONG-based IP voting may replace the advertised address later, once a peer’s
-response tells the node what its external address looks like.</p>
+so the ENR is usable as soon as it is published. Left unset, or set to an
+unspecified address (<code>0.0.0.0</code>, <code>::</code>), discv5’s PONG-based IP voting replaces
+the advertised address once peers’ responses agree on what the node’s external
+address looks like. Set to a real address, the flag wins and voting cannot
+overwrite it: naming an address is the operator saying they know better than
+the vote.</p>
 <h2 id="the-enr"><a class="header" href="#the-enr">The ENR</a></h2>
 <p>The layout follows the discovery domain of the beacon-chain
 <a href="https://github.com/ethereum/consensus-specs/blob/master/specs/phase0/p2p-interface.md">phase0 p2p interface spec</a>.</p>
@@ -261,10 +263,23 @@ Startup rejects that combination when discovery is enabled, and the writer omits
 a <code>0</code> either way, matching every reader’s rule that <code>0</code> means absent.</p>
 <p>The local ENR is logged once at startup.</p>
 <p>This same record is handed to ethrex’s <code>DiscoveryServer</code>, so it is what answers
-discv5 queries: what we report and what peers see are the same bytes. If IP
-voting later changes our external address, ethrex edits and re-signs that record
-rather than rebuilding one, so the consensus entries survive the bump; only the
-sequence number and <code>ip</code> move, which the reported ENR then lags.</p>
+discv5 queries. If IP voting later changes our external address, ethrex edits and
+re-signs that record rather than rebuilding one, so the consensus entries survive
+the bump; only the sequence number and <code>ip</code> move.</p>
+<p><code>/eth/v1/node/identity</code> reports the record discovery serves <em>now</em>, not the one
+logged at startup. ethrex writes every record it re-signs into a shared mirror
+(<code>SharedLocalNode</code>) it was started with, and the endpoint reads through that
+(<code>discovery::LocalEnr</code>), so what the Beacon API reports and what peers get over
+discv5 are the same bytes even after IP voting. The endpoint’s multiaddrs are
+built from that same read, the way a peer reading the record would dial it, so
+they follow IP voting too.</p>
+<p>The other direction is not possible yet: nothing on this side can change the
+record discovery serves. ethrex’s discovery protocol has no message that edits
+the local record. Its only consumer-driven edit is the EIP-2124 <code>eth</code> entry
+(an execution-chain fork id), not the <code>eth2</code> entry a fork-digest boundary moves,
+and writing into the mirror does nothing, since discovery serves its own copy and
+overwrites the mirror on its next edit. See the next section for what that costs
+at a boundary.</p>
 <h2 id="which-peers-get-dialed"><a class="header" href="#which-peers-get-dialed">Which peers get dialed</a></h2>
 <p>A discovered peer is admitted only if:</p>
 <ul>
@@ -276,8 +291,9 @@ sequence number and <code>ip</code> move, which the reported ENR then lags.</p>
 hardcoded dummy and <code>beacon</code> passes the digest it derived at startup and moves
 it at each fork-digest boundary, so one admission policy serves both chains. The
 record this node serves is not refreshed at a boundary (ethrex’s
-<code>DiscoveryServer</code> cannot replace it at runtime), so its <code>eth2</code> entry keeps the
-startup digest until a restart; see <a href="./beacon_wire.html#the-fork-digest">beacon_wire.md</a>.</p>
+<code>DiscoveryServer</code> offers no way to edit it at runtime; see <a href="#the-enr">The ENR</a>),
+so its <code>eth2</code> entry keeps the startup digest until a restart; see
+<a href="./beacon_wire.html#the-fork-digest">beacon_wire.md</a>.</p>
 <p>A differing <code>next_fork_version</code> or <code>next_fork_epoch</code> is <em>not</em> grounds for
 rejection: the spec permits connecting to a peer that is incompatible with an
 upcoming fork but compatible now.</p>
@@ -285,11 +301,28 @@ upcoming fork but compatible now.</p>
 libp2p races them within one attempt and a <code>quic</code> entry that does not answer
 falls back to TCP rather than ending the dial. Most mainnet beacon nodes are in
 exactly that state, which is why a QUIC-only dialer peered so poorly with them.</p>
-<p>These checks are handed to ethrex’s peer table as a <code>PeerFilter</code>, so each record
-is judged the moment it arrives and a peer that fails is not offered for dialing.
-No rejection is final: the peer table runs the filter again as soon as the peer
-publishes a higher-<code>seq</code> ENR, so a node that adds a transport entry, or gains an
-address through discv5’s IP voting, is reconsidered without a restart.</p>
+<p>These checks are handed to ethrex’s discovery server as a <code>PeerFilter</code>, so each
+record is judged the moment it arrives and a peer that fails is not offered for
+dialing. No rejection is final: discovery runs the filter again as soon as the
+peer publishes a higher-<code>seq</code> ENR, so a node that adds a transport entry, or
+gains an address through discv5’s IP voting, is reconsidered without a restart.</p>
+<p>Judging is also the only moment ethlambda holds a peer’s ENR, so the filter files
+what it admits as it goes. Discovery hands back an <code>enode</code>-shaped <code>Node</code>, which
+knows an address and a public key and nothing about <code>quic</code>, <code>tcp</code> or <code>attnets</code>;
+the dial loop looks the node id back up in what the filter filed to recover the
+multiaddrs and the subnets. A node discovery offers that we never read an admissible record
+for is skipped, which is what happens to a bootnode still known only as a bare
+endpoint. The filed record is judged again at that lookup, under the policy in
+force then: discovery re-judges a record only on a higher <code>seq</code>, so after a
+fork boundary it goes on offering peers it admitted on the old digest, and this
+second look is what keeps a peer that never upgraded from being dialed once the
+old digest has left the admitted set. What the filter files is capped at 10,000 nodes, the bound of ethrex’s own
+connection pool, and like that pool it evicts the oldest entry to make room rather
+than turning new ones away: nodes that leave mainnet are never forgotten otherwise,
+and a full map that refused newcomers would have the dial loop skip every node
+discovery offered it from then on. A node evicted while discovery still holds it
+is filed again, from discovery’s own copy of its record, the next time discovery
+offers it.</p>
 <p>A peer’s dial list carries every address it advertises, <code>quic</code> and <code>tcp</code> both,
 in one dial attempt, <code>quic</code> first. libp2p walks that list <code>dial_concurrency_factor</code>
 addresses at a time, and ethlambda pins the factor to one, so the <code>tcp</code> address is
@@ -303,12 +336,31 @@ bookkeeping cost more CPU than the entire beacon state transition. QUIC multiple
 natively and reaches none of that code, so the cheaper transport is now asked for
 first instead of merely offered. A lean peer advertises <code>quic</code> alone and is
 unaffected either way.</p>
-<p>Admitted peers are ranked by how many attestation subnets they advertise that no
-currently connected peer covers, so discovery preferentially fills gaps in subnet
-coverage. A peer advertising no <code>attnets</code> is ranked last but never dropped.</p>
-<p>Dialing stops once <code>--discovery.target-peers</code> peers are connected, and resumes
-if that count drops. Nothing in ethrex’s peer table or discv5’s own pacing
-enforces it (see <a href="#discv5-lookups-run-at-the-startup-rate">below</a>).</p>
+<p>Admitted peers are ranked to fill this node’s gaps first, by three counts compared
+in order:</p>
+<ol>
+<li><strong>Custody.</strong> How many undersupplied columns the peer’s <code>cgc</code> puts it in
+custody of: columns this node samples that fewer than <code>MAX_FETCH_RETRIES</code>
+(10, the by-root retry ladder’s rounds) connected peers custody. Always zero
+on lean, which samples nothing, and for a record with no <code>cgc</code>.</li>
+<li><strong>Wanted subnets.</strong> How many of the subnets the <a href="#hunting-for-subnet-peers">subnet hunt</a>
+is looking for the peer advertises.</li>
+<li><strong>Uncovered subnets.</strong> How many attestation subnets the peer advertises that no
+currently connected peer covers.</li>
+</ol>
+<p>A peer scoring zero on all three, such as one whose record carries neither <code>cgc</code>
+nor <code>attnets</code>, is ranked last but never dropped.</p>
+<p>Dialing stops once <code>--discovery.target-peers</code> peers are connected, and resumes if
+that count drops. The same number also paces discovery itself: connections the
+swarm opens and closes are reported to it, so it knows how close to its target
+this node is and eases its lookups off the startup rate accordingly. On <code>beacon</code>
+only outbound connections are reported, counted against the outbound reservation
+below. Discovery’s crawl is what feeds the dial loop, so it keeps looking for as
+long as the slots the dial loop fills are short, however many peers have dialed
+in. A peer may hold two connections, and its report stands for the outbound
+ones: it is made when the first of them opens and taken back when the last of
+them closes, even if an inbound connection stays, so a peer that keeps only its
+inbound connection does not go on counting as an outbound slot filled.</p>
 <p>On <code>beacon</code> the flag is more than the dial loop’s cutoff: the swarm’s connection
 limits are derived from it too, so what this node refuses and what it goes
 looking for are two readings of one number.</p>
@@ -342,6 +394,59 @@ dial waits that same ceiling regardless of the curve, which is what keeps a
 network with fewer peers to offer than <code>--discovery.target-peers</code> — every lean
 devnet, against a default target of 200 — from holding the loop at its floor for
 the life of the process, re-drawing candidates it is already connected to.</p>
+<h2 id="hunting-for-subnet-peers"><a class="header" href="#hunting-for-subnet-peers">Hunting for subnet peers</a></h2>
+<p>Ranking only reorders what the crawl happened to find, and about one mainnet
+record in 32 advertises a given subnet. So the subnets this node subscribes to,
+the ones its own <code>attnets</code> advertises, are also searched for directly, with
+ethrex’s predicate queries (Lighthouse does the same with sigp/discv5’s
+<code>find_node_predicate</code>):</p>
+<pre><code class="language-text"> dial tick ── subscribed subnets with &lt; 3 connected peers ──► hunt task
+     ▲                                                          │ 1. records discovery already holds (at most 3)
+     │                                                          │ 2. a discv5 walk for the rest, every hunt
+     └───────────── admitted peers, ranked with the rest ◄──────┘
+</code></pre>
+<ul>
+<li><strong>What is short.</strong> A subscribed subnet with fewer than <code>TARGET_SUBNET_PEERS</code>
+(3, Lighthouse’s number) connected peers advertising it. A peer’s subnets
+are the <code>attnets</code> of its record when it was dialed from discovery, replaced
+by its <code>MetaData</code> answer once it gives one. Every <code>beacon</code> peer does, so
+there a peer that dialed us counts too; on lean it covers nothing, as in
+ranking. The answer is kept current: a peer raises its <code>MetaData</code> sequence
+number when its subnets change and sends the number in every ping, and a
+ping naming a later one than the peer last gave has it asked again, at most
+once every 30 s a peer (<code>METADATA_REFRESH_INTERVAL</code>). Without that, three
+peers on a subnet when they connected would cover it for as long as they
+stayed, whatever they did since. A ping from a peer that has not answered
+yet has it asked again too, since the one request sent at connection can
+time out. Two things are not noticed: a peer that leaves a subnet without
+raising the number, and one whose answer claims subnets it is not subscribed
+to. The claim is not checked against its gossipsub subscriptions, so three
+peers claiming every subnet would idle the hunt.</li>
+<li><strong>What matches.</strong> A record that passes admission and sets at least one short
+subnet’s <code>attnets</code> bit. A match the walk finds counts only once its node has
+answered the walk, so dead records stay out of that step. The first step has
+no such check: it hands over records discovery already holds without asking
+their nodes anything, so a cached match may be a node that has gone, and the
+dial is what finds out.</li>
+<li><strong>How it runs.</strong> One hunt at a time, off the P2P actor: first the matches
+discovery already holds, at most 3 of them (<code>MAX_CACHED_OFFERS</code>), then a walk
+of up to 10 s for the rest, at most 6 peers per hunt, then a 30 s pause. The
+walk runs every hunt: held records cost nothing to hand over, but nothing
+says their nodes are there, and if they could fill a hunt, enough matches
+that cannot be connected to would keep the walk from ever running. A hunt that handed nothing over and never
+reached the network (its walk failed, or saw no node at all) is retried after
+5 s instead: that is a hunt run before any bootnode has answered, since
+discovery starts out knowing them only as bare endpoints. Nothing is hunted while the dial loop has
+no budget to dial a find. A peer a hunt handed over is left out of hunts for
+10 minutes, since discovery keeps offering a mainnet peer that connected and
+said goodbye.</li>
+<li><strong>Where finds go.</strong> Into the same candidate queue as everything else, ranked
+after custody gaps and ahead of other subnets, and dialed under the same
+budget. <code>lean_discovery_subnet_hunt_peers_total</code> counts them.</li>
+</ul>
+<p>The hunt covers the subnets this node subscribes to, not the ones a validator
+client’s duties point at (<code>beacon_committee_subscriptions</code>): those are not yet
+fed to discovery.</p>
 <h2 id="bootnodes"><a class="header" href="#bootnodes">Bootnodes</a></h2>
 <p>The three entries a bootnode ENR can carry are read independently, because they
 answer different questions:</p>
@@ -469,19 +574,13 @@ a cross-client change to gossip topic names.</p>
 mainnet’s fork schedule and <code>genesis_validators_root</code>, so its <code>eth2</code> check
 separates mainnet from every other beacon network; see
 <a href="./beacon_wire.html"><code>beacon_wire.md</code></a>.</p>
-<h3 id="discv5-lookups-run-at-the-startup-rate"><a class="header" href="#discv5-lookups-run-at-the-startup-rate">discv5 lookups run at the startup rate</a></h3>
-<p>ethrex paces its discv5 iterative lookups by how full its own peer table is,
-easing from one lookup every 500ms at startup to one every 10s once the table
-reaches its target. That table only counts peers registered through
-<code>NewConnectedPeer</code>, which carries an RLPx connection; ethlambda connects over
-libp2p and registers nothing, so the count is permanently zero and the pacing
-never eases off the startup rate. A lean node therefore keeps looking up every
-500ms rather than settling at 10s, roughly 20x the intended steady-state
-<code>FindNode</code> traffic, for the life of the process.</p>
-<p><code>--discovery.target-peers</code> deliberately does <em>not</em> feed that computation, since a
-target of <code>0</code> would make it divide by zero and re-fire the lookup timer with no
-delay at all. Closing the gap properly means ethrex learning about non-RLPx
-connections, which is an upstream change.</p>
+<h3 id="on-lean-only-peers-dialed-from-discovery-contribute-to-subnet-ranking-and-the-hunt"><a class="header" href="#on-lean-only-peers-dialed-from-discovery-contribute-to-subnet-ranking-and-the-hunt">On lean, only peers dialed from discovery contribute to subnet ranking and the hunt</a></h3>
+<p>A peer that dialed us never shows us an ENR, and neither does one dialed from
+the bootnode list. <code>beacon</code> learns such a peer’s <code>attnets</code> from its <code>MetaData</code>
+answer; lean has no <code>MetaData</code>, so there a subnet such a peer covers is not
+credited when the dial loop ranks candidates or when the subnet hunt counts what
+is short. Treating an unknown peer as covering nothing makes both more eager
+than they need to be, never wrong.</p>
 <h3 id="attnets-is-not-a-fixed-width-ssz-bitvector"><a class="header" href="#attnets-is-not-a-fixed-width-ssz-bitvector"><code>attnets</code> is not a fixed-width SSZ <code>Bitvector</code></a></h3>
 <p>The spec’s <code>attnets</code> is <code>Bitvector[ATTESTATION_SUBNET_COUNT]</code>, a constant every
 conformant client shares, which is what makes an undelimited bitfield decodable.

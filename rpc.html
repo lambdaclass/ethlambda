@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9dc03558.js";
+            window.path_to_searchindex_js = "searchindex-86b875b4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1248,14 +1248,18 @@ the lookup falls back to the roots the store can name and accepts one only when
 the block under it really sits at that slot. This matters because it is the
 slot a checkpoint-syncing peer asks for right after reading the finalized
 state. A slot the store holds nothing at is still a <code>404</code>.</p>
-<p><code>/eth/v1/node/identity</code> reports the peer id, the ENR discv5 publishes, and the
-node’s QUIC, TCP and discv5 multiaddrs. The multiaddrs need
-<code>--discovery.advertise-ip</code>, since a node bound to <code>0.0.0.0</code> does not know the
-address peers reach it on; without the flag they are empty and the ENR carries
-no IP. <code>metadata</code> is the <code>MetaData</code> the node answers peers with over req/resp,
-read at request time, so <code>syncnets</code> and <code>seq_number</code> follow the sync committee
-subnets a validator client asks for. That <code>seq_number</code> versions <code>MetaData</code>
-alone: the p2p specification counts it separately from the ENR’s <code>seq</code>.
+<p><code>/eth/v1/node/identity</code> reports the peer id, the ENR discv5 serves at the moment
+of the request, and the QUIC, TCP and discv5 multiaddrs that ENR advertises, all
+from one read of discovery’s own copy. Once discv5’s IP voting re-signs the
+record with the external address, the endpoint reports that record and its
+addresses rather than the startup ones. With <code>--discovery.advertise-ip</code> the
+record carries that address from the start. Without it, a node bound to
+<code>0.0.0.0</code> does not know the address peers reach it on: the ENR carries no usable
+IP and the multiaddrs are empty until IP voting supplies one. <code>metadata</code> is the
+<code>MetaData</code> the node answers peers with over req/resp, read at request time, so
+<code>syncnets</code> and <code>seq_number</code> follow the sync committee subnets a validator client
+asks for. That <code>seq_number</code> versions <code>MetaData</code> alone: the p2p specification
+counts it separately from the ENR’s <code>seq</code>.
 <code>metadata.custody_group_count</code> is <code>MetaData</code> v3’s: the count the node started
 with (the ENR’s <code>cgc</code>), or higher once validator custody has raised it at
 runtime, which the ENR cannot follow until a restart (see
