@@ -303,13 +303,15 @@ pub async fn spawn_discovery(
 /// `Status`, which does follow the switch) and the admission filter does move,
 /// but a peer that discovers this node after a boundary reads the stale digest
 /// and rejects the record, so a long-running node becomes harder to find until
-/// it is restarted.
+/// it is restarted. A restart signs a new record at a higher `seq`
+/// ([`enr::build_local_enr`]), which is what makes peers holding the old one
+/// fetch it.
 pub(crate) fn update_served_enr(fork_id: &EnrForkId) {
     warn!(
         fork_digest = %hex::encode(fork_id.fork_digest),
         next_fork_epoch = fork_id.next_fork_epoch,
         "The served ENR keeps its startup eth2 entry: the discovery server offers no way to \
-         replace its record at runtime"
+         replace its record at runtime. Restart the node to publish the new fork digest"
     );
 }
 

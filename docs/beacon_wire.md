@@ -80,7 +80,10 @@ digest (or the next one, within clock skew of the boundary).
 One gap: the ENR this node serves over discv5 keeps the `eth2` entry it started
 with, because ethrex's `DiscoveryServer` offers no way to replace its record at
 runtime. Peers already connected are unaffected; peers discovering the node
-after a boundary read the stale digest and reject the record.
+after a boundary read the stale digest and reject the record. A restart after
+the boundary publishes the new digest: the record is signed at a `seq` taken
+from the clock, above the one peers hold, so they fetch it
+(see [discovery.md](./discovery.md#the-enr)).
 
 ## Gossip
 

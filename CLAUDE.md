@@ -407,7 +407,9 @@ actual_slot = finalized_slot + 1 + relative_index
     one's left `UNSUBSCRIBE_LAG_EPOCHS` after, blob-parameter (BPO) boundaries included.
     **Known gap**: ethrex's `DiscoveryServer` cannot replace the served ENR at runtime, so its
     `eth2` entry keeps the startup digest until a restart; peers discovering the node after a
-    boundary reject the record
+    boundary reject the record. A restart publishes the new one because the record's `seq`
+    starts at the clock in milliseconds (`discovery::enr::starting_seq`), above the copy peers
+    hold; at a fixed starting `seq` they would keep that copy
   - Validator custody (fulu `validator.md`; `p2p/src/beacon/validator_custody.rs`): the Beacon
     API records every validator index named to `beacon_committee_subscriptions` and
     `prepare_beacon_proposer` in `AttachedValidators` (`net/api`; expires after two silent
