@@ -1250,6 +1250,26 @@ struct EnvelopeCandidate {
     link: PayloadLink,
 }
 
+/// Decodes the envelope row of the block `root` at `slot`, as a check on
+/// bytes about to go on the wire as they are.
+///
+/// A requester that cannot decode one chunk drops the whole answer, the
+/// envelopes that came before it included. So a row is decoded before it is
+/// handed over, whether or not anything is read out of it, and one that does
+/// not decode is an error the answer can end at.
+fn decode_stored_envelope(
+    slot: u64,
+    root: &H256,
+    ssz: &[u8],
+) -> Result<gloas::SignedExecutionPayloadEnvelope, Error> {
+    gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(ssz).map_err(|err| {
+        let reason = format!(
+            "the stored execution payload envelope of block {root} at slot {slot} does not decode: {err:?}"
+        );
+        Error::Storage(reason.into())
+    })
+}
+
 /// One envelope out of [`CanonicalEnvelopes`], as it goes on the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredEnvelope {
@@ -1303,16 +1323,8 @@ impl CanonicalEnvelopes {
             return Ok(None);
         };
         // Every row is decoded, the head's too, though only a successor's bid
-        // needs a field out of it: these bytes go on the wire as they are,
-        // and a requester that cannot decode one chunk drops the envelopes
-        // that came before it as well.
-        let envelope =
-            gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&ssz).map_err(|err| {
-                let reason = format!(
-                    "the stored execution payload envelope of block {root} at slot {slot} does not decode: {err:?}"
-                );
-                Error::Storage(reason.into())
-            })?;
+        // needs a field out of it; see `decode_stored_envelope`.
+        let envelope = decode_stored_envelope(slot, &root, &ssz)?;
         let on_chain = match link {
             PayloadLink::FullHead => true,
             PayloadLink::BuiltOnBy(parent_block_hash) => {
@@ -1347,10 +1359,11 @@ impl Iterator for CanonicalEnvelopes {
 ///
 /// What [`Store::execution_payload_envelopes_of`] returns, and
 /// [`CanonicalEnvelopes`]' counterpart for a request that names its blocks:
-/// there is no chain rule to apply, so a row is not even decoded. The same
-/// holds otherwise: one row is read per [`Iterator::next`], a block with no
-/// envelope is passed over, and a row that fails to read comes out as an
-/// `Err` rather than a panic.
+/// there is no chain rule to apply, so nothing is read out of a row. It is
+/// decoded all the same, as a check on bytes that go on the wire as stored
+/// ([`decode_stored_envelope`]). The same holds otherwise: one row is read
+/// per [`Iterator::next`], a block with no envelope is passed over, and a row
+/// that fails to read or decode comes out as an `Err` rather than a panic.
 #[derive(Clone)]
 pub struct EnvelopesOfBlocks {
     backend: Arc<dyn StorageBackend>,
@@ -1368,8 +1381,11 @@ impl EnvelopesOfBlocks {
     fn read(&self, slot: u64, root: &H256) -> Result<Option<StoredEnvelope>, Error> {
         let view = self.backend.begin_read()?;
         let key = encode_slot_root_key(slot, root);
-        let row = view.get(Table::ExecutionPayloadEnvelopes, &key)?;
-        Ok(row.map(|ssz| StoredEnvelope { slot, ssz }))
+        let Some(ssz) = view.get(Table::ExecutionPayloadEnvelopes, &key)? else {
+            return Ok(None);
+        };
+        decode_stored_envelope(slot, root, &ssz)?;
+        Ok(Some(StoredEnvelope { slot, ssz }))
     }
 }
 
@@ -10235,6 +10251,47 @@ mod tests {
             (second.slot, &second.ssz),
             (1, &test_envelope(roots[0]).to_ssz())
         );
+        assert!(envelopes.next().is_none());
+    }
+
+    /// A named block's row is decoded before it is handed over, though no
+    /// rule reads anything out of it: a row that does not decode is an error
+    /// at its own step, and the rows named after it are still there.
+    #[test]
+    fn a_corrupt_row_of_a_named_block_is_an_error() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            0,
+            Config::mainnet(),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let mut parent = H256::ZERO;
+        let mut roots = Vec::new();
+        for slot in 1..=3 {
+            let block = gloas_test_block(slot, parent);
+            parent = block.message_hash_tree_root();
+            store.insert_signed_block(parent, block).expect("insert");
+            store.insert_verified_payload(slot, &test_envelope(parent));
+            roots.push(parent);
+        }
+        // Slot 2's row is garbage.
+        let mut batch = backend.begin_write().expect("write batch");
+        let rows = vec![(encode_slot_root_key(2, &roots[1]), vec![0xff; 16])];
+        batch
+            .put_batch(Table::ExecutionPayloadEnvelopes, rows)
+            .expect("put");
+        batch.commit().expect("commit");
+
+        let mut envelopes = store.execution_payload_envelopes_of(roots.clone());
+        assert_eq!(envelopes.next().expect("slot 1").expect("reads").slot, 1);
+        assert!(envelopes.next().expect("slot 2").is_err());
+        assert_eq!(envelopes.next().expect("slot 3").expect("reads").slot, 3);
         assert!(envelopes.next().is_none());
     }
 

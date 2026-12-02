@@ -941,6 +941,38 @@ mod tests {
 
     /// A root named over and over is answered once, so one stored envelope
     /// cannot fill a whole answer.
+    /// A by-root row is checked before it is sent, like a by-range one: a
+    /// row that does not decode ends the answer where it is, so the peer
+    /// keeps the envelopes it was sent instead of failing to read the lot.
+    #[test]
+    fn by_root_ends_the_answer_at_a_row_that_does_not_decode() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_store_on(backend.clone(), 0);
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, 1, 3);
+        let roots: Vec<H256> = envelopes
+            .iter()
+            .map(|envelope| envelope.message.beacon_block_root)
+            .collect();
+        let corrupt = envelope_key(2, &roots[1]);
+        let mut batch = backend.begin_write().expect("write batch");
+        let rows = vec![(corrupt, vec![0xff; 16])];
+        batch
+            .put_batch(Table::ExecutionPayloadEnvelopes, rows)
+            .expect("put");
+        batch.commit().expect("commit");
+
+        let mut answer = envelopes_by_root(&store, &roots);
+        let first = answer.next_envelope().expect("the first envelope");
+        assert_eq!(first.ssz, envelopes[0].to_ssz());
+        assert_eq!(answer.next_envelope(), None);
+        // Over for good: nothing is sent past the row that failed.
+        assert_eq!(answer.remaining(), 0);
+        assert_eq!(answer.next_envelope(), None);
+
+        // Asked for alone, the corrupt row answers empty, not garbage.
+        assert!(drain(envelopes_by_root(&store, &roots[1..2])).is_empty());
+    }
+
     #[test]
     fn by_root_answers_a_repeated_root_once() {
         let (store, envelopes) = chain_with_every_payload_built_on();

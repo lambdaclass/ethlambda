@@ -867,8 +867,9 @@ a range's. The specification's "Clients MUST respond with at least one payload
 envelope, if they have it" is kept by stopping only once the budget is spent.
 A root named more than once is answered once, at its first place: one stored
 envelope must not be able to fill a whole answer. This node's own by-root
-requests name a single root, so they are never cut short. A by-root row goes
-out as stored, without the decode a by-range row gets.
+requests name a single root, so they are never cut short. A by-root row is
+decoded before it goes out, as a by-range row is, and one that does not decode
+ends the answer where it is.
 
 Reading an answer is bounded the same way. A peer may send
 `MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE` to either protocol,
