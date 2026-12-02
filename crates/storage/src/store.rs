@@ -1208,28 +1208,224 @@ fn decode_beacon_block_value(bytes: &[u8]) -> SignedBeaconBlock {
     SignedBeaconBlock::from_ssz(fork, ssz).expect("valid signed block")
 }
 
-/// Whether `block` builds on the payload whose hash is `payload_block_hash`:
-/// gloas's bid `parent_block_hash` rule for a payload being part of the chain.
-fn builds_on_payload(block: &SignedBeaconBlock, payload_block_hash: &ExecutionBlockHash) -> bool {
+/// The payload a block builds on: its bid's `parent_block_hash`, which gloas
+/// compares with a payload's `block_hash` to decide whether that payload is
+/// part of the chain. `None` before gloas, where no block follows a gloas one.
+fn bid_parent_block_hash(block: &SignedBeaconBlock) -> Option<ExecutionBlockHash> {
     match block {
-        SignedBeaconBlock::Gloas(block) => {
+        SignedBeaconBlock::Gloas(block) => Some(
             block
                 .message
                 .body
                 .signed_execution_payload_bid
                 .message
-                .parent_block_hash
-                == *payload_block_hash
-        }
-        // A pre-gloas block cannot follow a gloas one.
+                .parent_block_hash,
+        ),
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
         | SignedBeaconBlock::Bellatrix(_)
         | SignedBeaconBlock::Capella(_)
         | SignedBeaconBlock::Deneb(_)
         | SignedBeaconBlock::Electra(_)
-        | SignedBeaconBlock::Fulu(_) => false,
-        SignedBeaconBlock::Lean(_) => Store::lean_only("builds_on_payload"),
+        | SignedBeaconBlock::Fulu(_) => None,
+        SignedBeaconBlock::Lean(_) => Store::lean_only("bid_parent_block_hash"),
+    }
+}
+
+/// What makes a stored envelope's payload part of the canonical chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadLink {
+    /// The next canonical block's bid builds on this `parent_block_hash`: the
+    /// payload is on the chain when its own `block_hash` equals it.
+    BuiltOnBy(ExecutionBlockHash),
+    /// The block is the head and fork choice picked its FULL node.
+    FullHead,
+}
+
+/// A block whose envelope [`CanonicalEnvelopes`] has yet to read.
+#[derive(Debug, Clone, Copy)]
+struct EnvelopeCandidate {
+    slot: u64,
+    root: H256,
+    link: PayloadLink,
+}
+
+/// Decodes the envelope row of the block `root` at `slot`, as a check on
+/// bytes about to go on the wire as they are.
+///
+/// A requester that cannot decode one chunk drops the whole answer, the
+/// envelopes that came before it included. So a row is decoded before it is
+/// handed over, whether or not anything is read out of it, and one that does
+/// not decode is an error the answer can end at.
+fn decode_stored_envelope(
+    slot: u64,
+    root: &H256,
+    ssz: &[u8],
+) -> Result<gloas::SignedExecutionPayloadEnvelope, Error> {
+    gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(ssz).map_err(|err| {
+        let root = ShortRoot(&root.0);
+        let reason = format!(
+            "the stored execution payload envelope of block {root} at slot {slot} does not decode: {err:?}"
+        );
+        Error::Storage(reason.into())
+    })
+}
+
+/// One envelope out of [`CanonicalEnvelopes`], as it goes on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredEnvelope {
+    /// The slot of the block the envelope fulfills, which is also its
+    /// payload's `slot_number`.
+    pub slot: u64,
+    /// The `SignedExecutionPayloadEnvelope`'s SSZ encoding, exactly as stored.
+    pub ssz: Vec<u8>,
+}
+
+/// The canonical chain's envelopes for a slot window, in ascending slot order,
+/// read from the store one at a time.
+///
+/// [`Store::canonical_execution_payload_envelopes`] decides which blocks are
+/// on the chain and what each payload must be built on, from a single view,
+/// without touching the envelope table; this then reads envelope rows as
+/// [`Iterator::next`] is called, stopping at the first that is on the chain.
+/// An execution payload can be megabytes, so a caller that stops early (a
+/// response byte budget, a closed stream) never loads the rows it does not
+/// send, and holds one envelope at a time rather than the window.
+///
+/// The rows are read after the view that planned them is gone. That is sound
+/// because the plan fixes the chain, and a row is judged only by its payload's
+/// `block_hash`, which a later write cannot change: a block's `slot || root`
+/// row only ever holds an envelope checked against that block's bid, which
+/// names the hash. A row may be written again (an envelope delivered again is
+/// recorded again), with the same payload. A row deleted since (a payload the
+/// execution client found invalid, [`Store::remove_verified_payload`]) is
+/// skipped, which leaves a gap in the answer.
+///
+/// Reading never panics, unlike the plan: an answer is read on the stream's
+/// own task, where a panic takes the swarm down. A row that fails to read or
+/// decode comes out as an `Err`.
+#[derive(Clone)]
+pub struct CanonicalEnvelopes {
+    backend: Arc<dyn StorageBackend>,
+    candidates: VecDeque<EnvelopeCandidate>,
+}
+
+impl CanonicalEnvelopes {
+    /// How many blocks are still to be looked at: the most this can still
+    /// yield, since a block may turn out to hold no envelope, or one the
+    /// chain did not build on.
+    pub fn remaining(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// Reads `candidate`'s envelope: `None` when the row is gone, or when the
+    /// payload it carries is not the one the chain went on to build on.
+    fn read(&self, candidate: EnvelopeCandidate) -> Result<Option<StoredEnvelope>, Error> {
+        let EnvelopeCandidate { slot, root, link } = candidate;
+        let key = encode_slot_root_key(slot, &root);
+        let view = self.backend.begin_read()?;
+        let Some(ssz) = view.get(Table::ExecutionPayloadEnvelopes, &key)? else {
+            return Ok(None);
+        };
+        // Every row is decoded, the head's too, though only a successor's bid
+        // needs a field out of it; see `decode_stored_envelope`.
+        let envelope = decode_stored_envelope(slot, &root, &ssz)?;
+        let on_chain = match link {
+            PayloadLink::FullHead => true,
+            PayloadLink::BuiltOnBy(parent_block_hash) => {
+                envelope.message.payload.block_hash == parent_block_hash
+            }
+        };
+        Ok(on_chain.then_some(StoredEnvelope { slot, ssz }))
+    }
+}
+
+impl Iterator for CanonicalEnvelopes {
+    type Item = Result<StoredEnvelope, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(candidate) = self.candidates.pop_front() {
+            match self.read(candidate) {
+                Ok(Some(envelope)) => return Some(Ok(envelope)),
+                Ok(None) => continue,
+                Err(err) => return Some(Err(err)),
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.remaining()))
+    }
+}
+
+/// The stored envelopes of a list of blocks, in the order the blocks were
+/// named, read from the store one at a time.
+///
+/// What [`Store::execution_payload_envelopes_of`] returns, and
+/// [`CanonicalEnvelopes`]' counterpart for a request that names its blocks:
+/// there is no chain rule to apply, so nothing is read out of a row. It is
+/// decoded all the same, as a check on bytes that go on the wire as stored
+/// ([`decode_stored_envelope`]). The same holds otherwise: one row is read
+/// per [`Iterator::next`], a block with no envelope is passed over, and a row
+/// that fails to read or decode comes out as an `Err` rather than a panic.
+#[derive(Clone)]
+pub struct EnvelopesOfBlocks {
+    backend: Arc<dyn StorageBackend>,
+    /// Each block's slot and root: its row's key.
+    blocks: VecDeque<(u64, H256)>,
+}
+
+impl EnvelopesOfBlocks {
+    /// How many blocks are still to be looked at: the most this can still
+    /// yield.
+    pub fn remaining(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn read(&self, slot: u64, root: &H256) -> Result<Option<StoredEnvelope>, Error> {
+        let view = self.backend.begin_read()?;
+        let key = encode_slot_root_key(slot, root);
+        let Some(ssz) = view.get(Table::ExecutionPayloadEnvelopes, &key)? else {
+            return Ok(None);
+        };
+        decode_stored_envelope(slot, root, &ssz)?;
+        Ok(Some(StoredEnvelope { slot, ssz }))
+    }
+}
+
+impl Iterator for EnvelopesOfBlocks {
+    type Item = Result<StoredEnvelope, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some((slot, root)) = self.blocks.pop_front() {
+            match self.read(slot, &root) {
+                Ok(Some(envelope)) => return Some(Ok(envelope)),
+                Ok(None) => continue,
+                Err(err) => return Some(Err(err)),
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.remaining()))
+    }
+}
+
+impl std::fmt::Debug for EnvelopesOfBlocks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvelopesOfBlocks")
+            .field("remaining", &self.remaining())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for CanonicalEnvelopes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CanonicalEnvelopes")
+            .field("remaining", &self.remaining())
+            .finish_non_exhaustive()
     }
 }
 
@@ -4408,6 +4604,44 @@ impl Store {
         }))
     }
 
+    /// Gloas: the stored envelopes of the blocks `roots` names, in that order.
+    ///
+    /// Serves `ExecutionPayloadEnvelopesByRoot`. Like
+    /// [`Self::canonical_execution_payload_envelopes`] this plans the answer
+    /// and does not touch `Table::ExecutionPayloadEnvelopes`: it resolves
+    /// each root to its block's slot, which is half of the row's key, and
+    /// leaves out the roots this node holds no block for. The envelopes come
+    /// out of the returned [`EnvelopesOfBlocks`], one row per step. A root
+    /// named twice is planned twice; a caller that wants each envelope once
+    /// passes each root once.
+    pub fn execution_payload_envelopes_of(
+        &self,
+        roots: impl IntoIterator<Item = H256>,
+    ) -> EnvelopesOfBlocks {
+        if self.chain != Chain::Beacon {
+            Self::lean_only("execution_payload_envelopes_of");
+        }
+        let view = self.backend.begin_read().expect("read view");
+        let blocks = roots
+            .into_iter()
+            .filter_map(|root| {
+                block_slot_in(view.as_ref(), Chain::Beacon, &root).map(|slot| (slot, root))
+            })
+            .collect();
+        EnvelopesOfBlocks {
+            backend: self.backend.clone(),
+            blocks,
+        }
+    }
+
+    /// The first slot of the gloas fork, `u64::MAX` when the configuration
+    /// does not schedule it.
+    fn first_gloas_slot(&self) -> u64 {
+        self.config
+            .gloas_fork_epoch
+            .saturating_mul(slots_per_epoch())
+    }
+
     /// Gloas: the stored envelopes of payloads on the canonical chain, for the
     /// slots `start_slot..=end_slot`, in ascending slot order.
     ///
@@ -4420,18 +4654,48 @@ impl Store {
     /// ([`Self::head_payload_status`]); before this process has computed a head
     /// the status is unknown and the head's envelope is withheld.
     ///
-    /// Canonical blocks come from `BlockRoots` and the whole answer is read
-    /// from one view, like [`get_signed_blocks_by_slot_range`](Self::get_signed_blocks_by_slot_range).
-    /// The successor of the last block in the window may lie past `end_slot`,
-    /// so the index is read on beyond it, up to the head, until one is found;
-    /// that search is skipped when the last block holds no envelope to judge.
+    /// This plans the answer and does not touch
+    /// `Table::ExecutionPayloadEnvelopes`: the envelopes come out of the
+    /// returned [`CanonicalEnvelopes`], one row per step, so the caller
+    /// decides how many to load. Not even to ask whether a block has one: on
+    /// RocksDB an existence check loads the value it finds, and the rows are
+    /// megabytes. So every canonical block whose payload could be on the
+    /// chain is planned, and a block with no envelope is passed over when its
+    /// turn comes, at the cost of one point read that misses.
+    ///
+    /// Slots before the gloas fork are cut off the front of the window before
+    /// anything is read. They hold no envelope, and planning them would decode
+    /// the block after each, which before gloas carries a whole execution
+    /// payload: a request costing megabytes a slot that the byte budget on
+    /// the answer never sees. A window that ends before gloas reads nothing.
+    ///
+    /// The plan itself is made from one view, like
+    /// [`get_signed_blocks_by_slot_range`](Self::get_signed_blocks_by_slot_range):
+    /// canonical blocks come from `BlockRoots`, each paired with the
+    /// `parent_block_hash` its successor builds on. The successor of the last
+    /// block in the window may lie past `end_slot`, so the index is sought
+    /// once for the next row after it, up to the head. A seek rather than a
+    /// read per slot: the gap to that block is the chain's, not the
+    /// request's, and can be any length.
     pub fn canonical_execution_payload_envelopes(
         &self,
         start_slot: u64,
         end_slot: u64,
-    ) -> Result<Vec<gloas::SignedExecutionPayloadEnvelope>, Error> {
+    ) -> CanonicalEnvelopes {
         if self.chain != Chain::Beacon {
             Self::lean_only("canonical_execution_payload_envelopes");
+        }
+        // No block before gloas has an envelope, and the plan decodes the
+        // block after each one it looks at. Before gloas that block carries
+        // its whole execution payload, so a window down there would cost a
+        // peer one request and this node megabytes of decoding per slot, to
+        // answer nothing. From gloas on a block holds a bid instead.
+        let start_slot = start_slot.max(self.first_gloas_slot());
+        if start_slot > end_slot {
+            return CanonicalEnvelopes {
+                backend: self.backend.clone(),
+                candidates: VecDeque::new(),
+            };
         }
         let recorded_head = self.beacon.lock().unwrap().head_node_payload_status;
         let view = self.backend.begin_read().expect("read view");
@@ -4439,14 +4703,6 @@ impl Store {
             view.get(Table::BlockRoots, &encode_block_root_key(slot))
                 .expect("get block root")
                 .map(|bytes| H256::from_ssz_bytes(&bytes).expect("valid block root"))
-        };
-
-        let envelope_row = |slot: u64, root: &H256| {
-            view.get(
-                Table::ExecutionPayloadEnvelopes,
-                &encode_slot_root_key(slot, root),
-            )
-            .expect("get")
         };
 
         let mut window: Vec<(u64, H256)> = (start_slot..=end_slot)
@@ -4463,50 +4719,53 @@ impl Store {
         // nothing about this one.
         let head_is_full = head_root.is_some()
             && recorded_head == head_root.map(|root| (root, PayloadStatus::Full));
-        let head_slot = head_root
-            .and_then(|head| view.get(Table::BlockHeaders, &head.to_ssz()).expect("get"))
-            .map(|bytes| decode_beacon_block_value(&bytes).slot());
-        if let Some(&(last_slot, last_root)) = window.last()
-            && envelope_row(last_slot, &last_root).is_some()
-            && let Some(head_slot) = head_slot
-        {
-            let successor = (end_slot.saturating_add(1)..=head_slot)
-                .find_map(|slot| canonical_root(slot).map(|root| (slot, root)));
+        // The head is decoded for its slot only once the window holds a
+        // block, which puts the head at a gloas slot as well.
+        if !window.is_empty() {
+            let head_slot = head_root
+                .and_then(|head| view.get(Table::BlockHeaders, &head.to_ssz()).expect("get"))
+                .map(|bytes| decode_beacon_block_value(&bytes).slot());
+            // One seek for the next canonical block, however far it is: the
+            // index has no row for an empty slot, and probing them one by
+            // one would cost a read per slot of whatever gap the chain has
+            // after the window, which no request count bounds.
+            let successor = head_slot.and_then(|head_slot| {
+                let after = encode_block_root_key(end_slot.checked_add(1)?);
+                let (key, root) = view
+                    .first_at_or_after(Table::BlockRoots, &after)
+                    .expect("seek block root")?;
+                let slot = u64::from_be_bytes(key.as_ref().try_into().expect("slot key"));
+                let root = H256::from_ssz_bytes(&root).expect("valid block root");
+                (slot <= head_slot).then_some((slot, root))
+            });
             window.extend(successor);
         }
 
-        let mut envelopes = Vec::new();
+        let mut candidates = VecDeque::new();
         for (index, &(slot, root)) in window.iter().enumerate() {
             if slot > end_slot {
                 break;
             }
-            let Some(bytes) = envelope_row(slot, &root) else {
-                continue;
-            };
-            let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
-                .expect("a stored envelope decodes");
-            let builds_on_it = match window.get(index + 1) {
+            let link = match window.get(index + 1) {
                 // No successor: this is the head, whose envelope is part of
                 // the chain only on the FULL node.
-                None => head_is_full,
-                Some((_, next_root)) => {
-                    let next = view
-                        .get(Table::BlockHeaders, &next_root.to_ssz())
-                        .expect("get")
-                        .map(|bytes| decode_beacon_block_value(&bytes));
-                    match next {
-                        Some(next) => {
-                            builds_on_payload(&next, &envelope.message.payload.block_hash)
-                        }
-                        None => false,
-                    }
-                }
+                None => head_is_full.then_some(PayloadLink::FullHead),
+                // A successor that is missing, or from before gloas, builds
+                // on no payload.
+                Some((_, next_root)) => view
+                    .get(Table::BlockHeaders, &next_root.to_ssz())
+                    .expect("get")
+                    .and_then(|bytes| bid_parent_block_hash(&decode_beacon_block_value(&bytes)))
+                    .map(PayloadLink::BuiltOnBy),
             };
-            if builds_on_it {
-                envelopes.push(envelope);
+            if let Some(link) = link {
+                candidates.push_back(EnvelopeCandidate { slot, root, link });
             }
         }
-        Ok(envelopes)
+        CanonicalEnvelopes {
+            backend: self.backend.clone(),
+            candidates,
+        }
     }
 
     /// Rebuilds the in-memory `verified_payloads` and `block_timeliness` from
@@ -7585,6 +7844,7 @@ mod tests {
     struct ReadCounts {
         gets: Mutex<HashMap<Table, usize>>,
         contains: Mutex<HashMap<Table, usize>>,
+        seeks: Mutex<HashMap<Table, usize>>,
     }
 
     impl ReadCounts {
@@ -7598,6 +7858,9 @@ mod tests {
                 .get(&table)
                 .copied()
                 .unwrap_or(0)
+        }
+        fn seeks(&self, table: Table) -> usize {
+            self.seeks.lock().unwrap().get(&table).copied().unwrap_or(0)
         }
     }
 
@@ -7658,6 +7921,15 @@ mod tests {
             prefix: &[u8],
         ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, BackendError> {
             self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: Table,
+            key: &[u8],
+        ) -> Result<Option<crate::api::Entry>, BackendError> {
+            *self.counts.seeks.lock().unwrap().entry(table).or_default() += 1;
+            self.inner.first_at_or_after(table, key)
         }
     }
 
@@ -9784,6 +10056,32 @@ mod tests {
         })
     }
 
+    /// Mainnet's configuration with gloas starting at `epoch`. Mainnet itself
+    /// does not schedule gloas, and the envelope planner serves nothing
+    /// before the fork.
+    fn gloas_config_from(epoch: u64) -> Config {
+        Config {
+            gloas_fork_epoch: epoch,
+            ..Config::mainnet()
+        }
+    }
+
+    /// Every envelope [`Store::canonical_execution_payload_envelopes`] yields
+    /// for the window, decoded.
+    fn canonical_envelopes(
+        store: &Store,
+        start_slot: u64,
+        end_slot: u64,
+    ) -> Vec<gloas::SignedExecutionPayloadEnvelope> {
+        store
+            .canonical_execution_payload_envelopes(start_slot, end_slot)
+            .map(|stored| {
+                let stored = stored.expect("read");
+                gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&stored.ssz).expect("decode")
+            })
+            .collect()
+    }
+
     /// The head's envelope belongs to the served chain only on the FULL node:
     /// an EMPTY head, or a head whose status this process has not computed,
     /// withholds it.
@@ -9792,7 +10090,7 @@ mod tests {
         let mut store = Store::init_beacon(
             Arc::new(InMemoryBackend::new()),
             0,
-            Config::mainnet(),
+            gloas_config_from(0),
             H256::ZERO,
             Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
             0,
@@ -9810,38 +10108,376 @@ mod tests {
         store.insert_verified_payload(1, &envelope);
 
         assert_eq!(store.head_payload_status(), None);
-        assert!(
-            store
-                .canonical_execution_payload_envelopes(1, 1)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(canonical_envelopes(&store, 1, 1).is_empty());
 
         store.set_head_payload_status(root, PayloadStatus::Empty);
         assert_eq!(store.head_payload_status(), Some(PayloadStatus::Empty));
-        assert!(
-            store
-                .canonical_execution_payload_envelopes(1, 1)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(canonical_envelopes(&store, 1, 1).is_empty());
 
         // A FULL status recorded for another root (the previous head, say)
         // must not release this head's envelope.
         store.set_head_payload_status(H256::repeat_byte(0xee), PayloadStatus::Full);
         assert_eq!(store.head_payload_status(), None);
-        assert!(
-            store
-                .canonical_execution_payload_envelopes(1, 1)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(canonical_envelopes(&store, 1, 1).is_empty());
 
         store.set_head_payload_status(root, PayloadStatus::Full);
-        assert_eq!(
-            store.canonical_execution_payload_envelopes(1, 1).unwrap(),
-            vec![envelope]
+        assert_eq!(canonical_envelopes(&store, 1, 1), vec![envelope]);
+    }
+
+    /// Planning an answer reads no envelope, and each step reads one: a row
+    /// that does not decode surfaces at its own step, as an error rather
+    /// than a panic, and the rows after it are still there to read.
+    #[test]
+    fn canonical_envelopes_are_read_one_per_step_and_a_corrupt_row_is_an_error() {
+        let counts = Arc::new(ReadCounts::default());
+        let backend = Arc::new(CountingBackend {
+            inner: InMemoryBackend::new(),
+            counts: counts.clone(),
+        });
+        let envelope_reads = || counts.gets(Table::ExecutionPayloadEnvelopes);
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
         );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        // Slots 1 to 3, each bid building on a zero `parent_block_hash`, which
+        // is the `block_hash` every `test_envelope` reveals.
+        let mut parent = H256::ZERO;
+        let mut roots = Vec::new();
+        for slot in 1..=3 {
+            let block = gloas_test_block(slot, parent);
+            parent = block.message_hash_tree_root();
+            store.insert_signed_block(parent, block).expect("insert");
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(parent))
+                .expect("advance head");
+            store.insert_verified_payload(slot, &test_envelope(parent));
+            roots.push(parent);
+        }
+        store.set_head_payload_status(parent, PayloadStatus::Full);
+        // Slot 2's row is garbage.
+        let mut batch = backend.begin_write().expect("write batch");
+        let rows = vec![(encode_slot_root_key(2, &roots[1]), vec![0xff; 16])];
+        batch
+            .put_batch(Table::ExecutionPayloadEnvelopes, rows)
+            .expect("put");
+        batch.commit().expect("commit");
+
+        // The plan is made without going near the envelope table, not even
+        // to ask whether a row exists: on RocksDB that loads the value.
+        let reads_before = envelope_reads();
+        let probes_before = counts.contains(Table::ExecutionPayloadEnvelopes);
+        let mut envelopes = store.canonical_execution_payload_envelopes(1, 3);
+        assert_eq!(envelopes.remaining(), 3);
+        assert_eq!(envelope_reads(), reads_before);
+        assert_eq!(
+            counts.contains(Table::ExecutionPayloadEnvelopes),
+            probes_before
+        );
+
+        let first = envelopes.next().expect("slot 1").expect("reads");
+        assert_eq!(first.slot, 1);
+        assert_eq!(first.ssz, test_envelope(roots[0]).to_ssz());
+        assert_eq!(envelopes.remaining(), 2);
+        // One step, one row.
+        assert_eq!(envelope_reads(), reads_before + 1);
+
+        assert!(envelopes.next().expect("slot 2").is_err());
+
+        let third = envelopes.next().expect("slot 3").expect("reads");
+        assert_eq!(third.slot, 3);
+        assert!(envelopes.next().is_none());
+        assert_eq!(envelope_reads(), reads_before + 3);
+    }
+
+    /// Planning a by-root answer resolves slots and reads no envelope; each
+    /// step then reads one row, in the order the roots were named, and roots
+    /// with no block or no envelope are passed over.
+    #[test]
+    fn envelopes_of_named_blocks_are_read_one_per_step_in_the_order_named() {
+        let counts = Arc::new(ReadCounts::default());
+        let backend = Arc::new(CountingBackend {
+            inner: InMemoryBackend::new(),
+            counts: counts.clone(),
+        });
+        let envelope_reads = || counts.gets(Table::ExecutionPayloadEnvelopes);
+        let mut store = Store::init_beacon(
+            backend,
+            0,
+            Config::mainnet(),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let mut parent = H256::ZERO;
+        let mut roots = Vec::new();
+        for slot in 1..=3 {
+            let block = gloas_test_block(slot, parent);
+            parent = block.message_hash_tree_root();
+            store.insert_signed_block(parent, block).expect("insert");
+            roots.push(parent);
+        }
+        // Slots 1 and 3 have an envelope; slot 2's block has none.
+        store.insert_verified_payload(1, &test_envelope(roots[0]));
+        store.insert_verified_payload(3, &test_envelope(roots[2]));
+        let unknown = H256::repeat_byte(0xee);
+
+        let reads_before = envelope_reads();
+        let probes_before = counts.contains(Table::ExecutionPayloadEnvelopes);
+        let asked = [roots[2], unknown, roots[1], roots[0]];
+        let mut envelopes = store.execution_payload_envelopes_of(asked);
+        // The unknown root has no block, so it is not planned at all.
+        assert_eq!(envelopes.remaining(), 3);
+        assert_eq!(envelope_reads(), reads_before);
+        assert_eq!(
+            counts.contains(Table::ExecutionPayloadEnvelopes),
+            probes_before
+        );
+
+        let first = envelopes.next().expect("slot 3").expect("reads");
+        assert_eq!(
+            (first.slot, &first.ssz),
+            (3, &test_envelope(roots[2]).to_ssz())
+        );
+        assert_eq!(envelope_reads(), reads_before + 1);
+
+        // Slot 2's missing row is passed over on the way to slot 1's.
+        let second = envelopes.next().expect("slot 1").expect("reads");
+        assert_eq!(
+            (second.slot, &second.ssz),
+            (1, &test_envelope(roots[0]).to_ssz())
+        );
+        assert!(envelopes.next().is_none());
+    }
+
+    /// A named block's row is decoded before it is handed over, though no
+    /// rule reads anything out of it: a row that does not decode is an error
+    /// at its own step, and the rows named after it are still there.
+    #[test]
+    fn a_corrupt_row_of_a_named_block_is_an_error() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            0,
+            Config::mainnet(),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let mut parent = H256::ZERO;
+        let mut roots = Vec::new();
+        for slot in 1..=3 {
+            let block = gloas_test_block(slot, parent);
+            parent = block.message_hash_tree_root();
+            store.insert_signed_block(parent, block).expect("insert");
+            store.insert_verified_payload(slot, &test_envelope(parent));
+            roots.push(parent);
+        }
+        // Slot 2's row is garbage.
+        let mut batch = backend.begin_write().expect("write batch");
+        let rows = vec![(encode_slot_root_key(2, &roots[1]), vec![0xff; 16])];
+        batch
+            .put_batch(Table::ExecutionPayloadEnvelopes, rows)
+            .expect("put");
+        batch.commit().expect("commit");
+
+        let mut envelopes = store.execution_payload_envelopes_of(roots.clone());
+        assert_eq!(envelopes.next().expect("slot 1").expect("reads").slot, 1);
+        assert!(envelopes.next().expect("slot 2").is_err());
+        assert_eq!(envelopes.next().expect("slot 3").expect("reads").slot, 3);
+        assert!(envelopes.next().is_none());
+    }
+
+    /// The head's row is checked like any other before it is sent: its
+    /// payload is compared with no successor's bid, but a requester that
+    /// cannot decode it would drop the whole answer.
+    #[test]
+    fn a_corrupt_row_at_the_full_head_is_an_error() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let mut parent = H256::ZERO;
+        for slot in 1..=2 {
+            let block = gloas_test_block(slot, parent);
+            parent = block.message_hash_tree_root();
+            store.insert_signed_block(parent, block).expect("insert");
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(parent))
+                .expect("advance head");
+            store.insert_verified_payload(slot, &test_envelope(parent));
+        }
+        store.set_head_payload_status(parent, PayloadStatus::Full);
+        let mut batch = backend.begin_write().expect("write batch");
+        let rows = vec![(encode_slot_root_key(2, &parent), vec![0xff; 16])];
+        batch
+            .put_batch(Table::ExecutionPayloadEnvelopes, rows)
+            .expect("put");
+        batch.commit().expect("commit");
+
+        let mut envelopes = store.canonical_execution_payload_envelopes(1, 2);
+        assert_eq!(envelopes.next().expect("slot 1").expect("reads").slot, 1);
+        assert!(envelopes.next().expect("the head").is_err());
+        assert!(envelopes.next().is_none());
+    }
+
+    /// The block after the window is found with one seek, whatever the run
+    /// of empty slots before it: planning costs the same reads when that
+    /// block is a hundred thousand slots on as when it is the next slot.
+    #[test]
+    fn the_successor_past_the_window_is_sought_not_scanned_for() {
+        const GAP: u64 = 100_000;
+        let counts = Arc::new(ReadCounts::default());
+        let backend = Arc::new(CountingBackend {
+            inner: InMemoryBackend::new(),
+            counts: counts.clone(),
+        });
+        let mut store = Store::init_beacon(
+            backend,
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        // Blocks at slots 1 and 2, then nothing until the head.
+        let mut parent = H256::ZERO;
+        let mut roots = Vec::new();
+        for slot in [1, 2, 2 + GAP] {
+            let block = gloas_test_block(slot, parent);
+            parent = block.message_hash_tree_root();
+            store.insert_signed_block(parent, block).expect("insert");
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(parent))
+                .expect("advance head");
+            store.insert_verified_payload(slot, &test_envelope(parent));
+            roots.push(parent);
+        }
+
+        let gets_before = counts.gets(Table::BlockRoots);
+        let seeks_before = counts.seeks(Table::BlockRoots);
+        let envelopes = store.canonical_execution_payload_envelopes(1, 2);
+        // The window's own two slots, and nothing for the gap.
+        assert_eq!(counts.gets(Table::BlockRoots) - gets_before, 2);
+        assert_eq!(counts.seeks(Table::BlockRoots) - seeks_before, 1);
+        // Slot 2's payload is judged by the block across the gap.
+        let slots: Vec<u64> = envelopes
+            .map(|stored| stored.expect("reads").slot)
+            .collect();
+        assert_eq!(slots, vec![1, 2]);
+
+        // A window that ends at the head has no successor to find.
+        let envelopes = store.canonical_execution_payload_envelopes(2 + GAP, 2 + GAP);
+        assert_eq!(envelopes.remaining(), 0);
+        store.set_head_payload_status(roots[2], PayloadStatus::Full);
+        let envelopes = store.canonical_execution_payload_envelopes(2 + GAP, 2 + GAP);
+        assert_eq!(envelopes.remaining(), 1);
+    }
+
+    /// A window before gloas is answered without reading the chain, and one
+    /// that straddles the fork is planned from the fork's first slot: the
+    /// blocks before it, which carry whole execution payloads, are never
+    /// loaded to look for a bid they do not have.
+    #[test]
+    fn slots_before_gloas_are_not_planned() {
+        let counts = Arc::new(ReadCounts::default());
+        let backend = Arc::new(CountingBackend {
+            inner: InMemoryBackend::new(),
+            counts: counts.clone(),
+        });
+        let first_gloas = slots_per_epoch();
+        let mut store = Store::init_beacon(
+            backend,
+            0,
+            gloas_config_from(1),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, beacon_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        // A block in every slot: pre-gloas ones up to the fork, then three
+        // gloas blocks, each with an envelope the next one builds on.
+        let mut parent = H256::ZERO;
+        let mut gloas_roots = Vec::new();
+        for slot in 1..first_gloas + 3 {
+            let block = if slot < first_gloas {
+                beacon_test_block(slot, parent)
+            } else {
+                gloas_test_block(slot, parent)
+            };
+            parent = block.message_hash_tree_root();
+            store.insert_signed_block(parent, block).expect("insert");
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(parent))
+                .expect("advance head");
+            if slot >= first_gloas {
+                store.insert_verified_payload(slot, &test_envelope(parent));
+                gloas_roots.push(parent);
+            }
+        }
+        store.set_head_payload_status(parent, PayloadStatus::Full);
+        let reads = || {
+            [Table::BlockRoots, Table::BlockHeaders, Table::Metadata]
+                .map(|table| counts.gets(table))
+        };
+
+        // Entirely before the fork: nothing is read, nothing is planned.
+        let before = reads();
+        let mut envelopes = store.canonical_execution_payload_envelopes(1, first_gloas - 1);
+        assert_eq!(envelopes.remaining(), 0);
+        assert!(envelopes.next().is_none());
+        assert_eq!(reads(), before);
+
+        // Across the fork: the plan starts at the fork's first slot, so the
+        // only blocks decoded are gloas ones (the successors of the first two
+        // gloas blocks, and the head for its slot).
+        let before = reads();
+        let envelopes = store.canonical_execution_payload_envelopes(1, first_gloas + 2);
+        assert_eq!(envelopes.remaining(), 3);
+        let [_, headers_before, _] = before;
+        let [_, headers_after, _] = reads();
+        assert_eq!(headers_after - headers_before, 3);
+        let slots: Vec<u64> = envelopes
+            .map(|stored| stored.expect("reads").slot)
+            .collect();
+        assert_eq!(slots, vec![first_gloas, first_gloas + 1, first_gloas + 2]);
+
+        // Mainnet schedules no gloas: every window is before the fork.
+        let unscheduled = Store::init_beacon(
+            Arc::new(InMemoryBackend::new()),
+            0,
+            Config::mainnet(),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        let envelopes = unscheduled.canonical_execution_payload_envelopes(0, u64::MAX);
+        assert_eq!(envelopes.remaining(), 0);
     }
 
     #[test]
