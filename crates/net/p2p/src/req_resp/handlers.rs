@@ -3747,6 +3747,7 @@ pub(crate) mod tests {
             store,
             blockchain: None,
             wire: built.wire,
+            subscription_allowlist: built.subscription_allowlist,
             connected_peers: HashMap::new(),
             peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),
