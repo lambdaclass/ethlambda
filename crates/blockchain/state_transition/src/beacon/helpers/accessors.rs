@@ -158,17 +158,36 @@ pub fn max_committees_per_slot(fork: ForkName) -> u64 {
     }
 }
 
-/// [`committee_count_per_slot`] under `fork`'s cap.
+/// [`committee_count_per_slot`] under `fork`'s static cap.
 pub fn committee_count_per_slot_for(fork: ForkName, active_count: u64) -> u64 {
     let ideal = active_count / preset::slots_per_epoch() / preset::target_committee_size();
     ideal.clamp(1, max_committees_per_slot(fork))
 }
 
+/// Committee count per slot for `epoch` on `fork` (PR-5879): when `fork` is
+/// [`ForkName::Pq`] and `X_COMMITTEE_COUNTS` rotation is enabled, returns the
+/// stage entry `X_COMMITTEE_COUNTS[(epoch / 8) % len]`; otherwise uses the
+/// static cap rule.
+pub fn committee_count_per_slot_at_epoch(fork: ForkName, epoch: Epoch, active_count: u64) -> u64 {
+    if fork == ForkName::Pq
+        && let Some(rotated) = ethlambda_types::beacon::config::x_committee_count_at_epoch(epoch)
+    {
+        return rotated;
+    }
+    committee_count_per_slot_for(fork, active_count)
+}
+
 /// How many committees each slot of `epoch` has.
 ///
 /// At least one, so a small chain still produces committees, and at most
-/// `MAX_COMMITTEES_PER_SLOT` (`MAX_COMMITTEES_PER_SLOT_PQ` on a PQ state).
+/// `MAX_COMMITTEES_PER_SLOT` (`X_COMMITTEE_COUNTS` stage or
+/// `X_MAX_COMMITTEE_COUNT_PER_SLOT` on a PQ state).
 pub fn get_committee_count_per_slot(state: &BeaconState, epoch: Epoch) -> u64 {
+    if state.fork_name() == ForkName::Pq
+        && let Some(rotated) = ethlambda_types::beacon::config::x_committee_count_at_epoch(epoch)
+    {
+        return rotated;
+    }
     committee_count_per_slot_for(
         state.fork_name(),
         get_active_validator_indices(state, epoch).len() as u64,
@@ -215,7 +234,7 @@ pub fn get_committee_count_per_slot(state: &BeaconState, epoch: Epoch) -> u64 {
 pub fn build_epoch_committees(state: &BeaconState, epoch: Epoch) -> EpochCommittees {
     let active_indices = get_active_validator_indices(state, epoch);
     let committees_per_slot =
-        committee_count_per_slot_for(state.fork_name(), active_indices.len() as u64);
+        committee_count_per_slot_at_epoch(state.fork_name(), epoch, active_indices.len() as u64);
     let seed = get_seed(state, epoch, constants::DOMAIN_BEACON_ATTESTER);
     // The active set's own buffer becomes the shuffled set, so a build holds
     // one validator-sized list at a time, not a permutation and a gathered
@@ -267,10 +286,17 @@ fn shuffling_key(state: &BeaconState, epoch: Epoch) -> Option<ShufflingKey> {
     // see this function's documentation for why that is sound.
     let decision_slot = compute_start_slot_at_epoch(epoch.saturating_sub(1)).saturating_sub(1);
     let decision_root = get_block_root_at_slot(state, decision_slot).ok()?;
+    let fork = state.fork_name();
+    let max_committees_per_slot = if fork == ForkName::Pq {
+        ethlambda_types::beacon::config::x_committee_count_at_epoch(epoch)
+            .unwrap_or_else(|| max_committees_per_slot(fork))
+    } else {
+        max_committees_per_slot(fork)
+    };
     Some(ShufflingKey {
         epoch,
         decision_root,
-        max_committees_per_slot: max_committees_per_slot(state.fork_name()),
+        max_committees_per_slot,
     })
 }
 
@@ -683,7 +709,7 @@ pub fn get_beacon_committee(
     let epoch = compute_epoch_at_slot(slot);
     let active_indices = get_active_validator_indices(state, epoch);
     let committees_per_slot =
-        committee_count_per_slot_for(state.fork_name(), active_indices.len() as u64);
+        committee_count_per_slot_at_epoch(state.fork_name(), epoch, active_indices.len() as u64);
     compute_committee(
         &active_indices,
         get_seed(state, epoch, constants::DOMAIN_BEACON_ATTESTER),

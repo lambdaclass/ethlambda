@@ -411,19 +411,29 @@ impl ValidatorDefinitions {
                 path: keystore_path.display().to_string(),
                 source,
             })?;
-            let pubkey = crate::keys::keystore::Keystore::from_json(&json)
+            let raw_pubkey = crate::keys::keystore::Keystore::from_json(&json)
                 .ok()
                 .and_then(|keystore| keystore.pubkey)
                 .ok_or_else(|| Error::Keystore {
                     path: keystore_path.display().to_string(),
                     reason: "a discovered keystore must name its public key".to_string(),
                 })?;
-            let pubkey = format!("0x{}", pubkey.trim_start_matches("0x"));
+            let bare = raw_pubkey.trim_start_matches("0x");
+            let pubkey = format!("0x{bare}");
+            let dir_name = entry.file_name();
+            let voting_keystore_password_path = [
+                secrets_dir.join(&pubkey),
+                secrets_dir.join(bare),
+                secrets_dir.join(dir_name),
+            ]
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| secrets_dir.join(&pubkey));
             definitions.push(ValidatorDefinition {
                 enabled: true,
                 signing: SigningDefinition::LocalKeystore {
                     voting_keystore_path: keystore_path,
-                    voting_keystore_password_path: secrets_dir.join(&pubkey),
+                    voting_keystore_password_path,
                 },
                 voting_public_key: pubkey,
                 suggested_fee_recipient: None,

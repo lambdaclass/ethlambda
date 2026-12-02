@@ -165,7 +165,8 @@ something specific here.
 |---|---|---|
 | `--network` | `mainnet` | A built-in network name (`mainnet`, `sepolia`, `hoodi` or `plataberget`), or a path to a directory of published network files. A value containing a slash is always a path, so `mainnet` is the built-in and `./mainnet` is a directory. The directory must hold `config.yaml` and `genesis.ssz`, and may hold `bootstrap_nodes.yaml` or `bootstrap_nodes.txt` |
 | `--bootnodes` | none: the network's own list alone | Extra bootnodes: ENRs and multiaddrs, comma-separated, and the flag may be repeated. Added to the resolved network's own list, never replacing it. A bad entry is a startup error, and a file path is no longer accepted. See [Bootnodes on `beacon`](#bootnodes-on-beacon) |
-| `--pq-prover-threads` | `0` | How many threads leanVM's in-process prover runs on, 0 for one per core; more than the machine's cores are lowered to them with a warning. Read only on a network that schedules PQ, where the node makes and checks the fork's attestation proofs with leanVM bindings v0.19.0 (`351f7ae4`, the release pq-devnet-1 runs, and the only one it takes). The node proves and verifies one signature at startup and refuses to start if that fails. The image's `ethlambda-pq` script, pq-devnet-0's sidecar supervisor, is now a shim that execs `ethlambda` and maps `LEANVM_THREADS` to this flag |
+| `--pq-prover-threads` | `0` | How many threads leanVM's in-process prover runs on, 0 for one per core; more than the machine's cores are lowered to them with a warning. Read only on a network that schedules PQ, where the node makes and checks the fork's attestation proofs with leanVM bindings v0.19.0 (`351f7ae4`, the release pq-devnet-1/pq-devnet-2 run, and the only one it takes). The node proves and verifies one signature at startup and refuses to start if that fails. The image's `ethlambda-pq` script, pq-devnet-0's sidecar supervisor, is now a shim that execs `ethlambda` and maps `LEANVM_THREADS` to this flag |
+| `--telemetry-events` | off | Comma-separated telemetry event families to export over OTLP Logs (`pq` in `eth.telemetry/0.3`). Configured via standard `OTEL_EXPORTER_OTLP_LOGS_*` / `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES` (requiring `eth.node.id`), and `OTEL_SERVICE_NAME` environment variables |
 
 `genesis_validators_root` and `genesis_time`, which the fork digest that keys
 every gossip topic, the ENR `eth2` entry and discv5 admission is computed from,
@@ -374,7 +375,7 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 |---|---|---|
 | `--beacon-nodes` | required | Base URLs of the beacon nodes to use, comma-separated or repeated. Tried in list order; the first that answers serves the request, so the order is a preference, not load balancing |
 | `--validators-dir` | required | Directory holding the EIP-2335 keystores and `validator_definitions.yml`, which also lists the keys a remote signer holds (see [Remote signing](#remote-signing-web3signer)). Without that file, keystores in the Lighthouse layout (`<0xpubkey>/voting-keystore.json`, password in `--secrets-dir/<0xpubkey>`) are discovered and the file is written |
-| `--secrets-dir` | required | Directory holding one password file per keystore, named after the validator's public key |
+| `--secrets-dir` | `<validators-dir>/secrets` | Directory holding one password file per keystore, named after the validator's public key. Optional when PQ keys come solely from `--pq-mnemonic` or `--pq-seeds-file` |
 | `--http-address` | `127.0.0.1` | Bind address for the metrics and keymanager servers |
 | `--metrics-port` | `5064` | Prometheus metrics port |
 | `--keymanager-port` | `5062` | Keymanager API port. Only bound with `--enable-keymanager` |
@@ -390,6 +391,16 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 | `--init-slashing-protection` | off | Register every loaded key with no slashing-protection record as never having signed, instead of refusing to start. Dangerous: only for keys that have signed nothing anywhere for at least two epochs, and even then it rules out a double vote only, not a surround of an older vote; a key with a history should bring it instead. Never lowers an existing record; remove it once the keys are registered, and startup warns while it is set for nothing |
 | `--enable-doppelganger-protection` | off | Sign no attestation or block for a validator until the beacon node has seen it stay silent for a full epoch, and stop if it sees one act meanwhile. Applies at every start and to every key the keymanager API imports, and costs two to three epochs of attestations each time. See [Doppelganger protection](#doppelganger-protection) |
 | `--disable-event-stream` | off | Read no beacon node's event stream, so every attestation, sync committee message and payload timeliness committee vote waits for its offset into the slot. One flag for what Lighthouse splits between `--disable-beacon-head-monitor` and `--disable-payload-available-monitor`; Prysm's nearest is `--disable-attest-timely`. For a node whose stream is broken, or a proxy in front of it that holds events back. See [Duties start on the block](#duties-start-on-the-block) |
+| `--vrf-state-url` | none | URL or path of precomputed 1028-byte VRF tree state records (`vrf_state_url`), indexed by validator index on a PQ network |
+| `--xmss-cache-url` | none | URL or path of precomputed 14696-byte leanXMSS tree cache records (`xmss_cache_url`), indexed by validator index on a PQ network |
+| `--pq-mnemonic` | none | BIP-39 mnemonic (or `ETHLAMBDA_PQ_MNEMONIC`) to derive ERC-8517 PQ account seeds at `m/5326/3600/<chain_id>/<role>/<account>`. Requires `--pq-account-max` |
+| `--pq-passphrase` | empty | Optional BIP-39 passphrase (or `ETHLAMBDA_PQ_PASSPHRASE`) for `--pq-mnemonic` |
+| `--pq-chain-id` | beacon node's `DEPOSIT_CHAIN_ID` | Explicit ERC-8517 `chain_id` (`1 <= chain_id < 2^31`) for `--pq-mnemonic`; refused if it disagrees with `DEPOSIT_CHAIN_ID` |
+| `--pq-role` | `validator` | ERC-8517 role (`validator` or `builder`) for `--pq-mnemonic` |
+| `--pq-account-min` | `0` | First ERC-8517 account index (inclusive, `< 2^31`) for `--pq-mnemonic` |
+| `--pq-account-max` | none | Last ERC-8517 account index (exclusive, `<= 2^31`) for `--pq-mnemonic` |
+| `--pq-seeds-file` | none | File of ERC-8517 account seeds (`eth2-val-tools pq-seeds` JSON / JSON lines, or one `0x`-prefixed 32-byte hex seed per line) |
+| `--telemetry-events` | off | Comma-separated telemetry event families to export over OTLP Logs (`pq` in `eth.telemetry/0.3`), configured via standard `OTEL_*` environment variables |
 
 ### What it does today
 
@@ -969,6 +980,25 @@ falls in. From deneb on that is `CAPELLA_FORK_VERSION` whatever epoch the exit
 names (EIP-7044), an epoch from before deneb included, so a pre-signed exit
 stays valid across every fork to come. The command signs that way, and the
 [keymanager API](#the-keymanager-api)'s `voluntary_exit` route does too.
+
+## `pq-keys`
+
+Generates ERC-8517 post-quantum genesis key files (`<name>.bin`, `<name>.vrf`,
+and optionally `<name>.xmss`) at `m/5326/3600/<chain_id>/<role>/<account>` for
+a PQ-from-genesis devnet. Existing valid records in `--output-dir` are verified
+and reused so interrupted runs resume cleanly.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--mnemonic` | required | BIP-39 mnemonic (or `ETHLAMBDA_PQ_KEYS_MNEMONIC`) |
+| `--passphrase` | empty | Optional BIP-39 passphrase (or `ETHLAMBDA_PQ_KEYS_PASSPHRASE`) |
+| `--chain-id` | required | Target network's EIP-155 / `DEPOSIT_CHAIN_ID` (`1 <= chain_id < 2^31`) |
+| `--role` | `validator` | ERC-8517 role (`validator` or `builder`; builders write zeroed VRF roots and no `.vrf` file) |
+| `--start` | `0` | First account index to generate (`--start + --count <= 2^31`) |
+| `--count` | required | Number of accounts to generate (`>= 1`) |
+| `--output-dir` | required | Output directory for `<name>.bin`, `<name>.vrf`, and `<name>.xmss` |
+| `--name` | `sha256("leanxmss-erc8517-keys" \|\| chain_id_be8 \|\| seed)[..8]` | Override base file stem `<name>` |
+| `--write-xmss-cache` | `false` | Also write `<name>.xmss` (`14696` bytes per index: top tree plus genesis attestation and per-slot bottom trees) |
 
 ## `pq-prover-check`
 

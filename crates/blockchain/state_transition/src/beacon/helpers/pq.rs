@@ -324,6 +324,54 @@ pub fn initialize_aggregation_committee_window(
         .expect("one empty epoch and MIN_SEED_LOOKAHEAD + 1 computed ones fill the window"))
 }
 
+/// Setup-only validation of an `X_COMMITTEE_COUNTS` experiment genesis state
+/// against `config` (consensus-specs PR-5879).
+pub fn validate_pq_rotation_genesis(
+    config: &ethlambda_types::beacon::config::Config,
+    state: &BeaconState,
+) -> std::result::Result<(), ethlambda_types::beacon::config::PqCommitteeConfigError> {
+    use ethlambda_types::beacon::config::PqCommitteeConfigError;
+
+    let cap = ethlambda_types::beacon::config::select_pq_committee_config(config)?;
+    if config.x_committee_counts.is_empty() {
+        return Ok(());
+    }
+    let BeaconState::Pq(inner) = state else {
+        return Err(PqCommitteeConfigError::GenesisNotPq);
+    };
+    if state.slot() != 0 {
+        return Err(PqCommitteeConfigError::GenesisNotPq);
+    }
+    let active =
+        crate::beacon::helpers::accessors::get_active_validator_indices(state, 0).len() as u64;
+    let ordinary =
+        (active / preset::slots_per_epoch() / preset::target_committee_size()).clamp(1, cap);
+    let max_per_committee = preset::MAX_VALIDATORS_PER_COMMITTEE as u64;
+    for &count in config.x_committee_counts.entries() {
+        let Some(committees) = preset::slots_per_epoch().checked_mul(count) else {
+            return Err(PqCommitteeConfigError::InfeasibleStage {
+                count,
+                active_validators: active,
+            });
+        };
+        if count > ordinary
+            || active < committees
+            || active.div_ceil(committees) > max_per_committee
+        {
+            return Err(PqCommitteeConfigError::InfeasibleStage {
+                count,
+                active_validators: active,
+            });
+        }
+    }
+    let expected_window = initialize_aggregation_committee_window(state)
+        .map_err(|_| PqCommitteeConfigError::GenesisWindowMismatch)?;
+    if inner.aggregation_committee_window != expected_window {
+        return Err(PqCommitteeConfigError::GenesisWindowMismatch);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Attestations
 // ---------------------------------------------------------------------------
@@ -669,5 +717,58 @@ mod tests {
         let gloas = crate::beacon::helpers::test_state::with_validators_at(ForkName::Gloas, 8);
         assert_eq!(min_attestation_inclusion_delay(&pq), 2);
         assert_eq!(min_attestation_inclusion_delay(&gloas), 1);
+    }
+
+    #[test]
+    fn rotating_committee_geometry_rotates_every_eight_epochs_and_validates_genesis() {
+        use crate::beacon::helpers::accessors::{
+            build_epoch_committees, get_beacon_committee, get_committee_count_per_slot,
+        };
+        use ethlambda_types::beacon::config::{
+            CommitteeCounts, Config, PqCommitteeConfigError, set_x_committee_counts_for_test,
+        };
+
+        let spe = preset::slots_per_epoch();
+        let target = preset::target_committee_size();
+        // 2 * spe * target active validators gives ordinary count = 2, allowing stages [2, 1].
+        let n = (2 * spe * target) as usize;
+        let mut state = crate::beacon::helpers::test_state::with_validators_at(ForkName::Pq, n);
+
+        let mut config = Config::active();
+        config.pq_fork_epoch = 0;
+        config.x_committee_counts = CommitteeCounts::try_new(vec![2, 1]).unwrap();
+        set_x_committee_counts_for_test(&[2, 1]);
+
+        if let BeaconState::Pq(inner) = &mut state {
+            inner.slot = 0;
+        }
+        let window = initialize_aggregation_committee_window(&state).unwrap();
+        if let BeaconState::Pq(inner) = &mut state {
+            inner.aggregation_committee_window = window;
+        }
+        validate_pq_rotation_genesis(&config, &state).expect("valid rotating genesis");
+
+        for (epoch, expected) in [(0, 2), (7, 2), (8, 1), (15, 1), (16, 2)] {
+            assert_eq!(get_committee_count_per_slot(&state, epoch), expected);
+            let epoch_committees = build_epoch_committees(&state, epoch);
+            assert_eq!(epoch_committees.committees_per_slot(), expected);
+            let slot = compute_start_slot_at_epoch(epoch);
+            for idx in 0..expected {
+                assert_eq!(
+                    epoch_committees.committee(slot, idx).unwrap(),
+                    get_beacon_committee(&state, slot, idx).unwrap().as_slice()
+                );
+            }
+        }
+
+        // Stage [4] exceeds ordinary count 2 for this validator count -> refused.
+        let mut infeasible = config.clone();
+        infeasible.x_committee_counts = CommitteeCounts::try_new(vec![4]).unwrap();
+        assert!(matches!(
+            validate_pq_rotation_genesis(&infeasible, &state),
+            Err(PqCommitteeConfigError::InfeasibleStage { count: 4, .. })
+        ));
+
+        set_x_committee_counts_for_test(&[]);
     }
 }

@@ -59,7 +59,7 @@ pub(crate) enum NetworkDirError {
     CommitteeCap {
         path: PathBuf,
         #[source]
-        source: ethlambda_types::beacon::config::CommitteeCapTooLarge,
+        source: ethlambda_types::beacon::config::PqCommitteeConfigError,
     },
     // `{fork:?}` rather than `{fork}`: `ForkName` exposes `as_str` and does not
     // implement `Display`.
@@ -120,10 +120,18 @@ impl NetworkDir {
         let fork = parsed.config.fork_at_epoch(0);
         let genesis_state = BeaconState::from_ssz(fork, &genesis_bytes).map_err(|err| {
             NetworkDirError::Genesis {
-                path: genesis_path,
+                path: genesis_path.clone(),
                 fork,
                 reason: format!("{err:?}"),
             }
+        })?;
+        ethlambda_state_transition::beacon::helpers::pq::validate_pq_rotation_genesis(
+            &parsed.config,
+            &genesis_state,
+        )
+        .map_err(|source| NetworkDirError::CommitteeCap {
+            path: config_path.clone(),
+            source,
         })?;
 
         let bootnodes = read_bootnodes(base)?;

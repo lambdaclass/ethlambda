@@ -1,37 +1,67 @@
-//! EIP-2335 keystore decryption.
+//! EIP-2335 (BLS, v4) and ERC-8519 (`leanxmss`, v5) keystore decryption.
 //!
-//! The format every staking tool emits: a JSON document holding a key-derivation
-//! function (scrypt or pbkdf2), a checksum that verifies the password before any
-//! decryption is attempted, and the secret under aes-128-ctr.
+//! Version 4 encrypts a 32-byte BLS secret key under `aes-128-ctr` with a
+//! 32-byte KDF output (`derived[0..16]` for the cipher, `derived[16..32]` for
+//! the SHA-256 checksum).
+//!
+//! Version 5 (ERC-8519) encrypts a 32-byte ERC-8517 account seed under
+//! `aes-256-ctr` with a 64-byte KDF output (`derived[0..32]` for the cipher,
+//! `derived[32..64]` for the SHA-256 checksum), records `scheme: "leanxmss"`
+//! and the 32-byte leanXMSS `pubkey` in clear, and records the ERC-8517
+//! derivation `path` (or `""` when unknown).
 
+use ethlambda_crypto::pq_keys::{self, PqAccountPath, PqRole};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use crate::error::{EIP2335_KEYSTORE_VERSION, Error, Result};
+use crate::error::{EIP2335_KEYSTORE_VERSION, ERC8519_KEYSTORE_VERSION, Error, Result};
+
+/// The `scheme` field required by ERC-8519 v5 post-quantum keystores.
+pub const LEANXMSS_KEYSTORE_SCHEME: &str = "leanxmss";
+
+/// Decrypted contents of either an EIP-2335 (v4) or ERC-8519 (v5) keystore.
+pub enum DecryptedKeystore {
+    /// EIP-2335 v4: 32-byte big-endian BLS secret key.
+    Bls(Zeroizing<[u8; 32]>),
+    /// ERC-8519 v5: 32-byte ERC-8517 account seed, its declared 32-byte
+    /// leanXMSS public key, and its optional parsed ERC-8517 path.
+    PqAccount {
+        account_seed: Zeroizing<[u8; 32]>,
+        pubkey: [u8; 32],
+        path: Option<PqAccountPath>,
+    },
+}
+
+impl std::fmt::Debug for DecryptedKeystore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bls(_) => f.write_str("DecryptedKeystore::Bls(..)"),
+            Self::PqAccount { pubkey, path, .. } => f
+                .debug_struct("DecryptedKeystore::PqAccount")
+                .field("pubkey", &hex::encode(pubkey))
+                .field("path", path)
+                .finish_non_exhaustive(),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct Keystore {
     /// The key-derivation, checksum and cipher parameters, plus the
     /// encrypted secret.
     pub crypto: Crypto,
-    /// The validator's BLS public key, hex-encoded.
+    /// Scheme identifier (`"leanxmss"` on ERC-8519 v5 keystores; absent on v4).
+    pub scheme: Option<String>,
+    /// Public key in hex (48-byte BLS pubkey on v4; 32-byte leanXMSS pubkey on v5).
     pub pubkey: Option<String>,
-    /// The keystore's HD derivation path (e.g. `m/12381/60/0/0`).
-    ///
-    /// ERC-2335 marks this required, but `decrypt` never reads it: refusing
-    /// a keystore that would otherwise decrypt correctly would reject real
-    /// operator key material over metadata this client has no use for.
+    /// HD derivation path (`m/12381/...` on v4, `m/5326/3600/...` or `""` on v5).
     pub path: Option<String>,
     /// A UUID identifying this keystore.
-    ///
-    /// ERC-2335 marks this required too, but `decrypt` never reads it
-    /// either, for the same reason `path` stays optional.
     pub uuid: Option<String>,
-    /// The ERC-2335 schema version; only [`EIP2335_KEYSTORE_VERSION`] decrypts.
+    /// Schema version: `4` (EIP-2335) or `5` (ERC-8519).
     pub version: u64,
     /// Where this keystore's JSON came from, used only to build error
-    /// messages. Not part of the ERC-2335 schema: set by the constructor,
-    /// never deserialized.
+    /// messages.
     #[serde(skip)]
     source: String,
 }
@@ -64,7 +94,7 @@ pub struct Checksum {
 
 #[derive(Debug, Deserialize)]
 pub struct Cipher {
-    /// The cipher function; only `aes-128-ctr` is supported.
+    /// The cipher function: `aes-128-ctr` (v4) or `aes-256-ctr` (v5).
     pub function: String,
     /// The cipher's parameters.
     pub params: CipherParams,
@@ -78,6 +108,9 @@ pub struct CipherParams {
     pub iv: String,
 }
 
+/// Verified ERC-8519 v5 keystore material: `(account_seed, xmss_pubkey, path)`.
+pub type DecryptedPqKeystore = (Zeroizing<[u8; 32]>, [u8; 32], Option<PqAccountPath>);
+
 impl Keystore {
     /// Parse a keystore from its JSON form.
     pub fn from_json(json: &str) -> Result<Self> {
@@ -89,9 +122,6 @@ impl Keystore {
         Ok(keystore)
     }
 
-    /// Build a keystore error pointing at wherever this keystore's JSON came
-    /// from, so a later file-loading constructor only has to change what it
-    /// sets `source` to, not every call site that raises an error.
     fn keystore_error(&self, reason: impl Into<String>) -> Error {
         Error::Keystore {
             path: self.source.clone(),
@@ -99,25 +129,68 @@ impl Keystore {
         }
     }
 
-    /// Recover the 32-byte secret key, verifying the password first.
+    /// Recover the 32-byte BLS secret key of an EIP-2335 (v4) keystore,
+    /// verifying the password first.
     ///
-    /// The password check is deliberately a separate step ahead of decryption:
-    /// the checksum tells us the password is right without the cipher ever
-    /// running, which is what lets a wrong password be reported as such rather
-    /// than as 32 bytes of garbage that only fail later at signing time.
-    ///
-    /// The result is wrapped in [`Zeroizing`] so the secret is scrubbed from
-    /// memory on drop rather than lingering for the rest of the process.
+    /// Refuses an ERC-8519 (v5) keystore so a caller expecting a BLS scalar
+    /// never mistakes an account seed for one. Call [`Self::decrypt_any`] where
+    /// both v4 and v5 keystores are accepted.
     pub fn decrypt(&self, password: &str) -> Result<Zeroizing<[u8; 32]>> {
         if self.version != EIP2335_KEYSTORE_VERSION {
             return Err(Error::KeystoreVersion(self.version));
         }
+        self.decrypt_v4(password)
+    }
 
+    /// Decrypt either an EIP-2335 (v4) or an ERC-8519 (v5) keystore.
+    ///
+    /// On v5, checks `scheme == "leanxmss"`, validates `pubkey` (64 lowercase
+    /// hex chars) and `path` (empty or a valid ERC-8517 path), verifies the
+    /// password checksum over `derived[32..64]`, decrypts under `aes-256-ctr`,
+    /// and verifies the fast 16-byte leanXMSS public parameter against
+    /// `pubkey[16..32]` immediately. Full 32-byte public-key verification runs
+    /// when the leanXMSS tree is loaded or built (see [`Self::decrypt_pq_verified`]
+    /// and `pq::derive_and_register`).
+    pub fn decrypt_any(&self, password: &str) -> Result<DecryptedKeystore> {
+        match self.version {
+            EIP2335_KEYSTORE_VERSION => self.decrypt_v4(password).map(DecryptedKeystore::Bls),
+            ERC8519_KEYSTORE_VERSION => self.decrypt_v5_unchecked_root(password),
+            other => Err(Error::KeystoreVersion(other)),
+        }
+    }
+
+    /// Decrypt an ERC-8519 (v5) keystore and immediately build the full
+    /// leanXMSS top tree to verify all 32 bytes of `pubkey` against the
+    /// decrypted account seed, as ERC-8519 requires.
+    pub fn decrypt_pq_verified(&self, password: &str) -> Result<DecryptedPqKeystore> {
+        if self.version != ERC8519_KEYSTORE_VERSION {
+            return Err(Error::KeystoreVersion(self.version));
+        }
+        let DecryptedKeystore::PqAccount {
+            account_seed,
+            pubkey,
+            path,
+        } = self.decrypt_v5_unchecked_root(password)?
+        else {
+            unreachable!("decrypt_v5_unchecked_root always returns PqAccount");
+        };
+        let derived_pubkey = pq_keys::xmss_key(&account_seed).public_key().to_bytes();
+        if derived_pubkey != pubkey {
+            return Err(self.keystore_error(format!(
+                "keystore pubkey {} does not match leanXMSS key {} derived from its account seed",
+                hex::encode(pubkey),
+                hex::encode(derived_pubkey)
+            )));
+        }
+        Ok((account_seed, pubkey, path))
+    }
+
+    fn decrypt_v4(&self, password: &str) -> Result<Zeroizing<[u8; 32]>> {
         let password = normalize_password(password);
-        let derived = self.derive_key(&password)?;
+        let derived = self.derive_key::<32>(&password)?;
 
         let cipher_message = self.decode_hex(&self.crypto.cipher.message)?;
-        if !self.checksum_matches(&derived, &cipher_message)? {
+        if !self.checksum_matches(&derived[16..32], &cipher_message)? {
             return Err(Error::KeystoreBadPassword);
         }
 
@@ -129,8 +202,6 @@ impl Keystore {
         }
 
         let iv = self.decode_hex(&self.crypto.cipher.params.iv)?;
-        // Wrapped as soon as it holds the plaintext (post-decryption), so the
-        // buffer is scrubbed on drop rather than left as an ordinary `Vec`.
         let mut secret = Zeroizing::new(cipher_message);
         self.apply_aes_128_ctr(&derived[..16], &iv, &mut secret)?;
 
@@ -139,36 +210,123 @@ impl Keystore {
                 self.keystore_error(format!("secret is {} bytes, expected 32", secret.len()))
             );
         }
-        // Constructed before the copy rather than after: the secret is never
-        // briefly held in a bare, unwrapped `[u8; 32]` on the stack between
-        // being copied out of `secret` and getting a `Zeroizing` guarantee of
-        // its own.
         let mut out = Zeroizing::new([0u8; 32]);
         out.copy_from_slice(&secret);
         Ok(out)
     }
 
-    /// Run the keystore's KDF over the password, producing the 32-byte
-    /// decryption key whose halves serve two different purposes: the first for
-    /// the cipher, the second for the checksum.
-    fn derive_key(&self, password: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    fn decrypt_v5_unchecked_root(&self, password: &str) -> Result<DecryptedKeystore> {
+        match self.scheme.as_deref() {
+            Some(LEANXMSS_KEYSTORE_SCHEME) => {}
+            Some(other) => {
+                return Err(self.keystore_error(format!(
+                    "unsupported PQ keystore scheme {other:?}, expected {LEANXMSS_KEYSTORE_SCHEME:?}"
+                )));
+            }
+            None => {
+                return Err(self.keystore_error("missing required field `scheme` on v5 keystore"));
+            }
+        }
+        let pubkey_text = self
+            .pubkey
+            .as_deref()
+            .ok_or_else(|| self.keystore_error("missing required field `pubkey` on v5 keystore"))?;
+        let pubkey = self.parse_v5_pubkey(pubkey_text)?;
+        let raw_path = self
+            .path
+            .as_deref()
+            .ok_or_else(|| self.keystore_error("missing required field `path` on v5 keystore"))?;
+        let parsed_path = if raw_path.is_empty() {
+            None
+        } else {
+            Some(
+                PqAccountPath::parse(raw_path)
+                    .map_err(|err| self.keystore_error(err.to_string()))?,
+            )
+        };
+        if self.uuid.is_none() {
+            return Err(self.keystore_error("missing required field `uuid` on v5 keystore"));
+        }
+
+        let password = normalize_password(password);
+        let derived = self.derive_key::<64>(&password)?;
+
+        let cipher_message = self.decode_hex(&self.crypto.cipher.message)?;
+        if !self.checksum_matches(&derived[32..64], &cipher_message)? {
+            return Err(Error::KeystoreBadPassword);
+        }
+
+        if self.crypto.cipher.function != "aes-256-ctr" {
+            return Err(self.keystore_error(format!(
+                "unsupported cipher {} on v5 keystore, expected aes-256-ctr",
+                self.crypto.cipher.function
+            )));
+        }
+
+        let iv = self.decode_hex(&self.crypto.cipher.params.iv)?;
+        let mut secret = Zeroizing::new(cipher_message);
+        self.apply_aes_256_ctr(&derived[..32], &iv, &mut secret)?;
+
+        if secret.len() != 32 {
+            return Err(
+                self.keystore_error(format!("secret is {} bytes, expected 32", secret.len()))
+            );
+        }
+        let mut account_seed = Zeroizing::new([0u8; 32]);
+        account_seed.copy_from_slice(&secret);
+
+        let expected_param = pq_keys::xmss_public_param(&account_seed);
+        if pubkey[16..] != expected_param {
+            return Err(self.keystore_error(format!(
+                "keystore pubkey {} does not match the leanXMSS public parameter of its account seed",
+                hex::encode(pubkey)
+            )));
+        }
+
+        Ok(DecryptedKeystore::PqAccount {
+            account_seed,
+            pubkey,
+            path: parsed_path,
+        })
+    }
+
+    fn parse_v5_pubkey(&self, text: &str) -> Result<[u8; 32]> {
+        let stripped = text.strip_prefix("0x").unwrap_or(text);
+        if stripped.len() != 64
+            || !stripped
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(self
+                .keystore_error("v5 keystore pubkey must be 64 lowercase hexadecimal characters"));
+        }
+        let bytes = hex::decode(stripped)
+            .map_err(|err| self.keystore_error(format!("bad pubkey hex: {err}")))?;
+        bytes
+            .try_into()
+            .map_err(|_| self.keystore_error("v5 keystore pubkey must be 32 bytes"))
+    }
+
+    /// Role recorded in `path`, defaulting to [`PqRole::Validator`] when `path`
+    /// is empty.
+    pub fn pq_role(path: Option<PqAccountPath>) -> PqRole {
+        path.map_or(PqRole::Validator, |parsed| parsed.role)
+    }
+
+    /// Run the keystore's KDF over the password, producing an `N`-byte
+    /// decryption key (`32` for EIP-2335 v4, `64` for ERC-8519 v5).
+    fn derive_key<const N: usize>(&self, password: &[u8]) -> Result<Zeroizing<[u8; N]>> {
         let params = &self.crypto.kdf.params;
         let salt = self.decode_hex(self.string_param(params, "salt")?)?;
         let dklen = self.u64_param(params, "dklen")? as usize;
-        if dklen != 32 {
-            return Err(self.keystore_error(format!("dklen is {dklen}, expected 32")));
+        if dklen != N {
+            return Err(self.keystore_error(format!("dklen is {dklen}, expected {N}")));
         }
 
-        let mut out = Zeroizing::new([0u8; 32]);
+        let mut out = Zeroizing::new([0u8; N]);
         match self.crypto.kdf.function.as_str() {
             "scrypt" => {
                 let n = self.u64_param(params, "n")?;
-                // RFC 7914 (which ERC-2335 references normatively) requires N
-                // to be a power of two: it is scrypt's cost parameter,
-                // expressed to the cipher as log2(N). A value that is not an
-                // exact power of two would silently truncate through
-                // `trailing_zeros`, deriving the wrong key and surfacing as a
-                // bad-password error instead of the corrupt file it is.
                 if n < 2 || !n.is_power_of_two() {
                     return Err(self
                         .keystore_error(format!("scrypt n must be a power of two >= 2, got {n}")));
@@ -179,10 +337,8 @@ impl Keystore {
                 let p = self.u64_param(params, "p")?;
                 let p = u32::try_from(p)
                     .map_err(|_| self.keystore_error(format!("scrypt p={p} out of range")))?;
-                // n was just verified to be an exact power of two, so this
-                // recovers its exponent rather than truncating it.
                 let log_n = n.trailing_zeros() as u8;
-                let scrypt_params = scrypt::Params::new(log_n, r, p, 32)
+                let scrypt_params = scrypt::Params::new(log_n, r, p, N)
                     .map_err(|err| self.keystore_error(format!("bad scrypt params: {err}")))?;
                 scrypt::scrypt(password, &salt, &scrypt_params, out.as_mut())
                     .map_err(|err| self.keystore_error(format!("scrypt failed: {err}")))?;
@@ -205,8 +361,7 @@ impl Keystore {
         Ok(out)
     }
 
-    /// `sha256(derived_key[16..32] | cipher_message) == checksum.message`.
-    fn checksum_matches(&self, derived: &[u8; 32], cipher_message: &[u8]) -> Result<bool> {
+    fn checksum_matches(&self, dk_slice: &[u8], cipher_message: &[u8]) -> Result<bool> {
         if self.crypto.checksum.function != "sha256" {
             return Err(self.keystore_error(format!(
                 "unsupported checksum {}",
@@ -215,7 +370,7 @@ impl Keystore {
         }
         use sha2::Digest as _;
         let mut hasher = sha2::Sha256::new();
-        hasher.update(&derived[16..32]);
+        hasher.update(dk_slice);
         hasher.update(cipher_message);
         let expected = self.decode_hex(&self.crypto.checksum.message)?;
         Ok(hasher.finalize().as_slice() == expected.as_slice())
@@ -225,6 +380,15 @@ impl Keystore {
         use aes::cipher::{KeyIvInit as _, StreamCipher as _};
         type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
         let mut cipher = Aes128Ctr::new_from_slices(key, iv)
+            .map_err(|err| self.keystore_error(format!("bad aes key or iv: {err}")))?;
+        cipher.apply_keystream(data);
+        Ok(())
+    }
+
+    fn apply_aes_256_ctr(&self, key: &[u8], iv: &[u8], data: &mut [u8]) -> Result<()> {
+        use aes::cipher::{KeyIvInit as _, StreamCipher as _};
+        type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
+        let mut cipher = Aes256Ctr::new_from_slices(key, iv)
             .map_err(|err| self.keystore_error(format!("bad aes key or iv: {err}")))?;
         cipher.apply_keystream(data);
         Ok(())
@@ -250,16 +414,9 @@ impl Keystore {
     }
 }
 
-/// EIP-2335 requires NFKD normalization, then stripping the C0/C1 control
-/// codes, then UTF-8 encoding, in that order. The control-code strip must
-/// happen on Unicode scalar values, not on already-encoded bytes: a C1 code
-/// point (U+0080-U+009F) is two bytes in UTF-8, and so is every other
-/// character above U+007F, so a byte in that same numeric range can be an
-/// unrelated character's continuation byte. Filtering post-encoding would
-/// corrupt any such character instead of leaving it alone.
-///
-/// Wrapped in [`Zeroizing`] since this buffer holds the operator's password
-/// in a form directly usable by the KDF.
+/// EIP-2335 / ERC-8519 password normalization: NFKD normalization, then
+/// stripping the C0, Delete and C1 control codes on Unicode scalar values,
+/// then UTF-8 encoding.
 fn normalize_password(password: &str) -> Zeroizing<Vec<u8>> {
     use unicode_normalization::UnicodeNormalization as _;
     Zeroizing::new(
@@ -275,11 +432,16 @@ fn normalize_password(password: &str) -> Zeroizing<Vec<u8>> {
 mod tests {
     use super::*;
 
-    /// The password from the EIP-2335 test vectors. Both keystores use it.
+    /// The password from the EIP-2335 and ERC-8519 test vectors.
     const PASSWORD: &str = "\u{1d531}\u{1d522}\u{1d530}\u{1d531}\u{1d52d}\u{1d51e}\u{1d530}\u{1d530}\u{1d534}\u{1d52c}\u{1d52f}\u{1d521}\u{1f511}";
 
-    /// The secret both test keystores encrypt.
+    /// The secret both v4 test keystores encrypt.
     const SECRET: &str = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
+
+    /// The account seed both ERC-8519 v5 test keystores encrypt (ERC-8517 Test Case 0).
+    const PQ_ACCOUNT_SEED: &str =
+        "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
+    const PQ_PUBKEY: &str = "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04";
 
     const SCRYPT: &str = r#"{
         "crypto": {
@@ -335,6 +497,73 @@ mod tests {
         "version": 4
     }"#;
 
+    const ERC8519_SCRYPT: &str = r#"{
+        "crypto": {
+            "kdf": {
+                "function": "scrypt",
+                "params": {
+                    "dklen": 64,
+                    "n": 262144,
+                    "p": 1,
+                    "r": 8,
+                    "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
+                },
+                "message": ""
+            },
+            "checksum": {
+                "function": "sha256",
+                "params": {},
+                "message": "beacf7fc11c7cc9d51031d749e111ba5fcbd0d7afc7e4bac9d071b4deb3a1003"
+            },
+            "cipher": {
+                "function": "aes-256-ctr",
+                "params": {
+                    "iv": "264daa3f303d7259501c93d997d84fe6"
+                },
+                "message": "418939abcc4966a0a8e8a9963704429ba647c66579fe594b08964fa5dbce5fb2"
+            }
+        },
+        "description": "This is a test keystore that uses scrypt to secure the secret.",
+        "scheme": "leanxmss",
+        "pubkey": "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
+        "path": "m/5326/3600/1/0/0",
+        "uuid": "8c5b9f4a-2f0e-4b6d-9a3c-1e7d5f2b8a60",
+        "version": 5
+    }"#;
+
+    const ERC8519_PBKDF2: &str = r#"{
+        "crypto": {
+            "kdf": {
+                "function": "pbkdf2",
+                "params": {
+                    "dklen": 64,
+                    "c": 262144,
+                    "prf": "hmac-sha256",
+                    "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
+                },
+                "message": ""
+            },
+            "checksum": {
+                "function": "sha256",
+                "params": {},
+                "message": "a205b2c54f55e442302f1b9757abdb17e218c19ec0c507c15bcaea08022c0168"
+            },
+            "cipher": {
+                "function": "aes-256-ctr",
+                "params": {
+                    "iv": "264daa3f303d7259501c93d997d84fe6"
+                },
+                "message": "8e4864769eed6c16d233a8f0a3ae8b273d0369f9acc79a562d171ab1b132e1b8"
+            }
+        },
+        "description": "This is a test keystore that uses PBKDF2 to secure the secret.",
+        "scheme": "leanxmss",
+        "pubkey": "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
+        "path": "m/5326/3600/1/0/0",
+        "uuid": "3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34",
+        "version": 5
+    }"#;
+
     #[test]
     fn decrypts_the_scrypt_vector() {
         let keystore = Keystore::from_json(SCRYPT).expect("parses");
@@ -350,6 +579,57 @@ mod tests {
     }
 
     #[test]
+    fn decrypts_and_verifies_erc8519_scrypt_and_pbkdf2_vectors() {
+        let scrypt = Keystore::from_json(ERC8519_SCRYPT).expect("parses");
+        // v4-only `decrypt` refuses v5 so an account seed is never treated as a BLS key.
+        assert!(matches!(
+            scrypt.decrypt(PASSWORD),
+            Err(Error::KeystoreVersion(5))
+        ));
+        let (seed, pubkey, path) = scrypt.decrypt_pq_verified(PASSWORD).expect("decrypts v5");
+        assert_eq!(hex::encode(*seed), PQ_ACCOUNT_SEED);
+        assert_eq!(hex::encode(pubkey), PQ_PUBKEY);
+        assert_eq!(
+            path,
+            Some(PqAccountPath {
+                chain_id: 1,
+                role: PqRole::Validator,
+                account: 0,
+            })
+        );
+
+        let pbkdf2 = Keystore::from_json(ERC8519_PBKDF2).expect("parses");
+        let DecryptedKeystore::PqAccount {
+            account_seed,
+            pubkey: pbkdf2_pubkey,
+            path: pbkdf2_path,
+        } = pbkdf2.decrypt_any(PASSWORD).expect("decrypts v5")
+        else {
+            panic!("expected PqAccount");
+        };
+        assert_eq!(hex::encode(*account_seed), PQ_ACCOUNT_SEED);
+        assert_eq!(hex::encode(pbkdf2_pubkey), PQ_PUBKEY);
+        assert_eq!(pbkdf2_path, path);
+
+        // Wrong password, unknown scheme, and tampered pubkey are refused.
+        assert!(matches!(
+            pbkdf2.decrypt_any("wrong"),
+            Err(Error::KeystoreBadPassword)
+        ));
+        let bad_scheme = Keystore::from_json(
+            &ERC8519_PBKDF2.replace("\"scheme\": \"leanxmss\"", "\"scheme\": \"unknown\""),
+        )
+        .unwrap();
+        assert!(bad_scheme.decrypt_any(PASSWORD).is_err());
+        let bad_pubkey = Keystore::from_json(&ERC8519_PBKDF2.replace(
+            PQ_PUBKEY,
+            "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b05",
+        ))
+        .unwrap();
+        assert!(bad_pubkey.decrypt_any(PASSWORD).is_err());
+    }
+
+    #[test]
     fn rejects_a_wrong_password_before_decrypting() {
         let keystore = Keystore::from_json(SCRYPT).expect("parses");
         let err = keystore
@@ -362,7 +642,7 @@ mod tests {
     fn rejects_an_unsupported_version() {
         let json = SCRYPT.replace("\"version\": 4", "\"version\": 3");
         let keystore = Keystore::from_json(&json).expect("parses");
-        let err = keystore.decrypt(PASSWORD).expect_err("must reject");
+        let err = keystore.decrypt_any(PASSWORD).expect_err("must reject");
         assert!(matches!(err, Error::KeystoreVersion(3)), "got {err:?}");
     }
 

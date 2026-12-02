@@ -167,18 +167,60 @@ impl<B: BeaconNodeApi> AggregationService<B> {
                 // A 404 also when another aggregator's broadcast already
                 // covers every attester: nothing to publish, as the
                 // specification has it. The node's message says which.
-                Err(Error::BeaconNodeStatus { status: 404, body }) => info!(
-                    %slot,
-                    committee = duty.committee_index,
-                    reason = %body,
-                    "No PQ aggregate to publish for this committee"
-                ),
-                Err(err) => warn!(
-                    %slot,
-                    committee = duty.committee_index,
-                    %err,
-                    "Could not fetch this committee's PQ aggregate"
-                ),
+                Err(Error::BeaconNodeStatus { status: 404, body }) => {
+                    let suppressed = body.contains("covered");
+                    for d in selected
+                        .iter()
+                        .filter(|d| d.committee_index == duty.committee_index)
+                    {
+                        if suppressed {
+                            ethlambda_telemetry::pq_events::duty::committee_suppressed(
+                                slot,
+                                d.committee_index,
+                                d.validator_index,
+                            );
+                        } else {
+                            let key = ethlambda_telemetry::pq_events::duty::committee_key(
+                                slot,
+                                d.committee_index,
+                                d.aggregator_position.unwrap_or(0),
+                            );
+                            ethlambda_telemetry::pq_events::duty::complete(
+                                &key,
+                                "no_inputs",
+                                "no_inputs",
+                                false,
+                            );
+                        }
+                    }
+                    info!(
+                        %slot,
+                        committee = duty.committee_index,
+                        reason = %body,
+                        "No PQ aggregate to publish for this committee"
+                    );
+                }
+                Err(err) => {
+                    for d in selected
+                        .iter()
+                        .filter(|d| d.committee_index == duty.committee_index)
+                    {
+                        let key = ethlambda_telemetry::pq_events::duty::committee_key(
+                            slot,
+                            d.committee_index,
+                            d.aggregator_position.unwrap_or(0),
+                        );
+                        ethlambda_telemetry::pq_events::duty::complete(
+                            &key, "failed", "other", false,
+                        );
+                    }
+                    warn!(
+                        %slot,
+                        committee = duty.committee_index,
+                        %err,
+                        "Could not fetch this committee's PQ aggregate"
+                    );
+                }
             }
         }
 
@@ -190,6 +232,12 @@ impl<B: BeaconNodeApi> AggregationService<B> {
             let pubkey = match parse_pubkey(&duty.pubkey) {
                 Ok(pubkey) => pubkey,
                 Err(err) => {
+                    let key = ethlambda_telemetry::pq_events::duty::committee_key(
+                        slot,
+                        duty.committee_index,
+                        duty.aggregator_position.unwrap_or(0),
+                    );
+                    ethlambda_telemetry::pq_events::duty::complete(&key, "failed", "other", false);
                     warn!(%slot, validator = duty.validator_index, %err, "Duty carried an unreadable pubkey");
                     continue;
                 }
@@ -204,16 +252,26 @@ impl<B: BeaconNodeApi> AggregationService<B> {
                 .aggregate_and_proof_signing_root(message.hash_tree_root(), slot);
             let leaf = crate::pq::slot_leaf(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF);
             let request = crate::pq::SignRequest { pubkey, leaf, root };
-            owed.push((message, request));
+            owed.push((duty, message, request));
         }
         // Signed together, in parallel off this task.
-        let requests = owed.iter().map(|(_, request)| *request).collect();
+        let requests = owed.iter().map(|(_, _, request)| *request).collect();
         let signatures = crate::pq::sign_all(requests).await;
         let mut signed = Vec::with_capacity(owed.len());
-        for ((message, _), signature) in owed.into_iter().zip(signatures) {
+        let mut signed_keys = Vec::with_capacity(owed.len());
+        for ((duty, message, _), signature) in owed.into_iter().zip(signatures) {
+            let key = ethlambda_telemetry::pq_events::duty::committee_key(
+                slot,
+                duty.committee_index,
+                duty.aggregator_position.unwrap_or(0),
+            );
             match signature {
-                Ok(signature) => signed.push(pq::SignedAggregateAndProof { message, signature }),
+                Ok(signature) => {
+                    signed.push(pq::SignedAggregateAndProof { message, signature });
+                    signed_keys.push(key);
+                }
                 Err(err) => {
+                    ethlambda_telemetry::pq_events::duty::complete(&key, "failed", "other", false);
                     let validator = message.aggregator_index;
                     warn!(%slot, validator, %err, "Failed to sign a PQ aggregate");
                 }
@@ -221,6 +279,9 @@ impl<B: BeaconNodeApi> AggregationService<B> {
         }
         if signed.is_empty() {
             return Ok(0);
+        }
+        for key in &signed_keys {
+            ethlambda_telemetry::pq_events::duty::submitted(key);
         }
         let count = signed.len();
         self.beacon_node.publish_pq_aggregates(&signed).await?;

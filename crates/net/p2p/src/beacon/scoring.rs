@@ -78,7 +78,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use ethlambda_state_transition::beacon::helpers::accessors::{
-    committee_count_per_slot, committee_count_per_slot_for,
+    committee_count_per_slot, committee_count_per_slot_at_epoch,
 };
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::constants::{
@@ -360,7 +360,9 @@ impl ScoreSettings {
         let active = inputs
             .active_validators
             .max(placeholder_active_validators());
-        let (aggregators_per_slot, committees_per_slot) = expected_pq_aggregators_per_slot(active);
+        let epoch = inputs.current_slot / slots_per_epoch();
+        let (aggregators_per_slot, committees_per_slot) =
+            expected_pq_aggregators_per_slot(active, epoch);
         topics.extend(self.dynamic_topic_params_with(
             fork_digest,
             inputs,
@@ -625,8 +627,8 @@ fn expected_aggregators_per_slot(active: u64) -> (f64, u64) {
 /// [`expected_aggregators_per_slot`] at PQ: every committee, under PQ's cap,
 /// has an aggregation committee of up to `AGGREGATORS_PER_COMMITTEE` members,
 /// fewer only when the committee itself is smaller.
-fn expected_pq_aggregators_per_slot(active: u64) -> (f64, u64) {
-    let committees_per_slot = committee_count_per_slot_for(ForkName::Pq, active);
+fn expected_pq_aggregators_per_slot(active: u64, epoch: u64) -> (f64, u64) {
+    let committees_per_slot = committee_count_per_slot_at_epoch(ForkName::Pq, epoch, active);
     let committee_size = active / (committees_per_slot * slots_per_epoch()).max(1);
     let per_committee = AGGREGATORS_PER_COMMITTEE.min(committee_size.max(1));
     (
@@ -1610,5 +1612,24 @@ mod tests {
         for score in [10.0, -1.0, -5000.0, -9000.0, -20000.0] {
             assert!(SCORE_BANDS.contains(&score_band(score)));
         }
+    }
+
+    #[test]
+    fn pq_expected_aggregators_rotate_with_x_committee_counts() {
+        ethlambda_types::beacon::config::set_x_committee_counts_for_test(&[16, 8, 4, 2, 1]);
+        let active = 32_768;
+        let per = AGGREGATORS_PER_COMMITTEE as f64;
+        assert_eq!(
+            expected_pq_aggregators_per_slot(active, 0),
+            (16.0 * per, 16)
+        );
+        assert_eq!(expected_pq_aggregators_per_slot(active, 8), (8.0 * per, 8));
+        assert_eq!(expected_pq_aggregators_per_slot(active, 16), (4.0 * per, 4));
+        assert_eq!(expected_pq_aggregators_per_slot(active, 24), (2.0 * per, 2));
+        assert_eq!(expected_pq_aggregators_per_slot(active, 32), (1.0 * per, 1));
+        assert_eq!(
+            expected_pq_aggregators_per_slot(active, 40),
+            (16.0 * per, 16)
+        );
     }
 }

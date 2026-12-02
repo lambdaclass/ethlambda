@@ -1,0 +1,1017 @@
+//! OTLP Logs v1 protobuf codec, HTTP/protobuf + gRPC HTTP/2 exporters, and
+//! bounded async batch worker (`eth.telemetry/0.3`).
+//!
+//! Built directly on `prost` + `reqwest` + `hyper`/`hyper-rustls` so that:
+//! 1. No `opentelemetry-sdk` or `tonic` crate graph is added to `Cargo.lock`.
+//! 2. `ExportLogsPartialSuccess.rejected_log_records` is observed directly for
+//!    `EXPORTER_HEALTH.md` accounting.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use flate2::{Compression, write::GzEncoder};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Uri,
+    header::{CONTENT_TYPE, TE},
+};
+use http_body_util::{BodyExt as _, Full};
+use hyper_rustls::HttpsConnector;
+use hyper_util::{
+    client::legacy::{Client as HyperClient, connect::HttpConnector},
+    rt::TokioExecutor,
+};
+use prost::Message;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+use serde_json::Value;
+use tokio::sync::{Notify, mpsc};
+
+use super::{
+    Config, EVENT_NAMES, Mode, Record, SCHEMA_VERSION,
+    health::{DropReason, Health},
+    settings::Protocol,
+};
+
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
+const GRPC_CONTENT_TYPE: &str = "application/grpc+proto";
+const GRPC_EXPORT_PATH: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+const SEVERITY_NUMBER_INFO: i32 = 9;
+
+// ---------------------------------------------------------------------------
+// OTLP Logs v1 Protobuf Wire Types (`opentelemetry.proto.*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ExportLogsServiceRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub resource_logs: Vec<ResourceLogs>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ExportLogsServiceResponse {
+    #[prost(message, optional, tag = "1")]
+    pub partial_success: Option<ExportLogsPartialSuccess>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ExportLogsPartialSuccess {
+    #[prost(int64, tag = "1")]
+    pub rejected_log_records: i64,
+    #[prost(string, tag = "2")]
+    pub error_message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ResourceLogs {
+    #[prost(message, optional, tag = "1")]
+    pub resource: Option<Resource>,
+    #[prost(message, repeated, tag = "2")]
+    pub scope_logs: Vec<ScopeLogs>,
+    #[prost(string, tag = "3")]
+    pub schema_url: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Resource {
+    #[prost(message, repeated, tag = "1")]
+    pub attributes: Vec<KeyValue>,
+    #[prost(uint32, tag = "2")]
+    pub dropped_attributes_count: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ScopeLogs {
+    #[prost(message, optional, tag = "1")]
+    pub scope: Option<InstrumentationScope>,
+    #[prost(message, repeated, tag = "2")]
+    pub log_records: Vec<LogRecord>,
+    #[prost(string, tag = "3")]
+    pub schema_url: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct InstrumentationScope {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub version: String,
+    #[prost(message, repeated, tag = "3")]
+    pub attributes: Vec<KeyValue>,
+    #[prost(uint32, tag = "4")]
+    pub dropped_attributes_count: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LogRecord {
+    #[prost(fixed64, tag = "1")]
+    pub time_unix_nano: u64,
+    #[prost(int32, tag = "2")]
+    pub severity_number: i32,
+    #[prost(string, tag = "3")]
+    pub severity_text: String,
+    #[prost(message, optional, tag = "5")]
+    pub body: Option<AnyValue>,
+    #[prost(message, repeated, tag = "6")]
+    pub attributes: Vec<KeyValue>,
+    #[prost(uint32, tag = "7")]
+    pub dropped_attributes_count: u32,
+    #[prost(fixed32, tag = "8")]
+    pub flags: u32,
+    #[prost(bytes = "vec", tag = "9")]
+    pub trace_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "10")]
+    pub span_id: Vec<u8>,
+    #[prost(fixed64, tag = "11")]
+    pub observed_time_unix_nano: u64,
+    #[prost(string, tag = "12")]
+    pub event_name: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct KeyValue {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(message, optional, tag = "2")]
+    pub value: Option<AnyValue>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AnyValue {
+    #[prost(oneof = "any_value::Value", tags = "1, 2, 3, 4, 5, 6, 7")]
+    pub value: Option<any_value::Value>,
+}
+
+pub mod any_value {
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Value {
+        #[prost(string, tag = "1")]
+        StringValue(String),
+        #[prost(bool, tag = "2")]
+        BoolValue(bool),
+        #[prost(int64, tag = "3")]
+        IntValue(i64),
+        #[prost(double, tag = "4")]
+        DoubleValue(f64),
+        #[prost(message, tag = "5")]
+        ArrayValue(super::ArrayValue),
+        #[prost(message, tag = "6")]
+        KvlistValue(super::KeyValueList),
+        #[prost(bytes, tag = "7")]
+        BytesValue(Vec<u8>),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ArrayValue {
+    #[prost(message, repeated, tag = "1")]
+    pub values: Vec<AnyValue>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct KeyValueList {
+    #[prost(message, repeated, tag = "1")]
+    pub values: Vec<KeyValue>,
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Record <-> OTLP Mapping (`eth.telemetry/0.3`)
+// ---------------------------------------------------------------------------
+
+fn string_kv(key: impl Into<String>, value: impl Into<String>) -> KeyValue {
+    KeyValue {
+        key: key.into(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(value.into())),
+        }),
+    }
+}
+
+fn int_kv(key: impl Into<String>, value: i64) -> KeyValue {
+    KeyValue {
+        key: key.into(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::IntValue(value)),
+        }),
+    }
+}
+
+pub(crate) fn json_to_any_value(value: &Value) -> AnyValue {
+    let v = match value {
+        Value::String(s) => any_value::Value::StringValue(s.clone()),
+        Value::Bool(b) => any_value::Value::BoolValue(*b),
+        Value::Number(n) => any_value::Value::IntValue(n.as_i64().unwrap_or_default()),
+        Value::Array(items) => any_value::Value::ArrayValue(ArrayValue {
+            values: items.iter().map(json_to_any_value).collect(),
+        }),
+        Value::Object(map) => any_value::Value::KvlistValue(KeyValueList {
+            values: map
+                .iter()
+                .map(|(k, val)| KeyValue {
+                    key: k.clone(),
+                    value: Some(json_to_any_value(val)),
+                })
+                .collect(),
+        }),
+        Value::Null => any_value::Value::StringValue("invalid-null".into()),
+    };
+    AnyValue { value: Some(v) }
+}
+
+pub(crate) fn any_value_to_json(any: &AnyValue) -> Result<Value, String> {
+    match any.value.as_ref().ok_or("empty AnyValue")? {
+        any_value::Value::StringValue(s) => Ok(Value::String(s.clone())),
+        any_value::Value::BoolValue(b) => Ok(Value::Bool(*b)),
+        any_value::Value::IntValue(i) => Ok(Value::Number((*i).into())),
+        any_value::Value::ArrayValue(arr) => {
+            let mut items = Vec::with_capacity(arr.values.len());
+            for item in &arr.values {
+                items.push(any_value_to_json(item)?);
+            }
+            Ok(Value::Array(items))
+        }
+        any_value::Value::KvlistValue(kvlist) => {
+            let mut map = serde_json::Map::with_capacity(kvlist.values.len());
+            for kv in &kvlist.values {
+                let val = kv.value.as_ref().ok_or("missing map value")?;
+                if map
+                    .insert(kv.key.clone(), any_value_to_json(val)?)
+                    .is_some()
+                {
+                    return Err(format!("duplicate nested key {}", kv.key));
+                }
+            }
+            Ok(Value::Object(map))
+        }
+        any_value::Value::DoubleValue(_) | any_value::Value::BytesValue(_) => {
+            Err("unsupported double/bytes AnyValue in canonical PQ event".into())
+        }
+    }
+}
+
+pub(crate) fn error_type(record: &Record) -> Option<&str> {
+    let data = &record.data;
+    let outcome = match record.event_name.as_str() {
+        "pq.aggregate_processed" => {
+            let validation = data["validation_outcome"].as_str().unwrap_or("");
+            if matches!(
+                validation,
+                "rejected" | "error" | "dropped" | "expired" | "cancelled"
+            ) {
+                Some(validation)
+            } else if data["pool_outcome"] == "error" {
+                Some("pool_error")
+            } else {
+                None
+            }
+        }
+        "pq.aggregate_published" => data["outcome"].as_str().filter(|v| *v == "failed"),
+        "pq.validation_batch" => data["outcome"]
+            .as_str()
+            .filter(|v| matches!(*v, "failed" | "cancelled")),
+        "pq.operation_completed" => data["outcome"]
+            .as_str()
+            .filter(|v| matches!(*v, "failed" | "expired" | "cancelled" | "discarded_late")),
+        "pq.duty_completed" => data["outcome"]
+            .as_str()
+            .filter(|v| matches!(*v, "failed" | "unavailable" | "missed_deadline")),
+        _ => None,
+    }?;
+    Some(
+        data["reason"]
+            .as_str()
+            .filter(|v| *v != "none")
+            .unwrap_or(outcome),
+    )
+}
+
+pub(crate) fn build_resource(config: &Config, process_id: &str) -> Resource {
+    let mut attrs = config.settings.resources.clone();
+    attrs.insert("eth.node.id".into(), config.node_id.clone());
+    attrs.insert("service.name".into(), config.service_name.clone());
+    attrs.insert("service.instance.id".into(), process_id.to_owned());
+    Resource {
+        attributes: attrs.into_iter().map(|(k, v)| string_kv(k, v)).collect(),
+        dropped_attributes_count: 0,
+    }
+}
+
+pub(crate) fn to_log_record(record: &Record, observed_unix_nano: u64) -> LogRecord {
+    let mut attributes = Vec::with_capacity(
+        record
+            .data
+            .as_object()
+            .map_or(5, |obj| obj.len().saturating_add(5)),
+    );
+    attributes.push(string_kv(
+        "eth.telemetry.schema_version",
+        &record.schema_version,
+    ));
+    attributes.push(string_kv("eth.telemetry.context_id", &record.context_id));
+    attributes.push(string_kv("eth.telemetry.mode", record.mode.as_str()));
+    attributes.push(int_kv(
+        "eth.telemetry.event_seq",
+        i64::try_from(record.event_seq).unwrap_or(i64::MAX),
+    ));
+    if let Some(data) = record.data.as_object() {
+        for (key, val) in data {
+            attributes.push(KeyValue {
+                key: format!("pq.{key}"),
+                value: Some(json_to_any_value(val)),
+            });
+        }
+    }
+    if let Some(err) = error_type(record) {
+        attributes.push(string_kv("error.type", err));
+    }
+
+    LogRecord {
+        time_unix_nano: record.timestamp_unix_ns.parse::<u64>().unwrap_or_default(),
+        severity_number: SEVERITY_NUMBER_INFO,
+        severity_text: String::new(),
+        body: None,
+        attributes,
+        dropped_attributes_count: 0,
+        flags: 0,
+        trace_id: Vec::new(),
+        span_id: Vec::new(),
+        observed_time_unix_nano: observed_unix_nano,
+        event_name: record.event_name.clone(),
+    }
+}
+
+pub fn encode_records_request(
+    resource: &Resource,
+    records: &[LogRecord],
+) -> ExportLogsServiceRequest {
+    ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(resource.clone()),
+            scope_logs: vec![ScopeLogs {
+                scope: Some(InstrumentationScope {
+                    name: "ethlambda.eth.telemetry".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    attributes: Vec::new(),
+                    dropped_attributes_count: 0,
+                }),
+                log_records: records.to_vec(),
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    }
+}
+
+/// Reconstruct canonical [`Record`]s from an OTLP `ExportLogsServiceRequest` per
+/// `INGESTION.md` Section 2 (used by conformance and round-trip tests).
+pub fn decode_records_request(request: &ExportLogsServiceRequest) -> Result<Vec<Record>, String> {
+    let mut out = Vec::new();
+    for rl in &request.resource_logs {
+        let res = rl.resource.as_ref().ok_or("missing Resource")?;
+        let mut res_map = BTreeMap::new();
+        for kv in &res.attributes {
+            let val = kv
+                .value
+                .as_ref()
+                .ok_or("missing resource attribute value")?;
+            let any_value::Value::StringValue(s) =
+                val.value.as_ref().ok_or("empty resource AnyValue")?
+            else {
+                continue;
+            };
+            if res_map.insert(kv.key.clone(), s.clone()).is_some() {
+                return Err(format!("duplicate resource attribute {}", kv.key));
+            }
+        }
+        let node_id = res_map
+            .get("eth.node.id")
+            .cloned()
+            .ok_or("missing eth.node.id")?;
+        let service_name = res_map
+            .get("service.name")
+            .cloned()
+            .ok_or("missing service.name")?;
+        let process_id = res_map
+            .get("service.instance.id")
+            .cloned()
+            .ok_or("missing service.instance.id")?;
+
+        for sl in &rl.scope_logs {
+            for lr in &sl.log_records {
+                if lr.body.is_some() {
+                    return Err("LogRecord body must be omitted".into());
+                }
+                if lr.event_name.is_empty() {
+                    return Err("missing LogRecord event_name".into());
+                }
+                let mut seen_keys = std::collections::HashSet::new();
+                let mut schema_version = None;
+                let mut context_id = None;
+                let mut mode = None;
+                let mut event_seq = None;
+                let mut data = serde_json::Map::new();
+                for kv in &lr.attributes {
+                    if !seen_keys.insert(kv.key.clone()) {
+                        return Err(format!("duplicate attribute {}", kv.key));
+                    }
+                    let val = kv.value.as_ref().ok_or("missing attribute value")?;
+                    match kv.key.as_str() {
+                        "eth.telemetry.schema_version" => {
+                            let Value::String(s) = any_value_to_json(val)? else {
+                                return Err("schema_version must be string".into());
+                            };
+                            schema_version = Some(s);
+                        }
+                        "eth.telemetry.context_id" => {
+                            let Value::String(s) = any_value_to_json(val)? else {
+                                return Err("context_id must be string".into());
+                            };
+                            context_id = Some(s);
+                        }
+                        "eth.telemetry.mode" => {
+                            let Value::String(s) = any_value_to_json(val)? else {
+                                return Err("mode must be string".into());
+                            };
+                            mode = Some(match s.as_str() {
+                                "production" => Mode::Production,
+                                "experiment" => Mode::Experiment,
+                                "replay" => Mode::Replay,
+                                _ => return Err(format!("invalid mode {s}")),
+                            });
+                        }
+                        "eth.telemetry.event_seq" => {
+                            let Some(any_value::Value::IntValue(seq)) = val.value else {
+                                return Err("event_seq must be int_value".into());
+                            };
+                            event_seq = Some(u64::try_from(seq).map_err(|_| "negative event_seq")?);
+                        }
+                        "error.type" => {}
+                        other => {
+                            if let Some(field) = other.strip_prefix("pq.") {
+                                data.insert(field.to_owned(), any_value_to_json(val)?);
+                            }
+                        }
+                    }
+                }
+                let schema_version = schema_version.ok_or("missing schema_version")?;
+                if schema_version != SCHEMA_VERSION {
+                    return Err(format!("unsupported schema_version {schema_version}"));
+                }
+                out.push(Record {
+                    schema_version,
+                    event_name: lr.event_name.clone(),
+                    node_id: node_id.clone(),
+                    service_name: service_name.clone(),
+                    process_id: process_id.clone(),
+                    event_seq: event_seq.ok_or("missing event_seq")?,
+                    context_id: context_id.ok_or("missing context_id")?,
+                    timestamp_unix_ns: lr.time_unix_nano.to_string(),
+                    mode: mode.ok_or("missing mode")?,
+                    data: Value::Object(data),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// OTLP Exporters (`grpc` over HTTP/2 + `http/protobuf`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Full,
+    Warning,
+    Rejected(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportError {
+    Unavailable,
+    Failed,
+}
+
+type GrpcHttpClient = HyperClient<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+enum TransportClient {
+    Grpc {
+        client: Box<GrpcHttpClient>,
+        uri: Uri,
+        headers: HeaderMap,
+        gzip: bool,
+    },
+    Http {
+        client: reqwest::Client,
+        headers: reqwest::header::HeaderMap,
+        endpoint: String,
+        gzip: bool,
+    },
+}
+
+pub(crate) struct Exporter {
+    client: TransportClient,
+    resource: Resource,
+    timeout: Duration,
+}
+
+impl Exporter {
+    pub(crate) fn new(config: &Config, resource: Resource) -> Result<Self, String> {
+        let settings = &config.settings;
+        let client = match settings.protocol {
+            Protocol::Grpc => {
+                let tls_config = build_rustls_config(settings)?;
+                let https = hyper_rustls::HttpsConnectorBuilder::new()
+                    .with_tls_config(tls_config)
+                    .https_or_http()
+                    .enable_http2()
+                    .build();
+                let client = HyperClient::builder(TokioExecutor::new())
+                    .http2_only(true)
+                    .build(https);
+                let base = config.endpoint.trim_end_matches('/');
+                let uri: Uri = format!("{base}{GRPC_EXPORT_PATH}")
+                    .parse()
+                    .map_err(|_| "invalid OTLP gRPC URI")?;
+                let mut headers = HeaderMap::new();
+                for (key, value) in &settings.headers {
+                    headers.insert(
+                        HeaderName::from_bytes(key.as_bytes())
+                            .map_err(|_| "invalid OTLP header name")?,
+                        HeaderValue::from_str(value).map_err(|_| "invalid OTLP header value")?,
+                    );
+                }
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static(GRPC_CONTENT_TYPE));
+                headers.insert(TE, HeaderValue::from_static("trailers"));
+                if settings.gzip {
+                    headers.insert(
+                        HeaderName::from_static("grpc-encoding"),
+                        HeaderValue::from_static("gzip"),
+                    );
+                }
+                TransportClient::Grpc {
+                    client: Box::new(client),
+                    uri,
+                    headers,
+                    gzip: settings.gzip,
+                }
+            }
+            Protocol::HttpProtobuf => {
+                let mut headers = reqwest::header::HeaderMap::new();
+                for (key, value) in &settings.headers {
+                    headers.insert(
+                        reqwest::header::HeaderName::from_bytes(key.as_bytes())
+                            .map_err(|_| "invalid OTLP header name")?,
+                        reqwest::header::HeaderValue::from_str(value)
+                            .map_err(|_| "invalid OTLP header value")?,
+                    );
+                }
+                headers.insert(
+                    reqwest::header::CONTENT_TYPE,
+                    reqwest::header::HeaderValue::from_static(PROTOBUF_CONTENT_TYPE),
+                );
+                if settings.gzip {
+                    headers.insert(
+                        reqwest::header::CONTENT_ENCODING,
+                        reqwest::header::HeaderValue::from_static("gzip"),
+                    );
+                }
+                let mut builder = reqwest::Client::builder()
+                    .timeout(config.export_timeout)
+                    .redirect(reqwest::redirect::Policy::none());
+                if let Some(cert) = &settings.certificate {
+                    builder = builder.add_root_certificate(
+                        reqwest::Certificate::from_pem(cert)
+                            .map_err(|_| "invalid OTLP CA certificate")?,
+                    );
+                }
+                if let (Some(cert), Some(key)) =
+                    (&settings.client_certificate, &settings.client_key)
+                {
+                    let mut pem = cert.clone();
+                    pem.push(b'\n');
+                    pem.extend(key);
+                    builder = builder.identity(
+                        reqwest::Identity::from_pem(&pem)
+                            .map_err(|_| "invalid OTLP client identity")?,
+                    );
+                }
+                TransportClient::Http {
+                    client: builder
+                        .build()
+                        .map_err(|_| "failed to configure OTLP HTTP client")?,
+                    headers,
+                    endpoint: config.endpoint.clone(),
+                    gzip: settings.gzip,
+                }
+            }
+        };
+        Ok(Self {
+            client,
+            resource,
+            timeout: config.export_timeout,
+        })
+    }
+
+    pub(crate) async fn export(&mut self, records: &[LogRecord]) -> Result<Outcome, ExportError> {
+        let request = encode_records_request(&self.resource, records);
+        let response = tokio::time::timeout(self.timeout, self.client.send(request))
+            .await
+            .map_err(|_| ExportError::Unavailable)??;
+        let Some(partial) = response.partial_success else {
+            return Ok(Outcome::Full);
+        };
+        let rejected =
+            u64::try_from(partial.rejected_log_records).map_err(|_| ExportError::Failed)?;
+        match rejected {
+            0 if partial.error_message.is_empty() => Ok(Outcome::Full),
+            0 => Ok(Outcome::Warning),
+            count if count <= records.len() as u64 => Ok(Outcome::Rejected(count)),
+            _ => Err(ExportError::Failed),
+        }
+    }
+}
+
+fn build_rustls_config(settings: &super::ExportSettings) -> Result<rustls::ClientConfig, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(cert_pem) = &settings.certificate {
+        let certs = CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "invalid OTLP CA certificate PEM")?;
+        if certs.is_empty() {
+            return Err("empty OTLP CA certificate PEM".into());
+        }
+        for cert in certs {
+            roots
+                .add(cert)
+                .map_err(|_| "invalid OTLP CA certificate DER")?;
+        }
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "invalid TLS protocol configuration")?
+        .with_root_certificates(roots);
+    if let (Some(cert_pem), Some(key_pem)) = (&settings.client_certificate, &settings.client_key) {
+        let certs = CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "invalid OTLP client certificate PEM")?;
+        let key = PrivateKeyDer::from_pem_slice(key_pem)
+            .map_err(|_| "invalid OTLP client private key PEM")?;
+        builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|_| "invalid OTLP client mTLS certificate/key pair".into())
+    } else {
+        Ok(builder.with_no_client_auth())
+    }
+}
+
+fn gzip_bytes(raw: &[u8]) -> Result<Vec<u8>, ExportError> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(raw).map_err(|_| ExportError::Failed)?;
+    encoder.finish().map_err(|_| ExportError::Failed)
+}
+
+fn encode_grpc_frame(payload: &[u8], gzip: bool) -> Result<Bytes, ExportError> {
+    let body = if gzip {
+        gzip_bytes(payload)?
+    } else {
+        payload.to_vec()
+    };
+    let len = u32::try_from(body.len()).map_err(|_| ExportError::Failed)?;
+    let mut frame = Vec::with_capacity(5 + body.len());
+    frame.push(u8::from(gzip));
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(Bytes::from(frame))
+}
+
+fn decode_grpc_response(
+    initial_headers: &HeaderMap,
+    trailers: Option<&HeaderMap>,
+    body: &[u8],
+) -> Result<ExportLogsServiceResponse, ExportError> {
+    let status_header = trailers
+        .and_then(|t| t.get("grpc-status"))
+        .or_else(|| initial_headers.get("grpc-status"));
+    let code = match status_header {
+        Some(val) => val
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .ok_or(ExportError::Failed)?,
+        // An explicit HTTP 200 gRPC response without grpc-status is malformed per gRPC spec.
+        None => return Err(ExportError::Failed),
+    };
+    match code {
+        0 => {}
+        // Cancelled (1), DeadlineExceeded (4), ResourceExhausted (8), Unavailable (14)
+        1 | 4 | 8 | 14 => return Err(ExportError::Unavailable),
+        _ => return Err(ExportError::Failed),
+    }
+    if body.is_empty() {
+        return Ok(ExportLogsServiceResponse::default());
+    }
+    if body.len() < 5 {
+        return Err(ExportError::Failed);
+    }
+    let compressed = body[0];
+    if compressed != 0 {
+        // Request uses identity response encoding (`grpc-accept-encoding` not advertised as gzip).
+        return Err(ExportError::Failed);
+    }
+    let msg_len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+    if body.len() != 5 + msg_len || msg_len > MAX_RESPONSE_BYTES {
+        return Err(ExportError::Failed);
+    }
+    ExportLogsServiceResponse::decode(&body[5..]).map_err(|_| ExportError::Failed)
+}
+
+impl TransportClient {
+    async fn send(
+        &mut self,
+        request: ExportLogsServiceRequest,
+    ) -> Result<ExportLogsServiceResponse, ExportError> {
+        let encoded = request.encode_to_vec();
+        match self {
+            Self::Grpc {
+                client,
+                uri,
+                headers,
+                gzip,
+            } => {
+                let frame = encode_grpc_frame(&encoded, *gzip)?;
+                let mut req = Request::builder()
+                    .method(Method::POST)
+                    .uri(uri.clone())
+                    .body(Full::new(frame))
+                    .map_err(|_| ExportError::Failed)?;
+                *req.headers_mut() = headers.clone();
+
+                let response = client
+                    .request(req)
+                    .await
+                    .map_err(|_| ExportError::Unavailable)?;
+                match response.status() {
+                    http::StatusCode::OK => {}
+                    http::StatusCode::TOO_MANY_REQUESTS
+                    | http::StatusCode::BAD_GATEWAY
+                    | http::StatusCode::SERVICE_UNAVAILABLE
+                    | http::StatusCode::GATEWAY_TIMEOUT => return Err(ExportError::Unavailable),
+                    _ => return Err(ExportError::Failed),
+                }
+                let initial_headers = response.headers().clone();
+                let collected = response
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|_| ExportError::Unavailable)?;
+                let trailers = collected.trailers().cloned();
+                let bytes = collected.to_bytes();
+                if bytes.len() > MAX_RESPONSE_BYTES + 5 {
+                    return Err(ExportError::Failed);
+                }
+                decode_grpc_response(&initial_headers, trailers.as_ref(), &bytes)
+            }
+            Self::Http {
+                client,
+                headers,
+                endpoint,
+                gzip,
+            } => {
+                let body = if *gzip {
+                    gzip_bytes(&encoded)?
+                } else {
+                    encoded
+                };
+                let mut response = client
+                    .post(endpoint.as_str())
+                    .headers(headers.clone())
+                    .body(body)
+                    .send()
+                    .await
+                    .map_err(|_| ExportError::Unavailable)?;
+                match response.status() {
+                    reqwest::StatusCode::OK => {}
+                    reqwest::StatusCode::TOO_MANY_REQUESTS
+                    | reqwest::StatusCode::BAD_GATEWAY
+                    | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    | reqwest::StatusCode::GATEWAY_TIMEOUT => return Err(ExportError::Unavailable),
+                    _ => return Err(ExportError::Failed),
+                }
+                if response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .is_some_and(|header| {
+                        header
+                            .to_str()
+                            .ok()
+                            .and_then(|value| value.split(';').next())
+                            .is_none_or(|media_type| {
+                                !media_type
+                                    .trim()
+                                    .eq_ignore_ascii_case(PROTOBUF_CONTENT_TYPE)
+                            })
+                    })
+                {
+                    return Err(ExportError::Failed);
+                }
+                let mut buf = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|error| {
+                    if error.is_timeout() {
+                        ExportError::Unavailable
+                    } else {
+                        ExportError::Failed
+                    }
+                })? {
+                    if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(buf.len()) {
+                        return Err(ExportError::Failed);
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                ExportLogsServiceResponse::decode(buf.as_slice()).map_err(|_| ExportError::Failed)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Async Batch Worker
+// ---------------------------------------------------------------------------
+
+pub(crate) struct QueuedEntry {
+    pub(crate) family_index: usize,
+    pub(crate) log: LogRecord,
+}
+
+#[derive(Default)]
+enum ContextAttempt {
+    #[default]
+    Initial,
+    OnData,
+    Complete,
+}
+
+#[derive(Default)]
+struct ContextExport {
+    attempt: ContextAttempt,
+    acknowledged: bool,
+}
+
+pub(crate) fn now_unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+async fn flush(
+    exporter: &mut Exporter,
+    context: &LogRecord,
+    batch: &mut Vec<QueuedEntry>,
+    health: &Health,
+    context_export: &mut ContextExport,
+) {
+    if batch.is_empty() && !matches!(context_export.attempt, ContextAttempt::Initial) {
+        return;
+    }
+    let mut available = true;
+    if !matches!(context_export.attempt, ContextAttempt::Complete) {
+        match exporter.export(std::slice::from_ref(context)).await {
+            Ok(outcome @ (Outcome::Full | Outcome::Warning)) => {
+                if matches!(outcome, Outcome::Warning) {
+                    health.export_warning();
+                }
+                context_export.attempt = ContextAttempt::Complete;
+                if !context_export.acknowledged {
+                    health.unconfirmed(0, 1);
+                    context_export.acknowledged = true;
+                }
+            }
+            Ok(Outcome::Rejected(count)) => {
+                health.export_rejected(0, count);
+                context_export.attempt = ContextAttempt::OnData;
+                available = context_export.acknowledged;
+            }
+            Err(error) => {
+                health.export_error();
+                if matches!(error, ExportError::Failed) {
+                    context_export.attempt = ContextAttempt::OnData;
+                    available = context_export.acknowledged;
+                } else {
+                    available = false;
+                }
+            }
+        }
+    }
+
+    let mut groups: [Vec<LogRecord>; EVENT_NAMES.len()] = std::array::from_fn(|_| Vec::new());
+    for entry in batch.drain(..) {
+        if let Some(group) = groups.get_mut(entry.family_index) {
+            group.push(entry.log);
+        }
+    }
+
+    for (index, group) in groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| !group.is_empty())
+    {
+        let count = group.len() as u64;
+        if !available {
+            health.dropped(index, DropReason::ExportFailed, count);
+            continue;
+        }
+        match exporter.export(group).await {
+            Ok(Outcome::Full) => health.unconfirmed(index, count),
+            Ok(Outcome::Warning) => {
+                health.export_warning();
+                health.unconfirmed(index, count);
+            }
+            Ok(Outcome::Rejected(rejected)) => {
+                health.export_rejected(index, rejected);
+                health.dropped(index, DropReason::ExportRejected, rejected);
+                health.unconfirmed(index, count.saturating_sub(rejected));
+            }
+            Err(error) => {
+                health.export_error();
+                health.dropped(index, DropReason::ExportFailed, count);
+                available = !matches!(error, ExportError::Unavailable);
+                context_export.attempt = ContextAttempt::OnData;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run(
+    mut exporter: Exporter,
+    config: Config,
+    mut receiver: mpsc::Receiver<QueuedEntry>,
+    context: LogRecord,
+    health: Arc<Health>,
+    stop: Arc<Notify>,
+    finished: Arc<Notify>,
+    done: Arc<AtomicBool>,
+) {
+    let mut batch = Vec::with_capacity(config.batch_size);
+    let mut context_export = ContextExport::default();
+    let mut interval = tokio::time::interval(config.flush_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = stop.notified() => {
+                receiver.close();
+                break;
+            }
+            entry = receiver.recv() => match entry {
+                Some(entry) => {
+                    batch.push(entry);
+                    if batch.len() >= config.batch_size {
+                        flush(&mut exporter, &context, &mut batch, &health, &mut context_export).await;
+                    }
+                }
+                None => break,
+            },
+            _ = interval.tick() => {
+                flush(&mut exporter, &context, &mut batch, &health, &mut context_export).await;
+            }
+        }
+    }
+
+    while let Some(entry) = receiver.recv().await {
+        batch.push(entry);
+        if batch.len() >= config.batch_size {
+            flush(
+                &mut exporter,
+                &context,
+                &mut batch,
+                &health,
+                &mut context_export,
+            )
+            .await;
+        }
+    }
+
+    // Attempt final flush (including initial pq.context if shutdown happened before first tick).
+    flush(
+        &mut exporter,
+        &context,
+        &mut batch,
+        &health,
+        &mut context_export,
+    )
+    .await;
+    if !context_export.acknowledged {
+        health.dropped(0, DropReason::Shutdown, 1);
+    }
+    done.store(true, Ordering::Release);
+    finished.notify_waiters();
+}

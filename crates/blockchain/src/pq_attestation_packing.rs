@@ -210,8 +210,62 @@ pub async fn pack_attestations(
         return fall_back("no time left to merge");
     };
     let budget_ms = remaining.as_millis() as u64;
+    let state_for_plan = state.clone();
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let duty_key = ethlambda_telemetry::pq_events::duty::proposal_key(slot);
+        let duty_ref = ethlambda_telemetry::pq_events::duty::get(&duty_key);
+        let plan = if ethlambda_telemetry::pq_events::is_enabled() {
+            let recorder = ethlambda_telemetry::pq_events::global();
+            let seq = ethlambda_telemetry::pq_events::duty::sequence(&duty_key)
+                .or_else(|| recorder.map(|r| r.reference()));
+            let mut vote_slots: Vec<u64> =
+                packed.attestations.iter().map(|a| a.data.slot).collect();
+            vote_slots.sort_unstable();
+            vote_slots.dedup();
+            let mut workload = if duty_ref.is_some() {
+                serde_json::json!({
+                    "kind": "merge",
+                    "purpose": "proposal_preparation",
+                    "proposal_slot": slot,
+                    "vote_slots": vote_slots,
+                })
+            } else {
+                serde_json::json!({
+                    "kind": "merge",
+                    "purpose": "reusable_preparation",
+                    "vote_slots": vote_slots,
+                })
+            };
+            if let Some(seq) = seq {
+                workload["sequence"] = serde_json::json!(seq);
+            }
+            let plan = ethlambda_telemetry::pq_events::proof::Plan::new(
+                ethlambda_telemetry::pq_events::Mode::Production,
+                workload,
+                duty_ref.clone(),
+            );
+            if let Some(ref p) = plan {
+                use ethlambda_state_transition::beacon::helpers::accessors::get_domain;
+                use ethlambda_types::{
+                    beacon::{constants::DOMAIN_BEACON_ATTESTER, signing::compute_signing_root},
+                    primitives::HashTreeRoot as _,
+                };
+                let msg_slots = packed.attestations.iter().map(|att| {
+                    let domain = get_domain(
+                        &state_for_plan,
+                        DOMAIN_BEACON_ATTESTER,
+                        Some(att.data.target.epoch),
+                    );
+                    let root = compute_signing_root(att.data.hash_tree_root(), domain);
+                    (root.0, att.data.slot)
+                });
+                p.messages(msg_slots);
+            }
+            plan
+        } else {
+            None
+        };
         let started = Instant::now();
         let proof = packed.merge().map_err(|err| err.to_string());
         // Logged when it ends, deadline or not: what a merge costs here, how
@@ -222,6 +276,27 @@ pub async fn pack_attestations(
             .flat_map(|(statements, _)| statements)
             .map(|statement| statement.pubkeys.len())
             .sum();
+        if let (Some(p), Ok(_)) = (&plan, &proof) {
+            let mut unique_claims: Vec<([u8; 32], [u8; 32])> = packed
+                .children
+                .iter()
+                .flat_map(|(statements, _)| statements)
+                .flat_map(|s| s.pubkeys.iter().map(move |pk| (*pk, s.message)))
+                .collect();
+            let input_sum = unique_claims.len();
+            unique_claims.sort_unstable();
+            unique_claims.dedup();
+            let unique_len = unique_claims.len();
+            p.set_claims(serde_json::json!({
+                "input_sum": input_sum,
+                "input_unique": unique_len,
+                "baseline_unique": 0,
+                "output_unique": unique_len,
+                "added_unique": unique_len,
+            }));
+        }
+        let completion = plan.as_ref().and_then(|p| p.take_completion());
+        let has_duty = duty_ref.is_some();
         info!(
             %slot,
             attestations = packed.attestations.len(),
@@ -233,10 +308,15 @@ pub async fn pack_attestations(
             ok = proof.is_ok(),
             "Merged PQ attestation proofs"
         );
-        proof.map(|proof| (packed, proof))
+        proof.map(|proof| (packed, proof, completion, has_duty))
     });
     match tokio::time::timeout(remaining, job).await {
-        Ok(Ok(Ok((packed, proof)))) => {
+        Ok(Ok(Ok((packed, proof, completion, has_duty)))) => {
+            if let Some(completion) = completion
+                && let Some(op) = completion.ready(if has_duty { "proposal" } else { "reusable" })
+            {
+                ethlambda_telemetry::pq_events::duty::remember_result(&proof, op);
+            }
             info!(
                 %slot,
                 attestations = packed.attestations.len(),

@@ -5,9 +5,10 @@
 
 use std::path::PathBuf;
 
+use ethlambda_crypto::pq_keys::PqRole;
 use ethlambda_types::beacon::primitives::{Bytes32, ExecutionAddress, H160};
 use ethlambda_validator::proposer_settings::{GRAFFITI_BYTES, graffiti_from_text};
-use ethlambda_validator::{BuilderProposals, ValidatorConfig};
+use ethlambda_validator::{BuilderProposals, PqMnemonicConfig, ValidatorConfig};
 use eyre::WrapErr as _;
 
 use crate::shutdown::ShutdownSignals;
@@ -32,9 +33,11 @@ pub(crate) struct ValidatorOptions {
     #[arg(long)]
     pub(crate) validators_dir: PathBuf,
 
-    /// Directory holding one password file per keystore.
+    /// Directory holding one password file per keystore. Defaults to
+    /// `<validators-dir>/secrets` when omitted (e.g. when PQ seeds come from
+    /// `--pq-mnemonic` or `--pq-seeds-file`).
     #[arg(long)]
-    pub(crate) secrets_dir: PathBuf,
+    pub(crate) secrets_dir: Option<PathBuf>,
 
     /// Bind address for the metrics and keymanager servers.
     #[arg(long, default_value = "127.0.0.1")]
@@ -211,6 +214,69 @@ pub(crate) struct ValidatorOptions {
     /// broken, or a proxy in front of it that holds events back.
     #[arg(long, default_value = "false")]
     pub(crate) disable_event_stream: bool,
+
+    /// BIP-39 mnemonic to derive ERC-8517 post-quantum account seeds from on
+    /// a PQ network (`m/5326/3600/<chain_id>/<role>/<account>`). Requires
+    /// `--pq-account-max`.
+    #[arg(
+        long,
+        env = "ETHLAMBDA_PQ_MNEMONIC",
+        hide_env_values = true,
+        requires = "pq_account_max"
+    )]
+    pub(crate) pq_mnemonic: Option<String>,
+
+    /// Optional BIP-39 passphrase for `--pq-mnemonic`.
+    #[arg(
+        long,
+        default_value = "",
+        env = "ETHLAMBDA_PQ_PASSPHRASE",
+        hide_env_values = true,
+        requires = "pq_mnemonic"
+    )]
+    pub(crate) pq_passphrase: String,
+
+    /// Explicit ERC-8517 `chain_id` (`1 <= chain_id < 2^31`) for
+    /// `--pq-mnemonic`. Defaults to the beacon node's `DEPOSIT_CHAIN_ID`.
+    #[arg(
+        long,
+        requires = "pq_mnemonic",
+        value_parser = clap::value_parser!(u64).range(1..(1 << 31))
+    )]
+    pub(crate) pq_chain_id: Option<u64>,
+
+    /// ERC-8517 role for `--pq-mnemonic`: `validator` (`0`) or `builder` (`1`).
+    #[arg(long, default_value = "validator", requires = "pq_mnemonic")]
+    pub(crate) pq_role: PqRole,
+
+    /// Minimum ERC-8517 account index (inclusive) for `--pq-mnemonic`.
+    #[arg(
+        long,
+        default_value_t = 0,
+        requires = "pq_mnemonic",
+        value_parser = clap::value_parser!(u64).range(0..(1 << 31))
+    )]
+    pub(crate) pq_account_min: u64,
+
+    /// Maximum ERC-8517 account index (exclusive) for `--pq-mnemonic`.
+    #[arg(
+        long,
+        requires = "pq_mnemonic",
+        value_parser = clap::value_parser!(u64).range(0..=(1 << 31))
+    )]
+    pub(crate) pq_account_max: Option<u64>,
+
+    /// File of ERC-8517 post-quantum account seeds (`eth2-val-tools pq-seeds`
+    /// JSON lines / JSON list, or one `0x`-prefixed 32-byte hex seed per line).
+    #[arg(long)]
+    pub(crate) pq_seeds_file: Option<PathBuf>,
+
+    /// Comma-separated telemetry event families to export over OTLP Logs
+    /// (`pq` in `eth.telemetry/0.3`). Configured via standard `OTEL_*`
+    /// environment variables (`OTEL_EXPORTER_OTLP_LOGS_*`,
+    /// `OTEL_RESOURCE_ATTRIBUTES` with `eth.node.id`, `OTEL_SERVICE_NAME`).
+    #[arg(long, value_parser = ethlambda_telemetry::pq_events::event_families)]
+    pub(crate) telemetry_events: Option<String>,
 }
 
 impl ValidatorOptions {
@@ -313,12 +379,34 @@ pub(crate) async fn run(options: ValidatorOptions) -> eyre::Result<()> {
         signals.force_exit_on_repeats();
         signal
     };
+    let pq_mnemonic = match (&options.pq_mnemonic, options.pq_account_max) {
+        (Some(mnemonic), Some(account_max)) => {
+            if options.pq_account_min > account_max {
+                eyre::bail!(
+                    "--pq-account-min ({}) must not exceed --pq-account-max ({account_max})",
+                    options.pq_account_min
+                );
+            }
+            Some(PqMnemonicConfig::new(
+                mnemonic.clone(),
+                options.pq_passphrase,
+                options.pq_chain_id,
+                options.pq_role,
+                options.pq_account_min,
+                account_max,
+            ))
+        }
+        _ => None,
+    };
+    let secrets_dir = options
+        .secrets_dir
+        .unwrap_or_else(|| options.validators_dir.join("secrets"));
     let config = ValidatorConfig {
         beacon_nodes: options.beacon_nodes,
         graffiti,
         suggested_fee_recipient,
         validators_dir: options.validators_dir,
-        secrets_dir: options.secrets_dir,
+        secrets_dir,
         metrics: std::net::SocketAddr::new(options.http_address, options.metrics_port),
         keymanager: options
             .enable_keymanager
@@ -332,6 +420,10 @@ pub(crate) async fn run(options: ValidatorOptions) -> eyre::Result<()> {
         vrf_state_url: options.vrf_state_url,
         xmss_cache_url: options.xmss_cache_url,
         event_stream: !options.disable_event_stream,
+        pq_mnemonic,
+        pq_seeds_file: options.pq_seeds_file,
+        telemetry_events: options.telemetry_events,
+        client_commit: crate::version::GIT_COMMIT.to_string(),
     };
     ethlambda_validator::run(config, stop)
         .await
@@ -346,7 +438,7 @@ mod tests {
         ValidatorOptions {
             beacon_nodes: vec!["http://localhost:5052".to_string()],
             validators_dir: PathBuf::from("/tmp/validators"),
-            secrets_dir: PathBuf::from("/tmp/secrets"),
+            secrets_dir: Some(PathBuf::from("/tmp/secrets")),
             http_address: "127.0.0.1".parse().expect("valid address"),
             keymanager_port: 5062,
             metrics_port: 5064,
@@ -364,6 +456,14 @@ mod tests {
             vrf_state_url: None,
             xmss_cache_url: None,
             disable_event_stream: false,
+            pq_mnemonic: None,
+            pq_passphrase: String::new(),
+            pq_chain_id: None,
+            pq_role: PqRole::Validator,
+            pq_account_min: 0,
+            pq_account_max: None,
+            pq_seeds_file: None,
+            telemetry_events: None,
         }
     }
 
@@ -603,5 +703,15 @@ mod tests {
             err.to_string().contains("34 bytes"),
             "the message must count bytes, not characters, got {err}"
         );
+    }
+
+    #[test]
+    fn telemetry_events_accepts_pq_once_and_rejects_unknown_or_duplicate_flags() {
+        let ok = parse(&["--telemetry-events=pq"]).expect("pq is valid");
+        assert_eq!(ok.telemetry_events.as_deref(), Some("pq"));
+        assert!(parse(&["--telemetry-events=pq,pq"]).is_ok());
+        assert!(parse(&["--telemetry-events=unknown"]).is_err());
+        assert!(parse(&["--telemetry-events="]).is_err());
+        assert!(parse(&["--telemetry-events=pq", "--telemetry-events=pq"]).is_err());
     }
 }

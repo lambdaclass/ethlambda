@@ -348,9 +348,20 @@ impl LeanVmBackend {
         raw_signatures: Vec<(LeanXmssPublicKey, Message, LeanXmssSignature)>,
         expected: &AggregateClaims,
     ) -> Result<AggregateProof, Error> {
-        let started = Instant::now();
         let signatures = raw_signatures.len();
-        let (claims, proof) = guarded("aggregate", || {
+        let mut call = if ethlambda_telemetry::pq_events::is_enabled() {
+            let mut msgs: Vec<[u8; 32]> = expected.lean_xmss.iter().map(|(_, msg)| *msg).collect();
+            msgs.sort_unstable();
+            msgs.dedup();
+            ethlambda_telemetry::pq_events::proof::Call::start(children.len(), signatures, &msgs)
+        } else {
+            None
+        };
+        if let Some(call) = &mut call {
+            call.starting();
+        }
+        let started = Instant::now();
+        let res = guarded("aggregate", || {
             leanvm_prover::aggregate(
                 children,
                 raw_signatures,
@@ -359,13 +370,19 @@ impl LeanVmBackend {
                 OutputClaims::All,
                 self.log_inv_rate,
             )
-        })?
-        .map_err(|err| Error::LeanVm(err.to_string()))?;
+        });
+        if let Some(call) = &mut call {
+            call.backend_finished();
+        }
+        let (claims, proof) = res?.map_err(|err| Error::LeanVm(err.to_string()))?;
         if claims != *expected {
             return Err(Error::ClaimsMismatch {
                 expected: expected.num_signature_claims(),
                 found: claims.num_signature_claims(),
             });
+        }
+        if let Some(call) = call {
+            call.returned(proof.to_bytes().len());
         }
         tracing::debug!(
             children = children.len(),

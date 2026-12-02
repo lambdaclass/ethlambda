@@ -535,6 +535,11 @@ impl SigningContext {
                 let bytes: [u8; BLS_SIGNATURE_SIZE] = signature.to_bytes();
                 Ok(BlsSignature(bytes))
             }
+            SigningMethod::PqAccount { .. } => Err(Error::Signing {
+                pubkey: *pubkey,
+                reason: "a post-quantum (ERC-8517 / ERC-8519) account holds no BLS signing key"
+                    .to_string(),
+            }),
             SigningMethod::Web3Signer { signer } => {
                 // Web3Signer's `BLOCK_V2` takes the full block before
                 // bellatrix and the header only from bellatrix on, and this

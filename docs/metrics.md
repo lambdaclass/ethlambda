@@ -899,6 +899,20 @@ Observability into how many validators/subnets are covered by the attestations t
 | `lean_attestation_aggregate_coverage_subnets` | Gauge | Number of covered subnets in attestation aggregate reports | Per round, per section (see note above) | section=timely,late,block,combined,agg_start_new,proposal_combined |
 | `lean_attestation_aggregate_coverage_diff_validators` | Gauge | Validators in the symmetric difference between block-included aggregates and locally-aggregated timely aggregates for the same slot | On block import, when the head carries the round's votes (see note above) | direction=block_only,timely_only |
 
+### PQ Measurement Exporter Health (`--telemetry-events=pq`)
+
+When `ethlambda beacon` or `ethlambda validator` is started with `--telemetry-events=pq`, `ethlambda_telemetry::pq_events` registers and zero-initializes the `EXPORTER_HEALTH.md` operational counters on that process's Prometheus `/metrics` endpoint across all ten `pq.*` event families (`pq.context`, `pq.aggregate_received`, `pq.aggregate_processed`, `pq.aggregate_published`, `pq.validation_batch`, `pq.operation_admitted`, `pq.operation_completed`, `pq.duty_scheduled`, `pq.duty_completed`, `pq.aggregate_traffic`):
+
+| Name | Type | Usage | Labels |
+|------|------|-------|--------|
+| `pq_measurement_generated_total` | Counter | Logical PQ telemetry records generated, excluding OTLP transport retries | `event` |
+| `pq_measurement_dropped_total` | Counter | Logical PQ telemetry records terminally discarded locally or rejected by the collector | `event`, `reason=queue_full,record_invalid,record_too_large,export_rejected,export_failed,shutdown,other` |
+| `pq_measurement_export_errors_total` | Counter | OTLP Logs export requests failing or exceeding their timeout | |
+| `pq_measurement_export_unconfirmed_total` | Counter | PQ telemetry records acknowledged by the OTLP endpoint without rejection (durable collector storage unconfirmed) | `event` |
+| `pq_measurement_summary_evictions_total` | Counter | Correlation or traffic-summary observations lost before record generation due to bounded state eviction or non-blocking lock contention | `event` |
+| `pq_measurement_export_rejected_total` | Counter | Record submissions rejected in valid OTLP `partial_success` responses | `event` |
+| `pq_measurement_export_warnings_total` | Counter | OTLP export requests acknowledged with a `partial_success` warning message and zero rejected records | |
+
 ---
 
 ✅(*) **Partial support**: These metrics are implemented but not collected "on scrape" as the spec requires. They are updated on specific events (e.g., on tick, on block processing) rather than being computed fresh on each Prometheus scrape.

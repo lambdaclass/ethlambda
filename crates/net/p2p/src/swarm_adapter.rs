@@ -42,11 +42,25 @@ const SLOW_PEER_REPORT_THRESHOLD: usize = 10;
 /// bandwidth that slow is not something the node can solve from its side.
 const MAX_SLOW_PEER_DISCONNECTS_PER_CHECK: usize = 10;
 
+pub(crate) enum PqPublishHook {
+    Aggregate {
+        slot: u64,
+        aggregator_index: u64,
+        metadata: ethlambda_telemetry::pq_events::gossip::AggregateMetadata,
+        extra: serde_json::Value,
+    },
+    Proposal {
+        slot: u64,
+    },
+}
+
 pub enum SwarmCommand {
     Publish {
         topic: libp2p::gossipsub::IdentTopic,
         data: Vec<u8>,
+        pq_hook: Option<Box<PqPublishHook>>,
     },
+    SetTrafficCollector(std::sync::Arc<ethlambda_telemetry::pq_events::traffic::Collector>),
     /// Join a topic after startup: the aggregator subnets, which a validator
     /// client names slot by slot.
     Subscribe(libp2p::gossipsub::IdentTopic),
@@ -137,10 +151,33 @@ pub struct SwarmHandle {
 
 impl SwarmHandle {
     pub fn publish(&self, topic: libp2p::gossipsub::IdentTopic, data: Vec<u8>) {
+        self.publish_with_pq(topic, data, None);
+    }
+
+    pub(crate) fn publish_with_pq(
+        &self,
+        topic: libp2p::gossipsub::IdentTopic,
+        data: Vec<u8>,
+        pq_hook: Option<Box<PqPublishHook>>,
+    ) {
         let _ = self
             .cmd_tx
-            .send(SwarmCommand::Publish { topic, data })
+            .send(SwarmCommand::Publish {
+                topic,
+                data,
+                pq_hook,
+            })
             .inspect_err(|_| debug!("Swarm adapter closed, cannot publish"));
+    }
+
+    pub(crate) fn set_traffic_collector(
+        &self,
+        collector: std::sync::Arc<ethlambda_telemetry::pq_events::traffic::Collector>,
+    ) {
+        let _ = self
+            .cmd_tx
+            .send(SwarmCommand::SetTrafficCollector(collector))
+            .inspect_err(|_| debug!("Swarm adapter closed, cannot install PQ traffic collector"));
     }
 
     pub fn subscribe(&self, topic: libp2p::gossipsub::IdentTopic) {
@@ -291,6 +328,10 @@ async fn swarm_loop(
 ) {
     let mut mesh_metric_tick = tokio::time::interval(MESH_METRIC_REFRESH_INTERVAL);
     mesh_metric_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut pq_traffic_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    pq_traffic_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut pq_traffic: Option<std::sync::Arc<ethlambda_telemetry::pq_events::traffic::Collector>> =
+        None;
     let mut slow_peers = SlowPeers::default();
     let exit = loop {
         tokio::select! {
@@ -306,7 +347,16 @@ async fn swarm_loop(
             }
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break LoopExit::ActorStopped };
-                execute_command(&mut swarm, cmd);
+                if let SwarmCommand::SetTrafficCollector(collector) = cmd {
+                    pq_traffic = Some(collector);
+                } else {
+                    execute_command(&mut swarm, cmd);
+                }
+            }
+            _ = pq_traffic_tick.tick(), if pq_traffic.is_some() => {
+                if let Some(collector) = &pq_traffic {
+                    collector.tick();
+                }
             }
             _ = mesh_metric_tick.tick() => {
                 metrics::update_gossip_mesh_peers(
@@ -332,6 +382,9 @@ async fn swarm_loop(
             }
         }
     };
+    if let Some(collector) = &pq_traffic {
+        collector.shutdown();
+    }
     match exit {
         LoopExit::ActorStopped => info!("Swarm adapter loop stopped: the P2P actor shut down"),
         LoopExit::SwarmEnded => {
@@ -537,14 +590,85 @@ fn disconnect_graylisted_peers(swarm: &mut libp2p::Swarm<Behaviour>) {
 
 pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCommand) {
     match cmd {
-        SwarmCommand::Publish { topic, data } => {
-            swarm
+        SwarmCommand::Publish {
+            topic,
+            data,
+            pq_hook,
+        } => {
+            let topic_str = topic.hash().into_string();
+            let computed_id = pq_hook.is_some().then(|| {
+                let msg = libp2p::gossipsub::Message {
+                    source: None,
+                    data: data.clone(),
+                    sequence_number: None,
+                    topic: topic.hash(),
+                };
+                format!("0x{}", hex::encode(&crate::compute_message_id(&msg).0))
+            });
+            let requested = pq_hook
+                .is_some()
+                .then(ethlambda_telemetry::pq_events::point)
+                .flatten();
+            let res = swarm
                 .behaviour_mut()
                 .gossipsub
                 .publish(topic, data)
-                .inspect_err(|err| debug!(%err, "Swarm adapter: publish failed"))
-                .ok();
+                .inspect_err(|err| debug!(%err, "Swarm adapter: publish failed"));
+            let returned = pq_hook
+                .is_some()
+                .then(ethlambda_telemetry::pq_events::point)
+                .flatten();
+            if let (Some(hook), Some(requested), Some(returned)) = (pq_hook, requested, returned) {
+                use libp2p::gossipsub::PublishError;
+                match *hook {
+                    PqPublishHook::Aggregate {
+                        slot,
+                        aggregator_index,
+                        metadata,
+                        extra,
+                    } => {
+                        let (accepted, reason, id_opt) = match &res {
+                            Ok(id) => (true, "none", Some(format!("0x{}", hex::encode(&id.0)))),
+                            Err(PublishError::Duplicate) => {
+                                (false, "duplicate_suppressed", computed_id)
+                            }
+                            Err(PublishError::NoPeersSubscribedToTopic) => {
+                                (false, "no_inputs", computed_id)
+                            }
+                            Err(_) => (false, "other", None),
+                        };
+                        if let Some(pub_ref) = ethlambda_telemetry::pq_events::gossip::published(
+                            &topic_str,
+                            id_opt.as_deref(),
+                            &requested,
+                            &returned,
+                            accepted,
+                            reason,
+                            metadata,
+                            extra,
+                        ) {
+                            ethlambda_telemetry::pq_events::duty::published(
+                                slot,
+                                Some(aggregator_index),
+                                &pub_ref,
+                                &requested,
+                                &returned,
+                                accepted,
+                            );
+                        }
+                    }
+                    PqPublishHook::Proposal { slot } => {
+                        ethlambda_telemetry::pq_events::duty::proposal_published(
+                            slot,
+                            &requested,
+                            &returned,
+                            res.is_ok(),
+                        );
+                    }
+                }
+            }
         }
+        SwarmCommand::SetTrafficCollector(_) => {}
         SwarmCommand::Subscribe(topic) => {
             let _ = swarm
                 .behaviour_mut()

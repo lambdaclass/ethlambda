@@ -11,9 +11,7 @@ pub(crate) mod dir;
 
 use std::path::PathBuf;
 
-use ethlambda_types::beacon::config::{
-    CommitteeCapTooLarge, Config, select_x_max_committee_count_per_slot,
-};
+use ethlambda_types::beacon::config::{Config, PqCommitteeConfigError, select_pq_committee_config};
 
 use self::config_file::ConfigFile;
 use ethlambda_types::beacon::preset::{Preset, PresetAlreadyActive};
@@ -125,12 +123,12 @@ pub(crate) fn select_preset(declared: &str) -> Result<Preset, PresetSelectError>
 /// - A value above the preset's is refused, as the specification forbids it:
 ///   a client that ran it would name committees an attestation cannot, and
 ///   one that silently lowered it would shuffle another chain than its peers.
-pub(crate) fn select_committee_cap(parsed: &mut ConfigFile) -> Result<(), CommitteeCapTooLarge> {
+pub(crate) fn select_committee_cap(parsed: &mut ConfigFile) -> Result<(), PqCommitteeConfigError> {
     if !parsed.committee_cap_declared {
         parsed.config.x_max_committee_count_per_slot =
             ethlambda_types::beacon::preset::max_committees_per_slot_pq() as u64;
     }
-    select_x_max_committee_count_per_slot(&parsed.config)?;
+    select_pq_committee_config(&parsed.config)?;
     Ok(())
 }
 
@@ -500,7 +498,13 @@ mod tests {
         let mut parsed = ConfigFile::parse(&yaml).unwrap();
         assert!(parsed.committee_cap_declared);
         let err = select_committee_cap(&mut parsed).unwrap_err();
-        assert_eq!((err.declared, err.max), (above, above - 1));
+        assert_eq!(
+            err,
+            PqCommitteeConfigError::CapTooLarge {
+                declared: above,
+                max: above - 1,
+            }
+        );
     }
 
     #[test]

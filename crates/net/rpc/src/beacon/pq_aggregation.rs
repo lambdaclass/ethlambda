@@ -81,20 +81,61 @@ pub(crate) fn spawn(store: Store, shutdown: CancellationToken) {
 
 /// The committees of `slot` in which one of this node's aggregators holds
 /// seat `position` of the aggregation committee, as `state` names them.
-fn committees_at_seat(store: &Store, state: &BeaconState, slot: Slot, position: u64) -> Vec<u64> {
+fn committees_at_seat(
+    store: &Store,
+    state: &BeaconState,
+    slot: Slot,
+    position: u64,
+) -> Vec<(u64, u64)> {
     // Bound first, so the pool's lock is not held while committees are read.
     let aggregators = store.pq_signature_pool().aggregators(slot);
     aggregators
         .into_iter()
-        .filter(|(committee, validators)| {
-            get_aggregation_committee(state, slot, *committee).is_ok_and(|members| {
-                members
-                    .get(position as usize)
-                    .is_some_and(|member| validators.contains(member))
-            })
+        .filter_map(|(committee, validators)| {
+            let members = get_aggregation_committee(state, slot, committee).ok()?;
+            let member = *members.get(position as usize)?;
+            validators.contains(&member).then_some((committee, member))
         })
-        .map(|(committee, _)| committee)
         .collect()
+}
+
+pub(crate) fn schedule_committee_duty(
+    config: &Config,
+    state: &BeaconState,
+    store: &Store,
+    slot: Slot,
+    committee_index: u64,
+    position: u64,
+    validator_index: u64,
+) -> Option<(ethlambda_telemetry::pq_events::Reference, u64)> {
+    if !ethlambda_telemetry::pq_events::is_enabled() {
+        return None;
+    }
+    let epoch = compute_epoch_at_slot(slot);
+    let epoch_committees = store.committee_cache().committees(state, epoch);
+    let committee = epoch_committees.committee(slot, committee_index).ok()?;
+    let committees_per_slot = epoch_committees.committees_per_slot();
+    let start_ms = slot_start_ms(config, slot);
+    let collection_ns =
+        u128::from(start_ms.saturating_add(get_aggregation_cutoff_ms(position, config)))
+            .saturating_mul(1_000_000);
+    let broadcast_ns =
+        u128::from(start_ms.saturating_add(get_pq_aggregate_due_ms(position, config)))
+            .saturating_mul(1_000_000);
+    ethlambda_telemetry::pq_events::duty::schedule(
+        ethlambda_telemetry::pq_events::duty::committee_key(slot, committee_index, position),
+        serde_json::json!({
+            "kind": "committee",
+            "slot": slot,
+            "collection_unix_ns": collection_ns.to_string(),
+            "broadcast_unix_ns": broadcast_ns.to_string(),
+            "aggregator_position": position,
+            "committee_index": committee_index,
+            "committee_members": committee.len(),
+            "committees_per_slot": committees_per_slot,
+        }),
+        Some(validator_index),
+    )
 }
 
 /// Prove what `slot` collected for the committees whose aggregator at
@@ -106,10 +147,28 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
     let deadline_ms = slot_start_ms(config, slot) + get_pq_aggregate_due_ms(position, config);
     let Some(budget) = deadline_ms.checked_sub(now_ms()).filter(|&left| left > 0) else {
         warn!(%slot, position, "No time left to prove this seat's PQ aggregates");
+        if ethlambda_telemetry::pq_events::is_enabled()
+            && let Ok((_, state)) = head(store)
+        {
+            for (committee, validator) in committees_at_seat(store, &state, slot, position) {
+                let _ = schedule_committee_duty(
+                    config, &state, store, slot, committee, position, validator,
+                );
+                let key =
+                    ethlambda_telemetry::pq_events::duty::committee_key(slot, committee, position);
+                ethlambda_telemetry::pq_events::duty::complete(
+                    &key,
+                    "missed_deadline",
+                    "deadline",
+                    true,
+                );
+            }
+        }
         return;
     };
     let deadline = Instant::now() + Duration::from_millis(budget);
     let store = store.clone();
+    let cfg = config.clone();
     let spawned = Instant::now();
     let job = tokio::task::spawn_blocking(move || {
         // Time spent waiting for a blocking thread, which comes out of the
@@ -123,16 +182,83 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                 return;
             }
         };
-        let committees = committees_at_seat(&store, &state, slot, position);
-        if committees.is_empty() {
+        let seated = committees_at_seat(&store, &state, slot, position);
+        if seated.is_empty() {
             return;
         }
+        let mut duty_by_committee = std::collections::HashMap::new();
+        let closed_pt = ethlambda_telemetry::pq_events::point();
+        if ethlambda_telemetry::pq_events::is_enabled() {
+            for &(committee, validator) in &seated {
+                if let Some(dref) = schedule_committee_duty(
+                    &cfg, &state, &store, slot, committee, position, validator,
+                ) {
+                    duty_by_committee.insert(committee, dref);
+                }
+                if let Some(ref pt) = closed_pt {
+                    let key = ethlambda_telemetry::pq_events::duty::committee_key(
+                        slot, committee, position,
+                    );
+                    ethlambda_telemetry::pq_events::duty::details(
+                        &key,
+                        serde_json::json!({ "collection_closed": pt }),
+                    );
+                }
+            }
+        }
+        let committee_indices: Vec<u64> = seated.iter().map(|&(c, _)| c).collect();
         let state_ms = started.elapsed().as_millis() as u64;
-        let mut groups = store.pq_signature_pool().collected(slot, &committees);
-        let committees = groups.len();
+        let all_groups = store
+            .pq_signature_pool()
+            .collected(slot, &committee_indices);
+        if ethlambda_telemetry::pq_events::is_enabled() {
+            let seen_committees: std::collections::HashSet<u64> =
+                all_groups.iter().map(|g| g.committee_index).collect();
+            for &(committee, _) in &seated {
+                if !seen_committees.contains(&committee) {
+                    let key = ethlambda_telemetry::pq_events::duty::committee_key(
+                        slot, committee, position,
+                    );
+                    ethlambda_telemetry::pq_events::duty::details(
+                        &key,
+                        serde_json::json!({ "available_signers": 0, "selected_signers": 0 }),
+                    );
+                    ethlambda_telemetry::pq_events::duty::complete(
+                        &key,
+                        "no_inputs",
+                        "no_inputs",
+                        false,
+                    );
+                }
+            }
+        }
+        let committees = all_groups.len();
+        let mut groups = Vec::with_capacity(all_groups.len());
         // What an earlier seat of this node already proved in full is not
         // proved again: see `PqSignaturePool::is_proven`.
-        groups.retain(|group| !store.pq_signature_pool().is_proven(group));
+        for group in all_groups {
+            if store.pq_signature_pool().is_proven(&group) {
+                if ethlambda_telemetry::pq_events::is_enabled() {
+                    let key = ethlambda_telemetry::pq_events::duty::committee_key(
+                        slot,
+                        group.committee_index,
+                        position,
+                    );
+                    ethlambda_telemetry::pq_events::duty::details(
+                        &key,
+                        serde_json::json!({ "available_signers": group.signatures.len() }),
+                    );
+                    ethlambda_telemetry::pq_events::duty::complete(
+                        &key,
+                        "suppressed",
+                        "already_covered",
+                        false,
+                    );
+                }
+            } else {
+                groups.push(group);
+            }
+        }
         let already_proven = committees - groups.len();
         let signatures: usize = groups.iter().map(|group| group.signatures.len()).sum();
         // The larger groups first, in case not every one fits before the
@@ -140,18 +266,45 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
         groups.sort_by_key(|group| std::cmp::Reverse(group.signatures.len()));
         let (mut proved, mut failed, mut late) = (0usize, 0usize, 0usize);
         let mut prove_ms_total = 0u64;
-        for group in groups {
-            if Instant::now() >= deadline {
-                warn!(%slot, position, "The PQ aggregate deadline passed with committees left to prove");
-                break;
-            }
+        let mut group_iter = groups.into_iter();
+        while let Some(group) = group_iter.next() {
             let committee = group.committee_index;
             let collected = group.signatures.len();
+            let duty_key =
+                ethlambda_telemetry::pq_events::duty::committee_key(slot, committee, position);
+            ethlambda_telemetry::pq_events::duty::details(
+                &duty_key,
+                serde_json::json!({ "available_signers": collected }),
+            );
+            if Instant::now() >= deadline {
+                warn!(%slot, position, "The PQ aggregate deadline passed with committees left to prove");
+                ethlambda_telemetry::pq_events::duty::complete(
+                    &duty_key,
+                    "missed_deadline",
+                    "deadline",
+                    true,
+                );
+                for rem in group_iter {
+                    let rem_key = ethlambda_telemetry::pq_events::duty::committee_key(
+                        slot,
+                        rem.committee_index,
+                        position,
+                    );
+                    ethlambda_telemetry::pq_events::duty::complete(
+                        &rem_key,
+                        "missed_deadline",
+                        "deadline",
+                        true,
+                    );
+                }
+                break;
+            }
+            let duty_ref = duty_by_committee.get(&committee).cloned();
             let committee_started = Instant::now();
-            let result = prove_committee(&store, &state, group);
+            let result = prove_committee(&store, &state, group, duty_ref);
             let took_ms = committee_started.elapsed().as_millis() as u64;
             match result {
-                Ok((aggregate, prove_ms)) if Instant::now() < deadline => {
+                Ok((aggregate, prove_ms, plan)) if Instant::now() < deadline => {
                     proved += 1;
                     prove_ms_total += prove_ms;
                     info!(
@@ -165,11 +318,31 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                         "Proved a PQ aggregate"
                     );
                     store.pq_aggregate_pool().insert((*aggregate).clone());
-                    store.pq_signature_pool().insert_proven(aggregate);
+                    store.pq_signature_pool().insert_proven(aggregate.clone());
+                    ethlambda_telemetry::pq_events::duty::details(
+                        &duty_key,
+                        serde_json::json!({
+                            "selected_signers": aggregate.attesting_indices.len(),
+                        }),
+                    );
+                    if let Some(plan) = plan
+                        && let Some(op) = plan.ready("committee")
+                    {
+                        ethlambda_telemetry::pq_events::duty::remember_result(&aggregate.proof, op);
+                    }
                 }
-                Ok((aggregate, prove_ms)) => {
+                Ok((aggregate, prove_ms, plan)) => {
                     late += 1;
                     prove_ms_total += prove_ms;
+                    if let Some(plan) = plan {
+                        plan.discard("discarded_late", "deadline");
+                    }
+                    ethlambda_telemetry::pq_events::duty::complete(
+                        &duty_key,
+                        "missed_deadline",
+                        "deadline",
+                        true,
+                    );
                     warn!(
                         %slot,
                         committee,
@@ -179,10 +352,29 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                         took_ms,
                         "A PQ aggregate was proved after its deadline"
                     );
+                    for rem in group_iter {
+                        let rem_key = ethlambda_telemetry::pq_events::duty::committee_key(
+                            slot,
+                            rem.committee_index,
+                            position,
+                        );
+                        ethlambda_telemetry::pq_events::duty::complete(
+                            &rem_key,
+                            "missed_deadline",
+                            "deadline",
+                            true,
+                        );
+                    }
                     break;
                 }
                 Err(err) => {
                     failed += 1;
+                    ethlambda_telemetry::pq_events::duty::complete(
+                        &duty_key,
+                        "failed",
+                        "backend_error",
+                        false,
+                    );
                     debug!(
                         %slot,
                         committee,
@@ -229,12 +421,21 @@ fn prove_committee(
     store: &Store,
     state: &BeaconState,
     group: CommitteeSignatures,
-) -> Result<(Arc<PooledPqAggregate>, u64), String> {
+    duty_ref: Option<(ethlambda_telemetry::pq_events::Reference, u64)>,
+) -> Result<
+    (
+        Arc<PooledPqAggregate>,
+        u64,
+        Option<ethlambda_telemetry::pq_events::proof::Plan>,
+    ),
+    String,
+> {
     let committees = store.committee_cache();
     let epoch_committees = committees.committees(state, group.data.target.epoch);
     let committee = epoch_committees
         .committee(group.data.slot, group.committee_index)
         .map_err(|err| err.to_string())?;
+    let committees_per_slot = epoch_committees.committees_per_slot();
     let mut aggregation_bits = pq::AggregationBits::with_length(committee.len());
     let mut attesting_indices = Vec::new();
     let mut signatures = Vec::new();
@@ -250,6 +451,7 @@ fn prove_committee(
     if signatures.is_empty() {
         return Err("no collected signature belongs to the committee".into());
     }
+    let sig_count = signatures.len();
     let mut committee_bits = pq::CommitteeBits::default();
     committee_bits
         .set(group.committee_index as usize, true)
@@ -261,6 +463,25 @@ fn prove_committee(
     };
     let statements = get_attestation_statements(state, &attestation, &committees)
         .map_err(|err| err.to_string())?;
+    let plan = if let Some(dref) = duty_ref
+        && ethlambda_telemetry::pq_events::is_enabled()
+    {
+        ethlambda_telemetry::pq_events::proof::Plan::new(
+            ethlambda_telemetry::pq_events::Mode::Production,
+            serde_json::json!({
+                "kind": "committee",
+                "purpose": "committee_duty",
+                "vote_slot": group.data.slot,
+                "committee_index": group.committee_index,
+                "committees_per_slot": committees_per_slot,
+                "committee_members": committee.len(),
+                "signatures": sig_count,
+            }),
+            Some(dref),
+        )
+    } else {
+        None
+    };
     let proving = Instant::now();
     let proof = ethlambda_state_transition::beacon::helpers::pq::prove_aggregates(
         &statements,
@@ -268,6 +489,9 @@ fn prove_committee(
     )
     .map_err(|err| err.to_string())?;
     let prove_ms = proving.elapsed().as_millis() as u64;
+    if let Some(ref p) = plan {
+        p.set_claims(serde_json::json!({ "output_unique": sig_count }));
+    }
     attesting_indices.sort_unstable();
     let aggregate = Arc::new(PooledPqAggregate {
         attestation,
@@ -277,7 +501,7 @@ fn prove_committee(
             .try_into()
             .map_err(|_| "the proof exceeds MAX_STARK_PROOF_SIZE".to_string())?,
     });
-    Ok((aggregate, prove_ms))
+    Ok((aggregate, prove_ms, plan))
 }
 
 fn now_ms() -> u64 {

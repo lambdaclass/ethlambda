@@ -760,6 +760,8 @@ fn conclude(server: &mut P2PServer, id: GossipId, outcome: Outcome, object: Vali
     let received_at = id.received_at;
     if report(server, id, outcome) {
         object.forward(server, received_at, outcome);
+    } else if let Validated::Pq(pq) = &object {
+        pq.on_not_forwarded(outcome);
     }
 }
 
@@ -999,6 +1001,11 @@ pub(crate) fn spawn_stateful_checks(
     let actor = ctx.actor_ref();
     let in_use = metrics::PoolInUse::new(pool);
     let task = metrics::BlockingTask::new(id.kind);
+    if let Validated::Pq(pq) = &object
+        && let Some(gid) = pq.pq_aggregate_id()
+    {
+        ethlambda_telemetry::pq_events::gossip::queued(gid);
+    }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _in_use = in_use;

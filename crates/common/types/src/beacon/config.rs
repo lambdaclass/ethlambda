@@ -317,6 +317,186 @@ impl libssz::SszDecode for GasLimitSchedule {
     }
 }
 
+/// Maximum entries in [`CommitteeCounts`] (`X_COMMITTEE_COUNTS`, PR-5879).
+/// Every entry is a distinct positive `u64` power of two, so at most 64 can
+/// ever exist.
+pub const MAX_COMMITTEE_COUNTS_ENTRIES: usize = 64;
+
+/// Epochs each stage of `X_COMMITTEE_COUNTS` holds before advancing (PR-5879).
+pub const PQ_ROTATION_EPOCHS_PER_STAGE: u64 = 8;
+
+type CommitteeCountsRow = SszList<u64, MAX_COMMITTEE_COUNTS_ENTRIES>;
+
+/// Experimental PQ rotating committee schedule (`X_COMMITTEE_COUNTS`, PR-5879).
+///
+/// Preserves exact entry order (never sorted, clamped, or filtered). Empty `[]`
+/// disables rotation and uses the static `X_MAX_COMMITTEE_COUNT_PER_SLOT` cap.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommitteeCounts(Vec<u64>);
+
+impl CommitteeCounts {
+    pub fn entries(&self) -> &[u64] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Committee count per slot at `epoch` (`X_COMMITTEE_COUNTS[(epoch / 8) % len]`),
+    /// or `None` when rotation is disabled (`[]`).
+    pub fn count_at(&self, epoch: Epoch) -> Option<u64> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let stage = ((epoch / PQ_ROTATION_EPOCHS_PER_STAGE) % self.0.len() as u64) as usize;
+        Some(self.0[stage])
+    }
+
+    /// Construct and validate an ordered list of distinct positive powers of two.
+    pub fn try_new(entries: Vec<u64>) -> Result<Self, PqCommitteeConfigError> {
+        if entries.len() > MAX_COMMITTEE_COUNTS_ENTRIES {
+            return Err(PqCommitteeConfigError::TooManyEntries(entries.len()));
+        }
+        let mut seen = Vec::with_capacity(entries.len());
+        for &count in &entries {
+            if count == 0 || !count.is_power_of_two() {
+                return Err(PqCommitteeConfigError::NotPowerOfTwo(count));
+            }
+            if seen.contains(&count) {
+                return Err(PqCommitteeConfigError::DuplicateCount(count));
+            }
+            seen.push(count);
+        }
+        Ok(Self(entries))
+    }
+
+    pub fn to_row_ssz(&self) -> Vec<u8> {
+        let row = CommitteeCountsRow::try_from(self.0.clone()).expect("bounded by try_new");
+        libssz::SszEncode::to_ssz(&row)
+    }
+
+    pub fn from_row_ssz(bytes: &[u8]) -> Result<Self, libssz::DecodeError> {
+        let row = <CommitteeCountsRow as libssz::SszDecode>::from_ssz_bytes(bytes)?;
+        Self::try_new(row.to_vec()).map_err(|_| libssz::DecodeError::InvalidByteLength {
+            expected: 0,
+            got: bytes.len(),
+        })
+    }
+}
+
+impl TryFrom<Vec<u64>> for CommitteeCounts {
+    type Error = PqCommitteeConfigError;
+
+    fn try_from(entries: Vec<u64>) -> Result<Self, Self::Error> {
+        Self::try_new(entries)
+    }
+}
+
+impl serde::Serialize for CommitteeCounts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for count in &self.0 {
+            seq.serialize_element(&count.to_string())?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CommitteeCounts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SeqVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SeqVisitor {
+            type Value = CommitteeCounts;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence of distinct positive power-of-two uint64 integers or decimal strings")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                struct ScalarOrDecimal;
+                impl<'de> serde::de::Visitor<'de> for ScalarOrDecimal {
+                    type Value = u64;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a uint64 integer or decimal string")
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<u64, E> {
+                        Ok(v)
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<u64, E> {
+                        u64::try_from(v).map_err(|_| E::custom("negative X_COMMITTEE_COUNTS entry"))
+                    }
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<u64, E> {
+                        if v.is_empty()
+                            || (v.len() > 1 && v.starts_with('0'))
+                            || !v.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            return Err(E::custom(format!(
+                                "invalid X_COMMITTEE_COUNTS decimal string {v:?}"
+                            )));
+                        }
+                        v.parse::<u64>().map_err(E::custom)
+                    }
+                }
+                struct Entry(u64);
+                impl<'de> serde::Deserialize<'de> for Entry {
+                    fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                        d.deserialize_any(ScalarOrDecimal).map(Entry)
+                    }
+                }
+
+                let mut entries = Vec::new();
+                while let Some(Entry(value)) = seq.next_element()? {
+                    entries.push(value);
+                }
+                CommitteeCounts::try_new(entries).map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_seq(SeqVisitor)
+    }
+}
+
+impl libssz::SszEncode for CommitteeCounts {
+    fn is_fixed_size() -> bool {
+        true
+    }
+    fn fixed_size() -> usize {
+        0
+    }
+    fn encoded_len(&self) -> usize {
+        0
+    }
+    fn ssz_append(&self, _buf: &mut Vec<u8>) {}
+}
+
+impl libssz::SszDecode for CommitteeCounts {
+    fn is_fixed_size() -> bool {
+        true
+    }
+    fn fixed_size() -> usize {
+        0
+    }
+    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, libssz::DecodeError> {
+        if !bytes.is_empty() {
+            return Err(libssz::DecodeError::InvalidFixedLength {
+                expected: 0,
+                got: bytes.len(),
+            });
+        }
+        Ok(Self::default())
+    }
+}
+
 /// How many bytes a [`ConfigName`] can hold.
 ///
 /// A storage bound, not a consensus one, for the same reason as
@@ -926,12 +1106,57 @@ pub struct Config {
     /// gas limit per epoch. Empty when the file omits it, as mainnet's does.
     /// See [`GasLimitSchedule`].
     pub gas_limit_schedule: GasLimitSchedule,
+
+    /// PQ (consensus-specs PR-5879): ordered rotating committee counts per
+    /// slot, eight epochs per stage from PQ genesis (`[]` disables rotation).
+    pub x_committee_counts: CommitteeCounts,
 }
 
 /// The PQ committee cap this process runs on, `0` until
-/// [`select_x_max_committee_count_per_slot`] sets one.
+/// [`select_x_max_committee_count_per_slot`] or [`select_pq_committee_config`]
+/// sets one.
 static X_MAX_COMMITTEE_COUNT_PER_SLOT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+static X_COMMITTEE_COUNTS_LEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+static X_COMMITTEE_COUNTS_STAGES: [std::sync::atomic::AtomicU64; MAX_COMMITTEE_COUNTS_ENTRIES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; MAX_COMMITTEE_COUNTS_ENTRIES];
+
+/// Errors validating PQ static cap and `X_COMMITTEE_COUNTS` rotation (PR-5879).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PqCommitteeConfigError {
+    #[error("X_MAX_COMMITTEE_COUNT_PER_SLOT must be at least 1, got 0")]
+    CapZero,
+    #[error(
+        "X_MAX_COMMITTEE_COUNT_PER_SLOT is {declared}, above MAX_COMMITTEES_PER_SLOT_PQ ({max}), \
+         the most committees an attestation's committee bits can name"
+    )]
+    CapTooLarge { declared: u64, max: u64 },
+    #[error(
+        "X_COMMITTEE_COUNTS has {0} entries, exceeding MAX_COMMITTEE_COUNTS_ENTRIES ({MAX_COMMITTEE_COUNTS_ENTRIES})"
+    )]
+    TooManyEntries(usize),
+    #[error("X_COMMITTEE_COUNTS entry {0} must be a positive power of two")]
+    NotPowerOfTwo(u64),
+    #[error("X_COMMITTEE_COUNTS contains duplicate entry {0}")]
+    DuplicateCount(u64),
+    #[error("X_COMMITTEE_COUNTS entry {count} exceeds X_MAX_COMMITTEE_COUNT_PER_SLOT ({cap})")]
+    CountExceedsCap { count: u64, cap: u64 },
+    #[error(
+        "X_COMMITTEE_COUNTS requires PQ_FORK_EPOCH == 0 (PQ from genesis), got {pq_fork_epoch}"
+    )]
+    RotationRequiresPqFromGenesis { pq_fork_epoch: Epoch },
+    #[error("X_COMMITTEE_COUNTS requires a PQ genesis state at slot 0")]
+    GenesisNotPq,
+    #[error(
+        "X_COMMITTEE_COUNTS stage {count} is infeasible for {active_validators} genesis active validators"
+    )]
+    InfeasibleStage { count: u64, active_validators: u64 },
+    #[error("genesis aggregation_committee_window does not match X_COMMITTEE_COUNTS")]
+    GenesisWindowMismatch,
+}
 
 /// An `X_MAX_COMMITTEE_COUNT_PER_SLOT` above the preset's
 /// `MAX_COMMITTEES_PER_SLOT_PQ`, which the specification says it must not
@@ -947,13 +1172,70 @@ pub struct CommitteeCapTooLarge {
     pub max: u64,
 }
 
+/// Validate `config`'s `X_MAX_COMMITTEE_COUNT_PER_SLOT` and
+/// `X_COMMITTEE_COUNTS`, and install both for this process (PR-5879).
+pub fn select_pq_committee_config(config: &Config) -> Result<u64, PqCommitteeConfigError> {
+    let max = preset::max_committees_per_slot_pq() as u64;
+    let declared = config.x_max_committee_count_per_slot;
+    if declared == 0 {
+        return Err(PqCommitteeConfigError::CapZero);
+    }
+    if declared > max {
+        return Err(PqCommitteeConfigError::CapTooLarge { declared, max });
+    }
+    if !config.x_committee_counts.is_empty() && config.pq_fork_epoch != 0 {
+        return Err(PqCommitteeConfigError::RotationRequiresPqFromGenesis {
+            pq_fork_epoch: config.pq_fork_epoch,
+        });
+    }
+    for &count in config.x_committee_counts.entries() {
+        if count > declared {
+            return Err(PqCommitteeConfigError::CountExceedsCap {
+                count,
+                cap: declared,
+            });
+        }
+    }
+    X_MAX_COMMITTEE_COUNT_PER_SLOT.store(declared, std::sync::atomic::Ordering::Relaxed);
+    store_x_committee_counts(config.x_committee_counts.entries());
+    Ok(declared)
+}
+
+fn store_x_committee_counts(entries: &[u64]) {
+    X_COMMITTEE_COUNTS_LEN.store(0, std::sync::atomic::Ordering::Release);
+    for (slot, &value) in X_COMMITTEE_COUNTS_STAGES.iter().zip(entries.iter()) {
+        slot.store(value, std::sync::atomic::Ordering::Relaxed);
+    }
+    X_COMMITTEE_COUNTS_LEN.store(entries.len(), std::sync::atomic::Ordering::Release);
+}
+
+/// Install an explicit `X_COMMITTEE_COUNTS` stage list in tests; pass `&[]` to
+/// restore static cap behavior.
+pub fn set_x_committee_counts_for_test(entries: &[u64]) {
+    let validated = CommitteeCounts::try_new(entries.to_vec())
+        .expect("test X_COMMITTEE_COUNTS must be distinct positive powers of two");
+    store_x_committee_counts(validated.entries());
+}
+
+/// Whether experimental PQ committee rotation (`X_COMMITTEE_COUNTS`) is active
+/// in this process.
+pub fn x_committee_counts_enabled() -> bool {
+    X_COMMITTEE_COUNTS_LEN.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+/// `X_COMMITTEE_COUNTS[(epoch / 8) % len]` when rotation is active, or `None`
+/// when `X_COMMITTEE_COUNTS` is empty.
+pub fn x_committee_count_at_epoch(epoch: Epoch) -> Option<u64> {
+    let len = X_COMMITTEE_COUNTS_LEN.load(std::sync::atomic::Ordering::Acquire);
+    if len == 0 {
+        return None;
+    }
+    let stage = ((epoch / PQ_ROTATION_EPOCHS_PER_STAGE) % len as u64) as usize;
+    Some(X_COMMITTEE_COUNTS_STAGES[stage].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Makes `config`'s `X_MAX_COMMITTEE_COUNT_PER_SLOT` the cap every PQ
 /// committee count of this process uses, and returns it.
-///
-/// One per process, like the preset (see `beacon::preset`), and selected
-/// after it: the state transition counts committees from a state alone, which
-/// carries no config. Refuses a value above the active preset's
-/// `MAX_COMMITTEES_PER_SLOT_PQ` and stores nothing then.
 pub fn select_x_max_committee_count_per_slot(config: &Config) -> Result<u64, CommitteeCapTooLarge> {
     let cap = committee_cap(
         config.x_max_committee_count_per_slot,
@@ -1191,6 +1473,7 @@ impl Config {
             min_epochs_for_block_requests: 33_024,
 
             gas_limit_schedule: GasLimitSchedule::default(),
+            x_committee_counts: CommitteeCounts::default(),
         }
     }
 
@@ -1327,6 +1610,7 @@ impl Config {
             min_epochs_for_block_requests: 33_024,
 
             gas_limit_schedule: GasLimitSchedule::default(),
+            x_committee_counts: CommitteeCounts::default(),
         }
     }
 
@@ -2298,5 +2582,60 @@ mod tests {
         let entry = &json["BLOB_SCHEDULE"][0];
         assert_eq!(entry["EPOCH"], "100");
         assert_eq!(entry["MAX_BLOBS_PER_BLOCK"], "9");
+    }
+
+    #[test]
+    fn x_committee_counts_parses_preserves_order_rotates_and_rejects_invalid() {
+        let yaml = "PQ_FORK_EPOCH: 0\nX_MAX_COMMITTEE_COUNT_PER_SLOT: 16\nX_COMMITTEE_COUNTS: [16, 1, 8, 2, 4]\n";
+        let config: Config = serde_yaml_ng::from_str(yaml).expect("valid yaml");
+        assert_eq!(config.x_committee_counts.entries(), &[16, 1, 8, 2, 4]);
+        assert_eq!(config.x_committee_counts.count_at(0), Some(16));
+        assert_eq!(config.x_committee_counts.count_at(7), Some(16));
+        assert_eq!(config.x_committee_counts.count_at(8), Some(1));
+        assert_eq!(config.x_committee_counts.count_at(15), Some(1));
+        assert_eq!(config.x_committee_counts.count_at(16), Some(8));
+        assert_eq!(config.x_committee_counts.count_at(24), Some(2));
+        assert_eq!(config.x_committee_counts.count_at(32), Some(4));
+        assert_eq!(config.x_committee_counts.count_at(40), Some(16));
+
+        let json = serde_json::to_value(&config).expect("serializes");
+        assert_eq!(
+            json["X_COMMITTEE_COUNTS"],
+            serde_json::json!(["16", "1", "8", "2", "4"])
+        );
+        let roundtrip: Config = serde_json::from_value(json).expect("deserializes strings");
+        assert_eq!(roundtrip.x_committee_counts, config.x_committee_counts);
+
+        let row = config.x_committee_counts.to_row_ssz();
+        assert_eq!(
+            CommitteeCounts::from_row_ssz(&row).unwrap(),
+            config.x_committee_counts
+        );
+
+        for bad in [
+            "X_COMMITTEE_COUNTS: [0]\n",
+            "X_COMMITTEE_COUNTS: [3]\n",
+            "X_COMMITTEE_COUNTS: [4, 4]\n",
+            "X_COMMITTEE_COUNTS: [-1]\n",
+            "X_COMMITTEE_COUNTS: [\"01\"]\n",
+            "X_COMMITTEE_COUNTS: [\"abc\"]\n",
+        ] {
+            assert!(serde_yaml_ng::from_str::<Config>(bad).is_err(), "{bad}");
+        }
+
+        // Requires PQ from genesis and stages <= cap.
+        let mut not_genesis = config.clone();
+        not_genesis.pq_fork_epoch = 1;
+        assert_eq!(
+            select_pq_committee_config(&not_genesis).unwrap_err(),
+            PqCommitteeConfigError::RotationRequiresPqFromGenesis { pq_fork_epoch: 1 }
+        );
+        let mut over_cap = config;
+        over_cap.x_max_committee_count_per_slot = 8;
+        assert_eq!(
+            select_pq_committee_config(&over_cap).unwrap_err(),
+            PqCommitteeConfigError::CountExceedsCap { count: 16, cap: 8 }
+        );
+        set_x_committee_counts_for_test(&[]);
     }
 }

@@ -186,6 +186,66 @@ pub struct ValidatorConfig {
     /// votes when its payload does, rather than only at their deadlines. See
     /// [`head_monitor`].
     pub event_stream: bool,
+
+    /// Optional ERC-8517 mnemonic + account-range derivation for PQ validators
+    /// or builders (`--pq-mnemonic`).
+    pub pq_mnemonic: Option<PqMnemonicConfig>,
+
+    /// Optional file of ERC-8517 account seeds (`eth2-val-tools pq-seeds` JSON
+    /// lines / JSON list, or `0x`-hex lines) for PQ validators or builders
+    /// (`--pq-seeds-file`).
+    pub pq_seeds_file: Option<PathBuf>,
+
+    /// Optional comma-separated telemetry event families (`--telemetry-events`,
+    /// `pq` in `eth.telemetry/0.3`).
+    pub telemetry_events: Option<String>,
+
+    /// Client git commit reported in `pq.context`.
+    pub client_commit: String,
+}
+
+/// ERC-8517 mnemonic derivation parameters for `ethlambda validator`.
+#[derive(Clone)]
+pub struct PqMnemonicConfig {
+    pub mnemonic: zeroize::Zeroizing<String>,
+    pub passphrase: zeroize::Zeroizing<String>,
+    /// Explicit `chain_id`, or `None` to use the beacon node's
+    /// `DEPOSIT_CHAIN_ID`.
+    pub chain_id: Option<u64>,
+    pub role: ethlambda_crypto::pq_keys::PqRole,
+    pub account_min: u64,
+    pub account_max: u64,
+}
+
+impl PqMnemonicConfig {
+    pub fn new(
+        mnemonic: String,
+        passphrase: String,
+        chain_id: Option<u64>,
+        role: ethlambda_crypto::pq_keys::PqRole,
+        account_min: u64,
+        account_max: u64,
+    ) -> Self {
+        Self {
+            mnemonic: zeroize::Zeroizing::new(mnemonic),
+            passphrase: zeroize::Zeroizing::new(passphrase),
+            chain_id,
+            role,
+            account_min,
+            account_max,
+        }
+    }
+}
+
+impl std::fmt::Debug for PqMnemonicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqMnemonicConfig")
+            .field("chain_id", &self.chain_id)
+            .field("role", &self.role)
+            .field("account_min", &self.account_min)
+            .field("account_max", &self.account_max)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Builder proposals: register each validator with the beacon node's builder
@@ -279,7 +339,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         );
     }
     let store = ValidatorStore::from_definitions(&config.validators_dir, &definitions)?;
-    if store.is_empty() {
+    if store.is_empty() && config.pq_mnemonic.is_none() && config.pq_seeds_file.is_none() {
         warn!("No validators loaded; the client will idle");
     }
     metrics::set_validators_loaded(store.len() as u64);
@@ -340,6 +400,187 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
 
     let clock = SlotClock::from_config(genesis.genesis_time, &spec);
 
+    // A network scheduling the PQ fork: derive every PQ account's leanXMSS key
+    // from its ERC-8517 account seed (ERC-8519 v5 keystores, `--pq-mnemonic`,
+    // or `--pq-seeds-file`) before slashing protection, doppelganger and any
+    // duty run, so mnemonic- and seed-file-loaded accounts get their full
+    // 32-byte public keys and enter `ValidatorStore` ahead of those checks.
+    // BLS secret keys (`SigningMethod::LocalKeystore`) are never hashed into
+    // PQ seeds (`pq-devnet-2` / ERC-8517).
+    let pq_epoch = spec.fork_epoch(ethlambda_types::beacon::fork::ForkName::Pq);
+    if let Some(ref families) = config.telemetry_events {
+        ethlambda_telemetry::pq_events::event_families(families).map_err(Error::TelemetryConfig)?;
+        // Validate OTEL_* settings up front even if PQ is not scheduled, per spec.
+        ethlambda_telemetry::pq_events::ExportSettings::from_env("ethlambda-vc")
+            .map_err(Error::TelemetryConfig)?;
+        if pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
+            ethlambda_telemetry::pq_events::start(ethlambda_telemetry::pq_events::StartParams {
+                role: "vc",
+                network: spec.config_name.as_str(),
+                genesis_root: format!("0x{}", hex::encode(genesis.genesis_validators_root.0)),
+                genesis_time: genesis.genesis_time,
+                slot_duration: std::time::Duration::from_millis(spec.slot_duration_ms),
+                client_commit: &config.client_commit,
+                prover_revision: None,
+                prover_backend: None,
+                log_inverse_rate: None,
+                effective_prover_threads: None,
+            })
+            .map_err(Error::TelemetryConfig)?;
+        }
+    }
+    let mut vrf_startup: Option<Vec<BlsPubkey>> = None;
+    let current_slot = clock.now().unwrap_or(0);
+    if pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
+        let candidates = collect_pq_candidates(&store, &config, spec.deposit_chain_id).await?;
+        if !candidates.is_empty() {
+            let count = candidates.len();
+            let started = std::time::Instant::now();
+            pq::use_tree_store(&config.validators_dir);
+            let stored_by_param = pq::stored_tree_paths_by_param(&config.validators_dir);
+            let mut unstored: Vec<(usize, [u8; 32])> = Vec::new();
+            let mut stored_count = 0usize;
+            for (idx, candidate) in candidates.iter().enumerate() {
+                let has_stored = match candidate.existing_handle {
+                    Some(handle) => pq::has_stored_trees(&config.validators_dir, &handle),
+                    None => stored_by_param.contains_key(
+                        &ethlambda_crypto::pq_keys::xmss_public_param(&candidate.seed),
+                    ),
+                };
+                if has_stored {
+                    stored_count += 1;
+                } else {
+                    unstored.push((idx, *candidate.seed));
+                }
+            }
+            let cache = match &config.xmss_cache_url {
+                Some(source) if !unstored.is_empty() => {
+                    load_xmss_cache(beacon_node.as_ref(), &unstored, source.clone()).await
+                }
+                _ => HashMap::new(),
+            };
+            info!(
+                count,
+                pq_epoch,
+                stored_trees = stored_count,
+                cache_records = cache.len(),
+                "Deriving the validators' PQ keys (ERC-8517)"
+            );
+            let outcomes = tokio::task::spawn_blocking(move || {
+                use rayon::prelude::*;
+                candidates
+                    .into_par_iter()
+                    .enumerate()
+                    .map(|(idx, candidate)| {
+                        let stored_hint = candidate
+                            .existing_handle
+                            .is_none()
+                            .then(|| {
+                                let param =
+                                    ethlambda_crypto::pq_keys::xmss_public_param(&candidate.seed);
+                                stored_by_param.get(&param).map(PathBuf::as_path)
+                            })
+                            .flatten();
+                        let (handle, derived) = pq::derive_and_register_account(
+                            &candidate.seed,
+                            candidate.role,
+                            candidate.declared_pubkey,
+                            candidate.existing_handle,
+                            stored_hint,
+                            current_slot,
+                            cache.get(&idx),
+                        )
+                        .map_err(|reason| Error::Keystore {
+                            path: candidate.origin.clone(),
+                            reason,
+                        })?;
+                        if derived.source == pq::KeySource::CacheRefused {
+                            warn!(
+                                pubkey = %crate::beacon_node::dto::encode_hex(&handle.0),
+                                "The leanXMSS cache record is not this key's; built it instead"
+                            );
+                        }
+                        Ok((handle, candidate, derived))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await
+            .map_err(|err| Error::Io {
+                path: "PQ key derivation".into(),
+                source: std::io::Error::other(err.to_string()),
+            })??;
+
+            let mut validator_pubkeys = Vec::with_capacity(outcomes.len());
+            {
+                let mut store_guard = store.write().await;
+                for (handle, candidate, _) in &outcomes {
+                    if candidate.existing_handle.is_none() {
+                        store_guard.insert_pq_account(
+                            *handle,
+                            candidate.seed.clone(),
+                            candidate.declared_pubkey,
+                            candidate.path,
+                        );
+                    }
+                    if candidate.role == ethlambda_crypto::pq_keys::PqRole::Validator {
+                        validator_pubkeys.push(*handle);
+                    }
+                }
+                metrics::set_validators_loaded(store_guard.len() as u64);
+            }
+            let tally = |wanted| {
+                outcomes
+                    .iter()
+                    .filter(|(_, _, derived)| derived.source == wanted)
+                    .count()
+            };
+            let slowest = |time: fn(&pq::Derived) -> std::time::Duration| {
+                outcomes
+                    .iter()
+                    .map(|(_, _, derived)| time(derived))
+                    .max()
+                    .unwrap_or_default()
+                    .as_millis() as u64
+            };
+            info!(
+                count,
+                stored = tally(pq::KeySource::Stored),
+                cached = tally(pq::KeySource::Cached),
+                built = tally(pq::KeySource::Built) + tally(pq::KeySource::CacheRefused),
+                refused = tally(pq::KeySource::CacheRefused),
+                trees_built = outcomes
+                    .iter()
+                    .map(|(_, _, derived)| derived.trees_built)
+                    .sum::<usize>(),
+                slowest_key_ms = slowest(|derived| derived.key_time),
+                slowest_trees_ms = slowest(|derived| derived.tree_time),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Derived the validators' PQ keys"
+            );
+            let kept =
+                pq::open_leaf_record(&config.validators_dir, current_slot).map_err(|source| {
+                    Error::Io {
+                        path: config
+                            .validators_dir
+                            .join(pq::LEAF_RECORD_FILE)
+                            .display()
+                            .to_string(),
+                        source,
+                    }
+                })?;
+            info!(leaves = kept, "Opened the PQ leaf record");
+            vrf_startup = Some(validator_pubkeys);
+        } else if config.pq_mnemonic.is_some() || config.pq_seeds_file.is_some() {
+            warn!("PQ seed source yielded zero accounts; the client will idle");
+        }
+    } else if config.pq_mnemonic.is_some() || config.pq_seeds_file.is_some() {
+        return Err(Error::Keystore {
+            path: "--pq-mnemonic / --pq-seeds-file".to_string(),
+            reason: "post-quantum seed flags were given, but the beacon node's network does not schedule the PQ fork"
+                .to_string(),
+        });
+    }
+
     // After the beacon node names the chain, which the record must belong to,
     // and before any service that signs exists. Every loaded key must already
     // have a record, unless the operator said otherwise. That includes a key
@@ -392,127 +633,16 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     }
     let context = Arc::new(context);
 
-    // A network scheduling the PQ fork: derive every validator's leanXMSS key
-    // before any duty runs, since index lookup already needs the keys. Loaded
-    // from `xmss_cache_url` when it has the key, else built (about 2.4 s a
-    // key), the keys in parallel. Their VRF trees, which only proposals read
-    // and which take minutes each to hash, follow in the background.
-    let pq_epoch = context
-        .config
-        .fork_epoch(ethlambda_types::beacon::fork::ForkName::Pq);
-    if pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
-        let secrets: Vec<(BlsPubkey, [u8; 32])> = {
-            let store = store.read().await;
-            store
-                .pubkeys()
-                .into_iter()
-                .filter_map(|pubkey| match store.signer(&pubkey)? {
-                    keys::store::SigningMethod::LocalKeystore { secret_key } => {
-                        Some((pubkey, secret_key.to_bytes()))
-                    }
-                    // The PQ keys derive from the BLS secret, which a remote
-                    // signer never hands over: such a validator has no PQ key.
-                    keys::store::SigningMethod::Web3Signer { .. } => None,
-                })
-                .collect()
-        };
-        let count = secrets.len();
-        let pubkeys: Vec<BlsPubkey> = secrets.iter().map(|(pubkey, _)| *pubkey).collect();
-        let current_slot = clock.now().unwrap_or(0);
-        let started = std::time::Instant::now();
-        // The trees an earlier start built are read back first; only the keys
-        // with none stored need `xmss_cache_url`, and so the registry wait.
-        pq::use_tree_store(&config.validators_dir);
-        let (stored, unstored): (Vec<_>, Vec<_>) = secrets
-            .iter()
-            .partition(|(pubkey, _)| pq::has_stored_trees(&config.validators_dir, pubkey));
-        let unstored: Vec<(BlsPubkey, [u8; 32])> = unstored.into_iter().copied().collect();
-        let cache = match &config.xmss_cache_url {
-            Some(source) if !unstored.is_empty() => {
-                load_xmss_cache(beacon_node.as_ref(), &unstored, source.clone()).await
-            }
-            _ => HashMap::new(),
-        };
-        info!(
-            count,
-            pq_epoch,
-            stored_trees = stored.len(),
-            cache_records = cache.len(),
-            "Deriving the validators' PQ keys"
-        );
-        // leanVM derives a key on one thread, so the keys go across rayon's
-        // pool: one per core, not one OS thread per validator.
-        let derived = tokio::task::spawn_blocking(move || {
-            use rayon::prelude::*;
-            secrets
-                .par_iter()
-                .map(|(pubkey, secret)| {
-                    let derived =
-                        pq::derive_and_register(*pubkey, secret, current_slot, cache.get(pubkey));
-                    if derived.source == pq::KeySource::CacheRefused {
-                        warn!(
-                            pubkey = %crate::beacon_node::dto::encode_hex(&pubkey.0),
-                            "The leanXMSS cache record is not this key's; built it instead"
-                        );
-                    }
-                    derived
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|err| Error::Io {
-            path: "PQ key derivation".into(),
-            source: std::io::Error::other(err.to_string()),
-        })?;
-        let tally = |wanted| {
-            derived
-                .iter()
-                .filter(|derived| derived.source == wanted)
-                .count()
-        };
-        let slowest = |time: fn(&pq::Derived) -> std::time::Duration| {
-            derived
-                .iter()
-                .map(time)
-                .max()
-                .unwrap_or_default()
-                .as_millis() as u64
-        };
-        info!(
-            count,
-            stored = tally(pq::KeySource::Stored),
-            cached = tally(pq::KeySource::Cached),
-            built = tally(pq::KeySource::Built) + tally(pq::KeySource::CacheRefused),
-            refused = tally(pq::KeySource::CacheRefused),
-            trees_built = derived
-                .iter()
-                .map(|derived| derived.trees_built)
-                .sum::<usize>(),
-            slowest_key_ms = slowest(|derived| derived.key_time),
-            slowest_trees_ms = slowest(|derived| derived.tree_time),
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "Derived the validators' PQ keys"
-        );
-        // Before any duty signs: the leaves a previous run signed stay spent.
-        let kept =
-            pq::open_leaf_record(&config.validators_dir, current_slot).map_err(|source| {
-                Error::Io {
-                    path: config
-                        .validators_dir
-                        .join(pq::LEAF_RECORD_FILE)
-                        .display()
-                        .to_string(),
-                    source,
-                }
-            })?;
-        info!(leaves = kept, "Opened the PQ leaf record");
+    if let Some(validator_pubkeys) = vrf_startup {
         prepare_bottom_trees(clock.clone(), current_slot);
-        prepare_vrf_trees(
-            pubkeys,
-            config.validators_dir.clone(),
-            config.vrf_state_url.clone(),
-            beacon_node.clone(),
-        );
+        if !validator_pubkeys.is_empty() {
+            prepare_vrf_trees(
+                validator_pubkeys,
+                config.validators_dir.clone(),
+                config.vrf_state_url.clone(),
+                beacon_node.clone(),
+            );
+        }
     }
 
     // Every node's stream, read until `run` returns and `_monitor` with it.
@@ -704,6 +834,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                         registrable,
                         resolved: refreshed_entries,
                     }) => {
+                        duties.schedule_pq_telemetry(epoch, &clock);
                         last_epoch = Some(epoch);
                         resubscribe = moved;
                         to_register = Some(registrable);
@@ -927,6 +1058,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         check.abort();
     }
     schedule_task.abort();
+    ethlambda_telemetry::pq_events::shutdown(std::time::Duration::from_secs(2)).await;
     stopped
 }
 
@@ -1990,11 +2122,260 @@ const RECORD_FETCHES: usize = 16;
 /// source that fails leaves those keys out, and [`pq::derive_and_register`]
 /// builds them. A record is only offered here; it is checked against the
 /// seed and the registered key when loaded.
-async fn load_xmss_cache<B: BeaconNodeApi>(
+struct PqSeedCandidate {
+    origin: String,
+    seed: zeroize::Zeroizing<[u8; 32]>,
+    role: ethlambda_crypto::pq_keys::PqRole,
+    path: Option<ethlambda_crypto::pq_keys::PqAccountPath>,
+    declared_pubkey: Option<[u8; 32]>,
+    existing_handle: Option<BlsPubkey>,
+}
+
+/// Gather and validate every ERC-8517 account seed from ERC-8519 keystores,
+/// `--pq-mnemonic`, and `--pq-seeds-file`, refusing any seed, `chain_id`,
+/// role or account index outside ERC-8517's bounds or belonging to a
+/// different network (`deposit_chain_id`).
+async fn collect_pq_candidates(
+    store: &RwLock<ValidatorStore>,
+    config: &ValidatorConfig,
+    deposit_chain_id: u64,
+) -> Result<Vec<PqSeedCandidate>> {
+    use ethlambda_crypto::pq_keys::{
+        HARDENED_OFFSET, PqAccountPath, account_seed, bip39_seed_with_passphrase,
+    };
+
+    let mut candidates = Vec::new();
+    let mut bls_only_count = 0usize;
+    {
+        let store = store.read().await;
+        for pubkey in store.pubkeys() {
+            match store.signer(&pubkey) {
+                Some(keys::store::SigningMethod::PqAccount {
+                    account_seed,
+                    declared_pubkey,
+                    path,
+                }) => {
+                    if let Some(parsed) = path
+                        && parsed.chain_id != deposit_chain_id
+                    {
+                        return Err(Error::Keystore {
+                            path: crate::beacon_node::dto::encode_hex(&pubkey.0),
+                            reason: format!(
+                                "ERC-8519 keystore path is for chain_id {}, but the beacon node's DEPOSIT_CHAIN_ID is {deposit_chain_id}",
+                                parsed.chain_id
+                            ),
+                        });
+                    }
+                    candidates.push(PqSeedCandidate {
+                        origin: crate::beacon_node::dto::encode_hex(&pubkey.0),
+                        seed: (*account_seed).clone(),
+                        role: keys::keystore::Keystore::pq_role(path),
+                        path,
+                        declared_pubkey,
+                        existing_handle: Some(pubkey),
+                    });
+                }
+                Some(keys::store::SigningMethod::LocalKeystore { .. }) => {
+                    bls_only_count += 1;
+                }
+                Some(keys::store::SigningMethod::Web3Signer { .. }) | None => {}
+            }
+        }
+    }
+    if bls_only_count > 0 {
+        warn!(
+            bls_keystores = bls_only_count,
+            "Loaded EIP-2335 (v4) BLS keystores on a network scheduling the PQ fork: \
+             PQ keys derive from ERC-8517 account seeds (ERC-8519 v5 keystores, --pq-mnemonic, \
+             or --pq-seeds-file), never from BLS secret keys"
+        );
+    }
+
+    if let Some(mnemonic_cfg) = &config.pq_mnemonic {
+        let chain_id = mnemonic_cfg.chain_id.unwrap_or(deposit_chain_id);
+        if !(1..HARDENED_OFFSET).contains(&chain_id) {
+            return Err(Error::Keystore {
+                path: "--pq-chain-id".to_string(),
+                reason: format!("chain_id {chain_id} is outside [1, {HARDENED_OFFSET})"),
+            });
+        }
+        if chain_id != deposit_chain_id {
+            return Err(Error::Keystore {
+                path: "--pq-chain-id".to_string(),
+                reason: format!(
+                    "configured PQ chain_id {chain_id} disagrees with the beacon node's DEPOSIT_CHAIN_ID ({deposit_chain_id})"
+                ),
+            });
+        }
+        if mnemonic_cfg.account_min > mnemonic_cfg.account_max {
+            return Err(Error::Keystore {
+                path: "--pq-account-min / --pq-account-max".to_string(),
+                reason: format!(
+                    "account_min ({}) exceeds account_max ({})",
+                    mnemonic_cfg.account_min, mnemonic_cfg.account_max
+                ),
+            });
+        }
+        if mnemonic_cfg.account_max > HARDENED_OFFSET {
+            return Err(Error::Keystore {
+                path: "--pq-account-max".to_string(),
+                reason: format!(
+                    "account_max ({}) exceeds ERC-8517's limit ({HARDENED_OFFSET})",
+                    mnemonic_cfg.account_max
+                ),
+            });
+        }
+        let root_seed = zeroize::Zeroizing::new(bip39_seed_with_passphrase(
+            &mnemonic_cfg.mnemonic,
+            &mnemonic_cfg.passphrase,
+        ));
+        for account in mnemonic_cfg.account_min..mnemonic_cfg.account_max {
+            let path = PqAccountPath::new(chain_id, mnemonic_cfg.role, account).map_err(|err| {
+                Error::Keystore {
+                    path: "--pq-mnemonic".to_string(),
+                    reason: err.to_string(),
+                }
+            })?;
+            let derived =
+                account_seed(&*root_seed, chain_id, mnemonic_cfg.role, account).map_err(|err| {
+                    Error::Keystore {
+                        path: path.to_string(),
+                        reason: err.to_string(),
+                    }
+                })?;
+            candidates.push(PqSeedCandidate {
+                origin: path.to_string(),
+                seed: zeroize::Zeroizing::new(derived),
+                role: mnemonic_cfg.role,
+                path: Some(path),
+                declared_pubkey: None,
+                existing_handle: None,
+            });
+        }
+    }
+
+    if let Some(seeds_path) = &config.pq_seeds_file {
+        let parsed = parse_pq_seeds_file(seeds_path, deposit_chain_id)?;
+        candidates.extend(parsed);
+    }
+
+    Ok(candidates)
+}
+
+#[derive(serde::Deserialize)]
+struct RawSeedEntry {
+    #[serde(default)]
+    path: Option<String>,
+    account_seed: String,
+}
+
+fn parse_pq_seeds_file(
+    path: &std::path::Path,
+    deposit_chain_id: u64,
+) -> Result<Vec<PqSeedCandidate>> {
+    use ethlambda_crypto::pq_keys::{PqAccountPath, PqRole};
+
+    let display = path.display().to_string();
+    let contents =
+        zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|source| Error::Io {
+            path: display.clone(),
+            source,
+        })?);
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let decode_seed = |hex_str: &str, entry_origin: &str| -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        let bytes = hex::decode(hex_str.trim().trim_start_matches("0x")).map_err(|err| {
+            Error::Keystore {
+                path: entry_origin.to_string(),
+                reason: format!("account_seed is not valid hex: {err}"),
+            }
+        })?;
+        let array: [u8; 32] = bytes.try_into().map_err(|got: Vec<u8>| Error::Keystore {
+            path: entry_origin.to_string(),
+            reason: format!("account_seed must be 32 bytes, got {} bytes", got.len()),
+        })?;
+        Ok(zeroize::Zeroizing::new(array))
+    };
+    let build_candidate = |raw_path: Option<String>,
+                           raw_seed: &str,
+                           index: usize|
+     -> Result<PqSeedCandidate> {
+        let origin = format!("{display}#{index}");
+        let parsed_path = match raw_path.as_deref() {
+            None | Some("") => None,
+            Some(text) => {
+                let parsed = PqAccountPath::parse(text).map_err(|err| Error::Keystore {
+                    path: origin.clone(),
+                    reason: err.to_string(),
+                })?;
+                if parsed.chain_id != deposit_chain_id {
+                    return Err(Error::Keystore {
+                        path: origin,
+                        reason: format!(
+                            "seed path {parsed} is for chain_id {}, expected DEPOSIT_CHAIN_ID {deposit_chain_id}",
+                            parsed.chain_id
+                        ),
+                    });
+                }
+                Some(parsed)
+            }
+        };
+        let role = parsed_path.map_or(PqRole::Validator, |p| p.role);
+        let seed = decode_seed(raw_seed, &origin)?;
+        Ok(PqSeedCandidate {
+            origin,
+            seed,
+            role,
+            path: parsed_path,
+            declared_pubkey: None,
+            existing_handle: None,
+        })
+    };
+
+    if trimmed.starts_with('[') {
+        let entries: Vec<RawSeedEntry> =
+            serde_json::from_str(trimmed).map_err(|err| Error::Keystore {
+                path: display.clone(),
+                reason: format!("invalid pq-seeds JSON list: {err}"),
+            })?;
+        return entries
+            .into_iter()
+            .enumerate()
+            .map(|(idx, entry)| build_candidate(entry.path, &entry.account_seed, idx))
+            .collect();
+    }
+
+    let mut out = Vec::new();
+    for (line_no, line) in contents.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('{') {
+            let entry: RawSeedEntry =
+                serde_json::from_str(line).map_err(|err| Error::Keystore {
+                    path: format!("{display}:{}", line_no + 1),
+                    reason: format!("invalid pq-seeds JSON line: {err}"),
+                })?;
+            out.push(build_candidate(
+                entry.path,
+                &entry.account_seed,
+                line_no + 1,
+            )?);
+        } else {
+            out.push(build_candidate(None, line, line_no + 1)?);
+        }
+    }
+    Ok(out)
+}
+
+async fn load_xmss_cache<B: BeaconNodeApi, K: Copy + Eq + std::hash::Hash + Send>(
     beacon_node: &B,
-    keys: &[(BlsPubkey, [u8; 32])],
+    keys: &[(K, [u8; 32])],
     source: String,
-) -> HashMap<BlsPubkey, pq::XmssCacheRecord> {
+) -> HashMap<K, pq::XmssCacheRecord> {
     use futures_util::StreamExt as _;
 
     let mut registry = None;
@@ -2026,9 +2407,9 @@ async fn load_xmss_cache<B: BeaconNodeApi>(
         );
     }
     let file = pq::RecordFile::new(reqwest::Client::new(), source, pq::XMSS_CACHE_RECORD_SIZE);
-    let fetch = |(pubkey, (index, registered)): (BlsPubkey, (u64, [u8; 32]))| {
+    let fetch = |(handle, (index, registered)): (K, (u64, [u8; 32]))| {
         let file = &file;
-        async move { (pubkey, index, registered, file.fetch(index).await) }
+        async move { (handle, index, registered, file.fetch(index).await) }
     };
     let mut wanted = indices.into_iter();
     // One record first, alone: a server that ignores the range sends the
@@ -3619,5 +4000,79 @@ mod tests {
             "got {stopped:?}"
         );
         assert_eq!(before.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn collect_pq_candidates_derives_erc8517_and_refuses_bls_or_wrong_network() {
+        use ethlambda_crypto::pq_keys::PqRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seeds_path = dir.path().join("seeds.jsonl");
+        std::fs::write(
+            &seeds_path,
+            r#"{"path":"m/5326/3600/3151908/1/0","account_seed":"0x1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        )
+        .unwrap();
+
+        let mut store = ValidatorStore::new();
+        // A BLS v4 key in the store must never be hashed into a PQ seed.
+        store
+            .insert_secret("bls-test", &[1u8; 32])
+            .expect("valid bls scalar");
+        let store = RwLock::new(store);
+
+        let mnemonic = "giant issue aisle success illegal bike spike question tent bar rely \
+                        arctic volcano long crawl hungry vocal artwork sniff fantasy very lucky \
+                        have athlete";
+        let config = ValidatorConfig {
+            beacon_nodes: vec!["http://localhost:5052".into()],
+            validators_dir: dir.path().to_path_buf(),
+            secrets_dir: dir.path().join("secrets"),
+            metrics: "127.0.0.1:0".parse().unwrap(),
+            graffiti: Bytes32::ZERO,
+            suggested_fee_recipient: None,
+            keymanager: None,
+            web3signer_url: None,
+            gas_limit: None,
+            builder: None,
+            builder_min_bid: 0,
+            init_slashing_protection: false,
+            vrf_state_url: None,
+            doppelganger_protection: false,
+            xmss_cache_url: None,
+            event_stream: false,
+            pq_mnemonic: Some(PqMnemonicConfig::new(
+                mnemonic.into(),
+                String::new(),
+                None,
+                PqRole::Validator,
+                0,
+                2,
+            )),
+            pq_seeds_file: Some(seeds_path),
+            telemetry_events: None,
+            client_commit: String::new(),
+        };
+
+        let candidates = collect_pq_candidates(&store, &config, 3_151_908)
+            .await
+            .expect("valid ERC-8517 candidates");
+        assert_eq!(
+            candidates.len(),
+            3,
+            "2 mnemonic validators + 1 builder seed"
+        );
+        assert_eq!(
+            hex::encode(*candidates[0].seed),
+            "55fbb215782cdb01ef92bcbdea7b437a5515b505513175c63c89155c75204f8e"
+        );
+        assert_eq!(
+            hex::encode(*candidates[1].seed),
+            "fd3783c0cad0af04cbca453c255fae510bb581569e125798d321be01fb45de13"
+        );
+        assert_eq!(candidates[2].role, PqRole::Builder);
+
+        // Wrong network chain_id is refused rather than reused across networks.
+        assert!(collect_pq_candidates(&store, &config, 1).await.is_err());
     }
 }

@@ -228,6 +228,22 @@ async fn produce(
     if !is_valid_vrf_proof(&state, proposer, slot, &randao_reveal).unwrap_or(false) {
         return Err(ApiError::BadRequest("invalid randao_reveal"));
     }
+    if ethlambda_telemetry::pq_events::is_enabled() {
+        let proposal_ns = u128::from(config.genesis_time)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(
+                u128::from(slot).saturating_mul(u128::from(config.slot_duration_ms) * 1_000_000),
+            );
+        let _ = ethlambda_telemetry::pq_events::duty::schedule(
+            ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+            serde_json::json!({
+                "kind": "proposal",
+                "slot": slot,
+                "proposal_unix_ns": proposal_ns.to_string(),
+            }),
+            Some(proposer),
+        );
+    }
     let fee_recipient =
         prepared_fee_recipient(fee_recipients, proposer).unwrap_or(ExecutionAddress::ZERO);
     // The execution client's version, for the graffiti, is asked alongside
@@ -325,9 +341,54 @@ async fn attestations_for_block(
                 proof_bytes = packed.proof.len(),
                 "Collected the PQ attestations packed ahead of the slot"
             );
+            record_proposal_selection(slot, head_root, &packed.attestations, &packed.proof);
             return (packed.attestations, packed.proof);
         }
     }
     let packed = pack_attestations(store, state, config, PermitWait::TryOnce).await;
+    record_proposal_selection(slot, head_root, &packed.attestations, &packed.proof);
     (packed.attestations, packed.proof)
+}
+
+fn record_proposal_selection(
+    slot: Slot,
+    parent_root: Root,
+    attestations: &[pq::Attestation],
+    proof: &[u8],
+) {
+    let Some(selection_time) = ethlambda_telemetry::pq_events::point() else {
+        return;
+    };
+    let mut selected_ops = Vec::new();
+    let mut reused_msgs = Vec::new();
+    if !proof.is_empty() {
+        if let Some(op) = ethlambda_telemetry::pq_events::duty::result(proof) {
+            selected_ops.push(op);
+        } else if let Some(msg) = ethlambda_telemetry::pq_events::duty::message(proof) {
+            reused_msgs.push(msg);
+        }
+    }
+    let mut by_slot = std::collections::BTreeMap::<u64, usize>::new();
+    for att in attestations {
+        let len = att.aggregation_bits.len();
+        let signers = (0..len)
+            .filter(|&i| att.aggregation_bits.get(i).unwrap_or(false))
+            .count();
+        *by_slot.entry(att.data.slot).or_default() += signers;
+    }
+    let claims_by_slot: Vec<_> = by_slot
+        .into_iter()
+        .map(|(s, claims)| serde_json::json!({ "slot": s, "claims": claims }))
+        .collect();
+    ethlambda_telemetry::pq_events::duty::details(
+        &ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+        serde_json::json!({
+            "selection_time": selection_time,
+            "parent_root": format!("0x{}", hex::encode(parent_root.0)),
+            "selected_operations": selected_ops,
+            "reused_messages": reused_msgs,
+            "attestation_records": attestations.len(),
+            "claims_by_slot": claims_by_slot,
+        }),
+    );
 }

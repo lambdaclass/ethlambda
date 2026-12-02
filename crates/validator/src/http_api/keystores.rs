@@ -458,9 +458,9 @@ pub async fn import(
     let data = prepared
         .into_iter()
         .map(|result| match (result, &registration) {
-            (Ok((pubkey, secret, _, overrides)), Ok(_)) => {
+            (Ok((pubkey, decrypted, _, overrides)), Ok(_)) => {
                 let held = store.contains(&pubkey);
-                let status = finish_import(&mut store, &secret);
+                let status = finish_import(&mut store, pubkey, decrypted);
                 // The file holds this key's entry, enabled, with these
                 // overrides, so the settings must hold them too. For a key
                 // already loaded this changes nothing. For an entry this
@@ -701,10 +701,15 @@ fn remove_if_present(path: &Path) -> crate::Result<()> {
     }
 }
 
-/// One key of an import that reached the disk: the key, its secret, what its
-/// keystore and password files replaced, and the overrides its definitions
-/// entry carries, which are seeded once the key is in the store.
-type Persisted = (BlsPubkey, Zeroizing<[u8; 32]>, Overwritten, Overrides);
+/// One key of an import that reached the disk: the key, its decrypted
+/// material, what its keystore and password files replaced, and the overrides
+/// its definitions entry carries, which are seeded once the key is in the store.
+type Persisted = (
+    BlsPubkey,
+    crate::keys::keystore::DecryptedKeystore,
+    Overwritten,
+    Overrides,
+);
 
 /// Decrypt one keystore and persist it to disk: everything an import can do
 /// before it needs the store's write lock and its slashing-protection record.
@@ -720,28 +725,53 @@ fn prepare_import(
     };
 
     let keystore = Keystore::from_json(json).map_err(KeyStatus::error)?;
-    let secret = keystore.decrypt(password).map_err(KeyStatus::error)?;
-    let pubkey = ValidatorStore::derive_pubkey(&secret).map_err(KeyStatus::error)?;
+    let decrypted = keystore.decrypt_any(password).map_err(KeyStatus::error)?;
+    let pubkey = match &decrypted {
+        crate::keys::keystore::DecryptedKeystore::Bls(secret) => {
+            ValidatorStore::derive_pubkey(secret).map_err(KeyStatus::error)?
+        }
+        crate::keys::keystore::DecryptedKeystore::PqAccount {
+            account_seed,
+            pubkey,
+            path,
+        } => {
+            if let Some(parsed) = path
+                && parsed.chain_id != context.signing.config.deposit_chain_id
+            {
+                return Err(KeyStatus::error(format!(
+                    "keystore path is for chain_id {}, but this network's DEPOSIT_CHAIN_ID is {}",
+                    parsed.chain_id, context.signing.config.deposit_chain_id
+                )));
+            }
+            let current_slot = context.clock.now().unwrap_or(0);
+            let role = Keystore::pq_role(*path);
+            let handle = BlsPubkey(
+                ethlambda_types::beacon::primitives::XmssPubkey(*pubkey)
+                    .to_request_key()
+                    .0,
+            );
+            crate::pq::derive_and_register_account(
+                account_seed,
+                role,
+                Some(*pubkey),
+                Some(handle),
+                None,
+                current_slot,
+                None,
+            )
+            .map_err(KeyStatus::error)?;
+            handle
+        }
+    };
 
-    // A key a remote signer holds, by the file or by the store, is
-    // `duplicate` here, the mirror of what `/eth/v1/remotekeys` answers for a
-    // local one: neither route silently replaces the other's entry. Judged
-    // before anything is written, so a `duplicate` never leaves files behind.
-    // Re-importing a key this route already holds is still `imported`, since
-    // that is how a password is rotated.
     if held_remotely.contains(&pubkey) {
         return Err(KeyStatus::duplicate());
     }
 
-    // Persisted before the key is reachable through the store: a validator
-    // this process is willing to sign with must already be durable, or a
-    // crash right after "imported" is reported silently loses it, with
-    // nothing about a live, signing validator hinting that it is about to
-    // vanish on the next restart.
     let (overwritten, overrides) =
         persist_import(context, definitions, &pubkey, json, password).map_err(KeyStatus::error)?;
 
-    Ok((pubkey, secret, overwritten, overrides))
+    Ok((pubkey, decrypted, overwritten, overrides))
 }
 
 /// What `persist_import` found at the two paths it writes, so an undone
@@ -778,8 +808,22 @@ fn regular_file_bytes(path: &Path) -> crate::Result<Option<Vec<u8>>> {
 /// scalar validation and hashmap insert, never an await. Nothing is judged
 /// again here: `prepare_import` judged the file and the store under
 /// `definitions_lock`, which is still held.
-fn finish_import(store: &mut ValidatorStore, secret: &[u8; 32]) -> KeyStatus {
-    match store.insert_secret("keymanager import", secret) {
+fn finish_import(
+    store: &mut ValidatorStore,
+    pubkey: BlsPubkey,
+    decrypted: crate::keys::keystore::DecryptedKeystore,
+) -> KeyStatus {
+    let inserted = match decrypted {
+        crate::keys::keystore::DecryptedKeystore::Bls(secret) => {
+            store.insert_secret("keymanager import", &secret)
+        }
+        crate::keys::keystore::DecryptedKeystore::PqAccount {
+            account_seed,
+            pubkey: xmss_pubkey,
+            path,
+        } => Ok(store.insert_pq_account(pubkey, account_seed, Some(xmss_pubkey), path)),
+    };
+    match inserted {
         Ok(pubkey) => {
             info!(pubkey = %encode_hex(&pubkey.0), "Imported validator key");
             KeyStatus {
