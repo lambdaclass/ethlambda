@@ -69,19 +69,28 @@ LABEL org.opencontainers.image.source=https://github.com/lambdaclass/ethlambda
 LABEL org.opencontainers.image.description="A minimalist and fast Beacon Chain and Lean Chain client written in Rust by LambdaClass"
 LABEL org.opencontainers.image.licenses="MIT"
 
-ARG GIT_COMMIT=unknown
-ARG GIT_BRANCH=unknown
-ARG VERSION=dev
-
 # A CA store. ethlambda's own HTTP clients use rustls and trust it next to the
-# roots compiled into the binary, so they work without one, and a private CA
-# added to it (or named by `SSL_CERT_FILE`) is trusted. The `include-ethrex`
+# roots compiled into the binary, so they work without one. The `include-ethrex`
 # build also compiles reqwest's native-tls backend in (ethrex keeps reqwest's
 # default features), and embedded ethrex's clients read the system store alone:
 # without one, every HTTPS request they make fails (#944).
+#
+# A private CA goes into this store: a derived image that adds it under
+# /usr/local/share/ca-certificates and runs `update-ca-certificates`, or a copy
+# of /etc/ssl/certs/ca-certificates.crt with the CA appended, named by
+# `SSL_CERT_FILE`. Never a file holding the CA alone: `SSL_CERT_FILE` replaces
+# the store for ethrex's OpenSSL clients too, and they have no compiled-in roots
+# to fall back on, so every public request they make would fail.
+#
+# Above the ARGs: a RUN after an ARG gets it in its environment, so a new
+# commit would invalidate this layer and run apt-get again.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+ARG GIT_COMMIT=unknown
+ARG GIT_BRANCH=unknown
+ARG VERSION=dev
 
 LABEL org.opencontainers.image.revision=$GIT_COMMIT
 LABEL org.opencontainers.image.ref.name=$GIT_BRANCH
