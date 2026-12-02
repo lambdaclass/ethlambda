@@ -2,8 +2,9 @@
 //! (`execution_payload_envelopes_by_range/1` and `_by_root/1`): the server side,
 //! answering peers out of `Table::ExecutionPayloadEnvelopes`.
 
-use ethlambda_storage::{CanonicalEnvelopes, Store, StoredEnvelope};
-use ethlambda_types::beacon::containers::gloas;
+use std::collections::HashSet;
+
+use ethlambda_storage::{CanonicalEnvelopes, EnvelopesOfBlocks, Store, StoredEnvelope};
 use ethlambda_types::primitives::H256;
 use libp2p::PeerId;
 use libp2p::request_response::ResponseChannel;
@@ -41,7 +42,32 @@ pub(crate) const ENVELOPES_BY_RANGE_BYTE_BUDGET: usize = 16 * 1024 * 1024;
 // answer that is cut short still carries more than the one it must.
 const _: () = assert!(ENVELOPES_BY_RANGE_BYTE_BUDGET > MAX_PAYLOAD_SIZE);
 
-/// An `ExecutionPayloadEnvelopesByRange` answer that is still in the store.
+/// How many bytes of envelopes one `ExecutionPayloadEnvelopesByRoot` answer
+/// sends before it stops: [`ENVELOPES_BY_RANGE_BYTE_BUDGET`], for the same
+/// reasons. A request may name `MAX_REQUEST_PAYLOADS` roots, so by count
+/// alone its answer is as large as a range's. The specification allows the
+/// cut in the same words, and asks for "at least one payload envelope, if
+/// they have it", which stopping only after the budget is spent gives.
+pub(crate) const ENVELOPES_BY_ROOT_BYTE_BUDGET: usize = ENVELOPES_BY_RANGE_BYTE_BUDGET;
+
+/// How many bytes of envelopes this node reads out of one answer, to either
+/// envelope protocol, before it stops reading.
+///
+/// The serving budgets bound what this node sends; nothing bounds what a peer
+/// sends back but `MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE`, which
+/// is over a gigabyte decoded and held until the stream ends, whatever the
+/// request asked for. The reader stops at the same 16 MiB the servers do, by
+/// the same rule: the envelope that crosses the budget is kept, so the first
+/// always is and one answer holds under 26 MiB. An answer from a node with
+/// this serving budget is therefore read whole.
+///
+/// A longer answer is cut, not refused, and reads as a short one. By range,
+/// the requester asks again for the slots after the last envelope it read
+/// ([`ENVELOPE_FOLLOW_UP_WINDOW`](super::envelope_client::ENVELOPE_FOLLOW_UP_WINDOW)).
+/// By root this node names one root a request, so one envelope answers it.
+pub(crate) const ENVELOPE_RESPONSE_BYTE_BUDGET: usize = ENVELOPES_BY_RANGE_BYTE_BUDGET;
+
+/// An envelope answer that is still in the store, sent under a byte budget.
 ///
 /// The handler decides which envelopes answer the request; the codec then
 /// takes them out one at a time as it writes each chunk
@@ -49,18 +75,30 @@ const _: () = assert!(ENVELOPES_BY_RANGE_BYTE_BUDGET > MAX_PAYLOAD_SIZE);
 /// the P2P actor reads no envelope, and a peer that stops reading stops the
 /// reads too.
 ///
-/// A [`ResponsePayload`] variant of its own
-/// ([`ResponsePayload::ExecutionPayloadEnvelopesByRange`]), which only the
-/// write side has: an answer read off the wire is the envelopes themselves.
+/// `I` is where the envelopes come from: [`EnvelopesByRange`] or
+/// [`EnvelopesByRoot`]. Each is a [`ResponsePayload`] variant of its own,
+/// which only the write side has: an answer read off the wire is the
+/// envelopes themselves ([`ResponsePayload::ExecutionPayloadEnvelopes`]).
 #[derive(Debug, Clone)]
-pub struct EnvelopesByRange {
-    envelopes: CanonicalEnvelopes,
+pub struct EnvelopeAnswer<I> {
+    envelopes: I,
     /// The bytes still to send before the answer stops; zero once it has.
     budget: usize,
 }
 
-impl EnvelopesByRange {
-    fn new(envelopes: CanonicalEnvelopes, budget: usize) -> Self {
+/// This node's answer to `ExecutionPayloadEnvelopesByRange`
+/// ([`ResponsePayload::ExecutionPayloadEnvelopesByRange`]).
+pub type EnvelopesByRange = EnvelopeAnswer<CanonicalEnvelopes>;
+
+/// This node's answer to `ExecutionPayloadEnvelopesByRoot`
+/// ([`ResponsePayload::ExecutionPayloadEnvelopesByRoot`]).
+pub type EnvelopesByRoot = EnvelopeAnswer<EnvelopesOfBlocks>;
+
+impl<I> EnvelopeAnswer<I>
+where
+    I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>>,
+{
+    fn new(envelopes: I, budget: usize) -> Self {
         Self { envelopes, budget }
     }
 
@@ -70,12 +108,12 @@ impl EnvelopesByRange {
         if self.budget == 0 {
             0
         } else {
-            self.envelopes.remaining()
+            self.envelopes.size_hint().1.unwrap_or(usize::MAX)
         }
     }
 
-    /// The next envelope to send, or `None` when the answer is over: the
-    /// window is exhausted, the byte budget is spent, or the store failed.
+    /// The next envelope to send, or `None` when the answer is over: there
+    /// are no more, the byte budget is spent, or the store failed.
     ///
     /// Never panics and never fails the stream. A row that cannot be read
     /// ends the answer where it is, so the peer keeps the envelopes already
@@ -106,8 +144,8 @@ impl EnvelopesByRange {
             if self.budget == 0 {
                 debug!(
                     last_slot = envelope.slot,
-                    left = self.envelopes.remaining(),
-                    "ExecutionPayloadEnvelopesByRange answer stopped at its byte budget"
+                    left = self.envelopes.size_hint().1,
+                    "Envelope answer stopped at its byte budget"
                 );
             }
             return Some(envelope);
@@ -228,7 +266,7 @@ fn envelopes_by_range_within(
     // that slot, which answers it empty: no block is anywhere near there.
     let end_slot = start_slot.saturating_add(last_offset);
     let envelopes = store.canonical_execution_payload_envelopes(start_slot, end_slot);
-    Ok(EnvelopesByRange::new(envelopes, budget))
+    Ok(EnvelopeAnswer::new(envelopes, budget))
 }
 
 /// Answer `execution_payload_envelopes_by_root/1` with whichever of the named
@@ -238,6 +276,10 @@ fn envelopes_by_range_within(
 /// stored envelope is left out rather than answered with an error, and the
 /// answer follows the order asked in. Roots past `MAX_REQUEST_PAYLOADS` are
 /// ignored (the wire list type already bounds a decoded request to it).
+///
+/// As for a range, no envelope is read here, and the answer stops at a byte
+/// budget ([`ENVELOPES_BY_ROOT_BYTE_BUDGET`]): the codec reads each envelope
+/// as it writes it ([`EnvelopesByRoot`]).
 pub(super) async fn handle_execution_payload_envelopes_by_root_request(
     server: &mut P2PServer,
     peer: PeerId,
@@ -249,42 +291,44 @@ pub(super) async fn handle_execution_payload_envelopes_by_root_request(
     };
 
     let requested = roots.len();
-    let envelopes = envelopes_by_root(&server.store, &roots);
+    let answer = envelopes_by_root(&server.store, &roots);
 
     trace!(
         %peer,
         requested,
-        found = envelopes.len(),
+        planned = answer.remaining(),
         "Responding to ExecutionPayloadEnvelopesByRoot request"
     );
 
     respond(
         server,
         channel,
-        ResponsePayload::ExecutionPayloadEnvelopes(envelopes),
+        ResponsePayload::ExecutionPayloadEnvelopesByRoot(answer),
     );
 }
 
-/// The held envelopes among `roots`, in the order asked, looking at no more
-/// than `MAX_REQUEST_PAYLOADS` of them.
-fn envelopes_by_root(store: &Store, roots: &[H256]) -> Vec<gloas::SignedExecutionPayloadEnvelope> {
-    roots
+/// The answer to `ExecutionPayloadEnvelopesByRoot`: the held envelopes among
+/// `roots`, in the order asked, each once, looking at no more than
+/// `MAX_REQUEST_PAYLOADS` roots, and cut off once
+/// [`ENVELOPES_BY_ROOT_BYTE_BUDGET`] has been sent.
+fn envelopes_by_root(store: &Store, roots: &[H256]) -> EnvelopesByRoot {
+    envelopes_by_root_within(store, roots, ENVELOPES_BY_ROOT_BYTE_BUDGET)
+}
+
+/// [`envelopes_by_root`] under a byte budget of the caller's choosing.
+///
+/// A root named again is answered once, at its first place. The answer is
+/// "a list [...] whose length is less than or equal to the number of
+/// requested" envelopes either way, and sending a block's envelope once per
+/// mention would let one stored envelope fill a whole answer.
+fn envelopes_by_root_within(store: &Store, roots: &[H256], budget: usize) -> EnvelopesByRoot {
+    let mut named = HashSet::new();
+    let roots = roots
         .iter()
         .take(MAX_REQUEST_PAYLOADS as usize)
-        .filter_map(|root| {
-            store
-                .get_execution_payload_envelope(root)
-                .inspect_err(|err| {
-                    error!(
-                        root = %ethlambda_types::ShortRoot(&root.0),
-                        %err,
-                        "Stored execution payload envelope failed to read"
-                    )
-                })
-                .ok()
-                .flatten()
-        })
-        .collect()
+        .filter(|root| named.insert(**root))
+        .copied();
+    EnvelopeAnswer::new(store.execution_payload_envelopes_of(roots), budget)
 }
 
 #[cfg(test)]
@@ -292,11 +336,13 @@ mod tests {
     use super::*;
     use crate::beacon::BeaconContext;
     use crate::beacon::encoding::test_support;
-    use crate::beacon::protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1;
+    use crate::beacon::protocols::{
+        EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1, EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1,
+    };
     use crate::req_resp::Codec;
     use ethlambda_storage::{ForkCheckpoints, StorageBackend, Table, backend::InMemoryBackend};
     use ethlambda_types::beacon::config::Config;
-    use ethlambda_types::beacon::containers::SignedBeaconBlock;
+    use ethlambda_types::beacon::containers::{SignedBeaconBlock, gloas};
     use ethlambda_types::beacon::fork_choice::PayloadStatus;
     use ethlambda_types::beacon::preset;
     use ethlambda_types::checkpoint::Checkpoint;
@@ -364,7 +410,10 @@ mod tests {
     }
 
     /// Every envelope `answer` sends, decoded, in the order sent.
-    fn drain(mut answer: EnvelopesByRange) -> Vec<gloas::SignedExecutionPayloadEnvelope> {
+    fn drain<I>(mut answer: EnvelopeAnswer<I>) -> Vec<gloas::SignedExecutionPayloadEnvelope>
+    where
+        I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>>,
+    {
         let mut sent = Vec::new();
         while let Some(stored) = answer.next_envelope() {
             let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&stored.ssz)
@@ -800,6 +849,58 @@ mod tests {
         }
     }
 
+    /// The requester's side of the budget: an answer longer than it is read
+    /// up to the envelope that crosses it, and the rest is left on the wire,
+    /// so what a peer chooses to send does not decide what this node holds.
+    #[tokio::test]
+    async fn an_envelope_answer_is_read_up_to_the_readers_byte_budget() {
+        let base = Config::mainnet();
+        let config = Config {
+            gloas_fork_epoch: base.fulu_fork_epoch + 64,
+            ..base
+        };
+        let genesis_validators_root = H256::repeat_byte(0x4b);
+        let first_slot = config.gloas_fork_epoch * preset::slots_per_epoch();
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_store_with(backend, config.clone(), first_slot);
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, first_slot + 1, 4);
+        let size = envelopes[0].to_ssz().len();
+        let protocol = StreamProtocol::new(EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1);
+        // The peer sends all four, whatever this node would have sent.
+        let answer = envelopes_by_range(&store, first_slot + 1, 4).expect("answered");
+        let response = Response::success(ResponsePayload::ExecutionPayloadEnvelopesByRange(answer));
+        let mut wire = Cursor::new(Vec::new());
+        Codec::beacon(BeaconContext {
+            config: config.clone(),
+            genesis_validators_root,
+        })
+        .write_response(&protocol, &mut wire, response)
+        .await
+        .expect("writes");
+        let wire = wire.into_inner();
+
+        for (budget, read_count) in [
+            (usize::MAX, 4),
+            (2 * size + 1, 3),
+            (2 * size, 2),
+            (2 * size - 1, 2),
+            // The first envelope is read under any budget.
+            (1, 1),
+            (0, 1),
+        ] {
+            let read = crate::beacon::encoding::decode_execution_payload_envelopes_response_within(
+                &mut Cursor::new(wire.clone()),
+                "envelopes",
+                &config,
+                genesis_validators_root,
+                budget,
+            )
+            .await
+            .expect("reads");
+            assert_eq!(read, envelopes[..read_count], "budget {budget}");
+        }
+    }
+
     #[test]
     fn by_root_serves_known_envelopes_in_request_order_and_skips_unknown_roots() {
         let (store, envelopes) = chain_with_every_payload_built_on();
@@ -809,7 +910,7 @@ mod tests {
             .collect();
         let asked = vec![roots[2], H256::repeat_byte(0xee), roots[0]];
 
-        let served = envelopes_by_root(&store, &asked);
+        let served = drain(envelopes_by_root(&store, &asked));
 
         assert_eq!(served, vec![envelopes[2].clone(), envelopes[0].clone()]);
     }
@@ -821,6 +922,111 @@ mod tests {
         let mut asked = vec![H256::repeat_byte(0xee); MAX_REQUEST_PAYLOADS as usize];
         asked.push(known);
 
-        assert!(envelopes_by_root(&store, &asked).is_empty());
+        assert!(drain(envelopes_by_root(&store, &asked)).is_empty());
+    }
+
+    /// By root there is no chain rule: an envelope the canonical chain did
+    /// not build on is served when it is asked for by name.
+    #[test]
+    fn by_root_serves_an_envelope_the_chain_did_not_build_on() {
+        let mut store = beacon_store();
+        let root_1 = extend_chain(&mut store, gloas_block(1, H256::ZERO, hash(0)));
+        // Slot 2 builds on slot 1's empty branch.
+        extend_chain(&mut store, gloas_block(2, root_1, hash(0)));
+        let envelope = reveal(&mut store, 1, root_1, hash(1));
+
+        assert!(served(&store, 1, 1).is_empty());
+        assert_eq!(drain(envelopes_by_root(&store, &[root_1])), vec![envelope]);
+    }
+
+    /// A root named over and over is answered once, so one stored envelope
+    /// cannot fill a whole answer.
+    #[test]
+    fn by_root_answers_a_repeated_root_once() {
+        let (store, envelopes) = chain_with_every_payload_built_on();
+        let roots: Vec<H256> = envelopes
+            .iter()
+            .map(|e| e.message.beacon_block_root)
+            .collect();
+        let repeated = vec![roots[1]; MAX_REQUEST_PAYLOADS as usize];
+        assert_eq!(drain(envelopes_by_root(&store, &repeated)), envelopes[1..2]);
+
+        // Each at its first place, whatever comes between.
+        let asked = [roots[2], roots[0], roots[2], roots[1], roots[0]];
+        let once = vec![
+            envelopes[2].clone(),
+            envelopes[0].clone(),
+            envelopes[1].clone(),
+        ];
+        assert_eq!(drain(envelopes_by_root(&store, &asked)), once);
+    }
+
+    /// The by-root answer stops once its budget has gone out, in the order
+    /// asked, and always carries the first envelope it has: "Clients MUST
+    /// respond with at least one payload envelope, if they have it."
+    #[test]
+    fn by_root_stops_once_the_byte_budget_is_spent() {
+        let mut store = beacon_store();
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, 1, 5);
+        let size = envelopes[0].to_ssz().len();
+        // Newest first, with a root this node has nothing for in the lead.
+        let mut asked = vec![H256::repeat_byte(0xee)];
+        asked.extend(envelopes.iter().rev().map(|e| e.message.beacon_block_root));
+        let newest_first: Vec<_> = envelopes.iter().rev().cloned().collect();
+        let within = |budget| drain(envelopes_by_root_within(&store, &asked, budget));
+
+        assert_eq!(within(2 * size), newest_first[..2]);
+        assert_eq!(within(2 * size + 1), newest_first[..3]);
+        // The unknown root costs nothing, and the first held one is sent
+        // however small the budget.
+        assert_eq!(within(1), newest_first[..1]);
+        assert_eq!(within(5 * size), newest_first);
+        assert_eq!(drain(envelopes_by_root(&store, &asked)), newest_first);
+    }
+
+    /// The by-root answer goes through the codec's `write_response` and
+    /// reads back as the envelopes themselves, in the order asked.
+    #[tokio::test]
+    async fn a_by_root_answer_reads_back_as_its_envelopes() {
+        let base = Config::mainnet();
+        let config = Config {
+            gloas_fork_epoch: base.fulu_fork_epoch + 64,
+            ..base
+        };
+        let first_slot = config.gloas_fork_epoch * preset::slots_per_epoch();
+        let mut store = beacon_store_on(Arc::new(InMemoryBackend::new()), first_slot);
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, first_slot + 1, 3);
+        let asked: Vec<H256> = envelopes
+            .iter()
+            .rev()
+            .map(|e| e.message.beacon_block_root)
+            .collect();
+        let newest_first: Vec<_> = envelopes.iter().rev().cloned().collect();
+        let protocol = StreamProtocol::new(EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1);
+        let codec = || {
+            Codec::beacon(BeaconContext {
+                config: config.clone(),
+                genesis_validators_root: H256::repeat_byte(0x4b),
+            })
+        };
+
+        let answer = envelopes_by_root(&store, &asked);
+        let response = Response::success(ResponsePayload::ExecutionPayloadEnvelopesByRoot(answer));
+        let mut wire = Cursor::new(Vec::new());
+        codec()
+            .write_response(&protocol, &mut wire, response)
+            .await
+            .expect("writes");
+
+        let read = codec()
+            .read_response(&protocol, &mut Cursor::new(wire.into_inner()))
+            .await
+            .expect("reads");
+        match read {
+            Response::Success {
+                payload: ResponsePayload::ExecutionPayloadEnvelopes(read),
+            } => assert_eq!(read, newest_first),
+            other => panic!("read as {other}"),
+        }
     }
 }

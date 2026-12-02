@@ -1336,6 +1336,68 @@ impl Iterator for CanonicalEnvelopes {
         }
         None
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.remaining()))
+    }
+}
+
+/// The stored envelopes of a list of blocks, in the order the blocks were
+/// named, read from the store one at a time.
+///
+/// What [`Store::execution_payload_envelopes_of`] returns, and
+/// [`CanonicalEnvelopes`]' counterpart for a request that names its blocks:
+/// there is no chain rule to apply, so a row is not even decoded. The same
+/// holds otherwise: one row is read per [`Iterator::next`], a block with no
+/// envelope is passed over, and a row that fails to read comes out as an
+/// `Err` rather than a panic.
+#[derive(Clone)]
+pub struct EnvelopesOfBlocks {
+    backend: Arc<dyn StorageBackend>,
+    /// Each block's slot and root: its row's key.
+    blocks: VecDeque<(u64, H256)>,
+}
+
+impl EnvelopesOfBlocks {
+    /// How many blocks are still to be looked at: the most this can still
+    /// yield.
+    pub fn remaining(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn read(&self, slot: u64, root: &H256) -> Result<Option<StoredEnvelope>, Error> {
+        let view = self.backend.begin_read()?;
+        let key = encode_slot_root_key(slot, root);
+        let row = view.get(Table::ExecutionPayloadEnvelopes, &key)?;
+        Ok(row.map(|ssz| StoredEnvelope { slot, ssz }))
+    }
+}
+
+impl Iterator for EnvelopesOfBlocks {
+    type Item = Result<StoredEnvelope, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some((slot, root)) = self.blocks.pop_front() {
+            match self.read(slot, &root) {
+                Ok(Some(envelope)) => return Some(Ok(envelope)),
+                Ok(None) => continue,
+                Err(err) => return Some(Err(err)),
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.remaining()))
+    }
+}
+
+impl std::fmt::Debug for EnvelopesOfBlocks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvelopesOfBlocks")
+            .field("remaining", &self.remaining())
+            .finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for CanonicalEnvelopes {
@@ -4519,6 +4581,36 @@ impl Store {
             gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
                 .expect("a stored envelope decodes")
         }))
+    }
+
+    /// Gloas: the stored envelopes of the blocks `roots` names, in that order.
+    ///
+    /// Serves `ExecutionPayloadEnvelopesByRoot`. Like
+    /// [`Self::canonical_execution_payload_envelopes`] this plans the answer
+    /// and does not touch `Table::ExecutionPayloadEnvelopes`: it resolves
+    /// each root to its block's slot, which is half of the row's key, and
+    /// leaves out the roots this node holds no block for. The envelopes come
+    /// out of the returned [`EnvelopesOfBlocks`], one row per step. A root
+    /// named twice is planned twice; a caller that wants each envelope once
+    /// passes each root once.
+    pub fn execution_payload_envelopes_of(
+        &self,
+        roots: impl IntoIterator<Item = H256>,
+    ) -> EnvelopesOfBlocks {
+        if self.chain != Chain::Beacon {
+            Self::lean_only("execution_payload_envelopes_of");
+        }
+        let view = self.backend.begin_read().expect("read view");
+        let blocks = roots
+            .into_iter()
+            .filter_map(|root| {
+                block_slot_in(view.as_ref(), Chain::Beacon, &root).map(|slot| (slot, root))
+            })
+            .collect();
+        EnvelopesOfBlocks {
+            backend: self.backend.clone(),
+            blocks,
+        }
     }
 
     /// The first slot of the gloas fork, `u64::MAX` when the configuration
@@ -10081,6 +10173,69 @@ mod tests {
         assert_eq!(third.slot, 3);
         assert!(envelopes.next().is_none());
         assert_eq!(envelope_reads(), reads_before + 3);
+    }
+
+    /// Planning a by-root answer resolves slots and reads no envelope; each
+    /// step then reads one row, in the order the roots were named, and roots
+    /// with no block or no envelope are passed over.
+    #[test]
+    fn envelopes_of_named_blocks_are_read_one_per_step_in_the_order_named() {
+        let counts = Arc::new(ReadCounts::default());
+        let backend = Arc::new(CountingBackend {
+            inner: InMemoryBackend::new(),
+            counts: counts.clone(),
+        });
+        let envelope_reads = || counts.gets(Table::ExecutionPayloadEnvelopes);
+        let mut store = Store::init_beacon(
+            backend,
+            0,
+            Config::mainnet(),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let mut parent = H256::ZERO;
+        let mut roots = Vec::new();
+        for slot in 1..=3 {
+            let block = gloas_test_block(slot, parent);
+            parent = block.message_hash_tree_root();
+            store.insert_signed_block(parent, block).expect("insert");
+            roots.push(parent);
+        }
+        // Slots 1 and 3 have an envelope; slot 2's block has none.
+        store.insert_verified_payload(1, &test_envelope(roots[0]));
+        store.insert_verified_payload(3, &test_envelope(roots[2]));
+        let unknown = H256::repeat_byte(0xee);
+
+        let reads_before = envelope_reads();
+        let probes_before = counts.contains(Table::ExecutionPayloadEnvelopes);
+        let asked = [roots[2], unknown, roots[1], roots[0]];
+        let mut envelopes = store.execution_payload_envelopes_of(asked);
+        // The unknown root has no block, so it is not planned at all.
+        assert_eq!(envelopes.remaining(), 3);
+        assert_eq!(envelope_reads(), reads_before);
+        assert_eq!(
+            counts.contains(Table::ExecutionPayloadEnvelopes),
+            probes_before
+        );
+
+        let first = envelopes.next().expect("slot 3").expect("reads");
+        assert_eq!(
+            (first.slot, &first.ssz),
+            (3, &test_envelope(roots[2]).to_ssz())
+        );
+        assert_eq!(envelope_reads(), reads_before + 1);
+
+        // Slot 2's missing row is passed over on the way to slot 1's.
+        let second = envelopes.next().expect("slot 1").expect("reads");
+        assert_eq!(
+            (second.slot, &second.ssz),
+            (1, &test_envelope(roots[0]).to_ssz())
+        );
+        assert!(envelopes.next().is_none());
     }
 
     /// The head's row is checked like any other before it is sent: its
