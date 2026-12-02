@@ -9567,8 +9567,8 @@ mod tests {
         assert!(missing.is_empty(), "{missing:?}");
         assert_eq!(filled.gas_limit_schedule, scheduled.gas_limit_schedule);
 
-        // An empty schedule (mainnet's, Hoodi's) is written as a row too, so
-        // every later resume finds it rather than adding it again.
+        // An empty schedule (mainnet's) is written as a row too, so every
+        // later resume finds it rather than adding it again.
         let unscheduled = Store::from_db_state(beacon_directory(Config::mainnet()))
             .unwrap()
             .unwrap();
