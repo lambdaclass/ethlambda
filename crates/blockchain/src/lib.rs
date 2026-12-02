@@ -3841,38 +3841,48 @@ impl BlockChainServer {
         metrics::set_blocks_held_for_columns(self.blocks_awaiting_columns.len() as u64);
     }
 
-    /// Recursively discard a block and all its pending descendants.
+    /// Discard a block and all its pending descendants.
     ///
     /// Used when a block is rejected (e.g., at/below finalized slot) to clean up
     /// children that would otherwise remain stuck in the pending maps indefinitely.
+    ///
+    /// A worklist, not a call per descendant: nothing caps how deep a chain of
+    /// pending blocks gets (a block by a proposer the head state lacks waits
+    /// for its parent unsigned, see [`Self::precheck_before_waiting`]), and
+    /// this runs on the chain actor's thread, where a call per block
+    /// overflowed the stack some thousands of blocks down and aborted the
+    /// process.
     pub(crate) fn discard_pending_subtree(&mut self, block_root: H256) {
-        // A block held for its custody columns already had a known parent
-        // when it was held (see `hold_block_for_columns`), so it carries no
-        // entry of its own in `pending_blocks` and would not be reached by
-        // the early return below. This has to run unconditionally, ahead of
-        // that guard, so both of this function's callers reach it: a
-        // redelivery of this exact root finding it at or below the finalized
-        // slot (see `process_or_pend_block`), and the periodic sweep in
-        // `evict_held_blocks_at_or_below_finality`, which calls this directly
-        // on a root with no redelivery in sight.
-        if self.blocks_awaiting_columns.remove(&block_root).is_some() {
-            metrics::set_blocks_held_for_columns(self.blocks_awaiting_columns.len() as u64);
-        }
+        let mut to_discard = vec![block_root];
+        while let Some(block_root) = to_discard.pop() {
+            // A block held for its custody columns already had a known parent
+            // when it was held (see `hold_block_for_columns`), so it carries no
+            // entry of its own in `pending_blocks` and would not be reached by
+            // the lookup below. This has to run unconditionally, ahead of
+            // that lookup, so both of this function's callers reach it: a
+            // redelivery of this exact root finding it at or below the finalized
+            // slot (see `process_or_pend_block`), and the periodic sweep in
+            // `evict_held_blocks_at_or_below_finality`, which calls this directly
+            // on a root with no redelivery in sight.
+            if self.blocks_awaiting_columns.remove(&block_root).is_some() {
+                metrics::set_blocks_held_for_columns(self.blocks_awaiting_columns.len() as u64);
+            }
 
-        self.forget_block_held_for_parent_payload(block_root);
-        // An envelope held for this block has nothing left to wait for.
-        self.forget_envelopes_awaiting_import(block_root);
+            self.forget_block_held_for_parent_payload(block_root);
+            // An envelope held for this block has nothing left to wait for.
+            self.forget_envelopes_awaiting_import(block_root);
 
-        // Both eviction paths reach this function, so removing here is what
-        // keeps `held_timings` from outliving the blocks it describes.
-        self.held_timings.remove(&block_root);
+            // Both eviction paths reach this function, so removing here is what
+            // keeps `held_timings` from outliving the blocks it describes.
+            self.held_timings.remove(&block_root);
 
-        let Some(child_roots) = self.pending_blocks.remove(&block_root) else {
-            return;
-        };
-        for child_root in child_roots {
-            self.pending_block_parents.remove(&child_root);
-            self.discard_pending_subtree(child_root);
+            let Some(child_roots) = self.pending_blocks.remove(&block_root) else {
+                continue;
+            };
+            for child_root in child_roots {
+                self.pending_block_parents.remove(&child_root);
+                to_discard.push(child_root);
+            }
         }
     }
 
@@ -6779,6 +6789,128 @@ mod tests {
             Some(&parent_root),
             "the child still waits for a validly signed parent"
         );
+    }
+
+    /// A chain of parked blocks is discarded whole, however deep, on a thread
+    /// with the stack `std::thread::spawn` gives by default, which is what the
+    /// chain actor's thread runs on (`Backend::Thread`).
+    ///
+    /// The chain is parked the way a peer can park one: each block arrives
+    /// after its child and names a parent the store has never seen. None is
+    /// signed, since a proposer the head state lacks is let through to wait
+    /// (see `precheck_before_waiting`), and nothing compares a parked block's
+    /// slot with its child's, so the chain's depth is not bounded by the
+    /// unfinalized window. The last block to arrive is at the finalized slot,
+    /// which discards everything parked on it.
+    ///
+    /// A discard that called itself once per parked descendant overflowed
+    /// that stack about 2,200 blocks down under the test profile and about
+    /// 12,700 under `release`, measured with this test. A stack overflow
+    /// aborts the whole test binary rather than failing this test alone, so a
+    /// run that loses every test at once points here.
+    #[test]
+    fn a_parked_chain_is_discarded_whole_without_overflowing_a_default_stack() {
+        const DEPTH: usize = 50_000;
+        // `std::thread`'s documented default, unless `RUST_MIN_STACK` says
+        // otherwise. Set explicitly so the environment cannot hide a
+        // regression.
+        const DEFAULT_THREAD_STACK: usize = 2 * 1024 * 1024;
+
+        let discard = std::thread::Builder::new()
+            .name("deep-parked-chain-discard".into())
+            .stack_size(DEFAULT_THREAD_STACK)
+            .spawn(|| {
+                let mut store = beacon_store(GENESIS_TIME, 0);
+                store
+                    .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+                    .expect("insert");
+                // No validators, so proposer 0 is one the head state lacks.
+                store
+                    .insert_state(H256::ZERO, bare_state())
+                    .expect("insert");
+                let mut server = beacon_server(store);
+
+                // Built from the finalized-slot block up, since each block
+                // names its parent's root.
+                let mut chain = vec![bare_block(0, H256::repeat_byte(0x11))];
+                for _ in 0..DEPTH {
+                    let parent_root = chain.last().expect("non-empty").message_hash_tree_root();
+                    chain.push(bare_block(2, parent_root));
+                }
+                let stale_ancestor = chain.remove(0);
+
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("builds a runtime");
+                runtime.block_on(async {
+                    let mut queue = VecDeque::new();
+                    // Tip first, so every block finds its parent missing.
+                    for block in chain.into_iter().rev() {
+                        let outcome = server
+                            .process_or_pend_block(block, ImportTimings::default(), &mut queue)
+                            .await;
+                        assert_eq!(outcome, None, "no block has a parent state");
+                    }
+                    let parked = (
+                        server.pending_blocks.len(),
+                        server.pending_block_parents.len(),
+                        server.held_timings.len(),
+                    );
+                    assert_eq!(parked, (DEPTH, DEPTH, DEPTH), "the whole chain is parked");
+
+                    let outcome = server
+                        .process_or_pend_block(stale_ancestor, ImportTimings::default(), &mut queue)
+                        .await;
+                    assert_eq!(
+                        outcome, None,
+                        "a block at the finalized slot is not imported"
+                    );
+                    assert!(queue.is_empty(), "nothing parked on it is released");
+                });
+
+                (
+                    server.pending_blocks.len(),
+                    server.pending_block_parents.len(),
+                    server.held_timings.len(),
+                )
+            })
+            .expect("spawns the discard thread");
+
+        let left = discard.join().expect("the discard thread does not panic");
+        assert_eq!(left, (0, 0, 0), "every parked block is forgotten");
+    }
+
+    /// The discard reaches every branch below the root it is given, and
+    /// nothing parked elsewhere.
+    #[test]
+    fn a_discard_takes_every_branch_and_leaves_other_parked_chains() {
+        let mut server = beacon_server(beacon_store(GENESIS_TIME, 0));
+        let [root, left, right, grandchild, other, other_child] =
+            [1, 2, 3, 4, 5, 6].map(H256::repeat_byte);
+        let edges = [
+            (root, left),
+            (root, right),
+            (right, grandchild),
+            (other, other_child),
+        ];
+        for (parent, child) in edges {
+            server
+                .pending_blocks
+                .entry(parent)
+                .or_default()
+                .insert(child);
+            server.pending_block_parents.insert(child, parent);
+            server.held_timings.insert(child, ImportTimings::default());
+        }
+
+        server.discard_pending_subtree(root);
+
+        let parents: HashSet<_> = server.pending_blocks.keys().copied().collect();
+        assert_eq!(parents, HashSet::from([other]));
+        let parked: HashSet<_> = server.pending_block_parents.keys().copied().collect();
+        assert_eq!(parked, HashSet::from([other_child]));
+        let timed: HashSet<_> = server.held_timings.keys().copied().collect();
+        assert_eq!(timed, HashSet::from([other_child]));
     }
 
     #[tokio::test]
