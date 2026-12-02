@@ -2623,18 +2623,34 @@ mod tests {
             assert!(serde_yaml_ng::from_str::<Config>(bad).is_err(), "{bad}");
         }
 
-        // Requires PQ from genesis and stages <= cap.
-        let mut not_genesis = config.clone();
+        // Requires cap <= MAX_COMMITTEES_PER_SLOT_PQ, PQ from genesis, and stages <= cap.
+        // Use stages within minimal's `MAX_COMMITTEES_PER_SLOT_PQ` (4) so both presets
+        // reach each check.
+        let preset_valid: Config = serde_yaml_ng::from_str(
+            "PQ_FORK_EPOCH: 0\nX_MAX_COMMITTEE_COUNT_PER_SLOT: 4\nX_COMMITTEE_COUNTS: [4, 1, 2]\n",
+        )
+        .expect("valid yaml");
+        let max = preset::max_committees_per_slot_pq() as u64;
+        let mut over_preset = preset_valid.clone();
+        over_preset.x_max_committee_count_per_slot = max + 1;
+        assert_eq!(
+            select_pq_committee_config(&over_preset).unwrap_err(),
+            PqCommitteeConfigError::CapTooLarge {
+                declared: max + 1,
+                max,
+            }
+        );
+        let mut not_genesis = preset_valid.clone();
         not_genesis.pq_fork_epoch = 1;
         assert_eq!(
             select_pq_committee_config(&not_genesis).unwrap_err(),
             PqCommitteeConfigError::RotationRequiresPqFromGenesis { pq_fork_epoch: 1 }
         );
-        let mut over_cap = config;
-        over_cap.x_max_committee_count_per_slot = 8;
+        let mut over_cap = preset_valid;
+        over_cap.x_max_committee_count_per_slot = 2;
         assert_eq!(
             select_pq_committee_config(&over_cap).unwrap_err(),
-            PqCommitteeConfigError::CountExceedsCap { count: 16, cap: 8 }
+            PqCommitteeConfigError::CountExceedsCap { count: 4, cap: 2 }
         );
         set_x_committee_counts_for_test(&[]);
     }
