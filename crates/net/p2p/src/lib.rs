@@ -4801,11 +4801,22 @@ mod tests {
         config.with_fork_epoch(ForkName::Gloas, last_boundary + 1_000)
     }
 
+    /// A wire on a digest of the test's own making, which is on no schedule:
+    /// the allowlist then lists every scheduled digest.
     fn subscription_test_wire() -> WireConfig {
+        let fork = subscription_test_config().fork_at_epoch(0);
+        subscription_test_wire_on([0u8; 4], fork)
+    }
+
+    /// [`subscription_test_config`]'s wire for a node started on `fork_digest`.
+    fn subscription_test_wire_on(
+        fork_digest: [u8; 4],
+        fork: ethlambda_types::beacon::fork::ForkName,
+    ) -> WireConfig {
         let config = subscription_test_config();
         WireConfig::Beacon(Box::new(crate::beacon::swarm::BeaconWireConfig {
-            fork_digest: [0u8; 4],
-            fork: config.fork_at_epoch(0),
+            fork_digest,
+            fork,
             genesis_time: config.genesis_time,
             config,
             genesis_validators_root: ethlambda_types::beacon::primitives::Root::ZERO,
@@ -4884,8 +4895,21 @@ mod tests {
         afterwards: &[libp2p::gossipsub::IdentTopic],
         awaited: &[libp2p::gossipsub::IdentTopic],
     ) -> Option<HashSet<libp2p::gossipsub::TopicHash>> {
-        let mut node =
-            build_swarm(subscription_test_swarm_config(1)).expect("the node's swarm builds");
+        recorded_subscriptions_by(subscription_test_wire(), hello, afterwards, awaited).await
+    }
+
+    /// [`recorded_subscriptions`] with the node on `node_wire`.
+    async fn recorded_subscriptions_by(
+        node_wire: WireConfig,
+        hello: &[libp2p::gossipsub::IdentTopic],
+        afterwards: &[libp2p::gossipsub::IdentTopic],
+        awaited: &[libp2p::gossipsub::IdentTopic],
+    ) -> Option<HashSet<libp2p::gossipsub::TopicHash>> {
+        let node_config = SwarmConfig {
+            wire: node_wire,
+            ..subscription_test_swarm_config(1)
+        };
+        let mut node = build_swarm(node_config).expect("the node's swarm builds");
         // The topics the swarm joins by itself as it is built.
         let fork = subscription_test_config().fork_at_epoch(0);
         let joined_by_itself = beacon::topics::every_topic(fork, [0u8; 4], 0);
@@ -5036,6 +5060,44 @@ mod tests {
             .await
             .expect("the listed topic is heard");
         assert_eq!(recorded, HashSet::from([listed.hash()]));
+    }
+
+    /// The tests around this one start the node on a digest of their own
+    /// making, for which every scheduled digest is listed. A node on the
+    /// chain's current digest lists that one, the one before it and the ones
+    /// to come, and keeps no subscription under a digest the chain left
+    /// before: here the last blob-parameter digest of mainnet's schedule, with
+    /// gloas scheduled after it. Building the node's swarm is half the test,
+    /// since its own subscriptions go through the same filter.
+    #[tokio::test]
+    async fn a_node_on_a_scheduled_digest_keeps_nothing_under_one_the_chain_left() {
+        let config = subscription_test_config();
+        let schedule = beacon::fork_schedule::ForkSchedule::new(
+            &config,
+            ethlambda_types::beacon::primitives::Root::ZERO,
+        );
+        let [.., left, previous, start, next] = schedule.entries() else {
+            panic!("mainnet's schedule with gloas added has more than four digests");
+        };
+        assert_eq!(
+            [left.fork, previous.fork, start.fork],
+            [ethlambda_types::beacon::fork::ForkName::Fulu; 3],
+            "fulu's own digest and its two blob-parameter ones"
+        );
+        let block = |entry: &beacon::fork_schedule::ScheduledDigest| {
+            let name = beacon::topics::topic_name(entry.digest, "beacon_block");
+            libp2p::gossipsub::IdentTopic::new(name)
+        };
+
+        let listed = [block(previous), block(start), block(next)];
+        let mut hello = vec![block(left)];
+        hello.extend(listed.iter().cloned());
+        let node_wire = subscription_test_wire_on(start.digest, start.fork);
+        let recorded = recorded_subscriptions_by(node_wire, &hello, &[], &listed)
+            .await
+            .expect("the topics of the listed digests are heard");
+        let expected: HashSet<_> = listed.iter().map(|topic| topic.hash()).collect();
+        assert_eq!(recorded, expected, "nothing under the digest left is kept");
     }
 
     /// A peer that joins a digest while it still holds every topic of four

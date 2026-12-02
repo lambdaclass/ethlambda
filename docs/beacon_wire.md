@@ -384,7 +384,13 @@ blob-parameter boundaries alike; gloas's four kinds under gloas digests only).
 Those are every digest the node can hold for the rest of the process: an
 earlier digest is still held for a couple of epochs after its successor's
 boundary (always the previous one, and older ones too on a devnet forking at
-consecutive epochs), and the schedule only moves forward.
+consecutive epochs), and the schedule only moves forward. That holds while the
+clock does: a clock stepped back to before those digests would have the
+rollover join one that is not listed, which gossipsub refuses (the swarm
+adapter logs each refused topic at `ERROR`), and the node hears nothing on it
+until a restart. The range is taken from the start digest's first epoch, not
+the epoch the node starts at, so the previous digest stays listed however long
+ago the chain left it.
 The list is built once at startup, so the next digest's topics are listed
 before peers join them. Every subnet is listed, not only the ones this node
 joins, because fanout and flood publishing pick their peers from this record:
@@ -406,11 +412,20 @@ per peer or per RPC, because neither is worth its cost:
 - **Per RPC**, gossipsub's `MaxCountSubscriptionFilter` refuses an RPC over
   the limit whole, with an error it logs at `ERROR`, naming the peer, and no
   score penalty or disconnect, so any connected peer could write error lines
-  at will. What it saves is small: an RPC's entries are already bounded by
-  `max_control_message_size`, and the allowlist's pass over them is one hash
-  lookup each, no more than decoding them cost. A filter of our own that drops
-  an over-limit RPC quietly is not possible either, since the method it would
-  override takes gossipsub's `Subscription`, which the crate does not export.
+  at will. What it saves is the length of one stall, not the work. Before the
+  allowlist sees an RPC's subscriptions, gossipsub copies every topic name in
+  it into a map, on the swarm task: about 0.15 µs an entry, so some 0.2 s for
+  an RPC filled to `max_control_message_size` (12 MB here) with a million
+  short names (measured on a copy of that pass, not in a running node). A
+  limit would refuse that RPC after one length check, but the same names split
+  over RPCs under the limit cost the same in total, so what a peer can make
+  the swarm task spend is bounded by the bytes it sends either way. A lower
+  `max_control_message_size` is what would shorten the stall; it is set to the
+  frame bound, since an honest hello around a boundary and a large IHAVE both
+  pass gossipsub's 16 KiB default (`gossipsub_config`). A filter of our own
+  that drops an over-limit RPC quietly is not possible, since the method it
+  would override takes gossipsub's `Subscription`, which the crate does not
+  export.
 
 The same filter gates this node's own `subscribe`, which is why the allowlist
 is built from what the topic code produces (`topics::every_topic`) rather than

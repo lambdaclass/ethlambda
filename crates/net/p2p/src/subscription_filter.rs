@@ -26,19 +26,29 @@
 //!   join counted before the leaves that follow it in later RPCs. A refused
 //!   join is never resent, so such a peer would stay out of that digest's
 //!   meshes and fanout until it reconnected.
-//! - A per-RPC limit buys little and costs a log flood. An RPC's entries are
-//!   already bounded by `max_control_message_size`, and the filter's pass
-//!   over them is one hash lookup each, no more than decoding them cost. An
-//!   RPC over the limit is refused with an error gossipsub logs at `ERROR`,
-//!   with no score penalty and no disconnect, so any connected peer could
-//!   write error lines at will. A filter of our own cannot turn that refusal
-//!   into a silent one either: the method it would override takes
-//!   gossipsub's `Subscription`, which the crate does not export.
+//! - A per-RPC limit bounds how long one RPC holds the swarm task, not the
+//!   work a peer can cause, and costs a log flood. Before the allowlist sees
+//!   an RPC's subscriptions, gossipsub copies every topic name in it into a
+//!   map (the default `filter_incoming_subscriptions`), on the swarm task
+//!   rather than the connection's. That is about 0.15 µs an entry: some
+//!   0.2 s for an RPC filled to `max_control_message_size` (12 MB here) with
+//!   a million short names, measured on a copy of that pass and not in a
+//!   running node. A limit would refuse such an RPC after one length check.
+//!   The same names split over RPCs under the limit cost the same in total,
+//!   though, so what a peer can make the swarm task spend is bounded by the
+//!   bytes it sends either way. And an RPC over the limit is refused with an
+//!   error gossipsub logs at `ERROR`, with no score penalty and no
+//!   disconnect, so any connected peer could write error lines at will. A
+//!   filter of our own cannot turn that refusal into a silent one: the
+//!   method it would override takes gossipsub's `Subscription`, which the
+//!   crate does not export. What does shorten the stall is a lower
+//!   `max_control_message_size`, which is sized in `gossipsub_config`.
 
 use std::collections::HashSet;
 
 use ethlambda_types::state::VALIDATOR_REGISTRY_LIMIT;
 use libp2p::gossipsub::{IdentTopic, TopicHash, TopicSubscriptionFilter};
+use tracing::warn;
 
 use crate::beacon::fork_schedule::ForkSchedule;
 use crate::beacon::swarm::BeaconWireConfig;
@@ -76,10 +86,16 @@ impl Allowlist {
     /// held until `UNSUBSCRIBE_LAG_EPOCHS` after its successor activates. That
     /// is always the previous digest, and on a schedule with boundaries closer
     /// together than the lag (a devnet forking at consecutive epochs) older
-    /// ones too. From there the schedule only moves forward. A digest the
+    /// ones too. From there the schedule only moves forward, as long as the
+    /// clock does: a clock that stepped back to before those digests would
+    /// have the rollover (`beacon::transition`) join one that is not listed,
+    /// which gossipsub refuses, leaving the node deaf on it until a restart
+    /// (the swarm adapter logs each refused topic at `ERROR`). A digest the
     /// chain left before that is one this node never subscribes or publishes
     /// under, so a peer's subscriptions to it are of no use here and are
-    /// dropped. Built once, at startup, so the next digest's topics are already
+    /// dropped. The range is taken from the start digest's first epoch, not
+    /// from the epoch the node starts at, which this function is not told: so
+    /// the previous digest stays listed however long ago the chain left it. Built once, at startup, so the next digest's topics are already
     /// listed when peers start subscribing to them ahead of its boundary, and
     /// the earlier ones' still are until they leave. A schedule change needs
     /// a restart anyway.
@@ -87,13 +103,23 @@ impl Allowlist {
     /// The start digest is listed by name as well. It is one of the
     /// schedule's, so that adds nothing, except in a test that starts a swarm
     /// on a digest it made up. Such a digest cannot be placed on the schedule,
-    /// so every scheduled digest is listed then.
+    /// so every scheduled digest is listed then, with a warning: outside a
+    /// test it means the digest and the schedule were derived from different
+    /// configurations.
     fn beacon(beacon: &BeaconWireConfig) -> Self {
         let schedule = ForkSchedule::new(&beacon.config, beacon.genesis_validators_root);
         let entries = schedule.entries();
-        let first_held = entries
+        let start = entries
             .iter()
-            .find(|entry| entry.digest == beacon.fork_digest)
+            .find(|entry| entry.digest == beacon.fork_digest);
+        if start.is_none() {
+            warn!(
+                fork_digest = %hex::encode(beacon.fork_digest),
+                "The fork digest this node starts on is not on its fork schedule; \
+                 keeping peers' subscriptions under every scheduled digest"
+            );
+        }
+        let first_held = start
             .and_then(|start| schedule.held_at(start.activation_epoch).first().copied())
             .and_then(|first| entries.iter().position(|entry| *entry == first))
             .unwrap_or(0);
@@ -357,6 +383,53 @@ mod tests {
         let deneb = topic_name(digest_of(&schedule, ForkName::Deneb), "beacon_block");
         assert!(allowlist.contains(&electra));
         assert!(!allowlist.contains(&deneb));
+    }
+
+    /// Mainnet's own schedule ends in three digests under one fork: fulu's and
+    /// its two blob-parameter ones. A node started today is on the last and
+    /// lists it and the one before; fulu's own digest and electra's were left
+    /// long before. Started on the first blob-parameter digest's second epoch,
+    /// it lists fulu's own too, which is held until two epochs after that
+    /// boundary. The epochs are mainnet's, written out here, and the
+    /// expectations follow from them rather than from `held_at`.
+    #[test]
+    fn a_start_on_a_blob_parameter_digest_lists_it_and_the_one_before() {
+        const ELECTRA: u64 = 364_032;
+        const FULU: u64 = 411_392;
+        const FIRST_BLOB_PARAMETERS: u64 = 412_672;
+        const SECOND_BLOB_PARAMETERS: u64 = 419_072;
+
+        let config = Config::mainnet();
+        let schedule = ForkSchedule::new(&config, Root::repeat_byte(7));
+        let digest_from = |epoch: u64| {
+            let entry = schedule
+                .entries()
+                .iter()
+                .find(|entry| entry.activation_epoch == epoch);
+            entry.expect("mainnet has a boundary at this epoch").digest
+        };
+        let block = |epoch: u64| topic_name(digest_from(epoch), "beacon_block");
+        let digests: HashSet<_> = [FULU, FIRST_BLOB_PARAMETERS, SECOND_BLOB_PARAMETERS]
+            .map(digest_from)
+            .into();
+        assert_eq!(digests.len(), 3, "one fork, three digests");
+
+        let wire = beacon_wire_at(config.clone(), SECOND_BLOB_PARAMETERS + 10_000);
+        assert_eq!(wire.fork_digest, digest_from(SECOND_BLOB_PARAMETERS));
+        assert_eq!(wire.fork, ForkName::Fulu);
+        let allowlist = Allowlist::beacon(&wire);
+        assert!(allowlist.contains(&block(SECOND_BLOB_PARAMETERS)));
+        assert!(allowlist.contains(&block(FIRST_BLOB_PARAMETERS)));
+        assert!(!allowlist.contains(&block(FULU)));
+        assert!(!allowlist.contains(&block(ELECTRA)));
+
+        let wire = beacon_wire_at(config, FIRST_BLOB_PARAMETERS + 1);
+        assert_eq!(wire.fork_digest, digest_from(FIRST_BLOB_PARAMETERS));
+        let allowlist = Allowlist::beacon(&wire);
+        assert!(allowlist.contains(&block(SECOND_BLOB_PARAMETERS)));
+        assert!(allowlist.contains(&block(FIRST_BLOB_PARAMETERS)));
+        assert!(allowlist.contains(&block(FULU)));
+        assert!(!allowlist.contains(&block(ELECTRA)));
     }
 
     #[test]
