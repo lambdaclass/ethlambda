@@ -249,8 +249,12 @@ ethrex's predicate queries (Lighthouse does the same with sigp/discv5's
   ping naming a later one than the peer last gave has it asked again, at most
   once every 30 s a peer (`METADATA_REFRESH_INTERVAL`). Without that, three
   peers on a subnet when they connected would cover it for as long as they
-  stayed, whatever they did since. A peer that leaves a subnet without raising
-  the number is not noticed.
+  stayed, whatever they did since. A ping from a peer that has not answered
+  yet has it asked again too, since the one request sent at connection can
+  time out. Two things are not noticed: a peer that leaves a subnet without
+  raising the number, and one whose answer claims subnets it is not subscribed
+  to. The claim is not checked against its gossipsub subscriptions, so three
+  peers claiming every subnet would idle the hunt.
 - **What matches.** A record that passes admission and sets at least one short
   subnet's `attnets` bit. A match the walk finds counts only once its node has
   answered the walk, so dead records stay out of that step. The first step has

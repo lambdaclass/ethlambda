@@ -263,13 +263,18 @@ impl MetaDataAge {
     /// Whether a ping or pong naming `announced` as the peer's sequence
     /// number is a reason to ask for its `MetaData` again at `now`.
     ///
-    /// Only for a peer that has answered once and now names a later
-    /// `MetaData` than that answer: "the client MUST increment the
-    /// `seq_number` whenever its metadata changes" is what makes the number
-    /// worth reading. A peer that never answered (it refuses `metadata/3`,
-    /// say) has nothing recorded to go stale, and is not asked again.
+    /// For a peer that has answered, when it names a later `MetaData` than
+    /// that answer: "the client MUST increment the `seq_number` whenever its
+    /// metadata changes" is what makes the number worth reading.
+    ///
+    /// For a peer that has not answered, whatever the number: its one request
+    /// at connection may have timed out or been refused under load, and until
+    /// it answers the peer covers no subnet and its custody is unknown, for as
+    /// long as it stays. A peer that does not speak `metadata/3` at all is
+    /// asked again too, a refused stream every
+    /// [`METADATA_REFRESH_INTERVAL`] at most.
     pub(crate) fn refresh_due(&self, announced: u64, now: Instant) -> bool {
-        self.seq_number.is_some_and(|known| announced > known)
+        self.seq_number.is_none_or(|known| announced > known)
             && now.saturating_duration_since(self.asked_at) >= METADATA_REFRESH_INTERVAL
     }
 }
@@ -283,8 +288,8 @@ impl MetaDataAge {
 /// handled, and strictly better than the alternative of never asking.
 ///
 /// Sent right behind `Status` when a peer connects, and again when one of its
-/// pings names a later `MetaData` than it last gave
-/// ([`refresh_metadata_if_newer`]). The time is noted in
+/// pings names a later `MetaData` than it last gave, or finds it has given
+/// none ([`refresh_metadata_if_newer`]). The time is noted in
 /// `P2PServer::peer_metadata` so the second cannot be made to follow the
 /// first at whatever rate the peer likes.
 pub async fn request_metadata(server: &mut P2PServer, peer_id: PeerId) {
@@ -308,8 +313,9 @@ pub async fn request_metadata(server: &mut P2PServer, peer_id: PeerId) {
 }
 
 /// Ask `peer` for its `MetaData` again when its ping or pong names a later
-/// one than it last gave, no sooner than [`METADATA_REFRESH_INTERVAL`] after
-/// the last time it was asked. Returns whether it was asked.
+/// one than it last gave, or when it has given none yet, no sooner than
+/// [`METADATA_REFRESH_INTERVAL`] after the last time it was asked. Returns
+/// whether it was asked.
 ///
 /// What a connected peer's answer said is what counts it towards a subnet's
 /// coverage and names the columns it custodies, for as long as it stays. A

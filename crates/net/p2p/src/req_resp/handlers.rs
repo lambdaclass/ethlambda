@@ -2734,6 +2734,14 @@ fn handle_metadata_response(server: &mut P2PServer, peer: PeerId, metadata: Beac
         BeaconMetaData::V2(v2) => (v2.seq_number, &v2.attnets),
         BeaconMetaData::V3(v3) => (v3.seq_number, &v3.attnets),
     };
+    // An answer can be handled after its peer's last connection closed, when
+    // everything recorded for the peer has already been dropped. Nothing would
+    // drop it again, so nothing is recorded: the two calls below test this
+    // themselves, and `record_peer_custody` cannot, since the dial loop also
+    // seeds a candidate's custody from its ENR before it is connected.
+    if !server.connected_peers.contains_key(&peer) {
+        return;
+    }
     crate::beacon::handler::record_metadata_seq(server, peer, seq_number);
     record_peer_attnets(server, peer, subnets_in(attnets));
     if let BeaconMetaData::V3(v3) = metadata {
@@ -5328,26 +5336,71 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_peer_that_never_answered_or_has_gone_is_not_asked_again() {
+    async fn a_peer_whose_first_metadata_request_got_no_answer_is_asked_again() {
         use crate::beacon::handler::{
             METADATA_REFRESH_INTERVAL, refresh_metadata_if_newer, request_metadata,
         };
+        // One request at connection is all a peer used to get. A request that
+        // timed out left the peer covering no subnet and custodying nothing
+        // known for as long as it stayed.
         let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
-        // Asked at connection and silent since: it refuses `metadata/3`, say.
         let silent = connected_peer(&mut server);
         request_metadata(&mut server, silent).await;
+
+        // Not at the rate it pings, whatever number the ping carries.
+        assert!(!refresh_metadata_if_newer(&mut server, silent, 0).await);
         age_metadata_request(&mut server, &silent, METADATA_REFRESH_INTERVAL);
-        assert!(!refresh_metadata_if_newer(&mut server, silent, 9).await);
+        assert!(refresh_metadata_if_newer(&mut server, silent, 0).await);
+        assert!(!refresh_metadata_if_newer(&mut server, silent, 0).await);
 
-        // A ping handled after its peer left asks nothing and records nothing.
-        let gone = PeerId::random();
+        // Once it answers, only a later number is news.
+        handle_metadata_response(&mut server, silent, metadata_at(0, &[3]));
+        age_metadata_request(&mut server, &silent, METADATA_REFRESH_INTERVAL);
+        assert!(!refresh_metadata_if_newer(&mut server, silent, 0).await);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_asked_of_or_recorded_for_a_peer_that_has_gone() {
+        use crate::beacon::handler::{refresh_metadata_if_newer, request_metadata};
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        // A peer discovery can name, so its custody could be computed.
+        let gone =
+            PeerId::from_public_key(&libp2p::identity::Keypair::generate_secp256k1().public());
+
+        // A ping handled after its peer left asks nothing.
         assert!(!refresh_metadata_if_newer(&mut server, gone, 9).await);
-        handle_metadata_response(&mut server, gone, metadata_at(9, &[3]));
+        // Neither does its `metadata/3` answer leave anything behind: no
+        // sequence number, no subnets, and no custody, which nothing would
+        // ever drop again.
+        let BeaconMetaData::V2(v2) = metadata_at(9, &[3]) else {
+            unreachable!("metadata_at answers in v2");
+        };
+        let answer = BeaconMetaData::V3(crate::beacon::messages::MetaDataV3 {
+            seq_number: v2.seq_number,
+            attnets: v2.attnets,
+            syncnets: v2.syncnets,
+            custody_group_count: constants::CUSTODY_REQUIREMENT,
+        });
+        handle_metadata_response(&mut server, gone, answer.clone());
         assert!(!server.peer_metadata.contains_key(&gone));
+        assert!(!server.peer_custody.contains_key(&gone));
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&gone), None);
 
-        // And a peer's entry goes with it.
-        crate::discovery::dial::forget_discovered_peer(&mut server, &silent);
-        assert!(!server.peer_metadata.contains_key(&silent));
+        // The same answer from the peer while connected records all three.
+        server
+            .connected_peers
+            .insert(gone, ConnectionDirection::Inbound);
+        handle_metadata_response(&mut server, gone, answer);
+        assert!(server.peer_metadata.contains_key(&gone));
+        assert!(server.peer_custody.contains_key(&gone));
+
+        // And all of it goes with the peer.
+        request_metadata(&mut server, gone).await;
+        server.connected_peers.remove(&gone);
+        crate::discovery::dial::forget_discovered_peer(&mut server, &gone);
+        assert!(!server.peer_metadata.contains_key(&gone));
+        assert!(!server.peer_custody.contains_key(&gone));
     }
 
     #[tokio::test]
