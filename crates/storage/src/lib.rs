@@ -18,7 +18,8 @@ mod target_balance_cache;
 
 pub use active_balance_cache::{ActiveBalanceCache, ActiveBalanceKey};
 pub use api::{
-    ALL_TABLES, StorageBackend, StorageReadView, StorageReadViewExt, StorageWriteBatch, Table,
+    ALL_TABLES, Entry as StorageEntry, StorageBackend, StorageReadView, StorageReadViewExt,
+    StorageWriteBatch, Table,
 };
 pub use committee_cache::{CommitteeCache, Lookup, ShufflingKey};
 /// Error type returned by the fallible [`Store`] operations, exported so
@@ -33,6 +34,7 @@ pub use target_balance_cache::{TargetBalanceCache, TargetBalances};
 // is unaffected by which module owns it.
 pub use state_writer::CacheKey;
 pub use store::{
-    Chain, CustodyRecord, DB_VERSION, ForkCheckpoints, GetForkchoiceStoreError, HeadVoteWindow,
-    MAX_RESUMABLE_DB_STATE_AGE, NEW_PAYLOAD_CAP, Store,
+    CanonicalEnvelopes, Chain, CustodyRecord, DB_VERSION, EnvelopesOfBlocks, ForkCheckpoints,
+    GetForkchoiceStoreError, HeadVoteWindow, MAX_RESUMABLE_DB_STATE_AGE, NEW_PAYLOAD_CAP, Store,
+    StoredEnvelope,
 };

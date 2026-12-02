@@ -172,6 +172,16 @@ pub struct ChunkLimits {
     /// which is the request ceiling: a peer sending more than was ever askable
     /// for is not answering a request.
     pub max_chunks: usize,
+    /// The payload bytes, uncompressed, after which no further chunk is read,
+    /// or `None` to read until the peer closes or `max_chunks` is passed.
+    ///
+    /// Unlike `max_chunks` this is not a refusal: reading stops and what was
+    /// read is the answer, so the caller sees a short answer and can ask for
+    /// the rest. It is for a protocol whose chunks are large enough that
+    /// `max_chunks` of them is more than should be held at once. The chunk
+    /// that crosses the limit is kept, so the first chunk always is, and an
+    /// answer holds less than one chunk more than this.
+    pub max_bytes: Option<usize>,
 }
 
 /// Read a response that is one chunk per item, until the peer closes.
@@ -188,7 +198,8 @@ pub struct ChunkLimits {
 ///
 /// A chunk with a non-success code is logged and skipped rather than ending the
 /// stream, so a peer that holds some of what was asked for can answer with that
-/// much. The stream ends at EOF. `Err` only on an I/O error other than
+/// much. The stream ends at EOF, or once `max_bytes` of payload have been read,
+/// which leaves the rest of the peer's answer unread. `Err` only on an I/O error other than
 /// `UnexpectedEof`, on more than `max_chunks` chunks, or when `decode` refuses
 /// one, in which case nothing read so far is returned: a peer that mis-encodes
 /// one chunk has not shown itself trustworthy about the others.
@@ -205,13 +216,23 @@ where
     let ChunkLimits {
         has_context,
         max_chunks,
+        max_bytes,
     } = limits;
     let mut items = Vec::new();
     // Counts every chunk, not just the ones that decoded: a stream of error
     // chunks costs the same to read as a stream of blocks.
     let mut chunks = 0_usize;
+    // Likewise every chunk's payload, kept or not.
+    let mut payload_bytes = 0_usize;
 
     loop {
+        if chunks > 0 && max_bytes.is_some_and(|max_bytes| payload_bytes >= max_bytes) {
+            debug!(
+                chunks,
+                payload_bytes, "Stopped reading {protocol_label} response at its byte limit"
+            );
+            break;
+        }
         let mut result_byte = 0_u8;
         if let Err(err) = io.read_exact(std::slice::from_mut(&mut result_byte)).await {
             if err.kind() == io::ErrorKind::UnexpectedEof {
@@ -242,6 +263,7 @@ where
 
         let decoded = decode_payload(io).await?;
         let payload = decoded.uncompressed;
+        payload_bytes = payload_bytes.saturating_add(payload.len());
         metrics::observe_reqresp_response_chunk_size(
             protocol_label,
             payload.len(),

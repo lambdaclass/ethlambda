@@ -11998,6 +11998,14 @@ mod tests {
         > {
             self.inner.prefix_iterator(table, prefix)
         }
+
+        fn first_at_or_after(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+        ) -> std::result::Result<Option<ethlambda_storage::StorageEntry>, StorageError> {
+            self.inner.first_at_or_after(table, key)
+        }
     }
 
     /// The first head computation after a restart fills the payload links by
