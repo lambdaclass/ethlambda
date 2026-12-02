@@ -1251,8 +1251,14 @@ binary (`webpki-roots`), as is every HTTPS request ethlambda itself makes
 (checkpoint sync, the Engine API, a builder relay, the beacon node API,
 ClickHouse telemetry; embedded ethrex's own requests read the system store
 alone). A signer behind an internal CA is therefore reached once
-that CA is in the system store, or in a PEM file named by `SSL_CERT_FILE` (or a
-directory named by `SSL_CERT_DIR`), which then stands in for the system store.
+that CA is in the system store: on Debian or Ubuntu (the image included), a
+certificate under `/usr/local/share/ca-certificates/` and a run of
+`update-ca-certificates`. `SSL_CERT_FILE` (a PEM file) or `SSL_CERT_DIR` (a
+directory) replaces the system store rather than adding to it, and embedded
+ethrex reads them too, with no compiled-in roots to fall back on. One of them
+must therefore name a copy of the whole store with the CA added (say
+`/etc/ssl/certs/ca-certificates.crt` with the CA appended), never the CA alone,
+which would leave ethrex unable to reach any public endpoint.
 The store is read when a client is built, which for all but a signer added
 through the keymanager API is at startup, so a CA added later takes a restart.
 There is no per-signer CA option (Lighthouse's
