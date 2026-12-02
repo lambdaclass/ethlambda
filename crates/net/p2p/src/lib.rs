@@ -97,7 +97,11 @@ use tracing::{debug, info, trace, warn};
 use crate::{
     discovery::{
         DIAL_INTERVAL_AT_TARGET, DIAL_INTERVAL_AT_ZERO_PEERS, DiscoveryError, DiscoverySpawnConfig,
-        dial::{DiscoveryState, dial_interval, dial_progress, dial_tick, forget_discovered_peer},
+        dial::{
+            DiscoveryState, dial_interval, dial_progress, dial_tick, forget_discovered_peer,
+            lookup_target, report_connection_closed, report_peer_connected,
+            report_peer_disconnected,
+        },
         enr::{dialable_port, read_ip, read_public_key, read_quic_port, read_tcp_port},
         spawn_discovery,
     },
@@ -1627,9 +1631,9 @@ fn build_swarm_with_filter(
 /// Public handle to the P2P actor.
 pub struct P2P {
     handle: ActorRef<P2PServer>,
-    /// This node's ENR as published at startup, for the Beacon API's
+    /// This node's ENR as discovery currently serves it, for the Beacon API's
     /// `/eth/v1/node/identity`. `None` when discovery is disabled.
-    local_enr: Option<String>,
+    local_enr: Option<discovery::LocalEnr>,
     /// The beacon `MetaData` this node answers peers with, for the same
     /// endpoint. `None` on a lean wire, which has no `MetaData`.
     local_metadata: Option<MetaDataController>,
@@ -1666,7 +1670,8 @@ impl P2P {
     ) -> Result<P2P, DiscoveryError> {
         let (discovery, local_enr) = match discovery {
             Some(config) => {
-                let discovery = spawn_discovery(config).await?;
+                let lookup_target = lookup_target(&built.wire, config.target_peers);
+                let discovery = spawn_discovery(config, lookup_target).await?;
                 let local_enr = discovery.local_enr.clone();
                 (Some(discovery), Some(local_enr))
             }
@@ -1707,6 +1712,7 @@ impl P2P {
             connected_peers: HashMap::new(),
             peer_table: peer_table.clone(),
             peer_custody: HashMap::new(),
+            peer_metadata: HashMap::new(),
             pending_root_requests: HashMap::new(),
             pending_envelope_requests: HashMap::new(),
             payload_vote_fetches: Default::default(),
@@ -1825,12 +1831,11 @@ impl P2P {
         &self.handle
     }
 
-    /// This node's ENR, `enr:`-prefixed, as published at startup. discv5 may
-    /// re-sign it later with a higher sequence number if IP voting changes the
-    /// external address; this is the startup record. `None` when discovery is
-    /// disabled, since then no ENR is published.
-    pub fn local_enr(&self) -> Option<&str> {
-        self.local_enr.as_deref()
+    /// A reader for this node's ENR as discovery serves it, which follows the
+    /// re-signed record when discv5's IP voting changes the external address.
+    /// `None` when discovery is disabled, since then no ENR is published.
+    pub fn local_enr(&self) -> Option<discovery::LocalEnr> {
+        self.local_enr.clone()
     }
 
     /// A live view of the beacon `MetaData` this node answers peers with,
@@ -1890,6 +1895,11 @@ pub struct P2PServer {
     /// no usable `cgc`; [`columns_custodied_by`] treats absent as "no opinion",
     /// never as "custodies nothing".
     pub(crate) peer_custody: HashMap<PeerId, Vec<u64>>,
+    /// For each connected beacon peer, the sequence number of the `MetaData`
+    /// it last gave and when it was last asked, so a ping naming a later one
+    /// has it asked again (`beacon::handler::refresh_metadata_if_newer`).
+    /// Dropped with the peer.
+    pub(crate) peer_metadata: HashMap<PeerId, beacon::handler::MetaDataAge>,
     pub(crate) pending_root_requests: HashMap<H256, PendingRequest>,
     /// One entry per block root with an in-flight or backed-off
     /// `ExecutionPayloadEnvelopesByRoot` lookup: `pending_root_requests`'s
@@ -2972,6 +2982,7 @@ async fn handle_swarm_event(
                 let wall_slot = wall_clock_slot(&server.store);
                 server.peer_heads.begin_status_request(peer_id, wall_slot);
                 server.refresh_peer_metrics();
+                report_peer_connected(server, &peer_id, direction);
                 let peer_count = server.connected_peers.len();
                 metrics::notify_peer_connected(
                     server.resolve_node_name(Some(&peer_id)),
@@ -3030,6 +3041,10 @@ async fn handle_swarm_event(
                     }
                 }
             } else {
+                // A further connection to a peer already counted. Discovery
+                // hears of it all the same: on beacon it is told of a peer at
+                // its first outbound connection, which this one may be.
+                report_peer_connected(server, &peer_id, direction);
                 trace!(%peer_id, %direction, %transport, "Added peer connection");
             }
         }
@@ -3070,6 +3085,7 @@ async fn handle_swarm_event(
                 let direction = server
                     .remove_connected_peer(&peer_id)
                     .unwrap_or(closed_direction);
+                report_peer_disconnected(server, &peer_id);
                 forget_discovered_peer(server, &peer_id);
                 // Keeps the peer's suspicion and range-failure run: a reconnect
                 // must not shed them (see `PeerHeads::forget`).
@@ -3114,6 +3130,9 @@ async fn handle_swarm_event(
                     trace!(%peer_id, "Scheduled bootnode redial in {}s", PEER_REDIAL_INTERVAL_SECS);
                 }
             } else {
+                // The peer stays, but discovery's report of it may not: on
+                // beacon that report stands for its outbound connections.
+                report_connection_closed(server, &peer_id, closed_direction);
                 trace!(%peer_id, direction = %closed_direction, %reason, "Peer connection closed but other connections remain");
             }
         }
@@ -4252,21 +4271,24 @@ pub(crate) mod test_support {
             crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new());
         drain_swarm_events(swarm_stream);
 
-        let discovery = crate::discovery::spawn_discovery(crate::discovery::DiscoverySpawnConfig {
-            node_key: secp256k1::SecretKey::new(&mut rand::rngs::OsRng)
-                .secret_bytes()
-                .to_vec(),
-            bind_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
-            discovery_port: 0,
-            p2p_port: 0,
-            subscription_subnets: HashSet::new(),
-            attestation_committee_count: 1,
-            bootnodes: Vec::new(),
-            advertise_ip: None,
-            target_peers: 0,
-            fork_id: EnrForkId::local(),
-            custody_group_count: None,
-        })
+        let discovery = crate::discovery::spawn_discovery(
+            crate::discovery::DiscoverySpawnConfig {
+                node_key: secp256k1::SecretKey::new(&mut rand::rngs::OsRng)
+                    .secret_bytes()
+                    .to_vec(),
+                bind_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+                discovery_port: 0,
+                p2p_port: 0,
+                subscription_subnets: HashSet::new(),
+                attestation_committee_count: 1,
+                bootnodes: Vec::new(),
+                advertise_ip: None,
+                target_peers: 0,
+                fork_id: EnrForkId::local(),
+                custody_group_count: None,
+            },
+            0,
+        )
         .await
         .expect("discovery spawns");
 
@@ -4303,6 +4325,7 @@ pub(crate) mod test_support {
             connected_peers: HashMap::new(),
             peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),
+            peer_metadata: HashMap::new(),
             pending_root_requests: HashMap::new(),
             pending_envelope_requests: HashMap::new(),
             payload_vote_fetches: Default::default(),

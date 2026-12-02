@@ -406,9 +406,10 @@ actual_slot = finalized_slot + 1 + relative_index
   - Fork-digest rollover happens at runtime (`ForkSchedule`, `beacon::transition`): the next
     digest's topics are joined `SUBSCRIBE_LEAD_EPOCHS` before its boundary and the previous
     one's left `UNSUBSCRIBE_LAG_EPOCHS` after, blob-parameter (BPO) boundaries included.
-    **Known gap**: ethrex's `DiscoveryServer` cannot replace the served ENR at runtime, so its
-    `eth2` entry keeps the startup digest until a restart; peers discovering the node after a
-    boundary reject the record
+    **Known gap**: ethrex's `DiscoveryServer` has no message that edits the served ENR (its one
+    consumer-driven edit, the `fork_id` watch, writes `eth`, not `eth2`), so its `eth2` entry
+    keeps the startup digest until a restart; peers discovering the node after a boundary
+    reject the record. See `discovery::update_served_enr`
   - Validator custody (fulu `validator.md`; `p2p/src/beacon/validator_custody.rs`): the Beacon
     API records every validator index named to `beacon_committee_subscriptions` and
     `prepare_beacon_proposer` in `AttachedValidators` (`net/api`; expires after two silent
@@ -461,10 +462,13 @@ actual_slot = finalized_slot + 1 + relative_index
 ### Peer Discovery (discv5)
 - Always on for `beacon` (mainnet bootnode ENRs are not statically dialable, so a crawl is its only way to find a peer); opt-in for `node` behind the lean-only `--discovery.enable`, off by default, so a lean node peers from `--bootnodes` alone and binds no discovery socket. `Network::discovery_enabled` is the one answer; `P2P::spawn` takes `Option<DiscoverySpawnConfig>` and `P2PServer.discovery` is an `Option`, `None` leaving the dial loop unscheduled
 - Where it runs: `DEFAULT_DISCOVERY_PORT` (9000) unless `--discovery.port` says otherwise (own UDP socket, must differ from `--gossipsub-port`; checked once by `Options::validate_ports`, which skips the discovery rules when it is off). Co-located nodes that run discovery must each pass `--discovery.port`
-- Reuses ethrex's `DiscoveryServer` + `PeerTable` with discv4 disabled; `spawn` takes the prepared lean ENR, so the record ethrex serves is the one we report
+- Reuses ethrex's `DiscoveryServer` with discv4 disabled, pinned to a commit of ethrex's `feat/discv5-predicate-queries` (on top of ethrex PR #7217) until both are in a release; `spawn` takes the prepared lean ENR. ethrex re-signs it on IP voting and mirrors it into the `SharedLocalNode` it was spawned with; `discovery::LocalEnr` reads that mirror, so `/eth/v1/node/identity` reports the record discv5 currently serves, and the multiaddrs it advertises. Read-only: nothing written there reaches discv5
 - ENR follows the beacon phase0 spec: `ip`/`udp`/`quic`/`tcp`/`secp256k1`/`eth2`/`attnets`
-- Admission mirrors lighthouse: `eth2.fork_digest` must match, `next_fork_*` may differ, a `quic` or `tcp` entry required. Handed to the peer table as `LeanFilter: PeerFilter`, so records are judged on arrival, not at dial time; a reject is re-judged on a higher-`seq` ENR
-- Candidates ranked by uncovered attestation subnets. See [`docs/discovery.md`](docs/discovery.md)
+- Admission mirrors lighthouse: `eth2.fork_digest` must match, `next_fork_*` may differ, a `quic` or `tcp` entry required. Handed to discovery as `LeanFilter: PeerFilter`, so records are judged on arrival, not at dial time; a reject is re-judged on a higher-`seq` ENR
+- The filter files each admitted peer in `DialTargets`, since discovery hands back a `Node` that carries no `quic`/`tcp`/`attnets`; the dial loop looks the node id back up there through `LeanFilter::dial_target_for`, which judges the filed record again under the current policy: discovery re-runs the filter only on a higher `seq`, so a fork boundary leaves peers still on the old digest marked as passing. A record older than the one filed neither replaces nor removes it: discovery runs the filter on every sighting of a node it holds no contact for, whatever the `seq`. `DialTargets` holds 10,000 targets and evicts the oldest; a node evicted while discovery still offers it is filed again from discovery's own copy of its record (`dial::refile_from_discovery`), since discovery will not run the filter on a record it has judged
+- Connections are reported with `DiscoveryHandle::record_peer_event`, which is what lets discovery pace its lookups: every one against `--discovery.target-peers` on lean, only outbound ones against the outbound reservation on beacon (`dial::paces_lookups`, `dial::lookup_target`), so a table full of inbound peers does not slow the crawl the dial loop feeds on. A peer is reported once, at the first connection that counts, which on beacon may be its second (it dialed us while our dial was in flight), and the report is taken back when the last connection that counts closes, though an inbound one may stay (`dial::report_connection_closed`)
+- Candidates ranked by custody gaps, then the subnet hunt's wanted subnets, then uncovered attestation subnets. The queue holds a peer once and at most `MAX_QUEUED_CANDIDATES` (`dial::keep_the_best`): the hunt's finds, unlike the contact poll's, arrive whatever the queue already holds
+- Subnet hunt (`discovery/subnets.rs`): subscribed subnets with fewer than `TARGET_SUBNET_PEERS` (3) connected peers advertising them are searched with `DiscoveryHandle::records_matching` (at most `MAX_CACHED_OFFERS`, half a hunt) then `find_nodes` (ethrex's predicate queries), which runs every hunt so held records that cannot be connected to never keep the walk from running, one hunt at a time on its own task; finds join the dial loop's candidate queue. The hunt is told of every connection (`SubnetHunt::peer_connected`) and hands over no peer already connected, since on beacon discovery itself only knows the outbound ones. A peer's subnets are its record's `attnets` at dial time, replaced by its `MetaData` answer (`dial::record_peer_attnets`), which is what counts a beacon peer that dialed us, and which is asked for again when the peer's ping names a later sequence number, or finds the peer has not answered yet (`beacon::handler::refresh_metadata_if_newer`, at most once per `METADATA_REFRESH_INTERVAL`). The claim is not checked against the peer's gossipsub subscriptions. Duty subnets from `beacon_committee_subscriptions` are not fed to it. See [`docs/discovery.md`](docs/discovery.md)
 
 ### Retry Strategy on Block Requests
 - Exponential backoff: doubling from `INITIAL_BACKOFF_MS` (5ms → 2560ms)
@@ -1227,10 +1231,11 @@ incremental, and line-tables-only debuginfo, so rebuilds are much faster than
 - In a feature build, `ethlambda beacon` without `--execution-endpoint` starts ethrex
   in-process; with the endpoint it uses HTTP as before. A feature build has no
   "no execution client" mode. See [`docs/ethrex.md`](docs/ethrex.md)
-- One ethrex tag for the whole workspace (`[workspace.dependencies]`), shared with
-  p2p's discovery. Bumping it means re-diffing ethrex's `init_l1`/`init_rpc_api`/
-  `init_network`/`server_shutdown` against `crates/execution/ethrex/src/lib.rs`,
-  which repeats them
+- One ethrex pin for the whole workspace (`[workspace.dependencies]`), shared with
+  p2p's discovery: a commit of an ethrex branch until the discovery work it carries
+  is in a release (the manifest says which), a release tag otherwise. Moving it
+  means re-diffing ethrex's `init_l1`/`init_rpc_api`/`init_network`/`server_shutdown`
+  against `crates/execution/ethrex/src/lib.rs`, which repeats them
 - `make test-node` excludes `ethlambda-ethrex`; `make test-ethrex` (own CI job) runs
   it plus the engine and binary with the feature on
 - Every release artifact embeds ethrex and has a `-minimal` twin without it:
