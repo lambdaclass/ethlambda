@@ -2045,6 +2045,22 @@ mod tests {
             Some(200_000_000)
         );
 
+        // Hoodi's schedule starts with its gloas, at epoch 143616.
+        let hoodi: Config = serde_yaml_ng::from_str(include_str!(
+            "../../../../../bin/ethlambda/assets/hoodi/config.yaml"
+        ))
+        .unwrap();
+        assert_eq!(hoodi.gloas_fork_epoch, 143_616);
+        assert_eq!(
+            hoodi.gas_limit_schedule.entries(),
+            [gas_limit_entry(143_616, 200_000_000)]
+        );
+        assert_eq!(hoodi.gas_limit_schedule.gas_limit_at(143_615), None);
+        assert_eq!(
+            hoodi.gas_limit_schedule.gas_limit_at(143_616),
+            Some(200_000_000)
+        );
+
         let plataberget: Config = serde_yaml_ng::from_str(include_str!(
             "../../../../../bin/ethlambda/assets/plataberget/config.yaml"
         ))
