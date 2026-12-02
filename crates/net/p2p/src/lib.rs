@@ -97,7 +97,10 @@ use tracing::{debug, info, trace, warn};
 use crate::{
     discovery::{
         DIAL_INTERVAL_AT_TARGET, DIAL_INTERVAL_AT_ZERO_PEERS, DiscoveryError, DiscoverySpawnConfig,
-        dial::{DiscoveryState, dial_interval, dial_progress, dial_tick, forget_discovered_peer},
+        dial::{
+            DiscoveryState, dial_interval, dial_progress, dial_tick, forget_discovered_peer,
+            save_served_enr,
+        },
         enr::{dialable_port, read_ip, read_public_key, read_quic_port, read_tcp_port},
         spawn_discovery,
     },
@@ -1648,7 +1651,14 @@ impl P2P {
     ) -> Result<P2P, DiscoveryError> {
         let (discovery, local_enr) = match discovery {
             Some(config) => {
-                let discovery = spawn_discovery(config).await?;
+                // The record this node last served, which the new one starts
+                // from. One that does not decode is as good as none.
+                let previous = store.local_enr().and_then(|bytes| {
+                    NodeRecord::decode(&bytes)
+                        .inspect_err(|err| warn!(%err, "Ignoring the saved local ENR"))
+                        .ok()
+                });
+                let discovery = spawn_discovery(config, previous).await?;
                 let local_enr = discovery.local_enr.clone();
                 (Some(discovery), Some(local_enr))
             }
@@ -2337,6 +2347,7 @@ impl P2PServer {
         let Some(target_peers) = self.discovery.as_ref().map(DiscoveryState::target_peers) else {
             return;
         };
+        save_served_enr(self);
         let dialed = dial_tick(self, target_peers).await;
         // Rescheduled on every path out of the tick, so nothing above can stop
         // the loop. The gap is a function of how full the peer table is rather
@@ -4234,21 +4245,24 @@ pub(crate) mod test_support {
             crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new());
         drain_swarm_events(swarm_stream);
 
-        let discovery = crate::discovery::spawn_discovery(crate::discovery::DiscoverySpawnConfig {
-            node_key: secp256k1::SecretKey::new(&mut rand::rngs::OsRng)
-                .secret_bytes()
-                .to_vec(),
-            bind_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
-            discovery_port: 0,
-            p2p_port: 0,
-            subscription_subnets: HashSet::new(),
-            attestation_committee_count: 1,
-            bootnodes: Vec::new(),
-            advertise_ip: None,
-            target_peers: 0,
-            fork_id: EnrForkId::local(),
-            custody_group_count: None,
-        })
+        let discovery = crate::discovery::spawn_discovery(
+            crate::discovery::DiscoverySpawnConfig {
+                node_key: secp256k1::SecretKey::new(&mut rand::rngs::OsRng)
+                    .secret_bytes()
+                    .to_vec(),
+                bind_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+                discovery_port: 0,
+                p2p_port: 0,
+                subscription_subnets: HashSet::new(),
+                attestation_committee_count: 1,
+                bootnodes: Vec::new(),
+                advertise_ip: None,
+                target_peers: 0,
+                fork_id: EnrForkId::local(),
+                custody_group_count: None,
+            },
+            None,
+        )
         .await
         .expect("discovery spawns");
 

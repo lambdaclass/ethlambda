@@ -92,10 +92,23 @@ send the record when the requester's `enr_seq` already matches. A restart that
 began again from a constant would therefore serve a record at or behind the one
 peers cached from the previous run (which IP voting may have bumped), and they
 would keep the cached copy, stale `eth2`, address and all. The same goes for an
-upgrade that changes which entries the record carries. Nothing is persisted, so
-the clock is the floor: the previous run would have had to edit its record more
-than once per millisecond of uptime to pass it. A clock stepped back past the
-previous run's last edit is the one case it does not cover.
+upgrade that changes which entries the record carries. The clock clears the
+previous run in every ordinary case: that run would have had to edit its record
+more than once per millisecond of uptime to pass it. The node also keeps the
+record it last served (the `local_enr` row of its data directory, written
+whenever the record's `seq` moves) and signs the next one above that record's
+`seq`, so a clock that reads earlier than it did then does not put the new
+record behind.
+
+The kept record is also where a node started without `--discovery.advertise-ip`
+gets its first address from. Such a node does not know its address until IP
+voting finds it, and a first record at the bind address (`0.0.0.0`), being
+newer, would replace the voted record peers held from the previous run with one
+they cannot dial. So the new record starts from the address the last one
+carried. If the address has changed since, voting replaces it as it would at
+runtime. A first start has no record to take one from and starts at the bind
+address, and so does a start under another node key, or one whose discovery
+socket is bound on the other address family.
 
 ## Which peers get dialed
 
