@@ -1,4 +1,4 @@
-//! Validated standard OTLP Logs settings (`eth.telemetry/0.3`).
+//! Validated standard OTLP Logs settings (`eth.telemetry/0.4`).
 //!
 //! Parsing is independent of process-global state so unit tests can exercise
 //! precedence, percent-decoding, header validation, and TLS rules directly.

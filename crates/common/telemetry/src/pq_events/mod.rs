@@ -1,4 +1,4 @@
-//! Post-quantum measurement events (`eth.telemetry/0.3`) and operational
+//! Post-quantum measurement events (`eth.telemetry/0.4`) and operational
 //! Prometheus exporter-health accounting (`EXPORTER_HEALTH.md`).
 //!
 //! Enabled solely via `--telemetry-events=pq` on `ethlambda beacon` and
@@ -32,7 +32,7 @@ use tokio::sync::{Notify, mpsc};
 use health::Health;
 use otlp::{Exporter, QueuedEntry, build_resource, now_unix_ns, to_log_record};
 
-pub const SCHEMA_VERSION: &str = "eth.telemetry/0.3";
+pub const SCHEMA_VERSION: &str = "eth.telemetry/0.4";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
 pub const EVENT_NAMES: [&str; 10] = [
     "pq.context",
@@ -50,7 +50,7 @@ pub const EVENT_NAMES: [&str; 10] = [
 static GLOBAL: OnceLock<Arc<Recorder>> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Validate `--telemetry-events` selector list (`pq` only in `eth.telemetry/0.3`).
+/// Validate `--telemetry-events` selector list (`pq` is the one family emitted).
 pub fn event_families(value: &str) -> Result<String, String> {
     if value.split(',').all(|family| family == "pq") {
         Ok("pq".to_owned())
@@ -506,7 +506,6 @@ pub struct StartParams<'a> {
 }
 
 pub fn start(params: StartParams<'_>) -> Result<(), String> {
-    let bn = params.role == "bn";
     let default_service = format!("ethlambda-{}", params.role);
     let settings = ExportSettings::from_env(&default_service)?;
     if settings.ignored_instance_id {
@@ -514,7 +513,17 @@ pub fn start(params: StartParams<'_>) -> Result<(), String> {
             "Ignoring configured service.instance.id for telemetry events; a fresh process UUID is required"
         );
     }
-    let node_id = &settings.node_id;
+    let data = context_data(&params, &settings.node_id);
+    let config = Config::from_settings(settings, default_service, data)?;
+    let recorder = Recorder::start(config)?;
+    install_global(recorder)
+        .map_err(|_| "PQ measurement recorder already initialized in this process".into())
+}
+
+/// The `pq.context` payload a process of `params.role` announces: chain
+/// identity, prover parameters and ethlambda's hook declarations.
+pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
+    let bn = params.role == "bn";
     let mut data = json!({
         "network": if params.network.is_empty() { "custom" } else { params.network },
         "genesis_root": params.genesis_root,
@@ -523,9 +532,13 @@ pub fn start(params: StartParams<'_>) -> Result<(), String> {
         "client_commit": if params.client_commit.is_empty() { "unavailable" } else { params.client_commit },
         "hardware_ref": hardware::hardware_ref(),
         "metrics_node_ref": format!("deployment:{node_id}"),
-        "schedule_ref": "per-duty collection/broadcast/proposal timestamps",
+        "schedule_ref": "pq.duty_scheduled: collection_unix_ns and scheduled_publish_unix_ns from the network config's PQ aggregation offsets (staggered by seat); a proposal's target is its slot start",
         "gossip_id_algorithm": "ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20]",
-        "instrumentation_revision": "ethlambda-eth.telemetry/0.3; decoded original vote/bitlist/proof sizes; actual ordered committee length at validation; compressed payload bytes on receipt and publish; traffic nominal UTC boundaries anchored to fixed observer-start paired reading",
+        "instrumentation_revision": if bn {
+            "ethlambda-eth.telemetry/0.4; decoded original vote/bitlist/proof sizes; actual ordered committee length at validation; compressed payload bytes on receipt and publish; traffic nominal UTC boundaries anchored to fixed observer-start paired reading; duty cutoff (deadline_unix_ns): a committee seat's broadcast time, at which the node stops proving the seat and discards a proof finished later"
+        } else {
+            "ethlambda-eth.telemetry/0.4; duty cutoff (deadline_unix_ns): a proposal's slot attestation-due time, at which a block not yet handed to the beacon node is abandoned"
+        },
         "hooks": {
             "receipt": {
                 "code_location": if bn {
@@ -608,11 +621,7 @@ pub fn start(params: StartParams<'_>) -> Result<(), String> {
         unavailable.push("effective_prover_threads");
     }
     data["unavailable"] = json!(unavailable);
-
-    let config = Config::from_settings(settings, default_service, data)?;
-    let recorder = Recorder::start(config)?;
-    install_global(recorder)
-        .map_err(|_| "PQ measurement recorder already initialized in this process".into())
+    data
 }
 
 fn unix_ns(time: SystemTime) -> u64 {

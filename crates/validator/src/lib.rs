@@ -197,7 +197,7 @@ pub struct ValidatorConfig {
     pub pq_seeds_file: Option<PathBuf>,
 
     /// Optional comma-separated telemetry event families (`--telemetry-events`,
-    /// `pq` in `eth.telemetry/0.3`).
+    /// `pq` in `eth.telemetry/0.4`).
     pub telemetry_events: Option<String>,
 
     /// Client git commit reported in `pq.context`.
@@ -1616,6 +1616,18 @@ async fn propose<B: BeaconNodeApi + 'static>(
                 "Block proposal ran past the point attesters stop waiting and was abandoned"
             );
             metrics::inc_block_proposal_failures();
+            // The cutoff the budget above runs to, in UTC: the slot's
+            // attestation time, not a fresh reading. Recorded only for a PQ
+            // duty not yet handed to the node: one that was may already be
+            // published.
+            let cutoff_ns = clock
+                .attestation_time(slot)
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos() as u64);
+            ethlambda_telemetry::pq_events::duty::missed_deadline(
+                &ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+                cutoff_ns,
+            );
         }
         Err(err) => {
             error!(%slot, validator = duty.validator_index, %err, "Failed to propose this slot's block");

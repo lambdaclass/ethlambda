@@ -487,22 +487,12 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         {
             Ok(contents) => contents,
             Err(err) => {
-                let key = ethlambda_telemetry::pq_events::duty::proposal_key(slot);
-                match &err {
-                    Error::ProposalDeadline { .. } => {
-                        ethlambda_telemetry::pq_events::duty::complete(
-                            &key,
-                            "missed_deadline",
-                            "deadline",
-                            true,
-                        )
-                    }
-                    _ => ethlambda_telemetry::pq_events::duty::complete(
-                        &key,
-                        "unavailable",
-                        "other",
-                        false,
-                    ),
+                // A deadline is closed by the caller, which holds the cutoff
+                // (`propose` in `lib.rs`); anything else left the node
+                // without a block to sign.
+                if !matches!(err, Error::ProposalDeadline { .. }) {
+                    let key = ethlambda_telemetry::pq_events::duty::proposal_key(slot);
+                    ethlambda_telemetry::pq_events::duty::complete(&key, "unavailable", "other");
                 }
                 return Err(err);
             }

@@ -1,5 +1,11 @@
-//! End-to-end lifecycle test for `eth.telemetry/0.3` PQ events and Prometheus
+//! End-to-end lifecycle test for `eth.telemetry/0.4` PQ events and Prometheus
 //! exporter-health metrics (`EXPORTER_HEALTH.md`).
+//!
+//! The context is the one a beacon node announces (`pq_events::context_data`)
+//! and every schedule and workload has the shape its production call site
+//! builds, so the records collected here are what a node exports. Set
+//! `PQ_EVENTS_DUMP=<file>` to write them as normalized JSON, the form the
+//! measurement spec's `schema.json` and `tools/` validate.
 
 use std::{
     sync::{Arc, Mutex},
@@ -50,33 +56,21 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         axum::serve(listener, app).await.unwrap();
     });
 
-    let context_data = json!({
-        "network": "pq-devnet-2",
-        "genesis_root": "0x1111111111111111111111111111111111111111111111111111111111111111",
-        "genesis_unix_ns": "1799988000000000000",
-        "slot_ns": "12000000000",
-        "client_commit": "deadbeef",
-        "hardware_ref": "test-host",
-        "metrics_node_ref": "deployment:ethlambda-0",
-        "schedule_ref": "per-duty collection/broadcast/proposal timestamps",
-        "gossip_id_algorithm": "ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20]",
-        "instrumentation_revision": "ethlambda-eth.telemetry/0.3",
-        "hooks": {
-            "receipt": { "code_location": "test", "decompression": "after", "deduplication": "after" },
-            "validation_start": "test",
-            "validation_batching": "individual",
-            "validation_batch": "Not applicable",
-            "validation_finish": "test",
-            "usable": "test",
-            "publish": "test",
-            "backend_start": "test",
-            "backend_finish": "test",
-            "backend_scope": "test",
-            "caller_scope": "test",
-            "proof_verify_scope": "test"
+    let context_data = pq_events::context_data(
+        &pq_events::StartParams {
+            role: "bn",
+            network: "pq-devnet-2",
+            genesis_root: format!("0x{}", "11".repeat(32)),
+            genesis_time: 1_799_988_000,
+            slot_duration: Duration::from_secs(12),
+            client_commit: "deadbeef",
+            prover_revision: Some("351f7ae4"),
+            prover_backend: Some("leanvm"),
+            log_inverse_rate: Some(2),
+            effective_prover_threads: Some(8),
         },
-        "unavailable": ["prover_revision", "proof_parameters", "effective_prover_threads"]
-    });
+        "ethlambda-0",
+    );
 
     let mut cfg = Config::new_for_test(
         format!("http://{addr}/v1/logs"),
@@ -110,10 +104,12 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         json!({
             "kind": "committee",
             "slot": 10,
-            "committee_index": 0,
+            "collection_unix_ns": "1799988124800000000",
+            "scheduled_publish_unix_ns": "1799988127200000000",
             "aggregator_position": 0,
-            "collection_cutoff_unix_ns": "1800000004800000000",
-            "broadcast_unix_ns": "9999999999999999999",
+            "committee_index": 0,
+            "committee_members": 8,
+            "committees_per_slot": 16,
         }),
         Some(42),
     )
@@ -125,11 +121,12 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
             Mode::Production,
             json!({
                 "kind": "committee",
-                "slot": 10,
+                "purpose": "committee_duty",
+                "vote_slot": 10,
                 "committee_index": 0,
-                "attestation_data_root": "0x2222222222222222222222222222222222222222222222222222222222222222",
-                "signers": 8,
+                "committees_per_slot": 16,
                 "committee_members": 8,
+                "signatures": 8,
             }),
             Some(c_duty),
         )
@@ -138,11 +135,16 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         call.starting();
         call.backend_finished();
         call.returned(proof_bytes.len());
-        let op_ref = plan
-            .take_completion()
-            .unwrap()
-            .ready("pool_installed")
-            .unwrap();
+        plan.set_claims(json!({ "output_unique": 8 }));
+        duty::details(
+            &c_key,
+            json!({
+                "collection_closed": recorder.point(),
+                "available_signers": 8,
+                "selected_signers": 8,
+            }),
+        );
+        let op_ref = plan.ready("committee").unwrap();
         duty::remember_result(proof_bytes, op_ref);
     }
 
@@ -197,7 +199,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         json!({
             "kind": "proposal",
             "slot": 12,
-            "proposal_unix_ns": "9999999999999999999",
+            "scheduled_publish_unix_ns": "1799988144000000000",
         }),
         Some(7),
     )
@@ -209,11 +211,10 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
             Mode::Production,
             json!({
                 "kind": "merge",
+                "purpose": "proposal_preparation",
                 "proposal_slot": 12,
-                "trigger": "ahead_of_slot",
+                "vote_slots": [10],
                 "sequence": seq,
-                "plan_total_calls": 1,
-                "parent_root": "0x3333333333333333333333333333333333333333333333333333333333333333",
             }),
             Some(p_duty),
         )
@@ -223,25 +224,58 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         call.starting();
         call.backend_finished();
         call.returned(190_000);
-        plan.set_claims(json!({ "unique_pairs": 16, "signers": 16 }));
-        plan.take_completion()
-            .unwrap()
-            .ready("proposal_selected")
-            .unwrap()
+        plan.set_claims(json!({
+            "input_sum": 16,
+            "input_unique": 16,
+            "baseline_unique": 0,
+            "output_unique": 16,
+            "added_unique": 16,
+        }));
+        plan.take_completion().unwrap().ready("proposal").unwrap()
     };
     duty::details(
         &p_key,
         json!({
             "selection_time": recorder.point(),
+            "parent_root": format!("0x{}", "33".repeat(32)),
             "selected_operations": [merge_op],
             "reused_messages": [duty::message(proof_bytes).unwrap()],
+            "attestation_records": 1,
+            "claims_by_slot": [{ "slot": 10, "claims": 16 }],
         }),
     );
     let prop_req = recorder.point();
     let prop_ret = recorder.point();
     duty::proposal_published(12, &prop_req, &prop_ret, true);
 
-    // 5. Wait slightly past 1s so at least one 1s `pq.aggregate_traffic` window closes.
+    // 5. A committee duty abandoned at its cutoff, and one closed without a
+    //    publication for another reason.
+    let late_key = duty::committee_key(11, 3, 1);
+    let no_inputs_key = duty::committee_key(11, 4, 1);
+    for (key, committee_index) in [(&late_key, 3), (&no_inputs_key, 4)] {
+        duty::schedule(
+            key.clone(),
+            json!({
+                "kind": "committee",
+                "slot": 11,
+                "collection_unix_ns": "1799988137400000000",
+                "scheduled_publish_unix_ns": "1799988139800000000",
+                "aggregator_position": 1,
+                "committee_index": committee_index,
+                "committee_members": 8,
+                "committees_per_slot": 16,
+            }),
+            Some(43 + committee_index),
+        )
+        .expect("committee duty scheduled");
+    }
+    duty::missed_deadline(&late_key, 1_799_988_139_800_000_000);
+    duty::complete(&no_inputs_key, "no_inputs", "no_inputs");
+    // A closed duty is not closed again, as an abandonment or otherwise.
+    duty::missed_deadline(&no_inputs_key, 1_799_988_139_800_000_000);
+    duty::missed_deadline(&c_key, 1_799_988_127_200_000_000);
+
+    // 6. Wait slightly past 1s so at least one 1s `pq.aggregate_traffic` window closes.
     tokio::time::sleep(Duration::from_millis(1_050)).await;
     traffic_collector.shutdown();
     pq_events::shutdown(Duration::from_secs(2)).await;
@@ -253,9 +287,46 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
 
     // Verify monotonic contiguous event_seq starting at 0 with zero drops.
     for (idx, rec) in recs.iter().enumerate() {
-        assert_eq!(rec.schema_version, "eth.telemetry/0.3");
+        assert_eq!(rec.schema_version, "eth.telemetry/0.4");
         assert_eq!(rec.event_seq, idx as u64);
     }
+    if let Ok(path) = std::env::var("PQ_EVENTS_DUMP") {
+        std::fs::write(path, serde_json::to_string_pretty(&recs).unwrap()).unwrap();
+    }
+
+    // Wire 0.4's duty fields: every schedule names its nominal publication
+    // target, and a cutoff is on abandoned duties and no others.
+    let scheduled: Vec<_> = named(&recs, "pq.duty_scheduled");
+    assert_eq!(scheduled.len(), 4);
+    for data in &scheduled {
+        assert!(data["scheduled_publish_unix_ns"].is_string());
+        for removed in ["broadcast_unix_ns", "proposal_unix_ns"] {
+            assert!(data.get(removed).is_none(), "0.3's {removed} on a schedule");
+        }
+    }
+    let completed: Vec<_> = named(&recs, "pq.duty_completed");
+    let outcomes: Vec<_> = completed
+        .iter()
+        .map(|data| data["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        outcomes,
+        ["published", "published", "missed_deadline", "no_inputs"]
+    );
+    for data in &completed {
+        assert!(
+            data.get("late").is_none(),
+            "0.3's late flag on a completion"
+        );
+        if data["outcome"] == "missed_deadline" {
+            assert_eq!(data["deadline_unix_ns"], "1799988139800000000");
+            assert_eq!(data["reason"], "deadline");
+            assert!(data.get("published_at").is_none() && data.get("publication").is_none());
+        } else {
+            assert!(data.get("deadline_unix_ns").is_none());
+        }
+    }
+
     let snap = recorder.snapshot();
     assert_eq!(snap.export_errors, 0);
     for (family, counts) in &snap.families {
@@ -293,4 +364,13 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
             "Prometheus scrape missing {metric_name}"
         );
     }
+}
+
+/// The payloads of the records named `event_name`, in emission order.
+fn named<'a>(records: &'a [Record], event_name: &str) -> Vec<&'a serde_json::Value> {
+    records
+        .iter()
+        .filter(|record| record.event_name == event_name)
+        .map(|record| &record.data)
+        .collect()
 }

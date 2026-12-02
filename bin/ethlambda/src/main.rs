@@ -830,7 +830,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                         },
                     )
                     .map_err(|e| eyre::eyre!(e))?;
-                    info!("Exporting eth.telemetry/0.3 PQ measurement events over OTLP Logs");
+                    info!("Exporting eth.telemetry/0.4 PQ measurement events over OTLP Logs");
                 }
             }
 

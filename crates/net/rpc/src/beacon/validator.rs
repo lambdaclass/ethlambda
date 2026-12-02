@@ -447,7 +447,7 @@ async fn post_prepare_beacon_proposer(
                     serde_json::json!({
                         "kind": "proposal",
                         "slot": slot,
-                        "proposal_unix_ns": proposal_ns.to_string(),
+                        "scheduled_publish_unix_ns": proposal_ns.to_string(),
                     }),
                     Some(proposer),
                 );

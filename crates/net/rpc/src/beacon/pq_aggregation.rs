@@ -128,7 +128,7 @@ pub(crate) fn schedule_committee_duty(
             "kind": "committee",
             "slot": slot,
             "collection_unix_ns": collection_ns.to_string(),
-            "broadcast_unix_ns": broadcast_ns.to_string(),
+            "scheduled_publish_unix_ns": broadcast_ns.to_string(),
             "aggregator_position": position,
             "committee_index": committee_index,
             "committee_members": committee.len(),
@@ -145,6 +145,8 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
         return;
     }
     let deadline_ms = slot_start_ms(config, slot) + get_pq_aggregate_due_ms(position, config);
+    // The same cutoff for telemetry: a duty abandoned below was abandoned at it.
+    let deadline_ns = deadline_ms.saturating_mul(1_000_000);
     let Some(budget) = deadline_ms.checked_sub(now_ms()).filter(|&left| left > 0) else {
         warn!(%slot, position, "No time left to prove this seat's PQ aggregates");
         if ethlambda_telemetry::pq_events::is_enabled()
@@ -156,12 +158,7 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                 );
                 let key =
                     ethlambda_telemetry::pq_events::duty::committee_key(slot, committee, position);
-                ethlambda_telemetry::pq_events::duty::complete(
-                    &key,
-                    "missed_deadline",
-                    "deadline",
-                    true,
-                );
+                ethlambda_telemetry::pq_events::duty::missed_deadline(&key, deadline_ns);
             }
         }
         return;
@@ -223,12 +220,7 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                         &key,
                         serde_json::json!({ "available_signers": 0, "selected_signers": 0 }),
                     );
-                    ethlambda_telemetry::pq_events::duty::complete(
-                        &key,
-                        "no_inputs",
-                        "no_inputs",
-                        false,
-                    );
+                    ethlambda_telemetry::pq_events::duty::complete(&key, "no_inputs", "no_inputs");
                 }
             }
         }
@@ -252,7 +244,6 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                         &key,
                         "suppressed",
                         "already_covered",
-                        false,
                     );
                 }
             } else {
@@ -278,24 +269,14 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
             );
             if Instant::now() >= deadline {
                 warn!(%slot, position, "The PQ aggregate deadline passed with committees left to prove");
-                ethlambda_telemetry::pq_events::duty::complete(
-                    &duty_key,
-                    "missed_deadline",
-                    "deadline",
-                    true,
-                );
+                ethlambda_telemetry::pq_events::duty::missed_deadline(&duty_key, deadline_ns);
                 for rem in group_iter {
                     let rem_key = ethlambda_telemetry::pq_events::duty::committee_key(
                         slot,
                         rem.committee_index,
                         position,
                     );
-                    ethlambda_telemetry::pq_events::duty::complete(
-                        &rem_key,
-                        "missed_deadline",
-                        "deadline",
-                        true,
-                    );
+                    ethlambda_telemetry::pq_events::duty::missed_deadline(&rem_key, deadline_ns);
                 }
                 break;
             }
@@ -337,12 +318,7 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                     if let Some(plan) = plan {
                         plan.discard("discarded_late", "deadline");
                     }
-                    ethlambda_telemetry::pq_events::duty::complete(
-                        &duty_key,
-                        "missed_deadline",
-                        "deadline",
-                        true,
-                    );
+                    ethlambda_telemetry::pq_events::duty::missed_deadline(&duty_key, deadline_ns);
                     warn!(
                         %slot,
                         committee,
@@ -358,11 +334,9 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                             rem.committee_index,
                             position,
                         );
-                        ethlambda_telemetry::pq_events::duty::complete(
+                        ethlambda_telemetry::pq_events::duty::missed_deadline(
                             &rem_key,
-                            "missed_deadline",
-                            "deadline",
-                            true,
+                            deadline_ns,
                         );
                     }
                     break;
@@ -373,7 +347,6 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                         &duty_key,
                         "failed",
                         "backend_error",
-                        false,
                     );
                     debug!(
                         %slot,

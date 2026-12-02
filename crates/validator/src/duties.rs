@@ -175,7 +175,7 @@ impl<B: BeaconNodeApi> DutiesService<B> {
                                 "kind": "committee",
                                 "slot": duty.slot,
                                 "collection_unix_ns": sys_ns(clock.pq_aggregation_cutoff_time(duty.slot, pos)),
-                                "broadcast_unix_ns": sys_ns(clock.pq_aggregation_time(duty.slot, pos)),
+                                "scheduled_publish_unix_ns": sys_ns(clock.pq_aggregation_time(duty.slot, pos)),
                                 "aggregator_position": pos,
                                 "committee_index": duty.committee_index,
                                 "committee_members": duty.committee_length,
@@ -195,7 +195,7 @@ impl<B: BeaconNodeApi> DutiesService<B> {
                         serde_json::json!({
                             "kind": "proposal",
                             "slot": duty.slot,
-                            "proposal_unix_ns": sys_ns(clock.start_of(duty.slot)),
+                            "scheduled_publish_unix_ns": sys_ns(clock.start_of(duty.slot)),
                         }),
                         Some(duty.validator_index),
                     );

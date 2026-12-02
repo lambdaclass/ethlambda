@@ -1,5 +1,5 @@
 //! OTLP Logs v1 protobuf codec, HTTP/protobuf + gRPC HTTP/2 exporters, and
-//! bounded async batch worker (`eth.telemetry/0.3`).
+//! bounded async batch worker (`eth.telemetry/0.4`).
 //!
 //! Built directly on `prost` + `reqwest` + `hyper`/`hyper-rustls` so that:
 //! 1. No `opentelemetry-sdk` or `tonic` crate graph is added to `Cargo.lock`.
@@ -180,7 +180,7 @@ pub struct KeyValueList {
 }
 
 // ---------------------------------------------------------------------------
-// Canonical Record <-> OTLP Mapping (`eth.telemetry/0.3`)
+// Canonical Record <-> OTLP Mapping (`eth.telemetry/0.4`)
 // ---------------------------------------------------------------------------
 
 fn string_kv(key: impl Into<String>, value: impl Into<String>) -> KeyValue {

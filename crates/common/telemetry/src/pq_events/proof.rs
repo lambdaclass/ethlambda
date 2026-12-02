@@ -1,5 +1,5 @@
 //! Per-native-call STARK proving lifecycle (`pq.operation_admitted` and
-//! `pq.operation_completed`, `eth.telemetry/0.3`).
+//! `pq.operation_completed`, `eth.telemetry/0.4`).
 //!
 //! `Plan` is entered on the synchronous worker thread executing a committee or
 //! merge proving plan; `Call` wraps each individual `leanvm_prover::aggregate`

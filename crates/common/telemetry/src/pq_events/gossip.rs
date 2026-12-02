@@ -1,5 +1,5 @@
 //! Bounded non-blocking correlation for PQ aggregate gossip receipt, validation,
-//! proposal-pool insertion, and publication (`eth.telemetry/0.3`).
+//! proposal-pool insertion, and publication (`eth.telemetry/0.4`).
 
 use std::{
     collections::{HashMap, VecDeque},

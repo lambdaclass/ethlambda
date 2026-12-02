@@ -189,7 +189,6 @@ impl<B: BeaconNodeApi> AggregationService<B> {
                                 &key,
                                 "no_inputs",
                                 "no_inputs",
-                                false,
                             );
                         }
                     }
@@ -210,9 +209,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
                             d.committee_index,
                             d.aggregator_position.unwrap_or(0),
                         );
-                        ethlambda_telemetry::pq_events::duty::complete(
-                            &key, "failed", "other", false,
-                        );
+                        ethlambda_telemetry::pq_events::duty::complete(&key, "failed", "other");
                     }
                     warn!(
                         %slot,
@@ -237,7 +234,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
                         duty.committee_index,
                         duty.aggregator_position.unwrap_or(0),
                     );
-                    ethlambda_telemetry::pq_events::duty::complete(&key, "failed", "other", false);
+                    ethlambda_telemetry::pq_events::duty::complete(&key, "failed", "other");
                     warn!(%slot, validator = duty.validator_index, %err, "Duty carried an unreadable pubkey");
                     continue;
                 }
@@ -271,7 +268,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
                     signed_keys.push(key);
                 }
                 Err(err) => {
-                    ethlambda_telemetry::pq_events::duty::complete(&key, "failed", "other", false);
+                    ethlambda_telemetry::pq_events::duty::complete(&key, "failed", "other");
                     let validator = message.aggregator_index;
                     warn!(%slot, validator, %err, "Failed to sign a PQ aggregate");
                 }

@@ -239,7 +239,7 @@ async fn produce(
             serde_json::json!({
                 "kind": "proposal",
                 "slot": slot,
-                "proposal_unix_ns": proposal_ns.to_string(),
+                "scheduled_publish_unix_ns": proposal_ns.to_string(),
             }),
             Some(proposer),
         );

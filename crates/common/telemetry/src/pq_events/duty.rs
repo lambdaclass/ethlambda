@@ -1,5 +1,5 @@
 //! Bounded duty and produced-proof correlation (`pq.duty_scheduled` and
-//! `pq.duty_completed`, `eth.telemetry/0.3`).
+//! `pq.duty_completed`, `eth.telemetry/0.4`).
 
 use std::{
     collections::BTreeMap,
@@ -75,7 +75,7 @@ pub fn schedule(key: String, schedule: Value, validator: Option<u64>) -> Option<
 
     let (reference, revision) = if let Some(old) = registry.duties.get_mut(&key) {
         if !old.terminal && !old.submitted {
-            close(old, &point, "superseded", "reorg", false);
+            close(old, &point, "superseded", "reorg", None);
         }
         (old.reference.clone(), old.revision.saturating_add(1))
     } else {
@@ -148,14 +148,36 @@ pub fn details(key: &str, extra: Value) {
     }
 }
 
-pub fn complete(key: &str, outcome: &'static str, reason: &'static str, late: bool) {
+/// Close a duty that ended without a publication, for any reason but its
+/// cutoff: an abandoned duty goes through [`missed_deadline`], which records
+/// the cutoff.
+pub fn complete(key: &str, outcome: &'static str, reason: &'static str) {
+    debug_assert_ne!(outcome, "missed_deadline", "use missed_deadline()");
+    finish(key, outcome, reason, None);
+}
+
+/// Close a duty the client gave up on because its cutoff was reached
+/// (`outcome=missed_deadline`, `reason=deadline`).
+///
+/// `deadline_unix_ns` is the cutoff the abandoning code path ran against, in
+/// UTC nanoseconds, taken from the same reading that path scheduled itself
+/// from. It is not the duty's nominal publication target, though the two may
+/// be equal.
+///
+/// Nothing is recorded for a duty already handed to the publisher: its
+/// publication may have happened, and an abandonment must not be made up.
+pub fn missed_deadline(key: &str, deadline_unix_ns: u64) {
+    finish(key, "missed_deadline", "deadline", Some(deadline_unix_ns));
+}
+
+fn finish(key: &str, outcome: &str, reason: &str, deadline_unix_ns: Option<u64>) {
     let Some(recorder) = global() else { return };
     if let Some(mut registry) = lock()
         && let Some(duty) = registry.duties.get_mut(key)
         && !duty.terminal
         && !duty.submitted
     {
-        close(duty, &recorder.point(), outcome, reason, late);
+        close(duty, &recorder.point(), outcome, reason, deadline_unix_ns);
     }
 }
 
@@ -171,11 +193,17 @@ pub fn committee_suppressed(slot: u64, committee_index: u64, validator: u64) {
                 && d.validator == Some(validator)
         })
     {
-        close(duty, &point, "suppressed", "already_covered", false);
+        close(duty, &point, "suppressed", "already_covered", None);
     }
 }
 
-fn close(duty: &mut Duty, point: &Point, outcome: &str, reason: &str, late: bool) {
+fn close(
+    duty: &mut Duty,
+    point: &Point,
+    outcome: &str,
+    reason: &str,
+    deadline_unix_ns: Option<u64>,
+) {
     let Some(recorder) = global() else { return };
     let kind = duty.schedule["kind"].as_str().unwrap_or("proposal");
     let mut data = json!({
@@ -186,7 +214,6 @@ fn close(duty: &mut Duty, point: &Point, outcome: &str, reason: &str, late: bool
         "terminal": point,
         "outcome": outcome,
         "reason": reason,
-        "late": late,
     });
     if kind == "committee" {
         data["collection_closed"] = json!({ "missing": "not_reached" });
@@ -197,6 +224,10 @@ fn close(duty: &mut Duty, point: &Point, outcome: &str, reason: &str, late: bool
     }
     if let (Some(target), Some(extra)) = (data.as_object_mut(), duty.details.as_object()) {
         target.extend(extra.clone());
+    }
+    // Wire 0.4: the cutoff is on abandoned duties and no others.
+    if let Some(deadline) = deadline_unix_ns {
+        data["deadline_unix_ns"] = json!(deadline.to_string());
     }
     recorder.emit("pq.duty_completed", point, Mode::Production, data);
     duty.terminal = true;
@@ -288,21 +319,7 @@ pub fn published(
     {
         duty.details["publication"] = json!(publication);
         duty.details["published_at"] = json!(requested);
-        let deadline = if aggregator_index.is_some() {
-            "broadcast_unix_ns"
-        } else {
-            "proposal_unix_ns"
-        };
-        let late = duty.schedule[deadline]
-            .as_str()
-            .and_then(|v| v.parse::<u128>().ok())
-            .is_some_and(|cutoff| {
-                requested
-                    .unix_ns
-                    .parse::<u128>()
-                    .is_ok_and(|now| now > cutoff)
-            });
-        close(duty, returned, "published", "none", late);
+        close(duty, returned, "published", "none", None);
     }
 }
 
@@ -315,16 +332,7 @@ pub fn proposal_published(slot: u64, requested: &Point, returned: &Point, accept
         && !duty.terminal
     {
         duty.details["published_at"] = json!(requested);
-        let late = duty.schedule["proposal_unix_ns"]
-            .as_str()
-            .and_then(|v| v.parse::<u128>().ok())
-            .is_some_and(|cutoff| {
-                requested
-                    .unix_ns
-                    .parse::<u128>()
-                    .is_ok_and(|now| now > cutoff)
-            });
-        close(duty, returned, "published", "none", late);
+        close(duty, returned, "published", "none", None);
     }
 }
 
