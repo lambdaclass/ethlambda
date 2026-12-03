@@ -935,6 +935,11 @@ pub struct RecordFile {
     whole: tokio::sync::Mutex<Option<Arc<Vec<u8>>>>,
 }
 
+/// Default HTTP request timeout for [`RecordFile::fetch`], sized so a server
+/// that ignores `Range` and sends the whole file (~64 MiB of VRF records for
+/// 65,536 validators) can finish transferring it over a slower link.
+pub const WHOLE_FILE_TIMEOUT: Duration = Duration::from_secs(120);
+
 impl RecordFile {
     pub fn new(client: reqwest::Client, source: String, record_size: usize) -> Self {
         Self {
@@ -958,6 +963,16 @@ impl RecordFile {
 
     /// Record `index`. `None` when the file does not reach it.
     pub async fn fetch(&self, index: u64) -> Result<Option<Vec<u8>>, String> {
+        self.fetch_with_timeout(index, WHOLE_FILE_TIMEOUT).await
+    }
+
+    /// Record `index`, waiting at most `timeout` for a remote HTTP response.
+    /// `None` when the file does not reach it.
+    pub async fn fetch_with_timeout(
+        &self,
+        index: u64,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Vec<u8>>, String> {
         if let Some(whole) = self.whole.lock().await.clone() {
             return Ok(self.slice(&whole, index));
         }
@@ -982,7 +997,7 @@ impl RecordFile {
                 reqwest::header::RANGE,
                 format!("bytes={first}-{}", first + size - 1),
             )
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(timeout)
             .send()
             .await
             .map_err(|err| err.to_string())?;
