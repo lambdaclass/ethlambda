@@ -197,7 +197,7 @@ pub struct ValidatorConfig {
     pub pq_seeds_file: Option<PathBuf>,
 
     /// Optional comma-separated telemetry event families (`--telemetry-events`,
-    /// `pq` in `eth.telemetry/0.4`).
+    /// `pq` in `eth.telemetry/0.5`).
     pub telemetry_events: Option<String>,
 
     /// Client git commit reported in `pq.context`.
