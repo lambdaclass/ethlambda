@@ -6,6 +6,8 @@
 //! `bin/ethlambda/src/checkpoint_sync.rs` fetches exactly that path, as SSZ,
 //! from whichever Beacon API server `--checkpoint-sync-url` names.
 
+use std::collections::HashSet;
+
 use axum::{
     Router,
     body::Bytes,
@@ -391,15 +393,20 @@ async fn post_validators(
 /// in registry order. An id naming no validator is omitted rather than failing
 /// the request, as the Beacon API specifies.
 fn validators_response(store: &Store, state_id: &str, request: ValidatorsRequest) -> Response {
-    let ids = match request
-        .ids
-        .iter()
-        .map(|id| ValidatorId::parse(id))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(ids) => ids,
-        Err(err) => return err.into_response(),
-    };
+    let filter_ids = !request.ids.is_empty();
+    let mut wanted_indices = HashSet::new();
+    let mut wanted_pubkeys = HashSet::new();
+    for raw in &request.ids {
+        match ValidatorId::parse(raw) {
+            Ok(ValidatorId::Index(index)) => {
+                wanted_indices.insert(index);
+            }
+            Ok(ValidatorId::Pubkey(pubkey)) => {
+                wanted_pubkeys.insert(pubkey);
+            }
+            Err(err) => return err.into_response(),
+        }
+    }
     let (root, state) = match load(store, state_id) {
         Ok(found) => found,
         Err(err) => return err.into_response(),
@@ -407,11 +414,7 @@ fn validators_response(store: &Store, state_id: &str, request: ValidatorsRequest
 
     let epoch = compute_epoch_at_slot(state.slot());
     let selected = |index: ValidatorIndex, validator: &Validator| {
-        ids.is_empty()
-            || ids.iter().any(|id| match id {
-                ValidatorId::Index(wanted) => *wanted == index,
-                ValidatorId::Pubkey(wanted) => *wanted == validator.pubkey,
-            })
+        !filter_ids || wanted_indices.contains(&index) || wanted_pubkeys.contains(&validator.pubkey)
     };
     let entries: Vec<ValidatorEntry> = RegistryEntry::iter(&state)
         .zip(state.iter_balances())
@@ -898,6 +901,36 @@ mod tests {
                 assert_eq!(json["data"].as_array().unwrap().len(), 1);
                 assert_eq!(json["data"][0]["index"], "5");
             }
+        }
+
+        #[tokio::test]
+        async fn post_deduplicates_mixed_id_forms_and_keeps_registry_order() {
+            let (store, _root) = beacon_store_at(pq_state());
+            let body = serde_json::json!({
+                "ids": [
+                    format!("0x{}", hex::encode(key(6).to_request_key().0)),
+                    hex32(2),
+                    "6",
+                    hex32(6),
+                    "1",
+                    format!("0x{}", "ff".repeat(32)),
+                    format!("0x{}", "00".repeat(48)),
+                ]
+            });
+            let request = Request::post("/eth/v1/beacon/states/head/validators")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = routes().with_state(store).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let json = body_json(response).await;
+            let indices: Vec<&str> = json["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["index"].as_str().unwrap())
+                .collect();
+            assert_eq!(indices, ["1", "2", "6"]);
         }
 
         #[tokio::test]
