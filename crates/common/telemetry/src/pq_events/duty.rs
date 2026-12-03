@@ -1,5 +1,5 @@
 //! Bounded duty and produced-proof correlation (`pq.duty_scheduled` and
-//! `pq.duty_completed`, `eth.telemetry/0.4`).
+//! `pq.duty_completed`, `eth.telemetry/0.5`).
 
 use std::{
     collections::BTreeMap,

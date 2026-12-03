@@ -319,7 +319,7 @@ fn map_pq_outcome(outcome: Outcome) -> (&'static str, &'static str) {
         Outcome::Ignore(IgnoreReason::Overloaded) => ("dropped", "queue_full"),
         Outcome::Ignore(IgnoreReason::Internal) => ("error", "other"),
         Outcome::Ignore(IgnoreReason::OutsideEpochWindow | IgnoreReason::Finalized) => {
-            ("expired", "deadline")
+            ("ignored", "deadline")
         }
         Outcome::Ignore(_) => ("ignored", "early_gate"),
     }

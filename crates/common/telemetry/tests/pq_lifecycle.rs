@@ -1,4 +1,4 @@
-//! End-to-end lifecycle test for `eth.telemetry/0.4` PQ events and Prometheus
+//! End-to-end lifecycle test for `eth.telemetry/0.5` PQ events and Prometheus
 //! exporter-health metrics (`EXPORTER_HEALTH.md`).
 //!
 //! The context is the one a beacon node announces (`pq_events::context_data`)
@@ -28,19 +28,25 @@ use ethlambda_telemetry::pq_events::{
 use prost::Message as _;
 use serde_json::json;
 
+#[derive(Clone, Default)]
+struct CollectorState {
+    collected: Arc<Mutex<Vec<Record>>>,
+    wire_batches: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
 #[tokio::test]
 async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_health_metrics() {
-    let collected: Arc<Mutex<Vec<Record>>> = Arc::new(Mutex::new(Vec::new()));
-    let collected_clone = collected.clone();
+    let state = CollectorState::default();
 
     let app = Router::new()
         .route(
             "/v1/logs",
             post(
-                |State(sink): State<Arc<Mutex<Vec<Record>>>>, body: Bytes| async move {
+                |State(sink): State<CollectorState>, body: Bytes| async move {
+                    sink.wire_batches.lock().unwrap().push(body.to_vec());
                     let req = otlp::ExportLogsServiceRequest::decode(body.as_ref()).unwrap();
                     let recs = otlp::decode_records_request(&req).unwrap();
-                    sink.lock().unwrap().extend(recs);
+                    sink.collected.lock().unwrap().extend(recs);
                     let resp = otlp::ExportLogsServiceResponse::default().encode_to_vec();
                     let mut headers = HeaderMap::new();
                     headers.insert(CONTENT_TYPE, "application/x-protobuf".parse().unwrap());
@@ -48,7 +54,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
                 },
             ),
         )
-        .with_state(collected_clone);
+        .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -163,6 +169,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         proof_bytes.len(),
     );
     gossip::annotate(gossip_id, meta.clone());
+    gossip::queued(gossip_id);
     {
         let _scope = gossip::started(gossip_id);
         gossip::committee_members(8, None);
@@ -175,7 +182,46 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         json!({ "topic": topic, "gossip_id": gossip_id }),
     );
 
-    // 3. Publish our local committee aggregate and complete the committee duty.
+    // 2b. Exercise 0.5 decode, precheck, queue-drop, validation-reject, and
+    //     already-covered pool outcomes on distinct gossip messages.
+    let bad_decode_id = "0x1111111111111111111111111111111111111111";
+    gossip::received(topic, bad_decode_id, Some(42), Some(40));
+    gossip::decode_failed(bad_decode_id);
+
+    let precheck_id = "0x2222222222222222222222222222222222222222";
+    gossip::received(topic, precheck_id, Some(180_512), Some(179_900));
+    gossip::annotate(precheck_id, meta.clone());
+    gossip::precheck_finished(precheck_id, "ignored", "duplicate");
+
+    let dropped_id = "0x3333333333333333333333333333333333333333";
+    gossip::received(topic, dropped_id, Some(180_512), Some(179_900));
+    gossip::annotate(dropped_id, meta.clone());
+    gossip::queue_dropped(dropped_id);
+
+    let rejected_id = "0x4444444444444444444444444444444444444444";
+    gossip::received(topic, rejected_id, Some(180_512), Some(179_900));
+    gossip::annotate(rejected_id, meta.clone());
+    gossip::queued(rejected_id);
+    {
+        let _scope = gossip::started(rejected_id);
+        gossip::committee_members(8, None);
+        gossip::finished(rejected_id);
+    }
+    gossip::validation_failed(rejected_id, "rejected", "invalid");
+
+    let covered_id = "0x5555555555555555555555555555555555555555";
+    gossip::received(topic, covered_id, Some(180_512), Some(179_900));
+    gossip::annotate(covered_id, meta.clone());
+    gossip::queued(covered_id);
+    {
+        let _scope = gossip::started(covered_id);
+        gossip::committee_members(8, None);
+        gossip::finished(covered_id);
+    }
+    gossip::pool_result(covered_id, "covered");
+
+    // 3. Publish our local committee aggregate and complete the committee duty,
+    //    plus exercise duplicate-suppressed and failed publication shapes.
     let req_pt = recorder.point();
     let ret_pt = recorder.point();
     let pub_extra = duty::publication_metadata(10, Some(42), proof_bytes);
@@ -184,13 +230,34 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         Some("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
         &req_pt,
         &ret_pt,
-        true,
+        "accepted",
         "none",
-        meta,
+        meta.clone(),
         pub_extra,
     )
     .expect("publication reference");
     duty::published(10, Some(42), &pub_ref, &req_pt, &ret_pt, true);
+
+    let _ = gossip::published(
+        topic,
+        Some("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        &req_pt,
+        &ret_pt,
+        "duplicate_suppressed",
+        "duplicate",
+        meta.clone(),
+        json!({}),
+    );
+    let _ = gossip::published(
+        topic,
+        None,
+        &req_pt,
+        &ret_pt,
+        "failed",
+        "no_peers",
+        meta,
+        json!({}),
+    );
 
     // 4. Schedule a proposal duty, run a block-merge proving plan, and publish.
     let p_key = duty::proposal_key(12);
@@ -280,18 +347,28 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     traffic_collector.shutdown();
     pq_events::shutdown(Duration::from_secs(2)).await;
 
-    let mut recs = collected.lock().unwrap().clone();
+    let mut recs = state.collected.lock().unwrap().clone();
     assert!(!recs.is_empty());
     assert_eq!(recs[0].event_name, "pq.context");
     recs.sort_by_key(|r| r.event_seq);
 
     // Verify monotonic contiguous event_seq starting at 0 with zero drops.
     for (idx, rec) in recs.iter().enumerate() {
-        assert_eq!(rec.schema_version, "eth.telemetry/0.4");
+        assert_eq!(rec.schema_version, "eth.telemetry/0.5");
         assert_eq!(rec.event_seq, idx as u64);
     }
     if let Ok(path) = std::env::var("PQ_EVENTS_DUMP") {
         std::fs::write(path, serde_json::to_string_pretty(&recs).unwrap()).unwrap();
+    }
+    if let Ok(path) = std::env::var("PQ_EVENTS_WIRE_DUMP") {
+        let hex_batches: Vec<String> = state
+            .wire_batches
+            .lock()
+            .unwrap()
+            .iter()
+            .map(hex::encode)
+            .collect();
+        std::fs::write(path, serde_json::to_string_pretty(&hex_batches).unwrap()).unwrap();
     }
 
     // Wire 0.4's duty fields: every schedule names its nominal publication
@@ -340,7 +417,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         "pq.operation_completed",
         "pq.aggregate_received",
         "pq.aggregate_processed",
-        "pq.aggregate_published",
+        "pq.aggregate_publication",
         "pq.duty_completed",
         "pq.aggregate_traffic",
     ] {

@@ -627,22 +627,32 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                         metadata,
                         extra,
                     } => {
-                        let (accepted, reason, id_opt) = match &res {
-                            Ok(id) => (true, "none", Some(format!("0x{}", hex::encode(&id.0)))),
+                        let (accepted, outcome, reason, id_opt) = match &res {
+                            Ok(id) => (
+                                true,
+                                "accepted",
+                                "none",
+                                Some(format!("0x{}", hex::encode(&id.0))),
+                            ),
                             Err(PublishError::Duplicate) => {
-                                (false, "duplicate_suppressed", computed_id)
+                                (false, "duplicate_suppressed", "duplicate", computed_id)
                             }
                             Err(PublishError::NoPeersSubscribedToTopic) => {
-                                (false, "no_inputs", computed_id)
+                                (false, "failed", "no_peers", computed_id)
                             }
-                            Err(_) => (false, "other", None),
+                            Err(
+                                PublishError::MessageTooLarge
+                                | PublishError::SigningError(_)
+                                | PublishError::TransformFailed(_),
+                            ) => (false, "failed", "encode_error", None),
+                            Err(_) => (false, "failed", "other", None),
                         };
                         if let Some(pub_ref) = ethlambda_telemetry::pq_events::gossip::published(
                             &topic_str,
                             id_opt.as_deref(),
                             &requested,
                             &returned,
-                            accepted,
+                            outcome,
                             reason,
                             metadata,
                             extra,

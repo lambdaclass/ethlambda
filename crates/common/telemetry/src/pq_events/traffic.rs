@@ -1,5 +1,5 @@
 //! Fixed-size 1-second traffic windows of ten 100 ms buckets (`pq.aggregate_traffic`,
-//! `eth.telemetry/0.4`).
+//! `eth.telemetry/0.5`).
 //!
 //! Nominal window boundaries derive from a single paired `(unix_ns, mono_ns)`
 //! anchor captured when the collector starts so wall-clock steps never shift
