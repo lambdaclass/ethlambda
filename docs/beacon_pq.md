@@ -54,7 +54,7 @@ changes.
 | Layer | Where | Status |
 | --- | --- | --- |
 | leanXMSS sign/verify | `ethlambda_crypto::lean_xmss` | KAT-pinned against consensus-specs and leanVM |
-| Attestation proofs | `ethlambda_crypto::stark` | the specification's reference concatenation by default; leanVM proofs made in process (bindings v0.19.0) on a network that schedules PQ (see [Proofs](#proofs)) |
+| Attestation proofs | `ethlambda_crypto::stark` | the specification's reference concatenation by default; leanVM proofs made in process (bindings v0.19.2) on a network that schedules PQ (see [Proofs](#proofs)) |
 | Containers | `ethlambda_types::beacon::containers::{eip8483, pq}` | SSZ round trips, gaps per the spec; the maximal aggregate, attester slashing and bid encode to `pq.yaml`'s size bounds |
 | Fork upgrades | `upgrade::{upgrade_to_eip8483, upgrade_to_pq}` | unit-tested |
 | Block processing | `stf::{eip8483, pq}` | unit-tested with real XMSS keys |
@@ -150,9 +150,11 @@ proofs through one of two backends, chosen once per process:
   about 436 signatures per block. The specification's fixtures use it, and so
   does any process that never installs leanVM.
 - **leanVM** (`stark::install_leanvm`, `stark::leanvm`): real leanVM proofs,
-  made and checked in this process by `lean_vm` at `351f7ae4` (bindings
-  v0.19.0, `leanvm::LEANVM_REV`), the one release pq-devnet-1 runs for its
-  signer, prover and verifier. A statement list maps to leanVM claims as
+  made and checked in this process by `lean_vm` at `17cb5cc6` (bindings
+  v0.19.2, `leanvm::LEANVM_REV`), the release pq-devnet-2 runs for its
+  signer, prover and verifier. It proves the same guest as pq-devnet-1's
+  v0.19.0 (`PROTOCOL_VERSION` 1 in both), so each verifies the other's
+  proofs and signatures. A statement list maps to leanVM claims as
   Lighthouse maps it: the sorted, deduplicated `(public key, message)` pairs,
   the empty proof for no claims, and merges folded sixteen children
   (`MAX_RECURSIONS`) at a time. The node installs it itself, as soon as
@@ -196,8 +198,9 @@ restarted; while it restarted, gossip aggregates were IGNOREd
 (`prover_unreachable`). v0.17.0 removed the sidecar and its client API, so
 the image builds none, nothing can be unreachable, and `ethlambda-pq` is a
 shim that execs `ethlambda` (`LEANVM_THREADS` becomes `--pq-prover-threads`)
-for launchers that still call it. A proof from another leanVM revision does
-not verify, and nothing on the wire says why: the root `leanvm-revision`
+for launchers that still call it. A proof from a leanVM revision with
+another `PROTOCOL_VERSION` does not verify (v0.19.0 through v0.19.2 share
+theirs), and nothing on the wire says why: the root `leanvm-revision`
 file names the pin, and the image records it at
 `/usr/local/share/ethlambda/leanvm-revision`.
 
