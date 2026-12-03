@@ -1940,37 +1940,18 @@ fn prepare_vrf_trees<B: BeaconNodeApi + 'static>(
                     source,
                     ethlambda_crypto::vrf::STATE_RECORD_SIZE,
                 );
-                let VrfStates {
-                    mut records,
-                    mut misses,
-                } = runtime.block_on(load_vrf_states(beacon_node.as_ref(), &states, &pending));
-                let mut first_refusal = None;
-                pending.retain(|pubkey| {
-                    let Some((index, record)) = records.remove(pubkey) else {
-                        return true;
-                    };
-                    match pq::adopt_vrf_state(pubkey, &record, &validators_dir) {
-                        Ok(()) => {
-                            loaded += 1;
-                            false
-                        }
-                        Err(err) => {
-                            let encoded = crate::beacon_node::dto::encode_hex(&pubkey.0);
-                            debug!(pubkey = %encoded, index, %err, "Refused this validator's VRF state");
-                            misses.refused += 1;
-                            first_refusal.get_or_insert(err.to_string());
-                            true
-                        }
-                    }
-                });
+                let mut found =
+                    runtime.block_on(load_vrf_states(beacon_node.as_ref(), &states, &pending));
+                let first_refusal =
+                    adopt_vrf_records(&mut pending, &mut found, &validators_dir, &mut loaded);
                 if !pending.is_empty() {
                     warn!(
                         source = states.source(),
                         loaded,
-                        no_index = misses.no_index,
-                        no_record = misses.no_record,
-                        unreadable = misses.unreadable,
-                        refused = misses.refused,
+                        no_index = found.misses.no_index,
+                        no_record = found.misses.no_record,
+                        unreadable = found.misses.unreadable,
+                        refused = found.misses.refused,
                         first_refusal = first_refusal.as_deref().unwrap_or("-"),
                         "Some keys' VRF states were not in the state file; hashing their trees instead"
                     );
@@ -2115,7 +2096,9 @@ fn prepare_bottom_trees(clock: SlotClock, current_slot: Slot) {
 
 /// How long [`load_xmss_cache`] waits for the beacon node's registry before
 /// building every key instead: [`REGISTRY_ATTEMPTS`] tries this far apart,
-/// about two minutes. [`resolve_indices`] retries as often.
+/// about two minutes. [`resolve_indices`] retries at the same interval, with
+/// no cap while the node is unreachable or syncing and this cap once a synced
+/// node still knows none of the keys.
 ///
 /// Short, because nothing waits on the node more than this: no key signs
 /// until the cache is read, and no proposal is made until the VRF trees
@@ -2480,37 +2463,78 @@ async fn load_xmss_cache<B: BeaconNodeApi, K: Copy + Eq + std::hash::Hash + Send
 /// Each of `pubkeys`' validator index, from the beacon node. Keys the node
 /// does not know are left out.
 ///
-/// Retried every [`REGISTRY_RETRY`] until the node answers and knows at least
-/// one of the keys, with no limit, unlike [`load_xmss_cache`]'s bounded wait.
-/// Giving up there costs seconds of building per key; giving up here costs
-/// minutes of hashing per key (hours for a few hundred), and a validator
-/// client whose node does not answer has no proposal to make meanwhile. A
-/// client started before its node, or a node still loading its state, cost
-/// the PQ devnet every key's tree this way.
+/// While the node is unreachable or still syncing/optimistic, this retries
+/// every [`REGISTRY_RETRY`] with no limit, unlike [`load_xmss_cache`]'s
+/// bounded wait: giving up there costs seconds of building per key, whereas
+/// giving up here costs minutes of hashing per key (hours for a few hundred),
+/// and a validator client whose node cannot serve duties has no proposal to
+/// make meanwhile.
+///
+/// Once a healthy, synced node answers `Ok([])` [`REGISTRY_ATTEMPTS`] times in
+/// a row (~2 minutes), the keys are treated as not yet registered on-chain
+/// (for instance, keys loaded ahead of deposit inclusion), and an empty map is
+/// returned so [`prepare_vrf_trees`] can precompute their VRF trees before
+/// activation instead of waiting forever.
 async fn resolve_indices<B: BeaconNodeApi>(
     beacon_node: &B,
     pubkeys: &[BlsPubkey],
 ) -> HashMap<BlsPubkey, u64> {
+    if pubkeys.is_empty() {
+        return HashMap::new();
+    }
     let mut attempt = 0u32;
+    let mut synced_empty_attempts = 0u32;
     loop {
         attempt += 1;
         match beacon_node.validator_indices(pubkeys).await {
-            Ok(entries) if !entries.is_empty() || pubkeys.is_empty() => {
+            Ok(entries) if !entries.is_empty() => {
                 return entries
                     .into_iter()
                     .map(|entry| (entry.pubkey, entry.index))
                     .collect();
             }
-            Ok(_) => {
-                if worth_a_warning(attempt) {
-                    warn!(
-                        attempt,
-                        keys = pubkeys.len(),
-                        "The beacon node knows none of these keys yet; asking again before looking up their VRF states"
-                    );
+            Ok(_) => match beacon_node.is_optimistic_or_syncing().await {
+                Ok(false) => {
+                    synced_empty_attempts += 1;
+                    if synced_empty_attempts >= REGISTRY_ATTEMPTS {
+                        warn!(
+                            attempts = synced_empty_attempts,
+                            keys = pubkeys.len(),
+                            "Synced beacon node knows none of these keys; hashing their VRF trees instead of waiting further"
+                        );
+                        return HashMap::new();
+                    }
+                    if worth_a_warning(attempt) {
+                        warn!(
+                            attempt,
+                            keys = pubkeys.len(),
+                            "The beacon node knows none of these keys yet; asking again before looking up their VRF states"
+                        );
+                    }
                 }
-            }
+                Ok(true) => {
+                    synced_empty_attempts = 0;
+                    if worth_a_warning(attempt) {
+                        warn!(
+                            attempt,
+                            keys = pubkeys.len(),
+                            "Beacon node is still syncing or optimistic and knows none of these keys yet; retrying"
+                        );
+                    }
+                }
+                Err(err) => {
+                    synced_empty_attempts = 0;
+                    if worth_a_warning(attempt) {
+                        warn!(
+                            attempt,
+                            %err,
+                            "Could not check beacon node sync status while resolving validator indices; retrying"
+                        );
+                    }
+                }
+            },
             Err(err) => {
+                synced_empty_attempts = 0;
                 if worth_a_warning(attempt) {
                     warn!(attempt, %err, "Could not resolve validator indices for the VRF states; retrying");
                 }
@@ -2518,6 +2542,37 @@ async fn resolve_indices<B: BeaconNodeApi>(
         }
         tokio::time::sleep(REGISTRY_RETRY).await;
     }
+}
+
+/// Checks each fetched record in `found` against its key's VRF seed, storing
+/// and removing keys whose state is accepted and counting refusals in
+/// `found.misses.refused`. Returns the first refusal error, if any.
+fn adopt_vrf_records(
+    pending: &mut Vec<BlsPubkey>,
+    found: &mut VrfStates,
+    validators_dir: &std::path::Path,
+    loaded: &mut usize,
+) -> Option<String> {
+    let mut first_refusal = None;
+    pending.retain(|pubkey| {
+        let Some((index, record)) = found.records.remove(pubkey) else {
+            return true;
+        };
+        match pq::adopt_vrf_state(pubkey, &record, validators_dir) {
+            Ok(()) => {
+                *loaded += 1;
+                false
+            }
+            Err(err) => {
+                let encoded = crate::beacon_node::dto::encode_hex(&pubkey.0);
+                debug!(pubkey = %encoded, index, %err, "Refused this validator's VRF state");
+                found.misses.refused += 1;
+                first_refusal.get_or_insert_with(|| err.to_string());
+                true
+            }
+        }
+    });
+    first_refusal
 }
 
 /// Whether a startup retry's `attempt` is logged: the first and every fifth,
@@ -2984,10 +3039,11 @@ mod tests {
         assert_eq!(found.misses, VrfStateMisses::default());
     }
 
-    /// A node that answers but knows none of the keys yet is asked again
-    /// rather than taken at its word.
+    /// A synced node that answers with no known keys is asked again briefly,
+    /// then given up after `REGISTRY_ATTEMPTS` so not-yet-deposited keys still
+    /// get their VRF trees precomputed instead of waiting forever.
     #[tokio::test(start_paused = true)]
-    async fn a_node_that_knows_none_of_the_keys_is_asked_again() {
+    async fn a_node_that_knows_none_of_the_keys_is_asked_again_then_bounded() {
         let mut node = node();
         node.validators.clear();
         let node = Arc::new(node);
@@ -2997,6 +3053,68 @@ mod tests {
         tokio::time::sleep(REGISTRY_RETRY * 10).await;
         assert!(!indices.is_finished());
         assert!(node.validator_indices_call_count() > 1);
+
+        let resolved = indices.await.unwrap();
+        assert!(resolved.is_empty());
+        assert_eq!(
+            node.validator_indices_call_count(),
+            REGISTRY_ATTEMPTS as usize
+        );
+    }
+
+    /// While the beacon node reports itself as syncing, empty `validator_indices`
+    /// answers do not burn the synced fallback cap: the lookup waits past
+    /// `REGISTRY_ATTEMPTS` and resolves the key once a synced node answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_syncing_node_with_no_keys_waits_past_the_synced_cap() {
+        let mut syncing = node();
+        syncing.syncing = true;
+        syncing.validators.clear();
+
+        let mut synced = node();
+        synced.validators[0].index = 0;
+        let synced = synced
+            .failing_call("validator_indices", "down")
+            .failing_call("is_syncing", "down");
+        let fallback = Arc::new(FallbackBeaconNode::new(vec![syncing, synced]));
+        let late = REGISTRY_RETRY * (REGISTRY_ATTEMPTS * 3);
+        let ready = fallback.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(late).await;
+            ready.nodes()[1].stop_failing("is_syncing");
+            ready.nodes()[1].stop_failing("validator_indices");
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let states = states(state_file(&directory, 1));
+
+        let started = tokio::time::Instant::now();
+        let found = load_vrf_states(fallback.as_ref(), &states, &[pubkey(1)]).await;
+        assert!(started.elapsed() >= late);
+        assert!(found.records.contains_key(&pubkey(1)));
+    }
+
+    /// A record at the right index that fails `adopt_vrf_state` stays pending,
+    /// increments `misses.refused`, and captures the first refusal reason.
+    #[test]
+    fn refused_vrf_states_are_counted_with_the_first_reason() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut pending = vec![pubkey(91), pubkey(92)];
+        let mut found = VrfStates::default();
+        found.records.insert(
+            pubkey(91),
+            (0, vec![0xaa; ethlambda_crypto::vrf::STATE_RECORD_SIZE]),
+        );
+        found.records.insert(
+            pubkey(92),
+            (1, vec![0xbb; ethlambda_crypto::vrf::STATE_RECORD_SIZE]),
+        );
+        let mut loaded = 0usize;
+        let first_refusal =
+            adopt_vrf_records(&mut pending, &mut found, directory.path(), &mut loaded);
+        assert_eq!(loaded, 0);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(found.misses.refused, 2);
+        assert!(first_refusal.is_some());
     }
 
     /// A state file that cannot be read is retried a bounded number of

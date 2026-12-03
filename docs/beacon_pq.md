@@ -403,10 +403,12 @@ it:
    validator's, or of another VRF rule's, falls through to the next source.
    A proof then hashes only the leaves below the slot's highest bit, a few
    milliseconds on a young chain. The validator index comes from the beacon
-   node, which is asked until it answers and knows at least one of the keys,
-   with no limit: a client that gave up after two minutes, as it still does
-   for the leanXMSS cache, hashed every key's tree instead (hours for 500
-   keys) when it started before its node. A record that cannot be read is
+   node, which is asked with no time limit while it is unreachable or syncing
+   (a client that gave up after two minutes, as it still does for the
+   leanXMSS cache, hashed every key's tree instead when it started before its
+   node), and for up to two minutes once a synced node still knows none of
+   the keys so keys loaded ahead of deposit inclusion still precompute their
+   trees. A record that cannot be read is
    tried five times over about half a minute. One warning names how many
    keys fell through and why (`no_index`, `no_record`, `unreadable`,
    `refused`, with the first refusal's error).
