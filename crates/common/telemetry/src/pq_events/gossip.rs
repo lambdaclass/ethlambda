@@ -118,6 +118,7 @@ impl AggregateMetadata {
 struct Attempt {
     reference: Reference,
     submitted: Option<Point>,
+    admitted: Option<Point>,
     started: Option<Point>,
     finished: Option<Point>,
     proof_verify_ns: Option<u64>,
@@ -174,6 +175,7 @@ fn fresh_attempt(reference: Reference) -> Attempt {
     Attempt {
         reference,
         submitted: None,
+        admitted: None,
         started: None,
         finished: None,
         proof_verify_ns: None,
@@ -270,7 +272,9 @@ pub fn annotate(gossip_id: &str, mut metadata: AggregateMetadata) {
     drop(previous);
 }
 
-pub fn queued(gossip_id: &str) {
+/// Record presentation of `gossip_id` to the validation admission pool
+/// (`pq.aggregate_processed.submitted`), before admission is decided.
+pub fn submitted(gossip_id: &str) {
     let Some(recorder) = global() else { return };
     let at = recorder.point();
     with_state(|state| {
@@ -279,6 +283,39 @@ pub fn queued(gossip_id: &str) {
                 receipt.current = fresh_attempt(recorder.reference());
             }
             receipt.current.submitted = Some(at);
+        }
+    });
+}
+
+/// Record acceptance of `gossip_id` into the validation admission pool
+/// (`pq.aggregate_processed.admission.at`).
+pub fn admitted(gossip_id: &str) {
+    let Some(recorder) = global() else { return };
+    let at = recorder.point();
+    with_state(|state| {
+        if let Some(receipt) = state.messages.get_mut(gossip_id) {
+            if receipt.current.closed {
+                receipt.current = fresh_attempt(recorder.reference());
+            }
+            receipt.current.admitted = Some(at);
+        }
+    });
+}
+
+/// Record simultaneous queue submission and acceptance when a caller does not
+/// separate pre-acquire presentation from permit acquisition.
+pub fn queued(gossip_id: &str) {
+    let Some(recorder) = global() else { return };
+    let at = recorder.point();
+    with_state(|state| {
+        if let Some(receipt) = state.messages.get_mut(gossip_id) {
+            if receipt.current.closed {
+                receipt.current = fresh_attempt(recorder.reference());
+            }
+            if receipt.current.submitted.is_none() {
+                receipt.current.submitted = Some(at.clone());
+            }
+            receipt.current.admitted = Some(at);
         }
     });
 }
@@ -449,32 +486,43 @@ fn complete_if(
     };
 
     let attempt = &receipt.current;
+    let observed_or_not_exposed = |pt: &Option<Point>| {
+        pt.as_ref()
+            .map_or_else(|| json!({ "missing": "not_exposed" }), |p| json!(p))
+    };
     let (submitted, admission) = if stage == Some("decode") {
         (
             json!({ "missing": "not_reached" }),
             json!({ "outcome": "not_reached" }),
         )
     } else if rejected_admission {
-        let sub = attempt
-            .submitted
-            .as_ref()
-            .map_or_else(|| json!(&closed_pt), |p| json!(p));
         (
-            sub,
+            observed_or_not_exposed(&attempt.submitted),
             json!({
                 "outcome": "rejected",
                 "at": &closed_pt,
                 "reason": "queue_full",
             }),
         )
-    } else if let Some(ref sub) = attempt.submitted {
-        (
-            json!(sub),
-            json!({
-                "outcome": "accepted",
-                "at": sub,
-            }),
-        )
+    } else if attempt.admitted.is_some() || attempt.submitted.is_some() {
+        let reached_validation = stage == Some("validation")
+            || attempt.started.is_some()
+            || attempt.finished.is_some()
+            || usable.is_some();
+        if attempt.admitted.is_some() || reached_validation {
+            (
+                observed_or_not_exposed(&attempt.submitted),
+                json!({
+                    "outcome": "accepted",
+                    "at": observed_or_not_exposed(&attempt.admitted),
+                }),
+            )
+        } else {
+            (
+                observed_or_not_exposed(&attempt.submitted),
+                json!({ "outcome": "unknown" }),
+            )
+        }
     } else if stage == Some("precheck") {
         (
             json!({ "missing": missing }),

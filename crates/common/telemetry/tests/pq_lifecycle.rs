@@ -169,7 +169,8 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         proof_bytes.len(),
     );
     gossip::annotate(gossip_id, meta.clone());
-    gossip::queued(gossip_id);
+    gossip::submitted(gossip_id);
+    gossip::admitted(gossip_id);
     {
         let _scope = gossip::started(gossip_id);
         gossip::committee_members(8, None);
@@ -196,7 +197,13 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     let dropped_id = "0x3333333333333333333333333333333333333333";
     gossip::received(topic, dropped_id, Some(180_512), Some(179_900));
     gossip::annotate(dropped_id, meta.clone());
+    gossip::submitted(dropped_id);
     gossip::queue_dropped(dropped_id);
+
+    let unobserved_drop_id = "0x3434343434343434343434343434343434343434";
+    gossip::received(topic, unobserved_drop_id, Some(180_512), Some(179_900));
+    gossip::annotate(unobserved_drop_id, meta.clone());
+    gossip::queue_dropped(unobserved_drop_id);
 
     let rejected_id = "0x4444444444444444444444444444444444444444";
     gossip::received(topic, rejected_id, Some(180_512), Some(179_900));
@@ -436,6 +443,39 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
             "missing event family {expected_family}"
         );
     }
+
+    // Verify `submitted` and `admission` semantics on rejected queue admission:
+    // - when `gossip::submitted` ran before permit exhaustion, `submitted` carries
+    //   that pre-admission point (`<= admission.at`);
+    // - when `queue_dropped` is reached without a captured `submitted` point,
+    //   `submitted` is `{"missing": "not_exposed"}` rather than fabricated.
+    let processed: Vec<_> = named(&recs, "pq.aggregate_processed");
+    let by_gossip_id = |gid: &str| {
+        processed
+            .iter()
+            .copied()
+            .find(|data| data["message"]["gossip_id"] == gid)
+            .unwrap_or_else(|| panic!("missing pq.aggregate_processed for {gid}"))
+    };
+    let dropped = by_gossip_id(dropped_id);
+    assert_eq!(dropped["admission"]["outcome"], "rejected");
+    assert_eq!(dropped["admission"]["reason"], "queue_full");
+    let sub_mono: u64 = dropped["submitted"]["mono_ns"]
+        .as_str()
+        .expect("captured submitted point")
+        .parse()
+        .unwrap();
+    let adm_mono: u64 = dropped["admission"]["at"]["mono_ns"]
+        .as_str()
+        .expect("captured admission refusal point")
+        .parse()
+        .unwrap();
+    assert!(sub_mono <= adm_mono);
+
+    let unobserved = by_gossip_id(unobserved_drop_id);
+    assert_eq!(unobserved["admission"]["outcome"], "rejected");
+    assert_eq!(unobserved["admission"]["reason"], "queue_full");
+    assert_eq!(unobserved["submitted"], json!({ "missing": "not_exposed" }));
 
     // Verify Prometheus exporter-health series are registered and populated.
     let families = ethlambda_metrics::gather();
