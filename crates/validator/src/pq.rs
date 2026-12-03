@@ -958,6 +958,17 @@ impl RecordFile {
 
     /// Record `index`. `None` when the file does not reach it.
     pub async fn fetch(&self, index: u64) -> Result<Option<Vec<u8>>, String> {
+        self.fetch_with_timeout(index, std::time::Duration::from_secs(120))
+            .await
+    }
+
+    /// Record `index`, waiting at most `timeout` for a remote HTTP response.
+    /// `None` when the file does not reach it.
+    pub async fn fetch_with_timeout(
+        &self,
+        index: u64,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Vec<u8>>, String> {
         if let Some(whole) = self.whole.lock().await.clone() {
             return Ok(self.slice(&whole, index));
         }
@@ -982,7 +993,7 @@ impl RecordFile {
                 reqwest::header::RANGE,
                 format!("bytes={first}-{}", first + size - 1),
             )
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(timeout)
             .send()
             .await
             .map_err(|err| err.to_string())?;

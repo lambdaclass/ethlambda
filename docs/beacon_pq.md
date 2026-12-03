@@ -408,8 +408,10 @@ it:
    leanXMSS cache, hashed every key's tree instead when it started before its
    node), and for up to two minutes once a synced node still knows none of
    the keys so keys loaded ahead of deposit inclusion still precompute their
-   trees. A record that cannot be read is
-   tried five times over about half a minute. One warning names how many
+   trees. Each fetched record is adopted as it arrives; a record that cannot
+   be read is tried five times over about half a minute, and once a record
+   still fails the remaining fetches stop so earlier keys keep their states
+   and the rest start hashing. One warning names how many
    keys fell through and why (`no_index`, `no_record`, `unreadable`,
    `refused`, with the first refusal's error).
 3. The whole tree, hashed. It keeps the `2^15` nodes 16 levels above the
