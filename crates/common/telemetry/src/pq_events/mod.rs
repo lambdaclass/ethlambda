@@ -1,4 +1,4 @@
-//! Post-quantum measurement events (`eth.telemetry/0.4`) and operational
+//! Post-quantum measurement events (`eth.telemetry/0.5`) and operational
 //! Prometheus exporter-health accounting (`EXPORTER_HEALTH.md`).
 //!
 //! Enabled solely via `--telemetry-events=pq` on `ethlambda beacon` and
@@ -32,13 +32,13 @@ use tokio::sync::{Notify, mpsc};
 use health::Health;
 use otlp::{Exporter, QueuedEntry, build_resource, now_unix_ns, to_log_record};
 
-pub const SCHEMA_VERSION: &str = "eth.telemetry/0.4";
+pub const SCHEMA_VERSION: &str = "eth.telemetry/0.5";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
 pub const EVENT_NAMES: [&str; 10] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_processed",
-    "pq.aggregate_published",
+    "pq.aggregate_publication",
     "pq.validation_batch",
     "pq.operation_admitted",
     "pq.operation_completed",
@@ -535,9 +535,9 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
         "schedule_ref": "pq.duty_scheduled: collection_unix_ns and scheduled_publish_unix_ns from the network config's PQ aggregation offsets (staggered by seat); a proposal's target is its slot start",
         "gossip_id_algorithm": "ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20]",
         "instrumentation_revision": if bn {
-            "ethlambda-eth.telemetry/0.4; decoded original vote/bitlist/proof sizes; actual ordered committee length at validation; compressed payload bytes on receipt and publish; traffic nominal UTC boundaries anchored to fixed observer-start paired reading; duty cutoff (deadline_unix_ns): a committee seat's broadcast time, at which the node stops proving the seat and discards a proof finished later"
+            "ethlambda-eth.telemetry/0.5; registry 0.10.0; decoded original vote/bitlist/proof sizes; actual ordered committee length at validation; compressed payload bytes on receipt and publish; traffic nominal UTC boundaries anchored to fixed observer-start paired reading; duty cutoff (deadline_unix_ns): a committee seat's broadcast time, at which the node stops proving the seat and discards a proof finished later"
         } else {
-            "ethlambda-eth.telemetry/0.4; duty cutoff (deadline_unix_ns): a proposal's slot attestation-due time, at which a block not yet handed to the beacon node is abandoned"
+            "ethlambda-eth.telemetry/0.5; registry 0.10.0; duty cutoff (deadline_unix_ns): a proposal's slot attestation-due time, at which a block not yet handed to the beacon node is abandoned"
         },
         "hooks": {
             "receipt": {
@@ -571,7 +571,7 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
                 "not_exposed"
             },
             "publish": if bn {
-                "ethlambda_p2p::P2PServer::publish_beacon_aggregate_pq around gossipsub publish"
+                "ethlambda_p2p::swarm_adapter around gossipsub::Behaviour::publish (Ok -> network accepted/none, Duplicate -> duplicate_suppressed/duplicate, NoPeersSubscribedToTopic -> failed/no_peers, AllQueuesFull -> failed/queue_full, MessageTooLarge|SigningError|TransformFailed -> failed/encode_error, other PublishError -> failed/other; API acceptance does not confirm peer receipt)"
             } else {
                 "not_exposed: HTTP submission is not network gossipsub publication"
             },
@@ -787,14 +787,22 @@ mod tests {
                 },
                 "attempt": { "process_id": pid, "id": "1" },
                 "receipt_attempt": { "process_id": pid, "id": "1" },
-                "queued": { "missing": "not_reached" },
+                "submitted": { "process_id": pid, "unix_ns": "1800000007610000000", "mono_ns": "90" },
+                "admission": {
+                    "outcome": "accepted",
+                    "at": { "process_id": pid, "unix_ns": "1800000007610000000", "mono_ns": "90" }
+                },
                 "started": { "process_id": pid, "unix_ns": "1800000007620000000", "mono_ns": "100" },
                 "finished": { "process_id": pid, "unix_ns": "1800000007640000000", "mono_ns": "120" },
                 "usable": { "missing": "not_reached" },
-                "validation_outcome": "rejected",
+                "outcome": "rejected",
                 "pool_outcome": "not_applicable",
                 "reason": "invalid",
-                "terminal_stage": "validation",
+                "decision_stage": "validation",
+                "closed": {
+                    "at": { "process_id": pid, "unix_ns": "1800000007640000000", "mono_ns": "120" },
+                    "cause": "resolved"
+                },
                 "metadata_status": "decoded",
                 "vote": {
                     "slot": 1000,

@@ -472,7 +472,7 @@ pub(crate) struct MainnetOptions {
     pub(crate) builder_fallback_epochs_since_finalization: u64,
 
     /// Comma-separated telemetry event families to export over OTLP Logs
-    /// (`pq` in `eth.telemetry/0.4`). Configured via standard `OTEL_*`
+    /// (`pq` in `eth.telemetry/0.5`). Configured via standard `OTEL_*`
     /// environment variables (`OTEL_EXPORTER_OTLP_LOGS_*`,
     /// `OTEL_RESOURCE_ATTRIBUTES` with `eth.node.id`, `OTEL_SERVICE_NAME`).
     #[arg(long, value_parser = ethlambda_telemetry::pq_events::event_families)]
