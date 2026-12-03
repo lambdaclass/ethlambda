@@ -225,7 +225,7 @@ fn close(
     if let (Some(target), Some(extra)) = (data.as_object_mut(), duty.details.as_object()) {
         target.extend(extra.clone());
     }
-    // Wire 0.4: the cutoff is on abandoned duties and no others.
+    // Wire 0.5: the cutoff is on abandoned duties and no others.
     if let Some(deadline) = deadline_unix_ns {
         data["deadline_unix_ns"] = json!(deadline.to_string());
     }

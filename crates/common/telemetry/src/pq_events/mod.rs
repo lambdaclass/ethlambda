@@ -571,7 +571,7 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
                 "not_exposed"
             },
             "publish": if bn {
-                "ethlambda_p2p::swarm_adapter around gossipsub::Behaviour::publish (Ok -> network accepted/none, Duplicate -> duplicate_suppressed/duplicate, NoPeersSubscribedToTopic -> failed/no_peers, other PublishError -> failed/other; API acceptance does not confirm peer receipt)"
+                "ethlambda_p2p::swarm_adapter around gossipsub::Behaviour::publish (Ok -> network accepted/none, Duplicate -> duplicate_suppressed/duplicate, NoPeersSubscribedToTopic -> failed/no_peers, AllQueuesFull -> failed/queue_full, MessageTooLarge|SigningError|TransformFailed -> failed/encode_error, other PublishError -> failed/other; API acceptance does not confirm peer receipt)"
             } else {
                 "not_exposed: HTTP submission is not network gossipsub publication"
             },

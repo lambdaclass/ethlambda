@@ -250,6 +250,16 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     );
     let _ = gossip::published(
         topic,
+        Some("0xcccccccccccccccccccccccccccccccccccccccc"),
+        &req_pt,
+        &ret_pt,
+        "failed",
+        "queue_full",
+        meta.clone(),
+        json!({}),
+    );
+    let _ = gossip::published(
+        topic,
         None,
         &req_pt,
         &ret_pt,
@@ -371,7 +381,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         std::fs::write(path, serde_json::to_string_pretty(&hex_batches).unwrap()).unwrap();
     }
 
-    // Wire 0.4's duty fields: every schedule names its nominal publication
+    // Wire 0.5's duty fields: every schedule names its nominal publication
     // target, and a cutoff is on abandoned duties and no others.
     let scheduled: Vec<_> = named(&recs, "pq.duty_scheduled");
     assert_eq!(scheduled.len(), 4);
