@@ -2599,14 +2599,10 @@ fn worth_a_warning(attempt: u32) -> bool {
 /// hashing costs minutes.
 const STATE_READ_ATTEMPTS: u32 = 5;
 
-/// Per-attempt HTTP timeout for the initial VRF state probe, which may download
-/// the whole `.vrf` file (~67 MB on 65,536 validators) if the server ignores
-/// `Range`.
-const FIRST_STATE_RECORD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Per-attempt HTTP timeout once the initial probe has succeeded: either the
-/// whole file is already cached in memory or the server honors `Range` and
-/// each request transfers a single 1,028-byte record.
+/// Per-attempt HTTP timeout once the initial probe ([`pq::WHOLE_FILE_TIMEOUT`])
+/// has succeeded: either a whole-file `200 OK` response is already cached in
+/// memory, or the server honors `Range` and each request transfers a single
+/// 1,028-byte record.
 const STATE_RECORD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How many keys got no VRF state from the state file, by reason. The
@@ -2649,7 +2645,7 @@ async fn load_vrf_states<B: BeaconNodeApi>(
         states,
         pubkeys,
         REGISTRY_RETRY,
-        FIRST_STATE_RECORD_TIMEOUT,
+        pq::WHOLE_FILE_TIMEOUT,
         STATE_RECORD_TIMEOUT,
         on_record,
     )
@@ -3387,6 +3383,80 @@ mod tests {
             "50 keys on a hanging source must cut off in one retry window, took {:?}",
             started.elapsed()
         );
+    }
+
+    /// The initial probe keeps `pq::WHOLE_FILE_TIMEOUT` (120s) so a server that
+    /// ignores `Range` and streams the full `.vrf` file slower than
+    /// `STATE_RECORD_TIMEOUT` still succeeds on the probe and serves every
+    /// remaining key from memory.
+    #[tokio::test]
+    async fn a_slow_whole_file_state_source_succeeds_under_the_probe_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert_eq!(pq::WHOLE_FILE_TIMEOUT, std::time::Duration::from_secs(120));
+
+        let keys = [pubkey(1), pubkey(2), pubkey(3)];
+        let mut mock = node();
+        mock.validators = vec![
+            ValidatorEntry {
+                index: 0,
+                pubkey: pubkey(1),
+                status: "active_ongoing".to_string(),
+            },
+            ValidatorEntry {
+                index: 1,
+                pubkey: pubkey(2),
+                status: "active_ongoing".to_string(),
+            },
+            ValidatorEntry {
+                index: 2,
+                pubkey: pubkey(3),
+                status: "active_ongoing".to_string(),
+            },
+        ];
+
+        let whole: Vec<u8> = (0..3u8)
+            .flat_map(|idx| [idx; ethlambda_crypto::vrf::STATE_RECORD_SIZE])
+            .collect();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let hits = hits.clone();
+            axum::Router::new().route(
+                "/states.vrf",
+                axum::routing::get(move || {
+                    let hits = hits.clone();
+                    let whole = whole.clone();
+                    async move {
+                        let hit = hits.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(hit, 0, "whole-file response must be cached on first probe");
+                        // Slower than `record_timeout` (10ms), well within `first_timeout` (500ms).
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        (axum::http::StatusCode::OK, whole)
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut received = HashMap::new();
+        let misses = load_vrf_states_with_timing(
+            &mock,
+            &states(format!("http://{address}/states.vrf")),
+            &keys,
+            std::time::Duration::from_millis(2),
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(10),
+            |pk, idx, record| {
+                received.insert(pk, (idx, record));
+            },
+        )
+        .await;
+
+        assert_eq!(misses, VrfStateMisses::default());
+        assert_eq!(received.len(), 3);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     fn pubkey(byte: u8) -> BlsPubkey {
