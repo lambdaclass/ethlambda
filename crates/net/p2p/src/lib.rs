@@ -100,7 +100,7 @@ use crate::{
         dial::{
             DiscoveryState, dial_interval, dial_progress, dial_tick, forget_discovered_peer,
             lookup_target, report_connection_closed, report_peer_connected,
-            report_peer_disconnected,
+            report_peer_disconnected, save_served_enr,
         },
         enr::{dialable_port, read_ip, read_public_key, read_quic_port, read_tcp_port},
         spawn_discovery,
@@ -1684,7 +1684,14 @@ impl P2P {
         let (discovery, local_enr) = match discovery {
             Some(config) => {
                 let lookup_target = lookup_target(&built.wire, config.target_peers);
-                let discovery = spawn_discovery(config, lookup_target).await?;
+                // The record this node last served, which the new one starts
+                // from. One that does not decode is as good as none.
+                let previous = store.local_enr().and_then(|bytes| {
+                    NodeRecord::decode(&bytes)
+                        .inspect_err(|err| warn!(%err, "Ignoring the saved local ENR"))
+                        .ok()
+                });
+                let discovery = spawn_discovery(config, lookup_target, previous).await?;
                 let local_enr = discovery.local_enr.clone();
                 (Some(discovery), Some(local_enr))
             }
@@ -2391,6 +2398,7 @@ impl P2PServer {
         let Some(target_peers) = self.discovery.as_ref().map(DiscoveryState::target_peers) else {
             return;
         };
+        save_served_enr(self);
         let dialed = dial_tick(self, target_peers).await;
         // Rescheduled on every path out of the tick, so nothing above can stop
         // the loop. The gap is a function of how full the peer table is rather
@@ -4314,6 +4322,7 @@ pub(crate) mod test_support {
                 custody_group_count: None,
             },
             0,
+            None,
         )
         .await
         .expect("discovery spawns");

@@ -61,7 +61,7 @@ one `CommonOptions` struct flattened into each.
 | `--http-address` | `127.0.0.1` | Bind address for both HTTP servers |
 | `--api-port` | `5052` | API server port. `beacon` binds it too, off its own anchored store rather than an empty one; the lean-shaped `/lean/v0` routes still don't answer for it (see [`beacon` flags](#beacon-flags) below) |
 | `--metrics-port` | `5054` | Metrics and debug server port. Equal to `--api-port` merges the routers onto one listener |
-| `--node-key` | `<data-dir>/node.key` | Hex file holding the secp256k1 key that is this node's libp2p and discv5 identity. When omitted, the key stored in `--data-dir` as `node.key` is used, generated and stored there (mode `0600`) on the directory's first start, so the PeerId and ENR stay the same across restarts until the directory is wiped |
+| `--node-key` | `<data-dir>/node.key` | Hex file holding the secp256k1 key that is this node's libp2p and discv5 identity. When omitted, the key stored in `--data-dir` as `node.key` is used, generated and stored there (mode `0600`) on the directory's first start, so the PeerId and the discv5 node id stay the same across restarts until the directory is wiped. The ENR's text does not: the record is signed anew at every start, at a higher `seq` (see [Peer discovery](./discovery.md)) |
 | `--checkpoint-sync-url` | see below | API base URLs, tried in order until one answers. Supplies `node`'s starting state on the lean API, and `beacon`'s anchor on a standard Beacon API; required on a fresh `beacon` data directory only for a built-in network, since a loaded network anchors at its own `genesis.ssz` instead. See [`checkpoint_sync.md`](checkpoint_sync.md) |
 | `--discovery.port` | `9000` | discv5 UDP port; must differ from `--gossipsub-port`. See [Peer discovery](./discovery.md) |
 | `--discovery.advertise-ip` | bind address | IP published in the ENR |
@@ -173,9 +173,9 @@ already holds: `MetaData`'s `custody_group_count` rises (under a new sequence
 number) as far as the startup count's sampling size, which at the default is
 the 8 groups one attached validator requires. A requirement past that is
 recorded and logged as a warning, and the next start custodies and advertises
-it. The ENR's `cgc` keeps its startup value until a restart, the same
-limitation as the fork digest's `eth2` entry (ethrex's `DiscoveryServer`
-cannot replace the record it serves).
+it. The ENR's `cgc` keeps its startup value until a restart: the fork digest's
+`eth2` entry is republished at each boundary, but nothing writes `cgc` into the
+served record yet.
 
 With neither execution flag, what happens depends on the build. A build with
 the `include-ethrex` feature starts its embedded ethrex and validates payloads

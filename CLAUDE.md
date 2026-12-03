@@ -406,10 +406,10 @@ actual_slot = finalized_slot + 1 + relative_index
   - Fork-digest rollover happens at runtime (`ForkSchedule`, `beacon::transition`): the next
     digest's topics are joined `SUBSCRIBE_LEAD_EPOCHS` before its boundary and the previous
     one's left `UNSUBSCRIBE_LAG_EPOCHS` after, blob-parameter (BPO) boundaries included.
-    **Known gap**: ethrex's `DiscoveryServer` has no message that edits the served ENR (its one
-    consumer-driven edit, the `fork_id` watch, writes `eth`, not `eth2`), so its `eth2` entry
-    keeps the startup digest until a restart; peers discovering the node after a boundary
-    reject the record. See `discovery::update_served_enr`
+    Every `apply` also offers the schedule's `ENRForkID` to the served ENR
+    (`discovery::LocalEnrWriter::publish_fork_id`), which edits it only when it differs, so the
+    record is re-signed once per boundary and peers discovering the node afterwards read the
+    digest it is on now
   - Validator custody (fulu `validator.md`; `p2p/src/beacon/validator_custody.rs`): the Beacon
     API records every validator index named to `beacon_committee_subscriptions` and
     `prepare_beacon_proposer` in `AttachedValidators` (`net/api`; expires after two silent
@@ -427,7 +427,7 @@ actual_slot = finalized_slot + 1 + relative_index
     chain actor's, rpc's `CustodyColumns`): at runtime only `MetaData` v3's
     `custody_group_count` rises (seq bump), never past the startup `sampling_size`, and a
     larger requirement waits for a restart, so the node never advertises what it does not
-    hold. Same **known gap** as `eth2`: the ENR's `cgc` keeps its startup value. A start that
+    hold. The ENR's `cgc` does not follow either: it keeps its startup value until a restart (`LocalEnrWriter` could move it as it moves `eth2`; nothing does yet). A start that
     holds more groups than the directory's `CustodyRecord` moves `Status`'s
     `earliest_available_slot` to the slot after the highest stored block (no backfill); the
     record is written just before the chain actor spawns, so a failed start leaves it alone
@@ -474,7 +474,7 @@ actual_slot = finalized_slot + 1 + relative_index
 ### Peer Discovery (discv5)
 - Always on for `beacon` (mainnet bootnode ENRs are not statically dialable, so a crawl is its only way to find a peer); opt-in for `node` behind the lean-only `--discovery.enable`, off by default, so a lean node peers from `--bootnodes` alone and binds no discovery socket. `Network::discovery_enabled` is the one answer; `P2P::spawn` takes `Option<DiscoverySpawnConfig>` and `P2PServer.discovery` is an `Option`, `None` leaving the dial loop unscheduled
 - Where it runs: `DEFAULT_DISCOVERY_PORT` (9000) unless `--discovery.port` says otherwise (own UDP socket, must differ from `--gossipsub-port`; checked once by `Options::validate_ports`, which skips the discovery rules when it is off). Co-located nodes that run discovery must each pass `--discovery.port`
-- Reuses ethrex's `DiscoveryServer` with discv4 disabled, pinned to a commit of ethrex's `feat/discv5-predicate-queries` (on top of ethrex PR #7217) until both are in a release; `spawn` takes the prepared lean ENR. ethrex re-signs it on IP voting and mirrors it into the `SharedLocalNode` it was spawned with; `discovery::LocalEnr` reads that mirror, so `/eth/v1/node/identity` reports the record discv5 currently serves, and the multiaddrs it advertises. Read-only: nothing written there reaches discv5
+- Reuses ethrex's `DiscoveryServer` with discv4 disabled, pinned to a commit of ethrex's `feat/discv5-lock-free-local-enr` (on `feat/discv5-predicate-queries`, on ethrex PR #7217) until all three are in a release; `spawn` takes the prepared lean ENR in a `SharedLocalNode`, a lock-free `ArcSwap` slot that is the only copy of the record. Discovery serves from it and swaps in every record IP voting re-signs; `discovery::LocalEnr` reads it (so `/eth/v1/node/identity` reports the record discv5 currently serves, and the multiaddrs it advertises), and `discovery::LocalEnrWriter`, which holds the node key and stays crate-private, edits it by compare-and-swap (`edit_record`: one `seq` bump, re-signed, retried on a concurrent IP update). The served record is saved to `Metadata["local_enr"]` on the dial tick whenever its `seq` moves (`dial::save_served_enr`), and a start reads it back: the new record is signed above its `seq`, and starts at its address when the node names none (`discovery::resumes_address`), so a restart does not replace the voted record peers hold with one at `0.0.0.0`. A record under another node key carries nothing over
 - ENR follows the beacon phase0 spec: `ip`/`udp`/`quic`/`tcp`/`secp256k1`/`eth2`/`attnets`
 - Admission mirrors lighthouse: `eth2.fork_digest` must match, `next_fork_*` may differ, a `quic` or `tcp` entry required. Handed to discovery as `LeanFilter: PeerFilter`, so records are judged on arrival, not at dial time; a reject is re-judged on a higher-`seq` ENR
 - The filter files each admitted peer in `DialTargets`, since discovery hands back a `Node` that carries no `quic`/`tcp`/`attnets`; the dial loop looks the node id back up there through `LeanFilter::dial_target_for`, which judges the filed record again under the current policy: discovery re-runs the filter only on a higher `seq`, so a fork boundary leaves peers still on the old digest marked as passing. A record older than the one filed neither replaces nor removes it: discovery runs the filter on every sighting of a node it holds no contact for, whatever the `seq`. `DialTargets` holds 10,000 targets and evicts the oldest; a node evicted while discovery still offers it is filed again from discovery's own copy of its record (`dial::refile_from_discovery`), since discovery will not run the filter on a record it has judged

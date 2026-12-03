@@ -303,6 +303,12 @@ const KEY_CUSTODIED_GROUP_COUNT: &[u8] = b"custodied_group_count";
 /// it's SSZ-encoded. Both rows are absent in a directory written before they
 /// existed, which did not bump [`DB_VERSION`] either.
 const KEY_CUSTODY_SINCE_SLOT: &[u8] = b"custody_since_slot";
+/// The ENR this node last served over discovery, RLP-encoded as on the wire.
+/// Read at startup, so a restart's record starts from the address the last one
+/// carried and above its `seq`; `ethlambda-p2p`'s `discovery` says why. Absent
+/// until a node has run discovery from this directory, and in one written
+/// before the row existed, which did not bump [`DB_VERSION`].
+const KEY_LOCAL_ENR: &[u8] = b"local_enr";
 /// The on-disk format this build reads and writes.
 ///
 /// Bumped whenever a table's key or value layout changes. `from_db_state`
@@ -6173,6 +6179,25 @@ impl Store {
         ]);
     }
 
+    /// The ENR this node last served over discovery, as the bytes
+    /// [`Self::set_local_enr`] was given. `None` until one was saved.
+    pub fn local_enr(&self) -> Option<Vec<u8>> {
+        let view = self.backend.begin_read().expect("read view");
+        view.read_with(Table::Metadata, KEY_LOCAL_ENR, |bytes| bytes.to_vec())
+            .expect("read")
+    }
+
+    /// Save the ENR this node serves over discovery, replacing the last one.
+    /// The bytes are the caller's encoding and come back as given.
+    pub fn set_local_enr(&self, record: &[u8]) {
+        let mut batch = self.backend.begin_write().expect("write batch");
+        let entries = vec![(KEY_LOCAL_ENR.to_vec(), record.to_vec())];
+        batch
+            .put_batch(Table::Metadata, entries)
+            .expect("put metadata");
+        batch.commit().expect("commit");
+    }
+
     /// An SSZ `u64` metadata row that may be absent.
     fn read_optional_metadata(&self, key: &[u8]) -> Option<u64> {
         let view = self.backend.begin_read().expect("read view");
@@ -6489,6 +6514,21 @@ mod tests {
         let reopened = beacon_test_store(backend);
         assert_eq!(reopened.validator_custody_count(), Some(64));
         assert_eq!(reopened.custody_record(), Some(record));
+    }
+
+    /// The served ENR is on disk too: a restart reads back the bytes the last
+    /// run saved, and a later save replaces them.
+    #[test]
+    fn the_served_enr_survives_a_reopen() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = beacon_test_store(Arc::clone(&backend));
+        assert_eq!(store.local_enr(), None);
+
+        store.set_local_enr(b"first record");
+        store.set_local_enr(b"the record after it");
+
+        let reopened = beacon_test_store(backend);
+        assert_eq!(reopened.local_enr(), Some(b"the record after it".to_vec()));
     }
 
     #[test]
