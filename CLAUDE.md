@@ -901,11 +901,13 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   validation, deneb's and fulu's data availability, and gloas's payload-aware
   suites.
 - **EIP-8483 and PQ** (consensus-specs' `pq` branch feature forks, pinned at
-  `4c296784`, pq-devnet-1's spec: staggered aggregators of `4595f0fc`, VRF
+  `66f143ec`, pq-devnet-2's spec: staggered aggregators of `4595f0fc`, VRF
   secrets of `b5d422b2`, `X_MAX_COMMITTEE_COUNT_PER_SLOT` of `af898d07` (one
   per process, selected with the preset: absent it is the preset's
   `MAX_COMMITTEES_PER_SLOT_PQ`, above that it is refused at startup),
-  keccak256 legacy keys of `4c296784`) are `ForkName::Eip8483` and `ForkName::Pq` after gloas, selectors
+  keccak256 legacy keys of `4c296784`, preregistrations that expire by epoch
+  and are never replaced in place of `c8608e56`, EIP-8483 registrations
+  removed on exit of `a0d94fdc`, `X_COMMITTEE_COUNTS` of `66f143ec`) are `ForkName::Eip8483` and `ForkName::Pq` after gloas, selectors
   8 and 9, implemented in the state transition and fork choice
   (`stf/{eip8483,pq}.rs`, `stf/epoch/pq.rs`, `helpers/pq.rs`, `upgrade_to_*`)
   and PQ's gossip rules (`gossip/pq.rs`, `p2p/src/beacon/pq.rs`: a PQ digest's

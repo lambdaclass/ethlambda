@@ -10,7 +10,7 @@ use crate::beacon::containers::BeaconState;
 use crate::beacon::error::{Error, Result};
 use crate::beacon::lean_state_unreachable;
 use crate::beacon::preset;
-use crate::beacon::primitives::{Epoch, Gwei, ValidatorIndex};
+use crate::beacon::primitives::{BlsPubkey, Epoch, Gwei, ValidatorIndex};
 
 use super::accessors::{
     ActiveBalanceCache, get_beacon_proposer_index, get_current_epoch, get_validator_churn_limit,
@@ -263,6 +263,54 @@ pub fn slash_validator(
         }
     }
     Ok(())
+}
+
+/// `remove_validator_pq_registration` (EIP-8483): drops the PQ material a
+/// validator registered, when it initiates its exit. After that it cannot
+/// register again.
+///
+/// Only an EIP-8483 state holds registrations: gloas has none yet, and PQ has
+/// adopted them and removed the lists, so on any other fork this does nothing.
+/// Removal keeps the remaining records' order, which the state root commits to.
+pub fn remove_validator_pq_registration(state: &mut BeaconState, validator_index: ValidatorIndex) {
+    let BeaconState::Eip8483(inner) = state else {
+        return;
+    };
+    let registrations = &inner.validator_pq_registrations;
+    if !registrations
+        .iter()
+        .any(|registration| registration.validator_index == validator_index)
+    {
+        return;
+    }
+    let kept: Vec<_> = registrations
+        .iter()
+        .filter(|registration| registration.validator_index != validator_index)
+        .cloned()
+        .collect();
+    inner.validator_pq_registrations = kept.into();
+}
+
+/// `remove_builder_pq_registration` (EIP-8483): the builder counterpart of
+/// [`remove_validator_pq_registration`], by public key, since a builder index
+/// is reused once its builder has withdrawn.
+pub fn remove_builder_pq_registration(state: &mut BeaconState, builder_pubkey: &BlsPubkey) {
+    let BeaconState::Eip8483(inner) = state else {
+        return;
+    };
+    let registrations = &inner.builder_pq_registrations;
+    if !registrations
+        .iter()
+        .any(|registration| registration.builder_pubkey == *builder_pubkey)
+    {
+        return;
+    }
+    let kept: Vec<_> = registrations
+        .iter()
+        .filter(|registration| registration.builder_pubkey != *builder_pubkey)
+        .cloned()
+        .collect();
+    inner.builder_pq_registrations = kept.into();
 }
 
 #[cfg(test)]

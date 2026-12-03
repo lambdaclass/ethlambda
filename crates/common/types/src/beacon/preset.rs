@@ -653,17 +653,12 @@ pub mod mainnet {
     /// `MAX_BLOB_COMMITMENTS_PER_BLOCK` commitments and an XMSS signature.
     pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: usize = 199_240;
 
-    /// How many active preregistrations of one kind the state admits.
-    /// From `presets/mainnet/eip8205.yaml`: the PQ preset file does not list
-    /// it, and the specification's build loads every preset file of the
-    /// directory.
+    /// How many preregistrations of one kind the state holds.
     pub const PREREGISTRATIONS_LIMIT: u64 = 524_288;
 
-    /// How long a preregistration binds its key, in slots from the slot it was
-    /// stored at. From `presets/mainnet/eip8205.yaml`: the PQ preset file does not list
-    /// it, and the specification's build loads every preset file of the
-    /// directory.
-    pub const PREREGISTRATION_EXPIRY_SLOTS: u64 = 262_144;
+    /// How long a preregistration binds its key, in epochs from the epoch it
+    /// was stored in.
+    pub const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 8_192;
 
     // --- State list lengths ---
 
@@ -1254,17 +1249,12 @@ pub mod minimal {
     /// `MAX_BLOB_COMMITMENTS_PER_BLOCK` commitments and an XMSS signature.
     pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: usize = 199_240;
 
-    /// How many active preregistrations of one kind the state admits.
-    /// `[customized]`, from `presets/minimal/eip8205.yaml`: the PQ preset file
-    /// does not list it, and the specification's build loads every preset
-    /// file of the directory.
+    /// How many preregistrations of one kind the state holds. `[customized]`.
     pub const PREREGISTRATIONS_LIMIT: u64 = 64;
 
-    /// How long a preregistration binds its key, in slots from the slot it was
-    /// stored at. `[customized]`, from `presets/minimal/eip8205.yaml`: the PQ preset file
-    /// does not list it, and the specification's build loads every preset
-    /// file of the directory.
-    pub const PREREGISTRATION_EXPIRY_SLOTS: u64 = 64;
+    /// How long a preregistration binds its key, in epochs from the epoch it
+    /// was stored in. `[customized]`.
+    pub const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 8;
 
     // --- State list lengths ---
 
@@ -1637,7 +1627,7 @@ per_preset! {
     max_signed_aggregate_and_proof_size_pq => MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize,
     max_attester_slashing_size_pq => MAX_ATTESTER_SLASHING_SIZE_PQ: usize,
     preregistrations_limit => PREREGISTRATIONS_LIMIT: u64,
-    preregistration_expiry_slots => PREREGISTRATION_EXPIRY_SLOTS: u64,
+    preregistration_expiry_epochs => PREREGISTRATION_EXPIRY_EPOCHS: u64,
     aggregation_committee_window_length => AGGREGATION_COMMITTEE_WINDOW_LENGTH: usize,
 }
 
@@ -2256,13 +2246,13 @@ mod tests {
             MAX_ATTESTATIONS_PQ, MIN_ATTESTATION_INCLUSION_DELAY_PQ,
             MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
             MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
-            PREREGISTRATIONS_LIMIT, PREREGISTRATION_EXPIRY_SLOTS,
+            PREREGISTRATIONS_LIMIT, PREREGISTRATION_EXPIRY_EPOCHS,
         );
     }
 
-    /// The PQ preset's values, pinned from `presets/{mainnet,minimal}/pq.yaml`,
-    /// `eip8483.yaml` and `eip8205.yaml` at consensus-specs' `pq` pin
-    /// `4c296784bb6ff54cbdcf72ebdda2a1057cce8893`.
+    /// The PQ preset's values, pinned from `presets/{mainnet,minimal}/pq.yaml`
+    /// and `eip8483.yaml` at consensus-specs' `pq` pin
+    /// `66f143ec87da07452e3059b0954584014043125e`.
     #[test]
     fn pq_pinned_values() {
         assert_eq!(mainnet::MAX_COMMITTEES_PER_SLOT_PQ, 16);
@@ -2271,8 +2261,8 @@ mod tests {
         assert_eq!(minimal::MIN_ATTESTATION_INCLUSION_DELAY_PQ, 2);
         assert_eq!(mainnet::PREREGISTRATIONS_LIMIT, 1 << 19);
         assert_eq!(minimal::PREREGISTRATIONS_LIMIT, 64);
-        assert_eq!(mainnet::PREREGISTRATION_EXPIRY_SLOTS, 1 << 18);
-        assert_eq!(minimal::PREREGISTRATION_EXPIRY_SLOTS, 64);
+        assert_eq!(mainnet::PREREGISTRATION_EXPIRY_EPOCHS, 1 << 13);
+        assert_eq!(minimal::PREREGISTRATION_EXPIRY_EPOCHS, 8);
         assert_eq!(mainnet::MAX_STARK_PROOF_SIZE, 1 << 20);
         assert_eq!(
             mainnet::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,

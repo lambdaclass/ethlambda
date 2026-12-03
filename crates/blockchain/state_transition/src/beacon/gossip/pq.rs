@@ -1,6 +1,6 @@
 //! Gossip validation for the PQ fork's topics
 //! (`specs/_features/pq/p2p-interface.md`, consensus-specs' `pq` branch at
-//! `4c296784bb6ff54cbdcf72ebdda2a1057cce8893`).
+//! `66f143ec87da07452e3059b0954584014043125e`).
 //!
 //! Every topic whose message carries a validator's or builder's signature
 //! carries an XMSS one instead, at the leaf the fork assigns that message, and

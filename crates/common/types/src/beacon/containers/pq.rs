@@ -1,6 +1,6 @@
 //! Containers whose shape is specific to the PQ fork (consensus-specs
 //! `specs/_features/pq`, on the `pq` branch at
-//! `4c296784bb6ff54cbdcf72ebdda2a1057cce8893`).
+//! `66f143ec87da07452e3059b0954584014043125e`).
 //!
 //! The fork replaces BLS with leanXMSS. Every signed container trades its
 //! `BLSSignature` for an [`XmssSignature`]; [`Attestation`] loses its signature
@@ -410,7 +410,8 @@ pub struct ValidatorPreregistrationRequest {
     pub vrf_root: Root,
 }
 
-/// A stored validator preregistration, enforced until `expiry_slot`.
+/// A stored validator preregistration, enforced until `expiry_epoch`: the
+/// absolute deadline computed when it was stored.
 #[derive(
     Debug,
     Clone,
@@ -428,7 +429,7 @@ pub struct ValidatorPreregistration {
     pub withdrawal_credentials: Bytes32,
     pub vrf_root: Root,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
-    pub expiry_slot: Slot,
+    pub expiry_epoch: Epoch,
 }
 
 /// The builder counterpart of [`ValidatorPreregistrationRequest`]: a builder
@@ -450,7 +451,7 @@ pub struct BuilderPreregistrationRequest {
     pub withdrawal_credentials: Bytes32,
 }
 
-/// A stored builder preregistration, enforced until `expiry_slot`.
+/// A stored builder preregistration, enforced until `expiry_epoch`.
 #[derive(
     Debug,
     Clone,
@@ -467,7 +468,7 @@ pub struct BuilderPreregistration {
     pub pubkey: XmssPubkey,
     pub withdrawal_credentials: Bytes32,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
-    pub expiry_slot: Slot,
+    pub expiry_epoch: Epoch,
 }
 
 /// A voluntary exit, now an execution-layer request: the system contract

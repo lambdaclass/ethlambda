@@ -1635,6 +1635,10 @@ pub fn process_consolidation_request(
     pending_queue_fields(state, "process_consolidation_request")?
         .push_pending_consolidation(consolidation)?;
 
+    // [New in EIP8483] `initiate_validator_consolidation` removes the source
+    // validator's PQ registration. A no-op on every other fork.
+    crate::beacon::helpers::mutators::remove_validator_pq_registration(state, source_index);
+
     Ok(())
 }
 
