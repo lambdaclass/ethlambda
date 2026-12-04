@@ -423,13 +423,6 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
     let _ = job.await;
 }
 
-/// The network aggregate of `group`'s committee and the proof of its
-/// signatures, over the committee `state` assigns: bits at the attesters'
-/// positions, signatures in committee order, which is the order
-/// `get_attestation_statements` lists their keys in.
-///
-/// Also returns how long the proof itself took: the rest of the call is
-/// reading the committee and assembling the statements.
 /// What became of the vote groups one committee of a seat collected. A
 /// committee whose attesters disagreed has several, and its one duty must
 /// not be closed by the first group's fate while another is still to be
@@ -466,6 +459,13 @@ impl CommitteeFate {
     }
 }
 
+/// The network aggregate of `group`'s committee and the proof of its
+/// signatures, over the committee `state` assigns: bits at the attesters'
+/// positions, signatures in committee order, which is the order
+/// `get_attestation_statements` lists their keys in.
+///
+/// Also returns how long the proof itself took: the rest of the call is
+/// reading the committee and assembling the statements.
 fn prove_committee(
     store: &Store,
     state: &BeaconState,
