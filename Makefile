@@ -1,4 +1,4 @@
-.PHONY: help fmt lint inert-paths-check bench update cooldown-check docker-build shadow-build shadow-docker-build run-devnet test test-consensus test-node test-ethrex test-beacon test-beacon-mainnet test-beacon-minimal consensus-spec-tests cryptography-specs docs docs-deps docs-serve slashing-protection-interchange-tests
+.PHONY: help fmt lint inert-paths-check git-deps-check bench update cooldown-check docker-build shadow-build shadow-docker-build run-devnet test test-consensus test-node test-ethrex test-beacon test-beacon-mainnet test-beacon-minimal consensus-spec-tests cryptography-specs docs docs-deps docs-serve slashing-protection-interchange-tests
 
 help: ## 📚 Show help for each of the Makefile recipes
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -6,7 +6,7 @@ help: ## 📚 Show help for each of the Makefile recipes
 fmt: ## 🎨 Format all code using rustfmt
 	cargo fmt --all
 
-lint: inert-paths-check ## 🔍 Run clippy on all workspace crates
+lint: inert-paths-check git-deps-check ## 🔍 Run clippy on all workspace crates
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	# The spectests are `test = false` (stale leanSpec fixtures), which
 	# `--all-targets` skips: lint them by name so they keep compiling
@@ -169,6 +169,15 @@ cooldown-check: ## 🔎 Fail if a lockfile pins crates younger than the publish-
 		if [ -n "$$hits" ]; then echo "ERROR: $$manifest pins crates younger than the publish-age cooldown:"; echo "$$hits"; status=1; fi; \
 	done; \
 	exit $$status
+
+# A crate of a git dependency that cargo reads one way while resolving this
+# workspace and another way on its own makes `cargo install --locked` fail,
+# which no build notices: it is how `cargo install --locked --features
+# include-ethrex` came to fail on v2.0.0. The script says how that happens and
+# what it compares. It needs the dependencies fetched and builds nothing;
+# `make lint` and CI's Lint job run it.
+git-deps-check: ## 🔎 Fail if cargo reads a git dependency's crate differently from Cargo.lock
+	@python3 .github/scripts/check_git_dependencies.py
 
 BENCH_ARGS ?= synthetic --mock-crypto
 
