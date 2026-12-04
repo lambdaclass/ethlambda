@@ -197,7 +197,7 @@ pub struct ValidatorConfig {
     pub pq_seeds_file: Option<PathBuf>,
 
     /// Optional comma-separated telemetry event families (`--telemetry-events`,
-    /// `pq` in `eth.telemetry/0.5`).
+    /// `pq` in `eth.telemetry/0.6`).
     pub telemetry_events: Option<String>,
 
     /// Client git commit reported in `pq.context`.
@@ -430,7 +430,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                 prover_backend: None,
                 log_inverse_rate: None,
                 effective_prover_threads: None,
-                aggregate_dissemination: None,
+                waggle: None,
             })
             .map_err(Error::TelemetryConfig)?;
         }

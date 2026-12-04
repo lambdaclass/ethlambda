@@ -1,5 +1,5 @@
 //! OTLP Logs v1 protobuf codec, HTTP/protobuf + gRPC HTTP/2 exporters, and
-//! bounded async batch worker (`eth.telemetry/0.5`, registry `0.10.0`).
+//! bounded async batch worker (`eth.telemetry/0.6`, registry `0.12.0`).
 //!
 //! Built directly on `prost` + `reqwest` + `hyper`/`hyper-rustls` so that:
 //! 1. No `opentelemetry-sdk` or `tonic` crate graph is added to `Cargo.lock`.
@@ -181,7 +181,7 @@ pub struct KeyValueList {
 }
 
 // ---------------------------------------------------------------------------
-// Canonical Record <-> OTLP Mapping (`eth.telemetry/0.5`)
+// Canonical Record <-> OTLP Mapping (`eth.telemetry/0.6`)
 // ---------------------------------------------------------------------------
 
 fn string_kv(key: impl Into<String>, value: impl Into<String>) -> KeyValue {
@@ -280,6 +280,14 @@ pub(crate) fn error_type(record: &Record) -> Option<&str> {
             let result = data.get("result")?;
             (result.get("outcome").and_then(Value::as_str) == Some("failed"))
                 .then(|| reason_or(result, "reason", "failed"))
+        }
+        "pq.aggregate_receive_incomplete" => {
+            let outcome = match data.get("outcome").and_then(Value::as_str) {
+                Some("failed") => "failed",
+                Some("expired") => "expired",
+                _ => return None,
+            };
+            Some(reason_or(data, "reason", outcome))
         }
         "pq.aggregate_processed" => {
             if data.get("pool_outcome").and_then(Value::as_str) == Some("error") {
@@ -410,7 +418,7 @@ pub fn encode_records_request(
             scope_logs: vec![ScopeLogs {
                 scope: Some(InstrumentationScope {
                     name: "ethlambda.eth.telemetry".into(),
-                    version: "0.10.0".into(),
+                    version: "0.12.0".into(),
                     attributes: Vec::new(),
                     dropped_attributes_count: 0,
                 }),
@@ -461,7 +469,7 @@ pub fn decode_records_request(request: &ExportLogsServiceRequest) -> Result<Vec<
                 if let Some(body) = &lr.body
                     && !matches!(body.value, Some(any_value::Value::StringValue(_)))
                 {
-                    return Err("structured LogRecord body is not valid in 0.5".into());
+                    return Err("structured LogRecord body is not valid in 0.6".into());
                 }
                 if lr.event_name.is_empty() {
                     return Err("missing LogRecord event_name".into());

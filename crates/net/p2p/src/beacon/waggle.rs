@@ -251,15 +251,18 @@ pub(crate) fn on_event(server: &mut P2PServer, event: transport::Event) {
 /// node its own aggregate back. One the seen cache already covers is not
 /// published, as peers would ignore it (Lighthouse's rule).
 ///
-/// The publication telemetry records is this hand-over to the service: what
-/// the gossipsub `publish` call is on a network that gossips aggregates.
+/// Telemetry's publication record opens here, at `handoff`, and travels with
+/// the aggregate into the service's mailbox: the service gives it its result
+/// and closes it, once a peer's send queue first takes something of the
+/// aggregate. One refused here (the seen cache, the mailbox) closes here.
 pub(crate) fn publish(
     server: &mut P2PServer,
     aggregate: SignedPqAggregate,
     committee_index: CommitteeIndex,
     attesting_indices: Vec<ValidatorIndex>,
+    handoff: Option<ethlambda_telemetry::pq_events::Point>,
 ) {
-    use ethlambda_telemetry::pq_events::{cl::Publication, duty};
+    use ethlambda_telemetry::pq_events::{self, duty, waggle as telemetry};
 
     let SignedPqAggregate {
         signed_aggregate_header,
@@ -309,75 +312,62 @@ pub(crate) fn publish(
         .seen_aggregates
         .record_parts(&header.seen_key(), &header.aggregation_bits());
     let header = Arc::new(header);
-    let requested = Publication::invoking();
-    let sent = if seen {
+    let mut publication = handoff.or_else(pq_events::point).and_then(|handoff| {
+        // Waggle names an aggregate by its `AggregateID`, where gossipsub
+        // names a message by its ID.
+        let id = AggregateId::of(&header.signed_header.message);
+        let topic = topic_name(digest, BEACON_AGGREGATE_AND_PROOF);
+        let message = telemetry::message(&topic, id.slot, id.aggregator_index, &id.header_root.0);
+        let metadata = super::pq::aggregate_metadata(header.aggregate(), proof.len(), None, None);
+        let extra = duty::publication_metadata(slot, Some(aggregator_index), &proof);
+        telemetry::Publication::open(
+            message,
+            handoff,
+            metadata,
+            extra,
+            slot,
+            aggregator_index,
+            proof_key,
+        )
+    });
+    if seen {
         debug!(
             slot,
             aggregator_index, "Aggregate already seen; not publishing it over Waggle"
         );
-        Err((
-            "duplicate_suppressed",
-            "duplicate",
-            duty::Published::Duplicate,
-        ))
-    } else {
-        let message = AggregateDisseminationMessage::NewAggregate(NewAggregate {
-            header: header.clone(),
-            chunks,
-        });
-        service.messages.try_send(message).map_err(|err| {
-            warn!(slot, aggregator_index, %err, "Waggle service mailbox unavailable; aggregate not published");
-            let reason = match err {
-                mpsc::error::TrySendError::Full(_) => "queue_full",
-                mpsc::error::TrySendError::Closed(_) => "shutdown",
-            };
-            ("failed", reason, duty::Published::Failed)
-        })
-    };
-    let returned = Publication::invoking();
-    if sent.is_ok() {
-        debug!(
+        if let Some(publication) = publication {
+            publication.refused("duplicate_suppressed", "duplicate", None);
+        }
+        return;
+    }
+    if let Some(publication) = &mut publication {
+        publication.entering_mailbox();
+    }
+    let message = AggregateDisseminationMessage::NewAggregate(NewAggregate {
+        header: header.clone(),
+        chunks,
+        publication,
+    });
+    match service.messages.try_send(message) {
+        Ok(()) => debug!(
             slot,
             aggregator_index, "Publishing an aggregate over Waggle"
-        );
-    }
-    if let (Some(requested), Some(returned)) = (requested, returned) {
-        let (outcome, reason, result) = match sent {
-            Ok(()) => ("accepted", "none", duty::Published::Accepted),
-            Err(failed) => failed,
-        };
-        // Waggle names an aggregate by its `AggregateID`, where gossipsub
-        // names a message by its ID.
-        let id = telemetry_id(&AggregateId::of(&header.signed_header.message));
-        let ssz_bytes = telemetry_ssz_bytes(&header, &proof);
-        let metadata =
-            super::pq::aggregate_metadata(header.aggregate(), proof.len(), ssz_bytes, None);
-        let extra = duty::publication_metadata(slot, Some(aggregator_index), &proof);
-        let topic = topic_name(digest, BEACON_AGGREGATE_AND_PROOF);
-        let publication = ethlambda_telemetry::pq_events::gossip::published(
-            &topic,
-            Some(&id),
-            &requested,
-            &returned,
-            outcome,
-            reason,
-            metadata,
-            extra,
-        );
-        if let Some(publication) = publication {
-            duty::published(
-                slot,
-                aggregator_index,
-                proof_key,
-                &publication,
-                &requested,
-                &returned,
-                result,
-            );
+        ),
+        Err(err) => {
+            warn!(slot, aggregator_index, %err, "Waggle service mailbox unavailable; aggregate not published");
+            let (reason, message) = match err {
+                mpsc::error::TrySendError::Full(message) => ("queue_full", message),
+                mpsc::error::TrySendError::Closed(message) => ("shutdown", message),
+            };
+            // The mailbox hands the aggregate back, and its record with it.
+            if let AggregateDisseminationMessage::NewAggregate(NewAggregate {
+                publication: Some(publication),
+                ..
+            }) = message
+            {
+                publication.refused("failed", reason, Some(reason));
+            }
         }
-    }
-    if seen {
-        return;
     }
     hand_on(server, &header, proof, StdInstant::now());
 }
@@ -506,11 +496,13 @@ impl Host for NodeHost {
         header: Arc<CheckedHeader>,
         chunks: Vec<Arc<ProofChunk>>,
         peer_id: PeerId,
+        delivery: Option<ethlambda_telemetry::pq_events::waggle::Delivery>,
     ) -> Result<(), HostError> {
         let complete = WaggleAggregateComplete {
             header,
             chunks,
             peer_id,
+            delivery,
             reply: self.messages.clone(),
             received_at: StdInstant::now(),
         };
@@ -539,6 +531,9 @@ pub(crate) struct WaggleAggregateComplete {
     header: Arc<CheckedHeader>,
     chunks: Vec<Arc<ProofChunk>>,
     peer_id: PeerId,
+    /// What telemetry observed of the service's tracking of the aggregate,
+    /// when its `pq` family is on.
+    delivery: Option<ethlambda_telemetry::pq_events::waggle::Delivery>,
     /// The service's mailbox, for the outcome.
     reply: mpsc::Sender<AggregateDisseminationMessage>,
     received_at: StdInstant,
@@ -559,20 +554,6 @@ pub(crate) struct WaggleAggregateChecked {
     rechecks: u32,
     /// The name telemetry tracks the aggregate under, when it does.
     telemetry_id: Option<String>,
-}
-
-/// The name telemetry knows a Waggle aggregate by: its `AggregateID`, where a
-/// gossipsub message has its message ID.
-fn telemetry_id(id: &AggregateId) -> String {
-    use libssz::SszEncode as _;
-    format!("0x{}", hex::encode(id.to_ssz()))
-}
-
-/// The size telemetry reports as a Waggle aggregate's: its signed header and
-/// its proof, which is all of it that travels.
-fn telemetry_ssz_bytes(header: &CheckedHeader, proof: &AttestationProof) -> usize {
-    use libssz::SszEncode as _;
-    header.signed_header.to_ssz().len() + proof.len()
 }
 
 /// How long a complete aggregate whose vote block is not imported yet waits
@@ -653,6 +634,7 @@ impl Handler<WaggleAggregateComplete> for P2PServer {
             header,
             chunks,
             peer_id,
+            delivery,
             reply,
             received_at,
         } = msg;
@@ -661,27 +643,23 @@ impl Handler<WaggleAggregateComplete> for P2PServer {
             Ok(proof) => proof,
             Err(err) => {
                 debug!(%err, %peer_id, "A complete aggregate's chunks do not reassemble");
+                // Its tracking ends without a receipt: there is no aggregate.
+                if let Some(delivery) = delivery {
+                    delivery.assembly_failed();
+                }
                 send_outcome(&reply, id, AggregateOutcome::Invalid);
                 return;
             }
         };
         // Telemetry's receipt of a Waggle aggregate is here, where the node
         // first holds all of it, as a gossipsub message's is its delivery.
-        let telemetry_id = self
-            .wire
-            .beacon()
-            .filter(|_| ethlambda_telemetry::pq_events::is_enabled())
-            .map(|wire| {
-                use ethlambda_telemetry::pq_events::gossip;
-                let topic = topic_name(wire.digest_for_slot(id.slot), BEACON_AGGREGATE_AND_PROOF);
-                let gid = telemetry_id(&id);
-                let ssz_bytes = telemetry_ssz_bytes(&header, &proof);
-                gossip::received(&topic, &gid, Some(ssz_bytes), None);
-                let metadata =
-                    super::pq::aggregate_metadata(header.aggregate(), proof.len(), ssz_bytes, None);
-                gossip::annotate(&gid, metadata);
-                gid
-            });
+        let telemetry_id = delivery.map(|delivery| {
+            let key = delivery.received();
+            let metadata =
+                super::pq::aggregate_metadata(header.aggregate(), proof.len(), None, None);
+            ethlambda_telemetry::pq_events::gossip::annotate(&key, metadata);
+            key
+        });
         // The seen cache's two rules, before the proof is checked.
         if let Err(outcome) = header.seen_check(&self.seen_aggregates) {
             debug!(
@@ -781,13 +759,8 @@ impl Handler<WaggleAggregateChecked> for P2PServer {
         let result = match outcome {
             Outcome::Accept => {
                 observe_arrival(&self.store, id.slot, received_at);
-                if let (Some(gid), Some(wire)) = (&telemetry_id, self.wire.beacon()) {
-                    let topic =
-                        topic_name(wire.digest_for_slot(id.slot), BEACON_AGGREGATE_AND_PROOF);
-                    ethlambda_telemetry::pq_events::duty::remember_message(
-                        &proof,
-                        serde_json::json!({ "topic": topic, "gossip_id": gid }),
-                    );
+                if let Some(message) = telemetry_id.as_deref().and_then(gossip::message_of) {
+                    ethlambda_telemetry::pq_events::duty::remember_message(&proof, message);
                 }
                 let pooled = hand_on(self, &header, proof, received_at);
                 if let Some(gid) = &telemetry_id {
@@ -948,7 +921,7 @@ mod tests {
             proof,
         };
 
-        publish(&mut server, posted.clone(), 0, vec![1, 2]);
+        publish(&mut server, posted.clone(), 0, vec![1, 2], None);
         let Ok(AggregateDisseminationMessage::NewAggregate(new)) = mailbox.try_recv() else {
             panic!("the service is handed the aggregate");
         };
@@ -961,7 +934,7 @@ mod tests {
         }
         assert_eq!(server.store.pq_aggregate_pool().len(), 1);
 
-        publish(&mut server, posted, 0, vec![1, 2]);
+        publish(&mut server, posted, 0, vec![1, 2], None);
         assert!(
             mailbox.try_recv().is_err(),
             "a seen aggregate is not published"
