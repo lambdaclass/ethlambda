@@ -196,15 +196,22 @@ impl PqValidated {
         } = &self
         {
             if outcome == Outcome::Accept {
-                let inserted = pool_aggregate(&server.store, signed, attesting_indices);
+                let pooled = pool_aggregate(&server.store, signed, attesting_indices);
                 if let Some(gid) = pq_aggregate_id {
+                    use ethlambda_storage::pools::PqPoolInsert;
+                    // `usable` is stamped first, at the insertion it times.
+                    ethlambda_telemetry::pq_events::gossip::pool_result(
+                        gid,
+                        match pooled {
+                            Some(PqPoolInsert::Inserted) => "inserted",
+                            Some(PqPoolInsert::Covered) => "covered",
+                            Some(PqPoolInsert::BelowRetention) => "expired",
+                            Some(PqPoolInsert::NotBetter) | None => "not_better",
+                        },
+                    );
                     ethlambda_telemetry::pq_events::duty::remember_message(
                         &signed.message.proof,
                         serde_json::json!({ "topic": topic, "gossip_id": gid }),
-                    );
-                    ethlambda_telemetry::pq_events::gossip::pool_result(
-                        gid,
-                        if inserted { "inserted" } else { "covered" },
                     );
                 }
             } else if outcome == Outcome::Ignore(IgnoreReason::Overloaded)
@@ -290,22 +297,22 @@ fn pool_aggregate(
     store: &Store,
     signed: &pq::SignedAggregateAndProof,
     attesting_indices: &[ValidatorIndex],
-) -> bool {
+) -> Option<ethlambda_storage::pools::PqPoolInsert> {
     let aggregate = &signed.message.aggregate;
     let committees = get_committee_indices(&aggregate.committee_bits);
     // Gossip validation accepts single-committee aggregates only.
     let [committee_index] = committees[..] else {
-        return false;
+        return None;
     };
     store
         .pq_signature_pool()
         .note_broadcast(&aggregate.data, committee_index, attesting_indices);
-    store.pq_aggregate_pool().insert(PooledPqAggregate {
+    Some(store.pq_aggregate_pool().insert_outcome(PooledPqAggregate {
         attestation: aggregate.clone(),
         committee_index,
         attesting_indices: attesting_indices.to_vec(),
         proof: signed.message.proof.clone(),
-    })
+    }))
 }
 
 fn map_pq_outcome(outcome: Outcome) -> (&'static str, &'static str) {
@@ -613,11 +620,14 @@ pub(crate) fn publish_pq_gossip(
             Some(agg.message.aggregator_index),
             &agg.message.proof,
         );
+        let topic_hash = IdentTopic::new(topic.clone()).hash();
+        let message_id = crate::published_message_id(&topic_hash, &bytes);
         Some(Box::new(crate::swarm_adapter::PqPublishHook::Aggregate {
             slot,
             aggregator_index: agg.message.aggregator_index,
             metadata,
             extra,
+            message_id: format!("0x{}", hex::encode(&message_id.0)),
         }))
     } else {
         None
