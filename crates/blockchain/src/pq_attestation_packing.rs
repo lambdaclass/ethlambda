@@ -530,18 +530,24 @@ impl PreparedPqAttestations {
                 "Packed the next PQ block's attestations ahead of its slot"
             );
             // Installed by the send, if it reaches the prepared slot: the
-            // record closes on that, and the proof is keyed beforehand so
-            // the result goes out as the only copy.
-            let installation = packed.installation.clone();
-            let proof_key = ethlambda_telemetry::pq_events::duty::proof_key(&packed.proof);
+            // record closes on that. The proof is linked to its operation
+            // before the send, which can wake a production that reads the
+            // link at once, and keyed beforehand so the result goes out as
+            // the only copy.
+            let pending = packed.installation.take();
+            if let Some((completion, _)) = &pending
+                && let Some(operation) = completion.operation()
+                && let Some(proof_key) =
+                    ethlambda_telemetry::pq_events::duty::proof_key(&packed.proof)
+            {
+                ethlambda_telemetry::pq_events::duty::remember_result_key(proof_key, operation);
+            }
             let sent = claim.packed.send(Some(Arc::new(packed)));
-            if let Some((completion, kind)) = installation.take() {
+            if let Some((completion, kind)) = pending {
                 if sent.is_err() {
                     completion.discard("cancelled", "other");
-                } else if let Some(operation) = completion.ready(kind)
-                    && let Some(proof_key) = proof_key
-                {
-                    ethlambda_telemetry::pq_events::duty::remember_result_key(proof_key, operation);
+                } else {
+                    let _ = completion.ready(kind);
                 }
             }
         });

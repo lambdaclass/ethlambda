@@ -49,6 +49,11 @@ pub struct Completion {
 }
 
 impl Completion {
+    /// The operation this completion closes.
+    pub fn operation(&self) -> Option<Reference> {
+        self.operation.clone()
+    }
+
     pub fn ready(mut self, kind: &'static str) -> Option<Reference> {
         let recorder = global()?;
         let point = recorder.point();
