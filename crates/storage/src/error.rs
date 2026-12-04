@@ -42,6 +42,22 @@ pub enum Error {
          wipe the data directory and resync"
     )]
     DbVersionMismatch { found: u64, expected: u64 },
+    /// The data directory holds PQ fork states written under another revision
+    /// of the fork's state than this build's
+    /// ([`PQ_STATE_REVISION`](crate::store::PQ_STATE_REVISION)). Such a state
+    /// decodes, since its layout is the same, and means something else: a
+    /// preregistration deadline that was a slot would be read as an epoch.
+    /// There is no migration, for the reason [`Error::DbVersionMismatch`] has
+    /// none.
+    ///
+    /// `found` is `None` for a directory written before the revision was
+    /// recorded.
+    #[error(
+        "data directory holds PQ fork states written under {}, and this build reads revision \
+         {expected}; wipe the data directory and resync",
+        .found.map_or("an earlier revision of the fork's state".to_owned(), |found| format!("revision {found}"))
+    )]
+    PqStateRevisionMismatch { found: Option<u64>, expected: u64 },
     /// The data directory was written by a process running the other SSZ
     /// preset. The preset sets every preset-sized container bound, so the
     /// states already written have a different shape than this process would

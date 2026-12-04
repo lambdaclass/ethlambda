@@ -1,12 +1,16 @@
 //! EIP-8483's block processing (consensus-specs
 //! `specs/_features/eip8483/beacon-chain.md`, on the `pq` branch at
-//! `4c296784bb6ff54cbdcf72ebdda2a1057cce8893`).
+//! `66f143ec87da07452e3059b0954584014043125e`).
 //!
 //! Gloas's block processing, with two more execution-layer request lists in
 //! the parent payload: validators and builders register post-quantum material
-//! the PQ fork adopts. Everything but [`apply_parent_execution_payload`] and the
-//! two request processors is gloas's own code, reached through the
+//! the PQ fork adopts. Everything but the parent payload's two functions and
+//! the two request processors is gloas's own code, reached through the
 //! gloas-family view (`containers::GloasFamily`).
+//!
+//! A registration is removed when its validator or builder initiates an exit
+//! (`helpers::mutators::remove_{validator,builder}_pq_registration`, called
+//! where gloas's code initiates one), after which it cannot register again.
 //!
 //! # A newer gloas underneath
 //!
@@ -21,10 +25,11 @@
 
 use crate::beacon::config::Config;
 use crate::beacon::constants;
-use crate::beacon::containers::{BeaconState, eip8483};
+use crate::beacon::containers::{BeaconState, eip8483, gloas};
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::helpers::accessors::{ActiveBalanceCache, PubkeyIndexCache};
-use crate::beacon::helpers::electra::has_execution_withdrawal_credential;
+use crate::beacon::helpers::electra::has_compounding_withdrawal_credential;
+use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::preset;
 use crate::beacon::primitives::{HashTreeRoot as _, ValidatorIndex};
 use crate::beacon::stf::signatures::SignatureBatch;
@@ -95,7 +100,14 @@ pub fn process_block(
     Ok(())
 }
 
-/// `process_parent_execution_payload`: gloas's, over EIP-8483's requests.
+/// `process_parent_execution_payload` (modified in EIP-8483): gloas's, over
+/// EIP-8483's requests.
+///
+/// The first block after the fork may build on a full parent from before it,
+/// whose bid commits to gloas's `ExecutionRequests`: a type with another
+/// root even for the same content, and the upgrade cannot recompute the
+/// commitment, since the state holds only the root. Such a parent's requests
+/// are verified against the gloas type and carry no PQ registration.
 pub fn process_parent_execution_payload(
     state: &mut BeaconState,
     block: &eip8483::BeaconBlock,
@@ -116,9 +128,33 @@ pub fn process_parent_execution_payload(
         return Ok(());
     }
 
+    // [New in EIP8483]
+    let requests_root = if compute_epoch_at_slot(parent_bid.slot) < config.eip8483_fork_epoch {
+        // Parent was FULL before the fork: its bid commits to the gloas type.
+        verify(
+            requests.validator_pq_registrations.is_empty(),
+            "process_parent_execution_payload: len(requests.validator_pq_registrations) == 0",
+        )?;
+        verify(
+            requests.builder_pq_registrations.is_empty(),
+            "process_parent_execution_payload: len(requests.builder_pq_registrations) == 0",
+        )?;
+        gloas::ExecutionRequests {
+            deposits: requests.deposits.clone(),
+            withdrawals: requests.withdrawals.clone(),
+            consolidations: requests.consolidations.clone(),
+            builder_deposits: requests.builder_deposits.clone(),
+            builder_exits: requests.builder_exits.clone(),
+        }
+        .hash_tree_root()
+    } else {
+        requests.hash_tree_root()
+    };
+
+    // Parent was FULL: verify the bid commitment and apply the payload.
     verify(
-        requests.hash_tree_root() == parent_bid.execution_requests_root,
-        "process_parent_execution_payload: hash_tree_root(requests) == parent_bid.execution_requests_root",
+        requests_root == parent_bid.execution_requests_root,
+        "process_parent_execution_payload: requests_root == parent_bid.execution_requests_root",
     )?;
     apply_parent_execution_payload(state, requests, config, active_balances, pubkey_indices)
 }
@@ -208,10 +244,10 @@ fn eip8483_state<'a>(
 }
 
 /// `process_validator_pq_registration_request`. Invalid requests are ignored.
-/// No status is checked, so pending, active, exited and slashed validators can
-/// all register, as long as the request comes from their withdrawal address
-/// and neither half of its PQ data is registered already, to anyone,
-/// themselves included.
+/// A pending or active validator with compounding (`0x02`) credentials can
+/// register, as long as the request comes from its withdrawal address and the
+/// first 32 bytes of its PQ data, the public key, are not registered already,
+/// to anyone, itself included. A validator that has initiated an exit cannot.
 pub fn process_validator_pq_registration_request(
     state: &mut BeaconState,
     request: &eip8483::ValidatorPqRegistrationRequest,
@@ -225,8 +261,12 @@ pub fn process_validator_pq_registration_request(
     let validator_index = validator_index as ValidatorIndex;
     let validator = state.validator(validator_index)?;
 
-    // Verify the validator has execution withdrawal credentials.
-    if !has_execution_withdrawal_credential(validator) {
+    // Verify the validator has not initiated an exit.
+    if validator.exit_epoch != constants::FAR_FUTURE_EPOCH {
+        return Ok(());
+    }
+    // Verify the validator has compounding withdrawal credentials.
+    if !has_compounding_withdrawal_credential(validator) {
         return Ok(());
     }
     // Verify the request comes from the validator's withdrawal address.
@@ -235,11 +275,12 @@ pub fn process_validator_pq_registration_request(
     }
 
     let inner = eip8483_state(state, "process_validator_pq_registration_request")?;
-    let (key_half, vrf_half) = request.pq_data.split_at(32);
-    // Verify the PQ data is not already registered.
-    if inner.validator_pq_registrations.iter().any(|registration| {
-        registration.pq_data[..32] == *key_half || registration.pq_data[32..] == *vrf_half
-    }) {
+    // Verify the first 32 bytes of the PQ data are not already registered.
+    if inner
+        .validator_pq_registrations
+        .iter()
+        .any(|registration| registration.pq_data[..32] == request.pq_data[..32])
+    {
         return Ok(());
     }
 
@@ -263,8 +304,9 @@ pub fn process_validator_pq_registration_request(
 }
 
 /// `process_builder_pq_registration_request`. Invalid requests are ignored.
-/// Active and exited builders can both register, as long as the request comes
-/// from their execution address and its PQ data is not registered already.
+/// A pending or active builder can register, as long as the request comes
+/// from its execution address and its PQ data is not registered already. A
+/// builder that has initiated an exit cannot.
 pub fn process_builder_pq_registration_request(
     state: &mut BeaconState,
     request: &eip8483::BuilderPqRegistrationRequest,
@@ -278,6 +320,10 @@ pub fn process_builder_pq_registration_request(
         return Ok(());
     };
 
+    // Verify the builder has not initiated an exit.
+    if builder.withdrawable_epoch != constants::FAR_FUTURE_EPOCH {
+        return Ok(());
+    }
     // Verify the request comes from the builder's execution address.
     if builder.execution_address != request.source_address {
         return Ok(());
@@ -362,4 +408,335 @@ pub fn get_execution_requests_list(requests: &eip8483::ExecutionRequests) -> Vec
             entry
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::beacon::constants::{
+        COMPOUNDING_WITHDRAWAL_PREFIX, ETH1_ADDRESS_WITHDRAWAL_PREFIX, FAR_FUTURE_EPOCH,
+    };
+    use crate::beacon::fork::ForkName;
+    use crate::beacon::helpers::electra::initiate_validator_exit;
+    use crate::beacon::helpers::test_state::with_validators_at;
+    use crate::beacon::primitives::{BlsPubkey, Bytes32, ExecutionAddress, ExecutionBlockHash};
+    use crate::beacon::stf::electra::process_consolidation_request;
+    use crate::beacon::stf::gloas::process_builder_exit_request;
+
+    fn inner(state: &mut BeaconState) -> &mut eip8483::BeaconState {
+        match state {
+            BeaconState::Eip8483(inner) => inner,
+            _ => unreachable!("an EIP-8483 state"),
+        }
+    }
+
+    /// Gives validator `index` its own key and credentials of `prefix` paying
+    /// an address of its own, and returns both.
+    fn credentialed(
+        state: &mut BeaconState,
+        index: u64,
+        prefix: u8,
+    ) -> (BlsPubkey, ExecutionAddress) {
+        let address = ExecutionAddress::repeat_byte(index as u8 + 1);
+        let pubkey = BlsPubkey([index as u8 + 1; 48]);
+        let validator = state.validator_mut(index).unwrap();
+        validator.pubkey = pubkey;
+        validator.withdrawal_credentials = Bytes32::ZERO;
+        validator.withdrawal_credentials.0[0] = prefix;
+        validator.withdrawal_credentials.0[12..].copy_from_slice(&address.0);
+        (pubkey, address)
+    }
+
+    /// PQ data whose key half is `key` and whose other half is `rest`.
+    fn pq_data(key: u8, rest: u8) -> eip8483::PqData {
+        let mut data = [rest; 64];
+        data[..32].fill(key);
+        data
+    }
+
+    fn register(state: &mut BeaconState, index: u64, prefix: u8, data: eip8483::PqData) {
+        let (validator_pubkey, source_address) = credentialed(state, index, prefix);
+        let request = eip8483::ValidatorPqRegistrationRequest {
+            source_address,
+            validator_pubkey,
+            pq_data: data,
+        };
+        process_validator_pq_registration_request(state, &request).unwrap();
+    }
+
+    fn registered(state: &mut BeaconState) -> Vec<(u64, eip8483::PqData)> {
+        inner(state)
+            .validator_pq_registrations
+            .iter()
+            .map(|registration| (registration.validator_index, registration.pq_data))
+            .collect()
+    }
+
+    #[test]
+    fn only_a_compounding_validator_that_has_not_exited_registers() {
+        let mut state = with_validators_at(ForkName::Eip8483, 8);
+        // `0x01` credentials are execution credentials, but not compounding.
+        register(
+            &mut state,
+            0,
+            ETH1_ADDRESS_WITHDRAWAL_PREFIX,
+            pq_data(0xa0, 1),
+        );
+        assert!(registered(&mut state).is_empty());
+        // An exiting validator cannot register.
+        state.validator_mut(1).unwrap().exit_epoch = 5;
+        register(
+            &mut state,
+            1,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa1, 1),
+        );
+        assert!(registered(&mut state).is_empty());
+
+        register(
+            &mut state,
+            2,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa2, 1),
+        );
+        assert_eq!(registered(&mut state), [(2, pq_data(0xa2, 1))]);
+    }
+
+    #[test]
+    fn only_the_first_half_of_the_pq_data_must_be_new() {
+        let mut state = with_validators_at(ForkName::Eip8483, 8);
+        register(
+            &mut state,
+            0,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa0, 7),
+        );
+        // A key already registered is refused, to its own validator too.
+        register(
+            &mut state,
+            1,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa0, 8),
+        );
+        register(
+            &mut state,
+            0,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa0, 9),
+        );
+        assert_eq!(registered(&mut state), [(0, pq_data(0xa0, 7))]);
+        // The second half may repeat: another validator's, and its own when
+        // it registers a new key over its old one.
+        register(
+            &mut state,
+            1,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa1, 7),
+        );
+        register(
+            &mut state,
+            0,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa2, 7),
+        );
+        assert_eq!(
+            registered(&mut state),
+            [(0, pq_data(0xa2, 7)), (1, pq_data(0xa1, 7))]
+        );
+    }
+
+    #[test]
+    fn an_exit_removes_the_validators_registration_for_good() {
+        let mut state = with_validators_at(ForkName::Eip8483, 8);
+        let config = Config::active();
+        for index in 0..3 {
+            register(
+                &mut state,
+                index,
+                COMPOUNDING_WITHDRAWAL_PREFIX,
+                pq_data(0xa0 + index as u8, 1),
+            );
+        }
+        initiate_validator_exit(&mut state, 1, &config, None).unwrap();
+        assert_ne!(state.validator(1).unwrap().exit_epoch, FAR_FUTURE_EPOCH);
+        // The others keep theirs, in order.
+        assert_eq!(
+            registered(&mut state),
+            [(0, pq_data(0xa0, 1)), (2, pq_data(0xa2, 1))]
+        );
+        // A second call, for a validator already exiting, removes nothing.
+        initiate_validator_exit(&mut state, 1, &config, None).unwrap();
+        assert_eq!(registered(&mut state).len(), 2);
+        // And the exited validator cannot register again.
+        register(
+            &mut state,
+            1,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xb1, 1),
+        );
+        assert_eq!(registered(&mut state).len(), 2);
+    }
+
+    #[test]
+    fn a_consolidation_removes_the_sources_registration() {
+        // 200 validators: the minimal config's churn then leaves balance for
+        // consolidations (see electra's own consolidation test).
+        let mut state = with_validators_at(ForkName::Eip8483, 200);
+        let mut config = Config::minimal();
+        config.shard_committee_period = 0;
+        register(
+            &mut state,
+            0,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa0, 1),
+        );
+        register(
+            &mut state,
+            1,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa1, 1),
+        );
+        let (source_pubkey, source_address) =
+            credentialed(&mut state, 0, COMPOUNDING_WITHDRAWAL_PREFIX);
+        let target_pubkey = state.validator(1).unwrap().pubkey;
+
+        let request = crate::beacon::containers::electra::ConsolidationRequest {
+            source_address,
+            source_pubkey,
+            target_pubkey,
+        };
+        process_consolidation_request(
+            &mut state,
+            &request,
+            &config,
+            &ActiveBalanceCache::default(),
+            &PubkeyIndexCache::default(),
+        )
+        .unwrap();
+        assert_ne!(
+            state.validator(0).unwrap().exit_epoch,
+            FAR_FUTURE_EPOCH,
+            "the consolidation must have been initiated"
+        );
+        assert_eq!(registered(&mut state), [(1, pq_data(0xa1, 1))]);
+    }
+
+    #[test]
+    fn a_builder_exit_removes_its_registration_for_good() {
+        let mut state = with_validators_at(ForkName::Eip8483, 8);
+        let config = Config::active();
+        let builder = |seed: u8| gloas::Builder {
+            pubkey: BlsPubkey([seed; 48]),
+            version: constants::PAYLOAD_BUILDER_VERSION,
+            execution_address: ExecutionAddress::repeat_byte(seed),
+            balance: 1_000_000_000,
+            deposit_epoch: 0,
+            withdrawable_epoch: FAR_FUTURE_EPOCH,
+        };
+        let state_inner = inner(&mut state);
+        state_inner.builders = vec![builder(1), builder(2)].into();
+        // Both builders' placement is finalized, so both are active.
+        state_inner.finalized_checkpoint.epoch = 1;
+        let registration = |seed: u8| eip8483::BuilderPqRegistrationRequest {
+            source_address: ExecutionAddress::repeat_byte(seed),
+            builder_pubkey: BlsPubkey([seed; 48]),
+            pq_data: Bytes32::repeat_byte(0xc0 + seed),
+        };
+        process_builder_pq_registration_request(&mut state, &registration(1)).unwrap();
+        process_builder_pq_registration_request(&mut state, &registration(2)).unwrap();
+        assert_eq!(inner(&mut state).builder_pq_registrations.len(), 2);
+
+        let exit = gloas::BuilderExitRequest {
+            source_address: ExecutionAddress::repeat_byte(1),
+            pubkey: BlsPubkey([1; 48]),
+        };
+        process_builder_exit_request(&mut state, &exit, &config).unwrap();
+        let state_inner = inner(&mut state);
+        assert_ne!(state_inner.builders[0].withdrawable_epoch, FAR_FUTURE_EPOCH);
+        let left: Vec<BlsPubkey> = state_inner
+            .builder_pq_registrations
+            .iter()
+            .map(|registration| registration.builder_pubkey)
+            .collect();
+        assert_eq!(left, [BlsPubkey([2; 48])]);
+
+        // The exited builder cannot register again, with new data either.
+        let again = eip8483::BuilderPqRegistrationRequest {
+            pq_data: Bytes32::repeat_byte(0xee),
+            ..registration(1)
+        };
+        process_builder_pq_registration_request(&mut state, &again).unwrap();
+        assert_eq!(inner(&mut state).builder_pq_registrations.len(), 1);
+    }
+
+    /// A full parent from before the fork committed to gloas's requests type;
+    /// one from after it, to EIP-8483's.
+    #[test]
+    fn a_pre_fork_parents_requests_are_checked_against_the_gloas_type() {
+        let slots_per_epoch = preset::slots_per_epoch();
+        let fork_epoch = 4;
+        let mut config = Config::active();
+        config.eip8483_fork_epoch = fork_epoch;
+
+        let requests = eip8483::ExecutionRequests::default();
+        let extended_root = requests.hash_tree_root();
+        let gloas_root = gloas::ExecutionRequests::default().hash_tree_root();
+        assert_ne!(
+            extended_root, gloas_root,
+            "the two types commit differently"
+        );
+
+        let parent_hash = ExecutionBlockHash::repeat_byte(0x42);
+        let run = |parent_slot: u64, committed, requests: &eip8483::ExecutionRequests| {
+            let mut state = with_validators_at(ForkName::Eip8483, 8);
+            let state_inner = inner(&mut state);
+            state_inner.slot = fork_epoch * slots_per_epoch + 1;
+            state_inner.latest_execution_payload_bid.slot = parent_slot;
+            state_inner.latest_execution_payload_bid.block_hash = parent_hash;
+            state_inner
+                .latest_execution_payload_bid
+                .execution_requests_root = committed;
+            let mut block = eip8483::BeaconBlock::default();
+            // The bid builds on the parent's payload: the parent was FULL.
+            block
+                .body
+                .signed_execution_payload_bid
+                .message
+                .parent_block_hash = parent_hash;
+            block.body.parent_execution_requests = requests.clone();
+            process_parent_execution_payload(
+                &mut state,
+                &block,
+                &config,
+                &ActiveBalanceCache::default(),
+                &PubkeyIndexCache::default(),
+            )
+        };
+
+        let pre_fork = fork_epoch * slots_per_epoch - 1;
+        let post_fork = fork_epoch * slots_per_epoch;
+        run(pre_fork, gloas_root, &requests).unwrap();
+        assert!(run(pre_fork, extended_root, &requests).is_err());
+        run(post_fork, extended_root, &requests).unwrap();
+        assert!(run(post_fork, gloas_root, &requests).is_err());
+
+        // A pre-fork payload cannot have carried a PQ registration.
+        let mut with_registration = requests.clone();
+        with_registration.validator_pq_registrations =
+            vec![eip8483::ValidatorPqRegistrationRequest {
+                source_address: Default::default(),
+                validator_pubkey: BlsPubkey([9; 48]),
+                pq_data: pq_data(1, 1),
+            }]
+            .into();
+        assert!(run(pre_fork, gloas_root, &with_registration).is_err());
+        let mut with_registration = requests.clone();
+        with_registration.builder_pq_registrations = vec![eip8483::BuilderPqRegistrationRequest {
+            source_address: Default::default(),
+            builder_pubkey: BlsPubkey([9; 48]),
+            pq_data: Bytes32::repeat_byte(1),
+        }]
+        .into();
+        assert!(run(pre_fork, gloas_root, &with_registration).is_err());
+    }
 }

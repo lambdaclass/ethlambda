@@ -872,6 +872,33 @@ mod tests {
         ));
     }
 
+    /// A slot whose start time does not fit in a `u64` of milliseconds is in
+    /// the future and nothing else (consensus-specs #5895): the saturating
+    /// slot start reads as later than any clock, so no rule takes such a
+    /// message for a current or past one.
+    #[test]
+    fn a_far_future_slot_is_future_and_neither_current_nor_past() {
+        use super::execution_payload_bid::is_current_or_next_slot;
+        use super::proposer_preferences::is_past_slot;
+        let config = Config {
+            genesis_time: 100,
+            ..Config::mainnet()
+        };
+        for now_ms in [0, 100_000, 100_000 + 7 * config.slot_duration_ms] {
+            for slot in [
+                u64::MAX,
+                u64::MAX - 1,
+                u64::MAX / config.slot_duration_ms + 1,
+            ] {
+                assert!(is_future_slot(&config, slot, now_ms));
+                assert!(!is_past_slot(&config, slot, now_ms));
+                assert!(!is_current_slot(&config, slot, now_ms));
+                assert!(!is_current_or_next_slot(&config, slot, now_ms));
+            }
+            assert!(is_future_epoch(&config, u64::MAX, now_ms));
+        }
+    }
+
     #[test]
     fn the_current_slot_holds_within_the_clock_disparity_at_either_edge() {
         let config = Config {

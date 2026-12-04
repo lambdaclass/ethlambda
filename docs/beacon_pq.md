@@ -1,20 +1,27 @@
 # The PQ fork
 
 consensus-specs' `pq` branch (pinned here at
-`4c296784bb6ff54cbdcf72ebdda2a1057cce8893`, pq-devnet-1's spec) specifies an emergency fork that
+`66f143ec87da07452e3059b0954584014043125e`, pq-devnet-2's spec) specifies an emergency fork that
 replaces BLS with leanXMSS, a hash-based signature scheme believed secure
 against a quantum adversary. It comes as two feature forks after gloas:
 
 1. **EIP-8483** (`specs/_features/eip8483`): validators and builders register
    post-quantum material through two new execution-layer requests. A validator
    registers 64 bytes (an XMSS key and a VRF root), a builder 32 (an XMSS key).
-   Nothing else changes.
+   A validator needs compounding credentials to register, only the key half
+   of its 64 bytes has to be new, and a registration is removed when its
+   validator or builder initiates an exit, which also ends its right to
+   register. Nothing else changes.
 2. **PQ** (`specs/_features/pq`): every validator and builder adopts the key it
    registered, BLS signatures become XMSS ones, sync committees and the light
    client protocol go, RANDAO reveals become VRF proofs, attestations lose their
    signatures to a block-wide STARK proof, voluntary exits move to the execution
    layer, and deposits carry a VRF root instead of a signature, guarded by
-   preregistrations (EIP-8205). A validator or builder that registered
+   preregistrations (EIP-8205). A preregistration binds its key from the
+   request until the epoch transition sweeps it, once the latest payload's
+   epoch reaches its `expiry_epoch` (`PREREGISTRATION_EXPIRY_EPOCHS` after
+   the epoch it was stored in); until then a second request for the key is a
+   no-op, expired or not. A validator or builder that registered
    nothing takes `keccak256(pubkey + domain)` of its BLS key as its XMSS key
    (and, a validator, as its VRF root), against which nothing verifies, and
    is exited (`compute_legacy_xmss_pubkey`, `compute_legacy_vrf_root`; SHA-256
@@ -522,17 +529,16 @@ asks for again.
 ## Running a devnet
 
 ethpandaops/ethereum-package's `pq` branch runs PQ-at-genesis devnets with
-ethlambda as beacon node, validator client or both. This branch follows
-consensus-specs `pq` at `4c296784`, pq-devnet-1's spec
-(`notes.ethereum.org/@ethpandaops/pq-devnet-1`), and runs leanVM bindings
-v0.19.2, the release pq-devnet-2 names. The other clients need not run that
-release, only one with the same leanVM `PROTOCOL_VERSION`: v0.19.0,
-pq-devnet-1's, makes and verifies the same proofs (see [Proofs](#proofs)).
-The example below names pq-devnet-0's images for the other clients; swap in
-their pq-devnet-1 images once published (the notes list them as TBD). Build
-the image from the
-repository root (`docker build -t ethlambda:pq-local .`: the node proves in
-process, so there is no sidecar to ship), then `kurtosis run
+ethlambda as beacon node, validator client or both. This branch targets
+pq-devnet-2: consensus-specs `pq` at `66f143ec` and leanVM bindings v0.19.2
+(v0.19.0, pq-devnet-1's, makes and verifies the same proofs; see
+[Proofs](#proofs)). The example below names pq-devnet-0's images for the
+other clients; swap in their pq-devnet-2 images. A data directory in which a
+build from before this pin left PQ states is refused at startup, since its
+preregistration deadlines are slots (`pq_state_revision`, see
+[data_storage.md](./data_storage.md#format-and-shape-tags)): wipe it. Build
+the image from the repository root (`docker build -t ethlambda:pq-local .`:
+the node proves in process, so there is no sidecar to ship), then `kurtosis run
 --enclave pq <ethereum-package at pq> --args-file params.yaml` with, for
 example, ethlambda next to Teku and Lodestar, and Silver's beacon node behind
 ethlambda's validator client (Silver has no client of its own):
@@ -684,19 +690,25 @@ No consensus-specs release ships fixtures for either fork. The pyspec on the
 
 ```sh
 git clone https://github.com/ethereum/consensus-specs && cd consensus-specs
-git checkout 4c296784bb6ff54cbdcf72ebdda2a1057cce8893
+git checkout 66f143ec87da07452e3059b0954584014043125e
 make test reftests=true fork=eip8483 preset=minimal
 make test reftests=true fork=pq preset=minimal
 ```
 
 `reftests/` then holds `tests/minimal/{eip8483,pq}/...`, which unpack beside
-the release's own forks under `consensus-spec-tests/tests/minimal/`. The
-generator runs with XMSS inactive (key generation takes minutes in EthLib's
-reference implementation), so the fixtures carry stub signatures and empty
-proofs; the spec-test binary calls `helpers::pq::disable_xmss_verification`
-for that reason, which accepts every XMSS signature and STARK proof the way
-the pyspec's inactive stubs do. `GetLeafIndex` and the self-build empty
-signature are still read from the bytes, as the pyspec's are.
+the release's own forks under `consensus-spec-tests/tests/minimal/`. Up to
+`4c296784` the generator ran with XMSS inactive (key generation took minutes
+in EthLib's reference implementation), so the fixtures carried stub
+signatures and empty proofs; the spec-test binary calls
+`helpers::pq::disable_xmss_verification` for that reason, which accepts
+every XMSS signature and STARK proof the way the pyspec's inactive stubs do.
+`GetLeafIndex` and the self-build empty signature are still read from the
+bytes, as the pyspec's are. At this pin the generator signs with real
+leanXMSS keys wherever a case has signatures on (`c3e76688`, py-lean-pq
+0.19.0; block proofs are still the concatenation), so a case that expects a
+bad signature to be refused cannot pass while the binary keeps verification
+off: the binary has to verify where the case does before these fixtures
+mean what they say.
 
 The runners route both forks' cases already (operations, epoch processing,
 fork choice, rewards; the new `validator_pq_registration_request`,
@@ -721,11 +733,13 @@ generated.
 - The ENR's `attnets` keeps the pre-PQ backbone across the PQ boundary: ethrex's
   `DiscoveryServer` cannot replace the served record at runtime (the same gap
   as its `eth2` entry, see `CLAUDE.md`).
-- Interop at pq-devnet-1's spec (`4c296784`): its genesis and key
-  derivation are still TBD in the devnet notes, and until ethPandaOps'
-  generator and the other clients follow `b5d422b2`'s VRF rule and
-  `4c296784`'s keccak256 legacy keys, a mixed network cannot run. An
-  ethlambda-only network runs on files `ethlambda pq-keys` writes.
+- Interop at pq-devnet-2's spec (`66f143ec`): not run yet. The devnet's
+  notes (`notes.ethereum.org/@ethpandaops/pq-devnet-2`) settle what
+  pq-devnet-1's left open, the key derivation (ERC-8517, which this client
+  follows) and the genesis generator, so a mixed network needs every
+  client's image at this pin: one that still stores `expiry_slot` computes
+  another state root from the first preregistration on. An ethlambda-only
+  network runs on files `ethlambda pq-keys` writes.
 - PQ block production does not weigh builder bids: it self-builds, and the
   PQ builder market it would read is filled but unused.
 - The pubkey index cache keys a pubkey by bytes 1 to 9, all zero for a PQ

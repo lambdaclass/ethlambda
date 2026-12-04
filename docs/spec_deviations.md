@@ -1005,7 +1005,7 @@ signature, whichever way the node answered. Three departures:
 
 ## EIP-8483 and PQ run on a newer gloas than the gloas fork does
 
-consensus-specs' `pq` branch (`4c296784bb6ff54cbdcf72ebdda2a1057cce8893`) is
+consensus-specs' `pq` branch (`66f143ec87da07452e3059b0954584014043125e`) is
 based on a `master` newer than this repository's pin (`v1.7.0-beta.2`). Across
 every fork's `beacon-chain.md`, `fork.md` and `fork-choice.md`, the rules that
 changed in between are the three state-transition rules below, the four
@@ -1073,9 +1073,11 @@ outcome to match.
 
 ## PQ fixtures run with XMSS verification off
 
-consensus-specs generates its EIP-8483 and PQ fixtures with XMSS inactive, so
-their signatures are stubs and their proofs empty, which the pyspec's inactive
-`xmss.Verify` and `stark.VerifyAggregates` accept. The spec-test binary turns
+consensus-specs generated its EIP-8483 and PQ fixtures with XMSS inactive up
+to `4c296784`, so their signatures were stubs and their proofs empty, which
+the pyspec's inactive `xmss.Verify` and `stark.VerifyAggregates` accept (from
+`c3e76688` it signs with real leanXMSS keys where a case has signatures on;
+see `docs/beacon_pq.md`, "Spec fixtures"). The spec-test binary turns
 this crate's verification off the same way
 (`helpers::pq::disable_xmss_verification`, compiled only with the
 `beacon-spec-tests` feature), so no PQ fixture checks a real signature. The
@@ -1104,9 +1106,25 @@ gossip modules implement, so their deliberate departures carry over:
 - **The pubkey-only XMSS signature before any committee derivation.**
 - **"Passes validation" is "post-state is cached".**
 - **The newer master's bid rules are not taken**: the builder bid limit
-  (`get_builder_bid_limit`) and the per-builder bid counts. PQ's bid rule is
-  this repository's gloas bid rule over a PQ builder market, with XMSS
-  signatures and `[Modified in PQ]`'s builder-exit key comparison.
+  (`get_builder_bid_limit`, which from v1.7.0-beta.5 also leaves a builder's
+  pending withdrawals out of the balance it counts) and the per-builder bid
+  counts, the IGNORE of a bid received before the previous slot's payload
+  attestation deadline, and `is_bid_compatible_with_head`'s condition that a
+  bid on the head's parent is for the slot after the head and that the head
+  is late or its proposer equivocated. PQ's bid rule is this repository's
+  gloas bid rule over a PQ builder market, with XMSS signatures and
+  `[Modified in PQ]`'s builder-exit key comparison.
+- **Nor are its two envelope rules**, both new in v1.7.0-beta.5 and inherited
+  by PQ unmodified: the REJECT of a payload with more transactions than
+  `get_max_payload_gas_limit(store, block) // MIN_TRANSACTION_GAS`, and the
+  REJECT of a payload whose `block_hash` is not
+  `compute_execution_block_hash`'s. A node with an execution client has it
+  judge both when the payload reaches it, so a payload failing either is not
+  imported, but this node does relay its envelope first.
+  `MIN_TRANSACTION_GAS` is therefore a config key the node reports as
+  ignored. They move with the gloas pin: a block-hash computation that is
+  wrong refuses every valid payload, and nothing in this repository can
+  check one yet.
 - **The proposer preferences domain is the one the specification names**
   (`compute_fork_version(proposal_epoch)`), where gloas's rule accepts any of
   three candidate domains for other clients' sake.

@@ -1,6 +1,6 @@
 //! The PQ fork's block processing (consensus-specs
 //! `specs/_features/pq/beacon-chain.md`, on the `pq` branch at
-//! `4c296784bb6ff54cbdcf72ebdda2a1057cce8893`).
+//! `66f143ec87da07452e3059b0954584014043125e`).
 //!
 //! Gloas's block processing with leanXMSS in place of BLS:
 //!
@@ -41,10 +41,10 @@ use crate::beacon::helpers::gloas::{
 use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_signing_root};
 use crate::beacon::helpers::mutators::slash_validator;
 use crate::beacon::helpers::pq::{
-    compute_deposit_pubkey, compute_xmss_leaf_index, get_active_builder_preregistration,
-    get_active_validator_preregistration, get_attestation_statements, get_committee_indices,
-    get_leaf_index, is_builder_bid_leaf_index, is_legacy_pubkey, is_valid_indexed_attestation,
-    is_valid_vrf_proof, pq_state, verify_aggregates, xmss_verify,
+    compute_deposit_pubkey, compute_xmss_leaf_index, get_attestation_statements,
+    get_builder_preregistration, get_committee_indices, get_leaf_index,
+    get_validator_preregistration, is_builder_bid_leaf_index, is_legacy_pubkey,
+    is_valid_indexed_attestation, is_valid_vrf_proof, pq_state, verify_aggregates, xmss_verify,
 };
 use crate::beacon::helpers::predicates::{
     is_active_validator, is_slashable_attestation_data, is_slashable_validator,
@@ -52,7 +52,8 @@ use crate::beacon::helpers::predicates::{
 use crate::beacon::helpers::target_balances::TargetBalanceDelta;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    ExecutionAddress, HashTreeRoot as _, Root, Slot, ValidatorIndex, XmssPubkey, XmssSignature,
+    Epoch, ExecutionAddress, HashTreeRoot as _, Root, Slot, ValidatorIndex, XmssPubkey,
+    XmssSignature,
 };
 use crate::metrics::{StfPhase, timed, try_for_each_timed};
 
@@ -465,6 +466,16 @@ pub fn process_attestation(
 // ---------------------------------------------------------------------------
 
 /// `process_parent_execution_payload`: gloas's, over the PQ fork's requests.
+///
+/// Every full parent is verified against the PQ type, one from before
+/// `PQ_FORK_EPOCH` included: the specification says so in a note, and gives
+/// PQ no branch like EIP-8483's for a pre-fork parent. `upgrade_to_pq` copies
+/// that parent's bid unchanged, so its root commits to EIP-8483's
+/// `ExecutionRequests`, which no PQ requests root equals (the two containers'
+/// active fields differ). The first PQ block can therefore take a pre-fork
+/// parent only as EMPTY. That is the specification's rule and is kept as
+/// written: accepting such a parent as FULL here alone would follow a chain
+/// no other client does. A network that is PQ from genesis never meets it.
 pub fn process_parent_execution_payload(
     state: &mut BeaconState,
     block: &pq::BeaconBlock,
@@ -629,16 +640,16 @@ pub fn get_execution_requests_list(requests: &pq::ExecutionRequests) -> Vec<Vec<
 // Execution-layer requests
 // ---------------------------------------------------------------------------
 
-/// `process_deposit_request` (modified in PQ): an active preregistration of
-/// the key discards a deposit that does not match its binding, and is used up
-/// by one that does.
+/// `process_deposit_request` (modified in PQ): a preregistration of the key
+/// discards a deposit that does not match its binding, and is used up by one
+/// that does.
 pub fn process_deposit_request(
     state: &mut BeaconState,
     request: &electra::DepositRequest,
 ) -> Result<()> {
     let pubkey = compute_deposit_pubkey(&request.pubkey);
     let inner = pq_state(state, "process_deposit_request")?;
-    if let Some(preregistration) = get_active_validator_preregistration(inner, &pubkey) {
+    if let Some(preregistration) = get_validator_preregistration(inner, &pubkey) {
         if request.withdrawal_credentials != preregistration.withdrawal_credentials {
             return Ok(());
         }
@@ -702,7 +713,7 @@ pub fn process_consolidation_request(
 }
 
 /// `process_builder_deposit_request` (modified in PQ): no signature to check,
-/// an active preregistration binds the key's credentials, and a legacy
+/// a preregistration binds the key's credentials, and a legacy
 /// deposit's new builder initiates its exit at once.
 pub fn process_builder_deposit_request(
     state: &mut BeaconState,
@@ -717,7 +728,7 @@ pub fn process_builder_deposit_request(
     let pubkey = compute_deposit_pubkey(&request.pubkey);
     {
         let inner = pq_state(state, "process_builder_deposit_request")?;
-        if let Some(preregistration) = get_active_builder_preregistration(inner, &pubkey) {
+        if let Some(preregistration) = get_builder_preregistration(inner, &pubkey) {
             if request.withdrawal_credentials != preregistration.withdrawal_credentials {
                 return Ok(());
             }
@@ -786,44 +797,38 @@ pub fn process_builder_exit_request(
 
 /// `process_validator_preregistration_request` (EIP-8205): binds a key that
 /// has no validator and no pending deposit to its withdrawal credentials and
-/// VRF root, until `PREREGISTRATION_EXPIRY_SLOTS` from now. An active binding
-/// for the key makes a new request a no-op.
+/// VRF root, until `PREREGISTRATION_EXPIRY_EPOCHS` from the current epoch. A
+/// request is a no-op while the state holds `PREREGISTRATIONS_LIMIT` records
+/// or one for the key, expired or not: the epoch transition's sweep is what
+/// frees both.
 pub fn process_validator_preregistration_request(
     state: &mut BeaconState,
     request: &pq::ValidatorPreregistrationRequest,
 ) -> Result<()> {
     let pubkey = request.pubkey;
-    let record_key = pubkey.to_request_key();
-    let registered = state
-        .iter_validators()
-        .any(|validator| validator.pubkey == record_key);
-    let inner = pq_state(state, "process_validator_preregistration_request")?;
-
-    if get_active_validator_preregistration(inner, &pubkey).is_some() {
-        return Ok(());
+    {
+        let inner = pq_state(state, "process_validator_preregistration_request")?;
+        if inner.validator_preregistrations.len() as u64 >= preset::preregistrations_limit() {
+            return Ok(());
+        }
+        if get_validator_preregistration(inner, &pubkey).is_some() {
+            return Ok(());
+        }
+        // A pubkey with a pending deposit cannot be preregistered.
+        if inner
+            .pending_deposits
+            .iter()
+            .any(|deposit| compute_deposit_pubkey(&deposit.pubkey) == pubkey)
+        {
+            return Ok(());
+        }
     }
     // A pubkey with an existing validator cannot be preregistered.
-    if registered {
-        return Ok(());
-    }
-    // A pubkey with a pending deposit cannot be preregistered.
-    if inner
-        .pending_deposits
-        .iter()
-        .any(|deposit| compute_deposit_pubkey(&deposit.pubkey) == pubkey)
+    let record_key = pubkey.to_request_key();
+    if state
+        .iter_validators()
+        .any(|validator| validator.pubkey == record_key)
     {
-        return Ok(());
-    }
-    // Only active records count towards the limit, so the timing of the
-    // garbage-collection sweep does not affect admission.
-    let active = inner
-        .validator_preregistrations
-        .iter()
-        .filter(|record| {
-            crate::beacon::helpers::pq::is_active_validator_preregistration(inner, record)
-        })
-        .count() as u64;
-    if active >= preset::preregistrations_limit() {
         return Ok(());
     }
 
@@ -831,17 +836,11 @@ pub fn process_validator_preregistration_request(
         pubkey,
         withdrawal_credentials: request.withdrawal_credentials,
         vrf_root: request.vrf_root,
-        expiry_slot: expiry_slot(inner.slot)?,
+        expiry_epoch: expiry_epoch(state)?,
     };
-    match inner
+    pq_state(state, "process_validator_preregistration_request")?
         .validator_preregistrations
-        .iter()
-        .position(|record| record.pubkey == pubkey)
-    {
-        // Replace the expired record in place.
-        Some(index) => inner.validator_preregistrations[index] = preregistration,
-        None => inner.validator_preregistrations.push(preregistration),
-    }
+        .push(preregistration);
     Ok(())
 }
 
@@ -854,50 +853,41 @@ pub fn process_builder_preregistration_request(
 ) -> Result<()> {
     let pubkey = request.pubkey;
     let record_key = pubkey.to_request_key();
-    let inner = pq_state(state, "process_builder_preregistration_request")?;
-
-    if get_active_builder_preregistration(inner, &pubkey).is_some() {
-        return Ok(());
-    }
-    // A pubkey with an existing builder cannot be preregistered.
-    if inner
-        .builders
-        .iter()
-        .any(|builder| builder.pubkey == record_key)
     {
-        return Ok(());
-    }
-    let active = inner
-        .builder_preregistrations
-        .iter()
-        .filter(|record| {
-            crate::beacon::helpers::pq::is_active_builder_preregistration(inner, record)
-        })
-        .count() as u64;
-    if active >= preset::preregistrations_limit() {
-        return Ok(());
+        let inner = pq_state(state, "process_builder_preregistration_request")?;
+        if inner.builder_preregistrations.len() as u64 >= preset::preregistrations_limit() {
+            return Ok(());
+        }
+        if get_builder_preregistration(inner, &pubkey).is_some() {
+            return Ok(());
+        }
+        // A pubkey with an existing builder cannot be preregistered.
+        if inner
+            .builders
+            .iter()
+            .any(|builder| builder.pubkey == record_key)
+        {
+            return Ok(());
+        }
     }
 
     let preregistration = pq::BuilderPreregistration {
         pubkey,
         withdrawal_credentials: request.withdrawal_credentials,
-        expiry_slot: expiry_slot(inner.slot)?,
+        expiry_epoch: expiry_epoch(state)?,
     };
-    match inner
+    pq_state(state, "process_builder_preregistration_request")?
         .builder_preregistrations
-        .iter()
-        .position(|record| record.pubkey == pubkey)
-    {
-        Some(index) => inner.builder_preregistrations[index] = preregistration,
-        None => inner.builder_preregistrations.push(preregistration),
-    }
+        .push(preregistration);
     Ok(())
 }
 
-fn expiry_slot(slot: Slot) -> Result<Slot> {
-    slot.checked_add(preset::preregistration_expiry_slots())
+/// `get_current_epoch(state) + PREREGISTRATION_EXPIRY_EPOCHS`.
+fn expiry_epoch(state: &BeaconState) -> Result<Epoch> {
+    get_current_epoch(state)
+        .checked_add(preset::preregistration_expiry_epochs())
         .ok_or(Error::ArithmeticOverflow(
-            "state.slot + PREREGISTRATION_EXPIRY_SLOTS",
+            "get_current_epoch(state) + PREREGISTRATION_EXPIRY_EPOCHS",
         ))
 }
 
@@ -1345,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn preregistrations_bind_deposits_and_expire() {
+    fn a_preregistration_binds_the_deposits_of_its_key() {
         let mut state = with_validators_at(ForkName::Pq, 64);
         let pubkey = XmssPubkey([0x55; 32]);
         let credentials = Bytes32::repeat_byte(0x01);
@@ -1388,6 +1378,187 @@ mod tests {
             unreachable!()
         };
         assert!(inner.validator_preregistrations.is_empty());
+    }
+
+    fn pq_inner(state: &mut BeaconState) -> &mut pq::BeaconState {
+        match state {
+            BeaconState::Pq(inner) => inner,
+            _ => unreachable!("a PQ state"),
+        }
+    }
+
+    /// A stored record names the epoch it stops binding at, and holds its key
+    /// until the sweep drops it: a second request does not replace it.
+    #[test]
+    fn a_preregistration_is_stored_once_with_its_expiry_epoch() {
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        // Mid-epoch, so a deadline counted in slots would differ.
+        let slot = 3 * preset::slots_per_epoch() + 5;
+        pq_inner(&mut state).slot = slot;
+        let expiry_epoch = 3 + preset::preregistration_expiry_epochs();
+
+        let pubkey = XmssPubkey([0x55; 32]);
+        let request = pq::ValidatorPreregistrationRequest {
+            pubkey,
+            withdrawal_credentials: Bytes32::repeat_byte(0x01),
+            vrf_root: Root::repeat_byte(0x77),
+        };
+        process_validator_preregistration_request(&mut state, &request).unwrap();
+        let stored = pq::ValidatorPreregistration {
+            pubkey,
+            withdrawal_credentials: request.withdrawal_credentials,
+            vrf_root: request.vrf_root,
+            expiry_epoch,
+        };
+        assert_eq!(
+            pq_inner(&mut state).validator_preregistrations.to_vec(),
+            std::slice::from_ref(&stored)
+        );
+
+        let builder_request = pq::BuilderPreregistrationRequest {
+            pubkey,
+            withdrawal_credentials: Bytes32::repeat_byte(0x03),
+        };
+        process_builder_preregistration_request(&mut state, &builder_request).unwrap();
+        let stored_builder = pq::BuilderPreregistration {
+            pubkey,
+            withdrawal_credentials: builder_request.withdrawal_credentials,
+            expiry_epoch,
+        };
+        assert_eq!(
+            pq_inner(&mut state).builder_preregistrations.to_vec(),
+            std::slice::from_ref(&stored_builder)
+        );
+
+        // Later requests for the same keys, with other bindings, change
+        // nothing, whatever the latest payload's slot says about expiry.
+        let inner = pq_inner(&mut state);
+        inner.slot = (expiry_epoch + 2) * preset::slots_per_epoch();
+        inner.latest_execution_payload_bid.slot = inner.slot - 1;
+        let rebound = pq::ValidatorPreregistrationRequest {
+            withdrawal_credentials: Bytes32::repeat_byte(0x09),
+            ..request
+        };
+        process_validator_preregistration_request(&mut state, &rebound).unwrap();
+        let rebound = pq::BuilderPreregistrationRequest {
+            withdrawal_credentials: Bytes32::repeat_byte(0x09),
+            ..builder_request
+        };
+        process_builder_preregistration_request(&mut state, &rebound).unwrap();
+        let inner = pq_inner(&mut state);
+        assert_eq!(inner.validator_preregistrations.to_vec(), [stored]);
+        assert_eq!(inner.builder_preregistrations.to_vec(), [stored_builder]);
+    }
+
+    /// The sweep compares the latest payload's epoch, not the state's, with
+    /// each record's `expiry_epoch`, and a swept key can be preregistered
+    /// again.
+    #[test]
+    fn the_expiry_sweep_follows_the_latest_payloads_epoch() {
+        use crate::beacon::stf::epoch::pq::process_preregistration_expiry;
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let slots_per_epoch = preset::slots_per_epoch();
+        let record = |seed: u8, expiry_epoch: Epoch| pq::ValidatorPreregistration {
+            pubkey: XmssPubkey([seed; 32]),
+            expiry_epoch,
+            ..Default::default()
+        };
+        let builder_record = |seed: u8, expiry_epoch: Epoch| pq::BuilderPreregistration {
+            pubkey: XmssPubkey([seed; 32]),
+            expiry_epoch,
+            ..Default::default()
+        };
+        let inner = pq_inner(&mut state);
+        inner.validator_preregistrations = vec![record(1, 9), record(2, 10), record(3, 11)].into();
+        inner.builder_preregistrations = vec![builder_record(4, 10), builder_record(5, 12)].into();
+        // The state is epochs past every deadline, across empty slots: the
+        // last payload is still in epoch 9, whose requests the next block
+        // applies, so only the record expiring at 9 goes.
+        inner.slot = 20 * slots_per_epoch;
+        inner.latest_execution_payload_bid.slot = 10 * slots_per_epoch - 1;
+        process_preregistration_expiry(&mut state).unwrap();
+        let inner = pq_inner(&mut state);
+        assert_eq!(
+            inner.validator_preregistrations.to_vec(),
+            [record(2, 10), record(3, 11)]
+        );
+        assert_eq!(
+            inner.builder_preregistrations.to_vec(),
+            [builder_record(4, 10), builder_record(5, 12)]
+        );
+
+        // A payload in epoch 10 ends the records expiring at 10, in order.
+        inner.latest_execution_payload_bid.slot = 10 * slots_per_epoch;
+        process_preregistration_expiry(&mut state).unwrap();
+        let inner = pq_inner(&mut state);
+        assert_eq!(inner.validator_preregistrations.to_vec(), [record(3, 11)]);
+        assert_eq!(
+            inner.builder_preregistrations.to_vec(),
+            [builder_record(5, 12)]
+        );
+
+        // The swept key is free again, from the state's current epoch.
+        let request = pq::ValidatorPreregistrationRequest {
+            pubkey: XmssPubkey([2; 32]),
+            ..Default::default()
+        };
+        process_validator_preregistration_request(&mut state, &request).unwrap();
+        let renewed = record(2, 20 + preset::preregistration_expiry_epochs());
+        assert_eq!(
+            pq_inner(&mut state).validator_preregistrations.to_vec(),
+            [record(3, 11), renewed]
+        );
+    }
+
+    /// A list at `PREREGISTRATIONS_LIMIT` admits nothing, expired records
+    /// counted: only the sweep makes room.
+    #[test]
+    fn a_full_preregistration_list_admits_no_request() {
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let limit = preset::preregistrations_limit() as usize;
+        let inner = pq_inner(&mut state);
+        inner.slot = 5 * preset::slots_per_epoch();
+        inner.latest_execution_payload_bid.slot = inner.slot - 1;
+        // Every record long expired.
+        inner.validator_preregistrations =
+            vec![pq::ValidatorPreregistration::default(); limit].into();
+        inner.builder_preregistrations = vec![pq::BuilderPreregistration::default(); limit].into();
+
+        let pubkey = XmssPubkey([0x66; 32]);
+        let request = pq::ValidatorPreregistrationRequest {
+            pubkey,
+            ..Default::default()
+        };
+        process_validator_preregistration_request(&mut state, &request).unwrap();
+        let request = pq::BuilderPreregistrationRequest {
+            pubkey,
+            ..Default::default()
+        };
+        process_builder_preregistration_request(&mut state, &request).unwrap();
+        let inner = pq_inner(&mut state);
+        assert_eq!(inner.validator_preregistrations.len(), limit);
+        assert_eq!(inner.builder_preregistrations.len(), limit);
+        assert!(get_validator_preregistration(inner, &pubkey).is_none());
+        assert!(get_builder_preregistration(inner, &pubkey).is_none());
+
+        // One below the limit, both are admitted.
+        inner.validator_preregistrations =
+            vec![pq::ValidatorPreregistration::default(); limit - 1].into();
+        inner.builder_preregistrations =
+            vec![pq::BuilderPreregistration::default(); limit - 1].into();
+        let request = pq::ValidatorPreregistrationRequest {
+            pubkey,
+            ..Default::default()
+        };
+        process_validator_preregistration_request(&mut state, &request).unwrap();
+        let request = pq::BuilderPreregistrationRequest {
+            pubkey,
+            ..Default::default()
+        };
+        process_builder_preregistration_request(&mut state, &request).unwrap();
+        let inner = pq_inner(&mut state);
+        assert!(get_validator_preregistration(inner, &pubkey).is_some());
+        assert!(get_builder_preregistration(inner, &pubkey).is_some());
     }
 
     #[test]

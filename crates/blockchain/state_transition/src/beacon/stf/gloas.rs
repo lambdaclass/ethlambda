@@ -1387,7 +1387,14 @@ pub fn process_builder_exit_request(
         return Ok(());
     }
 
-    initiate_builder_exit(&mut inner, builder_index, config)
+    let builder_pubkey = inner.builders[builder_index as usize].pubkey;
+    initiate_builder_exit(&mut inner, builder_index, config)?;
+
+    // [New in EIP8483] `initiate_builder_exit` removes the builder's PQ
+    // registration. A no-op on every other fork: PQ, the one other fork with
+    // a second caller of `initiate_builder_exit`, has no registrations.
+    crate::beacon::helpers::mutators::remove_builder_pq_registration(state, &builder_pubkey);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

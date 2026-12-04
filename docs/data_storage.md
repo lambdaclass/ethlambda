@@ -289,6 +289,7 @@ different checkpoints.
 | `head`                         | `H256`       | both   | Current fork choice head                                      |
 | `anchor_slot`                  | `u64`        | both   | The slot this directory's chain begins at                     |
 | `states_pruned_below`          | `u64`        | both   | Exclusive upper bound of the `States`/`StateDiffs` slots already range-deleted; absent means 0 |
+| `pq_state_revision`            | `u64`        | beacon | Which revision of the PQ fork's state the directory's PQ states were written under (`PQ_STATE_REVISION`); absent in a directory written before it |
 | `safe_target`                  | `H256`       | lean   | Current safe target (see [lmd_ghost.md](lmd_ghost.md))        |
 | `latest_justified`             | `Checkpoint` | both   | Latest justified checkpoint                                   |
 | `latest_finalized`             | `Checkpoint` | both   | Latest finalized checkpoint                                   |
@@ -351,6 +352,28 @@ the other two cannot, since both presets write the same layout at the same
 version while bounding every SSZ container differently. None of the three has a
 migration path.
 
+`pq_state_revision` covers the one case those three cannot: a stored state
+whose layout is unchanged and whose meaning is not. consensus-specs' `pq`
+branch turned a preregistration's `expiry_slot` into `expiry_epoch`, the same
+`uint64` in the same place, so a PQ state written before decodes without
+complaint and reads its deadlines `SLOTS_PER_EPOCH` times too far away. A
+`db_version` bump would turn such a directory away, and every mainnet, Sepolia
+and Hoodi directory with it, none of which holds a PQ state. The revision turns
+away only the ones that do. A beacon resume calls
+`Store::verify_pq_state_revision` right after the chain check: a directory
+that records `PQ_STATE_REVISION` passes; one that records none (or another)
+is refused with `Error::PqStateRevisionMismatch` if its chain has reached
+`PQ_FORK_EPOCH`, judged by the highest slot anything in it is at, and otherwise
+holds no PQ state yet, so the resume records the revision
+(`Store::record_pq_state_revision`) once its other checks have passed. The
+refusal comes before anything can fall back to checkpoint sync, which would
+write a new anchor into the directory and leave the old states above it. It
+does not look for a preregistration: that would mean decoding every state in
+the directory, and a directory from the earlier rules is another network's in
+any case. What it cannot see is a downgrade: an older build that carries a
+recorded directory across the fork writes PQ states under its own rules and
+leaves the row alone.
+
 `config` and `chain` are the odd ones out among the mutable rows: written at
 bootstrap (`init_store` for lean, `init_beacon` for beacon) and not mutated as
 the chain progresses. `chain` is never rewritten (it has a getter,
@@ -412,7 +435,8 @@ drift from the first.
 
 `init_beacon` writes the two beacon-only keys plus `db_version`, `chain`,
 `preset`, `config` and its `config_*` rows, `time`, `head`, `anchor_slot`,
-`latest_justified` and `latest_finalized` in one atomic batch.
+`pq_state_revision`, `latest_justified` and `latest_finalized` in one atomic
+batch.
 
 `anchor_slot` is the odd one among these: every other row is either a format
 tag or something a later writer moves, while this one is written once at
@@ -950,7 +974,9 @@ hands back whichever chain the directory holds, without comparing either
 against anything or repairing anything. Both are now the caller's job, in a
 fixed order: `fetch_initial_state` (lean) and `fetch_initial_beacon_state`
 (beacon) each check `Store::chain()` against the sub-command they are running
-under, then call `Store::verify_anchor_states` — which reads back both the
+under (the beacon one then checks `pq_state_revision`, see
+[Format and shape tags](#format-and-shape-tags)), then call
+`Store::verify_anchor_states` — which reads back both the
 justified and finalized checkpoints (see [Metadata](#metadata) above) and
 confirms each has a persisted state, returning the finalized state — before
 running `verify_state_genesis` against it. Only once both of those pass does

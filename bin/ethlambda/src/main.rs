@@ -2401,6 +2401,16 @@ async fn fetch_initial_beacon_state(
                 });
             }
 
+            // PQ states written under another revision of the fork's state
+            // decode, and mean something else (see
+            // `ethlambda_storage::PQ_STATE_REVISION`). Refused before anything
+            // below can fall back to checkpoint sync, which would write a new
+            // anchor into this directory and leave those states above it.
+            let pq_state_revision =
+                store.verify_pq_state_revision().inspect_err(|err| {
+                    error!(%err, "Persisted PQ states predate this build's rules; refusing to reuse this data directory")
+                })?;
+
             // Justified and finalized must both have a persisted state before
             // anything else is trusted: `repair_head` below assumes it, and a
             // directory that fails this check needs a fresh anchor, not a
@@ -2497,6 +2507,11 @@ async fn fetch_initial_beacon_state(
             // `replace_config` writes too.
             if persisted != config || !added.is_empty() {
                 store.replace_config(config.clone());
+            }
+            // A directory that predates the record and holds no PQ state:
+            // every one it comes to hold is this build's.
+            if pq_state_revision == ethlambda_storage::PqStateRevision::Unrecorded {
+                store.record_pq_state_revision();
             }
 
             // Like `replace_config` above, only reached once both checks
@@ -3739,6 +3754,82 @@ validators:
             fulu_fork_epoch,
             "the new schedule must be persisted, not only served"
         );
+    }
+
+    /// A directory from before the PQ state revision was recorded (simulated
+    /// by deleting the row):
+    /// - on a chain that has not reached the PQ fork it resumes, and the
+    ///   revision is recorded, since every PQ state it comes to hold is this
+    ///   build's;
+    /// - on a chain that has, its PQ states were written when a
+    ///   preregistration's deadline was a slot, and it is refused, with or
+    ///   without a checkpoint URL to fall back on.
+    #[tokio::test]
+    async fn a_resume_refuses_pq_states_from_before_the_revision_was_recorded() {
+        use ethlambda_storage::Table;
+
+        // As `ethlambda_storage` names the row.
+        const REVISION_ROW: &[u8] = b"pq_state_revision";
+        let revision = |backend: &Arc<dyn StorageBackend>| {
+            let view = backend.begin_read().unwrap();
+            view.get(Table::Metadata, REVISION_ROW).unwrap()
+        };
+        let forget_revision = |backend: &Arc<dyn StorageBackend>| {
+            let mut batch = backend.begin_write().unwrap();
+            batch
+                .delete_batch(Table::Metadata, vec![REVISION_ROW.to_vec()])
+                .unwrap();
+            batch.commit().unwrap();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/networks/devnet/config.yaml"),
+            dir.path().join("config.yaml"),
+        )
+        .unwrap();
+        let state = beacon::mainnet_genesis_state().unwrap();
+        std::fs::write(dir.path().join("genesis.ssz"), state.to_ssz()).unwrap();
+        // The network with PQ at `pq_fork_epoch`. Only the schedule matters
+        // here: the check reads it, not the states.
+        let source = |pq_fork_epoch| {
+            let mut loaded = network::dir::NetworkDir::load(dir.path()).unwrap();
+            loaded.config.pq_fork_epoch = pq_fork_epoch;
+            network::NetworkSource::Loaded(Box::new(loaded))
+        };
+
+        // PQ not reached.
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let ahead = source(FAR_FUTURE_EPOCH);
+        fetch_initial_beacon_state(&[], backend.clone(), &ahead)
+            .await
+            .expect("first run anchors");
+        let recorded = revision(&backend).expect("a new directory records the revision");
+        forget_revision(&backend);
+        let resumed = fetch_initial_beacon_state(&[], backend.clone(), &ahead).await;
+        assert!(resumed.is_ok(), "a directory without PQ states must resume");
+        assert_eq!(revision(&backend), Some(recorded));
+
+        // PQ from genesis.
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let reached = source(0);
+        fetch_initial_beacon_state(&[], backend.clone(), &reached)
+            .await
+            .expect("first run anchors");
+        forget_revision(&backend);
+        for urls in [vec![], vec!["http://127.0.0.1:1".to_owned()]] {
+            let Err(err) = fetch_initial_beacon_state(&urls, backend.clone(), &reached).await
+            else {
+                panic!("PQ states of another revision must not be resumed");
+            };
+            let message = format!("{err}");
+            assert!(
+                message.contains("PQ fork states") && message.contains("wipe the data directory"),
+                "{message}"
+            );
+            assert_eq!(revision(&backend), None, "a refused resume writes nothing");
+        }
     }
 
     /// `GAS_LIMIT_SCHEDULE` is stored in a `Metadata` row of its own:

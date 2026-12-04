@@ -12,8 +12,9 @@
 //! # What is left out
 //!
 //! - **Forks this build cannot process.** `HEZE_FORK_VERSION`/`HEZE_FORK_EPOCH`
-//!   and `EIP8321_FORK_VERSION`/`EIP8321_FORK_EPOCH` (its own later fork
-//!   schedule) stay out for the same reason `GLOAS_*` used to: a fork version
+//!   and `EIP8453_FORK_VERSION`/`EIP8453_FORK_EPOCH` (decoupled consensus on
+//!   top of PQ, with its `HEAD_VOTE_DUE_BPS`, `SUPPORT_CUTOFF_BPS` and
+//!   `VIEW_FREEZE_BPS`) stay out for the same reason `GLOAS_*` used to: a fork version
 //!   stored here would give [`Config::fork_at_epoch`] a fork
 //!   [`crate::beacon::fork::ForkName`] has no variant for, so each is
 //!   reported as an unknown key instead. The rest are heze-era data keys, not
@@ -23,6 +24,10 @@
 //!   `MAX_TRANSACTIONS_BYTES_PER_INCLUSION_LIST` (EIP-7805's fork-choice-enforced
 //!   inclusion lists), and `CONFIRMATION_BYZANTINE_THRESHOLD` (the Fast
 //!   Confirmation Rule).
+//! - **`MIN_TRANSACTION_GAS`** (gloas p2p, from v1.7.0-beta.5): it bounds an
+//!   envelope's transaction count in a gossip rule this build does not apply
+//!   yet (`docs/spec_deviations.md`, "PQ gossip is gloas's rules with the PQ
+//!   lines applied").
 //!
 //! `PRESET_BASE` and `CONFIG_NAME` used to be left out as well, because they
 //! are strings and this struct is SSZ-encoded into the database. They are here

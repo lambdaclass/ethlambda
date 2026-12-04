@@ -767,6 +767,9 @@ pub fn get_next_sync_committee_indices(state: &BeaconState) -> Result<Vec<Valida
 /// `active_balances` is block processing's cache, or `None` for the uncached
 /// total (epoch processing, spec-shaped callers); see
 /// [`compute_exit_epoch_and_update_churn`].
+///
+/// EIP-8483 modifies it to remove the validator's PQ registration, and PQ to
+/// not do so again.
 pub fn initiate_validator_exit(
     state: &mut BeaconState,
     index: ValidatorIndex,
@@ -794,6 +797,10 @@ pub fn initiate_validator_exit(
     let validator = state.validator_mut(index)?;
     validator.exit_epoch = exit_queue_epoch;
     validator.withdrawable_epoch = withdrawable;
+
+    // [New in EIP8483] An exiting validator's PQ registration is removed. A
+    // no-op on every other fork, PQ included, whose state has no such list.
+    super::mutators::remove_validator_pq_registration(state, index);
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! Containers whose shape is specific to EIP-8483 (consensus-specs
 //! `specs/_features/eip8483`, on the `pq` branch at
-//! `4c296784bb6ff54cbdcf72ebdda2a1057cce8893`).
+//! `66f143ec87da07452e3059b0954584014043125e`).
 //!
 //! EIP-8483 adds two execution-layer requests with which validators and
 //! builders register opaque post-quantum material: 64 bytes for a validator

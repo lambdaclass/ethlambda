@@ -1,6 +1,6 @@
 //! The PQ fork's epoch processing (consensus-specs
 //! `specs/_features/pq/beacon-chain.md`, on the `pq` branch at
-//! `4c296784bb6ff54cbdcf72ebdda2a1057cce8893`).
+//! `66f143ec87da07452e3059b0954584014043125e`).
 //!
 //! Gloas's driver without `process_sync_committee_updates` (sync committees are
 //! gone), with [`process_aggregation_committee_window`] and
@@ -16,12 +16,11 @@ use crate::beacon::error::{Error, Result};
 use crate::beacon::helpers::accessors::{CommitteeCache, get_current_epoch};
 use crate::beacon::helpers::electra::{get_max_effective_balance, pending_queue_fields};
 use crate::beacon::helpers::gloas::get_activation_churn_limit;
-use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
+use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_start_slot_at_epoch};
 use crate::beacon::helpers::mutators::increase_balance;
 use crate::beacon::helpers::pq::{
     compute_aggregation_committees, compute_deposit_pubkey, compute_deposit_vrf_root,
-    is_active_builder_preregistration, is_active_validator_preregistration, is_legacy_pubkey,
-    pq_state,
+    is_legacy_pubkey, pq_state,
 };
 use crate::beacon::preset;
 use crate::beacon::primitives::{Gwei, ValidatorIndex};
@@ -91,21 +90,26 @@ pub fn process_aggregation_committee_window(state: &mut BeaconState) -> Result<(
     Ok(())
 }
 
-/// `process_preregistration_expiry`: garbage collection only. Bindings are
-/// enforced through `is_active_*_preregistration`, so when the sweep runs has
-/// no effect on whether a binding is enforced or a request admitted.
+/// `process_preregistration_expiry`: drops the records whose `expiry_epoch`
+/// the latest payload's epoch has reached.
+///
+/// The latest payload's epoch, not the state's: that payload's execution
+/// requests are applied by the next block, so a record is kept until every
+/// payload before its `expiry_epoch` has had its requests checked against it,
+/// across empty epochs too.
 pub fn process_preregistration_expiry(state: &mut BeaconState) -> Result<()> {
     let inner = pq_state(state, "process_preregistration_expiry")?;
+    let latest_payload_epoch = compute_epoch_at_slot(inner.latest_execution_payload_bid.slot);
     let validators: Vec<pq::ValidatorPreregistration> = inner
         .validator_preregistrations
         .iter()
-        .filter(|record| is_active_validator_preregistration(inner, record))
+        .filter(|record| latest_payload_epoch < record.expiry_epoch)
         .cloned()
         .collect();
     let builders: Vec<pq::BuilderPreregistration> = inner
         .builder_preregistrations
         .iter()
-        .filter(|record| is_active_builder_preregistration(inner, record))
+        .filter(|record| latest_payload_epoch < record.expiry_epoch)
         .cloned()
         .collect();
     inner.validator_preregistrations = validators.into();

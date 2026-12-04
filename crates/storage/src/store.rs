@@ -263,6 +263,42 @@ const KEY_BEACON_FAST_CONFIRMED_ROOT: &[u8] = b"beacon_fast_confirmed_root";
 /// watermark and the tombstones can never disagree, and consecutive ranges
 /// stay adjacent rather than overlapping, across restarts included.
 const KEY_STATES_PRUNED_BELOW: &[u8] = b"states_pruned_below";
+/// Which revision of the PQ fork's state the PQ states in this directory were
+/// written under: [`PQ_STATE_REVISION`]. Its value has type [`u64`] and it's
+/// SSZ-encoded; absent in a directory written before the record existed.
+///
+/// Written by [`Store::init_beacon`], and by the resume of a directory that
+/// lacks it and holds no PQ state yet ([`Store::record_pq_state_revision`]).
+/// Checked by [`Store::verify_pq_state_revision`].
+const KEY_PQ_STATE_REVISION: &[u8] = b"pq_state_revision";
+/// The revision of the PQ fork's stored states this build reads and writes.
+///
+/// Bumped when a consensus-specs `pq` pin changes what a stored PQ state
+/// *means* without changing its layout, which neither the SSZ decode nor
+/// [`DB_VERSION`] can see. A [`DB_VERSION`] bump would turn such a directory
+/// away too, and with it every directory of every other network, none of
+/// which holds a PQ state. This turns away only the ones that do: see
+/// [`Store::verify_pq_state_revision`].
+///
+/// 1: a preregistration's deadline is its `expiry_epoch` (consensus-specs
+/// `c8608e56`, part of pq-devnet-2's `66f143ec`). Before, the same `uint64` in
+/// the same place was `expiry_slot`, so a state written then decodes without
+/// complaint and its deadlines read as epochs, `SLOTS_PER_EPOCH` times too far
+/// away: the node would keep preregistrations other nodes have swept, and
+/// compute other state roots. A directory with no revision recorded predates
+/// this one.
+pub const PQ_STATE_REVISION: u64 = 1;
+
+/// What [`Store::verify_pq_state_revision`] found in a directory it accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqStateRevision {
+    /// The directory records [`PQ_STATE_REVISION`], or is a lean one, which
+    /// never holds a PQ state.
+    Recorded,
+    /// The directory does not record [`PQ_STATE_REVISION`] and holds no PQ
+    /// state: the caller records it ([`Store::record_pq_state_revision`]).
+    Unrecorded,
+}
 /// The on-disk format this build reads and writes.
 ///
 /// Bumped whenever a table's key or value layout changes. `from_db_state`
@@ -2039,6 +2075,9 @@ impl Store {
                 zero_checkpoint.to_ssz(),
             ),
             (KEY_ANCHOR_SLOT.to_vec(), anchor_slot.to_ssz()),
+            // Every PQ state this directory comes to hold is written by this
+            // build or a later one.
+            (KEY_PQ_STATE_REVISION.to_vec(), PQ_STATE_REVISION.to_ssz()),
         ];
         metadata_entries.extend(config_entries(&runtime_config));
 
@@ -2307,6 +2346,74 @@ impl Store {
             .expect("put config");
         batch.commit().expect("commit");
         self.config = Arc::new(config);
+    }
+
+    /// Check that the PQ states this directory holds, if any, were written
+    /// under [`PQ_STATE_REVISION`], and say whether the directory records
+    /// that already. Reads only.
+    ///
+    /// A directory that records the revision passes. One that records none,
+    /// or another, was written at least in part by another build, and what
+    /// matters is whether that build could have written a PQ state: it could
+    /// if the chain here has reached `PQ_FORK_EPOCH`, judged by the highest
+    /// slot anything in the directory is at. Then the directory is refused,
+    /// whether or not its states hold a preregistration: telling would mean
+    /// decoding every state it has, and such a directory comes from a network
+    /// on the earlier rules in any case. If the chain has not reached the
+    /// fork, no PQ state exists yet, every one to come will be this build's,
+    /// and the caller records the revision so that stays known.
+    ///
+    /// A beacon resume calls this before anything else it does with the
+    /// directory, checkpoint sync onto it included: a new anchor would leave
+    /// the old states above it in place. Not part of
+    /// [`Store::from_db_state`], which loads without judging.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PqStateRevisionMismatch`] for a directory that holds PQ
+    /// states and does not record [`PQ_STATE_REVISION`].
+    pub fn verify_pq_state_revision(&self) -> Result<PqStateRevision, Error> {
+        if self.chain != Chain::Beacon {
+            return Ok(PqStateRevision::Recorded);
+        }
+        let found = {
+            let view = self.backend.begin_read().expect("read view");
+            view.read_with(Table::Metadata, KEY_PQ_STATE_REVISION, |bytes| {
+                u64::from_ssz_bytes(bytes).expect("valid PQ state revision")
+            })
+            .expect("read PQ state revision")
+        };
+        if found == Some(PQ_STATE_REVISION) {
+            return Ok(PqStateRevision::Recorded);
+        }
+        // The anchor state can sit past its own block (a checkpoint anchor
+        // advanced through empty slots), and the finalized checkpoint names
+        // its epoch's first slot.
+        let highest_slot = self
+            .max_live_chain_slot()?
+            .unwrap_or_default()
+            .max(self.latest_finalized()?.slot)
+            .max(self.anchor_slot);
+        let pq_fork_epoch = self.config.fork_epoch(ForkName::Pq);
+        if pq_fork_epoch <= highest_slot / slots_per_epoch() {
+            return Err(Error::PqStateRevisionMismatch {
+                found,
+                expected: PQ_STATE_REVISION,
+            });
+        }
+        Ok(PqStateRevision::Unrecorded)
+    }
+
+    /// Record that every PQ state this directory holds was written under
+    /// [`PQ_STATE_REVISION`]. Only for a directory
+    /// [`Store::verify_pq_state_revision`] found to hold none.
+    pub fn record_pq_state_revision(&mut self) {
+        let entries = vec![(KEY_PQ_STATE_REVISION.to_vec(), PQ_STATE_REVISION.to_ssz())];
+        let mut batch = self.backend.begin_write().expect("write batch");
+        batch
+            .put_batch(Table::Metadata, entries)
+            .expect("put PQ state revision");
+        batch.commit().expect("commit");
     }
 
     /// This store's config with every key the directory predates taken from
@@ -9398,6 +9505,115 @@ mod tests {
             0,
         );
         backend
+    }
+
+    /// A beacon directory as a build from before [`PQ_STATE_REVISION`] left
+    /// one: without the row, or with `revision` in it.
+    fn directory_at_pq_state_revision(config: Config, revision: Option<u64>) -> Store {
+        let backend = beacon_directory(config);
+        let mut batch = backend.begin_write().unwrap();
+        match revision {
+            Some(revision) => {
+                let entries = vec![(KEY_PQ_STATE_REVISION.to_vec(), revision.to_ssz())];
+                batch.put_batch(Table::Metadata, entries).unwrap();
+            }
+            None => batch
+                .delete_batch(Table::Metadata, vec![KEY_PQ_STATE_REVISION.to_vec()])
+                .unwrap(),
+        }
+        batch.commit().unwrap();
+        Store::from_db_state(backend).unwrap().unwrap()
+    }
+
+    /// A directory `init_beacon` wrote records the revision its PQ states
+    /// will be written under, so it passes with nothing left to record,
+    /// before the fork and past it.
+    #[test]
+    fn a_new_beacon_directory_records_the_pq_state_revision() {
+        for config in [
+            Config::mainnet(),
+            Config::mainnet().with_fork_epoch(ForkName::Pq, 0),
+        ] {
+            let store = Store::from_db_state(beacon_directory(config))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                store.verify_pq_state_revision().unwrap(),
+                PqStateRevision::Recorded
+            );
+        }
+    }
+
+    /// A directory from before the revision was recorded, on a chain that
+    /// has not reached the PQ fork, holds no PQ state: it passes, is told to
+    /// record the revision, and then has nothing left to record.
+    #[test]
+    fn a_directory_without_pq_states_takes_the_pq_state_revision() {
+        // Anchored at slot 0, with the fork one epoch ahead and unscheduled.
+        for pq_fork_epoch in [1, u64::MAX] {
+            let config = Config::mainnet().with_fork_epoch(ForkName::Pq, pq_fork_epoch);
+            for revision in [None, Some(PQ_STATE_REVISION + 1)] {
+                let mut store = directory_at_pq_state_revision(config.clone(), revision);
+                assert_eq!(
+                    store.verify_pq_state_revision().unwrap(),
+                    PqStateRevision::Unrecorded
+                );
+                store.record_pq_state_revision();
+                assert_eq!(
+                    store.verify_pq_state_revision().unwrap(),
+                    PqStateRevision::Recorded
+                );
+            }
+        }
+    }
+
+    /// A directory whose chain has reached the PQ fork holds PQ states. If it
+    /// records no revision, or another one, they were written under other
+    /// rules for what a stored PQ state means, and it is refused.
+    #[test]
+    fn a_directory_with_pq_states_of_another_revision_is_refused() {
+        let at_genesis = Config::mainnet().with_fork_epoch(ForkName::Pq, 0);
+        for revision in [None, Some(PQ_STATE_REVISION + 1)] {
+            let store = directory_at_pq_state_revision(at_genesis.clone(), revision);
+            let err = store.verify_pq_state_revision().unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::PqStateRevisionMismatch { found, expected }
+                        if found == revision && expected == PQ_STATE_REVISION
+                ),
+                "{err}"
+            );
+            assert!(
+                format!("{err}").contains("wipe the data directory"),
+                "{err}"
+            );
+        }
+    }
+
+    /// The fork is reached by the highest slot anything in the directory is
+    /// at, not by the anchor alone: a chain anchored before the fork that
+    /// imported a block past it holds that block's PQ state.
+    #[test]
+    fn the_pq_fork_is_reached_by_the_highest_slot_in_the_directory() {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Pq, 1);
+        let store = directory_at_pq_state_revision(config, None);
+        assert_eq!(
+            store.verify_pq_state_revision().unwrap(),
+            PqStateRevision::Unrecorded
+        );
+
+        let first_pq_slot = slots_per_epoch();
+        let key = encode_slot_root_key(first_pq_slot, &H256::from([2u8; 32]));
+        let mut batch = store.backend.begin_write().unwrap();
+        batch
+            .put_batch(Table::LiveChain, vec![(key, H256::ZERO.to_ssz())])
+            .unwrap();
+        batch.commit().unwrap();
+        assert!(matches!(
+            store.verify_pq_state_revision(),
+            Err(Error::PqStateRevisionMismatch { found: None, .. })
+        ));
     }
 
     fn scheduled_config() -> Config {

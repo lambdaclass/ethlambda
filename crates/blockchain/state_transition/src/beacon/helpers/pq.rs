@@ -1,6 +1,6 @@
 //! Helpers the PQ fork adds or modifies (consensus-specs
 //! `specs/_features/pq/beacon-chain.md`, on the `pq` branch at
-//! `4c296784bb6ff54cbdcf72ebdda2a1057cce8893`).
+//! `66f143ec87da07452e3059b0954584014043125e`).
 //!
 //! # Keys
 //!
@@ -508,52 +508,28 @@ pub fn is_valid_indexed_attestation(
 // Preregistrations
 // ---------------------------------------------------------------------------
 
-/// The slot of the outstanding parent payload, whose execution requests are
-/// the ones being applied: what a preregistration's expiry is compared with.
-fn parent_payload_slot(state: &pq::BeaconState) -> Slot {
-    state.latest_execution_payload_bid.slot
-}
-
-/// `is_active_validator_preregistration`.
-pub fn is_active_validator_preregistration(
-    state: &pq::BeaconState,
-    preregistration: &pq::ValidatorPreregistration,
-) -> bool {
-    parent_payload_slot(state) < preregistration.expiry_slot
-}
-
-/// `is_active_builder_preregistration`.
-pub fn is_active_builder_preregistration(
-    state: &pq::BeaconState,
-    preregistration: &pq::BuilderPreregistration,
-) -> bool {
-    parent_payload_slot(state) < preregistration.expiry_slot
-}
-
-/// `get_active_validator_preregistration`.
-pub fn get_active_validator_preregistration(
-    state: &pq::BeaconState,
+/// `get_validator_preregistration`: the stored preregistration of `pubkey`.
+/// A record binds its key for as long as it is in the state; the epoch
+/// transition's sweep is what ends it.
+pub fn get_validator_preregistration<'a>(
+    state: &'a pq::BeaconState,
     pubkey: &XmssPubkey,
-) -> Option<pq::ValidatorPreregistration> {
+) -> Option<&'a pq::ValidatorPreregistration> {
     state
         .validator_preregistrations
         .iter()
         .find(|preregistration| preregistration.pubkey == *pubkey)
-        .filter(|preregistration| is_active_validator_preregistration(state, preregistration))
-        .cloned()
 }
 
-/// `get_active_builder_preregistration`.
-pub fn get_active_builder_preregistration(
-    state: &pq::BeaconState,
+/// `get_builder_preregistration`.
+pub fn get_builder_preregistration<'a>(
+    state: &'a pq::BeaconState,
     pubkey: &XmssPubkey,
-) -> Option<pq::BuilderPreregistration> {
+) -> Option<&'a pq::BuilderPreregistration> {
     state
         .builder_preregistrations
         .iter()
         .find(|preregistration| preregistration.pubkey == *pubkey)
-        .filter(|preregistration| is_active_builder_preregistration(state, preregistration))
-        .cloned()
 }
 
 /// The PQ state, mutably, or an error naming the function that needs one.
