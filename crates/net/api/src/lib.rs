@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
+use ethlambda_telemetry::pq_events::Point;
 use ethlambda_telemetry::pq_events::cl::Publication;
 use ethlambda_types::{
     attestation::{SignedAggregatedAttestation, SignedAttestation},
@@ -455,9 +456,14 @@ pub enum PqGossipObject {
     },
     /// For `beacon_aggregate_and_proof`, with the attesting indices
     /// validation resolved, which fork choice applies.
+    ///
+    /// `handoff` is the `pq` measurement family's reading of the moment the
+    /// caller gave the aggregate up for publication, before this message
+    /// waits in the actor's mailbox; `None` when the family is off.
     Aggregate {
         aggregate: Box<PqSignedAggregateAndProof>,
         attesting_indices: Vec<ValidatorIndex>,
+        handoff: Option<ethlambda_telemetry::pq_events::Point>,
     },
     /// For `payload_attestation_message`.
     PayloadAttestation(Box<PqPayloadAttestationMessage>),
@@ -503,12 +509,15 @@ pub trait RpcToP2P: Send + Sync {
     /// both already checked by the caller, with the committee and attesters
     /// those checks resolved. The network splits the proof into chunks for
     /// the aggregate topic's dissemination service, and hands the aggregate to
-    /// the chain actor as [`Self::publish_pq_gossip`] does.
+    /// the chain actor as [`Self::publish_pq_gossip`] does. `handoff` is when
+    /// the caller let go of the whole aggregate, for telemetry's publication
+    /// record; `None` while that family is off.
     fn publish_pq_waggle_aggregate(
         &self,
         aggregate: SignedPqAggregate,
         committee_index: u64,
         attesting_indices: Vec<ValidatorIndex>,
+        handoff: Option<Point>,
     ) -> Result<(), ActorError>;
     /// Join attestation subnets a validator client's aggregators need, each
     /// until the end of the paired slot, so their committees' attestations

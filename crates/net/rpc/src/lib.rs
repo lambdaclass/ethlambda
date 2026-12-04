@@ -623,6 +623,7 @@ pub(crate) mod test_utils {
             _aggregate: ethlambda_types::beacon::containers::pq::SignedPqAggregate,
             _committee_index: u64,
             _attesting_indices: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
+            _handoff: Option<ethlambda_telemetry::pq_events::Point>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             Ok(())
         }

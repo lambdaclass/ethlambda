@@ -125,7 +125,11 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
         prover_backend: Some("leanvm"),
         log_inverse_rate: Some(2),
         effective_prover_threads: Some(8),
-        aggregate_dissemination: Some("push_phase_ms=250, request_delay_ms=100"),
+        waggle: Some(pq_events::WagglePolicy {
+            push_phase_ms: 250,
+            request_delay_ms: 100,
+            description: "push_phase_ms=250, request_delay_ms=100",
+        }),
     };
     let mut config = Config::new_for_test(
         format!("http://{addr}/v1/logs"),
