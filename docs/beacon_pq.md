@@ -517,7 +517,30 @@ asks for again.
   validators holds that seat in. A node holding two seats of one committee
   proves at the later one only if a vote arrived since the earlier one's
   proof (`PqSignaturePool::is_proven`): otherwise the aggregate would be the
-  same, for as long again on a prover that makes one proof at a time. The
+  same, for as long again on a prover that makes one proof at a time. A
+  proof not ready by its seat's broadcast time is discarded, and proving
+  time grows with the signatures proved (about 2 ms each on 14 cores of an
+  Apple M4 Max: 0.3 s for 128, 1.8 s for 1,024, 5 s for 2,048), so a
+  committee that collected more than the time left holds is proved in part:
+  the first of its attesters in committee order, as many as fit three
+  quarters of the time left at the rate this host's earlier committee proofs
+  ran at (3 ms a signature until one was timed; a slower proof is believed at
+  once, a faster one by half; a proof of fewer than 64 signatures is not
+  counted, unless the rate is what cut it that small and it ran faster than
+  the rate, so that one proof that waited for the prover cannot shrink every
+  later one for good). A proof of a few signatures takes longer than that
+  rate says, since a proof costs something whatever it holds, so the proofs
+  of fewer than 64 signatures also tell what a small proof takes (a faster
+  one believed at once, a slower one by half, at most 0.5 s), and no proof
+  is started with less usable time left than that: it would end late, seat
+  after seat. Each proof that figure stops lowers it by an eighth, so that
+  one slow proof cannot stop them for good. With `X_COMMITTEE_COUNTS` at one committee per
+  slot, 2,048 validators on a 65,536-validator network, that is an aggregate
+  of some 900 attesters in place of none. A later seat of the node proves a
+  part of the same vote only if a larger one fits than the part it holds,
+  since the pools keep the aggregate with the most attesters.
+  `lean_beacon_pq_committee_signatures_left_out_total` counts what was left
+  out. The
   client asks for each aggregate at its seat's broadcast time, every seat on
   its own, so a request the node holds while a proof is still being made
   does not delay the seats after it; `GET aggregate_attestation` answers the proved
