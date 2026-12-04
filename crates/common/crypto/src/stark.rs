@@ -109,12 +109,32 @@ pub fn prove_aggregates<S: AsRef<[u8]>>(
 ) -> Result<Vec<u8>, ProveError> {
     check_shape(statements, signatures)?;
     match backend() {
-        Backend::Reference => Ok(signatures
-            .iter()
-            .flatten()
-            .flat_map(|signature| signature.as_ref())
-            .copied()
-            .collect()),
+        Backend::Reference => {
+            let raw_sigs: usize = signatures.iter().map(Vec::len).sum();
+            let mut call = if raw_sigs > 0 && ethlambda_telemetry::pq_events::is_enabled() {
+                let mut msgs: Vec<[u8; 32]> = statements
+                    .iter()
+                    .filter(|s| !s.pubkeys.is_empty())
+                    .map(|s| s.message)
+                    .collect();
+                msgs.sort_unstable();
+                msgs.dedup();
+                ethlambda_telemetry::pq_events::proof::Call::start(0, raw_sigs, &msgs)
+            } else {
+                None
+            };
+            let out: Vec<u8> = signatures
+                .iter()
+                .flatten()
+                .flat_map(|signature| signature.as_ref())
+                .copied()
+                .collect();
+            if let Some(mut call) = call.take() {
+                call.backend_finished();
+                call.returned(out.len());
+            }
+            Ok(out)
+        }
         Backend::LeanVm(leanvm) => leanvm.prove(statements, signatures),
     }
 }
@@ -126,11 +146,31 @@ pub fn merge_proofs<S: AsRef<[AggregateStatement]>, P: AsRef<[u8]>>(
     children: &[(S, P)],
 ) -> Result<Vec<u8>, ProveError> {
     match backend() {
-        Backend::Reference => Ok(children
-            .iter()
-            .flat_map(|(_, proof)| proof.as_ref())
-            .copied()
-            .collect()),
+        Backend::Reference => {
+            let mut call = if children.len() > 1 && ethlambda_telemetry::pq_events::is_enabled() {
+                let mut msgs: Vec<[u8; 32]> = children
+                    .iter()
+                    .flat_map(|(stmts, _)| stmts.as_ref().iter())
+                    .filter(|s| !s.pubkeys.is_empty())
+                    .map(|s| s.message)
+                    .collect();
+                msgs.sort_unstable();
+                msgs.dedup();
+                ethlambda_telemetry::pq_events::proof::Call::start(children.len(), 0, &msgs)
+            } else {
+                None
+            };
+            let out: Vec<u8> = children
+                .iter()
+                .flat_map(|(_, proof)| proof.as_ref())
+                .copied()
+                .collect();
+            if let Some(mut call) = call.take() {
+                call.backend_finished();
+                call.returned(out.len());
+            }
+            Ok(out)
+        }
         Backend::LeanVm(leanvm) => leanvm.merge(children),
     }
 }

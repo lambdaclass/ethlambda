@@ -795,6 +795,45 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                 }
             };
 
+            if let Some(ref families) = mainnet.telemetry_events {
+                ethlambda_telemetry::pq_events::event_families(families)
+                    .map_err(|e| eyre::eyre!(e))?;
+                ethlambda_telemetry::pq_events::ExportSettings::from_env("ethlambda-bn")
+                    .map_err(|e| eyre::eyre!(e))?;
+                let cfg = store.config();
+                if cfg.pq_fork_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
+                    use ethlambda_crypto::stark::{
+                        self,
+                        leanvm::{LEANVM_REV, LeanVmConfig},
+                    };
+                    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+                    let effective_threads = if mainnet.pq_prover_threads == 0 {
+                        cores
+                    } else {
+                        mainnet.pq_prover_threads.min(cores)
+                    };
+                    ethlambda_telemetry::pq_events::start(
+                        ethlambda_telemetry::pq_events::StartParams {
+                            role: "bn",
+                            network: cfg.config_name.as_str(),
+                            genesis_root: format!(
+                                "0x{}",
+                                hex::encode(params.wire.genesis_validators_root.0)
+                            ),
+                            genesis_time: params.wire.genesis_time,
+                            slot_duration: std::time::Duration::from_millis(cfg.slot_duration_ms),
+                            client_commit: version::GIT_COMMIT,
+                            prover_revision: Some(LEANVM_REV),
+                            prover_backend: Some(stark::backend_name()),
+                            log_inverse_rate: Some(u64::from(LeanVmConfig::default().log_inv_rate)),
+                            effective_prover_threads: Some(effective_threads),
+                        },
+                    )
+                    .map_err(|e| eyre::eyre!(e))?;
+                    info!("Exporting eth.telemetry/0.5 PQ measurement events over OTLP Logs");
+                }
+            }
+
             ChainSetup {
                 wire: WireConfig::Beacon(Box::new(params.wire)),
                 discovery: DiscoveryWireEntries {
@@ -1244,6 +1283,7 @@ async fn wait_for_shutdown(node: RunningNode) {
     let _ = node.http.await;
     // After the actors, which are the only emitters, have stopped.
     ethlambda_telemetry::shutdown(TELEMETRY_FLUSH_TIMEOUT).await;
+    ethlambda_telemetry::pq_events::shutdown(TELEMETRY_FLUSH_TIMEOUT).await;
 
     info!("Shutdown complete");
 }

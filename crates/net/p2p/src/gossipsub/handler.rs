@@ -91,6 +91,23 @@ pub async fn handle_gossip_message(
 
     let compressed_len = message.data.len();
     let Some(payload) = decompress(&message.data, kind) else {
+        if kind == beacon_topics::BEACON_AGGREGATE_AND_PROOF
+            && ethlambda_telemetry::pq_events::is_enabled()
+            && let Some(ref b_id) = beacon_id
+            && server.wire.beacon().and_then(|wire| {
+                beacon_topics::topic_digest(message.topic.as_str())
+                    .and_then(|d| wire.schedule.fork_for_digest(d))
+            }) == Some(ForkName::Pq)
+        {
+            let gid = format!("0x{}", hex::encode(&b_id.message_id.0));
+            ethlambda_telemetry::pq_events::gossip::received(
+                message.topic.as_str(),
+                &gid,
+                None,
+                Some(compressed_len),
+            );
+            ethlambda_telemetry::pq_events::gossip::decode_failed(&gid);
+        }
         if let Some(id) = beacon_id {
             verdict::report(server, id, Outcome::Reject(RejectReason::Decompress));
         }
@@ -104,9 +121,15 @@ pub async fn handle_gossip_message(
             handle_lean_attestation(server, &payload, compressed_len).await
         }
         _ => match beacon_id {
-            Some(id) => {
-                handle_beacon_gossip(server, ctx, id, message.topic.as_str(), kind, &payload)
-            }
+            Some(id) => handle_beacon_gossip(
+                server,
+                ctx,
+                id,
+                message.topic.as_str(),
+                kind,
+                &payload,
+                compressed_len,
+            ),
             None => trace!(topic = %message.topic, "Gossip on an unhandled topic"),
         },
     }
@@ -234,6 +257,7 @@ fn handle_beacon_gossip(
     topic: &str,
     kind: &str,
     payload: &[u8],
+    compressed_len: usize,
 ) {
     let Some(wire) = server.wire.beacon() else {
         // Beacon topics are never subscribed on a lean node, whose gossipsub
@@ -250,7 +274,17 @@ fn handle_beacon_gossip(
     // A PQ digest's reshaped topics decode as PQ's containers; its block and
     // column topics take the shared path below.
     let pq_dispatch = (topic_fork == ForkName::Pq)
-        .then(|| crate::beacon::pq::triage(server, kind, payload, id.received_at))
+        .then(|| {
+            crate::beacon::pq::triage(
+                server,
+                topic,
+                kind,
+                payload,
+                compressed_len,
+                Some(&id.message_id),
+                id.received_at,
+            )
+        })
         .flatten();
     let dispatch = if let Some(dispatch) = pq_dispatch {
         dispatch
@@ -958,9 +992,18 @@ pub async fn publish_beacon_block(
         digest,
         beacon_topics::BEACON_BLOCK,
     ));
+    let pq_hook = if matches!(block, SignedBeaconBlock::Pq(_))
+        && ethlambda_telemetry::pq_events::is_enabled()
+    {
+        Some(Box::new(crate::swarm_adapter::PqPublishHook::Proposal {
+            slot,
+        }))
+    } else {
+        None
+    };
     server
         .swarm_handle
-        .publish(topic, compress_message(&block.to_ssz()));
+        .publish_with_pq(topic, compress_message(&block.to_ssz()), pq_hook);
     info!(
         slot,
         proposer = block.proposer_index(),

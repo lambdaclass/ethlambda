@@ -150,6 +150,60 @@ impl<B: BeaconNodeApi> DutiesService<B> {
         Ok(changed)
     }
 
+    pub fn schedule_pq_telemetry(&self, epoch: Epoch, clock: &crate::slot_clock::SlotClock) {
+        if !ethlambda_telemetry::pq_events::is_enabled() {
+            return;
+        }
+        let sys_ns = |t: std::time::SystemTime| -> String {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .to_string()
+        };
+        for &ep in &[epoch, epoch.saturating_add(1)] {
+            if let Some(held) = self.by_epoch.get(&ep) {
+                for duty in &held.duties {
+                    if duty.is_aggregator == Some(true) && clock.is_pq(duty.slot) {
+                        let pos = duty.aggregator_position.unwrap_or(0);
+                        let _ = ethlambda_telemetry::pq_events::duty::schedule(
+                            ethlambda_telemetry::pq_events::duty::committee_key(
+                                duty.slot,
+                                duty.committee_index,
+                                pos,
+                            ),
+                            serde_json::json!({
+                                "kind": "committee",
+                                "slot": duty.slot,
+                                "collection_unix_ns": sys_ns(clock.pq_aggregation_cutoff_time(duty.slot, pos)),
+                                "scheduled_publish_unix_ns": sys_ns(clock.pq_aggregation_time(duty.slot, pos)),
+                                "aggregator_position": pos,
+                                "committee_index": duty.committee_index,
+                                "committee_members": duty.committee_length,
+                                "committees_per_slot": duty.committees_at_slot,
+                            }),
+                            Some(duty.validator_index),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(held) = self.proposers.get(&epoch) {
+            for duty in &held.duties {
+                if clock.is_pq(duty.slot) {
+                    let _ = ethlambda_telemetry::pq_events::duty::schedule(
+                        ethlambda_telemetry::pq_events::duty::proposal_key(duty.slot),
+                        serde_json::json!({
+                            "kind": "proposal",
+                            "slot": duty.slot,
+                            "scheduled_publish_unix_ns": sys_ns(clock.start_of(duty.slot)),
+                        }),
+                        Some(duty.validator_index),
+                    );
+                }
+            }
+        }
+    }
+
     /// Fetch `epoch`'s proposer duties and keep only this client's, replacing
     /// anything held for that epoch if the `dependent_root` has changed.
     ///

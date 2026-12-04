@@ -477,13 +477,26 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         };
         let randao_reveal = crate::pq::vrf_proof(&pubkey, slot).map_err(pq_error)?;
         let graffiti = self.settings.graffiti(&pubkey);
-        let contents = before(
+        let contents = match before(
             deadline,
             slot,
             self.beacon_node
                 .produce_pq_block(slot, &randao_reveal, Some(graffiti)),
         )
-        .await?;
+        .await
+        {
+            Ok(contents) => contents,
+            Err(err) => {
+                // A deadline is closed by the caller, which holds the cutoff
+                // (`propose` in `lib.rs`); anything else left the node
+                // without a block to sign.
+                if !matches!(err, Error::ProposalDeadline { .. }) {
+                    let key = ethlambda_telemetry::pq_events::duty::proposal_key(slot);
+                    ethlambda_telemetry::pq_events::duty::complete(&key, "unavailable", "other");
+                }
+                return Err(err);
+            }
+        };
         if contents.block.slot != slot || contents.block.proposer_index != validator {
             return Err(Error::InconsistentResponse(format!(
                 "asked for validator {validator}'s PQ block at slot {slot}, node built one for \
@@ -534,6 +547,9 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             message: contents.block,
             signature,
         };
+        ethlambda_telemetry::pq_events::duty::submitted(
+            &ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+        );
         let published = before(
             deadline,
             slot,

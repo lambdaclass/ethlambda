@@ -320,6 +320,7 @@ pub fn aggregate_stateful_checks(
     let Ok(committee) = epoch_committees.committee(data.slot, committee_index) else {
         return Err(Outcome::Ignore(IgnoreReason::Internal));
     };
+    ethlambda_telemetry::pq_events::gossip::committee_members(committee.len(), None);
     // [REJECT] The number of aggregation bits matches the committee size.
     if aggregate.aggregation_bits.len() != committee.len() {
         return Err(Outcome::Reject(RejectReason::BitsLength));
@@ -334,7 +335,14 @@ pub fn aggregate_stateful_checks(
     // [Modified in PQ] [REJECT] The aggregate stark is valid.
     let statements = get_attestation_statements(&state, aggregate, &committees)
         .map_err(|_| Outcome::Reject(RejectReason::AggregateProof))?;
-    if !verify_aggregates(&statements, &aggregate_and_proof.proof) {
+    let verify_started = ethlambda_telemetry::pq_events::is_enabled().then(std::time::Instant::now);
+    let verified = verify_aggregates(&statements, &aggregate_and_proof.proof);
+    if let Some(started) = verify_started {
+        ethlambda_telemetry::pq_events::gossip::record_current_proof_verify_ns(
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        );
+    }
+    if !verified {
         return Err(Outcome::Reject(RejectReason::AggregateProof));
     }
     let attesting_indices = get_attesting_indices(&state, aggregate, &committees)

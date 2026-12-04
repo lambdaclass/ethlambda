@@ -211,6 +211,13 @@ pub(crate) struct ValidatorOptions {
     /// broken, or a proxy in front of it that holds events back.
     #[arg(long, default_value = "false")]
     pub(crate) disable_event_stream: bool,
+
+    /// Comma-separated telemetry event families to export over OTLP Logs
+    /// (`pq` in `eth.telemetry/0.5`). Configured via standard `OTEL_*`
+    /// environment variables (`OTEL_EXPORTER_OTLP_LOGS_*`,
+    /// `OTEL_RESOURCE_ATTRIBUTES` with `eth.node.id`, `OTEL_SERVICE_NAME`).
+    #[arg(long, value_parser = ethlambda_telemetry::pq_events::event_families)]
+    pub(crate) telemetry_events: Option<String>,
 }
 
 impl ValidatorOptions {
@@ -332,6 +339,8 @@ pub(crate) async fn run(options: ValidatorOptions) -> eyre::Result<()> {
         vrf_state_url: options.vrf_state_url,
         xmss_cache_url: options.xmss_cache_url,
         event_stream: !options.disable_event_stream,
+        telemetry_events: options.telemetry_events,
+        client_commit: crate::version::GIT_COMMIT.to_string(),
     };
     ethlambda_validator::run(config, stop)
         .await
@@ -364,6 +373,7 @@ mod tests {
             vrf_state_url: None,
             xmss_cache_url: None,
             disable_event_stream: false,
+            telemetry_events: None,
         }
     }
 
@@ -603,5 +613,15 @@ mod tests {
             err.to_string().contains("34 bytes"),
             "the message must count bytes, not characters, got {err}"
         );
+    }
+
+    #[test]
+    fn telemetry_events_accepts_pq_once_and_rejects_unknown_or_duplicate_flags() {
+        let ok = parse(&["--telemetry-events=pq"]).expect("pq is valid");
+        assert_eq!(ok.telemetry_events.as_deref(), Some("pq"));
+        assert!(parse(&["--telemetry-events=pq,pq"]).is_ok());
+        assert!(parse(&["--telemetry-events=unknown"]).is_err());
+        assert!(parse(&["--telemetry-events="]).is_err());
+        assert!(parse(&["--telemetry-events=pq", "--telemetry-events=pq"]).is_err());
     }
 }

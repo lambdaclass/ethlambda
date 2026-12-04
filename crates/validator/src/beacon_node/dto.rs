@@ -695,6 +695,11 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
     if let Some(epochs) = spec_u64(value, "SHARD_COMMITTEE_PERIOD")? {
         config.shard_committee_period = epochs;
     }
+    if let Some(name) = value.get("CONFIG_NAME").and_then(serde_json::Value::as_str)
+        && let Ok(parsed) = ethlambda_types::beacon::config::ConfigName::try_from(name)
+    {
+        config.config_name = parsed;
+    }
     if let Some(version) = spec_version(value, "GENESIS_FORK_VERSION")? {
         config = config.with_fork_version(ForkName::Phase0, version);
     }

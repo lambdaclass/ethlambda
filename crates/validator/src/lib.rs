@@ -186,6 +186,13 @@ pub struct ValidatorConfig {
     /// votes when its payload does, rather than only at their deadlines. See
     /// [`head_monitor`].
     pub event_stream: bool,
+
+    /// Optional comma-separated telemetry event families (`--telemetry-events`,
+    /// `pq` in `eth.telemetry/0.5`).
+    pub telemetry_events: Option<String>,
+
+    /// Client git commit reported in `pq.context`.
+    pub client_commit: String,
 }
 
 /// Builder proposals: register each validator with the beacon node's builder
@@ -339,6 +346,30 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     );
 
     let clock = SlotClock::from_config(genesis.genesis_time, &spec);
+
+    if let Some(ref families) = config.telemetry_events {
+        ethlambda_telemetry::pq_events::event_families(families).map_err(Error::TelemetryConfig)?;
+        // Validate OTEL_* settings up front even if PQ is not scheduled, per spec.
+        ethlambda_telemetry::pq_events::ExportSettings::from_env("ethlambda-vc")
+            .map_err(Error::TelemetryConfig)?;
+        if spec.fork_epoch(ethlambda_types::beacon::fork::ForkName::Pq)
+            != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH
+        {
+            ethlambda_telemetry::pq_events::start(ethlambda_telemetry::pq_events::StartParams {
+                role: "vc",
+                network: spec.config_name.as_str(),
+                genesis_root: format!("0x{}", hex::encode(genesis.genesis_validators_root.0)),
+                genesis_time: genesis.genesis_time,
+                slot_duration: std::time::Duration::from_millis(spec.slot_duration_ms),
+                client_commit: &config.client_commit,
+                prover_revision: None,
+                prover_backend: None,
+                log_inverse_rate: None,
+                effective_prover_threads: None,
+            })
+            .map_err(Error::TelemetryConfig)?;
+        }
+    }
 
     // After the beacon node names the chain, which the record must belong to,
     // and before any service that signs exists. Every loaded key must already
@@ -704,6 +735,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                         registrable,
                         resolved: refreshed_entries,
                     }) => {
+                        duties.schedule_pq_telemetry(epoch, &clock);
                         last_epoch = Some(epoch);
                         resubscribe = moved;
                         to_register = Some(registrable);
@@ -927,6 +959,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         check.abort();
     }
     schedule_task.abort();
+    ethlambda_telemetry::pq_events::shutdown(std::time::Duration::from_secs(2)).await;
     stopped
 }
 
@@ -1484,6 +1517,18 @@ async fn propose<B: BeaconNodeApi + 'static>(
                 "Block proposal ran past the point attesters stop waiting and was abandoned"
             );
             metrics::inc_block_proposal_failures();
+            // The cutoff the budget above runs to, in UTC: the slot's
+            // attestation time, not a fresh reading. Recorded only for a PQ
+            // duty not yet handed to the node: one that was may already be
+            // published.
+            let cutoff_ns = clock
+                .attestation_time(slot)
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos() as u64);
+            ethlambda_telemetry::pq_events::duty::missed_deadline(
+                &ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+                cutoff_ns,
+            );
         }
         Err(err) => {
             error!(%slot, validator = duty.validator_index, %err, "Failed to propose this slot's block");

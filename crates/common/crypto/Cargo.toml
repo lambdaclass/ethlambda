@@ -12,6 +12,7 @@ version.workspace = true
 [dependencies]
 blst = "0.3.16"
 ethlambda-metrics.workspace = true
+ethlambda-telemetry.workspace = true
 ethlambda-types.workspace = true
 rand.workspace = true
 rayon.workspace = true

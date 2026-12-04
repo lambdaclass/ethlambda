@@ -366,6 +366,33 @@ async fn post_committee_subscriptions(
             (subnet_id, entry.slot)
         })
         .collect();
+    if ethlambda_telemetry::pq_events::is_enabled()
+        && let Ok((_, state)) = head(&store)
+    {
+        for entry in subscriptions
+            .iter()
+            .filter(|entry| entry.is_aggregator && is_pq_slot(entry.slot))
+        {
+            if let Ok(members) =
+                ethlambda_state_transition::beacon::helpers::pq::get_aggregation_committee(
+                    &state,
+                    entry.slot,
+                    entry.committee_index,
+                )
+                && let Some(pos) = members.iter().position(|&v| v == entry.validator_index)
+            {
+                let _ = crate::beacon::pq_aggregation::schedule_committee_duty(
+                    &config,
+                    &state,
+                    &store,
+                    entry.slot,
+                    entry.committee_index,
+                    pos as u64,
+                    entry.validator_index,
+                );
+            }
+        }
+    }
     if !subnets.is_empty() && p2p.subscribe_attestation_subnets(subnets).is_err() {
         return ApiError::Internal("the network actor is not running").into_response();
     }
@@ -388,12 +415,44 @@ struct ProposerPreparation {
 /// `POST /eth/v1/validator/prepare_beacon_proposer`: record where each
 /// validator's block rewards should be paid.
 async fn post_prepare_beacon_proposer(
+    State(store): State<Store>,
     Extension(fee_recipients): Extension<FeeRecipients>,
     Json(preparations): Json<Vec<ProposerPreparation>>,
 ) -> Response {
-    let mut map = fee_recipients.lock().expect("fee recipient lock poisoned");
-    for preparation in preparations {
-        map.insert(preparation.validator_index, preparation.fee_recipient);
+    {
+        let mut map = fee_recipients.lock().expect("fee recipient lock poisoned");
+        for preparation in &preparations {
+            map.insert(preparation.validator_index, preparation.fee_recipient);
+        }
+    }
+    if ethlambda_telemetry::pq_events::is_enabled()
+        && let Ok((_, state)) = head(&store)
+        && let BeaconState::Pq(inner) = state.as_ref()
+    {
+        let config = store.config();
+        let start_slot = compute_start_slot_at_epoch(compute_epoch_at_slot(state.slot()));
+        let prepared: std::collections::HashSet<ValidatorIndex> =
+            preparations.iter().map(|p| p.validator_index).collect();
+        for (offset, &proposer) in inner.proposer_lookahead.iter().enumerate() {
+            let slot = start_slot + offset as u64;
+            if slot > 0 && prepared.contains(&proposer) {
+                let proposal_ns = u128::from(config.genesis_time)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(
+                        u128::from(slot)
+                            .saturating_mul(u128::from(config.slot_duration_ms) * 1_000_000),
+                    );
+                let _ = ethlambda_telemetry::pq_events::duty::schedule(
+                    ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+                    serde_json::json!({
+                        "kind": "proposal",
+                        "slot": slot,
+                        "scheduled_publish_unix_ns": proposal_ns.to_string(),
+                    }),
+                    Some(proposer),
+                );
+            }
+        }
     }
     axum::http::StatusCode::OK.into_response()
 }
