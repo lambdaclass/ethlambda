@@ -273,11 +273,6 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                 warn!(%slot, position, "The PQ aggregate deadline passed with committees left to prove");
                 fates.entry(committee).or_default().missed = true;
                 for rem in group_iter {
-                    let rem_key = ethlambda_telemetry::pq_events::duty::committee_key(
-                        slot,
-                        rem.committee_index,
-                        position,
-                    );
                     fates.entry(rem.committee_index).or_default().missed = true;
                 }
                 break;
@@ -334,11 +329,6 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                         "A PQ aggregate was proved after its deadline"
                     );
                     for rem in group_iter {
-                        let rem_key = ethlambda_telemetry::pq_events::duty::committee_key(
-                            slot,
-                            rem.committee_index,
-                            position,
-                        );
                         fates.entry(rem.committee_index).or_default().missed = true;
                     }
                     break;
