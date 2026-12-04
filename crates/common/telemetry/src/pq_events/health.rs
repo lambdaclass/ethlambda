@@ -220,7 +220,8 @@ impl Health {
         if count == 0 {
             return;
         }
-        if let (Some(f), Some(child)) = (self.families.get(index), CHILDREN.unconfirmed.get(index)) {
+        if let (Some(f), Some(child)) = (self.families.get(index), CHILDREN.unconfirmed.get(index))
+        {
             f.unconfirmed.fetch_add(count, Ordering::Relaxed);
             child.inc_by(count);
         }
