@@ -285,7 +285,8 @@ pub fn aggregate_stateful_checks(
         store,
         data.beacon_block_root,
         compute_epoch_at_slot(data.slot),
-    )?;
+    )
+    .inspect_err(|_| ethlambda_telemetry::pq_events::gossip::committee_missing_state())?;
 
     // The pubkey-only signature first, before any committee derivation.
     let aggregator_index = aggregate_and_proof.aggregator_index;

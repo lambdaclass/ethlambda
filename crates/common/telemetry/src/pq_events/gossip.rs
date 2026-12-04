@@ -396,6 +396,31 @@ pub fn started(gossip_id: &str) -> Option<ValidationScope> {
     Some(ValidationScope::enter(gossip_id, reference))
 }
 
+/// The attempt needed the vote's state to consult its committee and did not
+/// have it (`committee = {missing: "missing_state"}`).
+pub fn committee_missing_state() {
+    set_committee(json!({ "missing": "missing_state" }));
+}
+
+/// Set the committee field of the attempt validating on this thread.
+fn set_committee(committee: Value) {
+    if global().is_none() {
+        return;
+    }
+    VALIDATION.with(|v| {
+        if let Some((id, reference)) = v.borrow().as_ref() {
+            with_state(|state| {
+                if let Some(receipt) = state.messages.get_mut(id)
+                    && &receipt.current.reference == reference
+                    && !receipt.current.closed
+                {
+                    receipt.current.committee = committee;
+                }
+            });
+        }
+    });
+}
+
 pub fn committee_members(members: usize, state_root: Option<&str>) {
     if global().is_none() {
         return;
