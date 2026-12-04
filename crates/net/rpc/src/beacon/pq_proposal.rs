@@ -147,15 +147,19 @@ async fn post_produce_pq_block(
         return ApiError::BadRequest("this endpoint serves PQ slots only").into_response();
     }
     if let Err(err) = refuse_future_slot(&config, slot) {
+        production_failed(slot);
         return err.into_response();
     }
     let Ok(randao_reveal) = pq::VrfProof::try_from(request.randao_reveal) else {
+        production_failed(slot);
         return ApiError::BadRequest("randao_reveal is VRF_TREE_DEPTH + 1 roots").into_response();
     };
     if sync_status.get() == SyncStatus::Syncing {
+        production_failed(slot);
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
     let Some(engine) = engine else {
+        production_failed(slot);
         return ApiError::ServiceUnavailable(
             "no execution client configured to build a payload with",
         )
@@ -181,6 +185,7 @@ async fn post_produce_pq_block(
                 // Without the cache the envelope cannot carry its columns, so
                 // a block committing to blobs must not go out.
                 let Some(Extension(cache)) = blob_cache else {
+                    production_failed(slot);
                     return ApiError::Internal("no blob cache to publish the payload's blobs from")
                         .into_response();
                 };
@@ -188,8 +193,22 @@ async fn post_produce_pq_block(
             }
             with_consensus_version(ssz_response(contents.to_ssz()), ForkName::Pq)
         }
-        Err(err) => err.into_response(),
+        Err(err) => {
+            production_failed(slot);
+            err.into_response()
+        }
     }
+}
+
+/// A production request for `slot` failed: this node's part in the slot's
+/// proposal duty ends here, since a validator client asks a node for one
+/// block per slot (asking again could only yield a second, slashable one).
+fn production_failed(slot: Slot) {
+    ethlambda_telemetry::pq_events::duty::complete(
+        &ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+        "failed",
+        "other",
+    );
 }
 
 #[expect(clippy::too_many_arguments)]

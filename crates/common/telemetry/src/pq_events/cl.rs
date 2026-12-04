@@ -76,6 +76,13 @@ fn chain_clock() -> Option<ChainClock> {
     CLOCK.get().copied()
 }
 
+/// `slots` receiver slots in nanoseconds, once the chain clock is set: the
+/// families' shared observation window.
+pub(crate) fn window_ns(slots: u64) -> Option<u64> {
+    let clock = chain_clock()?;
+    u64::try_from(clock.slot_ns.saturating_mul(u128::from(slots))).ok()
+}
+
 /// The highest receiver slot read so far.
 static LAST_SLOT: AtomicU64 = AtomicU64::new(0);
 

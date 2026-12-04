@@ -68,7 +68,8 @@ use crate::metrics;
 use crate::payload_attributes::advance_for_proposal;
 
 /// A merge's measurement record, emitted as a success when its result is
-/// installed for its consumer ([`PackedAttestations::installed`]), or as
+/// installed for its consumer ([`PackedAttestations::installed`], or the send
+/// to the prepared slot), as `cancelled` when its consumer gave it up, or as
 /// `discarded_late` when the last copy of an uninstalled result is dropped.
 /// The pending record and the `ready_kind` it closes as.
 type PendingRecord = (
@@ -78,6 +79,17 @@ type PendingRecord = (
 
 #[derive(Clone, Default)]
 struct Installation(Option<Arc<std::sync::Mutex<Option<PendingRecord>>>>);
+
+impl Installation {
+    /// The pending record, taken once whichever copy asks first.
+    fn take(&self) -> Option<PendingRecord> {
+        self.0
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
 
 impl std::fmt::Debug for Installation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -123,14 +135,7 @@ impl PackedAttestations {
     /// use it, or the prepared slot that production reads. Closes the merge's
     /// measurement record as a success then, and not before.
     pub fn installed(&self) {
-        let Some(slot) = &self.installation.0 else {
-            return;
-        };
-        let pending = slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some((completion, kind)) = pending
+        if let Some((completion, kind)) = self.installation.take()
             && let Some(operation) = completion.ready(kind)
         {
             ethlambda_telemetry::pq_events::duty::remember_result(&self.proof, operation);
@@ -525,11 +530,14 @@ impl PreparedPqAttestations {
             };
             let packed = pack_attestations(&store, &state, &config, wait).await;
             if claim.abandoned.load(Ordering::Acquire) {
-                // Dropped uninstalled: its merge is recorded as discarded.
+                // Never installed: the packing was given up for another head,
+                // a later slot, or a production that stopped waiting.
+                if let Some((completion, _)) = packed.installation.take() {
+                    completion.discard("cancelled", "other");
+                }
                 debug!(%slot, head_root = %ShortRoot(&head_root.0), "Abandoned the next PQ block's attestation packing");
                 return;
             }
-            packed.installed();
             info!(
                 %slot,
                 head_root = %ShortRoot(&head_root.0),
@@ -538,7 +546,21 @@ impl PreparedPqAttestations {
                 took_ms = started.elapsed().as_millis() as u64,
                 "Packed the next PQ block's attestations ahead of its slot"
             );
-            let _ = claim.packed.send(Some(Arc::new(packed)));
+            // Installed by the send, if it reaches the prepared slot: the
+            // record closes on that, and the proof is keyed beforehand so
+            // the result goes out as the only copy.
+            let installation = packed.installation.clone();
+            let proof_key = ethlambda_telemetry::pq_events::duty::proof_key(&packed.proof);
+            let sent = claim.packed.send(Some(Arc::new(packed)));
+            if let Some((completion, kind)) = installation.take() {
+                if sent.is_err() {
+                    completion.discard("cancelled", "other");
+                } else if let Some(operation) = completion.ready(kind)
+                    && let Some(proof_key) = proof_key
+                {
+                    ethlambda_telemetry::pq_events::duty::remember_result_key(proof_key, operation);
+                }
+            }
         });
     }
 

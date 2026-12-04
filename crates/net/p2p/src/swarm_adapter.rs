@@ -48,10 +48,11 @@ pub(crate) enum PqPublishHook {
         aggregator_index: u64,
         metadata: ethlambda_telemetry::pq_events::gossip::AggregateMetadata,
         extra: serde_json::Value,
-        /// The ID gossipsub gives the message, from the uncompressed payload
-        /// the publish path already held: `publish` exposes it only on
-        /// success, and a duplicate or a failure still names it.
-        message_id: String,
+        /// The uncompressed payload the publish path already held, for the
+        /// ID gossipsub gives the message: `publish` returns it only on
+        /// success, and a duplicate or a failure still names it, computed
+        /// from these bytes then and only then.
+        uncompressed: Vec<u8>,
     },
     Proposal {
         slot: u64,
@@ -188,13 +189,32 @@ impl SwarmHandle {
         if let Err(tokio::sync::mpsc::error::SendError(command)) = sent {
             debug!("Swarm adapter closed, cannot publish");
             // A definitive local failure: `publish` is never invoked.
-            if let SwarmCommand::Publish { cl: Some(cl), .. } = command {
-                cl.finish(
-                    None,
-                    None,
-                    ethlambda_telemetry::pq_events::cl::PublishResult::FailedLocally("shutdown"),
-                    None,
-                );
+            if let SwarmCommand::Publish { pq_hook, cl, .. } = command {
+                if let Some(cl) = cl {
+                    cl.finish(
+                        None,
+                        None,
+                        ethlambda_telemetry::pq_events::cl::PublishResult::FailedLocally(
+                            "shutdown",
+                        ),
+                        None,
+                    );
+                }
+                if let Some(hook) = pq_hook {
+                    let (slot, aggregator_index) = match *hook {
+                        PqPublishHook::Aggregate {
+                            slot,
+                            aggregator_index,
+                            ..
+                        } => (slot, Some(aggregator_index)),
+                        PqPublishHook::Proposal { slot } => (slot, None),
+                    };
+                    ethlambda_telemetry::pq_events::duty::publication_failed_locally(
+                        slot,
+                        aggregator_index,
+                        "shutdown",
+                    );
+                }
             }
         }
     }
@@ -651,10 +671,14 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                         aggregator_index,
                         metadata,
                         extra,
-                        message_id,
+                        uncompressed,
                     } => {
                         let (accepted, outcome, reason, id_opt) =
-                            pq_publish_telemetry_outcome(&res, Some(message_id));
+                            pq_publish_telemetry_outcome(&res, || {
+                                let topic = libp2p::gossipsub::TopicHash::from_raw(&topic_str);
+                                let id = crate::published_message_id(&topic, &uncompressed);
+                                format!("0x{}", hex::encode(&id.0))
+                            });
                         if let Some(pub_ref) = ethlambda_telemetry::pq_events::gossip::published(
                             &topic_str,
                             id_opt.as_deref(),
@@ -855,7 +879,7 @@ fn duty_publish_result(
 
 fn pq_publish_telemetry_outcome(
     res: &Result<libp2p::gossipsub::MessageId, libp2p::gossipsub::PublishError>,
-    computed_id: Option<String>,
+    computed_id: impl FnOnce() -> String,
 ) -> (bool, &'static str, &'static str, Option<String>) {
     use libp2p::gossipsub::PublishError;
     match res {
@@ -865,9 +889,16 @@ fn pq_publish_telemetry_outcome(
             "none",
             Some(format!("0x{}", hex::encode(&id.0))),
         ),
-        Err(PublishError::Duplicate) => (false, "duplicate_suppressed", "duplicate", computed_id),
-        Err(PublishError::NoPeersSubscribedToTopic) => (false, "failed", "no_peers", computed_id),
-        Err(PublishError::AllQueuesFull(_)) => (false, "failed", "queue_full", computed_id),
+        Err(PublishError::Duplicate) => (
+            false,
+            "duplicate_suppressed",
+            "duplicate",
+            Some(computed_id()),
+        ),
+        Err(PublishError::NoPeersSubscribedToTopic) => {
+            (false, "failed", "no_peers", Some(computed_id()))
+        }
+        Err(PublishError::AllQueuesFull(_)) => (false, "failed", "queue_full", Some(computed_id())),
         Err(
             PublishError::MessageTooLarge
             | PublishError::SigningError(_)
@@ -1076,9 +1107,12 @@ mod tests {
     fn pq_publish_telemetry_maps_every_gossipsub_outcome_and_matches_context_hook() {
         use libp2p::gossipsub::{MessageId, PublishError};
 
-        let computed = Some("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+        let id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let computed = || id.clone();
+        let never = || -> String { panic!("the returned ID is used, nothing is hashed") };
+        let computed_id = Some(id.clone());
         assert_eq!(
-            pq_publish_telemetry_outcome(&Ok(MessageId(vec![0xbb; 20])), computed.clone()),
+            pq_publish_telemetry_outcome(&Ok(MessageId(vec![0xbb; 20])), never),
             (
                 true,
                 "accepted",
@@ -1087,22 +1121,24 @@ mod tests {
             )
         );
         assert_eq!(
-            pq_publish_telemetry_outcome(&Err(PublishError::Duplicate), computed.clone()),
-            (false, "duplicate_suppressed", "duplicate", computed.clone())
+            pq_publish_telemetry_outcome(&Err(PublishError::Duplicate), computed),
+            (
+                false,
+                "duplicate_suppressed",
+                "duplicate",
+                computed_id.clone()
+            )
         );
         assert_eq!(
-            pq_publish_telemetry_outcome(
-                &Err(PublishError::NoPeersSubscribedToTopic),
-                computed.clone()
-            ),
-            (false, "failed", "no_peers", computed.clone())
+            pq_publish_telemetry_outcome(&Err(PublishError::NoPeersSubscribedToTopic), computed),
+            (false, "failed", "no_peers", computed_id.clone())
         );
         assert_eq!(
-            pq_publish_telemetry_outcome(&Err(PublishError::AllQueuesFull(3)), computed.clone()),
-            (false, "failed", "queue_full", computed.clone())
+            pq_publish_telemetry_outcome(&Err(PublishError::AllQueuesFull(3)), computed),
+            (false, "failed", "queue_full", computed_id.clone())
         );
         assert_eq!(
-            pq_publish_telemetry_outcome(&Err(PublishError::MessageTooLarge), computed.clone()),
+            pq_publish_telemetry_outcome(&Err(PublishError::MessageTooLarge), computed),
             (false, "failed", "encode_error", None)
         );
         assert_eq!(

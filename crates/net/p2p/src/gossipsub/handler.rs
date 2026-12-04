@@ -1072,6 +1072,9 @@ pub async fn publish_beacon_block(
         if let Some(publication) = cl_publication {
             publication.finish_without_topic(cl::PublishResult::FailedLocally("other"));
         }
+        if matches!(block, SignedBeaconBlock::Pq(_)) {
+            ethlambda_telemetry::pq_events::duty::publication_failed_locally(slot, None, "other");
+        }
         return;
     };
     let topic = IdentTopic::new(beacon_topics::topic_name(

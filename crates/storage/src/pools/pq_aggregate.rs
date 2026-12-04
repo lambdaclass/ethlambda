@@ -76,11 +76,20 @@ impl PqAggregatePool {
     /// kept. Drops everything more than [`retained_slots`] below the newest
     /// slot held.
     pub fn insert(&mut self, aggregate: PooledPqAggregate) -> bool {
-        self.insert_outcome(aggregate) == PqPoolInsert::Inserted
+        self.insert_outcome(aggregate, false) == PqPoolInsert::Inserted
     }
 
-    /// [`Self::insert`], saying why an aggregate was not kept.
-    pub fn insert_outcome(&mut self, mut aggregate: PooledPqAggregate) -> PqPoolInsert {
+    /// [`Self::insert`], saying why an aggregate was not kept. Only a caller
+    /// that reports the reason asks to `classify` a refusal: telling
+    /// [`PqPoolInsert::Covered`] from [`PqPoolInsert::NotBetter`] costs a
+    /// search of the held aggregate's attesters, under the pool's lock, that
+    /// keeping or refusing does not need. Unclassified, a refusal is
+    /// `NotBetter`.
+    pub fn insert_outcome(
+        &mut self,
+        mut aggregate: PooledPqAggregate,
+        classify: bool,
+    ) -> PqPoolInsert {
         aggregate.attesting_indices.sort_unstable();
         let slot = aggregate.attestation.data.slot;
         let newest = self
@@ -102,10 +111,11 @@ impl PqAggregatePool {
                 if aggregate.attesting_indices.len() <= current.attesting_indices.len() =>
             {
                 // Both lists are sorted.
-                let covered = aggregate
-                    .attesting_indices
-                    .iter()
-                    .all(|index| current.attesting_indices.binary_search(index).is_ok());
+                let covered = classify
+                    && aggregate
+                        .attesting_indices
+                        .iter()
+                        .all(|index| current.attesting_indices.binary_search(index).is_ok());
                 if covered {
                     PqPoolInsert::Covered
                 } else {
@@ -199,5 +209,28 @@ mod tests {
         pool.insert(aggregate(2 + retained_slots(), 0, &[3]));
         assert_eq!(pool.len(), 2);
         assert!(!pool.insert(aggregate(1, 0, &[4, 5])));
+    }
+
+    #[test]
+    fn a_refusal_is_told_apart_only_when_asked() {
+        let mut pool = PqAggregatePool::default();
+        assert_eq!(
+            pool.insert_outcome(aggregate(5, 0, &[1, 2, 3]), true),
+            PqPoolInsert::Inserted
+        );
+        // A subset of the held attesters, and a set as large but different.
+        assert_eq!(
+            pool.insert_outcome(aggregate(5, 0, &[2, 3]), true),
+            PqPoolInsert::Covered
+        );
+        assert_eq!(
+            pool.insert_outcome(aggregate(5, 0, &[1, 2, 4]), true),
+            PqPoolInsert::NotBetter
+        );
+        // Unclassified, no search: every refusal is `NotBetter`.
+        assert_eq!(
+            pool.insert_outcome(aggregate(5, 0, &[2, 3]), false),
+            PqPoolInsert::NotBetter
+        );
     }
 }

@@ -20,6 +20,7 @@
 //! proved, and the aggregate also goes into the pool block production packs
 //! from, since gossip never hands a node its own messages.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -224,6 +225,9 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
         // proved on its own.
         let aggregates = all_groups.len();
         let mut groups = Vec::with_capacity(all_groups.len());
+        // What became of each committee's vote groups: its duty closes once,
+        // on all of them (see `CommitteeFate`).
+        let mut fates: HashMap<u64, CommitteeFate> = HashMap::new();
         // What an earlier seat of this node already proved in full is not
         // proved again: see `PqSignaturePool::is_proven`.
         for group in all_groups {
@@ -238,11 +242,7 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                         &key,
                         serde_json::json!({ "available_signers": group.signatures.len() }),
                     );
-                    ethlambda_telemetry::pq_events::duty::complete(
-                        &key,
-                        "suppressed",
-                        "already_covered",
-                    );
+                    fates.entry(group.committee_index).or_default().suppressed = true;
                 }
             } else {
                 groups.push(group);
@@ -271,7 +271,7 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                 } else {
                     warn!(%slot, position, "The PQ aggregate deadline passed with committees left to prove");
                 }
-                ethlambda_telemetry::pq_events::duty::missed_deadline(&duty_key, deadline_ns);
+                fates.entry(committee).or_default().missed = true;
                 for rem in group_iter {
                     let rem_key = ethlambda_telemetry::pq_events::duty::committee_key(
                         slot,
@@ -282,7 +282,7 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                         &rem_key,
                         serde_json::json!({ "available_signers": rem.signatures.len() }),
                     );
-                    ethlambda_telemetry::pq_events::duty::missed_deadline(&rem_key, deadline_ns);
+                    fates.entry(rem.committee_index).or_default().missed = true;
                 }
                 break;
             }
@@ -330,6 +330,9 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                     {
                         ethlambda_telemetry::pq_events::duty::remember_result(&aggregate.proof, op);
                     }
+                    if ethlambda_telemetry::pq_events::is_enabled() {
+                        fates.entry(committee).or_default().proved.push(aggregate);
+                    }
                 }
                 Ok((aggregate, proving, plan)) => {
                     let prove_ms = proving.as_millis() as u64;
@@ -338,7 +341,7 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                     if let Some(plan) = plan {
                         plan.discard("discarded_late", "deadline");
                     }
-                    ethlambda_telemetry::pq_events::duty::missed_deadline(&duty_key, deadline_ns);
+                    fates.entry(committee).or_default().missed = true;
                     warn!(
                         %slot,
                         committee,
@@ -358,20 +361,13 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                             &rem_key,
                             serde_json::json!({ "available_signers": rem.signatures.len() }),
                         );
-                        ethlambda_telemetry::pq_events::duty::missed_deadline(
-                            &rem_key,
-                            deadline_ns,
-                        );
+                        fates.entry(rem.committee_index).or_default().missed = true;
                     }
                     break;
                 }
                 Err(err) => {
                     failed += 1;
-                    ethlambda_telemetry::pq_events::duty::complete(
-                        &duty_key,
-                        "failed",
-                        "backend_error",
-                    );
+                    fates.entry(committee).or_default().failed = true;
                     debug!(
                         %slot,
                         committee,
@@ -383,6 +379,12 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                     );
                 }
             }
+        }
+        for (committee, fate) in fates {
+            fate.close(
+                &ethlambda_telemetry::pq_events::duty::committee_key(slot, committee, position),
+                deadline_ns,
+            );
         }
         let unproved = aggregates - already_proven - proved - failed - late;
         let outcomes = [
@@ -428,6 +430,42 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
 ///
 /// Also returns how long the proof itself took: the rest of the call is
 /// reading the committee and assembling the statements.
+/// What became of the vote groups one committee of a seat collected. A
+/// committee whose attesters disagreed has several, and its one duty must
+/// not be closed by the first group's fate while another is still to be
+/// broadcast.
+#[derive(Default)]
+struct CommitteeFate {
+    /// Proved on time: each awaits its broadcast.
+    proved: Vec<Arc<PooledPqAggregate>>,
+    /// Abandoned at the seat's deadline, unproved or proved too late.
+    missed: bool,
+    /// The prover failed.
+    failed: bool,
+    /// Already proved in full by an earlier seat.
+    suppressed: bool,
+}
+
+impl CommitteeFate {
+    /// Close the committee's duty on all of its groups: open until each
+    /// proved aggregate settles, else missed, failed or suppressed, in that
+    /// order.
+    fn close(self, key: &str, deadline_ns: u64) {
+        use ethlambda_telemetry::pq_events::duty;
+        if !self.proved.is_empty() {
+            for aggregate in &self.proved {
+                duty::await_broadcast(key, &aggregate.proof);
+            }
+        } else if self.missed {
+            duty::missed_deadline(key, deadline_ns);
+        } else if self.failed {
+            duty::complete(key, "failed", "backend_error");
+        } else if self.suppressed {
+            duty::complete(key, "suppressed", "already_covered");
+        }
+    }
+}
+
 fn prove_committee(
     store: &Store,
     state: &BeaconState,
