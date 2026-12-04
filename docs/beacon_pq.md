@@ -590,30 +590,48 @@ What the package does for ethlambda on a PQ network:
   for a proposal is the slot's attestation time, where a block not yet handed
   to the node is abandoned, and stays unfinished there: the beacon node, the
   one process that sees the libp2p publication, owns every duty, and the
-  validator client emits no duty events.
+  validator client emits no duty events. The beacon node closes what it can
+  see end: a committee duty once over all the vote groups its committee
+  collected (published at the first accepted broadcast; else failed if any
+  proved aggregate failed, suppressed if each was withheld as already
+  covered), and a proposal duty as failed when its production request fails.
+  PQ first receipts are kept for 64 slots, and after an early eviction no
+  first receipt is emitted until that window ends.
 - `ethlambda beacon` also accepts `cl` (`--telemetry-events=cl` or `pq,cl`):
   the spec's consensus-object family, for signed beacon blocks and payload
   envelopes under a gloas or PQ digest. `eth.cl.object_received` is a gossip
-  delivery's first observation, stamped before decompression;
+  delivery's first observation, stamped at its delivery to the application
+  (gossipsub's message-ID function has decompressed it once before);
   `eth.cl.object_processed` one summary per delivery, from decode through the
   gossip checks to the verdict reported to gossipsub (validation has no queue
   in front of it, so `submitted`/`admission` are `not_applicable`), closed as
-  `expired` two slots on and `interrupted` at shutdown;
-  `eth.cl.object_publication` this node's Beacon API blocks and envelopes, from
-  the p2p handoff to gossipsub's `publish` result; `eth.cl.object_stage` the
+  `expired` at the first hook two slots on (shutdown included) and
+  `interrupted` at shutdown; a failed decode closes as `decode_error` even
+  where gossip only ignores the message; `eth.cl.object_publication` this
+  node's Beacon API blocks and envelopes, from the API's handoff (before the
+  p2p actor's mailbox) to gossipsub's `publish` result, or closed as
+  `interrupted`/`expired` when dropped or held past two slots before
+  `publish`; `eth.cl.object_stage` the
   block and envelope `import` at the commit, the envelope's
   `data_availability` decision and its raw `engine_newPayloadV5` answer
   (`execution`, only with `--execution-endpoint`). A stage names the gossip
   attempt it belongs to through a token the object carries to the chain actor
   (`BlockArrival`, `ImportTimings`, `HeldEnvelope`), never by matching a root;
-  req/resp deliveries are not receipts, and their stages name no owner.
-  `eth.cl.context` describes every hook and its boundaries.
+  req/resp deliveries are not receipts, and their stages name no owner. No
+  hook waits for the family's state: what one cannot record is counted in
+  `pq_measurement_observation_losses_total`, and pending summaries share
+  their 4,096 budget with the stage correlations, registered only for an
+  object that goes on to the chain actor. `eth.cl.context` describes every
+  hook and its boundaries.
 - The exporter is ethlambda's own (`prost` + `hyper`/`hyper-rustls` for gRPC
   over HTTP/2, `reqwest` for `http/protobuf`; no OpenTelemetry SDK), scope
   `ethlambda.eth.telemetry` version `0.10.0`. It reads every structured
   `partial_success`, never retries one, retries a retryable failure twice,
-  and drains within the shutdown deadline, counting what it cuts off. Each
-  family announces its own context and its records wait for it.
+  and drains within the shutdown deadline, which also cuts off an export in
+  flight, counting what it cuts off. Each family announces its own context
+  and its records wait for it; a family's definite failure announces its
+  context again before its next records, and a transport failure every
+  family's.
 - To check the records against the spec's own schemas and tools, run
   `PQ_EVENTS_DUMP=<file> cargo test -p ethlambda-telemetry --test pq_lifecycle`
   and `CL_EVENTS_DUMP=<file> cargo test -p ethlambda-telemetry --test
