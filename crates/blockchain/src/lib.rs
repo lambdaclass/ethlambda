@@ -2124,17 +2124,19 @@ impl BlockChainServer {
                         None => (None, None),
                     };
                 if let Err(err) = imported {
-                    // A consensus rule the block broke, but for the
-                    // unrealized-checkpoint computation that ends the import
-                    // after the store holds the block, whose failure is this
-                    // node's: not told apart here (see the context).
+                    // A consensus rule the block broke, unless the import
+                    // failed in the unrealized-checkpoint computation that
+                    // ends it, after the store took the block: the in-memory
+                    // timeliness record, written just before that step and
+                    // by nothing earlier, says so, and then the failure is
+                    // this node's.
                     if let Some(object) = &cl_object {
-                        cl::stage(
-                            object,
-                            &cl::owner(timings.cl),
-                            cl::Stage::Import,
-                            cl::StageOutcome::InvalidObject,
-                        );
+                        let outcome = if self.store.block_timeliness(&block_root).is_some() {
+                            cl::StageOutcome::Other
+                        } else {
+                            cl::StageOutcome::InvalidObject
+                        };
+                        cl::stage(object, &cl::owner(timings.cl), cl::Stage::Import, outcome);
                     }
                     return (timings, Err(err.into()));
                 }
