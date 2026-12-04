@@ -48,6 +48,10 @@ pub(crate) enum PqPublishHook {
         aggregator_index: u64,
         metadata: ethlambda_telemetry::pq_events::gossip::AggregateMetadata,
         extra: serde_json::Value,
+        /// The ID gossipsub gives the message, from the uncompressed payload
+        /// the publish path already held: `publish` exposes it only on
+        /// success, and a duplicate or a failure still names it.
+        message_id: String,
     },
     Proposal {
         slot: u64,
@@ -621,15 +625,6 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             cl,
         } => {
             let topic_str = topic.hash().into_string();
-            let computed_id = pq_hook.is_some().then(|| {
-                let msg = libp2p::gossipsub::Message {
-                    source: None,
-                    data: data.clone(),
-                    sequence_number: None,
-                    topic: topic.hash(),
-                };
-                format!("0x{}", hex::encode(&crate::compute_message_id(&msg).0))
-            });
             let requested = pq_hook
                 .is_some()
                 .then(ethlambda_telemetry::pq_events::point)
@@ -657,9 +652,10 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                         aggregator_index,
                         metadata,
                         extra,
+                        message_id,
                     } => {
                         let (accepted, outcome, reason, id_opt) =
-                            pq_publish_telemetry_outcome(&res, computed_id);
+                            pq_publish_telemetry_outcome(&res, Some(message_id));
                         if let Some(pub_ref) = ethlambda_telemetry::pq_events::gossip::published(
                             &topic_str,
                             id_opt.as_deref(),
