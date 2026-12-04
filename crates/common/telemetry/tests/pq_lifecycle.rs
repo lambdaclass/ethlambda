@@ -70,7 +70,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
             genesis_time: 1_799_988_000,
             slot_duration: Duration::from_secs(12),
             client_commit: "deadbeef",
-            prover_revision: Some("351f7ae4"),
+            prover_revision: Some("17cb5cc6"),
             prover_backend: Some("leanvm"),
             log_inverse_rate: Some(2),
             effective_prover_threads: Some(8),
