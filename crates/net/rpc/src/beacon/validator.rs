@@ -431,11 +431,14 @@ async fn post_prepare_beacon_proposer(
     {
         let config = store.config();
         let start_slot = compute_start_slot_at_epoch(compute_epoch_at_slot(state.slot()));
+        // A proposal whose slot has passed is not scheduled: nothing would
+        // ever close it.
+        let now_slot = crate::beacon::node::wall_slot(&store);
         let prepared: std::collections::HashSet<ValidatorIndex> =
             preparations.iter().map(|p| p.validator_index).collect();
         for (offset, &proposer) in inner.proposer_lookahead.iter().enumerate() {
             let slot = start_slot + offset as u64;
-            if slot > 0 && prepared.contains(&proposer) {
+            if slot > 0 && slot >= now_slot && prepared.contains(&proposer) {
                 let proposal_ns = u128::from(config.genesis_time)
                     .saturating_mul(1_000_000_000)
                     .saturating_add(

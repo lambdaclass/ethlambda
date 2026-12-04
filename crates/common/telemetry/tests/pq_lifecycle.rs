@@ -248,7 +248,14 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         pub_extra,
     )
     .expect("publication reference");
-    duty::published(10, Some(42), &pub_ref, &req_pt, &ret_pt, true);
+    duty::published(
+        10,
+        Some(42),
+        &pub_ref,
+        &req_pt,
+        &ret_pt,
+        duty::Published::Accepted,
+    );
 
     let _ = gossip::published(
         topic,
@@ -335,7 +342,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     );
     let prop_req = recorder.point();
     let prop_ret = recorder.point();
-    duty::proposal_published(12, &prop_req, &prop_ret, true);
+    duty::proposal_published(12, &prop_req, &prop_ret, duty::Published::Accepted);
 
     // 5. A committee duty abandoned at its cutoff, and one closed without a
     //    publication for another reason.
