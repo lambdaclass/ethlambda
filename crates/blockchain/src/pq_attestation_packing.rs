@@ -69,19 +69,14 @@ use crate::payload_attributes::advance_for_proposal;
 /// A merge's measurement record, emitted as a success when its result is
 /// installed for its consumer ([`PackedAttestations::installed`]), or as
 /// `discarded_late` when the last copy of an uninstalled result is dropped.
-#[derive(Clone, Default)]
-struct Installation(
-    Option<
-        Arc<
-            std::sync::Mutex<
-                Option<(
-                    ethlambda_telemetry::pq_events::proof::Completion,
-                    &'static str,
-                )>,
-            >,
-        >,
-    >,
+/// The pending record and the `ready_kind` it closes as.
+type PendingRecord = (
+    ethlambda_telemetry::pq_events::proof::Completion,
+    &'static str,
 );
+
+#[derive(Clone, Default)]
+struct Installation(Option<Arc<std::sync::Mutex<Option<PendingRecord>>>>);
 
 impl std::fmt::Debug for Installation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

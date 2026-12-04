@@ -112,7 +112,7 @@ pub async fn handle_gossip_message(
             beacon_topics::topic_digest(message.topic.as_str())
                 .and_then(|d| wire.schedule.fork_for_digest(d))
         }) == Some(ForkName::Pq))
-    .then(|| beacon_id.as_ref())
+    .then_some(beacon_id.as_ref())
     .flatten()
     .map(|id| format!("0x{}", hex::encode(&id.message_id.0)));
     if let Some(ref gid) = pq_aggregate_id {
