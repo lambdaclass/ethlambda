@@ -460,6 +460,16 @@ pub fn process_attestation(
 // ---------------------------------------------------------------------------
 
 /// `process_parent_execution_payload`: gloas's, over the PQ fork's requests.
+///
+/// Every full parent is verified against the PQ type, one from before
+/// `PQ_FORK_EPOCH` included: the specification says so in a note, and gives
+/// PQ no branch like EIP-8483's for a pre-fork parent. `upgrade_to_pq` copies
+/// that parent's bid unchanged, so its root commits to EIP-8483's
+/// `ExecutionRequests`, which no PQ requests root equals (the two containers'
+/// active fields differ). The first PQ block can therefore take a pre-fork
+/// parent only as EMPTY. That is the specification's rule and is kept as
+/// written: accepting such a parent as FULL here alone would follow a chain
+/// no other client does. A network that is PQ from genesis never meets it.
 pub fn process_parent_execution_payload(
     state: &mut BeaconState,
     block: &pq::BeaconBlock,

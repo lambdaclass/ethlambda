@@ -1255,10 +1255,11 @@ pub fn upgrade_to_gloas(pre: &BeaconState, config: &Config) -> Result<BeaconStat
 ///
 /// `latest_execution_payload_bid` is copied unchanged, and its
 /// `execution_requests_root` may commit to gloas's `ExecutionRequests`, whose
-/// root differs from EIP-8483's even for identical content. The specification
-/// leaves how the first post-fork block validates a full pre-fork parent to
-/// the coordinated upgrade that activates the feature; this follows it as
-/// written.
+/// root differs from EIP-8483's even for identical content. The upgrade
+/// cannot recompute the commitment, since the state holds only the root, so
+/// the first post-fork block's `process_parent_execution_payload`
+/// (`stf::eip8483`) verifies a full pre-fork parent's requests against the
+/// gloas type and requires them to carry no PQ registration.
 pub fn upgrade_to_eip8483(pre: &BeaconState, config: &Config) -> Result<BeaconState> {
     let BeaconState::Gloas(pre) = pre else {
         return Err(Error::UnsupportedForFork {
@@ -1550,6 +1551,11 @@ fn builder_of<'a>(
 /// unregistered builders' pending payments are settled or dropped, the sync
 /// committees and EIP-8483's registrations leave the state, and the aggregation
 /// committee window is initialized from the upgraded state.
+///
+/// `latest_execution_payload_bid` is copied unchanged here too, and its
+/// `execution_requests_root` may commit to EIP-8483's `ExecutionRequests`.
+/// PQ has no rule like EIP-8483's for it: see
+/// `stf::pq::process_parent_execution_payload`.
 pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> {
     let quorum = crate::beacon::helpers::gloas::get_builder_payment_quorum_threshold(pre)?;
     let BeaconState::Eip8483(pre) = pre else {

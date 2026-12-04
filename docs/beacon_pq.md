@@ -721,11 +721,13 @@ generated.
 - The ENR's `attnets` keeps the pre-PQ backbone across the PQ boundary: ethrex's
   `DiscoveryServer` cannot replace the served record at runtime (the same gap
   as its `eth2` entry, see `CLAUDE.md`).
-- Interop at pq-devnet-1's spec (`4c296784`): its genesis and key
-  derivation are still TBD in the devnet notes, and until ethPandaOps'
-  generator and the other clients follow `b5d422b2`'s VRF rule and
-  `4c296784`'s keccak256 legacy keys, a mixed network cannot run. An
-  ethlambda-only network runs on files `ethlambda pq-keys` writes.
+- Interop at pq-devnet-2's spec (`66f143ec`): not run yet. The devnet's
+  notes (`notes.ethereum.org/@ethpandaops/pq-devnet-2`) settle what
+  pq-devnet-1's left open, the key derivation (ERC-8517, which this client
+  follows) and the genesis generator, so a mixed network needs every
+  client's image at this pin: one that still stores `expiry_slot` computes
+  another state root from the first preregistration on. An ethlambda-only
+  network runs on files `ethlambda pq-keys` writes.
 - PQ block production does not weigh builder bids: it self-builds, and the
   PQ builder market it would read is filled but unused.
 - The pubkey index cache keys a pubkey by bytes 1 to 9, all zero for a PQ
