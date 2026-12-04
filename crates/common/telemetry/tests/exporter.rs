@@ -65,49 +65,51 @@ async fn collector() -> (Arc<Collector>, String) {
     let app = Router::new()
         .route(
             "/v1/logs",
-            post(|State(state): State<Arc<Collector>>, body: Bytes| async move {
-                let request = otlp::ExportLogsServiceRequest::decode(body.as_ref()).unwrap();
-                let names: Vec<String> = request
-                    .resource_logs
-                    .iter()
-                    .flat_map(|rl| &rl.scope_logs)
-                    .flat_map(|sl| &sl.log_records)
-                    .map(|record| record.event_name.clone())
-                    .collect();
-                let first = names.first().cloned().unwrap_or_default();
-                let count = names.len();
-                state.requests.lock().unwrap().push(names);
-                let reply = state
-                    .script
-                    .lock()
-                    .unwrap()
-                    .get_mut(&first)
-                    .and_then(|replies| (!replies.is_empty()).then(|| replies.remove(0)));
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/x-protobuf".parse().unwrap());
-                let response = match reply {
-                    Some(Reply::Unavailable) => {
-                        return (StatusCode::SERVICE_UNAVAILABLE, headers, Vec::new())
-                            .into_response();
-                    }
-                    Some(Reply::Failed) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, headers, Vec::new())
-                            .into_response();
-                    }
-                    Some(Reply::Hang) => {
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        otlp::ExportLogsServiceResponse::default()
-                    }
-                    Some(Reply::RejectAll) => otlp::ExportLogsServiceResponse {
-                        partial_success: Some(otlp::ExportLogsPartialSuccess {
-                            rejected_log_records: count as i64,
-                            error_message: "rejected".into(),
-                        }),
-                    },
-                    None => otlp::ExportLogsServiceResponse::default(),
-                };
-                (StatusCode::OK, headers, response.encode_to_vec()).into_response()
-            }),
+            post(
+                |State(state): State<Arc<Collector>>, body: Bytes| async move {
+                    let request = otlp::ExportLogsServiceRequest::decode(body.as_ref()).unwrap();
+                    let names: Vec<String> = request
+                        .resource_logs
+                        .iter()
+                        .flat_map(|rl| &rl.scope_logs)
+                        .flat_map(|sl| &sl.log_records)
+                        .map(|record| record.event_name.clone())
+                        .collect();
+                    let first = names.first().cloned().unwrap_or_default();
+                    let count = names.len();
+                    state.requests.lock().unwrap().push(names);
+                    let reply = state
+                        .script
+                        .lock()
+                        .unwrap()
+                        .get_mut(&first)
+                        .and_then(|replies| (!replies.is_empty()).then(|| replies.remove(0)));
+                    let mut headers = HeaderMap::new();
+                    headers.insert(CONTENT_TYPE, "application/x-protobuf".parse().unwrap());
+                    let response = match reply {
+                        Some(Reply::Unavailable) => {
+                            return (StatusCode::SERVICE_UNAVAILABLE, headers, Vec::new())
+                                .into_response();
+                        }
+                        Some(Reply::Failed) => {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, headers, Vec::new())
+                                .into_response();
+                        }
+                        Some(Reply::Hang) => {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            otlp::ExportLogsServiceResponse::default()
+                        }
+                        Some(Reply::RejectAll) => otlp::ExportLogsServiceResponse {
+                            partial_success: Some(otlp::ExportLogsPartialSuccess {
+                                rejected_log_records: count as i64,
+                                error_message: "rejected".into(),
+                            }),
+                        },
+                        None => otlp::ExportLogsServiceResponse::default(),
+                    };
+                    (StatusCode::OK, headers, response.encode_to_vec()).into_response()
+                },
+            ),
         )
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -169,7 +171,10 @@ async fn a_context_rejected_by_a_partial_response_is_not_sent_again() {
     assert_eq!(collector.requests_with("pq.context"), 1);
     let context = counters(&recorder, "pq.context");
     assert_eq!((context.export_rejected, context.dropped), (1, 1));
-    assert_eq!(counters(&recorder, "pq.aggregate_received").export_unconfirmed, 2);
+    assert_eq!(
+        counters(&recorder, "pq.aggregate_received").export_unconfirmed,
+        2
+    );
     assert_eq!(recorder.snapshot().export_errors, 0);
 }
 
@@ -183,7 +188,10 @@ async fn a_cl_only_recorder_announces_no_pq_context_and_takes_no_pq_record() {
 
     assert_eq!(collector.requests_with("pq.context"), 0);
     assert_eq!(collector.requests_with("eth.cl.context"), 1);
-    assert_eq!(counters(&recorder, "eth.cl.object_received").export_unconfirmed, 1);
+    assert_eq!(
+        counters(&recorder, "eth.cl.object_received").export_unconfirmed,
+        1
+    );
     assert_eq!(counters(&recorder, "pq.aggregate_received").generated, 0);
 }
 
@@ -203,7 +211,10 @@ async fn a_failure_re_announces_only_the_failed_familys_context() {
     assert_eq!(collector.requests_with("eth.cl.context"), 1);
     let received = counters(&recorder, "pq.aggregate_received");
     assert_eq!((received.dropped, received.export_unconfirmed), (1, 1));
-    assert_eq!(counters(&recorder, "eth.cl.object_received").export_unconfirmed, 1);
+    assert_eq!(
+        counters(&recorder, "eth.cl.object_received").export_unconfirmed,
+        1
+    );
 }
 
 #[tokio::test]

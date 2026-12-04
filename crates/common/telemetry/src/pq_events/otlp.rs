@@ -1066,7 +1066,13 @@ async fn flush(
         let family_available = if transport_down || out_of_time {
             false
         } else {
-            let sent = send(exporter, std::slice::from_ref(&context.log), health, deadline).await;
+            let sent = send(
+                exporter,
+                std::slice::from_ref(&context.log),
+                health,
+                deadline,
+            )
+            .await;
             let Sent::Done(result) = sent else {
                 out_of_time = true;
                 continue;
@@ -1203,9 +1209,7 @@ pub(crate) async fn run(
     // The drain: everything the producers queued before stopping, within the
     // deadline `Recorder::shutdown` set. What the deadline cuts off is
     // counted as a shutdown drop, never left uncounted.
-    let deadline = drain_deadline
-        .lock()
-        .map_or(None, |deadline| *deadline);
+    let deadline = drain_deadline.lock().map_or(None, |deadline| *deadline);
     let mut in_time = true;
     while let Some(entry) = receiver.recv().await {
         if !in_time {
