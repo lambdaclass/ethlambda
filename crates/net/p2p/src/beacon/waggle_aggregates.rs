@@ -575,15 +575,7 @@ pub(crate) struct AggregateDisseminationService<H: Host> {
     /// sends one aggregate per slot and aggregator, see `note_received_id`. Kept by peer rather
     /// than by connection, so that connecting again does not let a peer name another one, and
     /// for as long as the slot is tracked.
-    received_ids: HashMap<(Slot, u64), HashMap<PeerId, ReceivedId>>,
-}
-
-/// The aggregate of a slot and aggregator that a peer sent us a message about first.
-struct ReceivedId {
-    header_root: Root,
-    /// Whether the peer was penalized for a message about another aggregate of the slot and
-    /// aggregator. It is penalized for the first such message only.
-    penalized: bool,
+    received_ids: HashMap<(Slot, u64), HashMap<PeerId, Root>>,
 }
 
 /// A peer on the topic, as of its newest connection.
@@ -1299,46 +1291,33 @@ impl<H: Host> AggregateDisseminationService<H> {
     /// Returns whether the message is to be handled.
     ///
     /// A peer sends us one aggregate per slot and aggregator: an honest aggregator signs one,
-    /// and a node holds the header of one. A message about another one is dropped, the EIP's
-    /// _[REJECT]_ of a second `AggregateID`. This also bounds what we remember about aggregates
-    /// whose header we don't hold, of which a peer could otherwise name one per message.
-    ///
-    /// The peer is penalized once per slot and aggregator, not per message. A peer on the
-    /// EIP's earlier drafts breaks the rule when an aggregator signed two headers: it requests
-    /// the one a peer announced, then announces the other one, whose header it got first, to
-    /// every peer, in a message per change of what it has.
+    /// and a node holds the header of one. A message about another one is dropped and its
+    /// sender penalized, the EIP's _[REJECT]_ of a second `AggregateID`. This also bounds what
+    /// we remember about aggregates whose header we don't hold, of which a peer could otherwise
+    /// name one per message.
     fn note_received_id(&mut self, peer_id: PeerId, id: &AggregateId) -> bool {
-        let penalize = match self
+        let first = *self
             .received_ids
             .entry((id.slot, id.aggregator_index))
             .or_default()
             .entry(peer_id)
-        {
-            Entry::Vacant(entry) => {
-                entry.insert(ReceivedId {
-                    header_root: id.header_root,
-                    penalized: false,
-                });
-                return true;
-            }
-            Entry::Occupied(entry) if entry.get().header_root == id.header_root => return true,
-            Entry::Occupied(mut entry) => !std::mem::replace(&mut entry.get_mut().penalized, true),
-        };
-        metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_SECOND_IDS_REJECTED);
-        if penalize {
-            debug!(
-                slot = %id.slot,
-                aggregator_index = id.aggregator_index,
-                %peer_id,
-                "Peer sent a second aggregate of a slot and aggregator"
-            );
-            self.penalize_peer(
-                peer_id,
-                None,
-                Penalty::MidTolerance,
-                "waggle_second_aggregate_id",
-            );
+            .or_insert(id.header_root);
+        if first == id.header_root {
+            return true;
         }
+        debug!(
+            slot = %id.slot,
+            aggregator_index = id.aggregator_index,
+            %peer_id,
+            "Peer sent a second aggregate of a slot and aggregator"
+        );
+        metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_SECOND_IDS_REJECTED);
+        self.penalize_peer(
+            peer_id,
+            None,
+            Penalty::MidTolerance,
+            "waggle_second_aggregate_id",
+        );
         false
     }
 
@@ -1902,8 +1881,8 @@ impl<H: Host> AggregateDisseminationService<H> {
         if let Some(received) = self.received_ids.get(&slot_and_aggregator)
             && let Some(aggregate) = self.aggregates.get_mut(&id)
         {
-            for (peer_id, received) in received {
-                if received.header_root != id.header_root {
+            for (peer_id, header_root) in received {
+                if *header_root != id.header_root {
                     aggregate.peers.entry(*peer_id).or_default().banned = true;
                 }
             }
@@ -4834,20 +4813,22 @@ mod tests {
         let (other, _other_receiver) = rig.add_peer();
 
         // A peer is held to the first one it sends a message about. Messages about another are
-        // dropped, so it can't make us remember more than one, and it is penalized once, not
-        // per message.
+        // dropped, so it can't make us remember more than one, and each is penalized.
         for test in &made_up {
             rig.receive(test, peer_id, Some(metadata(&[1], &[])), None);
         }
         assert_eq!(rig.service.aggregates.len(), 1);
         assert!(rig.tracks(&made_up[0]));
-        assert_eq!(rig.reports(), vec![(peer_id, "waggle_second_aggregate_id")]);
+        assert_eq!(
+            rig.reports(),
+            vec![(peer_id, "waggle_second_aggregate_id"); 3]
+        );
 
         // Nothing of a dropped message is used: neither its chunk, nor its header.
         rig.receive(&made_up[1], peer_id, None, Some(made_up[1].piece(3, true)));
         assert!(!rig.tracks(&made_up[1]));
         assert!(rig.work().is_empty());
-        assert!(rig.reports().is_empty());
+        assert_eq!(rig.reports(), vec![(peer_id, "waggle_second_aggregate_id")]);
 
         // Its messages about the first one are still handled.
         rig.receive(&made_up[0], peer_id, Some(metadata(&[1, 2], &[])), None);
@@ -4868,6 +4849,7 @@ mod tests {
         rig.service.peers.remove(&peer_id);
         rig.receive(&made_up[2], peer_id, Some(metadata(&[1], &[])), None);
         assert!(!rig.tracks(&made_up[2]));
+        assert_eq!(rig.reports(), vec![(peer_id, "waggle_second_aggregate_id")]);
 
         // Aggregates of other aggregators are not affected.
         let another = test_aggregate(7, &[0], 0);
