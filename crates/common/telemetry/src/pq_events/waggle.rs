@@ -31,6 +31,9 @@ const PIECES: usize = 64;
 /// The offset of a chunk the tracker never retained.
 const NOT_RETAINED: u32 = u32::MAX;
 
+/// The record of a tracker that ended without a complete delivery.
+const INCOMPLETE: &str = "pq.aggregate_receive_incomplete";
+
 /// The typed reference of an aggregate Waggle carried
 /// (`{topic, transport: "waggle", slot, aggregator_index, woof_header_root}`):
 /// its `AggregateID`, decoded.
@@ -53,6 +56,48 @@ fn missing(reason: &str) -> Value {
     json!({ "missing": reason })
 }
 
+/// How many trackers that validated nothing may end with a record.
+///
+/// A tracker opens at the first message a peer sends about an aggregate,
+/// before anything of it is checked, so its ID is that peer's word alone: a
+/// peer that names another aggregate of a slot and aggregator in every
+/// message opens one tracker and ends another each time. A record for each
+/// would let one peer fill the exporter's queue, at the cost of real
+/// records. So those ends draw on a budget, and one past it is counted as a
+/// summary eviction of the event, as this family counts every loss before a
+/// record, and not recorded. A tracker that held a header or
+/// retained a chunk cost its peers a signed header of an aggregator of the
+/// slot, and always ends with its record.
+mod unvalidated {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The ends recorded at once: more than a slot's aggregates, all of which
+    /// end together when the tracking window closes on a slot none arrived in.
+    pub(super) const BURST: u64 = 256;
+    /// The ends recorded a second, over time.
+    pub(super) const PER_SECOND: u64 = 32;
+
+    /// The second of the last refill above the budget left then.
+    static BUDGET: AtomicU64 = AtomicU64::new(BURST);
+
+    /// Whether one more may be recorded at `mono_ns`, taking it if so.
+    pub(super) fn admit(mono_ns: u64) -> bool {
+        admit_from(&BUDGET, mono_ns)
+    }
+
+    pub(super) fn admit_from(budget: &AtomicU64, mono_ns: u64) -> bool {
+        let now = (mono_ns / 1_000_000_000).min(u64::from(u32::MAX));
+        budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                let (at, left) = (state >> 32, state & u64::from(u32::MAX));
+                let refilled = now.saturating_sub(at).saturating_mul(PER_SECOND);
+                let left = left.saturating_add(refilled).min(BURST);
+                Some((now.max(at) << 32) | left.checked_sub(1)?)
+            })
+            .is_ok()
+    }
+}
+
 /// One lifetime of the dissemination service's tracking of an aggregate it
 /// receives: from the first message about its ID to its complete delivery
 /// ([`Self::deliver`]) or its end without one ([`Self::end`]).
@@ -68,6 +113,9 @@ pub struct Tracker {
     offsets: [u32; PIECES],
     /// Whether a retention went unrecorded, which leaves the progress out.
     partial: bool,
+    /// Whether the header or a chunk passed its checks: until then the
+    /// aggregate is only what a peer named (see [`unvalidated`]).
+    validated: bool,
     ready: Option<Point>,
     ended: bool,
 }
@@ -84,6 +132,7 @@ impl Tracker {
             first_piece: None,
             offsets: [NOT_RETAINED; PIECES],
             partial: false,
+            validated: false,
             ready: None,
             ended: false,
         }))
@@ -91,6 +140,7 @@ impl Tracker {
 
     /// The header passed its checks and is retained.
     pub fn header_held(&mut self) {
+        self.validated = true;
         if self.header_ready.is_none() {
             self.header_ready = super::point();
         }
@@ -100,6 +150,7 @@ impl Tracker {
     /// says it was the last one missing under a held header: the aggregate
     /// can be reconstructed from here on, which is its readiness.
     pub fn piece_retained(&mut self, index: usize, complete: bool) {
+        self.validated = true;
         let Some(at) = super::point() else {
             self.partial = true;
             return;
@@ -138,7 +189,9 @@ impl Tracker {
     }
 
     /// The aggregate is complete and goes to the application, which records
-    /// its receipt once it holds the reassembled proof. Ends the lifetime.
+    /// its receipt once it holds the reassembled proof. Ends the lifetime:
+    /// the [`Delivery`] carries it from here, and ends it whatever becomes
+    /// of the aggregate.
     pub fn deliver(&mut self) -> Option<Delivery> {
         if std::mem::replace(&mut self.ended, true) {
             return None;
@@ -149,6 +202,7 @@ impl Tracker {
             tracking: self.tracking.clone(),
             ready: self.ready.clone(),
             progress: self.progress(),
+            settled: false,
         })
     }
 
@@ -157,9 +211,17 @@ impl Tracker {
     /// tracking window closed on it, with `evicted` when the service stopped
     /// tracking it for another aggregate of its slot and aggregator, and
     /// `cancelled` when the node's own publication supplied the aggregate,
-    /// which is no receipt.
+    /// which is no receipt. A tracker that validated nothing ends with a
+    /// record only within [`unvalidated`]'s budget.
     pub fn end(&mut self, outcome: &'static str, reason: &'static str) {
         if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        if !self.validated
+            && let Some(recorder) = global()
+            && !unvalidated::admit(recorder.monotonic_ns())
+        {
+            recorder.record_summary_eviction(INCOMPLETE);
             return;
         }
         let ready = self
@@ -174,14 +236,6 @@ impl Tracker {
             ready,
             self.progress(),
         );
-    }
-
-    /// The complete aggregate never reached the application, which had no
-    /// room for it or is stopping: the lifetime [`Self::deliver`] ended has
-    /// no receipt after all, and ends as `failed`/`other`, past its readiness.
-    pub fn delivery_lost(&mut self) {
-        self.ended = false;
-        self.end("failed", "other");
     }
 }
 
@@ -221,22 +275,23 @@ fn incomplete(
     if let Some(progress) = progress {
         data["waggle_progress"] = progress;
     }
-    recorder.emit(
-        "pq.aggregate_receive_incomplete",
-        &terminal,
-        Mode::Production,
-        data,
-    );
+    recorder.emit(INCOMPLETE, &terminal, Mode::Production, data);
 }
 
 /// A complete aggregate on its way from the dissemination service to the
-/// application, with what its tracker observed.
+/// application, with what its tracker observed. It is the tracker's lifetime
+/// from [`Tracker::deliver`] on, and ends it one way or another: with the
+/// receipt ([`Self::received`]), with a failed reassembly
+/// ([`Self::assembly_failed`]), or, dropped before either, as an aggregate
+/// that never reached the application.
 pub struct Delivery {
     message: Value,
     key: String,
     tracking: Reference,
     ready: Option<Point>,
     progress: Option<Value>,
+    /// Whether the application answered for the aggregate.
+    settled: bool,
 }
 
 impl std::fmt::Debug for Delivery {
@@ -251,34 +306,55 @@ impl Delivery {
     /// The application holds the reassembled aggregate: its first complete
     /// receipt (`pq.aggregate_received`), stamped here, before the aggregate
     /// is verified. Returns the name its processing is tracked under.
-    pub fn received(self) -> String {
+    pub fn received(mut self) -> String {
+        self.settled = true;
         let mut extra = json!({
             "tracking": self.tracking,
-            "reconstruction_ready": self
-                .ready
-                .map_or_else(|| missing("not_exposed"), |ready| json!(ready)),
+            "reconstruction_ready": self.ready(),
         });
-        if let Some(progress) = self.progress {
+        if let Some(progress) = self.progress.take() {
             extra["waggle_progress"] = progress;
         }
-        gossip::open_receipt(&self.key, self.message, extra, None, None);
-        self.key
+        let message = std::mem::take(&mut self.message);
+        gossip::open_receipt(&self.key, message, extra, None, None);
+        std::mem::take(&mut self.key)
     }
 
     /// The retained chunks did not reassemble into a proof: the tracker ends
     /// as `failed`/`assembly_error`, past its readiness.
-    pub fn assembly_failed(self) {
-        let ready = self
-            .ready
-            .map_or_else(|| missing("not_exposed"), |ready| json!(ready));
+    pub fn assembly_failed(mut self) {
+        self.end("assembly_error");
+    }
+
+    fn ready(&self) -> Value {
+        self.ready
+            .as_ref()
+            .map_or_else(|| missing("not_exposed"), |ready| json!(ready))
+    }
+
+    fn end(&mut self, reason: &'static str) {
+        self.settled = true;
+        let (ready, progress) = (self.ready(), self.progress.take());
         incomplete(
             &self.message,
             &self.tracking,
             "failed",
-            "assembly_error",
+            reason,
             ready,
-            self.progress,
+            progress,
         );
+    }
+}
+
+impl Drop for Delivery {
+    /// A delivery dropped unanswered never reached the application: its
+    /// mailbox refused it, or the application stopped with it queued. The
+    /// lifetime [`Tracker::deliver`] ended has no receipt after all, and
+    /// ends as `failed`/`other`, past its readiness.
+    fn drop(&mut self) {
+        if !self.settled {
+            self.end("other");
+        }
     }
 }
 
@@ -354,11 +430,18 @@ impl Publication {
     /// aggregate takes this record with it.
     pub fn entering_mailbox(&mut self) {
         self.admission = super::point().map(|at| json!({ "outcome": "accepted", "at": at }));
+        // From here the service's answer settles the duty: a copy the seen
+        // cache refuses meanwhile, having seen this one, must not.
+        if let Some(proof) = self.proof {
+            duty::publishing(proof, self.aggregator_index);
+        }
     }
 
     /// Refused before the service saw it: by the seen cache (`mailbox` is
     /// `None`) or by the service's mailbox, for the reason named. A local
-    /// result, which closes the publication and settles the duty.
+    /// result, which closes the publication and settles the duty, unless the
+    /// seen cache refused a copy of an aggregate whose own publication the
+    /// service has yet to answer ([`duty::refused_as_seen`]).
     pub fn refused(
         mut self: Box<Self>,
         outcome: &'static str,
@@ -374,20 +457,14 @@ impl Publication {
             "at": at,
             "reason": reason,
         }));
-        let result = if outcome == "duplicate_suppressed" {
-            Published::Duplicate
+        let (slot, aggregator_index) = (self.slot, self.aggregator_index);
+        if mailbox.is_none() {
+            duty::refused_as_seen(slot, aggregator_index, self.proof, &self.reference, &at);
         } else {
-            Published::Failed
-        };
-        duty::published(
-            self.slot,
-            self.aggregator_index,
-            self.proof,
-            &self.reference,
-            &at,
-            &at,
-            result,
-        );
+            let (proof, publication) = (self.proof, &self.reference);
+            let failed = Published::Failed;
+            duty::published(slot, aggregator_index, proof, publication, &at, &at, failed);
+        }
         self.emit("resolved", Some(at));
     }
 
@@ -502,5 +579,32 @@ impl Drop for Publication {
     /// mailbox was dropped with the aggregate in it.
     fn drop(&mut self) {
         self.emit("interrupted", None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::unvalidated::{BURST, PER_SECOND, admit_from};
+
+    /// The budget for records of trackers that validated nothing: a burst at
+    /// once, then a steady few a second, however fast they end.
+    #[test]
+    fn records_of_trackers_that_validated_nothing_are_bounded() {
+        const SECOND: u64 = 1_000_000_000;
+        let budget = AtomicU64::new(BURST);
+        let admitted = |at: u64, asked: u64| (0..asked).filter(|_| admit_from(&budget, at)).count();
+
+        // A slot's worth at once, and then no more that second.
+        assert_eq!(admitted(0, 10_000), BURST as usize);
+        assert_eq!(admitted(SECOND - 1, 10_000), 0);
+        // Each second gives a few back, whether or not they were asked for.
+        assert_eq!(admitted(SECOND, 10_000), PER_SECOND as usize);
+        assert_eq!(admitted(3 * SECOND, 10_000), 2 * PER_SECOND as usize);
+        // A long quiet time gives back the burst and no more.
+        assert_eq!(admitted(10_000 * SECOND, 10_000), BURST as usize);
+        // A clock that reads earlier than it did gives nothing back.
+        assert_eq!(admitted(5 * SECOND, 10_000), 0);
     }
 }

@@ -215,8 +215,10 @@ async fn waggle_aggregates_are_recorded_from_tracking_to_receipt_and_publication
     for index in 0..64 {
         undelivered.piece_retained(index, index == 63);
     }
+    // The delivery never reaches the application: its mailbox refused it, or
+    // it stopped with the delivery queued. Dropped unanswered, it ends the
+    // lifetime itself.
     drop(undelivered.deliver());
-    undelivered.delivery_lost();
 
     let (stopped_message, stopped_key) = aggregate(8);
     drop(Tracker::open(stopped_message, stopped_key));
@@ -283,6 +285,76 @@ async fn waggle_aggregates_are_recorded_from_tracking_to_receipt_and_publication
     let mut interrupted = publication(50, proof);
     interrupted.entering_mailbox();
     drop(interrupted);
+
+    // 3c. A copy of an aggregate handed over again while its publication is
+    //     still with the service: the seen cache refuses the copy, having
+    //     seen the original, and that must not settle the sealed duty the
+    //     original's acceptance is about to close as published.
+    let resubmitted_proof: &[u8] = &[0x51; 96];
+    let resubmitted_duty = duty::committee_key(10, 1, 0);
+    duty::schedule(
+        resubmitted_duty.clone(),
+        json!({
+            "kind": "committee",
+            "slot": 10,
+            "collection_unix_ns": "1799988124800000000",
+            "scheduled_publish_unix_ns": "1799988127200000000",
+            "aggregator_position": 0,
+            "committee_index": 1,
+            "committee_members": 8,
+            "committees_per_slot": 16,
+        }),
+        Some(51),
+    )
+    .expect("committee duty scheduled");
+    duty::await_broadcast(&resubmitted_duty, resubmitted_proof, 8, 7);
+    duty::seal(
+        &resubmitted_duty,
+        duty::SeatResult {
+            groups: 1,
+            proved: 1,
+            single: Some((8, Some(7))),
+            ..Default::default()
+        },
+    );
+    let mut original = publication(51, resubmitted_proof);
+    original.entering_mailbox();
+    publication(51, resubmitted_proof).refused("duplicate_suppressed", "duplicate", None);
+    original.invoked();
+    original.resolved(Admission::Accepted);
+    original.dispatched();
+    original.close("resolved");
+
+    // 4. A peer that names another aggregate of a slot and aggregator in
+    //    every message opens a tracker and ends one each time, with nothing
+    //    of any validated. Their records are bounded, the rest counted as
+    //    lost, and a tracker that validated something still ends with its
+    //    own.
+    const NAMED: usize = 600;
+    let losses = || {
+        let counters = pq_events::global().expect("recorder").snapshot();
+        let family = counters
+            .families
+            .iter()
+            .find(|(name, _)| *name == "pq.aggregate_receive_incomplete")
+            .expect("the incomplete-receive family");
+        family.1.summary_evictions
+    };
+    assert_eq!(losses(), 0);
+    let churn_started = std::time::Instant::now();
+    for _ in 0..NAMED {
+        let (named_message, named_key) = aggregate(9);
+        let mut named = Tracker::open(named_message, named_key).unwrap();
+        named.end("expired", "evicted");
+    }
+    let churn_seconds = churn_started.elapsed().as_secs() + 1;
+    let lost = losses();
+    assert!(lost > 0, "every tracker a peer named ended with a record");
+    let (validated_message, validated_key) = aggregate(11);
+    let mut validated = Tracker::open(validated_message, validated_key).unwrap();
+    validated.header_held();
+    validated.end("expired", "timeout");
+    assert_eq!(losses(), lost);
 
     pq_events::shutdown(Duration::from_secs(2)).await;
 
@@ -366,7 +438,20 @@ async fn waggle_aggregates_are_recorded_from_tracking_to_receipt_and_publication
         assert_eq!(ended.len(), 1, "aggregator {aggregator_index}");
         ended[0]
     };
-    assert_eq!(incomplete.len(), 7);
+    // The seven of step 2 and the validated one of step 4, apart from the
+    // trackers a peer only named.
+    let named_only = incomplete
+        .iter()
+        .filter(|data| data["message"]["aggregator_index"] == 9)
+        .count();
+    assert_eq!(incomplete.len() - named_only, 8);
+    // The budget's burst, and what it regained while they ended.
+    assert_eq!(named_only as u64 + lost, NAMED as u64);
+    assert!(named_only >= 200, "{named_only}");
+    assert!(
+        named_only as u64 <= 256 + 32 * churn_seconds,
+        "{named_only} in {churn_seconds} s"
+    );
     let outcome = |data: &Value| {
         (
             data["outcome"].as_str().unwrap().to_owned(),
@@ -419,7 +504,7 @@ async fn waggle_aggregates_are_recorded_from_tracking_to_receipt_and_publication
 
     // The publications.
     let publications = named("pq.aggregate_publication");
-    assert_eq!(publications.len(), 10);
+    assert_eq!(publications.len(), 12);
     let by_aggregator = |aggregator_index: u64| -> Vec<&&Value> {
         publications
             .iter()
@@ -516,7 +601,25 @@ async fn waggle_aggregates_are_recorded_from_tracking_to_receipt_and_publication
 
     // The accepted publication settled the duty it was proved for.
     let duties = named("pq.duty_completed");
-    assert_eq!(duties.len(), 1);
+    assert_eq!(duties.len(), 2);
     assert_eq!(duties[0]["outcome"], "published");
     assert_eq!(duties[0]["publication"], accepted["publication"]);
+
+    // The copy the seen cache refused has its own record, and left the duty
+    // to the original, whose acceptance closed it with its group's counts.
+    let resubmitted = by_aggregator(51);
+    assert_eq!(resubmitted.len(), 2);
+    let (copy, original) = (resubmitted[0], resubmitted[1]);
+    assert_eq!(
+        result(copy),
+        expect("local", "duplicate_suppressed", "duplicate", "resolved")
+    );
+    assert_eq!(
+        result(original),
+        expect("network", "accepted", "none", "resolved")
+    );
+    assert_eq!(duties[1]["outcome"], "published");
+    assert_eq!(duties[1]["publication"], original["publication"]);
+    assert_eq!(duties[1]["available_signers"], 8);
+    assert_eq!(duties[1]["selected_signers"], 7);
 }

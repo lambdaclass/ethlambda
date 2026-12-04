@@ -2326,6 +2326,9 @@ impl Aggregate {
                 &metrics::AGGREGATE_DISSEMINATION_REASSEMBLY_SECONDS,
                 self.tracked_since.elapsed(),
             );
+            // Telemetry's record of the tracking goes with the aggregate from here: a
+            // delivery that never reaches the P2P actor, refused now or dropped with the
+            // actor's mailbox later, ends it as failed.
             let delivery = self.tracker.as_mut().and_then(|tracker| tracker.deliver());
             if let Err(err) = host.check_aggregate(header, chunks, peer_id, delivery) {
                 warn!(
@@ -2334,9 +2337,6 @@ impl Aggregate {
                     aggregator_index = self.id.aggregator_index,
                     "Unable to have a reassembled aggregate checked"
                 );
-                if let Some(tracker) = &mut self.tracker {
-                    tracker.delivery_lost();
-                }
             }
         }
     }
