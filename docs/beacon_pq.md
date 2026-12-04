@@ -164,13 +164,11 @@ A peer sends one aggregate per slot and aggregator, the EIP's _[REJECT]_ of a
 second `AggregateID`: the service remembers the first one each peer sent a
 message about (by peer, not by connection, for as long as the slot is
 tracked), drops every message of that peer about another one, and penalizes
-the peer for the first of them (`waggle_second_aggregate_id`), not for each.
-The node keeps to the rule itself: once it holds the header of an aggregate,
-it sends nothing about that aggregate to the peers that sent it another one
-of the slot and aggregator, since it may have asked them for chunks of
-theirs. Two deliberate departures from the EIP's penalties are this
-once-per-seat penalty (a peer on an earlier draft breaks the rule in every
-announcement when an aggregator signed two headers) and an aggregate whose
+the peer for each (`waggle_second_aggregate_id`). The node keeps to the rule
+itself: once it holds the header of an aggregate, it sends nothing about
+that aggregate to the peers that sent it another one of the slot and
+aggregator, since it may have asked them for chunks of theirs. The one
+deliberate departure from the EIP's penalties is an aggregate whose
 aggregator is not eligible, which is dropped without one (peers on another
 fork see other aggregators).
 
