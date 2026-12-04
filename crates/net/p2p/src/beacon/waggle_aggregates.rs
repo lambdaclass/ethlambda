@@ -42,6 +42,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ethlambda_metrics::*;
 use ethlambda_state_transition::beacon::gossip::pq::CheckedHeader;
+use ethlambda_telemetry::pq_events::waggle as telemetry;
 use ethlambda_types::beacon::containers::pq::SignedAggregateHeader;
 use ethlambda_types::beacon::containers::proof_chunks::{
     AggregateId, AggregatePiece, ProofChunk, ProofChunkBitmap, ProofChunkMetadata,
@@ -91,12 +92,15 @@ pub(crate) trait Host: Send + 'static {
 
     /// Has the aggregate of `header` checked, complete with its chunks, the
     /// last of which `peer_id` sent. The result comes back as
-    /// [`AggregateDisseminationMessage::AggregateVerified`].
+    /// [`AggregateDisseminationMessage::AggregateVerified`]. `delivery` is
+    /// what telemetry observed of the aggregate's tracking, for the receipt
+    /// the application records; `None` while that family is off.
     fn check_aggregate(
         &self,
         header: Arc<CheckedHeader>,
         chunks: Vec<Arc<ProofChunk>>,
         peer_id: PeerId,
+        delivery: Option<telemetry::Delivery>,
     ) -> Result<(), HostError>;
 
     /// Reports `peer_id` for misbehaving on the topic.
@@ -422,6 +426,13 @@ pub fn dissemination_policy() -> String {
     )
 }
 
+/// `PUSH_PHASE` and `REQUEST_DELAY` in milliseconds, the two settings telemetry's context states
+/// as numbers: the networks that compare pushing with pulling differ in them alone.
+pub fn dissemination_policy_ms() -> (u32, u32) {
+    let ms = |setting: Duration| u32::try_from(setting.as_millis()).unwrap_or(u32::MAX);
+    (ms(PUSH_PHASE), ms(REQUEST_DELAY))
+}
+
 /// How long to wait for a requested chunk before requesting it again, from another peer if one
 /// announced it, not counting the time it takes to send the chunk, see
 /// `REQUEST_TIMEOUT_PER_BYTE`.
@@ -498,6 +509,9 @@ pub(crate) struct NewAggregate {
     pub header: Arc<CheckedHeader>,
     /// Every chunk of the proof, in order.
     pub chunks: Vec<Arc<ProofChunk>>,
+    /// Telemetry's record of the publication, which the service resolves and
+    /// closes; `None` while that family is off.
+    pub publication: Option<Box<telemetry::Publication>>,
 }
 
 /// Why a header did not pass the checks of the beacon processor.
@@ -527,6 +541,8 @@ pub(crate) enum AggregateOutcome {
 pub(crate) struct AggregateDisseminationService<H: Host> {
     /// The fork digest of the topic.
     fork_digest: ForkDigest,
+    /// The topic's name, as telemetry names the aggregates on it.
+    topic: String,
     message_recv: mpsc::Receiver<AggregateDisseminationMessage>,
     /// The events of the topic. Dropping the receiver unsubscribes from the topic.
     topic_events: async_channel::Receiver<TopicEvent>,
@@ -675,6 +691,13 @@ struct Aggregate {
     /// When to try again to request chunks, if a request could not be queued for its peer, see
     /// `REQUEST_RETRY_DELAY`.
     request_retry_at: Option<Instant>,
+    /// Telemetry's record of our tracking the aggregate to receive it, from the first message
+    /// a peer sent about it. `None` for an aggregate we only ever published, and while
+    /// telemetry's `pq` family is off.
+    tracker: Option<Box<telemetry::Tracker>>,
+    /// Telemetry's record of our publishing the aggregate, which stays open until a peer's
+    /// send queue first takes a chunk or an announcement of it.
+    publication: Option<Box<telemetry::Publication>>,
 }
 
 /// What we have of the header of an aggregate.
@@ -877,6 +900,10 @@ impl<H: Host> AggregateDisseminationService<H> {
     ) -> Self {
         AggregateDisseminationService {
             fork_digest,
+            topic: super::topics::topic_name(
+                fork_digest,
+                super::topics::BEACON_AGGREGATE_AND_PROOF,
+            ),
             message_recv,
             topic_events,
             unsubscribe,
@@ -1035,14 +1062,30 @@ impl<H: Host> AggregateDisseminationService<H> {
     /// Tracks an aggregate of a local aggregator with its header and all chunks valid, and
     /// disseminates the chunks.
     fn publish(&mut self, new_aggregate: NewAggregate) -> Result<(), Error> {
-        let NewAggregate { header, chunks } = new_aggregate;
+        let NewAggregate {
+            header,
+            chunks,
+            mut publication,
+        } = new_aggregate;
+        if let Some(publication) = &mut publication {
+            publication.invoked();
+        }
+        // What telemetry's publication record ends with when the aggregate is not taken up.
+        let refuse = |publication: Option<Box<telemetry::Publication>>, admission| {
+            if let Some(mut publication) = publication {
+                publication.resolved(admission);
+                publication.close("resolved");
+            }
+        };
         let id = id_of(&header);
         // We only track aggregates during their tracking window.
         if !self.is_tracked_slot(id.slot) {
+            refuse(publication, telemetry::Admission::Stale);
             return Ok(());
         }
         let signed_header = Arc::new(header.signed_header.clone());
         if chunks.len() != TOTAL_PROOF_CHUNKS {
+            refuse(publication, telemetry::Admission::Failed("invalid"));
             return Err(Error::UnexpectedPiecesLen(chunks.len()));
         }
         if chunks
@@ -1050,6 +1093,7 @@ impl<H: Host> AggregateDisseminationService<H> {
             .enumerate()
             .any(|(index, chunk)| chunk.index as usize != index)
         {
+            refuse(publication, telemetry::Admission::Failed("invalid"));
             return Err(Error::ChunkIndexMismatch);
         }
         // We hold the header of one aggregate per slot and aggregator, the first one.
@@ -1063,6 +1107,7 @@ impl<H: Host> AggregateDisseminationService<H> {
                 aggregator_index = id.aggregator_index,
                 "Not publishing aggregate, as we hold another one of its aggregator"
             );
+            refuse(publication, telemetry::Admission::Failed("other"));
             return Ok(());
         }
 
@@ -1070,6 +1115,8 @@ impl<H: Host> AggregateDisseminationService<H> {
             metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_AGGREGATES_TRACKED);
             Aggregate::new(id)
         });
+        // Peers sent us part of it, and the rest now comes from here: no receipt.
+        aggregate.end_tracking("cancelled", "cancelled");
         // Pieces that wait for a header to be checked are dropped: we have every chunk.
         aggregate.header = HeaderState::Held(HeldHeader {
             verified: header,
@@ -1087,12 +1134,21 @@ impl<H: Host> AggregateDisseminationService<H> {
         // No need to hand the complete aggregate to the application, we got it from there, and
         // it checked the aggregate before.
         aggregate.valid = true;
-        if !aggregate.complete {
+        if aggregate.complete {
+            // We held all of it already, and disseminate it as we did before.
+            refuse(publication, telemetry::Admission::Duplicate);
+        } else {
             aggregate.complete = true;
             metrics::inc_counter_vec(
                 &metrics::AGGREGATE_DISSEMINATION_AGGREGATES_COMPLETED,
                 &["published"],
             );
+            // We are its origin from here on. The record stays with the aggregate until a
+            // peer's send queue takes something of it, which the sends below may do.
+            if let Some(publication) = &mut publication {
+                publication.resolved(telemetry::Admission::Accepted);
+            }
+            aggregate.publication = publication;
         }
         aggregate.push_chunks(new_chunks, &self.peers);
         // Tell our peers what we have right away, so that they request what we don't push. The
@@ -1210,6 +1266,17 @@ impl<H: Host> AggregateDisseminationService<H> {
         IdCheck::Track
     }
 
+    /// Starts telemetry's record of our tracking the aggregate `id`, which a peer sent the
+    /// first message about. `None` while telemetry's `pq` family is off.
+    fn open_tracker(&self, id: &AggregateId) -> Option<Box<telemetry::Tracker>> {
+        if !ethlambda_telemetry::pq_events::is_enabled() {
+            return None;
+        }
+        let message =
+            telemetry::message(&self.topic, id.slot, id.aggregator_index, &id.header_root.0);
+        telemetry::Tracker::open(message, telemetry_key(id))
+    }
+
     fn handle_message(&mut self, peer_id: PeerId, message: Message) -> Result<(), Error> {
         let Message {
             id,
@@ -1228,7 +1295,9 @@ impl<H: Host> AggregateDisseminationService<H> {
                 }
             }
             metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_AGGREGATES_TRACKED);
-            self.aggregates.insert(id, Aggregate::new(id));
+            let mut aggregate = Aggregate::new(id);
+            aggregate.tracker = self.open_tracker(&id);
+            self.aggregates.insert(id, aggregate);
         }
         self.bound_headerless_aggregates(peer_id, id);
 
@@ -1279,7 +1348,11 @@ impl<H: Host> AggregateDisseminationService<H> {
             }
             other.forget_requests_to(peer_id);
             // An aggregate whose header is being checked is kept: the result refers to it.
-            !other.peers.is_empty() || !matches!(other.header, HeaderState::Unknown)
+            let keep = !other.peers.is_empty() || !matches!(other.header, HeaderState::Unknown);
+            if !keep {
+                other.end_tracking("expired", "evicted");
+            }
+            keep
         });
     }
 
@@ -1628,7 +1701,9 @@ impl<H: Host> AggregateDisseminationService<H> {
                     .is_some_and(|header_root| *header_root != id.header_root)
                 {
                     // We hold the header of another aggregate of this slot and aggregator by now.
-                    self.aggregates.remove(&id);
+                    if let Some(mut superseded) = self.aggregates.remove(&id) {
+                        superseded.end_tracking("expired", "evicted");
+                    }
                     return;
                 }
                 metrics::inc_counter_vec(&metrics::AGGREGATE_DISSEMINATION_HEADERS, &["valid"]);
@@ -1636,6 +1711,9 @@ impl<H: Host> AggregateDisseminationService<H> {
                     verified,
                     signed_header,
                 });
+                if let Some(tracker) = &mut aggregate.tracker {
+                    tracker.header_held();
+                }
                 // The peers whose chunks waited hold the header: they sent it, or sent a chunk
                 // without it as they took us to hold it. So the chunks pushed on below don't
                 // bring it to them again. A peer whose chunk turns out invalid is ignored anyway.
@@ -1753,10 +1831,14 @@ impl<H: Host> AggregateDisseminationService<H> {
     fn on_header_held(&mut self, id: AggregateId) {
         self.held
             .insert((id.slot, id.aggregator_index), id.header_root);
-        self.aggregates.retain(|other_id, _| {
-            *other_id == id
+        self.aggregates.retain(|other_id, other| {
+            let keep = *other_id == id
                 || other_id.slot != id.slot
-                || other_id.aggregator_index != id.aggregator_index
+                || other_id.aggregator_index != id.aggregator_index;
+            if !keep {
+                other.end_tracking("expired", "evicted");
+            }
+            keep
         });
     }
 
@@ -1876,6 +1958,14 @@ impl<H: Host> AggregateDisseminationService<H> {
                     &metrics::AGGREGATE_DISSEMINATION_AGGREGATES_INCOMPLETE,
                     &[header],
                 );
+            }
+            if !tracked {
+                // The window closed on what was still open: an aggregate we never held all
+                // of, and a publication no peer's send queue took anything of.
+                aggregate.end_tracking("expired", "timeout");
+                if let Some(publication) = aggregate.publication.take() {
+                    publication.close("expired");
+                }
             }
             tracked
         });
@@ -2075,6 +2165,17 @@ impl Aggregate {
             last_announced: None,
             first_chunk_at: None,
             request_retry_at: None,
+            tracker: None,
+            publication: None,
+        }
+    }
+
+    /// Ends telemetry's record of our tracking the aggregate without its complete delivery,
+    /// if it is still open: nothing for an aggregate handed to the application, or one we only
+    /// published.
+    fn end_tracking(&mut self, outcome: &'static str, reason: &'static str) {
+        if let Some(tracker) = &mut self.tracker {
+            tracker.end(outcome, reason);
         }
     }
 
@@ -2195,6 +2296,19 @@ impl Aggregate {
         host: &impl Host,
     ) {
         self.first_chunk_at.get_or_insert_with(Instant::now);
+        if self.tracker.is_some() {
+            // The chunk is retained from here on, and the aggregate can be reassembled once
+            // the last one is, under the header its chunks were verified against.
+            let completes = !self.complete
+                && self.held_header().is_some()
+                && self
+                    .chunks
+                    .iter()
+                    .all(|chunk| matches!(chunk, Chunk::Valid { .. }));
+            if let Some(tracker) = &mut self.tracker {
+                tracker.piece_retained(index, completes);
+            }
+        }
         self.push_chunk(index, peers);
         self.announcement_pending = !self.invalid;
 
@@ -2212,7 +2326,11 @@ impl Aggregate {
                 &metrics::AGGREGATE_DISSEMINATION_REASSEMBLY_SECONDS,
                 self.tracked_since.elapsed(),
             );
-            if let Err(err) = host.check_aggregate(header, chunks, peer_id) {
+            // Telemetry's record of the tracking goes with the aggregate from here: a
+            // delivery that never reaches the P2P actor, refused now or dropped with the
+            // actor's mailbox later, ends it as failed.
+            let delivery = self.tracker.as_mut().and_then(|tracker| tracker.deliver());
+            if let Err(err) = host.check_aggregate(header, chunks, peer_id, delivery) {
                 warn!(
                     %err,
                     slot = %self.id.slot,
@@ -2332,6 +2450,12 @@ impl Aggregate {
             return false;
         }
         count_sent_bytes(sent_bytes);
+        // The first thing of an aggregate we publish that a peer's send queue takes is its
+        // dispatch, which is all its publication record was kept for.
+        if let Some(mut publication) = self.publication.take() {
+            publication.dispatched();
+            publication.close("resolved");
+        }
 
         if let Some(index) = chunk {
             let _ = aggregate_peer.sent_to.set(index, true);
@@ -2787,6 +2911,12 @@ impl From<ProofChunkMetadata> for Metadata {
 }
 
 /// The network id of the aggregate `header` describes.
+/// The name telemetry tracks the receipt and the processing of the aggregate `id` under: its
+/// `AggregateID`, where a gossipsub message has its message ID.
+pub(crate) fn telemetry_key(id: &AggregateId) -> String {
+    format!("0x{}", hex::encode(id.to_ssz()))
+}
+
 fn id_of(header: &CheckedHeader) -> AggregateId {
     AggregateId {
         slot: header.aggregate().data.slot,
@@ -3699,6 +3829,8 @@ mod tests {
         work: Vec<&'static str>,
         /// The peers the service reported, with the reasons.
         reports: Vec<(PeerId, &'static str)>,
+        /// What telemetry observed of the aggregates handed over for their check.
+        deliveries: Vec<telemetry::Delivery>,
     }
 
     /// A [`Host`] whose clock the test sets and that only records what the
@@ -3743,8 +3875,11 @@ mod tests {
             _header: Arc<CheckedHeader>,
             _chunks: Vec<Arc<ProofChunk>>,
             _peer_id: PeerId,
+            delivery: Option<telemetry::Delivery>,
         ) -> Result<(), HostError> {
-            self.state.lock().unwrap().work.push("aggregate");
+            let mut state = self.state.lock().unwrap();
+            state.work.push("aggregate");
+            state.deliveries.extend(delivery);
             Ok(())
         }
 
@@ -3878,6 +4013,7 @@ mod tests {
             .publish(NewAggregate {
                 header: test.verified.clone(),
                 chunks: test.chunks.clone(),
+                publication: None,
             })
             .unwrap();
 
@@ -3939,6 +4075,229 @@ mod tests {
             // The chunks arrived within the push phase, and were pushed on unasked.
             assert_eq!(requested, 0);
         }
+    }
+
+    /// Telemetry's records of an aggregate's way through the service: the tracker a peer's first
+    /// message opens, which ends in the application's receipt or without one, and a publication,
+    /// which closes on the service's answer and what is known of its first dispatch.
+    ///
+    /// The recorder is one per process, and with it on every other test here would record too.
+    /// So the test runs itself alone in a child process, and only that one starts the recorder.
+    #[tokio::test]
+    async fn telemetry_follows_aggregates_through_the_service() {
+        use ethlambda_telemetry::pq_events::{self, gossip};
+
+        const CHILD: &str = "ETHLAMBDA_WAGGLE_TELEMETRY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "beacon::waggle_aggregates::tests::\
+                        telemetry_follows_aggregates_through_the_service";
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "the test failed in its own process");
+            return;
+        }
+
+        let (push_phase_ms, request_delay_ms) = dissemination_policy_ms();
+        let description = dissemination_policy();
+        let context = pq_events::context_data(
+            &pq_events::StartParams {
+                role: "bn",
+                families: pq_events::Families {
+                    pq: true,
+                    cl: false,
+                },
+                execution_engine: false,
+                network: "test",
+                genesis_root: format!("0x{}", "11".repeat(32)),
+                genesis_time: 1_799_988_000,
+                slot_duration: SLOT_DURATION,
+                client_commit: "deadbeef",
+                prover_revision: None,
+                prover_backend: None,
+                log_inverse_rate: None,
+                effective_prover_threads: None,
+                waggle: Some(pq_events::WagglePolicy {
+                    push_phase_ms,
+                    request_delay_ms,
+                    description: &description,
+                }),
+            },
+            "test-node",
+        );
+        // Nothing listens there: the records are counted as they are generated.
+        let config = pq_events::Config::new_for_test(
+            "http://127.0.0.1:9/v1/logs",
+            pq_events::Protocol::HttpProtobuf,
+            "test-node",
+            "test-context",
+            context,
+        )
+        .unwrap();
+        let recorder = pq_events::Recorder::start(config).unwrap();
+        assert!(pq_events::install_global(recorder).is_ok());
+
+        // How many records of `event` were generated so far.
+        fn generated(event: &str) -> u64 {
+            ethlambda_metrics::gather()
+                .iter()
+                .filter(|family| family.name() == "pq_measurement_generated_total")
+                .flat_map(|family| family.get_metric())
+                .filter(|metric| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.name() == "event" && label.value() == event)
+                })
+                .map(|metric| metric.get_counter().value() as u64)
+                .sum()
+        }
+        let (received, incomplete, published) = (
+            "pq.aggregate_received",
+            "pq.aggregate_receive_incomplete",
+            "pq.aggregate_publication",
+        );
+        let topic = super::super::topics::topic_name(
+            FORK_DIGEST,
+            super::super::topics::BEACON_AGGREGATE_AND_PROOF,
+        );
+        let publication = |test: &TestAggregate| {
+            let message = telemetry::message(
+                &topic,
+                test.id.slot,
+                test.id.aggregator_index,
+                &test.id.header_root.0,
+            );
+            let metadata = gossip::AggregateMetadata::decoded(
+                test.id.slot,
+                Some(0),
+                format!("0x{}", "22".repeat(32)),
+                1,
+                1,
+                None,
+                0,
+                None,
+                1024,
+            )
+            .without_gossipsub_sizes();
+            telemetry::Publication::open(
+                message,
+                pq_events::point().unwrap(),
+                metadata,
+                serde_json::json!({}),
+                test.id.slot,
+                test.id.aggregator_index,
+                None,
+            )
+        };
+        let clean_up_after_the_window = |rig: &mut Rig| {
+            rig.set_now(SLOT_DURATION * (SLOT + TRACKED_SLOTS_AFTER_OWN + 1) as u32 + DISPARITY);
+            rig.service.clean_up();
+        };
+
+        // A peer's aggregate: tracked from its first message, and handed to the application
+        // with what its tracker observed once the last chunk is in. The receipt is the
+        // application's to record, under the name the aggregate's processing goes by.
+        let test = test_aggregate(7, &[0], 0);
+        let mut rig = rig();
+        let (peer_id, _receiver) = rig.add_peer();
+        rig.receive(&test, peer_id, None, Some(test.piece(0, true)));
+        assert!(rig.aggregate(&test).tracker.is_some());
+        assert_eq!(rig.work(), vec!["header"]);
+        rig.header_passes(&test, peer_id);
+        for index in 1..TOTAL_PROOF_CHUNKS {
+            rig.receive(&test, peer_id, None, Some(test.piece(index, false)));
+        }
+        assert_eq!(rig.work(), vec!["aggregate"]);
+        assert_eq!(generated(received), 0);
+        let delivery = rig.state.lock().unwrap().deliveries.pop().unwrap();
+        let key = delivery.received();
+        assert_eq!(key, telemetry_key(&test.id));
+        assert_eq!(generated(received), 1);
+        let message = gossip::message_of(&key).unwrap();
+        assert_eq!(message["topic"], topic);
+        assert_eq!(message["transport"], "waggle");
+        assert_eq!(message["slot"], test.id.slot);
+        assert_eq!(message["aggregator_index"], test.id.aggregator_index);
+        assert_eq!(
+            message["woof_header_root"],
+            format!("0x{}", hex::encode(test.id.header_root.0))
+        );
+        // The window closing on an aggregate that was delivered ends nothing.
+        clean_up_after_the_window(&mut rig);
+        assert!(!rig.tracks(&test));
+        assert_eq!(generated(incomplete), 0);
+
+        // One the window closes on with a chunk missing ends without a receipt.
+        let mut rig = self::rig();
+        let (peer_id, _receiver) = rig.add_peer();
+        rig.receive(&test, peer_id, None, Some(test.piece(0, true)));
+        rig.header_passes(&test, peer_id);
+        clean_up_after_the_window(&mut rig);
+        assert_eq!(generated(incomplete), 1);
+        assert_eq!(generated(received), 1);
+
+        // One dropped for another aggregate of its slot and aggregator, whose header passed
+        // first, ends too.
+        let other = test_aggregate(7, &[0], 1);
+        let mut rig = self::rig();
+        let (peer_id, _receiver) = rig.add_peer();
+        let (other_peer_id, _other_receiver) = rig.add_peer();
+        rig.receive(&test, peer_id, None, Some(test.piece(0, true)));
+        rig.receive(&other, other_peer_id, None, Some(other.piece(0, true)));
+        rig.header_passes(&other, other_peer_id);
+        assert!(!rig.tracks(&test));
+        assert_eq!(generated(incomplete), 2);
+
+        // An aggregate peers sent part of, which this node then publishes itself: its tracking
+        // ends without a receipt, and its publication closes on the first chunk a peer's send
+        // queue takes.
+        let mut rig = self::rig();
+        let (peer_id, _receiver) = rig.add_peer();
+        rig.receive(&test, peer_id, None, Some(test.piece(0, true)));
+        rig.header_passes(&test, peer_id);
+        rig.work();
+        let publish = |rig: &mut Rig, test: &TestAggregate| {
+            rig.service
+                .publish(NewAggregate {
+                    header: test.verified.clone(),
+                    chunks: test.chunks.clone(),
+                    publication: publication(test),
+                })
+                .unwrap();
+        };
+        publish(&mut rig, &test);
+        assert_eq!(generated(incomplete), 3);
+        assert_eq!(generated(published), 1);
+        assert!(rig.aggregate(&test).publication.is_none());
+        assert!(
+            rig.work().is_empty(),
+            "nothing is handed back to the application"
+        );
+        // Published again, it is all held already: answered at once.
+        publish(&mut rig, &test);
+        assert_eq!(generated(published), 2);
+        // Another aggregate of the aggregator is refused, at once too.
+        publish(&mut rig, &other);
+        assert_eq!(generated(published), 3);
+        assert_eq!(generated(incomplete), 3);
+
+        // With no peer to send to, an accepted publication stays open with its aggregate,
+        // until the window closes.
+        let mut rig = self::rig();
+        publish(&mut rig, &test);
+        assert_eq!(generated(published), 3);
+        assert!(rig.aggregate(&test).publication.is_some());
+        clean_up_after_the_window(&mut rig);
+        assert_eq!(generated(published), 4);
+        // And one for a slot outside the window is a no-op, which its record says.
+        publish(&mut rig, &test);
+        assert!(!rig.tracks(&test));
+        assert_eq!(generated(published), 5);
+        assert_eq!(generated(received), 1);
+        assert_eq!(generated(incomplete), 3);
     }
 
     /// Runs the cases below, each on a service of its own. One test, as in
@@ -4467,6 +4826,7 @@ mod tests {
             .publish(NewAggregate {
                 header: test.verified.clone(),
                 chunks: test.chunks.clone(),
+                publication: None,
             })
             .unwrap();
 
@@ -4510,6 +4870,7 @@ mod tests {
             .publish(NewAggregate {
                 header: equivocation.verified.clone(),
                 chunks: equivocation.chunks.clone(),
+                publication: None,
             })
             .unwrap();
         assert!(!rig.tracks(&equivocation));
@@ -4524,6 +4885,7 @@ mod tests {
             .publish(NewAggregate {
                 header: test.verified.clone(),
                 chunks: test.chunks.clone(),
+                publication: None,
             })
             .unwrap();
         // The only peer is pushed every chunk.

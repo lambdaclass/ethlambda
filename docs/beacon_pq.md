@@ -76,7 +76,7 @@ changes.
 | Block production | `pq_block_production`, `rpc::beacon::pq_proposal` | self-build; attestations packed from validated aggregates, their proofs merged under a deadline; blobs, their columns gossiped with the envelope. Every block it built on the devnet was canonical on Lighthouse |
 | VRF tree | `ethlambda_crypto::vrf` | the specification's Keccak-256 tree over all `2^31` leaves, each `keccak256(vrf_seed \|\| le64(slot))`; known answers from ethereum-package's published state. Restorable from a compact state (root and leaf 0's branch), which the package publishes for its genesis validators and `ethlambda pq-keys` writes |
 | Validator client | `ethlambda_validator::pq` and the duty services | ERC-8517 account seeds (`m/5326/3600/<chain_id>/<role>/<account>`) loaded from ERC-8519 v5 `"leanxmss"` keystores, `--pq-mnemonic`, or `--pq-seeds-file`; attestations, aggregates, PTC votes, proposals and envelopes, each at its leaf; aggregators staggered by seat; run on devnets next to other clients' (see [Running a devnet](#running-a-devnet)) |
-| Measurement telemetry | `ethlambda_telemetry::pq_events` | opt-in `--telemetry-events` (`eth.telemetry/0.5` / registry `0.10.0` OTLP Logs over `grpc` and `http/protobuf` plus `pq_measurement_*` Prometheus exporter-health counters): `pq` on `beacon` and `validator`, `cl` (blocks and payload envelopes) on `beacon` |
+| Measurement telemetry | `ethlambda_telemetry::pq_events` | opt-in `--telemetry-events` (`eth.telemetry/0.6` / registry `0.12.0` OTLP Logs over `grpc` and `http/protobuf` plus `pq_measurement_*` Prometheus exporter-health counters): `pq` on `beacon` and `validator`, `cl` (blocks and payload envelopes) on `beacon` |
 | Aggregation | `rpc::beacon::pq_aggregation`, `pools::{PqSignaturePool, PqAggregatePool}` | the node collects its aggregators' committees' signatures and proves ahead with leanVM, seat by seat |
 | Beacon API | `rpc::beacon::{pool, pq_proposal, ptc, proposal}` | PQ attestations, aggregates (in and out), payload attestations, blocks, envelopes and `POST /eth/v1/validator/pq_blocks/{slot}`; the other endpoints refuse PQ's signed containers |
 
@@ -187,13 +187,52 @@ peers ask for them. With zero, only the aggregator's own node pushes.
 `REQUEST_DELAY` is how long a node waits, after it first hears of an
 aggregate, before it asks for the chunks it lacks.
 
-Telemetry stays wire 0.5. A Waggle aggregate's `gossip_id` is its
-`AggregateID` (slot, aggregator index, header root, 48 bytes), its receipt is
-the moment the node holds the header and all 64 chunks, its publication is
-the hand-over to the dissemination service, and `pq.context` states the
-transport and the two settings above. An aggregate that never completes has
-no receipt. The measurement spec's wire 0.6 draft, which adds a readiness
-point, per-piece progress and Waggle byte counters, is not implemented.
+Telemetry is wire 0.6 (`ethlambda_telemetry::pq_events::waggle`), and
+`pq.context` declares Waggle as the one transport of this node's aggregates
+(`aggregate_transports.waggle`), with the two settings above as numbers under
+`dissemination_policy`:
+
+- An aggregate is named by its decoded `AggregateID`: `{topic, transport:
+  "waggle", slot, aggregator_index, woof_header_root}`, under the identity
+  rule `woof-aggregate-id-v1`.
+- The dissemination service opens a tracker at the first message a peer sends
+  about an aggregate. `reconstruction_ready` is the retention of the last of
+  the checked header and all 64 chunks; `waggle_progress` (`woof_all_64_v1`)
+  carries when the header was held and each chunk's first retention, as
+  microseconds from the first.
+- `pq.aggregate_received` is the P2P actor holding the reassembled proof,
+  before the seen cache and the proof's verification. Its sizes carry the
+  proof's bytes alone, since no whole gossipsub object exists.
+- A tracker that ends otherwise is a `pq.aggregate_receive_incomplete`:
+  `expired/timeout` when the tracking window closes on it, `expired/evicted`
+  when another aggregate of its slot and aggregator takes its place,
+  `failed/assembly_error` when its chunks do not reassemble, `failed/other`
+  when the P2P actor could not be handed it or stopped with it queued, and
+  `cancelled/cancelled` when this node publishes the aggregate itself or the
+  service stops. A tracker opens before anything of its aggregate is
+  validated, on a peer's word, so one that ends having validated nothing (no
+  header held, no chunk retained) is recorded within a budget of 256 at once
+  and 32 a second; past it the end is counted in
+  `pq_measurement_summary_evictions_total` and not recorded. Without that
+  bound a peer naming another aggregate of a slot and aggregator in every
+  message would have one record made per message.
+- A publication opens at the Beacon API's `handoff` and travels with the
+  aggregate into the service's mailbox (`handoff_admission`). The service
+  gives it its result: `accepted` once it tracks the aggregate as its origin
+  (`acceptance = origin_admission`), `duplicate_suppressed` when it held all
+  of it, `suppressed/stale` for a slot outside the tracking window, `failed`
+  otherwise. An accepted one stays open until a peer's send queue first takes
+  a chunk or an announcement (`origin_dispatch`), and closes as `expired` if
+  the window closes first. One the seen cache or a full mailbox refuses has a
+  local result. A copy the seen cache refuses while the aggregate's own
+  publication is still with the service leaves the duty to that publication's
+  answer: settled by the copy, a sealed duty would close as suppressed just
+  before its aggregate is accepted.
+
+`cargo test -p ethlambda-telemetry --test waggle_lifecycle` exports these
+records (`PQ_EVENTS_DUMP=<file>` writes them for the spec's schema and
+tools), and `telemetry_follows_aggregates_through_the_service` in
+`waggle_aggregates.rs` holds the service to them.
 
 ## The XMSS scheme
 
@@ -588,7 +627,30 @@ asks for again.
   validators holds that seat in. A node holding two seats of one committee
   proves at the later one only if a vote arrived since the earlier one's
   proof (`PqSignaturePool::is_proven`): otherwise the aggregate would be the
-  same, for as long again on a prover that makes one proof at a time. The
+  same, for as long again on a prover that makes one proof at a time. A
+  proof not ready by its seat's broadcast time is discarded, and proving
+  time grows with the signatures proved (about 2 ms each on 14 cores of an
+  Apple M4 Max: 0.3 s for 128, 1.8 s for 1,024, 5 s for 2,048), so a
+  committee that collected more than the time left holds is proved in part:
+  the first of its attesters in committee order, as many as fit three
+  quarters of the time left at the rate this host's earlier committee proofs
+  ran at (3 ms a signature until one was timed; a slower proof is believed at
+  once, a faster one by half; a proof of fewer than 64 signatures is not
+  counted, unless the rate is what cut it that small and it ran faster than
+  the rate, so that one proof that waited for the prover cannot shrink every
+  later one for good). A proof of a few signatures takes longer than that
+  rate says, since a proof costs something whatever it holds, so the proofs
+  of fewer than 64 signatures also tell what a small proof takes (a faster
+  one believed at once, a slower one by half, at most 0.5 s), and no proof
+  is started with less usable time left than that: it would end late, seat
+  after seat. Each proof that figure stops lowers it by an eighth, so that
+  one slow proof cannot stop them for good. With `X_COMMITTEE_COUNTS` at one committee per
+  slot, 2,048 validators on a 65,536-validator network, that is an aggregate
+  of some 900 attesters in place of none. A later seat of the node proves a
+  part of the same vote only if a larger one fits than the part it holds,
+  since the pools keep the aggregate with the most attesters.
+  `lean_beacon_pq_committee_signatures_left_out_total` counts what was left
+  out. The
   client asks for each aggregate at its seat's broadcast time, every seat on
   its own, so a request the node holds while a proof is still being made
   does not delay the seats after it; `GET aggregate_attestation` answers the proved
@@ -675,20 +737,33 @@ What the package does for ethlambda on a PQ network:
   (`vrf_state_url`), and the leanXMSS tree caches (`xmss_cache_url`); every root
   hashes a whole tree, minutes a validator, and the run is resumable.
 - Both `ethlambda beacon` and `ethlambda validator` accept
-  `--telemetry-events=pq` to export `eth.telemetry/0.5` structured PQ
+  `--telemetry-events=pq` to export `eth.telemetry/0.6` structured PQ
   measurement events (`pq.context`, `pq.aggregate_received`,
-  `pq.aggregate_processed`, `pq.aggregate_publication`, `pq.operation_admitted`,
+  `pq.aggregate_processed`, `pq.aggregate_publication`,
+  `pq.aggregate_receive_incomplete`, `pq.operation_admitted`,
   `pq.operation_completed`, `pq.duty_scheduled`, `pq.duty_completed`,
   `pq.aggregate_traffic`) over OTLP Logs (`grpc` or `http/protobuf`) configured
   via standard `OTEL_*` environment variables (`OTEL_EXPORTER_OTLP_LOGS_*`,
   `OTEL_RESOURCE_ATTRIBUTES` with `eth.node.id`, `OTEL_SERVICE_NAME`), alongside
   the `pq_measurement_*` Prometheus exporter-health counters.
   The contract is [ethDreamer/pq-measurement-spec](https://github.com/ethDreamer/pq-measurement-spec)
-  at wire 0.5 (registry 0.10.0): a duty's schedule names its nominal
+  at wire 0.6 (registry 0.12.0): a duty's schedule names its nominal
   publication target (`scheduled_publish_unix_ns`), a completion carries no
   `late` flag, a duty abandoned at its cutoff (`missed_deadline`) carries
   that cutoff as `deadline_unix_ns`, and aggregate processing and publication
-  use the 0.5 `admission`, `decision_stage`, `result` and `closed` shapes. The
+  use the `admission`, `decision_stage`, `result` and `closed` shapes. An
+  aggregate is named by its transport (`{topic, transport: "gossipsub",
+  gossip_message_id}`), and `pq.context` declares that transport under
+  `aggregate_transports`: its identity rule (gossipsub's own message ID,
+  `GOSSIPSUB_IDENTITY_RULE`), its receipt and publication hooks, and what a
+  successful publish establishes (`acceptance = peer_queue`: `publish`
+  returns `Ok` only once a recipient's send queue took the message). A
+  publication carries its `handoff`, read where the Beacon API gives the
+  aggregate to the network actor, and `origin_dispatch`, which gossipsub
+  never times: `not_exposed` on an accepted result, `not_reached` on any
+  other. That is the gossipsub transport; on this branch aggregates travel
+  over Waggle, whose names, trackers and publications are in
+  [Aggregates over Waggle](#aggregates-over-waggle). The
   beacon node's cutoff for a committee seat is the seat's broadcast time, where
   it stops proving and discards a proof finished later; the validator client's
   for a proposal is the slot's attestation time, where a block not yet handed
@@ -733,7 +808,7 @@ What the package does for ethlambda on a PQ network:
   hook and its boundaries.
 - The exporter is ethlambda's own (`prost` + `hyper`/`hyper-rustls` for gRPC
   over HTTP/2, `reqwest` for `http/protobuf`; no OpenTelemetry SDK), scope
-  `ethlambda.eth.telemetry` version `0.10.0`. It reads every structured
+  `ethlambda.eth.telemetry` version `0.12.0`. It reads every structured
   `partial_success`, never retries one, retries a retryable failure twice,
   and drains within the shutdown deadline, which also cuts off an export in
   flight, counting what it cuts off. Each family announces its own context
@@ -742,6 +817,7 @@ What the package does for ethlambda on a PQ network:
   family's.
 - To check the records against the spec's own schemas and tools, run
   `PQ_EVENTS_DUMP=<file> cargo test -p ethlambda-telemetry --test pq_lifecycle`
+  (the gossipsub hooks; `--test waggle_lifecycle` for the Waggle ones)
   and `CL_EVENTS_DUMP=<file> cargo test -p ethlambda-telemetry --test
   cl_lifecycle`: each writes the records its test exports as normalized JSON,
   the form `schemas/pq.schema.json`, `tools/cl.py` and `tools/readiness.py`

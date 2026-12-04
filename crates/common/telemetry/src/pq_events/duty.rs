@@ -1,5 +1,5 @@
 //! Bounded duty and produced-proof correlation (`pq.duty_scheduled` and
-//! `pq.duty_completed`, `eth.telemetry/0.5`).
+//! `pq.duty_completed`, `eth.telemetry/0.6`).
 
 use std::{
     collections::BTreeMap,
@@ -77,6 +77,10 @@ struct Broadcast {
     /// The Beacon API has handed it out for broadcast: from then on only
     /// its own aggregator's answer settles it.
     handed_out: bool,
+    /// Its publication is with the network, whose answer is still to come
+    /// and will settle it ([`publishing`]): until then a copy refused as
+    /// already seen settles nothing.
+    publishing: bool,
 }
 
 #[derive(Default)]
@@ -299,6 +303,7 @@ pub fn await_broadcast(key: &str, proof: &[u8], available: usize, selected: usiz
             available,
             selected,
             handed_out: false,
+            publishing: false,
         },
     );
 }
@@ -332,7 +337,8 @@ pub struct SeatResult {
     pub failed: bool,
     /// A group was abandoned at this cutoff, unproved or proved too late.
     pub missed_deadline_unix_ns: Option<u64>,
-    /// A group was already proved in full by an earlier seat.
+    /// A group was already proved by an earlier seat, in full or in as large
+    /// a part as this seat's time holds.
     pub suppressed: bool,
 }
 
@@ -561,7 +567,7 @@ fn close(
     if let (Some(target), Some(extra)) = (data.as_object_mut(), duty.details.as_object()) {
         target.extend(extra.clone());
     }
-    // Wire 0.5: the cutoff is on abandoned duties and no others.
+    // The cutoff is on abandoned duties and no others.
     if let Some(deadline) = deadline_unix_ns {
         data["deadline_unix_ns"] = json!(deadline.to_string());
     }
@@ -696,22 +702,115 @@ pub fn published(
         return;
     }
     let Some(mut registry) = lock() else { return };
-    // The aggregate's own entry, when its aggregator is its duty's: another
-    // seat's aggregator handing back the same proof settles nothing of it.
-    let owned = proof.filter(|proof| {
-        registry.broadcasts.get(&proof.0).is_some_and(|broadcast| {
-            registry.duties.get(&broadcast.key).is_some_and(|duty| {
-                duty.validator == Some(aggregator_index) && duty.revision == broadcast.revision
-            })
-        })
+    let answer = Answer {
+        slot,
+        aggregator_index,
+        proof,
+        publication,
+        requested,
+        returned,
+        result,
+    };
+    settle_publication(&mut registry, answer);
+}
+
+/// The proved aggregate keyed `key` is offered to the network by
+/// `aggregator_index`, and the answer comes later, from another task
+/// ([`published`]). Until it does, a copy of the aggregate refused as
+/// already seen settles nothing ([`refused_as_seen`]): what it was seen
+/// from is this publication.
+pub fn publishing(key: ProofKey, aggregator_index: u64) {
+    if global().is_none() {
+        return;
+    }
+    let Some(mut registry) = lock() else { return };
+    if owns(&registry, key, aggregator_index)
+        && let Some(broadcast) = registry.broadcasts.get_mut(&key.0)
+    {
+        broadcast.publishing = true;
+    }
+}
+
+/// A copy of a committee aggregate was refused as already seen, before it
+/// was offered to the network. It settles its aggregate as a duplicate does,
+/// unless the aggregate's own publication still awaits its answer
+/// ([`publishing`]): the copy was seen from that publication, whose answer
+/// settles the duty. Settling it here would close a sealed duty as
+/// suppressed, and the acceptance that follows could not reopen it.
+pub fn refused_as_seen(
+    slot: u64,
+    aggregator_index: u64,
+    proof: Option<ProofKey>,
+    publication: &Reference,
+    at: &Point,
+) {
+    if global().is_none() {
+        return;
+    }
+    let Some(mut registry) = lock() else { return };
+    let publishing = proof.is_some_and(|proof| {
+        owns(&registry, proof, aggregator_index)
+            && registry
+                .broadcasts
+                .get(&proof.0)
+                .is_some_and(|broadcast| broadcast.publishing)
     });
+    if publishing {
+        return;
+    }
+    let answer = Answer {
+        slot,
+        aggregator_index,
+        proof,
+        publication,
+        requested: at,
+        returned: at,
+        result: Published::Duplicate,
+    };
+    settle_publication(&mut registry, answer);
+}
+
+/// Whether the aggregate `proof` keys is registered by the duty of
+/// `aggregator_index`: another seat's aggregator handing back the same proof
+/// settles nothing of it.
+fn owns(registry: &Registry, proof: ProofKey, aggregator_index: u64) -> bool {
+    registry.broadcasts.get(&proof.0).is_some_and(|broadcast| {
+        registry.duties.get(&broadcast.key).is_some_and(|duty| {
+            duty.validator == Some(aggregator_index) && duty.revision == broadcast.revision
+        })
+    })
+}
+
+/// A committee aggregate's publication and what it was answered with.
+struct Answer<'a> {
+    slot: u64,
+    aggregator_index: u64,
+    proof: Option<ProofKey>,
+    publication: &'a Reference,
+    requested: &'a Point,
+    returned: &'a Point,
+    result: Published,
+}
+
+fn settle_publication(registry: &mut Registry, answer: Answer<'_>) {
+    let Answer {
+        slot,
+        aggregator_index,
+        proof,
+        publication,
+        requested,
+        returned,
+        result,
+    } = answer;
+    // The aggregate's own entry, when its aggregator is its duty's.
+    let owned = proof.filter(|proof| owns(registry, *proof, aggregator_index));
     let broadcast = owned.and_then(|proof| registry.broadcasts.remove(&proof.0));
     let duty = match &broadcast {
         Some(broadcast) => registry
             .duties
             .get_mut(&broadcast.key)
             .filter(|duty| !duty.terminal),
-        None => find_open(&mut registry, slot, Some(aggregator_index)),
+        None => find_open(registry, slot, Some(aggregator_index)),
     };
     let Some(duty) = duty else { return };
     match result {

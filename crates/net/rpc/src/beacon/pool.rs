@@ -642,6 +642,9 @@ fn post_pq_aggregate_and_proofs(
                     aggregate,
                     checked.committee_index,
                     checked.attesting_indices,
+                    // The publication's handoff: the whole aggregate leaves
+                    // the application for the network actor here.
+                    ethlambda_telemetry::pq_events::point(),
                 )
                 .map_err(|_| {
                     refused("shutdown");

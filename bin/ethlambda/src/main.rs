@@ -823,6 +823,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     } else {
                         mainnet.pq_prover_threads.min(cores)
                     };
+                    use ethlambda_p2p::beacon::waggle_aggregates;
+                    let dissemination = waggle_aggregates::dissemination_policy();
+                    let (push_phase_ms, request_delay_ms) =
+                        waggle_aggregates::dissemination_policy_ms();
                     ethlambda_telemetry::pq_events::start(
                         ethlambda_telemetry::pq_events::StartParams {
                             role: "bn",
@@ -840,15 +844,17 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                             prover_backend: Some(stark::backend_name()),
                             log_inverse_rate: Some(u64::from(LeanVmConfig::default().log_inv_rate)),
                             effective_prover_threads: Some(effective_threads),
-                            aggregate_dissemination: Some(
-                                &ethlambda_p2p::beacon::waggle_aggregates::dissemination_policy(),
-                            ),
+                            waggle: Some(ethlambda_telemetry::pq_events::WagglePolicy {
+                                push_phase_ms,
+                                request_delay_ms,
+                                description: &dissemination,
+                            }),
                         },
                     )
                     .map_err(|e| eyre::eyre!(e))?;
                     info!(
                         families = families.as_str(),
-                        "Exporting eth.telemetry/0.5 measurement events over OTLP Logs"
+                        "Exporting eth.telemetry/0.6 measurement events over OTLP Logs"
                     );
                 }
             }
