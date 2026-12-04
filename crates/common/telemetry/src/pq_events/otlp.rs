@@ -1,5 +1,5 @@
 //! OTLP Logs v1 protobuf codec, HTTP/protobuf + gRPC HTTP/2 exporters, and
-//! bounded async batch worker (`eth.telemetry/0.4`).
+//! bounded async batch worker (`eth.telemetry/0.5`, registry `0.10.0`).
 //!
 //! Built directly on `prost` + `reqwest` + `hyper`/`hyper-rustls` so that:
 //! 1. No `opentelemetry-sdk` or `tonic` crate graph is added to `Cargo.lock`.
@@ -180,7 +180,7 @@ pub struct KeyValueList {
 }
 
 // ---------------------------------------------------------------------------
-// Canonical Record <-> OTLP Mapping (`eth.telemetry/0.4`)
+// Canonical Record <-> OTLP Mapping (`eth.telemetry/0.5`)
 // ---------------------------------------------------------------------------
 
 fn string_kv(key: impl Into<String>, value: impl Into<String>) -> KeyValue {
@@ -255,39 +255,56 @@ pub(crate) fn any_value_to_json(any: &AnyValue) -> Result<Value, String> {
 }
 
 pub(crate) fn error_type(record: &Record) -> Option<&str> {
+    fn reason_or<'a>(obj: &'a Value, reason_key: &str, outcome: &'static str) -> &'a str {
+        obj.get(reason_key)
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty() && *r != "none")
+            .unwrap_or(outcome)
+    }
+    const PROCESSING_FAILURES: &[&str] = &["rejected", "error", "dropped", "decode_error"];
     let data = &record.data;
-    let outcome = match record.event_name.as_str() {
-        "pq.aggregate_processed" => {
-            let validation = data["validation_outcome"].as_str().unwrap_or("");
-            if matches!(
-                validation,
-                "rejected" | "error" | "dropped" | "expired" | "cancelled"
-            ) {
-                Some(validation)
-            } else if data["pool_outcome"] == "error" {
-                Some("pool_error")
-            } else {
-                None
-            }
+    match record.event_name.as_str() {
+        "pq.aggregate_publication" => {
+            let result = data.get("result")?;
+            (result.get("outcome").and_then(Value::as_str) == Some("failed"))
+                .then(|| reason_or(result, "reason", "failed"))
         }
-        "pq.aggregate_published" => data["outcome"].as_str().filter(|v| *v == "failed"),
-        "pq.validation_batch" => data["outcome"]
-            .as_str()
-            .filter(|v| matches!(*v, "failed" | "cancelled")),
-        "pq.operation_completed" => data["outcome"]
-            .as_str()
-            .filter(|v| matches!(*v, "failed" | "expired" | "cancelled" | "discarded_late")),
-        "pq.duty_completed" => data["outcome"]
-            .as_str()
-            .filter(|v| matches!(*v, "failed" | "unavailable" | "missed_deadline")),
+        "pq.aggregate_processed" => {
+            if data.get("pool_outcome").and_then(Value::as_str) == Some("error") {
+                return Some(reason_or(data, "pool_reason", "error"));
+            }
+            if let Some(&outcome) = data
+                .get("outcome")
+                .and_then(Value::as_str)
+                .and_then(|o| PROCESSING_FAILURES.iter().find(|&&f| f == o))
+            {
+                return Some(reason_or(data, "reason", outcome));
+            }
+            let admission = data.get("admission")?;
+            (admission.get("outcome").and_then(Value::as_str) == Some("rejected"))
+                .then(|| reason_or(admission, "reason", "rejected"))
+        }
+        "pq.validation_batch" => (data.get("outcome").and_then(Value::as_str) == Some("failed"))
+            .then(|| reason_or(data, "reason", "failed")),
+        "pq.operation_completed" => {
+            let outcome = match data.get("outcome").and_then(Value::as_str) {
+                Some("failed") => "failed",
+                Some("expired") => "expired",
+                _ => return None,
+            };
+            Some(reason_or(data, "reason", outcome))
+        }
+        "pq.duty_completed" => {
+            let outcome = match data.get("outcome").and_then(Value::as_str) {
+                Some("failed") => "failed",
+                Some("unavailable") => "unavailable",
+                Some("missed_deadline") => "missed_deadline",
+                _ => return None,
+            };
+            Some(reason_or(data, "reason", outcome))
+        }
         _ => None,
-    }?;
-    Some(
-        data["reason"]
-            .as_str()
-            .filter(|v| *v != "none")
-            .unwrap_or(outcome),
-    )
+    }
 }
 
 pub(crate) fn build_resource(config: &Config, process_id: &str) -> Resource {
@@ -355,7 +372,7 @@ pub fn encode_records_request(
             scope_logs: vec![ScopeLogs {
                 scope: Some(InstrumentationScope {
                     name: "ethlambda.eth.telemetry".into(),
-                    version: env!("CARGO_PKG_VERSION").into(),
+                    version: "0.10.0".into(),
                     attributes: Vec::new(),
                     dropped_attributes_count: 0,
                 }),
@@ -403,8 +420,10 @@ pub fn decode_records_request(request: &ExportLogsServiceRequest) -> Result<Vec<
 
         for sl in &rl.scope_logs {
             for lr in &sl.log_records {
-                if lr.body.is_some() {
-                    return Err("LogRecord body must be omitted".into());
+                if let Some(body) = &lr.body
+                    && !matches!(body.value, Some(any_value::Value::StringValue(_)))
+                {
+                    return Err("structured LogRecord body is not valid in 0.5".into());
                 }
                 if lr.event_name.is_empty() {
                     return Err("missing LogRecord event_name".into());
@@ -414,6 +433,7 @@ pub fn decode_records_request(request: &ExportLogsServiceRequest) -> Result<Vec<
                 let mut context_id = None;
                 let mut mode = None;
                 let mut event_seq = None;
+                let mut seen_error_type = None;
                 let mut data = serde_json::Map::new();
                 for kv in &lr.attributes {
                     if !seen_keys.insert(kv.key.clone()) {
@@ -450,7 +470,12 @@ pub fn decode_records_request(request: &ExportLogsServiceRequest) -> Result<Vec<
                             };
                             event_seq = Some(u64::try_from(seq).map_err(|_| "negative event_seq")?);
                         }
-                        "error.type" => {}
+                        "error.type" => {
+                            let Value::String(s) = any_value_to_json(val)? else {
+                                return Err("error.type must be string".into());
+                            };
+                            seen_error_type = Some(s);
+                        }
                         other => {
                             if let Some(field) = other.strip_prefix("pq.") {
                                 data.insert(field.to_owned(), any_value_to_json(val)?);
@@ -462,7 +487,7 @@ pub fn decode_records_request(request: &ExportLogsServiceRequest) -> Result<Vec<
                 if schema_version != SCHEMA_VERSION {
                     return Err(format!("unsupported schema_version {schema_version}"));
                 }
-                out.push(Record {
+                let record = Record {
                     schema_version,
                     event_name: lr.event_name.clone(),
                     node_id: node_id.clone(),
@@ -473,7 +498,11 @@ pub fn decode_records_request(request: &ExportLogsServiceRequest) -> Result<Vec<
                     timestamp_unix_ns: lr.time_unix_nano.to_string(),
                     mode: mode.ok_or("missing mode")?,
                     data: Value::Object(data),
-                });
+                };
+                if seen_error_type.as_deref() != error_type(&record) {
+                    return Err("error.type does not match failure outcome/reason".into());
+                }
+                out.push(record);
             }
         }
     }

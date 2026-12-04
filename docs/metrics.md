@@ -901,7 +901,7 @@ Observability into how many validators/subnets are covered by the attestations t
 
 ### PQ Measurement Exporter Health (`--telemetry-events=pq`)
 
-When `ethlambda beacon` or `ethlambda validator` is started with `--telemetry-events=pq`, `ethlambda_telemetry::pq_events` registers and zero-initializes the `EXPORTER_HEALTH.md` operational counters on that process's Prometheus `/metrics` endpoint across all ten `pq.*` event families (`pq.context`, `pq.aggregate_received`, `pq.aggregate_processed`, `pq.aggregate_published`, `pq.validation_batch`, `pq.operation_admitted`, `pq.operation_completed`, `pq.duty_scheduled`, `pq.duty_completed`, `pq.aggregate_traffic`):
+When `ethlambda beacon` or `ethlambda validator` is started with `--telemetry-events=pq`, `ethlambda_telemetry::pq_events` registers and zero-initializes the `EXPORTER_HEALTH.md` operational counters on that process's Prometheus `/metrics` endpoint across all ten `pq.*` event families (`pq.context`, `pq.aggregate_received`, `pq.aggregate_processed`, `pq.aggregate_publication`, `pq.validation_batch`, `pq.operation_admitted`, `pq.operation_completed`, `pq.duty_scheduled`, `pq.duty_completed`, `pq.aggregate_traffic`):
 
 | Name | Type | Usage | Labels |
 |------|------|-------|--------|

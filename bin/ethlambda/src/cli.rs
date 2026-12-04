@@ -423,7 +423,7 @@ pub(crate) struct MainnetOptions {
     /// How many threads leanVM's in-process prover runs on, 0 for one per
     /// core. Read only on a network that schedules the PQ fork, whose
     /// attestation proofs this node makes and checks with leanVM (bindings
-    /// v0.19.0) in process.
+    /// v0.19.2) in process.
     #[arg(long, default_value_t = 0)]
     pub(crate) pq_prover_threads: usize,
 
@@ -472,7 +472,7 @@ pub(crate) struct MainnetOptions {
     pub(crate) builder_fallback_epochs_since_finalization: u64,
 
     /// Comma-separated telemetry event families to export over OTLP Logs
-    /// (`pq` in `eth.telemetry/0.4`). Configured via standard `OTEL_*`
+    /// (`pq` in `eth.telemetry/0.5`). Configured via standard `OTEL_*`
     /// environment variables (`OTEL_EXPORTER_OTLP_LOGS_*`,
     /// `OTEL_RESOURCE_ATTRIBUTES` with `eth.node.id`, `OTEL_SERVICE_NAME`).
     #[arg(long, value_parser = ethlambda_telemetry::pq_events::event_families)]

@@ -1,5 +1,5 @@
 //! Bounded non-blocking correlation for PQ aggregate gossip receipt, validation,
-//! proposal-pool insertion, and publication (`eth.telemetry/0.4`).
+//! proposal-pool insertion, and publication (`eth.telemetry/0.5`).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -18,7 +18,7 @@ const CAPACITY: usize = 16_384;
 pub const MAX_RECORDED_AGGREGATION_BITS: usize = 2_048;
 
 /// Decoded aggregate claims (`vote` and `sizes`) for `pq.aggregate_processed`
-/// and `pq.aggregate_published`. Never retains proof bytes.
+/// and `pq.aggregate_publication`. Never retains proof bytes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AggregateMetadata {
     vote: Value,
@@ -117,7 +117,8 @@ impl AggregateMetadata {
 #[derive(Clone)]
 struct Attempt {
     reference: Reference,
-    queued: Option<Point>,
+    submitted: Option<Point>,
+    admitted: Option<Point>,
     started: Option<Point>,
     finished: Option<Point>,
     proof_verify_ns: Option<u64>,
@@ -173,7 +174,8 @@ fn point_or_missing(value: &Option<Point>, missing: &str) -> Value {
 fn fresh_attempt(reference: Reference) -> Attempt {
     Attempt {
         reference,
-        queued: None,
+        submitted: None,
+        admitted: None,
         started: None,
         finished: None,
         proof_verify_ns: None,
@@ -270,6 +272,38 @@ pub fn annotate(gossip_id: &str, mut metadata: AggregateMetadata) {
     drop(previous);
 }
 
+/// Record presentation of `gossip_id` to the validation admission pool
+/// (`pq.aggregate_processed.submitted`), before admission is decided.
+pub fn submitted(gossip_id: &str) {
+    let Some(recorder) = global() else { return };
+    let at = recorder.point();
+    with_state(|state| {
+        if let Some(receipt) = state.messages.get_mut(gossip_id) {
+            if receipt.current.closed {
+                receipt.current = fresh_attempt(recorder.reference());
+            }
+            receipt.current.submitted = Some(at);
+        }
+    });
+}
+
+/// Record acceptance of `gossip_id` into the validation admission pool
+/// (`pq.aggregate_processed.admission.at`).
+pub fn admitted(gossip_id: &str) {
+    let Some(recorder) = global() else { return };
+    let at = recorder.point();
+    with_state(|state| {
+        if let Some(receipt) = state.messages.get_mut(gossip_id) {
+            if receipt.current.closed {
+                receipt.current = fresh_attempt(recorder.reference());
+            }
+            receipt.current.admitted = Some(at);
+        }
+    });
+}
+
+/// Record simultaneous queue submission and acceptance when a caller does not
+/// separate pre-acquire presentation from permit acquisition.
 pub fn queued(gossip_id: &str) {
     let Some(recorder) = global() else { return };
     let at = recorder.point();
@@ -278,7 +312,10 @@ pub fn queued(gossip_id: &str) {
             if receipt.current.closed {
                 receipt.current = fresh_attempt(recorder.reference());
             }
-            receipt.current.queued = Some(at);
+            if receipt.current.submitted.is_none() {
+                receipt.current.submitted = Some(at.clone());
+            }
+            receipt.current.admitted = Some(at);
         }
     });
 }
@@ -410,24 +447,22 @@ pub fn finished(gossip_id: &str) {
 #[allow(clippy::too_many_arguments)]
 fn complete_if(
     gossip_id: &str,
-    validation: &str,
+    outcome: &str,
     pool: &str,
-    stage: &'static str,
+    pool_reason: Option<&str>,
+    stage: Option<&'static str>,
     reason: &str,
     usable: Option<Point>,
     rejected_admission: bool,
     expected: Option<&Reference>,
 ) {
     let Some(recorder) = global() else { return };
-    let terminal = recorder.point();
+    let closed_pt = usable.clone().unwrap_or_else(|| recorder.point());
     let captured = with_state_result(|state| {
         let receipt = state.messages.get_mut(gossip_id)?;
         let attempt = &mut receipt.current;
         if attempt.closed || expected.is_some_and(|r| r != &attempt.reference) {
             return None;
-        }
-        if rejected_admission {
-            attempt.queued = None;
         }
         let missing = if attempt.loss_epoch != LOSS_EPOCH.load(Ordering::Relaxed) {
             "not_exposed"
@@ -451,32 +486,101 @@ fn complete_if(
     };
 
     let attempt = &receipt.current;
-    let queued_missing = if attempt.started.is_some() && attempt.queued.is_none() {
-        "not_exposed"
-    } else {
-        missing
+    let observed_or_not_exposed = |pt: &Option<Point>| {
+        pt.as_ref()
+            .map_or_else(|| json!({ "missing": "not_exposed" }), |p| json!(p))
     };
+    let (submitted, admission) = if stage == Some("decode") {
+        (
+            json!({ "missing": "not_reached" }),
+            json!({ "outcome": "not_reached" }),
+        )
+    } else if rejected_admission {
+        (
+            observed_or_not_exposed(&attempt.submitted),
+            json!({
+                "outcome": "rejected",
+                "at": &closed_pt,
+                "reason": "queue_full",
+            }),
+        )
+    } else if attempt.admitted.is_some() || attempt.submitted.is_some() {
+        let reached_validation = stage == Some("validation")
+            || attempt.started.is_some()
+            || attempt.finished.is_some()
+            || usable.is_some();
+        if attempt.admitted.is_some() || reached_validation {
+            (
+                observed_or_not_exposed(&attempt.submitted),
+                json!({
+                    "outcome": "accepted",
+                    "at": observed_or_not_exposed(&attempt.admitted),
+                }),
+            )
+        } else {
+            (
+                observed_or_not_exposed(&attempt.submitted),
+                json!({ "outcome": "unknown" }),
+            )
+        }
+    } else if stage == Some("precheck") {
+        (
+            json!({ "missing": missing }),
+            json!({ "outcome": if missing == "not_exposed" { "unknown" } else { "not_reached" } }),
+        )
+    } else if missing == "not_exposed" {
+        (
+            json!({ "missing": "not_exposed" }),
+            json!({ "outcome": "unknown" }),
+        )
+    } else {
+        (
+            json!({ "missing": "not_applicable" }),
+            json!({ "outcome": "not_applicable" }),
+        )
+    };
+
+    let usable_val = if let Some(ref u) = usable {
+        json!(u)
+    } else if pool == "already_available" {
+        json!({ "missing": "not_applicable" })
+    } else if pool == "unknown" {
+        json!({ "missing": "not_exposed" })
+    } else {
+        json!({ "missing": "not_reached" })
+    };
+
     let mut data = json!({
         "message": { "topic": receipt.topic, "gossip_id": gossip_id },
         "attempt": attempt.reference,
         "receipt_attempt": receipt.first,
-        "queued": point_or_missing(&attempt.queued, queued_missing),
-        "started": point_or_missing(&attempt.started, missing),
-        "finished": point_or_missing(&attempt.finished, missing),
-        "usable": point_or_missing(&usable, if pool == "already_available" { "not_applicable" } else { missing }),
-        "validation_outcome": validation,
+        "submitted": submitted,
+        "admission": admission,
+        "started": if rejected_admission { json!({ "missing": "not_reached" }) } else { point_or_missing(&attempt.started, missing) },
+        "finished": if rejected_admission { json!({ "missing": "not_reached" }) } else { point_or_missing(&attempt.finished, missing) },
+        "usable": usable_val,
+        "outcome": outcome,
         "pool_outcome": pool,
-        "terminal_stage": stage,
         "reason": reason,
+        "closed": {
+            "at": &closed_pt,
+            "cause": "resolved",
+        },
     });
+    if let Some(decision_stage) = stage {
+        data["decision_stage"] = json!(decision_stage);
+    }
+    if let Some(pool_reason) = pool_reason {
+        data["pool_reason"] = json!(pool_reason);
+    }
     if let Some(ns) = attempt.proof_verify_ns {
         data["proof_verify_ns"] = json!(ns.to_string());
         data["proof_verify_scope"] = json!("backend");
     }
 
-    if stage == "decode" {
+    if stage == Some("decode") {
         data["metadata_status"] = json!("malformed");
-        for boundary in ["queued", "started", "finished", "usable"] {
+        for boundary in ["started", "finished", "usable"] {
             data[boundary] = json!({ "missing": "not_reached" });
         }
     } else if let Some(metadata) = &receipt.metadata {
@@ -488,7 +592,7 @@ fn complete_if(
             attempt.committee.clone()
         };
         metadata.add_to(&mut data, Some(&committee));
-    } else if validation == "accepted" || usable.is_some() || attempt.finished.is_some() {
+    } else if outcome == "accepted" || usable.is_some() || attempt.finished.is_some() {
         AggregateMetadata::unavailable(receipt.ssz_bytes, receipt.compressed_bytes)
             .add_to(&mut data, None);
     } else {
@@ -499,7 +603,7 @@ fn complete_if(
         });
     }
 
-    recorder.emit("pq.aggregate_processed", &terminal, Mode::Production, data);
+    recorder.emit("pq.aggregate_processed", &closed_pt, Mode::Production, data);
 }
 
 pub fn decode_failed(gossip_id: &str) {
@@ -507,7 +611,8 @@ pub fn decode_failed(gossip_id: &str) {
         gossip_id,
         "rejected",
         "not_applicable",
-        "decode",
+        None,
+        Some("decode"),
         "decode_error",
         None,
         false,
@@ -520,7 +625,8 @@ pub fn precheck_finished(gossip_id: &str, validation_outcome: &str, reason: &str
         gossip_id,
         validation_outcome,
         "not_applicable",
-        "precheck",
+        None,
+        Some("precheck"),
         reason,
         None,
         false,
@@ -531,10 +637,11 @@ pub fn precheck_finished(gossip_id: &str, validation_outcome: &str, reason: &str
 pub fn queue_dropped(gossip_id: &str) {
     complete_if(
         gossip_id,
-        "dropped",
+        "not_reached",
         "not_applicable",
-        "queue",
-        "queue_full",
+        None,
+        None,
+        "none",
         None,
         true,
         None,
@@ -546,7 +653,8 @@ pub fn validation_failed(gossip_id: &str, outcome: &str, reason: &str) {
         gossip_id,
         outcome,
         "not_applicable",
-        "validation",
+        None,
+        Some("validation"),
         reason,
         None,
         false,
@@ -559,26 +667,25 @@ pub fn pool_result(gossip_id: &str, outcome: &str) {
     let Some(recorder) = global() else { return };
     let inserted = outcome == "inserted";
     let usable = inserted.then(|| recorder.point());
-    let pool = if inserted {
-        "inserted"
-    } else if outcome == "covered" {
-        "already_available"
-    } else {
-        "not_inserted"
-    };
-    let reason = if inserted {
-        "none"
-    } else {
-        match outcome {
-            "covered" => "already_covered",
-            "expired" => "deadline",
-            "capacity" => "queue_full",
-            "invalid" => "invalid",
-            _ => "other",
-        }
+    let (pool, pool_reason) = match outcome {
+        "inserted" => ("inserted", None),
+        "covered" => ("already_available", Some("already_covered")),
+        "error" => ("error", Some("pool_error")),
+        "expired" => ("not_inserted", Some("deadline")),
+        "capacity" => ("not_inserted", Some("queue_full")),
+        "invalid" => ("not_inserted", Some("invalid")),
+        _ => ("not_inserted", Some("other")),
     };
     complete_if(
-        gossip_id, "accepted", pool, "pool", reason, usable, false, None,
+        gossip_id,
+        "accepted",
+        pool,
+        pool_reason,
+        Some("validation"),
+        "none",
+        usable,
+        false,
+        None,
     );
 }
 
@@ -622,7 +729,8 @@ impl Drop for RetryGuard {
                 &self.id,
                 "cancelled",
                 "not_applicable",
-                "queue",
+                None,
+                Some("queue"),
                 "other",
                 None,
                 false,
@@ -632,20 +740,40 @@ impl Drop for RetryGuard {
     }
 }
 
-/// Emit `pq.aggregate_published` after gossipsub publish returns.
+/// Emit `pq.aggregate_publication` after gossipsub publish returns.
 #[allow(clippy::too_many_arguments)]
 pub fn published(
     topic: &str,
     gossip_id: Option<&str>,
-    requested: &Point,
+    invoked: &Point,
     returned: &Point,
-    accepted: bool,
+    outcome: &str,
     reason: &str,
     aggregate: AggregateMetadata,
     extra: Value,
 ) -> Option<Reference> {
     let recorder = global()?;
     let publication = recorder.reference();
+    let (outcome, reason) = match (gossip_id.is_some(), outcome) {
+        (true, "accepted") => (
+            "accepted",
+            if reason == "accepted_zero_recipients" {
+                "accepted_zero_recipients"
+            } else {
+                "none"
+            },
+        ),
+        (true, "duplicate_suppressed") => ("duplicate_suppressed", "duplicate"),
+        (_, "cancelled") => ("cancelled", "cancelled"),
+        _ => {
+            let valid_reason = match reason {
+                "queue_full" | "encode_error" | "no_peers" | "invalid" | "timeout" | "shutdown"
+                | "other" => reason,
+                _ => "other",
+            };
+            ("failed", valid_reason)
+        }
+    };
     let message = gossip_id.map_or_else(
         || json!({ "topic": topic, "missing": "not_created" }),
         |id| json!({ "topic": topic, "gossip_id": id }),
@@ -653,15 +781,22 @@ pub fn published(
     let mut data = json!({
         "message": message,
         "publication": publication,
-        "requested": requested,
-        "returned": returned,
-        "outcome": if accepted { "accepted" } else { "failed" },
-        "reason": reason,
+        "invoked": invoked,
+        "result": {
+            "stage": "network",
+            "outcome": outcome,
+            "at": returned,
+            "reason": reason,
+        },
+        "closed": {
+            "at": returned,
+            "cause": "resolved",
+        },
     });
     if let (Some(target), Some(extra_obj)) = (data.as_object_mut(), extra.as_object()) {
         target.extend(extra_obj.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     aggregate.add_to(&mut data, None);
-    recorder.emit("pq.aggregate_published", returned, Mode::Production, data);
+    recorder.emit("pq.aggregate_publication", returned, Mode::Production, data);
     Some(publication)
 }

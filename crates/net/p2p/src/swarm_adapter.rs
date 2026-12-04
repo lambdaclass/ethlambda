@@ -619,7 +619,6 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                 .then(ethlambda_telemetry::pq_events::point)
                 .flatten();
             if let (Some(hook), Some(requested), Some(returned)) = (pq_hook, requested, returned) {
-                use libp2p::gossipsub::PublishError;
                 match *hook {
                     PqPublishHook::Aggregate {
                         slot,
@@ -627,22 +626,14 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                         metadata,
                         extra,
                     } => {
-                        let (accepted, reason, id_opt) = match &res {
-                            Ok(id) => (true, "none", Some(format!("0x{}", hex::encode(&id.0)))),
-                            Err(PublishError::Duplicate) => {
-                                (false, "duplicate_suppressed", computed_id)
-                            }
-                            Err(PublishError::NoPeersSubscribedToTopic) => {
-                                (false, "no_inputs", computed_id)
-                            }
-                            Err(_) => (false, "other", None),
-                        };
+                        let (accepted, outcome, reason, id_opt) =
+                            pq_publish_telemetry_outcome(&res, computed_id);
                         if let Some(pub_ref) = ethlambda_telemetry::pq_events::gossip::published(
                             &topic_str,
                             id_opt.as_deref(),
                             &requested,
                             &returned,
-                            accepted,
+                            outcome,
                             reason,
                             metadata,
                             extra,
@@ -793,6 +784,31 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                 metrics::inc_beacon_gossip_verdict_expired(kind);
             }
         }
+    }
+}
+
+fn pq_publish_telemetry_outcome(
+    res: &Result<libp2p::gossipsub::MessageId, libp2p::gossipsub::PublishError>,
+    computed_id: Option<String>,
+) -> (bool, &'static str, &'static str, Option<String>) {
+    use libp2p::gossipsub::PublishError;
+    match res {
+        Ok(id) => (
+            true,
+            "accepted",
+            "none",
+            Some(format!("0x{}", hex::encode(&id.0))),
+        ),
+        Err(PublishError::Duplicate) => (false, "duplicate_suppressed", "duplicate", computed_id),
+        Err(PublishError::NoPeersSubscribedToTopic) => (false, "failed", "no_peers", computed_id),
+        Err(PublishError::AllQueuesFull(_)) => (false, "failed", "queue_full", computed_id),
+        Err(
+            PublishError::MessageTooLarge
+            | PublishError::SigningError(_)
+            | PublishError::TransformFailed(_),
+        ) => (false, "failed", "encode_error", None),
+        #[allow(unreachable_patterns)]
+        Err(_) => (false, "failed", "other", None),
     }
 }
 
@@ -988,5 +1004,79 @@ mod tests {
         let (deferred_peer, non_priority) = peers[0];
         slow_peers.record(deferred_peer, &failed(non_priority));
         assert_eq!(slow_peers.check(), nothing());
+    }
+
+    #[test]
+    fn pq_publish_telemetry_maps_every_gossipsub_outcome_and_matches_context_hook() {
+        use libp2p::gossipsub::{MessageId, PublishError};
+
+        let computed = Some("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+        assert_eq!(
+            pq_publish_telemetry_outcome(&Ok(MessageId(vec![0xbb; 20])), computed.clone()),
+            (
+                true,
+                "accepted",
+                "none",
+                Some("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+            )
+        );
+        assert_eq!(
+            pq_publish_telemetry_outcome(&Err(PublishError::Duplicate), computed.clone()),
+            (false, "duplicate_suppressed", "duplicate", computed.clone())
+        );
+        assert_eq!(
+            pq_publish_telemetry_outcome(
+                &Err(PublishError::NoPeersSubscribedToTopic),
+                computed.clone()
+            ),
+            (false, "failed", "no_peers", computed.clone())
+        );
+        assert_eq!(
+            pq_publish_telemetry_outcome(&Err(PublishError::AllQueuesFull(3)), computed.clone()),
+            (false, "failed", "queue_full", computed.clone())
+        );
+        assert_eq!(
+            pq_publish_telemetry_outcome(&Err(PublishError::MessageTooLarge), computed.clone()),
+            (false, "failed", "encode_error", None)
+        );
+        assert_eq!(
+            pq_publish_telemetry_outcome(
+                &Err(PublishError::TransformFailed(std::io::Error::other(
+                    "snappy"
+                ))),
+                computed,
+            ),
+            (false, "failed", "encode_error", None)
+        );
+
+        let ctx = ethlambda_telemetry::pq_events::context_data(
+            &ethlambda_telemetry::pq_events::StartParams {
+                role: "bn",
+                network: "pq-devnet-2",
+                genesis_root: format!("0x{}", "11".repeat(32)),
+                genesis_time: 1_799_988_000,
+                slot_duration: std::time::Duration::from_secs(12),
+                client_commit: "deadbeef",
+                prover_revision: Some("17cb5cc6"),
+                prover_backend: Some("leanvm"),
+                log_inverse_rate: Some(2),
+                effective_prover_threads: Some(8),
+            },
+            "ethlambda-0",
+        );
+        let publish_hook = ctx["hooks"]["publish"].as_str().unwrap();
+        for expected in [
+            "accepted/none",
+            "duplicate_suppressed/duplicate",
+            "failed/no_peers",
+            "failed/queue_full",
+            "failed/encode_error",
+            "failed/other",
+        ] {
+            assert!(
+                publish_hook.contains(expected),
+                "pq.context publish hook missing {expected}: {publish_hook}"
+            );
+        }
     }
 }

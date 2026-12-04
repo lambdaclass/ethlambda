@@ -61,7 +61,7 @@ changes.
 | Layer | Where | Status |
 | --- | --- | --- |
 | leanXMSS sign/verify | `ethlambda_crypto::lean_xmss` | KAT-pinned against consensus-specs and leanVM |
-| Attestation proofs | `ethlambda_crypto::stark` | the specification's reference concatenation by default; leanVM proofs made in process (bindings v0.19.0) on a network that schedules PQ (see [Proofs](#proofs)) |
+| Attestation proofs | `ethlambda_crypto::stark` | the specification's reference concatenation by default; leanVM proofs made in process (bindings v0.19.2) on a network that schedules PQ (see [Proofs](#proofs)) |
 | Containers | `ethlambda_types::beacon::containers::{eip8483, pq}` | SSZ round trips, gaps per the spec; the maximal aggregate, attester slashing and bid encode to `pq.yaml`'s size bounds |
 | Fork upgrades | `upgrade::{upgrade_to_eip8483, upgrade_to_pq}` | unit-tested |
 | Block processing | `stf::{eip8483, pq}` | unit-tested with real XMSS keys |
@@ -76,7 +76,7 @@ changes.
 | Block production | `pq_block_production`, `rpc::beacon::pq_proposal` | self-build; attestations packed from validated aggregates, their proofs merged under a deadline; blobs, their columns gossiped with the envelope. Every block it built on the devnet was canonical on Lighthouse |
 | VRF tree | `ethlambda_crypto::vrf` | the specification's Keccak-256 tree over all `2^31` leaves, each `keccak256(vrf_seed \|\| le64(slot))`; known answers from ethereum-package's published state. Restorable from a compact state (root and leaf 0's branch), which the package publishes for its genesis validators and `ethlambda pq-keys` writes |
 | Validator client | `ethlambda_validator::pq` and the duty services | ERC-8517 account seeds (`m/5326/3600/<chain_id>/<role>/<account>`) loaded from ERC-8519 v5 `"leanxmss"` keystores, `--pq-mnemonic`, or `--pq-seeds-file`; attestations, aggregates, PTC votes, proposals and envelopes, each at its leaf; aggregators staggered by seat; run on devnets next to other clients' (see [Running a devnet](#running-a-devnet)) |
-| PQ telemetry | `ethlambda_telemetry::pq_events` | opt-in `--telemetry-events=pq` (`eth.telemetry/0.4` OTLP Logs over `grpc` and `http/protobuf` plus `pq_measurement_*` Prometheus exporter-health counters) on both `beacon` and `validator` |
+| PQ telemetry | `ethlambda_telemetry::pq_events` | opt-in `--telemetry-events=pq` (`eth.telemetry/0.5` / registry `0.10.0` OTLP Logs over `grpc` and `http/protobuf` plus `pq_measurement_*` Prometheus exporter-health counters) on both `beacon` and `validator` |
 | Aggregation | `rpc::beacon::pq_aggregation`, `pools::{PqSignaturePool, PqAggregatePool}` | the node collects its aggregators' committees' signatures and proves ahead with leanVM, seat by seat |
 | Beacon API | `rpc::beacon::{pool, pq_proposal, ptc, proposal}` | PQ attestations, aggregates (in and out), payload attestations, blocks, envelopes and `POST /eth/v1/validator/pq_blocks/{slot}`; the other endpoints refuse PQ's signed containers |
 
@@ -157,9 +157,11 @@ proofs through one of two backends, chosen once per process:
   about 436 signatures per block. The specification's fixtures use it, and so
   does any process that never installs leanVM.
 - **leanVM** (`stark::install_leanvm`, `stark::leanvm`): real leanVM proofs,
-  made and checked in this process by `lean_vm` at `351f7ae4` (bindings
-  v0.19.0, `leanvm::LEANVM_REV`), the one release pq-devnet-1 runs for its
-  signer, prover and verifier. A statement list maps to leanVM claims as
+  made and checked in this process by `lean_vm` at `17cb5cc6` (bindings
+  v0.19.2, `leanvm::LEANVM_REV`), the release pq-devnet-2 runs for its
+  signer, prover and verifier. It proves the same guest as pq-devnet-1's
+  v0.19.0 (`PROTOCOL_VERSION` 1 in both), so each verifies the other's
+  proofs and signatures. A statement list maps to leanVM claims as
   Lighthouse maps it: the sorted, deduplicated `(public key, message)` pairs,
   the empty proof for no claims, and merges folded sixteen children
   (`MAX_RECURSIONS`) at a time. The node installs it itself, as soon as
@@ -203,8 +205,9 @@ restarted; while it restarted, gossip aggregates were IGNOREd
 (`prover_unreachable`). v0.17.0 removed the sidecar and its client API, so
 the image builds none, nothing can be unreachable, and `ethlambda-pq` is a
 shim that execs `ethlambda` (`LEANVM_THREADS` becomes `--pq-prover-threads`)
-for launchers that still call it. A proof from another leanVM revision does
-not verify, and nothing on the wire says why: the root `leanvm-revision`
+for launchers that still call it. A proof from a leanVM revision with
+another `PROTOCOL_VERSION` does not verify (v0.19.0 through v0.19.2 share
+theirs), and nothing on the wire says why: the root `leanvm-revision`
 file names the pin, and the image records it at
 `/usr/local/share/ethlambda/leanvm-revision`.
 
@@ -594,26 +597,28 @@ What the package does for ethlambda on a PQ network:
   (`vrf_state_url`), and the leanXMSS tree caches (`xmss_cache_url`); every root
   hashes a whole tree, minutes a validator, and the run is resumable.
 - Both `ethlambda beacon` and `ethlambda validator` accept
-  `--telemetry-events=pq` to export `eth.telemetry/0.4` structured PQ
+  `--telemetry-events=pq` to export `eth.telemetry/0.5` structured PQ
   measurement events (`pq.context`, `pq.aggregate_received`,
-  `pq.aggregate_processed`, `pq.aggregate_published`, `pq.operation_admitted`,
+  `pq.aggregate_processed`, `pq.aggregate_publication`, `pq.operation_admitted`,
   `pq.operation_completed`, `pq.duty_scheduled`, `pq.duty_completed`,
   `pq.aggregate_traffic`) over OTLP Logs (`grpc` or `http/protobuf`) configured
   via standard `OTEL_*` environment variables (`OTEL_EXPORTER_OTLP_LOGS_*`,
   `OTEL_RESOURCE_ATTRIBUTES` with `eth.node.id`, `OTEL_SERVICE_NAME`), alongside
   the `pq_measurement_*` Prometheus exporter-health counters.
   The contract is [ethDreamer/pq-measurement-spec](https://github.com/ethDreamer/pq-measurement-spec)
-  at wire 0.4 (registry 0.9.0): a duty's schedule names its nominal
+  at wire 0.5 (registry 0.10.0): a duty's schedule names its nominal
   publication target (`scheduled_publish_unix_ns`), a completion carries no
-  `late` flag, and a duty abandoned at its cutoff (`missed_deadline`) carries
-  that cutoff as `deadline_unix_ns`. The beacon node's cutoff for a committee
-  seat is the seat's broadcast time, where it stops proving and discards a
-  proof finished later; the validator client's for a proposal is the slot's
-  attestation time, where a block not yet handed to the node is abandoned.
-  To check the records against the spec's own schema and tools, run
+  `late` flag, a duty abandoned at its cutoff (`missed_deadline`) carries
+  that cutoff as `deadline_unix_ns`, and aggregate processing and publication
+  use the 0.5 `admission`, `decision_stage`, `result` and `closed` shapes. The
+  beacon node's cutoff for a committee seat is the seat's broadcast time, where
+  it stops proving and discards a proof finished later; the validator client's
+  for a proposal is the slot's attestation time, where a block not yet handed
+  to the node is abandoned. To check the records against the spec's own schema
+  and tools, run
   `PQ_EVENTS_DUMP=<file> cargo test -p ethlambda-telemetry --test pq_lifecycle`:
   it writes every record that test exports as normalized JSON, the form
-  `schema.json` validates.
+  `schemas/pq.schema.json` validates.
 
 Before genesis, `docker run --rm --entrypoint ethlambda ethlambda:pq-local
 pq-prover-check` on a devnet host says whether its prover keeps up with a

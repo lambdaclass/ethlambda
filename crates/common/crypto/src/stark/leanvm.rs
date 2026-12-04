@@ -1,13 +1,13 @@
 //! Attestation proofs made and checked by leanVM in this process (bindings
-//! v0.19.0, [`LEANVM_REV`]).
+//! v0.19.2, [`LEANVM_REV`]).
 //!
 //! The PQ devnet does not run the specification's reference concatenation:
 //! its clients prove with leanVM. pq-devnet-0 did it through a separate
 //! `leanvm-sidecar` process; v0.17.0 removed the sidecar, and every client now
 //! proves in-process through `lean_vm`'s `setup`, `aggregate` and
 //! `AggregateProof::{from_bytes, verify}`. Proofs only verify against a
-//! verifier of the same release, and nothing on the wire says so: a proof from
-//! another revision simply fails to verify.
+//! verifier of the same [`PROTOCOL_VERSION`], and nothing on the wire says
+//! so: a proof from a revision with another one simply fails to verify.
 //!
 //! The mapping from the specification's statements is Lighthouse's, so the
 //! two clients' proofs verify against each other:
@@ -51,8 +51,9 @@ pub const MAX_CHILDREN_PER_AGGREGATE: usize = leanvm_prover::MAX_RECURSIONS;
 pub const PROTOCOL_VERSION: u32 = leanvm_prover::PROTOCOL_VERSION;
 
 /// The leanVM revision the workspace proves and verifies with (bindings
-/// v0.19.0). Every node of a network must run the same one.
-pub const LEANVM_REV: &str = "351f7ae421529ce164ed747eee1f78bdeaec3e80";
+/// v0.19.2). Every node of a network must run one with the same
+/// [`PROTOCOL_VERSION`]: v0.19.0 through v0.19.2 share theirs.
+pub const LEANVM_REV: &str = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
