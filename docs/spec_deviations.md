@@ -928,6 +928,30 @@ contributions only.
   so this matters against other implementations. A node that turns optimistic
   between its probe and the vote is not caught by the client.
 
+## The keymanager API's keystore routes replace on import and keep the files on delete
+
+- **The specification:** in the
+  [keymanager API](https://github.com/ethereum/keymanager-APIs), `POST
+  /eth/v1/keystores` answers `duplicate` for a keystore whose key the client
+  already knows, and `DELETE /eth/v1/keystores` deletes the keys it names from
+  the client's storage.
+- **ethlambda, on import:** a key this client already holds as a keystore is
+  imported again and answered `imported`. The keystore and its password
+  replace the ones on disk, which is how a password is rotated, and the key's
+  fee recipient, gas limit and graffiti are kept. `duplicate` is the answer
+  only for a key a remote signer holds: neither route replaces the other's
+  entry.
+- **ethlambda, on delete:** the key is dropped from the running client and from
+  `validator_definitions.yml`, so a restart does not load it, and the answer
+  is `deleted` with the key's slashing-protection record. The keystore file and
+  its password file stay where they are.
+- **Why:** `deleted` means the client has stopped using the key, not that it
+  destroys an operator's key material on an HTTP call.
+- **What it means for tooling:** a tool that reads `duplicate` as "already
+  there, nothing done" sees `imported` for the same request and should not
+  assume the old password still opens the keystore. An operator moving a key to
+  another machine removes the two files by hand after the delete.
+
 ## The validator client's builder proposals
 
 With `--builder-proposals` the validator client registers its validators with
