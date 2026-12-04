@@ -316,8 +316,7 @@ pub(crate) fn publish(
         // Waggle names an aggregate by its `AggregateID`, where gossipsub
         // names a message by its ID.
         let id = AggregateId::of(&header.signed_header.message);
-        let topic = topic_name(digest, BEACON_AGGREGATE_AND_PROOF);
-        let message = telemetry::message(&topic, id.slot, id.aggregator_index, &id.header_root.0);
+        let message = telemetry_message(digest, &id);
         let metadata = super::pq::aggregate_metadata(header.aggregate(), proof.len(), None, None);
         let extra = duty::publication_metadata(slot, Some(aggregator_index), &proof);
         telemetry::Publication::open(
@@ -370,6 +369,18 @@ pub(crate) fn publish(
         }
     }
     hand_on(server, &header, proof, StdInstant::now());
+}
+
+/// Telemetry's typed reference of the aggregate `id` on the Waggle topic of
+/// `digest`: what the topic's dissemination service names it by too.
+fn telemetry_message(digest: ForkDigest, id: &AggregateId) -> serde_json::Value {
+    let topic = topic_name(digest, BEACON_AGGREGATE_AND_PROOF);
+    ethlambda_telemetry::pq_events::waggle::message(
+        &topic,
+        id.slot,
+        id.aggregator_index,
+        &id.header_root.0,
+    )
 }
 
 /// [`Host`] for a running node.
@@ -759,7 +770,14 @@ impl Handler<WaggleAggregateChecked> for P2PServer {
         let result = match outcome {
             Outcome::Accept => {
                 observe_arrival(&self.store, id.slot, received_at);
-                if let Some(message) = telemetry_id.as_deref().and_then(gossip::message_of) {
+                // The proof's message, for the proposal that reuses it: named from the
+                // aggregate itself, as its tracker named it, and not read back from the
+                // receipt, which is kept in bounded state another aggregate can evict.
+                if telemetry_id.is_some()
+                    && let Some(wire) = self.wire.beacon()
+                {
+                    let digest = wire.digest_for_slot(id.slot);
+                    let message = telemetry_message(digest, &id);
                     ethlambda_telemetry::pq_events::duty::remember_message(&proof, message);
                 }
                 let pooled = hand_on(self, &header, proof, received_at);

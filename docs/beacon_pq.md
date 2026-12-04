@@ -207,8 +207,15 @@ Telemetry is wire 0.6 (`ethlambda_telemetry::pq_events::waggle`), and
   `expired/timeout` when the tracking window closes on it, `expired/evicted`
   when another aggregate of its slot and aggregator takes its place,
   `failed/assembly_error` when its chunks do not reassemble, `failed/other`
-  when the P2P actor could not be handed it, and `cancelled/cancelled` when
-  this node publishes the aggregate itself or the service stops.
+  when the P2P actor could not be handed it or stopped with it queued, and
+  `cancelled/cancelled` when this node publishes the aggregate itself or the
+  service stops. A tracker opens before anything of its aggregate is
+  validated, on a peer's word, so one that ends having validated nothing (no
+  header held, no chunk retained) is recorded within a budget of 256 at once
+  and 32 a second; past it the end is counted in
+  `pq_measurement_summary_evictions_total` and not recorded. Without that
+  bound a peer naming another aggregate of a slot and aggregator in every
+  message would have one record made per message.
 - A publication opens at the Beacon API's `handoff` and travels with the
   aggregate into the service's mailbox (`handoff_admission`). The service
   gives it its result: `accepted` once it tracks the aggregate as its origin
@@ -217,7 +224,10 @@ Telemetry is wire 0.6 (`ethlambda_telemetry::pq_events::waggle`), and
   otherwise. An accepted one stays open until a peer's send queue first takes
   a chunk or an announcement (`origin_dispatch`), and closes as `expired` if
   the window closes first. One the seen cache or a full mailbox refuses has a
-  local result.
+  local result. A copy the seen cache refuses while the aggregate's own
+  publication is still with the service leaves the duty to that publication's
+  answer: settled by the copy, a sealed duty would close as suppressed just
+  before its aggregate is accepted.
 
 `cargo test -p ethlambda-telemetry --test waggle_lifecycle` exports these
 records (`PQ_EVENTS_DUMP=<file>` writes them for the spec's schema and
@@ -706,7 +716,8 @@ What the package does for ethlambda on a PQ network:
 - Both `ethlambda beacon` and `ethlambda validator` accept
   `--telemetry-events=pq` to export `eth.telemetry/0.6` structured PQ
   measurement events (`pq.context`, `pq.aggregate_received`,
-  `pq.aggregate_processed`, `pq.aggregate_publication`, `pq.operation_admitted`,
+  `pq.aggregate_processed`, `pq.aggregate_publication`,
+  `pq.aggregate_receive_incomplete`, `pq.operation_admitted`,
   `pq.operation_completed`, `pq.duty_scheduled`, `pq.duty_completed`,
   `pq.aggregate_traffic`) over OTLP Logs (`grpc` or `http/protobuf`) configured
   via standard `OTEL_*` environment variables (`OTEL_EXPORTER_OTLP_LOGS_*`,

@@ -807,10 +807,10 @@ fn waggle_transport(policy: WagglePolicy<'_>) -> Value {
         },
         "incomplete_receive": {
             "coverage": "observed",
-            "code_location": "ethlambda_p2p::beacon::waggle_aggregates::AggregateDisseminationService: clean_up, when the tracking window closes on an aggregate that is not complete (expired/timeout); bound_headerless_aggregates, on_header_held and on_header_verified, where the service stops tracking an aggregate because its last peer moved on to another of its slot and aggregator, or because the header of another one is held (expired/evicted); AggregateDisseminationService::publish, when this node publishes an aggregate peers had sent part of, which is no receipt (cancelled/cancelled); Aggregate::on_chunk_valid, when the complete aggregate cannot be handed to the P2P actor (failed/other); and ethlambda_p2p::beacon::waggle, Handler<WaggleAggregateComplete>, when the retained chunks do not reassemble into a proof (failed/assembly_error). A service that stops (its topic is left, the node shuts down) ends its open trackers as cancelled/cancelled, which a node that is shutting down may no longer export",
+            "code_location": "ethlambda_p2p::beacon::waggle_aggregates::AggregateDisseminationService: clean_up, when the tracking window closes on an aggregate that is not complete (expired/timeout); bound_headerless_aggregates, on_header_held and on_header_verified, where the service stops tracking an aggregate because its last peer moved on to another of its slot and aggregator, or because the header of another one is held (expired/evicted); AggregateDisseminationService::publish, when this node publishes an aggregate peers had sent part of, which is no receipt (cancelled/cancelled); Aggregate::on_chunk_valid, when the complete aggregate cannot be handed to the P2P actor, and the drop of a delivery that actor stopped before taking off its mailbox (failed/other); and ethlambda_p2p::beacon::waggle, Handler<WaggleAggregateComplete>, when the retained chunks do not reassemble into a proof (failed/assembly_error). A service that stops (its topic is left, the node shuts down) ends its open trackers as cancelled/cancelled, which a node that is shutting down may no longer export. A tracker opens at the first message a peer sends about an AggregateID, before anything is validated, so one that ends having validated nothing (no header held, no chunk retained) is recorded within a budget of 256 at once and 32 a second for the process; past it the end is counted in pq_measurement_summary_evictions_total and not recorded, which is what keeps a peer naming a new aggregate in every message from filling the export queue. A tracker that held a header or retained a chunk always ends with its record",
         },
         "publish": {
-            "code_location": "handoff: ethlambda_rpc::beacon::pool::post_pq_aggregate_and_proofs, after the header and the proof passed their checks and right before the aggregate is sent to the network actor (RpcToP2P::publish_pq_waggle_aggregate), so before that actor's mailbox and the proof's split into the chunks the service is given; handoff_admission: the topic service's mailbox, a tokio mpsc try_send in ethlambda_p2p::beacon::waggle::publish (accepted is read right before the non-blocking call that reports it; a full mailbox is rejected/queue_full and a closed one rejected/shutdown, each a local failed result); invoked: AggregateDisseminationService::publish, when the service takes the aggregate off its mailbox; result: that function's own disposition (tracked as its origin -> network accepted/none; every chunk already held -> duplicate_suppressed/duplicate; slot outside the tracking window, a no-op -> suppressed/stale; another aggregate of the slot and aggregator held -> failed/other; chunks that are not the 64 in order -> failed/invalid). An aggregate the seen cache already covers is not handed to the service: local duplicate_suppressed/duplicate. A failure before the mailbox (no held fork digest, no service for it, a proof that does not split, a stopped network actor) emits no record",
+            "code_location": "handoff: ethlambda_rpc::beacon::pool::post_pq_aggregate_and_proofs, after the header and the proof passed their checks and right before the aggregate is sent to the network actor (RpcToP2P::publish_pq_waggle_aggregate), so before that actor's mailbox and the proof's split into the chunks the service is given; handoff_admission: the topic service's mailbox, a tokio mpsc try_send in ethlambda_p2p::beacon::waggle::publish (accepted is read right before the non-blocking call that reports it; a full mailbox is rejected/queue_full and a closed one rejected/shutdown, each a local failed result); invoked: AggregateDisseminationService::publish, when the service takes the aggregate off its mailbox; result: that function's own disposition (tracked as its origin -> network accepted/none; every chunk already held -> duplicate_suppressed/duplicate; slot outside the tracking window, a no-op -> suppressed/stale; another aggregate of the slot and aggregator held -> failed/other; chunks that are not the 64 in order -> failed/invalid). An aggregate the seen cache already covers is not handed to the service: local duplicate_suppressed/duplicate, which settles its duty as a duplicate unless the aggregate's own publication still awaits the service's answer (a copy handed over twice: the answer settles it). A failure before the mailbox (no held fork digest, no service for it, a proof that does not split, a stopped network actor) emits no record",
             // The service's `publish` tracks the aggregate as its origin,
             // which is what starts its pushes and announcements; a peer's
             // queue may take the first of them later.
@@ -839,6 +839,10 @@ fn waggle_transport(policy: WagglePolicy<'_>) -> Value {
 /// identity, prover parameters and ethlambda's hook declarations.
 pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
     let bn = params.role == "bn";
+    // A beacon node's aggregates travel over Waggle when it states a policy
+    // for it, over gossipsub otherwise: every hook that differs between the
+    // two is the one of the transport `aggregate_transports` declares.
+    let over_waggle = bn && params.waggle.is_some();
     let dissemination = params
         .waggle
         .map_or("not_exposed", |policy| policy.description);
@@ -853,32 +857,60 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
         "schedule_ref": "pq.duty_scheduled: collection_unix_ns and scheduled_publish_unix_ns from the network config's PQ aggregation offsets (staggered by seat); a proposal's target is its slot start",
         "aggregate_transports": aggregate_transports(params),
         "instrumentation_revision": if bn {
+            // What the transport of this node's aggregates changes, around
+            // what a beacon node states whichever it is.
+            let (transport, sizes, publication_needs, receipts) = if over_waggle {
+                (
+                    format!(
+                        "PQ aggregates travel over Waggle (EIP-8529 WOOF, /waggle/1.0) and not on gossipsub, with {dissemination}; an aggregate is named by its decoded AggregateID (slot, aggregator_index and the header's root); reconstruction_ready is the retention of the last of the validated header and all 64 validated chunks, received the reassembled aggregate; its sizes carry the reconstructed proof's bytes alone, Waggle having no whole gossipsub object; a tracker that ends without a complete delivery is a pq.aggregate_receive_incomplete, a publication stays open until a peer's send queue first takes something of its aggregate; a complete aggregate whose vote block is not imported ends its attempt as deferred/missing_state and is checked again, up to five times 500 ms apart, each check a new attempt; this node's own aggregate is published once and never received back"
+                    ),
+                    "",
+                    "the topic service's mailbox",
+                    "far past the three slots the dissemination service tracks an aggregate for, with a loss horizon after an early eviction during which no first receipt is emitted",
+                )
+            } else {
+                (
+                    "gossipsub identity rule: the stack's own message ID (consensus-specs altair message-id), whose domain4 is MESSAGE_DOMAIN_VALID_SNAPPY, or MESSAGE_DOMAIN_INVALID_SNAPPY over the raw data of a payload that fails snappy decompression, exported as its 20 bytes in lowercase hex"
+                        .to_owned(),
+                    " compressed payload bytes on receipt and publish;",
+                    "the call",
+                    "at least the beacon gossipsub seen_ttl (two epochs on the mainnet preset), with a loss horizon after an early eviction during which no first receipt is emitted; a message delivered again after that window, which gossipsub then delivers as new, gets a new first receipt",
+                )
+            };
             format!(
-                "ethlambda-eth.telemetry/0.6; registry 0.12.0; PQ aggregates travel over Waggle (EIP-8529 WOOF, /waggle/1.0) and not on gossipsub, with {dissemination}; an aggregate is named by its decoded AggregateID (slot, aggregator_index and the header's root); reconstruction_ready is the retention of the last of the validated header and all 64 validated chunks, received the reassembled aggregate; its sizes carry the reconstructed proof's bytes alone, Waggle having no whole gossipsub object; a tracker that ends without a complete delivery is a pq.aggregate_receive_incomplete, a publication stays open until a peer's send queue first takes something of its aggregate; a complete aggregate whose vote block is not imported ends its attempt as deferred/missing_state and is checked again, up to five times 500 ms apart, each check a new attempt; this node's own aggregate is published once and never received back; decoded original vote/bitlist/proof sizes; actual ordered committee length at validation; traffic nominal UTC boundaries anchored to fixed observer-start paired reading; duty cutoff (deadline_unix_ns): a committee seat's broadcast time, at which the node stops proving the seat and discards a proof finished later; a committee duty is closed once over all the vote groups its committee collected: each aggregate proved on time is registered before the Beacon API can hand it out, the first accepted broadcast closes the duty as published (with that group's signer counts), and once the seat is done and every registered aggregate settled (withheld as already covered, refused when handed back, failed before or at publish), it closes as failed, missed_deadline or suppressed, in that order of precedence, with signer counts only when the committee had one group; a lost bookkeeping step (a registration refused or evicted, or any registry step the lock refused while the duty was open, which may have been its publication) leaves the duty unfinished but for a later accepted publication, rather than closing it on a guess; a PQ block production request whose randao_reveal verified and that then fails closes the slot's proposal duty as failed/other (ethlambda's validator client asks a node once per slot; a later request for that slot finds the duty closed); a publication that fails before publish is invoked (no fork digest, closed swarm channel) closes the proposal duty or settles the aggregate as failed but emits no pq.aggregate_publication (a publication record needs the topic service's mailbox: its handoff is read at the Beacon API, and a failure between the two is reported through the duty alone), while a signed block the Beacon API refuses on POST leaves the proposal duty unfinished; the Beacon API is not told which seat asks for an aggregate, so an answer withholding one as already covered settles it only while no request was handed it, a refused one settles only its own aggregator's duty, and a seat publishing another seat's aggregate closes its duty as published without signer counts; first receipts are kept for 64 slots, far past the three slots the dissemination service tracks an aggregate for, with a loss horizon after an early eviction during which no first receipt is emitted; pq.operation_admitted is emitted when the backend call starts (a block merge's queued is read earlier, when its inputs were fixed, before its permit wait and blocking-pool dispatch), so a request abandoned before its call leaves no admission record; with telemetry on, every proving call serializes its proof for the output byte count, reused as the result's bytes except for the intermediate levels of a merge of more children than one call takes"
+                "ethlambda-eth.telemetry/0.6; registry 0.12.0; {transport}; decoded original vote/bitlist/proof sizes; actual ordered committee length at validation;{sizes} traffic nominal UTC boundaries anchored to fixed observer-start paired reading; duty cutoff (deadline_unix_ns): a committee seat's broadcast time, at which the node stops proving the seat and discards a proof finished later; a committee duty is closed once over all the vote groups its committee collected: each aggregate proved on time is registered before the Beacon API can hand it out, the first accepted broadcast closes the duty as published (with that group's signer counts), and once the seat is done and every registered aggregate settled (withheld as already covered, refused when handed back, failed before or at publish), it closes as failed, missed_deadline or suppressed, in that order of precedence, with signer counts only when the committee had one group; a lost bookkeeping step (a registration refused or evicted, or any registry step the lock refused while the duty was open, which may have been its publication) leaves the duty unfinished but for a later accepted publication, rather than closing it on a guess; a PQ block production request whose randao_reveal verified and that then fails closes the slot's proposal duty as failed/other (ethlambda's validator client asks a node once per slot; a later request for that slot finds the duty closed); a publication that fails before publish is invoked (no fork digest, closed swarm channel) closes the proposal duty or settles the aggregate as failed but emits no pq.aggregate_publication (a publication record needs {publication_needs}: its handoff is read at the Beacon API, and a failure between the two is reported through the duty alone), while a signed block the Beacon API refuses on POST leaves the proposal duty unfinished; the Beacon API is not told which seat asks for an aggregate, so an answer withholding one as already covered settles it only while no request was handed it, a refused one settles only its own aggregator's duty, and a seat publishing another seat's aggregate closes its duty as published without signer counts; first receipts are kept for 64 slots, {receipts}; pq.operation_admitted is emitted when the backend call starts (a block merge's queued is read earlier, when its inputs were fixed, before its permit wait and blocking-pool dispatch), so a request abandoned before its call leaves no admission record; with telemetry on, every proving call serializes its proof for the output byte count, reused as the result's bytes except for the intermediate levels of a merge of more children than one call takes"
             )
         } else {
             "ethlambda-eth.telemetry/0.6; registry 0.12.0; the validator client emits no duty, gossip or proving events: the beacon node it submits to schedules every PQ duty, as the one process that sees the libp2p publication, and closes those whose end it observes; outcomes only the validator client observes are not reported (a proposal it abandons at its cutoff, the slot's attestation-due time, before handing the signed block over, or a signed block or aggregate it never hands back), so those duties stay unfinished at the beacon node"
                 .to_owned()
         },
         "hooks": {
-            "validation_start": if bn {
+            "validation_start": if over_waggle {
                 "ethlambda_p2p::beacon::waggle::spawn_completion_check, on the blocking validation thread, before ethlambda_state_transition::beacon::gossip::pq::aggregate_completion_checks (the proof chunks root, the vote state lookup, ancestry and payload status, and proof verification); the header's checks (committee derivation, aggregator selection and signature), which ran when the header arrived with a first chunk, and the reassembly and seen-cache check on the p2p actor are outside the interval"
+            } else if bn {
+                "ethlambda_p2p::beacon::pq::PqValidated::stateful_checks, on the blocking validation thread, before ethlambda_state_transition::beacon::gossip::pq::aggregate_stateful_checks (the vote state lookup, committee derivation, aggregator signature and proof verification); the cheap checks before it, inline on the p2p actor, are outside the interval"
             } else {
                 "not_exposed"
             },
             "validation_batching": if bn { "individual" } else { "not_applicable" },
-            "validation_batch": if bn {
+            "validation_batch": if over_waggle {
                 "Not applicable: ethlambda validates each PQ aggregate individually in ethlambda_p2p::beacon::waggle and HTTP submission."
+            } else if bn {
+                "Not applicable: ethlambda validates each PQ aggregate individually in ethlambda_p2p::beacon::pq and HTTP submission."
             } else {
                 "Not applicable: validator client submits duties to the beacon node over HTTP."
             },
-            "validation_finish": if bn {
+            "validation_finish": if over_waggle {
                 "ethlambda_p2p::beacon::waggle::spawn_completion_check, when aggregate_completion_checks returns its verdict"
+            } else if bn {
+                "ethlambda_p2p::beacon::pq::PqValidated::stateful_checks, when aggregate_stateful_checks returns its verdict"
             } else {
                 "not_exposed"
             },
-            "usable": if bn {
+            "usable": if over_waggle {
                 "ethlambda_p2p::beacon::waggle, Handler<WaggleAggregateChecked>, right after ethlambda_storage::pools::PqAggregatePool::insert_outcome kept the aggregate for block production"
+            } else if bn {
+                "ethlambda_p2p::beacon::pq::PqValidated::forward, right after ethlambda_storage::pools::PqAggregatePool::insert_outcome kept the aggregate for block production"
             } else {
                 "not_exposed"
             },
@@ -897,13 +929,17 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
             } else {
                 "not_exposed: the validator client runs no prover"
             },
-            "caller_scope": if bn {
+            "caller_scope": if over_waggle {
                 "Tokio spawn_blocking prover submission; aggregate traffic RX/TX is declared unavailable: an aggregate travels as Waggle pieces and metadata, which whole-copy payload counters do not describe."
+            } else if bn {
+                "Tokio spawn_blocking prover submission; aggregate traffic RX/TX copy hooks are internal to rust-libp2p gossipsub::Behaviour and declared unavailable."
             } else {
                 "not_exposed; validator client has no gossip or STARK prover stack"
             },
-            "proof_verify_scope": if bn {
+            "proof_verify_scope": if over_waggle {
                 "Wall time of the synchronous verify_aggregates call in ethlambda_state_transition::beacon::gossip::pq::aggregate_completion_checks (leanVM proof decode and verification against the attestation statements); excludes the statement derivation before it"
+            } else if bn {
+                "Wall time of the synchronous verify_aggregates call in ethlambda_state_transition::beacon::gossip::pq::aggregate_stateful_checks (leanVM proof decode and verification against the attestation statements); excludes the statement derivation before it"
             } else {
                 "not_exposed"
             },
@@ -1130,6 +1166,22 @@ mod tests {
         );
         assert_eq!(gossipsub["publish"]["acceptance"], "peer_queue");
         assert!(gossiping["aggregate_transports"].get("waggle").is_none());
+
+        // What it says of its hooks is of the transport it declares: a
+        // gossiping node names nothing of Waggle's, and the reverse.
+        let said = |context: &Value| {
+            let revision = context["instrumentation_revision"].as_str().unwrap();
+            format!("{revision} {}", context["hooks"]).to_lowercase()
+        };
+        assert!(!said(&gossiping).contains("waggle"), "{}", said(&gossiping));
+        assert!(said(&gossiping).contains("gossipsub identity rule"));
+        assert!(said(&gossiping).contains("pqvalidated::stateful_checks"));
+        for over_waggle in [&bn, &pull] {
+            assert!(said(over_waggle).contains("travel over waggle"));
+            assert!(said(over_waggle).contains("waggle::spawn_completion_check"));
+            assert!(!said(over_waggle).contains("pqvalidated"));
+            assert!(!said(over_waggle).contains("gossipsub identity rule"));
+        }
 
         let vc = announced_context("vc", None);
         assert_eq!(vc["aggregate_transports"], json!({}));
