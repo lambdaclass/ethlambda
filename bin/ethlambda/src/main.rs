@@ -845,7 +845,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     .map_err(|e| eyre::eyre!(e))?;
                     info!(
                         families = families.as_str(),
-                        "Exporting eth.telemetry/0.5 measurement events over OTLP Logs"
+                        "Exporting eth.telemetry/0.6 measurement events over OTLP Logs"
                     );
                 }
             }
