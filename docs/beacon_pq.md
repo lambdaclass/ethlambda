@@ -518,12 +518,15 @@ asks for again.
 ## Running a devnet
 
 ethpandaops/ethereum-package's `pq` branch runs PQ-at-genesis devnets with
-ethlambda as beacon node, validator client or both. This branch targets
-pq-devnet-1 (`notes.ethereum.org/@ethpandaops/pq-devnet-1`): consensus-specs
-`pq` at `4c296784` and leanVM bindings v0.19.0, which every client must run,
-since proofs from another revision do not verify. The example below names
-pq-devnet-0's images for the other clients; swap in their pq-devnet-1 images
-once published (the notes list them as TBD). Build the image from the
+ethlambda as beacon node, validator client or both. This branch follows
+consensus-specs `pq` at `4c296784`, pq-devnet-1's spec
+(`notes.ethereum.org/@ethpandaops/pq-devnet-1`), and runs leanVM bindings
+v0.19.2, the release pq-devnet-2 names. The other clients need not run that
+release, only one with the same leanVM `PROTOCOL_VERSION`: v0.19.0,
+pq-devnet-1's, makes and verifies the same proofs (see [Proofs](#proofs)).
+The example below names pq-devnet-0's images for the other clients; swap in
+their pq-devnet-1 images once published (the notes list them as TBD). Build
+the image from the
 repository root (`docker build -t ethlambda:pq-local .`: the node proves in
 process, so there is no sidecar to ship), then `kurtosis run
 --enclave pq <ethereum-package at pq> --args-file params.yaml` with, for
