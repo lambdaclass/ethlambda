@@ -11,6 +11,7 @@ use crate::active_balance_cache::ActiveBalanceCache;
 use crate::api::{StorageBackend, StorageReadView, StorageReadViewExt, StorageWriteBatch, Table};
 use crate::committee_cache::CommitteeCache;
 use crate::error::Error;
+use crate::execution_optimistic::VerdictSource;
 use crate::liveness::ObservedLiveness;
 use crate::pools::{AttestationPool, OperationPool};
 use crate::proto_array::{ProtoArray, ProtoArrayError, RebuildReason, WeightRules};
@@ -1117,6 +1118,10 @@ pub(crate) struct BeaconScratch {
     /// `prune_beacon_el_block_hashes`; a restart forgets it, which can only
     /// turn a late `payload_present` into `false` for the one slot in flight.
     pub(crate) envelope_seen_ms: HashMap<H256, (u64, u64)>,
+    /// The finalized root and where its `execution_optimistic` flag is read
+    /// from, remembered so finality's sweep does not walk for it on every
+    /// tick. See `Store::finalized_verdict_source`.
+    pub(crate) finalized_verdict_source: Option<(H256, VerdictSource)>,
 }
 
 /// Encode a LiveChain key (slot, root) to bytes.
@@ -3425,6 +3430,16 @@ impl Store {
         Some((slot, root))
     }
 
+    /// `root`'s block slot on a beacon store, or `None` when no such block is
+    /// on record or it cannot be read. [`beacon_block_slot`] for a caller that
+    /// must not panic on a failed read.
+    pub(crate) fn try_beacon_block_slot(&self, root: &H256) -> Option<u64> {
+        let view = self.backend.begin_read().ok()?;
+        try_block_slot_in(view.as_ref(), Chain::Beacon, root)
+            .ok()
+            .flatten()
+    }
+
     /// `root`'s slot and parent root, without decoding its body.
     ///
     /// The two chains keep different shapes in `Table::BlockHeaders`: a lean
@@ -5326,13 +5341,27 @@ impl Store {
     }
 
     /// Drops payload verdicts strictly below `finalized_slot`, which no
-    /// attestation rule can ask about any more.
-    pub fn prune_beacon_block_payload_statuses(&mut self, finalized_slot: u64) {
+    /// attestation rule can ask about any more, always keeping two: `keep`'s
+    /// own and the one of the payload `keep` builds on.
+    ///
+    /// `keep` is the finalized checkpoint's root. Its own verdict is exempted
+    /// for the reason [`Store::prune_beacon_el_block_hashes`] gives: a skipped
+    /// epoch boundary leaves the block below the slot bound, and a child that
+    /// builds on its payload reads this verdict for its `execution_optimistic`
+    /// flag. The payload `keep` builds on is always below the bound, and its
+    /// verdict is what `keep`'s own flag, and so every finalized block's, is
+    /// read from ([`Store::beacon_finalized_payload_base`]). Dropping either
+    /// reports a validated block as optimistic.
+    pub fn prune_beacon_block_payload_statuses(&mut self, finalized_slot: u64, keep: H256) {
+        // Worked out before the lock: the walk reads the scratch itself.
+        let base = self.gloas_payload_base(keep);
         self.beacon
             .lock()
             .unwrap()
             .block_payload_statuses
-            .retain(|_root, (slot, _status)| *slot >= finalized_slot);
+            .retain(|root, (slot, _status)| {
+                *slot >= finalized_slot || *root == keep || Some(*root) == base
+            });
     }
 
     /// Records an execution client's answer for a payload. The fixture format
@@ -10967,12 +10996,21 @@ mod tests {
             PayloadStatusEnum::Valid
         );
 
-        store.prune_beacon_block_payload_statuses(5);
+        // The finalized root is exempt from the slot bound, as in the other
+        // prunes at this horizon.
+        let finalized = H256::repeat_byte(3);
+        store.insert_beacon_block_payload_status(finalized, 3, PayloadStatusEnum::Valid);
+
+        store.prune_beacon_block_payload_statuses(5, finalized);
 
         assert!(store.beacon_block_payload_status(below).is_not_validated());
         assert_eq!(
             store.beacon_block_payload_status(at),
             PayloadStatusEnum::Invalid
+        );
+        assert_eq!(
+            store.beacon_block_payload_status(finalized),
+            PayloadStatusEnum::Valid
         );
     }
 
