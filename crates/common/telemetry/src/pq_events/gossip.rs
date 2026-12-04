@@ -1,5 +1,5 @@
 //! Bounded non-blocking correlation for PQ aggregate gossip receipt, validation,
-//! proposal-pool insertion, and publication (`eth.telemetry/0.5`).
+//! proposal-pool insertion, and publication (`eth.telemetry/0.6`).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -112,6 +112,17 @@ impl AggregateMetadata {
             data["vote"]["committee"] = committee.clone();
         }
     }
+}
+
+/// The typed reference of an aggregate gossipsub carried
+/// (`{topic, transport: "gossipsub", gossip_message_id}`): its full
+/// fork-qualified topic and the stack's own message ID, as `0x` hex.
+pub fn message(topic: &str, gossip_message_id: &str) -> Value {
+    json!({
+        "topic": topic,
+        "transport": "gossipsub",
+        "gossip_message_id": gossip_message_id,
+    })
 }
 
 #[derive(Clone)]
@@ -304,7 +315,7 @@ pub fn received(
             &received_pt,
             Mode::Production,
             json!({
-                "message": { "topic": topic, "gossip_id": gossip_id },
+                "message": message(topic, gossip_id),
                 "attempt": attempt,
                 "received": received_pt,
             }),
@@ -650,7 +661,7 @@ fn complete_if(
     };
 
     let mut data = json!({
-        "message": { "topic": receipt.topic, "gossip_id": gossip_id },
+        "message": message(&receipt.topic, gossip_id),
         "attempt": attempt.reference,
         "receipt_attempt": receipt
             .first
@@ -843,10 +854,17 @@ impl Drop for RetryGuard {
 }
 
 /// Emit `pq.aggregate_publication` after gossipsub publish returns.
+///
+/// `handoff` is where the application gave the complete aggregate to the
+/// networking side, when the caller read it. `origin_dispatch`, the first
+/// peer send queue to take the message, is never timed: gossipsub fills its
+/// peers' queues inside the call. An accepted result says one took it
+/// (`not_exposed`); every other result says none did (`not_reached`).
 #[allow(clippy::too_many_arguments)]
 pub fn published(
     topic: &str,
     gossip_id: Option<&str>,
+    handoff: Option<&Point>,
     invoked: &Point,
     returned: &Point,
     outcome: &str,
@@ -877,13 +895,19 @@ pub fn published(
         }
     };
     let message = gossip_id.map_or_else(
-        || json!({ "topic": topic, "missing": "not_created" }),
-        |id| json!({ "topic": topic, "gossip_id": id }),
+        || json!({ "topic": topic, "transport": "gossipsub", "missing": "not_created" }),
+        |id| message(topic, id),
     );
+    let origin_dispatch = if outcome == "accepted" {
+        "not_exposed"
+    } else {
+        "not_reached"
+    };
     let mut data = json!({
         "message": message,
         "publication": publication,
         "invoked": invoked,
+        "origin_dispatch": { "missing": origin_dispatch },
         "result": {
             "stage": "network",
             "outcome": outcome,
@@ -895,6 +919,9 @@ pub fn published(
             "cause": "resolved",
         },
     });
+    if let Some(handoff) = handoff {
+        data["handoff"] = json!(handoff);
+    }
     if let (Some(target), Some(extra_obj)) = (data.as_object_mut(), extra.as_object()) {
         target.extend(extra_obj.iter().map(|(k, v)| (k.clone(), v.clone())));
     }

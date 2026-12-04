@@ -76,7 +76,7 @@ changes.
 | Block production | `pq_block_production`, `rpc::beacon::pq_proposal` | self-build; attestations packed from validated aggregates, their proofs merged under a deadline; blobs, their columns gossiped with the envelope. Every block it built on the devnet was canonical on Lighthouse |
 | VRF tree | `ethlambda_crypto::vrf` | the specification's Keccak-256 tree over all `2^31` leaves, each `keccak256(vrf_seed \|\| le64(slot))`; known answers from ethereum-package's published state. Restorable from a compact state (root and leaf 0's branch), which the package publishes for its genesis validators and `ethlambda pq-keys` writes |
 | Validator client | `ethlambda_validator::pq` and the duty services | ERC-8517 account seeds (`m/5326/3600/<chain_id>/<role>/<account>`) loaded from ERC-8519 v5 `"leanxmss"` keystores, `--pq-mnemonic`, or `--pq-seeds-file`; attestations, aggregates, PTC votes, proposals and envelopes, each at its leaf; aggregators staggered by seat; run on devnets next to other clients' (see [Running a devnet](#running-a-devnet)) |
-| Measurement telemetry | `ethlambda_telemetry::pq_events` | opt-in `--telemetry-events` (`eth.telemetry/0.5` / registry `0.10.0` OTLP Logs over `grpc` and `http/protobuf` plus `pq_measurement_*` Prometheus exporter-health counters): `pq` on `beacon` and `validator`, `cl` (blocks and payload envelopes) on `beacon` |
+| Measurement telemetry | `ethlambda_telemetry::pq_events` | opt-in `--telemetry-events` (`eth.telemetry/0.6` / registry `0.12.0` OTLP Logs over `grpc` and `http/protobuf` plus `pq_measurement_*` Prometheus exporter-health counters): `pq` on `beacon` and `validator`, `cl` (blocks and payload envelopes) on `beacon` |
 | Aggregation | `rpc::beacon::pq_aggregation`, `pools::{PqSignaturePool, PqAggregatePool}` | the node collects its aggregators' committees' signatures and proves ahead with leanVM, seat by seat |
 | Beacon API | `rpc::beacon::{pool, pq_proposal, ptc, proposal}` | PQ attestations, aggregates (in and out), payload attestations, blocks, envelopes and `POST /eth/v1/validator/pq_blocks/{slot}`; the other endpoints refuse PQ's signed containers |
 
@@ -621,7 +621,7 @@ What the package does for ethlambda on a PQ network:
   (`vrf_state_url`), and the leanXMSS tree caches (`xmss_cache_url`); every root
   hashes a whole tree, minutes a validator, and the run is resumable.
 - Both `ethlambda beacon` and `ethlambda validator` accept
-  `--telemetry-events=pq` to export `eth.telemetry/0.5` structured PQ
+  `--telemetry-events=pq` to export `eth.telemetry/0.6` structured PQ
   measurement events (`pq.context`, `pq.aggregate_received`,
   `pq.aggregate_processed`, `pq.aggregate_publication`, `pq.operation_admitted`,
   `pq.operation_completed`, `pq.duty_scheduled`, `pq.duty_completed`,
@@ -630,11 +630,21 @@ What the package does for ethlambda on a PQ network:
   `OTEL_RESOURCE_ATTRIBUTES` with `eth.node.id`, `OTEL_SERVICE_NAME`), alongside
   the `pq_measurement_*` Prometheus exporter-health counters.
   The contract is [ethDreamer/pq-measurement-spec](https://github.com/ethDreamer/pq-measurement-spec)
-  at wire 0.5 (registry 0.10.0): a duty's schedule names its nominal
+  at wire 0.6 (registry 0.12.0): a duty's schedule names its nominal
   publication target (`scheduled_publish_unix_ns`), a completion carries no
   `late` flag, a duty abandoned at its cutoff (`missed_deadline`) carries
   that cutoff as `deadline_unix_ns`, and aggregate processing and publication
-  use the 0.5 `admission`, `decision_stage`, `result` and `closed` shapes. The
+  use the `admission`, `decision_stage`, `result` and `closed` shapes. An
+  aggregate is named by its transport (`{topic, transport: "gossipsub",
+  gossip_message_id}`), and `pq.context` declares that transport under
+  `aggregate_transports`: its identity rule (gossipsub's own message ID,
+  `GOSSIPSUB_IDENTITY_RULE`), its receipt and publication hooks, and what a
+  successful publish establishes (`acceptance = peer_queue`: `publish`
+  returns `Ok` only once a recipient's send queue took the message). A
+  publication carries its `handoff`, read where the Beacon API gives the
+  aggregate to the network actor, and `origin_dispatch`, which gossipsub
+  never times: `not_exposed` on an accepted result, `not_reached` on any
+  other. The
   beacon node's cutoff for a committee seat is the seat's broadcast time, where
   it stops proving and discards a proof finished later; the validator client's
   for a proposal is the slot's attestation time, where a block not yet handed
@@ -679,7 +689,7 @@ What the package does for ethlambda on a PQ network:
   hook and its boundaries.
 - The exporter is ethlambda's own (`prost` + `hyper`/`hyper-rustls` for gRPC
   over HTTP/2, `reqwest` for `http/protobuf`; no OpenTelemetry SDK), scope
-  `ethlambda.eth.telemetry` version `0.10.0`. It reads every structured
+  `ethlambda.eth.telemetry` version `0.12.0`. It reads every structured
   `partial_success`, never retries one, retries a retryable failure twice,
   and drains within the shutdown deadline, which also cuts off an export in
   flight, counting what it cuts off. Each family announces its own context

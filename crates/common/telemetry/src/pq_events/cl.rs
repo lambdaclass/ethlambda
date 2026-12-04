@@ -1377,7 +1377,7 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
             "slot_duration_ns": params.slot_duration.as_nanos().to_string(),
         },
         "client_revision": if params.client_commit.is_empty() { "unavailable" } else { params.client_commit },
-        "instrumentation_revision": "ethlambda-eth.telemetry/0.5; registry 0.10.0; cl family: gossip receipt, processing and native stages for blocks and envelopes, Beacon API publication",
+        "instrumentation_revision": "ethlambda-eth.telemetry/0.6; registry 0.12.0; cl family: gossip receipt, processing and native stages for blocks and envelopes, Beacon API publication",
         "protocol": "gossipsub",
         "protocol_variant": "control",
         "gossip_id_rule": "consensus-specs altair message-id: sha256(MESSAGE_DOMAIN_VALID_SNAPPY || uint64_le(len(topic)) || topic || snappy_decompressed_data)[:20], invalid-snappy domain on a failed decompression",
