@@ -728,12 +728,14 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
         "hooks": {
             "receipt": {
                 "code_location": if bn {
-                    "ethlambda_p2p::gossipsub::handler before application validation"
+                    "ethlambda_p2p::gossipsub::handle_gossip_message, at the first application delivery from the swarm adapter, before snappy decompression, SSZ decode and validation"
                 } else {
                     "not_exposed: validator client has no gossip stack"
                 },
+                // Decompressed after the stamp; rust-libp2p gossipsub drops
+                // duplicate message IDs before delivering, so before it.
                 "decompression": "after",
-                "deduplication": "after",
+                "deduplication": "before",
             },
             "validation_start": if bn {
                 "ethlambda_p2p::beacon::pq::triage_pq_aggregate"

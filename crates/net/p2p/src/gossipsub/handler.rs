@@ -104,26 +104,31 @@ pub async fn handle_gossip_message(
     });
 
     let compressed_len = message.data.len();
+    // The `pq` family's receipt of a PQ aggregate, at the same point: before
+    // decompression. Its SSZ size is filled in once decompressed.
+    let pq_aggregate_id = (kind == beacon_topics::BEACON_AGGREGATE_AND_PROOF
+        && ethlambda_telemetry::pq_events::is_enabled()
+        && server.wire.beacon().and_then(|wire| {
+            beacon_topics::topic_digest(message.topic.as_str())
+                .and_then(|d| wire.schedule.fork_for_digest(d))
+        }) == Some(ForkName::Pq))
+    .then(|| beacon_id.as_ref())
+    .flatten()
+    .map(|id| format!("0x{}", hex::encode(&id.message_id.0)));
+    if let Some(ref gid) = pq_aggregate_id {
+        ethlambda_telemetry::pq_events::gossip::received(
+            message.topic.as_str(),
+            gid,
+            None,
+            Some(compressed_len),
+        );
+    }
     let Some(payload) = decompress(&message.data, kind) else {
         if cl_tracked && let Some(ref id) = beacon_id {
             cl::decoded(&id.message_id.0, None);
         }
-        if kind == beacon_topics::BEACON_AGGREGATE_AND_PROOF
-            && ethlambda_telemetry::pq_events::is_enabled()
-            && let Some(ref b_id) = beacon_id
-            && server.wire.beacon().and_then(|wire| {
-                beacon_topics::topic_digest(message.topic.as_str())
-                    .and_then(|d| wire.schedule.fork_for_digest(d))
-            }) == Some(ForkName::Pq)
-        {
-            let gid = format!("0x{}", hex::encode(&b_id.message_id.0));
-            ethlambda_telemetry::pq_events::gossip::received(
-                message.topic.as_str(),
-                &gid,
-                None,
-                Some(compressed_len),
-            );
-            ethlambda_telemetry::pq_events::gossip::decode_failed(&gid);
+        if let Some(ref gid) = pq_aggregate_id {
+            ethlambda_telemetry::pq_events::gossip::decode_failed(gid);
         }
         if let Some(id) = beacon_id {
             verdict::report(server, id, Outcome::Reject(RejectReason::Decompress));
