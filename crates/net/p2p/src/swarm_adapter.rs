@@ -672,7 +672,7 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                                 &pub_ref,
                                 &requested,
                                 &returned,
-                                accepted,
+                                duty_publish_result(&res, accepted),
                             );
                         }
                     }
@@ -681,7 +681,7 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                             slot,
                             &requested,
                             &returned,
-                            res.is_ok(),
+                            duty_publish_result(&res, res.is_ok()),
                         );
                     }
                 }
@@ -838,6 +838,19 @@ fn cl_publish_result(
         ) => (PublishResult::Failed("encode_error"), None),
         #[allow(unreachable_patterns)]
         Err(_) => (PublishResult::Failed("other"), None),
+    }
+}
+
+/// A `publish` result as the duty it closes reads it.
+fn duty_publish_result(
+    res: &Result<libp2p::gossipsub::MessageId, libp2p::gossipsub::PublishError>,
+    accepted: bool,
+) -> ethlambda_telemetry::pq_events::duty::Published {
+    use ethlambda_telemetry::pq_events::duty::Published;
+    match res {
+        _ if accepted => Published::Accepted,
+        Err(libp2p::gossipsub::PublishError::Duplicate) => Published::Duplicate,
+        _ => Published::Failed,
     }
 }
 

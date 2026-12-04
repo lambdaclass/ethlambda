@@ -309,15 +309,52 @@ pub fn publication_metadata(slot: u64, aggregator_index: Option<u64>, proof: &[u
     data
 }
 
+/// What the networking API answered a duty's publication with: each is
+/// definitive, so each closes the duty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Published {
+    Accepted,
+    /// Refused as a duplicate of a message already published.
+    Duplicate,
+    Failed,
+}
+
+/// Close `duty` on its publication's result.
+fn close_published(
+    duty: &mut Duty,
+    publication: Option<&Reference>,
+    requested: &Point,
+    returned: &Point,
+    result: Published,
+) {
+    let committee = duty.schedule["kind"] == "committee";
+    match result {
+        Published::Accepted => {
+            if let Some(publication) = publication {
+                duty.details["publication"] = json!(publication);
+            }
+            duty.details["published_at"] = json!(requested);
+            close(duty, returned, "published", "none", None);
+        }
+        // A committee broadcast someone already made is suppressed; a
+        // proposal cannot be.
+        Published::Duplicate if committee => {
+            close(duty, returned, "suppressed", "duplicate_suppressed", None)
+        }
+        Published::Duplicate => close(duty, returned, "failed", "duplicate_suppressed", None),
+        Published::Failed => close(duty, returned, "failed", "other", None),
+    }
+}
+
 pub fn published(
     slot: u64,
     aggregator_index: Option<u64>,
     publication: &Reference,
     requested: &Point,
     returned: &Point,
-    accepted: bool,
+    result: Published,
 ) {
-    if global().is_none() || !accepted {
+    if global().is_none() {
         return;
     }
     if let Some(mut registry) = lock()
@@ -331,22 +368,19 @@ pub fn published(
                 }
         })
     {
-        duty.details["publication"] = json!(publication);
-        duty.details["published_at"] = json!(requested);
-        close(duty, returned, "published", "none", None);
+        close_published(duty, Some(publication), requested, returned, result);
     }
 }
 
-pub fn proposal_published(slot: u64, requested: &Point, returned: &Point, accepted: bool) {
-    if global().is_none() || !accepted {
+pub fn proposal_published(slot: u64, requested: &Point, returned: &Point, result: Published) {
+    if global().is_none() {
         return;
     }
     if let Some(mut registry) = lock()
         && let Some(duty) = registry.duties.get_mut(&proposal_key(slot))
         && !duty.terminal
     {
-        duty.details["published_at"] = json!(requested);
-        close(duty, returned, "published", "none", None);
+        close_published(duty, None, requested, returned, result);
     }
 }
 

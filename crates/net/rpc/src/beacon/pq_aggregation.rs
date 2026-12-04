@@ -184,22 +184,12 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
             return;
         }
         let mut duty_by_committee = std::collections::HashMap::new();
-        let closed_pt = ethlambda_telemetry::pq_events::point();
         if ethlambda_telemetry::pq_events::is_enabled() {
             for &(committee, validator) in &seated {
                 if let Some(dref) = schedule_committee_duty(
                     &cfg, &state, &store, slot, committee, position, validator,
                 ) {
                     duty_by_committee.insert(committee, dref);
-                }
-                if let Some(ref pt) = closed_pt {
-                    let key = ethlambda_telemetry::pq_events::duty::committee_key(
-                        slot, committee, position,
-                    );
-                    ethlambda_telemetry::pq_events::duty::details(
-                        &key,
-                        serde_json::json!({ "collection_closed": pt }),
-                    );
                 }
             }
         }
@@ -208,6 +198,18 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
         let all_groups = store
             .pq_signature_pool()
             .collected(slot, &committee_indices);
+        // Collection closes at this snapshot: a vote arriving later is not in
+        // what the seat proves.
+        if let Some(closed) = ethlambda_telemetry::pq_events::point() {
+            for &(committee, _) in &seated {
+                let key =
+                    ethlambda_telemetry::pq_events::duty::committee_key(slot, committee, position);
+                ethlambda_telemetry::pq_events::duty::details(
+                    &key,
+                    serde_json::json!({ "collection_closed": closed }),
+                );
+            }
+        }
         if ethlambda_telemetry::pq_events::is_enabled() {
             let seen_committees: std::collections::HashSet<u64> =
                 all_groups.iter().map(|g| g.committee_index).collect();
