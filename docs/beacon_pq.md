@@ -625,11 +625,13 @@ What the package does for ethlambda on a PQ network:
   one process that sees the libp2p publication, owns every duty, and the
   validator client emits no duty events. The beacon node closes what it can
   see end: a committee duty once over all the vote groups its committee
-  collected (published at the first accepted broadcast; else failed if any
-  proved aggregate failed, suppressed if each was withheld as already
-  covered), and a proposal duty as failed when its production request fails.
-  PQ first receipts are kept for 64 slots, and after an early eviction no
-  first receipt is emitted until that window ends.
+  collected (each proved aggregate is registered before the API can hand it
+  out; published at the first accepted broadcast; once the seat is done and
+  every aggregate settled, failed, missed_deadline or suppressed, in that
+  order), and a proposal duty as failed when its proposer's production
+  request fails. A lost bookkeeping step leaves a duty unfinished. PQ first
+  receipts are kept for 64 slots (at least gossipsub's `seen_ttl`), and after
+  an early eviction no first receipt is emitted until that window ends.
 - `ethlambda beacon` also accepts `cl` (`--telemetry-events=cl` or `pq,cl`):
   the spec's consensus-object family, for signed beacon blocks and payload
   envelopes under a gloas or PQ digest. `eth.cl.object_received` is a gossip
