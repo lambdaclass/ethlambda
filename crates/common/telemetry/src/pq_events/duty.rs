@@ -24,13 +24,49 @@ struct Duty {
     details: Value,
     validator: Option<u64>,
     sequence: Reference,
-    /// A committee duty's proved aggregates not yet broadcast, suppressed or
-    /// failed: one per vote its committee collected and this seat proved.
+    /// A committee duty's proved aggregates registered and not yet
+    /// broadcast, suppressed or failed.
     awaiting: u32,
-    /// How the aggregates settled so far ended without a publication,
-    /// `failed` outranking `suppressed`: the duty's outcome once the last
-    /// one settles.
-    unpublished: Option<(&'static str, &'static str)>,
+    /// Proved aggregates registered with [`await_broadcast`].
+    registered: u32,
+    /// The seat finished: every vote group's fate is known ([`seal`]).
+    /// Until then no outcome but a publication closes the duty.
+    sealed: bool,
+    /// A step of the duty's bookkeeping was lost (a registration refused or
+    /// evicted): only a publication can close it, never a guess.
+    incomplete: bool,
+    /// The worst way the duty's vote groups ended without a publication so
+    /// far: its outcome once nothing is left to settle.
+    unpublished: Option<Unpublished>,
+}
+
+/// How a committee duty's vote groups ended without a publication: ranked
+/// failed, then missed deadline, then suppressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Unpublished {
+    outcome: &'static str,
+    reason: &'static str,
+    /// The cutoff, for `missed_deadline`.
+    deadline_unix_ns: Option<u64>,
+}
+
+impl Unpublished {
+    fn rank(self) -> u8 {
+        match self.outcome {
+            "failed" => 3,
+            "missed_deadline" => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// A proved aggregate awaiting broadcast: its duty, and the signer counts of
+/// its own vote group.
+#[derive(Clone)]
+struct Broadcast {
+    key: String,
+    available: usize,
+    selected: usize,
 }
 
 #[derive(Default)]
@@ -39,9 +75,8 @@ struct Registry {
     results: BTreeMap<[u8; 32], Reference>,
     messages: BTreeMap<[u8; 32], Value>,
     sequence_attempts: BTreeMap<(String, String), u64>,
-    /// The committee duty each proved aggregate awaiting broadcast belongs
-    /// to, by its proof's fingerprint.
-    broadcasts: BTreeMap<[u8; 32], String>,
+    /// Each proved aggregate awaiting broadcast, by its proof's fingerprint.
+    broadcasts: BTreeMap<[u8; 32], Broadcast>,
 }
 
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
@@ -116,6 +151,9 @@ pub fn schedule(key: String, schedule: Value, validator: Option<u64>) -> Option<
             validator,
             sequence: recorder.reference(),
             awaiting: 0,
+            registered: 0,
+            sealed: false,
+            incomplete: false,
             unpublished: None,
         },
     );
@@ -193,23 +231,112 @@ fn finish(key: &str, outcome: &str, reason: &str, deadline_unix_ns: Option<u64>)
     }
 }
 
-/// A committee duty's seat proved `proof` on time: the duty stays open until
-/// that aggregate is broadcast, suppressed or fails, with any others it
-/// proved for the committee's other votes.
-pub fn await_broadcast(key: &str, proof: &[u8]) {
+/// A committee duty's seat proved `proof` on time, for a vote group of
+/// `available` signers of which it selected `selected`. Called before the
+/// proof is handed to anyone who could broadcast it: the duty then stays
+/// open until this aggregate is broadcast, suppressed or fails, and until
+/// the seat is [`seal`]ed.
+pub fn await_broadcast(key: &str, proof: &[u8], available: usize, selected: usize) {
     let Some(recorder) = global() else { return };
     let digest = fingerprint(proof);
-    if let Some(mut registry) = lock()
-        && let Some(duty) = registry.duties.get_mut(key)
-        && !duty.terminal
-    {
-        duty.awaiting = duty.awaiting.saturating_add(1);
-        if registry.broadcasts.len() >= LIMIT && !registry.broadcasts.contains_key(&digest) {
-            registry.broadcasts.pop_first();
-            recorder.record_summary_eviction("pq.duty_completed");
-        }
-        registry.broadcasts.insert(digest, key.to_owned());
+    let Some(mut registry) = lock() else { return };
+    let Some(duty) = registry.duties.get_mut(key) else {
+        return;
+    };
+    if duty.terminal {
+        return;
     }
+    duty.awaiting = duty.awaiting.saturating_add(1);
+    duty.registered = duty.registered.saturating_add(1);
+    if registry.broadcasts.len() >= LIMIT
+        && !registry.broadcasts.contains_key(&digest)
+        && let Some((_, evicted)) = registry.broadcasts.pop_first()
+    {
+        // That aggregate can no longer settle its duty.
+        if let Some(duty) = registry.duties.get_mut(&evicted.key) {
+            duty.incomplete = true;
+        }
+        recorder.record_summary_eviction("pq.duty_completed");
+    }
+    registry.broadcasts.insert(
+        digest,
+        Broadcast {
+            key: key.to_owned(),
+            available,
+            selected,
+        },
+    );
+}
+
+/// What a committee's vote groups came to at its seat, once the seat is done.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SeatResult {
+    /// Vote groups the committee collected at this seat.
+    pub groups: usize,
+    /// Of them, proved on time (each registered with [`await_broadcast`]).
+    pub proved: usize,
+    /// The one group's available and selected signer counts, when the
+    /// committee had one group: then they are the duty's.
+    pub single: Option<(usize, Option<usize>)>,
+    /// A group's proving failed.
+    pub failed: bool,
+    /// A group was abandoned at this cutoff, unproved or proved too late.
+    pub missed_deadline_unix_ns: Option<u64>,
+    /// A group was already proved in full by an earlier seat.
+    pub suppressed: bool,
+}
+
+/// The seat proving committee duty `key` is done. The duty closes when
+/// nothing it awaits is left: at once if it proved nothing on time, as
+/// failed, missed_deadline or suppressed, in that order of precedence.
+pub fn seal(key: &str, result: SeatResult) {
+    let Some(recorder) = global() else { return };
+    let Some(mut registry) = lock() else { return };
+    let Some(duty) = registry.duties.get_mut(key) else {
+        return;
+    };
+    if duty.terminal {
+        return;
+    }
+    duty.sealed = true;
+    if duty.registered < u32::try_from(result.proved).unwrap_or(u32::MAX) {
+        duty.incomplete = true;
+    }
+    // A committee's counts are its one vote group's; with several, only a
+    // publication names the group they describe.
+    if let Some(details) = duty.details.as_object_mut() {
+        details.remove("available_signers");
+        details.remove("selected_signers");
+    }
+    if let Some((available, selected)) = result.single.filter(|_| result.groups == 1) {
+        duty.details["available_signers"] = json!(available);
+        if let Some(selected) = selected {
+            duty.details["selected_signers"] = json!(selected);
+        }
+    }
+    for fate in [
+        result.failed.then_some(Unpublished {
+            outcome: "failed",
+            reason: "backend_error",
+            deadline_unix_ns: None,
+        }),
+        result.missed_deadline_unix_ns.map(|deadline| Unpublished {
+            outcome: "missed_deadline",
+            reason: "deadline",
+            deadline_unix_ns: Some(deadline),
+        }),
+        result.suppressed.then_some(Unpublished {
+            outcome: "suppressed",
+            reason: "already_covered",
+            deadline_unix_ns: None,
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        worsen(duty, fate);
+    }
+    maybe_close(duty, &recorder.point());
 }
 
 /// The proved aggregate `proof` is not handed out for broadcast: one already
@@ -217,7 +344,9 @@ pub fn await_broadcast(key: &str, proof: &[u8]) {
 /// `validator.md`'s `should_broadcast_aggregate`). Asked again, it records
 /// nothing more.
 pub fn broadcast_suppressed(proof: &[u8]) {
-    settle_proof(proof, "suppressed", "already_covered");
+    if global().is_some() {
+        settle_digest(fingerprint(proof), "suppressed", "already_covered");
+    }
 }
 
 /// A proof's correlation key, taken while the proof is at hand so that the
@@ -230,61 +359,79 @@ pub fn proof_key(proof: &[u8]) -> Option<ProofKey> {
     global().map(|_| ProofKey(fingerprint(proof)))
 }
 
-/// The proved aggregate keyed `key` was handed back for broadcast and refused
-/// before `publish` (failed validation, or the network actor is gone).
+/// The proved aggregate keyed `key` was handed back for broadcast and failed
+/// before `publish` was invoked (it failed validation, the network actor is
+/// gone, no fork digest covers its slot, or the swarm's command channel is
+/// closed).
 pub fn broadcast_refused(key: ProofKey, reason: &'static str) {
     settle_digest(key.0, "failed", reason);
-}
-
-fn settle_proof(proof: &[u8], outcome: &'static str, reason: &'static str) {
-    if global().is_some() {
-        settle_digest(fingerprint(proof), outcome, reason);
-    }
 }
 
 fn settle_digest(digest: [u8; 32], outcome: &'static str, reason: &'static str) {
     let Some(recorder) = global() else { return };
     if let Some(mut registry) = lock()
-        && let Some(key) = registry.broadcasts.remove(&digest)
-        && let Some(duty) = registry.duties.get_mut(&key)
+        && let Some(broadcast) = registry.broadcasts.remove(&digest)
+        && let Some(duty) = registry.duties.get_mut(&broadcast.key)
     {
-        settle(duty, &recorder.point(), outcome, reason);
+        settle(
+            duty,
+            &recorder.point(),
+            Unpublished {
+                outcome,
+                reason,
+                deadline_unix_ns: None,
+            },
+        );
     }
 }
 
-/// One of a committee duty's aggregates ends without a publication. The duty
-/// closes when the last one does, as failed if any failed; with none
-/// awaited, this one closes it.
-fn settle(duty: &mut Duty, point: &Point, outcome: &'static str, reason: &'static str) {
+/// One of a committee duty's registered aggregates ends without a
+/// publication, once: its registry entry is consumed by whoever settles it.
+fn settle(duty: &mut Duty, point: &Point, fate: Unpublished) {
     if duty.terminal {
         return;
     }
+    worsen(duty, fate);
+    duty.awaiting = duty.awaiting.saturating_sub(1);
+    maybe_close(duty, point);
+}
+
+fn worsen(duty: &mut Duty, fate: Unpublished) {
     if duty
         .unpublished
-        .is_none_or(|(worst, _)| worst != "failed" && outcome == "failed")
+        .is_none_or(|worst| fate.rank() > worst.rank())
     {
-        duty.unpublished = Some((outcome, reason));
-    }
-    duty.awaiting = duty.awaiting.saturating_sub(1);
-    if duty.awaiting == 0 {
-        let (outcome, reason) = duty.unpublished.unwrap_or((outcome, reason));
-        close(duty, point, outcome, reason, None);
+        duty.unpublished = Some(fate);
     }
 }
 
-/// A duty's publication failed before `publish` was invoked (the swarm
+/// Close a committee duty that published nothing once nothing is left to
+/// settle: its seat is done, every registered aggregate settled, and no step
+/// of its bookkeeping was lost.
+fn maybe_close(duty: &mut Duty, point: &Point) {
+    if duty.terminal || !duty.sealed || duty.incomplete || duty.awaiting > 0 {
+        return;
+    }
+    if let Some(fate) = duty.unpublished {
+        close(
+            duty,
+            point,
+            fate.outcome,
+            fate.reason,
+            fate.deadline_unix_ns,
+        );
+    }
+}
+
+/// A proposal's publication failed before `publish` was invoked (the swarm
 /// command channel was closed, or no fork digest covers the slot).
-pub fn publication_failed_locally(slot: u64, aggregator_index: Option<u64>, reason: &'static str) {
+pub fn proposal_failed_locally(slot: u64, reason: &'static str) {
     let Some(recorder) = global() else { return };
     let point = recorder.point();
     if let Some(mut registry) = lock()
-        && let Some(duty) = find_open(&mut registry, slot, aggregator_index)
+        && let Some(duty) = find_open(&mut registry, slot, None)
     {
-        if aggregator_index.is_some() {
-            settle(duty, &point, "failed", reason);
-        } else {
-            close(duty, &point, "failed", reason, None);
-        }
+        close(duty, &point, "failed", reason, None);
     }
 }
 
@@ -440,39 +587,26 @@ pub enum Published {
     Failed,
 }
 
-/// Close `duty` on its publication's result. A committee duty's first
-/// accepted broadcast closes it; one that is not accepted settles its
-/// aggregate, and the duty closes with the last one (see [`settle`]).
-fn close_published(
-    duty: &mut Duty,
-    publication: Option<&Reference>,
-    requested: &Point,
-    returned: &Point,
-    result: Published,
-) {
-    let committee = duty.schedule["kind"] == "committee";
+/// Close a proposal duty on its publication's result.
+fn close_published(duty: &mut Duty, requested: &Point, returned: &Point, result: Published) {
     match result {
         Published::Accepted => {
-            if let Some(publication) = publication {
-                duty.details["publication"] = json!(publication);
-            }
             duty.details["published_at"] = json!(requested);
             close(duty, returned, "published", "none", None);
         }
-        // A committee broadcast someone already made is suppressed; a
-        // proposal cannot be.
-        Published::Duplicate if committee => {
-            settle(duty, returned, "suppressed", "duplicate_suppressed")
-        }
         Published::Duplicate => close(duty, returned, "failed", "duplicate_suppressed", None),
-        Published::Failed if committee => settle(duty, returned, "failed", "other"),
         Published::Failed => close(duty, returned, "failed", "other", None),
     }
 }
 
+/// A committee aggregate's publication answered. The first accepted
+/// broadcast closes the duty as published, with the counts of the vote group
+/// it carried; one that is not accepted settles its own aggregate, once (see
+/// [`settle`]). `proof` keys the aggregate when telemetry keyed it.
 pub fn published(
     slot: u64,
-    aggregator_index: Option<u64>,
+    aggregator_index: u64,
+    proof: Option<ProofKey>,
     publication: &Reference,
     requested: &Point,
     returned: &Point,
@@ -481,10 +615,57 @@ pub fn published(
     if global().is_none() {
         return;
     }
-    if let Some(mut registry) = lock()
-        && let Some(duty) = find_open(&mut registry, slot, aggregator_index)
-    {
-        close_published(duty, Some(publication), requested, returned, result);
+    let Some(mut registry) = lock() else { return };
+    // The aggregate's own entry, when its aggregator is its duty's: another
+    // seat's aggregator handing back the same proof settles nothing of it.
+    let owned = proof.filter(|proof| {
+        registry.broadcasts.get(&proof.0).is_some_and(|broadcast| {
+            registry
+                .duties
+                .get(&broadcast.key)
+                .is_some_and(|duty| duty.validator == Some(aggregator_index))
+        })
+    });
+    let broadcast = owned.and_then(|proof| registry.broadcasts.remove(&proof.0));
+    let duty = match &broadcast {
+        Some(broadcast) => registry
+            .duties
+            .get_mut(&broadcast.key)
+            .filter(|duty| !duty.terminal),
+        None => find_open(&mut registry, slot, Some(aggregator_index)),
+    };
+    let Some(duty) = duty else { return };
+    match result {
+        Published::Accepted => {
+            if let Some(broadcast) = &broadcast {
+                duty.details["available_signers"] = json!(broadcast.available);
+                duty.details["selected_signers"] = json!(broadcast.selected);
+            }
+            duty.details["publication"] = json!(publication);
+            duty.details["published_at"] = json!(requested);
+            close(duty, returned, "published", "none", None);
+        }
+        // Settled once, by the aggregate's own entry: without one, it was
+        // settled already, or never registered and nothing is guessed.
+        Published::Duplicate if broadcast.is_some() => settle(
+            duty,
+            returned,
+            Unpublished {
+                outcome: "suppressed",
+                reason: "duplicate_suppressed",
+                deadline_unix_ns: None,
+            },
+        ),
+        Published::Failed if broadcast.is_some() => settle(
+            duty,
+            returned,
+            Unpublished {
+                outcome: "failed",
+                reason: "other",
+                deadline_unix_ns: None,
+            },
+        ),
+        Published::Duplicate | Published::Failed => {}
     }
 }
 
@@ -496,7 +677,7 @@ pub fn proposal_published(slot: u64, requested: &Point, returned: &Point, result
         && let Some(duty) = registry.duties.get_mut(&proposal_key(slot))
         && !duty.terminal
     {
-        close_published(duty, None, requested, returned, result);
+        close_published(duty, requested, returned, result);
     }
 }
 

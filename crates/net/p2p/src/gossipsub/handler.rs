@@ -1073,7 +1073,7 @@ pub async fn publish_beacon_block(
             publication.finish_without_topic(cl::PublishResult::FailedLocally("other"));
         }
         if matches!(block, SignedBeaconBlock::Pq(_)) {
-            ethlambda_telemetry::pq_events::duty::publication_failed_locally(slot, None, "other");
+            ethlambda_telemetry::pq_events::duty::proposal_failed_locally(slot, "other");
         }
         return;
     };

@@ -53,6 +53,8 @@ pub(crate) enum PqPublishHook {
         /// success, and a duplicate or a failure still names it, computed
         /// from these bytes then and only then.
         uncompressed: Vec<u8>,
+        /// The aggregate's proof, keyed for its committee duty.
+        proof_key: Option<ethlambda_telemetry::pq_events::duty::ProofKey>,
     },
     Proposal {
         slot: u64,
@@ -200,20 +202,19 @@ impl SwarmHandle {
                         None,
                     );
                 }
-                if let Some(hook) = pq_hook {
-                    let (slot, aggregator_index) = match *hook {
-                        PqPublishHook::Aggregate {
-                            slot,
-                            aggregator_index,
-                            ..
-                        } => (slot, Some(aggregator_index)),
-                        PqPublishHook::Proposal { slot } => (slot, None),
-                    };
-                    ethlambda_telemetry::pq_events::duty::publication_failed_locally(
-                        slot,
-                        aggregator_index,
-                        "shutdown",
-                    );
+                match pq_hook.map(|hook| *hook) {
+                    Some(PqPublishHook::Aggregate {
+                        proof_key: Some(proof_key),
+                        ..
+                    }) => ethlambda_telemetry::pq_events::duty::broadcast_refused(
+                        proof_key, "shutdown",
+                    ),
+                    Some(PqPublishHook::Proposal { slot }) => {
+                        ethlambda_telemetry::pq_events::duty::proposal_failed_locally(
+                            slot, "shutdown",
+                        )
+                    }
+                    _ => {}
                 }
             }
         }
@@ -672,6 +673,7 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                         metadata,
                         extra,
                         uncompressed,
+                        proof_key,
                     } => {
                         let (accepted, outcome, reason, id_opt) =
                             pq_publish_telemetry_outcome(&res, || {
@@ -691,7 +693,8 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                         ) {
                             ethlambda_telemetry::pq_events::duty::published(
                                 slot,
-                                Some(aggregator_index),
+                                aggregator_index,
+                                proof_key,
                                 &pub_ref,
                                 &requested,
                                 &returned,
