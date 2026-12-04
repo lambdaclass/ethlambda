@@ -29,7 +29,7 @@ use hyper_util::{
 use prost::Message;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use serde_json::Value;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use super::{
     Config, EVENT_NAMES, Mode, Record, SCHEMA_VERSION,
@@ -784,8 +784,12 @@ fn decode_grpc_response(
     };
     match code {
         0 => {}
-        // Cancelled (1), DeadlineExceeded (4), ResourceExhausted (8), Unavailable (14)
-        1 | 4 | 8 | 14 => return Err(ExportError::Unavailable),
+        // OTLP/gRPC's retryable codes: CANCELLED (1), DEADLINE_EXCEEDED (4),
+        // ABORTED (10), OUT_OF_RANGE (11), UNAVAILABLE (14), DATA_LOSS (15).
+        // RESOURCE_EXHAUSTED (8) is retryable only with a `RetryInfo` in the
+        // status details, which this exporter does not read, so it is not
+        // retried.
+        1 | 4 | 10 | 11 | 14 | 15 => return Err(ExportError::Unavailable),
         _ => return Err(ExportError::Failed),
     }
     if body.is_empty() {
@@ -842,11 +846,19 @@ impl TransportClient {
                 let initial_headers = response.headers().clone();
                 // Read under the bound, so an oversized answer is refused as
                 // it arrives rather than after it is held whole.
+                // A transport error mid-body is retryable like one before
+                // it; only an answer over the bound is a definite failure.
                 let collected =
                     http_body_util::Limited::new(response.into_body(), MAX_RESPONSE_BYTES + 5)
                         .collect()
                         .await
-                        .map_err(|_| ExportError::Failed)?;
+                        .map_err(|error| {
+                            if error.is::<http_body_util::LengthLimitError>() {
+                                ExportError::Failed
+                            } else {
+                                ExportError::Unavailable
+                            }
+                        })?;
                 let trailers = collected.trailers().cloned();
                 let bytes = collected.to_bytes();
                 decode_grpc_response(&initial_headers, trailers.as_ref(), &bytes)
@@ -968,49 +980,77 @@ pub(crate) fn now_unix_ns() -> u64 {
 }
 
 /// Retries of a call that failed retryably (`ExportError::Unavailable`: no
-/// connection, a timeout, gRPC `CANCELLED`/`DEADLINE_EXCEEDED`/
-/// `RESOURCE_EXHAUSTED`/`UNAVAILABLE`, HTTP 429/502/503/504), each after
-/// [`RETRY_BACKOFF`] doubled per retry. A valid partial response is never
-/// retried.
+/// connection, a timeout, a transport error, gRPC `CANCELLED`/
+/// `DEADLINE_EXCEEDED`/`ABORTED`/`OUT_OF_RANGE`/`UNAVAILABLE`/`DATA_LOSS`,
+/// HTTP 429/502/503/504), each after [`RETRY_BACKOFF`] doubled per retry. A
+/// valid partial response is never retried.
 const RETRIES: u32 = 2;
 const RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// One request's fate.
 enum Sent {
     Done(Result<Outcome, ExportError>),
-    /// The shutdown drain's deadline passed first.
+    /// The shutdown deadline passed first.
     Deadline,
 }
 
-/// Export `records`, retrying a retryable failure within [`RETRIES`] and,
-/// while shutting down, within the drain's `deadline`. Every failed call but
-/// the last is counted here; the caller counts the last.
+/// When the exporter must stop: `None` until [`super::Recorder::shutdown`]
+/// sets it.
+type Deadline = watch::Receiver<Option<tokio::time::Instant>>;
+
+/// Resolves once the shutdown deadline is set and has passed; never, while
+/// none is set.
+async fn deadline_passed(deadline: &mut Deadline) {
+    loop {
+        let current = *deadline.borrow_and_update();
+        if let Some(at) = current {
+            tokio::time::sleep_until(at).await;
+            return;
+        }
+        if deadline.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Whether the shutdown deadline is set and has passed.
+fn past_deadline(deadline: &Deadline) -> bool {
+    deadline
+        .borrow()
+        .is_some_and(|at| tokio::time::Instant::now() >= at)
+}
+
+/// Export `records`, retrying a retryable failure within [`RETRIES`], every
+/// call and every pause before a retry raced against the shutdown
+/// `deadline`, whether this is the drain or a flush that was already running
+/// when shutdown came. A call the deadline cuts off is a failed call. Every
+/// failed call but the last is counted here; the caller counts the last.
 async fn send(
     exporter: &mut Exporter,
     records: &[LogRecord],
     health: &Health,
-    deadline: Option<tokio::time::Instant>,
+    deadline: &mut Deadline,
 ) -> Sent {
+    if past_deadline(deadline) {
+        return Sent::Deadline;
+    }
     let mut attempt = 0;
     loop {
-        let result = match deadline {
-            Some(deadline) => {
-                match tokio::time::timeout_at(deadline, exporter.export(records)).await {
-                    Ok(result) => result,
-                    Err(_) => return Sent::Deadline,
-                }
+        let result = tokio::select! {
+            result = exporter.export(records) => result,
+            () = deadline_passed(deadline) => {
+                health.export_error();
+                return Sent::Deadline;
             }
-            None => exporter.export(records).await,
         };
         match result {
             Err(ExportError::Unavailable) if attempt < RETRIES => {
                 health.export_error();
                 let pause = RETRY_BACKOFF * 2u32.pow(attempt);
-                if deadline.is_some_and(|deadline| tokio::time::Instant::now() + pause >= deadline)
-                {
-                    return Sent::Deadline;
+                tokio::select! {
+                    () = tokio::time::sleep(pause) => {}
+                    () = deadline_passed(deadline) => return Sent::Deadline,
                 }
-                tokio::time::sleep(pause).await;
                 attempt += 1;
             }
             result => return Sent::Done(result),
@@ -1019,14 +1059,14 @@ async fn send(
 }
 
 /// Export the contexts still due and `batch`'s records, grouped by event.
-/// Returns `false` when the shutdown drain's `deadline` passed, every record
-/// not yet exported then counted as a shutdown drop.
+/// Returns `false` when the shutdown `deadline` passed, every record not yet
+/// exported then counted as a shutdown drop.
 async fn flush(
     exporter: &mut Exporter,
     contexts: &mut [ContextExport],
     batch: &mut Vec<QueuedEntry>,
     health: &Health,
-    deadline: Option<tokio::time::Instant>,
+    deadline: &mut Deadline,
 ) -> bool {
     let initial = contexts
         .iter()
@@ -1043,10 +1083,12 @@ async fn flush(
     }
 
     // A context goes out at the first flush, and again before a later batch
-    // of its own family's records once an export failed. One a valid partial
-    // response rejected is settled: the specification forbids retrying a
-    // request on a partial response, so it is neither re-sent nor allowed to
-    // hold its family's records back.
+    // of its own family's records once an export failed: a definite failure
+    // of its own family's request, or any retryable one, which may mean a
+    // new connection to a collector that never saw it. A valid partial
+    // response settles it: the specification forbids retrying that request,
+    // so it is not sent again for the response itself, and never holds its
+    // family's records back.
     let mut transport_down = false;
     let mut out_of_time = false;
     let mut available = [true; EVENT_NAMES.len()];
@@ -1075,7 +1117,7 @@ async fn flush(
             .await;
             let Sent::Done(result) = sent else {
                 out_of_time = true;
-                continue;
+                break;
             };
             match result {
                 Ok(outcome @ (Outcome::Full | Outcome::Warning)) => {
@@ -1100,9 +1142,9 @@ async fn flush(
                 }
                 Err(error) => {
                     health.export_error();
+                    context.attempt = ContextAttempt::OnData;
                     if matches!(error, ExportError::Failed) {
-                        context.attempt = ContextAttempt::OnData;
-                        context.acknowledged
+                        context.acknowledged || context.rejected
                     } else {
                         transport_down = true;
                         false
@@ -1151,14 +1193,22 @@ async fn flush(
                 health.export_error();
                 health.dropped(index, DropReason::ExportFailed, count);
                 transport_down = matches!(error, ExportError::Unavailable);
-                // The collector may have lost the context with the
-                // connection: announce it again before this family's next
-                // records.
+                // Announce this family's context again before its next
+                // records: the collector may not have kept it.
                 for context in contexts.iter_mut() {
-                    if context.covers(index) && !context.rejected {
+                    if context.covers(index) {
                         context.attempt = ContextAttempt::OnData;
                     }
                 }
+            }
+        }
+    }
+    // A retryable failure is the transport's, shared by every family: the
+    // next connection may reach a collector that holds no context at all.
+    if transport_down {
+        for context in contexts.iter_mut() {
+            if matches!(context.attempt, ContextAttempt::Complete) {
+                context.attempt = ContextAttempt::OnData;
             }
         }
     }
@@ -1175,7 +1225,7 @@ pub(crate) async fn run(
     stop: Arc<Notify>,
     finished: Arc<Notify>,
     done: Arc<AtomicBool>,
-    drain_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    mut deadline: Deadline,
 ) {
     let mut batch = Vec::with_capacity(config.batch_size);
     let mut contexts: Vec<ContextExport> = contexts
@@ -1195,13 +1245,13 @@ pub(crate) async fn run(
                 Some(entry) => {
                     batch.push(entry);
                     if batch.len() >= config.batch_size {
-                        flush(&mut exporter, &mut contexts, &mut batch, &health, None).await;
+                        flush(&mut exporter, &mut contexts, &mut batch, &health, &mut deadline).await;
                     }
                 }
                 None => break,
             },
             _ = interval.tick() => {
-                flush(&mut exporter, &mut contexts, &mut batch, &health, None).await;
+                flush(&mut exporter, &mut contexts, &mut batch, &health, &mut deadline).await;
             }
         }
     }
@@ -1209,8 +1259,7 @@ pub(crate) async fn run(
     // The drain: everything the producers queued before stopping, within the
     // deadline `Recorder::shutdown` set. What the deadline cuts off is
     // counted as a shutdown drop, never left uncounted.
-    let deadline = drain_deadline.lock().map_or(None, |deadline| *deadline);
-    let mut in_time = true;
+    let mut in_time = !past_deadline(&deadline);
     while let Some(entry) = receiver.recv().await {
         if !in_time {
             health.dropped(entry.family_index, DropReason::Shutdown, 1);
@@ -1218,13 +1267,27 @@ pub(crate) async fn run(
         }
         batch.push(entry);
         if batch.len() >= config.batch_size {
-            in_time = flush(&mut exporter, &mut contexts, &mut batch, &health, deadline).await;
+            in_time = flush(
+                &mut exporter,
+                &mut contexts,
+                &mut batch,
+                &health,
+                &mut deadline,
+            )
+            .await;
         }
     }
     // The final flush, the contexts included if shutdown came before the
     // first tick.
     if in_time {
-        flush(&mut exporter, &mut contexts, &mut batch, &health, deadline).await;
+        flush(
+            &mut exporter,
+            &mut contexts,
+            &mut batch,
+            &health,
+            &mut deadline,
+        )
+        .await;
     } else {
         for entry in batch.drain(..) {
             health.dropped(entry.family_index, DropReason::Shutdown, 1);
@@ -1237,4 +1300,31 @@ pub(crate) async fn run(
     }
     done.store(true, Ordering::Release);
     finished.notify_waiters();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(code: i32) -> Result<ExportLogsServiceResponse, ExportError> {
+        let mut headers = HeaderMap::new();
+        headers.insert("grpc-status", HeaderValue::from(code));
+        decode_grpc_response(&headers, None, &[])
+    }
+
+    #[test]
+    fn only_otlps_retryable_grpc_codes_are_retried() {
+        for code in [1, 4, 10, 11, 14, 15] {
+            assert_eq!(
+                status(code).unwrap_err(),
+                ExportError::Unavailable,
+                "{code}"
+            );
+        }
+        // RESOURCE_EXHAUSTED needs a `RetryInfo` this exporter does not read.
+        for code in [2, 3, 5, 6, 7, 8, 9, 12, 13, 16] {
+            assert_eq!(status(code).unwrap_err(), ExportError::Failed, "{code}");
+        }
+        assert!(status(0).is_ok());
+    }
 }

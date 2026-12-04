@@ -334,9 +334,14 @@ pub struct Recorder {
     stop: Arc<Notify>,
     finished: Arc<Notify>,
     done: Arc<AtomicBool>,
-    /// When the exporter's shutdown drain must end, set by [`Self::shutdown`].
-    drain_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    /// When the exporter must stop exporting, set by [`Self::shutdown`]: it
+    /// bounds the shutdown drain and any export already in flight.
+    drain_deadline: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
 }
+
+/// How long [`Recorder::shutdown`] waits past its deadline for the exporter
+/// to count what the deadline cut off.
+const SHUTDOWN_ACCOUNTING_MARGIN: Duration = Duration::from_millis(250);
 
 impl Recorder {
     pub fn start(config: Config) -> Result<Arc<Self>, String> {
@@ -351,7 +356,7 @@ impl Recorder {
         let stop = Arc::new(Notify::new());
         let finished = Arc::new(Notify::new());
         let done = Arc::new(AtomicBool::new(false));
-        let drain_deadline = Arc::new(std::sync::Mutex::new(None));
+        let (drain_deadline, deadline) = tokio::sync::watch::channel(None);
 
         let recorder = Arc::new(Self {
             process_id,
@@ -373,7 +378,7 @@ impl Recorder {
             stop: stop.clone(),
             finished: finished.clone(),
             done: done.clone(),
-            drain_deadline: drain_deadline.clone(),
+            drain_deadline,
         });
 
         // Each enabled family announces its own immutable context, under its
@@ -415,15 +420,7 @@ impl Recorder {
             health.generated(*index);
         }
         tokio::spawn(otlp::run(
-            exporter,
-            config,
-            receiver,
-            contexts,
-            health,
-            stop,
-            finished,
-            done,
-            drain_deadline,
+            exporter, config, receiver, contexts, health, stop, finished, done, deadline,
         ));
         Ok(recorder)
     }
@@ -602,17 +599,21 @@ impl Recorder {
     }
 
     /// Stop taking records and drain what is queued within `timeout`; what
-    /// the drain does not export by then is counted as a shutdown drop.
+    /// the drain does not export by then is counted as a shutdown drop. An
+    /// export already in flight is cut off at the same deadline, so the
+    /// exporter has accounted for every record shortly after it.
     pub async fn shutdown(&self, timeout: Duration) -> bool {
         self.stopped.store(true, Ordering::Relaxed);
-        if let Ok(mut deadline) = self.drain_deadline.lock() {
-            *deadline = Some(tokio::time::Instant::now() + timeout);
-        }
+        self.drain_deadline
+            .send_replace(Some(tokio::time::Instant::now() + timeout));
         self.stop.notify_one();
         let completed = self.finished.notified();
         tokio::pin!(completed);
         completed.as_mut().enable();
-        self.done.load(Ordering::Acquire) || tokio::time::timeout(timeout, completed).await.is_ok()
+        self.done.load(Ordering::Acquire)
+            || tokio::time::timeout(timeout + SHUTDOWN_ACCOUNTING_MARGIN, completed)
+                .await
+                .is_ok()
     }
 }
 

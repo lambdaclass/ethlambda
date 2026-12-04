@@ -1,7 +1,8 @@
 //! The exporter against a scripted OTLP/HTTP collector: one context per
-//! family, the partial-success rules for contexts, per-family re-announcement,
-//! bounded retries and the shutdown drain's deadline
-//! (`spec/exporter-health.md`).
+//! family, the partial-success rules for contexts, re-announcement after a
+//! failure (one family's on a definite one, every family's on a transport
+//! failure), bounded retries and the shutdown deadline, which cuts off the
+//! drain and any export in flight (`spec/exporter-health.md`).
 
 use std::{
     collections::HashMap,
@@ -246,11 +247,58 @@ async fn shutdown_counts_what_its_deadline_cuts_off() {
     for _ in 0..3 {
         assert!(emit(&recorder, "pq.aggregate_received"));
     }
-    recorder.shutdown(Duration::from_millis(300)).await;
-    // The drain gives up at its deadline and accounts for every record.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The drain gives up at its deadline and accounts for every record
+    // before shutdown returns.
+    assert!(recorder.shutdown(Duration::from_millis(300)).await);
     let received = counters(&recorder, "pq.aggregate_received");
     assert_eq!(received.generated, 3);
-    assert_eq!(received.dropped + received.export_unconfirmed, 3);
-    assert_eq!(received.dropped, 3);
+    assert_eq!((received.dropped, received.export_unconfirmed), (3, 0));
+    assert_eq!(recorder.snapshot().export_errors, 1);
+}
+
+#[tokio::test]
+async fn a_transport_failure_re_announces_every_familys_context() {
+    let (collector, endpoint) = collector().await;
+    let recorder = Recorder::start(config(endpoint, true)).unwrap();
+    settle().await;
+    // The first call and both retries fail retryably: the transport is down
+    // for every family, not just the one whose records were in flight.
+    collector.plan(
+        "pq.aggregate_received",
+        &[Reply::Unavailable, Reply::Unavailable, Reply::Unavailable],
+    );
+    assert!(emit(&recorder, "pq.aggregate_received"));
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(emit(&recorder, "pq.aggregate_received"));
+    assert!(emit(&recorder, "eth.cl.object_received"));
+    assert!(recorder.shutdown(Duration::from_secs(2)).await);
+
+    assert_eq!(collector.requests_with("pq.context"), 2);
+    assert_eq!(collector.requests_with("eth.cl.context"), 2);
+    let received = counters(&recorder, "pq.aggregate_received");
+    assert_eq!((received.dropped, received.export_unconfirmed), (1, 1));
+    assert_eq!(recorder.snapshot().export_errors, 3);
+}
+
+#[tokio::test]
+async fn shutdown_cuts_off_an_export_already_in_flight() {
+    let (collector, endpoint) = collector().await;
+    let recorder = Recorder::start(config(endpoint, false)).unwrap();
+    settle().await;
+    collector.plan("pq.aggregate_received", &[Reply::Hang]);
+    for _ in 0..3 {
+        assert!(emit(&recorder, "pq.aggregate_received"));
+    }
+    // A tick's flush takes the records and hangs on the collector before
+    // shutdown is asked for.
+    settle().await;
+    assert_eq!(collector.requests_with("pq.aggregate_received"), 1);
+    // The flush in flight is cut off at the deadline, so shutdown completes
+    // with every record accounted for.
+    assert!(recorder.shutdown(Duration::from_millis(300)).await);
+    let received = counters(&recorder, "pq.aggregate_received");
+    assert_eq!(received.generated, 3);
+    assert_eq!((received.dropped, received.export_unconfirmed), (3, 0));
+    // The call the deadline cut off is a failed call.
+    assert_eq!(recorder.snapshot().export_errors, 1);
 }
