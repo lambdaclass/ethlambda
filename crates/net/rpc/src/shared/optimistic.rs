@@ -24,10 +24,28 @@ pub(crate) fn block_is_optimistic(store: &Store, root: H256) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
+    use ethlambda_storage::ForkCheckpoints;
+    use ethlambda_types::{beacon::fork_choice::PayloadStatusEnum, checkpoint::Checkpoint};
 
     use super::*;
-    use crate::test_utils::{beacon_fixture, gloas_fixture};
+    use crate::test_utils::{beacon_fixture, gloas_beacon_block, gloas_fixture};
+
+    /// Finalizes `root` under a checkpoint stored at `checkpoint_slot` (a
+    /// beacon checkpoint's stored slot is its epoch's start, which may be
+    /// above the block's own), then prunes as the chain actor's finality
+    /// sweep does.
+    fn finalize(store: &mut Store, root: H256, checkpoint_slot: u64) {
+        let head = store.head().expect("head");
+        let finalized = Checkpoint {
+            root,
+            slot: checkpoint_slot,
+        };
+        store
+            .update_checkpoints(ForkCheckpoints::new(head, None, Some(finalized)))
+            .expect("move finality");
+        store.prune_beacon_optimistic_roots(checkpoint_slot, root);
+        store.prune_beacon_block_payload_statuses(checkpoint_slot, root);
+    }
 
     #[test]
     fn a_pre_gloas_block_reads_the_optimistic_set() {
@@ -101,6 +119,120 @@ mod tests {
             .expect("insert");
 
         assert!(!block_is_optimistic(&fixture.store, root));
+    }
+
+    /// The finalized block reads the payload it builds on, which is below it,
+    /// where finality prunes verdicts. Dropping that one reported every
+    /// finalized gloas block as optimistic (#981).
+    #[test]
+    fn a_finalized_gloas_block_keeps_its_flag_when_finality_prunes() {
+        let mut fixture = gloas_fixture();
+        let (g1, g1_slot) = fixture.g1;
+        let (g2, g2_slot) = fixture.g2;
+        let (g3, _) = fixture.g3;
+        fixture
+            .store
+            .insert_beacon_block_payload_status(g1, g1_slot, PayloadStatusEnum::Valid);
+        assert!(!block_is_optimistic(&fixture.store, g2));
+
+        finalize(&mut fixture.store, g2, g2_slot);
+
+        assert_eq!(fixture.store.beacon_finalized_payload_base(), Some(g1));
+        assert!(!block_is_optimistic(&fixture.store, g2));
+        // g3 skipped g2's payload, so it rests on the same one.
+        assert!(!block_is_optimistic(&fixture.store, g3));
+    }
+
+    /// The kept verdict is read, not assumed: a finalized block on a payload
+    /// the execution client has not vouched for is optimistic until it does.
+    #[test]
+    fn a_finalized_gloas_block_on_an_unvalidated_payload_is_optimistic() {
+        let mut fixture = gloas_fixture();
+        let (g1, g1_slot) = fixture.g1;
+        let (g2, g2_slot) = fixture.g2;
+        fixture
+            .store
+            .insert_beacon_block_payload_status(g1, g1_slot, PayloadStatusEnum::Syncing);
+
+        finalize(&mut fixture.store, g2, g2_slot);
+        assert!(block_is_optimistic(&fixture.store, g2));
+
+        fixture
+            .store
+            .insert_beacon_block_payload_status(g1, g1_slot, PayloadStatusEnum::Valid);
+        assert!(!block_is_optimistic(&fixture.store, g2));
+    }
+
+    /// A skipped epoch boundary leaves the finalized block below its
+    /// checkpoint's slot, and its own verdict is what a child on its FULL
+    /// branch reads.
+    #[test]
+    fn a_finalized_block_below_its_checkpoint_slot_keeps_its_own_verdict() {
+        let mut fixture = gloas_fixture();
+        let (g1, g1_slot) = fixture.g1;
+        let (g2, g2_slot) = fixture.g2;
+        for (root, slot) in [(g1, g1_slot), (g2, g2_slot)] {
+            fixture
+                .store
+                .insert_beacon_block_payload_status(root, slot, PayloadStatusEnum::Valid);
+        }
+        // g2's payload hash in the fixture is `[2; 32]`.
+        let child = gloas_beacon_block(g2_slot + 2, g2, H256::from([2; 32]), H256::from([4; 32]));
+        let child_root = child.message_hash_tree_root();
+        fixture
+            .store
+            .insert_signed_block(child_root, child)
+            .expect("insert");
+        assert!(!block_is_optimistic(&fixture.store, child_root));
+
+        finalize(&mut fixture.store, g2, g2_slot + 1);
+
+        assert!(!block_is_optimistic(&fixture.store, child_root));
+    }
+
+    /// Nothing below finality is validated apart from the finalized block,
+    /// and its own verdict is pruned, so it answers with that block's flag.
+    #[test]
+    fn a_block_below_the_finalized_one_answers_with_its_flag() {
+        let mut fixture = gloas_fixture();
+        let (g1, g1_slot) = fixture.g1;
+        let (g2, g2_slot) = fixture.g2;
+        let below = [g1, fixture.head_root];
+        fixture
+            .store
+            .insert_beacon_block_payload_status(g1, g1_slot, PayloadStatusEnum::Syncing);
+        // On their own, both rest on a validated pre-gloas payload.
+        for root in below {
+            assert!(!block_is_optimistic(&fixture.store, root));
+        }
+
+        finalize(&mut fixture.store, g2, g2_slot);
+        for root in below {
+            assert!(block_is_optimistic(&fixture.store, root));
+        }
+
+        fixture
+            .store
+            .insert_beacon_block_payload_status(g1, g1_slot, PayloadStatusEnum::Valid);
+        for root in below {
+            assert!(!block_is_optimistic(&fixture.store, root));
+        }
+    }
+
+    /// The same rule before gloas, where the finalized block's flag is its
+    /// place in the optimistic set.
+    #[test]
+    fn a_block_below_an_optimistic_pre_gloas_finalized_block_is_optimistic() {
+        let mut fixture = beacon_fixture(64);
+        let (head, slot) = (fixture.head_root, fixture.head_slot);
+        fixture.store.insert_beacon_optimistic_root(head, slot);
+        assert!(!block_is_optimistic(&fixture.store, fixture.anchor_root));
+
+        finalize(&mut fixture.store, head, slot);
+        assert!(block_is_optimistic(&fixture.store, fixture.anchor_root));
+
+        fixture.store.remove_beacon_optimistic_root(head);
+        assert!(!block_is_optimistic(&fixture.store, fixture.anchor_root));
     }
 
     #[test]

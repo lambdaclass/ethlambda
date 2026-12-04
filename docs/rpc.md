@@ -999,7 +999,24 @@ object that may arrive late or never, and two rules share the flag:
   the optimistic set. The block's own payload does not count, so a withheld
   payload does not make the chain look unverified.
 
-Pre-gloas responses are unchanged. `Store::is_beacon_block_optimistic` and
+Finality prunes both records, so at and below it the flag is read differently:
+
+- the **finalized block** reads the payload it builds on like any other block.
+  That payload is below the finalized block, so its verdict is the one entry
+  finality's prune keeps below its bound, beside the finalized block's own
+  (which a skipped epoch boundary also leaves below the bound, and which a
+  child on its FULL branch reads). A restart seeds that verdict with the
+  unfinalized window's, and a `VALID` answer for a head that builds on it
+  validates it, since the walk a `VALID` answer starts stops at the finalized
+  block;
+- a **block below the finalized one**, gloas or not, answers with the finalized
+  block's flag. Its own verdict is gone, and nothing below finality is
+  validated apart from the finalized block. Before gloas this differs from
+  reading the optimistic set only while the finalized block itself is
+  optimistic: an older block then reads `true` where the pruned set alone
+  would have said `false`.
+
+Pre-gloas responses are otherwise unchanged. `Store::is_beacon_block_optimistic` and
 `Store::is_beacon_payload_optimistic` (`ethlambda-storage`'s
 `execution_optimistic` module) implement the two rules, and every response
 that carries the flag goes through them, as do `/eth/v1/events`'s `head`,
