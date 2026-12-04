@@ -3446,18 +3446,22 @@ impl Store {
             .flatten()
     }
 
-    /// [`canonical_root_at_slot`](Self::canonical_root_at_slot) for a caller
-    /// that must not panic on a failed read: `None` then too, as for a slot
-    /// the index does not name.
-    pub(crate) fn try_canonical_root_at_slot(&self, slot: u64) -> Option<H256> {
-        let view = self.backend.begin_read().ok()?;
-        let key = encode_block_root_key(slot);
-        view.read_with(Table::BlockRoots, &key, |bytes| {
-            H256::from_ssz_bytes(bytes).ok()
+    /// [`canonical_root_at_slot`](Self::canonical_root_at_slot) for two slots,
+    /// read in the order given, for a caller that must not panic on a failed
+    /// read: `None` then too, as for a slot the index does not name.
+    ///
+    /// The order is the caller's to choose because the index follows the
+    /// head, and the head moves between two reads of it.
+    pub(crate) fn try_canonical_roots_at_slots(&self, slots: [u64; 2]) -> [Option<H256>; 2] {
+        slots.map(|slot| {
+            let view = self.backend.begin_read().ok()?;
+            let key = encode_block_root_key(slot);
+            let decode = |bytes: &[u8]| H256::from_ssz_bytes(bytes).ok();
+            view.read_with(Table::BlockRoots, &key, decode)
+                .ok()
+                .flatten()
+                .flatten()
         })
-        .ok()
-        .flatten()
-        .flatten()
     }
 
     /// `root`'s slot and parent root, without decoding its body.
