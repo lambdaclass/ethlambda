@@ -1310,12 +1310,19 @@ the enabled entry, the one a restart reads.
 The fields may also be put in the file by hand before the client starts; a
 malformed one refuses startup, before any keystore is decrypted. Deleting a
 keystore drops its entry and its
-values with it. Importing a key whose entry is already in the file, a
+values with it. The keystore file and its password file stay on disk: `deleted`
+means this client has stopped using the key, and a restart does not load it
+again. Whoever moves the key to another machine removes the two files by hand.
+Importing a key whose entry is already in the file, a
 re-import or one that enables a disabled entry, keeps the entry's values and
 runs with them at once; if one of them is malformed the import is refused and
 nothing is written.
 
-A few answers worth knowing: `GET feerecipient` is a `500` when the validator
+A few answers worth knowing: `POST keystores` answers `imported`, where the
+specification says `duplicate`, for a key this client already holds as a
+keystore, because the import replaces the keystore and its password, which is
+how a password is rotated (a key a remote signer holds is `duplicate`); `GET
+feerecipient` is a `500` when the validator
 has no address and there is no `--suggested-fee-recipient` default, as
 Lighthouse answers it; `POST feerecipient` refuses the zero address, as the
 specification requires; `GET graffiti` answers what the next proposal would

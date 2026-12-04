@@ -218,7 +218,11 @@ lru = "0.16"
 rocksdb = "0.24"
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-eyre = "0.6"
+# Without `track-caller`, which is on by default. With it, every error the
+# binary returns from `main` ends in a `Location:` section naming a line of
+# source: this binary's, or the standard library's when the error reached eyre
+# through `?`. Either is noise after a message written for an operator.
+eyre = { version = "0.6", default-features = false, features = ["auto-install"] }
 
 # Allocator + heap profiling
 tikv-jemallocator = { version = "0.6", features = ["stats", "unprefixed_malloc_on_supported_platforms", "profiling"] }

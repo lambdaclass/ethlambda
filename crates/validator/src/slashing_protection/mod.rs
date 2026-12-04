@@ -553,7 +553,9 @@ impl SlashingProtection {
                  Start once with --init-slashing-protection only once they have signed \
                  nothing anywhere for at least two epochs: stop the client that last ran \
                  them and wait. That rules out a double vote, not a surround of an older \
-                 vote; a key with a history should bring it",
+                 vote, so a key with a history should bring it instead: export it from the \
+                 client that ran the key and load it with `ethlambda slashing-protection \
+                 import`",
                 missing.len()
             )));
         }
