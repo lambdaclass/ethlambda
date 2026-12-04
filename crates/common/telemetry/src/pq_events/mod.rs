@@ -736,23 +736,23 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
         "hardware_ref": hardware::hardware_ref(),
         "metrics_node_ref": format!("deployment:{node_id}"),
         "schedule_ref": "pq.duty_scheduled: collection_unix_ns and scheduled_publish_unix_ns from the network config's PQ aggregation offsets (staggered by seat); a proposal's target is its slot start",
-        "gossip_id_algorithm": "ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20]",
+        "gossip_id_algorithm": "ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20], domain MESSAGE_DOMAIN_VALID_SNAPPY; on a payload that fails snappy decompression, MESSAGE_DOMAIN_INVALID_SNAPPY over the raw data",
         "instrumentation_revision": if bn {
-            "ethlambda-eth.telemetry/0.5; registry 0.10.0; decoded original vote/bitlist/proof sizes; actual ordered committee length at validation; compressed payload bytes on receipt and publish; traffic nominal UTC boundaries anchored to fixed observer-start paired reading; duty cutoff (deadline_unix_ns): a committee seat's broadcast time, at which the node stops proving the seat and discards a proof finished later"
+            "ethlambda-eth.telemetry/0.5; registry 0.10.0; decoded original vote/bitlist/proof sizes; actual ordered committee length at validation; compressed payload bytes on receipt and publish; traffic nominal UTC boundaries anchored to fixed observer-start paired reading; duty cutoff (deadline_unix_ns): a committee seat's broadcast time, at which the node stops proving the seat and discards a proof finished later; a committee duty closes once over all the vote groups its committee collected (published at the first accepted broadcast, else failed if any proved aggregate failed, else suppressed), the Beacon API withholding an aggregate already covered settling it as suppressed/already_covered and refusing one handed back as failed; a failed PQ block production request closes the slot's proposal duty as failed/other; first receipts are kept for 64 slots (the cl family's window) with a loss horizon after an early eviction, during which no first receipt is emitted; pq.operation_admitted is emitted when the backend call starts (a block merge's queued is read earlier, when its inputs were fixed, before its permit wait and blocking-pool dispatch), so a request abandoned before its call leaves no admission record; with telemetry on, every proving call serializes its proof for the output byte count, reused as the result's bytes except for the intermediate levels of a merge of more children than one call takes"
         } else {
-            "ethlambda-eth.telemetry/0.5; registry 0.10.0; the validator client emits no duty, gossip or proving events: the beacon node it submits to schedules and closes every PQ duty, as the one process that sees the libp2p publication; a proposal the validator client abandons at its cutoff (the slot's attestation-due time) before handing it over stays unfinished there"
+            "ethlambda-eth.telemetry/0.5; registry 0.10.0; the validator client emits no duty, gossip or proving events: the beacon node it submits to schedules and closes every PQ duty, as the one process that sees the libp2p publication; outcomes only the validator client observes are not reported (a proposal it abandons at its cutoff, the slot's attestation-due time, before handing the signed block over, or a signed block or aggregate it never hands back), so those duties stay unfinished at the beacon node"
         },
         "hooks": {
             "receipt": {
                 "code_location": if bn {
-                    "ethlambda_p2p::gossipsub::handle_gossip_message, at the first application delivery from the swarm adapter, before snappy decompression, SSZ decode and validation"
+                    "ethlambda_p2p::gossipsub::handle_gossip_message, at the first application delivery from the swarm adapter. Before it, rust-libp2p gossipsub computes the message ID (ethlambda_p2p::compute_message_id), which snappy-decompresses the payload, and drops a duplicate ID; after it, the handler decompresses the payload again, then SSZ decode and validation run"
                 } else {
                     "not_exposed: validator client has no gossip stack"
                 },
-                // Decompressed after the stamp; rust-libp2p gossipsub drops
-                // duplicate message IDs before delivering, so before it.
-                "decompression": "after",
-                "deduplication": "before",
+                // rust-libp2p gossipsub's message-ID function decompresses
+                // the payload, and drops duplicate IDs, before delivering it.
+                "decompression": if bn { "before" } else { "unknown" },
+                "deduplication": if bn { "before" } else { "unknown" },
             },
             "validation_start": if bn {
                 "ethlambda_p2p::beacon::pq::PqValidated::stateful_checks, on the blocking validation thread, before ethlambda_state_transition::beacon::gossip::pq::aggregate_stateful_checks (the vote state lookup, committee derivation, aggregator signature and proof verification); the cheap checks before it, inline on the p2p actor, are outside the interval"
@@ -790,7 +790,11 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
             } else {
                 "not_exposed"
             },
-            "backend_scope": "One synchronous leanvm_prover::aggregate call; excludes caller candidate selection and SSZ wrapping.",
+            "backend_scope": if bn {
+                "One synchronous leanvm_prover::aggregate call; excludes caller candidate selection and SSZ wrapping."
+            } else {
+                "not_exposed: the validator client runs no prover"
+            },
             "caller_scope": if bn {
                 "Tokio spawn_blocking prover submission; aggregate traffic RX/TX copy hooks are internal to rust-libp2p gossipsub::Behaviour and declared unavailable."
             } else {
