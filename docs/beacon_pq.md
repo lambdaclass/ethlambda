@@ -596,7 +596,9 @@ What the package does for ethlambda on a PQ network:
   out; published at the first accepted broadcast; once the seat is done and
   every aggregate settled, failed, missed_deadline or suppressed, in that
   order), and a proposal duty as failed when its proposer's production
-  request fails. A lost bookkeeping step leaves a duty unfinished. PQ first
+  request fails. A lost bookkeeping step leaves a duty unfinished but for a
+  later accepted publication, and an aggregate the API handed out is settled
+  only by its own aggregator's answer. PQ first
   receipts are kept for 64 slots (at least gossipsub's `seen_ttl`), and after
   an early eviction no first receipt is emitted until that window ends.
 - `ethlambda beacon` also accepts `cl` (`--telemetry-events=cl` or `pq,cl`):

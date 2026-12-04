@@ -452,7 +452,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     duty::await_broadcast(&b_key, &b2, 4, 4);
     duty::broadcast_suppressed(&b1);
     duty::seal(&b_key, two_groups(2));
-    duty::broadcast_refused(key_of(&b2), "invalid");
+    duty::broadcast_refused(key_of(&b2), 51, "invalid");
     // C: one group, proved and withheld as covered: its counts are the
     // duty's.
     let c1 = vec![0xc1u8; 300];
@@ -480,6 +480,25 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         },
     );
     duty::broadcast_suppressed(&d1);
+    // E: once handed out, its covered answer (which may be another seat's
+    // request) and another aggregator's refusal settle nothing; its own
+    // aggregator publishes it.
+    let e1 = vec![0xe1u8; 300];
+    let e_key = split(4, 54);
+    duty::await_broadcast(&e_key, &e1, 9, 9);
+    duty::handed_out(&e1);
+    duty::broadcast_suppressed(&e1);
+    duty::broadcast_refused(key_of(&e1), 99, "invalid");
+    duty::seal(
+        &e_key,
+        duty::SeatResult {
+            groups: 1,
+            proved: 1,
+            single: Some((9, Some(9))),
+            ..Default::default()
+        },
+    );
+    publish(54, &e1, duty::Published::Accepted);
 
     // 6. Wait slightly past 1s so at least one 1s `pq.aggregate_traffic` window closes.
     tokio::time::sleep(Duration::from_millis(1_050)).await;
@@ -513,7 +532,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     // Wire 0.5's duty fields: every schedule names its nominal publication
     // target, and a cutoff is on abandoned duties and no others.
     let scheduled: Vec<_> = named(&recs, "pq.duty_scheduled");
-    assert_eq!(scheduled.len(), 8);
+    assert_eq!(scheduled.len(), 9);
     for data in &scheduled {
         assert!(data["scheduled_publish_unix_ns"].is_string());
         for removed in ["broadcast_unix_ns", "proposal_unix_ns"] {
@@ -535,7 +554,8 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
             "published",
             "failed",
             "suppressed",
-            "failed"
+            "failed",
+            "published"
         ]
     );
     // A: the published group's counts.

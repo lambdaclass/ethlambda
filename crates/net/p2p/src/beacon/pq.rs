@@ -573,7 +573,11 @@ pub(crate) fn publish_pq_gossip(
             && let Some(proof_key) =
                 ethlambda_telemetry::pq_events::duty::proof_key(&aggregate.message.proof)
         {
-            ethlambda_telemetry::pq_events::duty::broadcast_refused(proof_key, "other");
+            ethlambda_telemetry::pq_events::duty::broadcast_refused(
+                proof_key,
+                aggregate.message.aggregator_index,
+                "other",
+            );
         }
         return;
     };
