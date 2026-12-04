@@ -412,6 +412,7 @@ fn build_aggregate_metadata(
 /// every topic of a fork this node does not follow: its containers are
 /// modelled from a moving specification branch, and a peer must not be
 /// scored down for this build's gap.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn triage(
     server: &P2PServer,
     topic: &str,
@@ -419,6 +420,7 @@ pub(crate) fn triage(
     payload: &[u8],
     compressed_len: usize,
     message_id: Option<&libp2p::gossipsub::MessageId>,
+    cl_tracked: bool,
     received_at: Instant,
 ) -> Option<Dispatch> {
     if !beacon_decode::is_pq_reshaped(kind) {
@@ -438,7 +440,7 @@ pub(crate) fn triage(
     }
     // The `cl` family tracks the envelope topic; its receipt and decode start
     // were stamped by the gossip handler.
-    let cl_gossip_id = (kind == beacon_topics::EXECUTION_PAYLOAD)
+    let cl_gossip_id = (cl_tracked && kind == beacon_topics::EXECUTION_PAYLOAD)
         .then_some(message_id)
         .flatten()
         .map(|id| id.0.as_slice());
@@ -449,8 +451,10 @@ pub(crate) fn triage(
             if let Some(ref gid) = pq_agg_id {
                 ethlambda_telemetry::pq_events::gossip::decode_failed(gid);
             }
+            // An SSZ decode failure: the attempt closes as a decode error,
+            // whatever the verdict below says to gossipsub.
             if let Some(gossip_id) = cl_gossip_id {
-                ethlambda_telemetry::pq_events::cl::decoded(gossip_id, None);
+                ethlambda_telemetry::pq_events::cl::decoded(gossip_id, None, None);
             }
             metrics::inc_beacon_gossip(metric_kind, "unsupported_fork");
             debug!(kind, %err, bytes = payload.len(), "PQ gossip decode failed");
@@ -468,6 +472,7 @@ pub(crate) fn triage(
     if let (Some(gossip_id), PqGossip::Envelope(envelope)) = (cl_gossip_id, &decoded) {
         ethlambda_telemetry::pq_events::cl::decoded(
             gossip_id,
+            None,
             Some(crate::beacon::cl_telemetry::envelope_object(
                 &envelope.message.payload,
                 envelope.message.beacon_block_root,
@@ -734,6 +739,7 @@ mod tests {
             payload,
             payload.len(),
             None,
+            false,
             Instant::now(),
         )
     }

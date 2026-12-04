@@ -4,8 +4,8 @@
 //! A delivery is tracked from its receipt in
 //! [`crate::gossipsub::handle_gossip_message`], before decompression, through
 //! decode and the gossip checks, to the verdict [`crate::beacon::verdict`]
-//! reports, where its processing summary closes and a token for the chain
-//! actor's native stages is handed out.
+//! reports, where its processing summary closes and, when the object goes on
+//! to the chain actor, a token for its native stages is handed out.
 
 use ethlambda_state_transition::beacon::gossip::{IgnoreReason, Outcome, RejectReason};
 use ethlambda_telemetry::pq_events::cl::{self, Disposition, Object, ObjectKind};
@@ -31,12 +31,6 @@ pub(crate) fn tracked_kind(server: &P2PServer, topic: &str, kind: &str) -> Optio
     let fork =
         topics::topic_digest(topic).and_then(|digest| wire.schedule.fork_for_digest(digest))?;
     fork.has_payload_envelopes().then_some(object_kind)
-}
-
-/// Whether a verdict on a topic of metric kind `kind` may close a `cl`
-/// summary. Cheap enough to ask on every beacon verdict.
-pub(crate) fn may_track(kind: &str) -> bool {
-    cl::is_enabled() && matches!(kind, topics::BEACON_BLOCK | topics::EXECUTION_PAYLOAD)
 }
 
 /// A gossip outcome as the application disposition `object_processed`

@@ -18,7 +18,7 @@ pub mod proof;
 pub mod settings;
 pub mod traffic;
 
-pub use health::{Counters, DropReason, FamilyCounters};
+pub use health::{Counters, DropReason, FamilyCounters, LossReason};
 pub use settings::{ExportSettings, Protocol};
 
 use std::sync::{
@@ -571,6 +571,19 @@ impl Recorder {
         }
     }
 
+    /// Count `count` observations of `event` lost before a record could be
+    /// built from them (`pq_measurement_observation_losses_total`).
+    pub fn record_observation_losses(
+        &self,
+        event: &'static str,
+        reason: health::LossReason,
+        count: u64,
+    ) {
+        if let Some(index) = EVENT_NAMES.iter().position(|n| *n == event) {
+            self.health.observation_lost(index, reason, count);
+        }
+    }
+
     pub fn snapshot(&self) -> Counters {
         Counters {
             families: EVENT_NAMES
@@ -585,6 +598,7 @@ impl Recorder {
                             export_unconfirmed: f.unconfirmed.load(Ordering::Relaxed),
                             summary_evictions: f.evicted.load(Ordering::Relaxed),
                             export_rejected: f.rejected.load(Ordering::Relaxed),
+                            observation_losses: f.losses.load(Ordering::Relaxed),
                         },
                     )
                 })
