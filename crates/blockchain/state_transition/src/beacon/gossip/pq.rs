@@ -50,6 +50,8 @@ use crate::beacon::constants::{
     DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_BEACON_ATTESTER, DOMAIN_PTC_ATTESTER,
     LEAF_OFFSET_AGGREGATE_AND_PROOF, LEAF_OFFSET_PTC_ATTESTER,
 };
+use crate::beacon::containers::proof_chunks::compute_proof_chunks_root;
+use crate::beacon::containers::shared::AttestationData;
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock, pq};
 use crate::beacon::fork_choice::Store;
 use crate::beacon::helpers::accessors::{
@@ -59,15 +61,15 @@ use crate::beacon::helpers::misc::{
     compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
 };
 use crate::beacon::helpers::pq::{
-    compute_xmss_attestation_leaf_index, compute_xmss_leaf_index, get_aggregation_committee,
-    get_attestation_statements, get_attesting_indices, get_committee_indices,
-    is_valid_indexed_attestation, verify_aggregates, xmss_verify,
+    AggregateStatement, compute_xmss_attestation_leaf_index, compute_xmss_leaf_index,
+    get_aggregation_committee, get_attestation_statements, get_attesting_indices,
+    get_committee_indices, is_valid_indexed_attestation, verify_aggregates, xmss_verify,
 };
 use crate::beacon::helpers::predicates::{is_slashable_attestation_data, is_slashable_validator};
 use crate::beacon::lean_boundary::lean_block_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    CommitteeIndex, Epoch, HashTreeRoot as _, Root, Slot, ValidatorIndex,
+    CommitteeIndex, Epoch, HashTreeRoot as _, Root, Slot, ValidatorIndex, XmssSignature,
 };
 use crate::beacon::stf;
 
@@ -204,21 +206,17 @@ pub fn aggregate_key(signed: &pq::SignedAggregateAndProof) -> Option<AggregateKe
     let [committee_index] = get_committee_indices(&aggregate.committee_bits)[..] else {
         return None;
     };
-    Some(AggregateKey {
-        data_root: aggregate.data.hash_tree_root(),
+    Some(key_of(
+        aggregate,
         committee_index,
-        target_epoch: aggregate.data.target.epoch,
-        aggregator_index: signed.message.aggregator_index,
-    })
+        signed.message.aggregator_index,
+    ))
 }
 
 /// The aggregate's bits, expanded. Only after [`aggregate_cheap_checks`] has
 /// bounded their length.
 pub fn aggregation_bits(signed: &pq::SignedAggregateAndProof) -> Vec<bool> {
-    let bits = &signed.message.aggregate.aggregation_bits;
-    (0..bits.len())
-        .map(|index| bits.get(index).unwrap_or(false))
-        .collect()
+    expand_bits(&signed.message.aggregate)
 }
 
 /// The rules that read only the message, the clock and the seen cache: the
@@ -229,8 +227,22 @@ pub fn aggregate_cheap_checks(
     signed: &pq::SignedAggregateAndProof,
     now_ms: u64,
 ) -> Result<(), Outcome> {
-    let config = store.config();
     let aggregate = &signed.message.aggregate;
+    let seen = (seen, signed.message.aggregator_index);
+    attestation_message_rules(Some(seen), store, aggregate, now_ms).map(|_| ())
+}
+
+/// The rules [`aggregate_cheap_checks`] applies, for an aggregate by
+/// `aggregator_index` when `seen` names the cache to check it against, and
+/// without that cache's two rules otherwise. Returns the one committee the
+/// aggregate names.
+fn attestation_message_rules(
+    seen: Option<(&SeenAggregates, ValidatorIndex)>,
+    store: &Store,
+    aggregate: &pq::Attestation,
+    now_ms: u64,
+) -> Result<CommitteeIndex, Outcome> {
+    let config = store.config();
     let data = &aggregate.data;
     // [REJECT] The bitfield fits every committee of a slot, read without
     // expanding it: everything below expands it.
@@ -242,13 +254,16 @@ pub fn aggregate_cheap_checks(
         return Err(Outcome::Reject(RejectReason::DataIndexOutOfRange));
     }
     // [REJECT] Exactly one committee is specified by the committee bits.
-    let Some(key) = aggregate_key(signed) else {
+    let [committee_index] = get_committee_indices(&aggregate.committee_bits)[..] else {
         return Err(Outcome::Reject(RejectReason::CommitteeBits));
     };
-    let bits = aggregation_bits(signed);
+    let bits = expand_bits(aggregate);
     // [IGNORE] Not a covered superset, and [IGNORE] the first for this epoch
     // and aggregator.
-    seen.verdict_parts(&key, &bits)?;
+    if let Some((seen, aggregator_index)) = seen {
+        let key = key_of(aggregate, committee_index, aggregator_index);
+        seen.verdict_parts(&key, &bits)?;
+    }
     // [IGNORE] Not from a future slot.
     if is_future_slot(&config, data.slot, now_ms) {
         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
@@ -267,7 +282,27 @@ pub fn aggregate_cheap_checks(
     if !bits.iter().any(|&bit| bit) {
         return Err(Outcome::Reject(RejectReason::NoParticipants));
     }
-    Ok(())
+    Ok(committee_index)
+}
+
+fn key_of(
+    aggregate: &pq::Attestation,
+    committee_index: CommitteeIndex,
+    aggregator_index: ValidatorIndex,
+) -> AggregateKey {
+    AggregateKey {
+        data_root: aggregate.data.hash_tree_root(),
+        committee_index,
+        target_epoch: aggregate.data.target.epoch,
+        aggregator_index,
+    }
+}
+
+fn expand_bits(aggregate: &pq::Attestation) -> Vec<bool> {
+    let bits = &aggregate.aggregation_bits;
+    (0..bits.len())
+        .map(|index| bits.get(index).unwrap_or(false))
+        .collect()
 }
 
 /// The rules that need the vote block's state. `Ok` is `Accept`, carrying the
@@ -277,43 +312,83 @@ pub fn aggregate_stateful_checks(
     signed: &pq::SignedAggregateAndProof,
 ) -> Result<Vec<ValidatorIndex>, Outcome> {
     let aggregate_and_proof = &signed.message;
-    let aggregate = &aggregate_and_proof.aggregate;
-    let data = &aggregate.data;
-    let target_epoch = data.target.epoch;
-    let config = store.config();
+    let signed_message = SignedMessage {
+        aggregator_index: aggregate_and_proof.aggregator_index,
+        aggregate: &aggregate_and_proof.aggregate,
+        message_root: aggregate_and_proof.hash_tree_root(),
+        signature: &signed.signature,
+    };
+    let data = &aggregate_and_proof.aggregate.data;
     let state = pq_vote_state(
         store,
         data.beacon_block_root,
         compute_epoch_at_slot(data.slot),
     )
     .inspect_err(|_| ethlambda_telemetry::pq_events::gossip::committee_missing_state())?;
+    let checked = aggregate_committee_rules(store, &state, &signed_message)?;
+    aggregate_vote_rules(store, &state, data)?;
+    // [Modified in PQ] [REJECT] The aggregate stark is valid.
+    verify_aggregate_proof(&checked.statements, &aggregate_and_proof.proof)?;
+    Ok(checked.attesting_indices)
+}
+
+/// What an aggregator signed, whichever container carries it: an
+/// `AggregateAndProof` on gossipsub, an `AggregateHeader` on Waggle.
+struct SignedMessage<'a> {
+    aggregator_index: ValidatorIndex,
+    aggregate: &'a pq::Attestation,
+    /// The `hash_tree_root` of the signed container.
+    message_root: Root,
+    signature: &'a XmssSignature,
+}
+
+/// What [`aggregate_committee_rules`] found: everything the proof is then
+/// checked against.
+struct StateChecked {
+    committee_index: CommitteeIndex,
+    attesting_indices: Vec<ValidatorIndex>,
+    statements: Vec<AggregateStatement>,
+}
+
+/// The rules of an aggregate that need its committee, read off `state`: the
+/// aggregator's signature, the committee index, the number of aggregation
+/// bits and the aggregator's seat. They are the ones a signed message alone
+/// is enough for, whichever block it votes for.
+fn aggregate_committee_rules(
+    store: &Store,
+    state: &BeaconState,
+    signed: &SignedMessage<'_>,
+) -> Result<StateChecked, Outcome> {
+    let aggregate = signed.aggregate;
+    let data = &aggregate.data;
+    let target_epoch = data.target.epoch;
+    let config = store.config();
 
     // The pubkey-only signature first, before any committee derivation.
-    let aggregator_index = aggregate_and_proof.aggregator_index;
+    let aggregator_index = signed.aggregator_index;
     let Ok(aggregator) = state.pq_validator(aggregator_index) else {
         return Err(Outcome::Reject(RejectReason::UnknownValidator));
     };
     // [Modified in PQ] [REJECT] The aggregator's XMSS signature at the slot's
     // aggregate leaf.
-    let domain =
-        get_domain_from_schedule(&config, &state, DOMAIN_AGGREGATE_AND_PROOF, target_epoch);
-    let signing_root = compute_signing_root(aggregate_and_proof.hash_tree_root(), domain);
+    let domain = get_domain_from_schedule(&config, state, DOMAIN_AGGREGATE_AND_PROOF, target_epoch);
+    let signing_root = compute_signing_root(signed.message_root, domain);
     let leaf_index = compute_xmss_leaf_index(data.slot, LEAF_OFFSET_AGGREGATE_AND_PROOF)
         .map_err(|_| Outcome::Reject(RejectReason::AggregatorSignature))?;
     if !xmss_verify(
         &aggregator.pubkey(),
         leaf_index,
         signing_root,
-        &signed.signature,
+        signed.signature,
     ) {
         return Err(Outcome::Reject(RejectReason::AggregatorSignature));
     }
 
     let committees = store.committee_cache();
-    let epoch_committees = committees.committees(&state, target_epoch);
-    let committee_index = aggregate_key(signed)
-        .expect("aggregate_cheap_checks rejects an aggregate with no single committee")
-        .committee_index;
+    let epoch_committees = committees.committees(state, target_epoch);
+    let [committee_index] = get_committee_indices(&aggregate.committee_bits)[..] else {
+        return Err(Outcome::Reject(RejectReason::CommitteeBits));
+    };
     // [REJECT] The committee index is within the expected range.
     if committee_index >= epoch_committees.committees_per_slot() {
         return Err(Outcome::Reject(RejectReason::CommitteeIndex));
@@ -328,16 +403,48 @@ pub fn aggregate_stateful_checks(
     }
     // [Modified in PQ] [REJECT] The validator is one of the committee's
     // aggregators: a member of its aggregation committee.
-    let aggregators = get_aggregation_committee(&state, data.slot, committee_index)
+    let aggregators = get_aggregation_committee(state, data.slot, committee_index)
         .map_err(|_| Outcome::Ignore(IgnoreReason::StateUnavailable))?;
     if !aggregators.contains(&aggregator_index) {
         return Err(Outcome::Reject(RejectReason::NotAggregator));
     }
-    // [Modified in PQ] [REJECT] The aggregate stark is valid.
-    let statements = get_attestation_statements(&state, aggregate, &committees)
+    let statements = get_attestation_statements(state, aggregate, &committees)
         .map_err(|_| Outcome::Reject(RejectReason::AggregateProof))?;
+    let attesting_indices = get_attesting_indices(state, aggregate, &committees)
+        .map_err(|_| Outcome::Ignore(IgnoreReason::Internal))?;
+    Ok(StateChecked {
+        committee_index,
+        attesting_indices,
+        statements,
+    })
+}
+
+/// The rules of an aggregate that are about the block it votes for, off that
+/// block's own `state`: the target and the finalized checkpoint are its
+/// ancestors, and the attested payload status is consistent with its payload.
+fn aggregate_vote_rules(
+    store: &Store,
+    state: &BeaconState,
+    data: &AttestationData,
+) -> Result<(), Outcome> {
+    check_ancestry(
+        store,
+        state,
+        data.beacon_block_root,
+        data.target.epoch,
+        data.target.root,
+    )?;
+    // The attested payload status is consistent with the block's payload.
+    verify_attestation_payload_status(store, data)
+}
+
+/// [Modified in PQ] [REJECT] The aggregate stark is valid.
+fn verify_aggregate_proof(
+    statements: &[AggregateStatement],
+    proof: &pq::AttestationProof,
+) -> Result<(), Outcome> {
     let verifying = std::time::Instant::now();
-    let proven = verify_aggregates(&statements, &aggregate_and_proof.proof);
+    let proven = verify_aggregates(statements, proof);
     let elapsed = verifying.elapsed();
     crate::metrics::observe_pq_proof_verification("aggregate", elapsed);
     if ethlambda_telemetry::pq_events::is_enabled() {
@@ -348,19 +455,184 @@ pub fn aggregate_stateful_checks(
     if !proven {
         return Err(Outcome::Reject(RejectReason::AggregateProof));
     }
-    let attesting_indices = get_attesting_indices(&state, aggregate, &committees)
-        .map_err(|_| Outcome::Ignore(IgnoreReason::Internal))?;
+    Ok(())
+}
 
-    check_ancestry(
+// ---------------------------------------------------------------------------
+// beacon_aggregate_and_proof over Waggle
+// ---------------------------------------------------------------------------
+
+/// The header of an aggregate broadcast over Waggle (EIP-8529) that passed
+/// [`aggregate_header_checks`]: its chunks can be checked and forwarded on its
+/// `proof_chunks_root` before the proof is whole.
+#[derive(Debug, Clone)]
+pub struct CheckedHeader {
+    pub signed_header: pq::SignedAggregateHeader,
+    /// The `hash_tree_root` of the `AggregateHeader`, the aggregate's id on
+    /// the wire with its slot and aggregator.
+    pub header_root: Root,
+    pub committee_index: CommitteeIndex,
+    /// The attesters, in committee order.
+    pub attesting_indices: Vec<ValidatorIndex>,
+    /// What the proof is to prove.
+    pub statements: Vec<AggregateStatement>,
+}
+
+impl CheckedHeader {
+    /// The header of an aggregate whose header and proof the caller already
+    /// checked ([`aggregate_header_checks`], then
+    /// [`aggregate_completion_checks`]), rebuilt from what those checks
+    /// resolved. It carries no statements: it is for disseminating the
+    /// aggregate, and no proof is checked against it again.
+    pub fn proven(
+        signed_header: pq::SignedAggregateHeader,
+        committee_index: CommitteeIndex,
+        attesting_indices: Vec<ValidatorIndex>,
+    ) -> Self {
+        Self {
+            header_root: signed_header.message.hash_tree_root(),
+            signed_header,
+            committee_index,
+            attesting_indices,
+            statements: Vec::new(),
+        }
+    }
+
+    pub fn aggregate(&self) -> &pq::Attestation {
+        &self.signed_header.message.aggregate
+    }
+
+    pub fn aggregator_index(&self) -> ValidatorIndex {
+        self.signed_header.message.aggregator_index
+    }
+
+    pub fn proof_chunks_root(&self) -> Root {
+        self.signed_header.message.proof_chunks_root
+    }
+
+    /// The keys [`SeenAggregates`] records the aggregate under.
+    pub fn seen_key(&self) -> AggregateKey {
+        key_of(
+            self.aggregate(),
+            self.committee_index,
+            self.aggregator_index(),
+        )
+    }
+
+    /// The aggregate's bits, expanded.
+    pub fn aggregation_bits(&self) -> Vec<bool> {
+        expand_bits(self.aggregate())
+    }
+
+    /// The seen cache's two rules, which the header was not checked for:
+    /// [IGNORE] not a covered superset, and [IGNORE] the first for its epoch
+    /// and aggregator.
+    pub fn seen_check(&self, seen: &SeenAggregates) -> Result<(), Outcome> {
+        seen.verdict_parts(&self.seen_key(), &self.aggregation_bits())
+    }
+}
+
+/// The rules a node applies to an aggregate's header when it arrives with a
+/// chunk of its proof (EIP-8529, "Validation"): the ones of PQ's
+/// `beacon_aggregate_and_proof` a header is enough for. The data index is 0 or
+/// 1, exactly one committee is named, the epoch matches the target, the
+/// committee index is in range, the aggregation bits match the committee
+/// size, the aggregate has participants, the validator is one of the
+/// committee's aggregators, and its signature is valid, over the
+/// `AggregateHeader`.
+///
+/// The rest of that validation is [`aggregate_completion_checks`]', once
+/// every chunk is held, and the seen cache's ([`CheckedHeader::seen_check`]).
+/// A `Reject` here is the sender's fault; nothing found later is.
+///
+/// The committee is read off the vote block's own post-state, as every other
+/// PQ vote's is, and off the head's when the vote block is not imported yet:
+/// the header is all a node needs to check and forward chunks, and whether
+/// the vote itself stands is decided once the proof is whole.
+pub fn aggregate_header_checks(
+    store: &Store,
+    signed_header: &pq::SignedAggregateHeader,
+    now_ms: u64,
+) -> Result<CheckedHeader, Outcome> {
+    let header = &signed_header.message;
+    let data = &header.aggregate.data;
+    attestation_message_rules(None, store, &header.aggregate, now_ms)?;
+    let header_root = header.hash_tree_root();
+    let signed = SignedMessage {
+        aggregator_index: header.aggregator_index,
+        aggregate: &header.aggregate,
+        message_root: header_root,
+        signature: &signed_header.signature,
+    };
+    let epoch = compute_epoch_at_slot(data.slot);
+    let state = pq_vote_state(store, data.beacon_block_root, epoch)
+        .or_else(|_| {
+            let (_slot, head_root) = store
+                .beacon_head()
+                .ok_or(Outcome::Ignore(IgnoreReason::StateUnavailable))?;
+            pq_vote_state(store, head_root, epoch)
+        })
+        .inspect_err(|_| ethlambda_telemetry::pq_events::gossip::committee_missing_state())?;
+    let checked = aggregate_committee_rules(store, &state, &signed)?;
+    Ok(CheckedHeader {
+        signed_header: signed_header.clone(),
+        header_root,
+        committee_index: checked.committee_index,
+        attesting_indices: checked.attesting_indices,
+        statements: checked.statements,
+    })
+}
+
+/// What is left of PQ's `beacon_aggregate_and_proof` rules for an aggregate
+/// whose header passed [`aggregate_header_checks`], once its proof is
+/// reassembled from its chunks (EIP-8529, "Aggregate state"): the proof is
+/// the one the header commits to, the vote block is known and the vote is
+/// consistent with it, and the proof proves the attesters' signatures. The
+/// seen cache's two rules are the caller's, which owns the cache.
+///
+/// Reassembly accepts only the canonical split, so chunks that all verified
+/// against the header's root are this proof's; the root is compared anyway,
+/// for a proof that did not come from chunks. The proof is verified last, as
+/// it costs the most.
+///
+/// A `Reject` makes the aggregate invalid, but no peer is to be penalized for
+/// it: peers forward chunks before anyone can verify the proof.
+pub fn aggregate_completion_checks(
+    store: &Store,
+    header: &CheckedHeader,
+    proof: &pq::AttestationProof,
+) -> Result<(), Outcome> {
+    if compute_proof_chunks_root(proof).ok() != Some(header.proof_chunks_root()) {
+        return Err(Outcome::Reject(RejectReason::AggregateProof));
+    }
+    let data = &header.aggregate().data;
+    // [IGNORE] The block being voted for has been seen, and it passes
+    // validation.
+    let state = pq_vote_state(
         store,
-        &state,
         data.beacon_block_root,
-        target_epoch,
-        data.target.root,
+        compute_epoch_at_slot(data.slot),
     )?;
-    // The attested payload status is consistent with the block's payload.
-    verify_attestation_payload_status(store, data)?;
-    Ok(attesting_indices)
+    aggregate_vote_rules(store, &state, data)?;
+    // [Modified in PQ] [REJECT] The aggregate stark is valid.
+    verify_aggregate_proof(&header.statements, proof)
+}
+
+/// The validators in the aggregation committee of some committee of `slot`,
+/// by the head state: the only ones whose aggregate of `slot` can be valid.
+/// `None` when the head is not a PQ state or its window does not reach `slot`.
+pub fn aggregators_at_slot(store: &Store, slot: Slot) -> Option<Vec<ValidatorIndex>> {
+    let state = pq_head_state(store).ok()?;
+    let committees = store.committee_cache();
+    let epoch_committees = committees.committees(&state, compute_epoch_at_slot(slot));
+    let mut aggregators = Vec::new();
+    for committee_index in 0..epoch_committees.committees_per_slot() {
+        let committee = get_aggregation_committee(&state, slot, committee_index).ok()?;
+        aggregators.extend(committee.iter().copied());
+    }
+    aggregators.sort_unstable();
+    aggregators.dedup();
+    Some(aggregators)
 }
 
 // ---------------------------------------------------------------------------
@@ -1106,8 +1378,16 @@ mod tests {
         }
     }
 
+    /// Held by the tests that verify an aggregate's proof: one of them reads
+    /// the process-wide count of those verifications before and after its
+    /// own, which another's must not land between.
+    static VERIFYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_pq_aggregate_needs_an_aggregator_its_signature_and_its_proof() {
+        let _verifying = VERIFYING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let config = config();
         let mut state = pq_state(&config);
         let data = data(&state);
@@ -1195,6 +1475,156 @@ mod tests {
             Err(Outcome::Reject(RejectReason::AggregateProof))
         );
         assert_eq!(verifications() - verified_before, 2.0);
+    }
+
+    /// [`aggregate`], as Waggle carries it: signed over the `AggregateHeader`
+    /// that commits to the proof's chunks (EIP-8529), not over the
+    /// `AggregateAndProof`.
+    fn waggle_aggregate(
+        state: &BeaconState,
+        config: &Config,
+        aggregator: (ValidatorIndex, &lean_xmss::SecretKey),
+        aggregator_leaf: u64,
+        proof: Vec<u8>,
+    ) -> pq::SignedPqAggregate {
+        let unsigned = aggregate(state, config, aggregator, aggregator_leaf, proof);
+        let mut waggle =
+            pq::SignedPqAggregate::from_signed_aggregate_and_proof(unsigned).expect("splits");
+        let header = &waggle.signed_aggregate_header.message;
+        let epoch = header.aggregate.data.target.epoch;
+        let domain = get_domain_from_schedule(config, state, DOMAIN_AGGREGATE_AND_PROOF, epoch);
+        let root = compute_signing_root(header.hash_tree_root(), domain);
+        waggle.signed_aggregate_header.signature = sign(aggregator.1, root, aggregator_leaf);
+        waggle
+    }
+
+    /// EIP-8529: an aggregate's header is judged when its first chunk
+    /// arrives, on the rules a header is enough for, and the rest once the
+    /// proof is whole. A header-time `Reject` is the sender's fault; nothing
+    /// found afterwards is.
+    #[test]
+    fn a_waggle_aggregate_is_judged_by_its_header_then_by_its_proof() {
+        let _verifying = VERIFYING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = config();
+        let mut state = pq_state(&config);
+        let data = data(&state);
+        let committee = get_beacon_committee(&state, data.slot, 0).unwrap();
+        let aggregators = get_aggregation_committee(&state, data.slot, 0).unwrap();
+        let (attester, aggregator) = (committee[0], committee[1]);
+        assert!(aggregators.contains(&aggregator));
+        let outsider = (0..64)
+            .find(|index| !aggregators.contains(index))
+            .expect("a validator outside the aggregation committee");
+
+        let vote_leaf = compute_xmss_attestation_leaf_index(data.target.epoch).unwrap();
+        let attester_key = key(attester, vote_leaf, vote_leaf);
+        let aggregate_leaf =
+            compute_xmss_leaf_index(data.slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+        let aggregator_key = key(aggregator, aggregate_leaf, aggregate_leaf);
+        let outsider_key = key(outsider, aggregate_leaf, aggregate_leaf);
+        set_key(&mut state, attester, &attester_key);
+        set_key(&mut state, aggregator, &aggregator_key);
+        set_key(&mut state, outsider, &outsider_key);
+        let mut store = store_with(&config, &state);
+        let now = slot_start_ms(&store, state.slot());
+
+        let vote_root = attestation_root(&config, &state, &data);
+        let vote = sign(&attester_key, vote_root, vote_leaf);
+        let statement = stark::AggregateStatement {
+            pubkeys: vec![attester_key.public_key().to_bytes()],
+            leaf_index: vote_leaf,
+            message: vote_root.0,
+        };
+        let proof = stark::prove_aggregates(&[statement], &[vec![vote.0.to_vec()]]).unwrap();
+        let by = (aggregator, &aggregator_key);
+
+        // The header passes without its proof, and the proof it commits to
+        // then passes the rest.
+        let valid = waggle_aggregate(&state, &config, by, aggregate_leaf, proof.clone());
+        let checked = aggregate_header_checks(&store, &valid.signed_aggregate_header, now)
+            .expect("the header passes");
+        assert_eq!(checked.committee_index, 0);
+        assert_eq!(checked.attesting_indices, vec![attester]);
+        assert_eq!(
+            checked.header_root,
+            valid.signed_aggregate_header.message.hash_tree_root()
+        );
+        assert_eq!(
+            aggregate_completion_checks(&store, &checked, &valid.proof),
+            Ok(())
+        );
+
+        // A signature over the `AggregateAndProof`, gossipsub's, is not one
+        // over the header.
+        let gossiped = aggregate(&state, &config, by, aggregate_leaf, proof.clone());
+        let gossiped = pq::SignedPqAggregate::from_signed_aggregate_and_proof(gossiped).unwrap();
+        assert_eq!(
+            aggregate_header_checks(&store, &gossiped.signed_aggregate_header, now).err(),
+            Some(Outcome::Reject(RejectReason::AggregatorSignature))
+        );
+
+        // A validator outside the aggregation committee is refused on its
+        // header alone.
+        let not_aggregator = waggle_aggregate(
+            &state,
+            &config,
+            (outsider, &outsider_key),
+            aggregate_leaf,
+            proof.clone(),
+        );
+        assert_eq!(
+            aggregate_header_checks(&store, &not_aggregator.signed_aggregate_header, now).err(),
+            Some(Outcome::Reject(RejectReason::NotAggregator))
+        );
+
+        // Another proof than the one the header commits to.
+        let other = pq::AttestationProof::try_from(vec![1, 2, 3]).unwrap();
+        assert_eq!(
+            aggregate_completion_checks(&store, &checked, &other),
+            Err(Outcome::Reject(RejectReason::AggregateProof))
+        );
+
+        // A header that commits to a proof which proves nothing passes, as
+        // chunks are forwarded before anyone can verify the proof. The
+        // aggregate is found invalid once it is whole.
+        let unproven = waggle_aggregate(&state, &config, by, aggregate_leaf, Vec::new());
+        let unproven_header =
+            aggregate_header_checks(&store, &unproven.signed_aggregate_header, now)
+                .expect("the header passes");
+        assert_eq!(
+            aggregate_completion_checks(&store, &unproven_header, &unproven.proof),
+            Err(Outcome::Reject(RejectReason::AggregateProof))
+        );
+
+        // A vote for a block this node has not imported. The header is still
+        // checked, off the head's state, so its chunks can be verified and
+        // forwarded; the vote itself is ignored once the proof is whole.
+        store
+            .update_checkpoints(ethlambda_storage::ForkCheckpoints::head_only(BLOCK))
+            .expect("the head moves");
+        let unknown_block = Root::repeat_byte(0xee);
+        let mut unknown = aggregate(&state, &config, by, aggregate_leaf, proof);
+        unknown.message.aggregate.data.beacon_block_root = unknown_block;
+        let mut unknown =
+            pq::SignedPqAggregate::from_signed_aggregate_and_proof(unknown).expect("splits");
+        let header = &unknown.signed_aggregate_header.message;
+        let domain = get_domain_from_schedule(
+            &config,
+            &state,
+            DOMAIN_AGGREGATE_AND_PROOF,
+            data.target.epoch,
+        );
+        let root = compute_signing_root(header.hash_tree_root(), domain);
+        unknown.signed_aggregate_header.signature = sign(&aggregator_key, root, aggregate_leaf);
+        let checked = aggregate_header_checks(&store, &unknown.signed_aggregate_header, now)
+            .expect("the header passes off the head's state");
+        assert_eq!(checked.attesting_indices, vec![attester]);
+        assert_eq!(
+            aggregate_completion_checks(&store, &checked, &unknown.proof),
+            Err(Outcome::Ignore(IgnoreReason::UnknownBlock))
+        );
     }
 
     #[test]

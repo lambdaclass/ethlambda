@@ -781,6 +781,93 @@ pub struct SignedAggregateAndProof {
     pub signature: XmssSignature,
 }
 
+/// What an aggregator signs (EIP-8529, WOOF): its [`AggregateAndProof`] with
+/// `proof_chunks_root`, the commitment to the proof's chunks
+/// ([`super::proof_chunks::compute_proof_chunks_root`]), in place of the
+/// proof. A peer verifies each chunk on its own against this root, so the
+/// header travels with the first chunk a peer is sent and the proof never
+/// travels whole. It replaces `AggregateAndProof` as the signed message: same
+/// domain, same leaf.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    SszEncode,
+    SszDecode,
+    HashTreeRoot,
+)]
+pub struct AggregateHeader {
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub aggregator_index: ValidatorIndex,
+    pub aggregate: Attestation,
+    pub proof_chunks_root: Root,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    SszEncode,
+    SszDecode,
+    HashTreeRoot,
+)]
+pub struct SignedAggregateHeader {
+    pub message: AggregateHeader,
+    pub signature: XmssSignature,
+}
+
+/// An aggregate as Waggle disseminates it: the header its aggregator signed
+/// and the proof that header commits to. Not a consensus container and never
+/// on a wire: the Beacon API builds it from the `SignedAggregateAndProof` a
+/// validator client posts, whose signature is over the header
+/// ([`Self::from_signed_aggregate_and_proof`]), and the network actor splits
+/// its proof into chunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedPqAggregate {
+    pub signed_aggregate_header: SignedAggregateHeader,
+    pub proof: AttestationProof,
+}
+
+impl AggregateHeader {
+    /// The header of `message`: its fields, with the root of its proof's
+    /// chunks in place of the proof (EIP-8529 `get_aggregate_header`). Fails
+    /// for a proof too long to split.
+    pub fn from_aggregate_and_proof(
+        message: &AggregateAndProof,
+    ) -> Result<Self, super::proof_chunks::ProofChunkError> {
+        Ok(Self {
+            aggregator_index: message.aggregator_index,
+            aggregate: message.aggregate.clone(),
+            proof_chunks_root: super::proof_chunks::compute_proof_chunks_root(&message.proof)?,
+        })
+    }
+}
+
+impl SignedPqAggregate {
+    /// A posted `SignedAggregateAndProof` as the header and proof it stands
+    /// for. From EIP-8529 on the aggregator's signature is over the
+    /// [`AggregateHeader`], not over the `AggregateAndProof` it is posted in,
+    /// which only carries the proof to the beacon node.
+    pub fn from_signed_aggregate_and_proof(
+        signed: SignedAggregateAndProof,
+    ) -> Result<Self, super::proof_chunks::ProofChunkError> {
+        let message = AggregateHeader::from_aggregate_and_proof(&signed.message)?;
+        Ok(Self {
+            signed_aggregate_header: SignedAggregateHeader {
+                message,
+                signature: signed.signature,
+            },
+            proof: signed.message.proof,
+        })
+    }
+}
+
 /// What the Beacon API's `aggregate_attestation` answers at a PQ slot: a
 /// committee's network aggregate and the proof of its attesters'
 /// signatures, which the aggregator wraps in its `AggregateAndProof`. Not a
@@ -1107,6 +1194,45 @@ mod tests {
         assert_eq!(
             AggregationCommitteeWindow::from_ssz_bytes(&bytes).unwrap(),
             window
+        );
+    }
+
+    /// A posted aggregate stands for the header that commits to its proof's
+    /// chunks, under the signature it was posted with.
+    #[test]
+    fn a_posted_aggregate_is_its_header_and_its_proof() {
+        use crate::beacon::containers::proof_chunks::compute_proof_chunks_root;
+        let proof = AttestationProof::try_from(vec![0xab; 1_000]).expect("fits");
+        let aggregate = Attestation {
+            aggregation_bits: ProgressiveBitlist::with_length(2),
+            data: Default::default(),
+            committee_bits: Default::default(),
+        };
+        let signed = SignedAggregateAndProof {
+            message: AggregateAndProof {
+                aggregator_index: 9,
+                aggregate: aggregate.clone(),
+                proof: proof.clone(),
+            },
+            signature: Default::default(),
+        };
+        let waggle = SignedPqAggregate::from_signed_aggregate_and_proof(signed.clone())
+            .expect("the proof splits");
+        assert_eq!(waggle.proof, proof);
+        assert_eq!(waggle.signed_aggregate_header.signature, signed.signature);
+        assert_eq!(
+            waggle.signed_aggregate_header.message,
+            AggregateHeader {
+                aggregator_index: 9,
+                aggregate,
+                proof_chunks_root: compute_proof_chunks_root(&proof).expect("splits"),
+            }
+        );
+        // The header is what is signed, and it is not the posted message.
+        use crate::primitives::HashTreeRoot as Rooted;
+        assert_ne!(
+            Rooted::hash_tree_root(&waggle.signed_aggregate_header.message),
+            Rooted::hash_tree_root(&signed.message)
         );
     }
 

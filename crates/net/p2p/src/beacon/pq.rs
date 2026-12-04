@@ -350,7 +350,7 @@ fn pool_aggregate(
     Some(store.pq_aggregate_pool().insert_outcome(pooled, classify))
 }
 
-fn map_pq_outcome(outcome: Outcome) -> (&'static str, &'static str) {
+pub(crate) fn map_pq_outcome(outcome: Outcome) -> (&'static str, &'static str) {
     match outcome {
         Outcome::Accept => ("accepted", "none"),
         Outcome::Reject(_) => ("rejected", "invalid"),
@@ -380,10 +380,25 @@ fn build_aggregate_metadata(
     ssz_bytes: usize,
     compressed_bytes: Option<usize>,
 ) -> ethlambda_telemetry::pq_events::gossip::AggregateMetadata {
+    aggregate_metadata(
+        &signed.message.aggregate,
+        signed.message.proof.len(),
+        ssz_bytes,
+        compressed_bytes,
+    )
+}
+
+/// What telemetry records of an aggregate, whichever container carries it:
+/// gossipsub's `SignedAggregateAndProof`, or a header and its proof on Waggle.
+pub(crate) fn aggregate_metadata(
+    agg: &pq::Attestation,
+    proof_bytes: usize,
+    ssz_bytes: usize,
+    compressed_bytes: Option<usize>,
+) -> ethlambda_telemetry::pq_events::gossip::AggregateMetadata {
     use ethlambda_types::primitives::HashTreeRoot as _;
     use libssz::SszEncode as _;
 
-    let agg = &signed.message.aggregate;
     let committees = get_committee_indices(&agg.committee_bits);
     let committee_index = (committees.len() == 1).then(|| committees[0]);
     let data_root = format!("0x{}", hex::encode(agg.data.hash_tree_root().0));
@@ -403,7 +418,7 @@ fn build_aggregate_metadata(
         bitlist_ssz.as_deref(),
         ssz_bytes,
         compressed_bytes,
-        signed.message.proof.len(),
+        proof_bytes,
     )
 }
 
@@ -575,7 +590,7 @@ pub(crate) fn triage(
 
 /// How far into `slot` the wall clock read `arrived_ms`. Zero for a message
 /// that arrived ahead of its slot, which gossip allows by the clock disparity.
-fn arrival_offset(grid: &ChainConfig, slot: Slot, arrived_ms: u64) -> Duration {
+pub(crate) fn arrival_offset(grid: &ChainConfig, slot: Slot, arrived_ms: u64) -> Duration {
     let slot_start_ms = grid
         .genesis_time_ms()
         .saturating_add(slot.saturating_mul(grid.milliseconds_per_slot));

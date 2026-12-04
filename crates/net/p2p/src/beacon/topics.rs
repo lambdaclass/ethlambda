@@ -76,9 +76,14 @@ pub const GLOAS_TOPIC_KINDS: [&str; 4] = [
 /// gloas's, without `voluntary_exit` (exits are execution-layer requests),
 /// `bls_to_execution_change` (disabled) and
 /// `sync_committee_contribution_and_proof` (sync committees are removed).
-pub const PQ_TOPIC_KINDS: [&str; 8] = [
+///
+/// [Modified in EIP-8529] And without `beacon_aggregate_and_proof`: PQ
+/// aggregates are disseminated over Waggle, as their signed header and the
+/// chunks of their proof, on the Waggle topic of the same name
+/// ([`super::waggle`]). A node must neither subscribe to the gossipsub topic
+/// nor publish on it under a PQ digest.
+pub const PQ_TOPIC_KINDS: [&str; 7] = [
     BEACON_BLOCK,
-    BEACON_AGGREGATE_AND_PROOF,
     PROPOSER_SLASHING,
     ATTESTER_SLASHING,
     EXECUTION_PAYLOAD,
@@ -461,10 +466,13 @@ mod tests {
         for kind in PQ_TOPIC_KINDS {
             assert!(names.contains(&topic_name(MAINNET, kind)), "{kind}");
         }
+        // EIP-8529 removes the gossipsub aggregate topic too: PQ aggregates
+        // travel over Waggle, and a node must not subscribe to it.
         for kind in [
             VOLUNTARY_EXIT,
             BLS_TO_EXECUTION_CHANGE,
             SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF,
+            BEACON_AGGREGATE_AND_PROOF,
         ] {
             assert!(!names.contains(&topic_name(MAINNET, kind)), "{kind}");
         }
@@ -472,6 +480,10 @@ mod tests {
             pq.attestation_topics.keys().copied().collect::<Vec<_>>(),
             [7]
         );
+        // Earlier forks keep gossiping their aggregates.
+        let gloas = BeaconTopics::for_fork(ForkName::Gloas, MAINNET, &[], Default::default());
+        let names: Vec<String> = gloas.topics.iter().map(ToString::to_string).collect();
+        assert!(names.contains(&topic_name(MAINNET, BEACON_AGGREGATE_AND_PROOF)));
 
         let gloas = BeaconTopics::for_fork(
             ForkName::Gloas,

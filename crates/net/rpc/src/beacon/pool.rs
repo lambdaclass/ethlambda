@@ -581,10 +581,17 @@ async fn post_aggregate_and_proofs(
 }
 
 /// [`post_aggregate_and_proofs`] at a PQ slot: aggregates proved with
-/// STARKs and signed with leanXMSS, judged by PQ's `beacon_aggregate_and_proof`
-/// rules (the aggregator's signature at the slot's aggregate leaf, its seat
-/// in the aggregation committee, the proof) and gossiped. The network actor
-/// hands each to the chain actor and to block production's pool.
+/// STARKs and signed with leanXMSS, broadcast over Waggle (EIP-8529). The
+/// aggregator's signature is over the `AggregateHeader`, which commits to the
+/// chunks of the proof, not over the `AggregateAndProof` posted here, which
+/// only carries the proof to this node (Lighthouse's Waggle branches take the
+/// same shape). Each is judged as a peer's is: its header by the rules a node
+/// applies when a first chunk arrives (the aggregator's signature at the
+/// slot's aggregate leaf, its seat in the aggregation committee), then the
+/// rest of PQ's `beacon_aggregate_and_proof` rules and the proof, as once
+/// every chunk is held. The network actor splits the proof into chunks,
+/// disseminates them, and hands the aggregate to the chain actor and to block
+/// production's pool.
 fn post_pq_aggregate_and_proofs(
     store: &Store,
     p2p: &RpcToP2PRef,
@@ -601,44 +608,48 @@ fn post_pq_aggregate_and_proofs(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0);
-    let capacity = std::num::NonZeroUsize::MIN;
     let mut failures = Vec::new();
     for (index, signed) in aggregates.into_iter().enumerate() {
         let slot = signed.message.aggregate.data.slot;
         let aggregator = signed.message.aggregator_index;
-        // A fresh seen-cache, as for the other forks' aggregates.
-        let seen = aggregate::SeenAggregates::new(capacity, capacity);
-        let checked = pq_gossip::aggregate_cheap_checks(&seen, store, &signed, now_ms)
-            .and_then(|()| pq_gossip::aggregate_stateful_checks(store, &signed))
-            .map_err(|outcome| format!("{outcome:?}"));
         // A refused aggregate settles this node's duty for it: the validator
         // client does not hand the same one back.
         let proof = ethlambda_telemetry::pq_events::duty::proof_key(&signed.message.proof);
+        let refused = |reason: &'static str| {
+            if let Some(proof) = proof {
+                ethlambda_telemetry::pq_events::duty::broadcast_refused(proof, aggregator, reason);
+            }
+        };
+        let checked = pq::SignedPqAggregate::from_signed_aggregate_and_proof(signed)
+            .map_err(|err| format!("the proof does not split into chunks: {err}"))
+            .and_then(|aggregate| {
+                let header = &aggregate.signed_aggregate_header;
+                pq_gossip::aggregate_header_checks(store, header, now_ms)
+                    .and_then(|checked| {
+                        pq_gossip::aggregate_completion_checks(store, &checked, &aggregate.proof)
+                            .map(|()| checked)
+                    })
+                    .map(|checked| (aggregate, checked))
+                    .map_err(|outcome| format!("{outcome:?}"))
+            });
         let published = match checked {
             Err(message) => {
-                if let Some(proof) = proof {
-                    ethlambda_telemetry::pq_events::duty::broadcast_refused(
-                        proof, aggregator, "invalid",
-                    );
-                }
+                refused("invalid");
                 Err(message)
             }
-            Ok(attesting_indices) => p2p
-                .publish_pq_gossip(ethlambda_network_api::PqGossipObject::Aggregate {
-                    aggregate: Box::new(signed),
-                    attesting_indices,
-                })
+            Ok((aggregate, checked)) => p2p
+                .publish_pq_waggle_aggregate(
+                    aggregate,
+                    checked.committee_index,
+                    checked.attesting_indices,
+                )
                 .map_err(|_| {
-                    if let Some(proof) = proof {
-                        ethlambda_telemetry::pq_events::duty::broadcast_refused(
-                            proof, aggregator, "shutdown",
-                        );
-                    }
+                    refused("shutdown");
                     "the network actor is not running".to_string()
                 }),
         };
         match published {
-            Ok(()) => debug!(%slot, aggregator, "Accepted a PQ aggregate for gossip"),
+            Ok(()) => debug!(%slot, aggregator, "Accepted a PQ aggregate for Waggle"),
             Err(message) => {
                 warn!(%slot, aggregator, reason = %message, "Refused a submitted PQ aggregate");
                 failures.push(Failure {

@@ -840,6 +840,9 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                             prover_backend: Some(stark::backend_name()),
                             log_inverse_rate: Some(u64::from(LeanVmConfig::default().log_inv_rate)),
                             effective_prover_threads: Some(effective_threads),
+                            aggregate_dissemination: Some(
+                                &ethlambda_p2p::beacon::waggle_aggregates::dissemination_policy(),
+                            ),
                         },
                     )
                     .map_err(|e| eyre::eyre!(e))?;

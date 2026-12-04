@@ -97,7 +97,7 @@ Every reshaped topic decodes by its topic's digest into PQ's container
 
 | Topic | What PQ changes |
 | --- | --- |
-| `beacon_aggregate_and_proof` | the aggregator's XMSS signature at its slot's aggregate leaf; aggregators are the aggregation committee, not a selection proof; the aggregate's STARK proof proves its attesters' signatures |
+| `beacon_aggregate_and_proof` | the aggregator's XMSS signature at its slot's aggregate leaf; aggregators are the aggregation committee, not a selection proof; the aggregate's STARK proof proves its attesters' signatures. On this branch the topic is a Waggle one and the signature is over the aggregate's header: see [Aggregates over Waggle](#aggregates-over-waggle) |
 | `beacon_attestation_{subnet_id}` | the XMSS signature at the target epoch's attestation leaf; the subnet is one of 16 |
 | `proposer_slashing`, `attester_slashing` | XMSS header signatures; each indexed attestation's STARK proof |
 | `payload_attestation_message` | the XMSS signature at the slot's PTC leaf |
@@ -123,6 +123,77 @@ Blocks, data column sidecars and the topic set the node holds keep the shared
 path: a PQ block's columns are judged against its bid's commitments, as a
 gloas block's are. A block of a fork the node does not follow is ignored
 before any rule.
+
+### Aggregates over Waggle
+
+This branch is one arm of pq-devnet-2's transport comparison: three networks
+with the same validators and node layout that differ only in how an
+aggregate's proof travels. `pq-devnet-2` gossips aggregates,
+`pq-devnet-2-waggle` broadcasts them over Waggle (EIP-8529, "WOOF"), and
+`pq-devnet-2-waggle-announce-pull` does the same with pushing left to the
+aggregator. The transport is the branch's, not a flag's: an image built from
+it broadcasts aggregates this way and no other.
+
+A PQ digest therefore has no gossipsub `beacon_aggregate_and_proof` topic
+(`PQ_TOPIC_KINDS`). The topic of that name is a Waggle one (`/waggle/1.0`,
+`p2p/src/beacon/waggle.rs`, the transport in `p2p/src/waggle/`). The
+aggregator signs an `AggregateHeader`, the `AggregateAndProof` with
+`proof_chunks_root` (the root of the proof's 64 chunks) in place of the
+proof, under the same domain and at the same leaf; the proof travels in
+chunks, each checked on its own against that root, and the header goes with
+the first chunk a peer is sent. A dissemination service per topic
+(`waggle_aggregates.rs`, a port of Lighthouse's `aggregate.rs`) pushes,
+announces and requests chunks.
+
+Validation is split as the EIP splits it:
+
+- **The header**, when it arrives with a chunk (`gossip::pq::aggregate_header_checks`):
+  the slot's window, one committee, the bits' length, the aggregator's seat in
+  the aggregation committee and its signature over the header. An invalid
+  header costs its sender a penalty; a valid one lets the node keep and
+  forward the aggregate's chunks. The committees come from the vote block's
+  state when the node has it and from the head's otherwise, so a header ahead
+  of its block is still forwarded.
+- **The aggregate**, once all 64 chunks are held (`aggregate_completion_checks`):
+  the seen cache, the vote block, its ancestry and payload status, and the
+  proof. Nobody is penalized for an aggregate that fails here, since every
+  chunk of it matched its signed header. One whose vote block is not imported
+  yet is checked again, up to five times 500 ms apart.
+
+An accepted aggregate goes to the pool block production packs from and to
+fork choice, as an accepted gossip aggregate did.
+
+The validator client's side keeps its shape. It still posts a
+`SignedAggregateAndProof` to `aggregate_and_proofs`, but the signature in it
+is over the `AggregateHeader` built from that message
+(`AggregateHeader::from_aggregate_and_proof`), which is what Lighthouse's
+validator client sends and its beacon node expects. The node rebuilds the
+header, runs both halves of the validation and hands the header and chunks
+to the topic's service. A validator client from the gossipsub branch signs
+the other container, so its aggregates are refused: both processes of a
+node run the same branch.
+
+What the two Waggle branches differ in is two constants in
+`waggle_aggregates.rs`, as in Lighthouse's branches:
+
+| Branch | `PUSH_PHASE` | `REQUEST_DELAY` |
+| --- | --- | --- |
+| `pq-devnet-2-waggle` | 250 ms | 100 ms |
+| `pq-devnet-2-waggle-announce-pull` | 0 | 0 |
+
+For `PUSH_PHASE` after an aggregate's first chunk arrived, a node pushes the
+chunks it gets on to two peers; after it, chunks are only announced and
+peers ask for them. With zero, only the aggregator's own node pushes.
+`REQUEST_DELAY` is how long a node waits, after it first hears of an
+aggregate, before it asks for the chunks it lacks.
+
+Telemetry stays wire 0.5. A Waggle aggregate's `gossip_id` is its
+`AggregateID` (slot, aggregator index, header root, 48 bytes), its receipt is
+the moment the node holds the header and all 64 chunks, its publication is
+the hand-over to the dissemination service, and `pq.context` states the
+transport and the two settings above. An aggregate that never completes has
+no receipt. The measurement spec's wire 0.6 draft, which adds a readiness
+point, per-piece progress and Waggle byte counters, is not implemented.
 
 ## The XMSS scheme
 

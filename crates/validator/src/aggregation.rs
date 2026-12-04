@@ -199,9 +199,21 @@ impl<B: BeaconNodeApi> AggregationService<B> {
                 aggregate: proven.aggregate.clone(),
                 proof: proven.proof.clone(),
             };
+            // [Modified in EIP-8529] The signature is over the
+            // `AggregateHeader`, which holds the root of the proof's chunks in
+            // place of the proof, at the leaf and under the domain of the
+            // `AggregateAndProof`: one signature commits to every chunk the
+            // node then disseminates over Waggle.
+            let header = match pq::AggregateHeader::from_aggregate_and_proof(&message) {
+                Ok(header) => header,
+                Err(err) => {
+                    warn!(%slot, validator = duty.validator_index, %err, "Could not commit to a PQ aggregate's proof");
+                    continue;
+                }
+            };
             let root = self
                 .context
-                .aggregate_and_proof_signing_root(message.hash_tree_root(), slot);
+                .aggregate_and_proof_signing_root(header.hash_tree_root(), slot);
             let leaf = crate::pq::slot_leaf(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF);
             let request = crate::pq::SignRequest { pubkey, leaf, root };
             owed.push((message, request));

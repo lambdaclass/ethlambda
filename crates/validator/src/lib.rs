@@ -430,6 +430,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                 prover_backend: None,
                 log_inverse_rate: None,
                 effective_prover_threads: None,
+                aggregate_dissemination: None,
             })
             .map_err(Error::TelemetryConfig)?;
         }

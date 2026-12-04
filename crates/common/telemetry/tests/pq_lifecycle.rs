@@ -79,6 +79,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
             prover_backend: Some("leanvm"),
             log_inverse_rate: Some(2),
             effective_prover_threads: Some(8),
+            aggregate_dissemination: Some("push_phase_ms=250, request_delay_ms=100"),
         },
         "ethlambda-0",
     );

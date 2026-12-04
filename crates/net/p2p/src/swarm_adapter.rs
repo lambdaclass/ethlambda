@@ -101,6 +101,18 @@ pub enum SwarmCommand {
     /// [`scoring::refresh`] and [`crate::beacon::transition::apply`], which
     /// sends them ahead of the topics it joins).
     SetTopicScoreParams(Vec<(IdentTopic, TopicScoreParams)>),
+    /// Subscribe to a Waggle topic, answering with the receiver of its events,
+    /// or `None` if it is subscribed already. Dropping the receiver
+    /// unsubscribes.
+    WaggleSubscribe {
+        topic: Vec<u8>,
+        reply: tokio::sync::oneshot::Sender<
+            Option<async_channel::Receiver<crate::waggle::TopicEvent>>,
+        >,
+    },
+    /// Close every connection to a peer that misbehaved outside gossipsub,
+    /// which scores it no lower for it.
+    Disconnect(PeerId),
     /// A verdict for a gossip message gossipsub is holding (beacon only).
     ReportValidation {
         message_id: libp2p::gossipsub::MessageId,
@@ -238,6 +250,27 @@ impl SwarmHandle {
             .cmd_tx
             .send(SwarmCommand::Subscribe(topic))
             .inspect_err(|_| debug!("Swarm adapter closed, cannot subscribe"));
+    }
+
+    /// See [`SwarmCommand::WaggleSubscribe`].
+    pub fn waggle_subscribe(
+        &self,
+        topic: Vec<u8>,
+        reply: tokio::sync::oneshot::Sender<
+            Option<async_channel::Receiver<crate::waggle::TopicEvent>>,
+        >,
+    ) {
+        let _ = self
+            .cmd_tx
+            .send(SwarmCommand::WaggleSubscribe { topic, reply })
+            .inspect_err(|_| debug!("Swarm adapter closed, cannot subscribe on Waggle"));
+    }
+
+    pub fn disconnect(&self, peer_id: PeerId) {
+        let _ = self
+            .cmd_tx
+            .send(SwarmCommand::Disconnect(peer_id))
+            .inspect_err(|_| debug!("Swarm adapter closed, cannot disconnect"));
     }
 
     pub fn unsubscribe(&self, topic: libp2p::gossipsub::IdentTopic) {
@@ -643,6 +676,13 @@ fn disconnect_graylisted_peers(swarm: &mut libp2p::Swarm<Behaviour>) {
 
 pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCommand) {
     match cmd {
+        SwarmCommand::WaggleSubscribe { topic, reply } => {
+            let events = swarm.behaviour_mut().waggle.subscribe(topic);
+            let _ = reply.send(events);
+        }
+        SwarmCommand::Disconnect(peer_id) => {
+            let _ = swarm.disconnect_peer_id(peer_id);
+        }
         SwarmCommand::Publish {
             topic,
             data,
@@ -1109,8 +1149,11 @@ mod tests {
         assert_eq!(slow_peers.check(), nothing());
     }
 
+    /// The gossipsub mapping is kept for a PQ aggregate published on gossipsub,
+    /// which this build does not do: the context declares the Waggle
+    /// hand-over's outcomes (`beacon::waggle::publish`) and its settings.
     #[test]
-    fn pq_publish_telemetry_maps_every_gossipsub_outcome_and_matches_context_hook() {
+    fn pq_publish_telemetry_maps_every_gossipsub_outcome_and_the_context_declares_waggles() {
         use libp2p::gossipsub::{MessageId, PublishError};
 
         let id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
@@ -1174,6 +1217,7 @@ mod tests {
                 prover_backend: Some("leanvm"),
                 log_inverse_rate: Some(2),
                 effective_prover_threads: Some(8),
+                aggregate_dissemination: Some("push_phase_ms=250, request_delay_ms=100"),
             },
             "ethlambda-0",
         );
@@ -1181,15 +1225,18 @@ mod tests {
         for expected in [
             "accepted/none",
             "duplicate_suppressed/duplicate",
-            "failed/no_peers",
             "failed/queue_full",
-            "failed/encode_error",
-            "failed/other",
+            "failed/shutdown",
         ] {
             assert!(
                 publish_hook.contains(expected),
                 "pq.context publish hook missing {expected}: {publish_hook}"
             );
         }
+        let revision = ctx["instrumentation_revision"].as_str().unwrap();
+        assert!(
+            revision.contains("push_phase_ms=250, request_delay_ms=100"),
+            "the context states the dissemination settings: {revision}"
+        );
     }
 }
