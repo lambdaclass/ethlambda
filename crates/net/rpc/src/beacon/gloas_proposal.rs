@@ -44,32 +44,30 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use ethlambda_blockchain::checkpoint_hash;
-use ethlambda_engine::{
-    CustodyColumns, EngineClient, ForkchoiceStateV1,
-    building::{BuiltGloasPayload, PayloadAttributesV3, PayloadAttributesV4},
-    types::ClientVersionV1,
+use ethlambda_blockchain::{
+    BuildAttributes, EventBus, FeeRecipients, PreparedPayloads, SyncStatusController,
+    metrics::SyncStatus,
+    payload_attributes::{
+        FeeRecipientSource, GloasProposal, ProposalError, building_forkchoice_state,
+        gloas_fee_recipient, payload_attributes_v4, prepare_gloas_proposal,
+    },
 };
-use ethlambda_network_api::RpcToP2PRef;
+use ethlambda_engine::{
+    CustodyColumns, EngineClient, building::BuiltGloasPayload, types::ClientVersionV1,
+};
+use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
-    block_production::{advance_to_slot, empty_sync_aggregate, verified_sync_aggregate},
+    block_production::{empty_sync_aggregate, verified_sync_aggregate},
     bls,
     builder_market::SharedBuilderMarket,
-    fork_choice::{
-        get_head_node, gloas_verify_data_column_sidecar,
-        gloas_verify_data_column_sidecar_kzg_proofs, should_build_on_full,
-    },
+    fork_choice::{gloas_verify_data_column_sidecar, gloas_verify_data_column_sidecar_kzg_proofs},
     gloas_block_production::{
         GloasBidBlockInputs, GloasBlockInputs, GloasPayloadInputs, GloasProduced,
         assemble_gloas_block, assemble_gloas_block_on_bid, bid_is_includable,
-        gloas_data_column_sidecars, gloas_payload_inputs, pack_gloas_attestations,
-        pack_payload_attestations, parse_gloas_execution_requests,
+        gloas_data_column_sidecars, pack_gloas_attestations, pack_payload_attestations,
+        parse_gloas_execution_requests,
     },
-    gossip::proposer_preferences::dependent_root_at,
-    helpers::{
-        accessors::{get_beacon_proposer_index, get_domain},
-        misc::compute_signing_root,
-    },
+    helpers::{accessors::get_domain, misc::compute_signing_root},
     payload_attestation_pool::SharedPayloadAttestationPool,
     stf::{
         block::{BlockProcessingOptions, RandaoVerification},
@@ -77,7 +75,7 @@ use ethlambda_state_transition::beacon::{
     },
     sync_committee_pool::SharedSyncCommitteePool,
 };
-use ethlambda_storage::Store;
+use ethlambda_storage::{PubkeyIndexCache, Store};
 use ethlambda_types::{
     beacon::{
         config::Config,
@@ -93,7 +91,6 @@ use ethlambda_types::{
             },
         },
         fork::ForkName,
-        fork_choice::{ForkChoiceNode, PayloadStatus},
         primitives::{BlsSignature, Bytes32, ExecutionAddress, HashTreeRoot as _, KzgProof, Slot},
         signing::compute_epoch_at_slot,
     },
@@ -108,9 +105,13 @@ use crate::beacon::{
     ApiError, BodyEncoding,
     bid_selection::{LocalCandidate, PayloadChoice, bid_total_gwei, choose_payload, wei_u128},
     builder_config::{BuilderConfig, decode_builder_config},
+    emit_accepted,
     graffiti::{self, OwnVersion},
-    proposal::{Blobs, CellKzgProofs, decimal, randao_verification, require_gloas_slot},
-    validator::{FeeRecipients, head},
+    proposal::{
+        Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, prepared_build, randao_verification,
+        refuse_future_slot, require_gloas_slot,
+    },
+    validator::head,
 };
 use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
 // The node's custody set as the Beacon API's handles carry it, renamed so it
@@ -227,6 +228,8 @@ async fn post_produce_block(
     Extension(custody): Extension<NodeCustodyColumns>,
     Extension(cache): Extension<PayloadCache>,
     Extension(OwnVersion(own_version)): Extension<OwnVersion>,
+    Extension(sync_status): Extension<SyncStatusController>,
+    ahead: Option<Extension<PreparedPayloads>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -257,7 +260,9 @@ async fn post_produce_block(
         &store.config(),
         slot,
         "this endpoint serves gloas slots only",
-    ) {
+    )
+    .and_then(|()| refuse_future_slot(&store.config(), slot))
+    {
         return err.into_response();
     }
     let builder_config = match decode_builder_config(&headers, &body) {
@@ -267,6 +272,10 @@ async fn post_produce_block(
     let builders = builder_config.usable_entries(slot);
     if builders > 0 {
         debug!(%slot, builders, "Not consulting the builder entries of the block production request");
+    }
+    // Before the head is read, as `produceBlockV3` does.
+    if sync_status.get() == SyncStatus::Syncing {
+        return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
     // Without an execution client a block can only be built on a bid, so a node
     // holding none for the slot has nothing to offer.
@@ -287,6 +296,7 @@ async fn post_produce_block(
         &sync_pool,
         &fee_recipients,
         &custody,
+        ahead.as_ref().map(|Extension(ahead)| ahead),
         &own_version,
         slot,
         query.randao_reveal,
@@ -433,7 +443,11 @@ struct Prepared {
     preferences: Option<SignedProposerPreferences>,
     /// What the block's state transition may leave unchecked: the reveal, when
     /// the caller set `skip_randao_verification`.
-    options: BlockProcessingOptions,
+    options: BlockProcessingOptions<'static>,
+    /// The store's shared pubkey table, which every state transition of the
+    /// proposal resolves execution requests and the sync committee through
+    /// (a fresh one would ingest the whole registry each time).
+    pubkey_indices: Arc<PubkeyIndexCache>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -446,6 +460,7 @@ async fn produce(
     sync_pool: &SharedSyncCommitteePool,
     fee_recipients: &FeeRecipients,
     custody: &NodeCustodyColumns,
+    ahead: Option<&PreparedPayloads>,
     own_version: &ClientVersionV1,
     slot: Slot,
     randao_reveal: BlsSignature,
@@ -468,9 +483,18 @@ async fn produce(
     let (local, el_version) = tokio::join!(
         async {
             match engine {
-                Some(engine) => {
-                    Some(build_local(store, engine, fee_recipients, custody, &prepared, slot).await)
-                }
+                Some(engine) => Some(
+                    build_local(
+                        store,
+                        engine,
+                        fee_recipients,
+                        custody,
+                        &prepared,
+                        ahead,
+                        slot,
+                    )
+                    .await,
+                ),
                 None => None,
             }
         },
@@ -628,8 +652,8 @@ fn candidate_bids(
         .collect()
 }
 
-/// The chain-side half of production: pick the parent payload branch, advance
-/// the head state to `slot` and derive the payload inputs from it.
+/// The chain-side half of production, shared with the `payload_attributes`
+/// event ([`prepare_gloas_proposal`]), then the reveal's check.
 fn prepare(
     store: &Store,
     market: &SharedBuilderMarket,
@@ -637,67 +661,29 @@ fn prepare(
     randao_reveal: BlsSignature,
     randao: RandaoVerification,
 ) -> Result<Prepared, ApiError> {
-    let config = store.config();
     let (head_root, head_state) = head(store)?;
-    let head_slot = head_state.slot();
-    if slot <= head_slot {
-        return Err(ApiError::BadRequest("slot is not after the head block"));
-    }
-
-    // The payload branch of the head: the one fork choice recorded, or, when
-    // it has not been recorded for this head yet, a fresh walk.
-    let payload_status = match store.head_payload_status() {
-        Some(status) => status,
-        None => {
-            get_head_node(store, &config)
-                .map_err(|_| ApiError::Internal("fork choice could not name the head"))?
-                .payload_status
-        }
-    };
-    let node = ForkChoiceNode {
-        root: head_root,
-        payload_status,
-    };
-    let build_on_full = should_build_on_full(store, node, slot)
-        .map_err(|_| ApiError::Internal("could not decide which parent payload to build on"))?;
-    debug_assert_ne!(payload_status, PayloadStatus::Pending);
-
-    let head_is_gloas = matches!(
-        store.get_signed_block(&head_root),
-        Ok(Some(containers::SignedBeaconBlock::Gloas(_)))
-    );
-    let parent_requests = if build_on_full && head_is_gloas {
-        store
-            .get_execution_payload_envelope(&head_root)
-            .map_err(|_| ApiError::Internal("store read failed"))?
-            .ok_or(ApiError::ServiceUnavailable(
+    let proposal = prepare_gloas_proposal(store, market, head_root, &head_state, slot).map_err(
+        |err| match err {
+            ProposalError::NotAfterHead => ApiError::BadRequest("slot is not after the head block"),
+            ProposalError::ParentEnvelopeMissing => ApiError::ServiceUnavailable(
                 "the parent's payload envelope is not held to build on",
-            ))?
-            .message
-            .execution_requests
-    } else {
-        ExecutionRequests::default()
-    };
-
-    let state = advance_to_slot(&head_state, slot, &config)
-        .map_err(|_| ApiError::Internal("advancing the head state failed"))?;
-    let proposer = get_beacon_proposer_index(&state)
-        .map_err(|_| ApiError::Internal("no proposer for the slot"))?;
+            ),
+            ProposalError::Internal(message) => ApiError::Internal(message),
+        },
+    )?;
     if randao == RandaoVerification::Verify {
-        verify_randao_reveal(&state, proposer, randao_reveal)?;
+        verify_randao_reveal(&proposal.state, proposal.proposer, randao_reveal)?;
     }
-    let mut inputs = gloas_payload_inputs(&state, build_on_full, &parent_requests, &config)
-        .map_err(|_| ApiError::Internal("computing the payload attributes failed"))?;
-
-    // The proposer's signed preferences for this slot, under the dependent root
-    // the head's chain gives it. They name the fee recipient and gas target the
-    // bids on the slot were judged against, so the self-build follows them too.
-    let preferences = dependent_root_at(&head_state, head_root, slot)
-        .and_then(|dependent_root| market.preferences(slot, dependent_root))
-        .filter(|signed| signed.message.validator_index == proposer);
-    if let Some(preferences) = &preferences {
-        inputs.target_gas_limit = preferences.message.target_gas_limit;
-    }
+    let GloasProposal {
+        state,
+        inputs,
+        proposer,
+        head_root,
+        head_slot,
+        parent_requests,
+        preferences,
+        pubkey_indices,
+    } = proposal;
     Ok(Prepared {
         state,
         inputs,
@@ -706,7 +692,11 @@ fn prepare(
         head_slot,
         parent_requests,
         preferences,
-        options: BlockProcessingOptions { randao },
+        options: BlockProcessingOptions {
+            randao,
+            ..Default::default()
+        },
+        pubkey_indices,
     })
 }
 
@@ -720,10 +710,13 @@ fn verify_randao_reveal(
     let epoch = compute_epoch_at_slot(state.slot());
     let domain = get_domain(state, constants::DOMAIN_RANDAO, Some(epoch));
     let signing_root = compute_signing_root(epoch.hash_tree_root(), domain);
-    let pubkey = state
-        .validator(proposer)
-        .map_err(|_| ApiError::Internal("the proposer is not in the registry"))?
-        .pubkey;
+    let pubkey = bls::IndexedPubkey {
+        index: proposer,
+        pubkey: state
+            .validator(proposer)
+            .map_err(|_| ApiError::Internal("the proposer is not in the registry"))?
+            .pubkey,
+    };
     if bls::verify(&pubkey, signing_root, &randao_reveal) {
         Ok(())
     } else {
@@ -739,9 +732,10 @@ async fn build_local(
     fee_recipients: &FeeRecipients,
     custody: &NodeCustodyColumns,
     prepared: &Prepared,
+    ahead: Option<&PreparedPayloads>,
     slot: Slot,
 ) -> Result<LocalBuild, ApiError> {
-    let built = build_payload(store, engine, fee_recipients, custody, prepared).await?;
+    let built = build_payload(store, engine, fee_recipients, custody, prepared, ahead).await?;
     let bundle = &built.blobs_bundle;
     if bundle.commitments.len() != bundle.blobs.len()
         || bundle.proofs.len()
@@ -761,70 +755,75 @@ async fn build_local(
 }
 
 /// Where a self-built payload's fee recipient comes from: the proposer's signed
-/// preferences, else `prepare_beacon_proposer`'s, else the zero address.
+/// preferences, else `prepare_beacon_proposer`'s, else
+/// `--fallback-fee-recipient`, else the zero address.
 fn fee_recipient_for(fee_recipients: &FeeRecipients, prepared: &Prepared) -> ExecutionAddress {
-    if let Some(preferences) = &prepared.preferences {
-        debug!(
-            proposer = prepared.proposer,
-            "Using the signed proposer preferences' fee recipient"
-        );
-        return preferences.message.fee_recipient;
-    }
-    let prepared_recipient = fee_recipients
-        .lock()
-        .expect("fee recipient lock poisoned")
-        .get(&prepared.proposer)
-        .copied();
-    match prepared_recipient {
-        Some(recipient) => {
+    let proposer = prepared.proposer;
+    let (recipient, source) =
+        gloas_fee_recipient(fee_recipients, proposer, prepared.preferences.as_ref());
+    match source {
+        FeeRecipientSource::Preferences => {
             debug!(
-                proposer = prepared.proposer,
+                proposer,
+                "Using the signed proposer preferences' fee recipient"
+            );
+        }
+        FeeRecipientSource::Prepared => {
+            debug!(
+                proposer,
                 "Using the fee recipient from prepare_beacon_proposer"
             );
-            recipient
         }
-        None => {
-            warn!(
-                proposer = prepared.proposer,
-                "No fee recipient for the proposer; using the zero address"
+        FeeRecipientSource::Fallback => {
+            debug!(
+                proposer,
+                "No fee recipient for the proposer; using --fallback-fee-recipient"
             );
-            ExecutionAddress::ZERO
+        }
+        FeeRecipientSource::Unknown => {
+            warn!(
+                proposer,
+                "No fee recipient for the proposer and no --fallback-fee-recipient; using the zero address"
+            );
         }
     }
+    recipient
 }
 
-/// Ask the execution client to build on the chosen parent payload for the
-/// prepared slot, then collect what it built.
+/// The execution client's payload for the prepared slot, on the chosen parent
+/// payload.
 ///
-/// Collected straight away rather than after waiting, as the fulu path does: the
-/// execution client starts with a valid payload and improves it, so an early
-/// `getPayload` always answers, and the validator client asks at the start of
-/// the slot, when the block is due.
+/// The chain actor starts the build a third of a slot ahead, and again when
+/// its inputs change ([`PreparedPayloads`]). When one of those builds has
+/// exactly these attributes it is collected ([`prepared_build`]: at once, the
+/// execution client having filled it since, unless it started less than
+/// [`PAYLOAD_BUILD_WINDOW`] ago). Otherwise the build starts here and is
+/// collected after [`PAYLOAD_BUILD_WINDOW`], as on fulu.
 async fn build_payload(
     store: &Store,
     engine: &EngineClient,
     fee_recipients: &FeeRecipients,
     custody: &NodeCustodyColumns,
     prepared: &Prepared,
+    ahead: Option<&PreparedPayloads>,
 ) -> Result<BuiltGloasPayload, ApiError> {
-    let inputs = &prepared.inputs;
     let fee_recipient = fee_recipient_for(fee_recipients, prepared);
-    let forkchoice = ForkchoiceStateV1 {
-        head_block_hash: inputs.head_block_hash,
-        safe_block_hash: checkpoint_hash(store, store.beacon_justified_checkpoint().root),
-        finalized_block_hash: checkpoint_hash(store, store.beacon_finalized_checkpoint().root),
-    };
-    let attributes = PayloadAttributesV4 {
-        v3: PayloadAttributesV3 {
-            timestamp: inputs.timestamp,
-            prev_randao: inputs.prev_randao,
-            suggested_fee_recipient: fee_recipient,
-            withdrawals: inputs.withdrawals.clone(),
-            parent_beacon_block_root: inputs.parent_beacon_block_root,
-        },
-        slot_number: inputs.slot_number,
-        target_gas_limit: inputs.target_gas_limit,
-    };
+    let forkchoice =
+        building_forkchoice_state(store, prepared.head_root, prepared.inputs.head_block_hash);
+    let attributes = payload_attributes_v4(&prepared.inputs, fee_recipient);
+    let slot = prepared.inputs.slot_number;
+    let key = BuildAttributes::V4(attributes.clone());
+    if let Some(payload_id) = prepared_build(ahead, slot, forkchoice.head_block_hash, &key).await {
+        match engine.get_payload_v6(payload_id).await {
+            Ok(built) => {
+                info!(%slot, "Collected the payload build started ahead of the slot");
+                return Ok(built);
+            }
+            Err(err) => {
+                warn!(%slot, %err, "Collecting the payload build started ahead failed; building now");
+            }
+        }
+    }
     let custody_columns = CustodyColumns::from_indices(custody.0.iter().copied());
     let (status, payload_id) = engine
         .forkchoice_updated_v4_with_attributes(&forkchoice, &attributes, custody_columns)
@@ -839,6 +838,7 @@ async fn build_payload(
             "the execution client declined to build a payload",
         ));
     };
+    tokio::time::sleep(PAYLOAD_BUILD_WINDOW).await;
     engine.get_payload_v6(payload_id).await.map_err(|err| {
         warn!(%err, "getPayloadV6 failed");
         ApiError::ServiceUnavailable("the execution client did not return a payload")
@@ -865,6 +865,7 @@ fn assemble(
         head_slot,
         parent_requests,
         options,
+        pubkey_indices,
         ..
     } = prepared;
     let attestations = pack_gloas_attestations(state, candidates);
@@ -891,7 +892,7 @@ fn assemble(
     };
     let operations = attestations.len() + payload_attestations.len();
     let attempt = inputs(attestations, payload_attestations, sync_aggregate);
-    match assemble_gloas_block(state, attempt, config, *options) {
+    match assemble_gloas_block(state, attempt, config, pubkey_indices, *options) {
         Ok(produced) => Ok(produced),
         // The packers check every operation's signature against this state, and
         // the sync aggregate was verified above, so this should not happen; but
@@ -899,7 +900,7 @@ fn assemble(
         Err(err) if operations > 0 || has_sync_aggregate => {
             warn!(slot = state.slot(), %err, "Block with operations failed to build; retrying without");
             let bare = inputs(Vec::new(), Vec::new(), empty_sync_aggregate());
-            assemble_gloas_block(state, bare, config, *options)
+            assemble_gloas_block(state, bare, config, pubkey_indices, *options)
                 .map_err(|_| ApiError::Internal("the block failed to build"))
         }
         Err(_) => Err(ApiError::Internal("the block failed to build")),
@@ -923,6 +924,7 @@ fn assemble_on_bid(
         head_slot,
         parent_requests,
         options,
+        pubkey_indices,
         ..
     } = prepared;
     let attestations = pack_gloas_attestations(state, candidates);
@@ -941,13 +943,20 @@ fn assemble_on_bid(
         state,
         inputs(attestations, payload_attestations),
         config,
+        pubkey_indices,
         *options,
     ) {
         Ok(block) => Ok(block),
         Err(err) if operations > 0 => {
             warn!(slot = state.slot(), %err, "Bid block with operations failed to build; retrying without");
-            assemble_gloas_block_on_bid(state, inputs(Vec::new(), Vec::new()), config, *options)
-                .map_err(|_| ApiError::Internal("the block failed to build"))
+            assemble_gloas_block_on_bid(
+                state,
+                inputs(Vec::new(), Vec::new()),
+                config,
+                pubkey_indices,
+                *options,
+            )
+            .map_err(|_| ApiError::Internal("the block failed to build"))
         }
         Err(_) => Err(ApiError::Internal("the block failed to build")),
     }
@@ -1022,16 +1031,40 @@ async fn post_envelope(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(cache): Extension<PayloadCache>,
+    events: Option<Extension<EventBus>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    post_envelope_waiting(&store, &p2p, &cache, &headers, &body, BLOCK_WAIT).await
+    post_envelope_emitting(
+        &store,
+        &p2p,
+        &cache,
+        events.as_deref(),
+        &headers,
+        &body,
+        BLOCK_WAIT,
+    )
+    .await
 }
 
+/// [`post_envelope_emitting`] without an event bus, for the handler's tests.
+#[cfg(test)]
 async fn post_envelope_waiting(
     store: &Store,
     p2p: &RpcToP2PRef,
     cache: &PayloadCache,
+    headers: &HeaderMap,
+    body: &[u8],
+    block_wait: Duration,
+) -> Response {
+    post_envelope_emitting(store, p2p, cache, None, headers, body, block_wait).await
+}
+
+async fn post_envelope_emitting(
+    store: &Store,
+    p2p: &RpcToP2PRef,
+    cache: &PayloadCache,
+    events: Option<&EventBus>,
     headers: &HeaderMap,
     body: &[u8],
     block_wait: Duration,
@@ -1160,12 +1193,19 @@ async fn post_envelope_waiting(
 
     let sidecars: Vec<DataColumnSidecar> =
         sidecars.into_iter().map(DataColumnSidecar::Gloas).collect();
+    let accepted = GossipEvent::ExecutionPayloadGossip {
+        slot: block_slot,
+        builder_index: signed.message.builder_index,
+        block_hash: signed.message.payload.block_hash,
+        block_root,
+    };
     if p2p
         .publish_execution_payload_envelope(Box::new(signed), sidecars)
         .is_err()
     {
         return ApiError::Internal("the network actor is not running").into_response();
     }
+    emit_accepted(events, || accepted);
     StatusCode::OK.into_response()
 }
 
@@ -1174,9 +1214,11 @@ mod tests {
     use super::*;
     use crate::test_utils::{RecordingNetwork, beacon_store_with_config};
     use axum::{body::Body, http::Request};
+    use ethlambda_state_transition::beacon::gloas_block_production::gloas_payload_inputs;
     use ethlambda_state_transition::beacon::gloas_block_production::test_support::{
         config, post_state, produce as produce_block, sign_block, sign_envelope, state_to_build_on,
     };
+    use ethlambda_state_transition::beacon::helpers::accessors::get_beacon_proposer_index;
     use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
@@ -1198,9 +1240,18 @@ mod tests {
     }
 
     fn produce_app(store: Store, engine: Option<EngineClient>) -> Router {
+        produce_app_with_sync(store, engine, SyncStatus::Synced)
+    }
+
+    fn produce_app_with_sync(
+        store: Store,
+        engine: Option<EngineClient>,
+        sync: SyncStatus,
+    ) -> Router {
         routes()
             .with_state(store)
             .layer(Extension(engine))
+            .layer(Extension(SyncStatusController::new(sync)))
             .layer(Extension(SharedSyncCommitteePool::default()))
             .layer(Extension(SharedPayloadAttestationPool::default()))
             .layer(Extension(SharedBuilderMarket::default()))
@@ -1268,6 +1319,21 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// The syncing refusal precedes the execution-client one, so the message
+    /// tells the two apart.
+    #[tokio::test]
+    async fn producing_on_a_syncing_node_is_a_503() {
+        let (store, head_slot) = gloas_scheduled_store();
+        let app = produce_app_with_sync(store, None, SyncStatus::Syncing);
+        let (status, json) = respond(
+            app,
+            produce_request(head_slot + 1, "&include_payload=true", EMPTY_CONFIG),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json["message"], "the node is syncing");
     }
 
     #[tokio::test]
@@ -1517,7 +1583,14 @@ mod tests {
             test_support::{payload_for, randao_reveal},
         };
         let requests = ExecutionRequests::default();
-        let inputs = gloas_payload_inputs(state, true, &requests, &config()).unwrap();
+        let inputs = gloas_payload_inputs(
+            state,
+            true,
+            &requests,
+            &config(),
+            &PubkeyIndexCache::default(),
+        )
+        .unwrap();
         assemble_gloas_block(
             state,
             GloasBlockInputs {
@@ -1533,6 +1606,7 @@ mod tests {
                 execution_requests: ExecutionRequests::default(),
             },
             &config(),
+            &PubkeyIndexCache::default(),
             ethlambda_state_transition::beacon::stf::block::BlockProcessingOptions::default(),
         )
         .unwrap()
@@ -1571,7 +1645,14 @@ mod tests {
             payload_for, randao_reveal,
         };
         let requests = ExecutionRequests::default();
-        let inputs = gloas_payload_inputs(state, true, &requests, &config()).unwrap();
+        let inputs = gloas_payload_inputs(
+            state,
+            true,
+            &requests,
+            &config(),
+            &PubkeyIndexCache::default(),
+        )
+        .unwrap();
         let built = BuiltGloasPayload {
             execution_payload: payload_for(&inputs),
             block_value: Default::default(),
@@ -1588,6 +1669,7 @@ mod tests {
             parent_requests: requests.clone(),
             preferences: None,
             options: BlockProcessingOptions::default(),
+            pubkey_indices: Default::default(),
         };
         assemble(
             &config(),
@@ -1854,7 +1936,14 @@ mod tests {
         let commitment = blob_to_kzg_commitment(&blob).unwrap();
         let (_, proofs) = compute_cells_and_kzg_proofs(&blob).unwrap();
         let requests = ExecutionRequests::default();
-        let inputs = gloas_payload_inputs(&state, true, &requests, &config()).unwrap();
+        let inputs = gloas_payload_inputs(
+            &state,
+            true,
+            &requests,
+            &config(),
+            &PubkeyIndexCache::default(),
+        )
+        .unwrap();
         let produced = assemble_gloas_block(
             &state,
             GloasBlockInputs {
@@ -1870,6 +1959,7 @@ mod tests {
                 execution_requests: ExecutionRequests::default(),
             },
             &config(),
+            &PubkeyIndexCache::default(),
             ethlambda_state_transition::beacon::stf::block::BlockProcessingOptions::default(),
         )
         .unwrap();

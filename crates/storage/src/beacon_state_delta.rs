@@ -21,7 +21,7 @@
 //! `insert_state`/`get_state` (in `store.rs`) call into this module for the
 //! beacon arm: `insert_state` writes a snapshot at anchors and a
 //! [`frame`]d [`encode`] otherwise, and `get_state` follows the frame's base
-//! and [`decode`]s it back, via [`unframe`].
+//! and decodes it back ([`try_decode`]), via [`unframe`].
 //!
 //! The base of a delta is the nearest snapshot on the state's branch, not its
 //! parent. A read is then one snapshot plus one delta, whatever the state's
@@ -63,25 +63,30 @@ pub(crate) fn encode(target: &[u8], base: &[u8]) -> Vec<u8> {
     })
 }
 
-/// The inverse of [`encode`].
+/// The inverse of [`encode`], for a delta known to be sound: the writer's own
+/// round trip and tests. Panics where [`try_decode`] returns `Err`.
+pub(crate) fn decode(delta: &[u8], base: &[u8], target_len: usize) -> Vec<u8> {
+    try_decode(delta, base, target_len).unwrap_or_else(|err| panic!("{err}"))
+}
+
+/// The inverse of [`encode`], for a delta read back from storage.
 ///
 /// `target_len` comes from the frame, so the output buffer is sized exactly
-/// rather than at `(delta + base) * 2`. Panics on a delta this build cannot
+/// rather than at `(delta + base) * 2`. `Err` on a delta this build cannot
 /// apply: `from_db_state` has already rejected a directory of the wrong
-/// format version, so anything reaching here is corruption rather than an old
-/// database, which matches how every other read in this crate treats a bad
-/// value.
+/// format version, so anything failing here is corruption rather than an old
+/// database, and the state read reports it rather than panicking.
 ///
 /// A `target_len` of zero is [`encode`]'s empty-target case; the empty
 /// output stands in directly for the same reason encode short-circuits it.
-pub(crate) fn decode(delta: &[u8], base: &[u8], target_len: usize) -> Vec<u8> {
+pub(crate) fn try_decode(delta: &[u8], base: &[u8], target_len: usize) -> Result<Vec<u8>, String> {
     if target_len == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let output_buffer_len =
-        u32::try_from(target_len).expect("target length fits a u32 at beacon scale");
-    xdelta3::decode_with_output_len(delta, base, output_buffer_len).unwrap_or_else(|err| {
-        panic!("xdelta3 decode failed against exact target length {target_len}: {err:?}")
+    let output_buffer_len = u32::try_from(target_len)
+        .map_err(|_| format!("target length {target_len} does not fit a u32"))?;
+    xdelta3::decode_with_output_len(delta, base, output_buffer_len).map_err(|err| {
+        format!("xdelta3 decode failed against exact target length {target_len}: {err:?}")
     })
 }
 
@@ -230,7 +235,7 @@ pub(crate) mod tests {
     /// default key is enough to get the field's length right.
     fn empty_sync_committee() -> altair::SyncCommittee {
         altair::SyncCommittee {
-            pubkeys: vec![Default::default(); preset::SYNC_COMMITTEE_SIZE]
+            pubkeys: vec![Default::default(); preset::sync_committee_size()]
                 .try_into()
                 .expect("built at exactly SYNC_COMMITTEE_SIZE"),
             aggregate_pubkey: Default::default(),
@@ -318,13 +323,13 @@ pub(crate) mod tests {
             genesis_validators_root: H256::ZERO,
             // An interior slot of its epoch, well clear of a boundary, since
             // `advance_one_slot` needs a `+= 1` that does not itself cross one.
-            slot: preset::SLOTS_PER_EPOCH * 2,
+            slot: preset::slots_per_epoch() * 2,
             fork: Default::default(),
             latest_block_header: Default::default(),
-            block_roots: vec![H256::ZERO; preset::SLOTS_PER_HISTORICAL_ROOT]
+            block_roots: vec![H256::ZERO; preset::slots_per_historical_root()]
                 .try_into()
                 .expect("the vector is built at its exact length"),
-            state_roots: vec![H256::ZERO; preset::SLOTS_PER_HISTORICAL_ROOT]
+            state_roots: vec![H256::ZERO; preset::slots_per_historical_root()]
                 .try_into()
                 .expect("the vector is built at its exact length"),
             historical_roots: Default::default(),
@@ -337,10 +342,10 @@ pub(crate) mod tests {
             balances: vec![preset::MIN_ACTIVATION_BALANCE; count]
                 .try_into()
                 .expect("`count` is far below VALIDATOR_REGISTRY_LIMIT"),
-            randao_mixes: vec![H256::ZERO; preset::EPOCHS_PER_HISTORICAL_VECTOR]
+            randao_mixes: vec![H256::ZERO; preset::epochs_per_historical_vector()]
                 .try_into()
                 .expect("the vector is built at its exact length"),
-            slashings: vec![0; preset::EPOCHS_PER_SLASHINGS_VECTOR]
+            slashings: vec![0; preset::epochs_per_slashings_vector()]
                 .try_into()
                 .expect("the vector is built at its exact length"),
             previous_epoch_participation: vec![0u8; count]
@@ -395,7 +400,7 @@ pub(crate) mod tests {
             body_root: root_for_index(state.slot),
         };
 
-        let ring_index = (state.slot as usize) % preset::SLOTS_PER_HISTORICAL_ROOT;
+        let ring_index = (state.slot as usize) % preset::slots_per_historical_root();
         state.block_roots[ring_index] = root_for_index(state.slot);
         state.state_roots[ring_index] = root_for_index(state.slot + 1);
 
@@ -407,9 +412,9 @@ pub(crate) mod tests {
 
         // One slot's attesters: one epoch's worth of committees split across
         // SLOTS_PER_EPOCH slots.
-        let attesters = VALIDATOR_COUNT / preset::SLOTS_PER_EPOCH as usize;
-        for participation in state.current_epoch_participation[..attesters].iter_mut() {
-            *participation = 0b0000_0111;
+        let attesters = VALIDATOR_COUNT / preset::slots_per_epoch() as usize;
+        for index in 0..attesters {
+            state.current_epoch_participation[index] = 0b0000_0111;
         }
 
         state.latest_execution_payload_header = execution_payload_header_for_slot(state.slot);
@@ -425,9 +430,9 @@ pub(crate) mod tests {
         let mut state = base.clone();
         // Repositioned to the last slot of its own epoch, so the `+= 1` below
         // is a genuine epoch crossing regardless of where `base` itself sits.
-        state.slot = (base.slot / preset::SLOTS_PER_EPOCH + 1) * preset::SLOTS_PER_EPOCH - 1;
+        state.slot = (base.slot / preset::slots_per_epoch() + 1) * preset::slots_per_epoch() - 1;
         state.slot += 1;
-        let epoch = state.slot / preset::SLOTS_PER_EPOCH;
+        let epoch = state.slot / preset::slots_per_epoch();
 
         for index in 0..state.balances.len() {
             state.balances[index] = balance_for_index(index);
@@ -453,9 +458,9 @@ pub(crate) mod tests {
         state.previous_epoch_participation =
             std::mem::replace(&mut state.current_epoch_participation, zeroed_participation);
 
-        let randao_index = (epoch as usize) % preset::EPOCHS_PER_HISTORICAL_VECTOR;
+        let randao_index = (epoch as usize) % preset::epochs_per_historical_vector();
         state.randao_mixes[randao_index] = root_for_index(epoch);
-        let slashings_index = (epoch as usize) % preset::EPOCHS_PER_SLASHINGS_VECTOR;
+        let slashings_index = (epoch as usize) % preset::epochs_per_slashings_vector();
         state.slashings[slashings_index] = balance_for_index(slashings_index);
 
         state.previous_justified_checkpoint = state.current_justified_checkpoint;

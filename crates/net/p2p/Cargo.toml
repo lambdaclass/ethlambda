@@ -13,6 +13,7 @@ version.workspace = true
 ethlambda-network-api.workspace = true
 ethlambda-storage.workspace = true
 ethlambda-metrics.workspace = true
+ethlambda-telemetry.workspace = true
 ethlambda-types.workspace = true
 # For `verify_data_column_sidecar`, the one sidecar check cheap enough to run
 # in the gossip loop: pure structural validation, no KZG. `blst` and `c-kzg`
@@ -59,18 +60,32 @@ either = "1"
 tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
 thiserror.workspace = true
+# Bounds `beacon::engine_columns::PublishedColumns`, like the gossip seen caches.
+lru.workspace = true
 
 rand = "0.8"
 
 # Required for NodeEnr parsing.
 #
-# Pinned to an ethrex release tag, for the unified discovery module, the peer
-# table, and the `PeerFilter` seam this crate builds on. A tag rather than a
+# Pinned to an exact ethrex commit, for the unified discovery module, the peer
+# table, and the `PeerFilter` seam this crate builds on. A pin rather than a
 # branch: a `main` that moves under us would change what this crate builds
 # against with nothing in the manifest saying so.
-ethrex-p2p = { git = "https://github.com/lambdaclass/ethrex", tag = "v25.0.0" }
-ethrex-rlp = { git = "https://github.com/lambdaclass/ethrex", tag = "v25.0.0" }
-ethrex-common = { git = "https://github.com/lambdaclass/ethrex", tag = "v25.0.0" }
+#
+# The commit is ethrex's `spawned-v0.9-full` branch (ethrex's Spawned 0.8
+# adoption ported to the 0.9 unified start, on the same spawned git rev as
+# this workspace), not a release tag: every ethrex tag so far is on an older
+# Spawned, and the discovery server and peer table this crate starts are
+# Spawned actors, so a tag would run a second, older actor runtime beside ours.
+# Move back to a tag once ethrex releases on Spawned 0.9.
+#
+# Until then the commit is reachable only from that PR's branch. A squash merge
+# and branch deletion there would leave it unreachable, and a build without a
+# cached copy could no longer fetch it: re-pin to the merge commit on ethrex
+# `main` (or a tag) as soon as that PR merges.
+ethrex-p2p = { git = "https://github.com/lambdaclass/ethrex", rev = "dec5be06827bab9fccc3581382b81bb91d295cf2" }
+ethrex-rlp = { git = "https://github.com/lambdaclass/ethrex", rev = "dec5be06827bab9fccc3581382b81bb91d295cf2" }
+ethrex-common = { git = "https://github.com/lambdaclass/ethrex", rev = "dec5be06827bab9fccc3581382b81bb91d295cf2" }
 
 # `rand` seeds the throwaway signing keys the ENR tests build records with.
 secp256k1.workspace = true
@@ -88,3 +103,6 @@ hex.workspace = true
 # Mock chain actors for the forwarding tests: an `ActorRef<Mock>` stands in for
 # any protocol ref, so tests need no hand-written protocol stubs.
 spawned-test.workspace = true
+# `test-utils` for `helpers::test_state`: a test that needs a stored post-state
+# builds one with it.
+ethlambda-state-transition = { workspace = true, features = ["test-utils"] }

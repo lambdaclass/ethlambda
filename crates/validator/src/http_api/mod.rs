@@ -12,18 +12,24 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Router};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::Error;
+use crate::beacon_node::BeaconNodeApi;
 use crate::proposer_settings::ProposerSettings;
 use crate::secure_fs;
+use crate::signing::SigningContext;
+use crate::slot_clock::SlotClock;
 
 pub mod keystores;
 pub mod proposer;
+pub mod remotekeys;
+pub mod voluntary_exit;
 
 pub use keystores::SharedStore;
 
@@ -40,7 +46,7 @@ pub struct KeymanagerContext {
     pub validators_dir: PathBuf,
     pub secrets_dir: PathBuf,
     /// Serializes the open-mutate-save cycle over the validator definitions
-    /// file across concurrent import/delete requests.
+    /// file across concurrent import, delete and proposer-settings requests.
     ///
     /// `store`'s `RwLock` does not close this on its own: an import or delete
     /// takes a fresh [`crate::keys::ValidatorDefinitions`] snapshot from disk
@@ -52,12 +58,31 @@ pub struct KeymanagerContext {
     /// each handler across its entire read-modify-write cycle (not just
     /// `store`), is what actually orders those cycles.
     ///
-    /// Guards the file only, never `store`: holding it across the slow
-    /// EIP-2335 key derivation an import performs must not stall the duty
-    /// loop, which only ever waits on `store`. Where a handler needs both,
-    /// it takes this one first and `store` second, consistently, so the two
-    /// never deadlock against each other.
+    /// Every keymanager handler that changes the store or the file holds it
+    /// until both changes are done, so the two are always judged and changed
+    /// together: a handler that released it between writing the file and
+    /// inserting into the store would let a concurrent delete land in the
+    /// gap and leave memory and disk disagreeing.
+    ///
+    /// The duty loop never takes it, so holding it across the slow EIP-2335
+    /// key derivation an import performs stalls only other keymanager
+    /// requests, a `feerecipient`, `graffiti` or `gas_limit` call among
+    /// them: one made during a full import waits for the import to finish.
+    /// Where a handler needs both, it takes this one first and
+    /// `store` second, consistently, so the two never deadlock against each
+    /// other, and it holds `store` only for in-memory work, never across file
+    /// I/O or the derivation.
     pub definitions_lock: Arc<Mutex<()>>,
+    /// `--web3signer-url`: the signer a remote key imported without a `url`
+    /// of its own is assigned to. `None` makes such an import an error.
+    pub default_remote_signer: Option<String>,
+    /// Where the `voluntary_exit` route resolves a key's validator index.
+    pub beacon_node: Arc<dyn BeaconNodeApi>,
+    /// What the `voluntary_exit` route signs with.
+    pub signing: Arc<SigningContext>,
+    /// What the `voluntary_exit` route reads the current epoch from when the
+    /// caller names none.
+    pub clock: SlotClock,
     /// Whether the last save of the definitions file replaced it without
     /// flushing the directory, so its last change may not survive a power
     /// loss. Set and cleared by `keystores::save_definitions`; read where a
@@ -69,6 +94,7 @@ pub struct KeymanagerContext {
 }
 
 /// The file the generated token is written to, inside the validators directory.
+/// Neither read nor written when `--keymanager-token-file` names another file.
 pub const API_TOKEN_FILE: &str = "api-token.txt";
 
 /// The shortest token this will accept from an existing file.
@@ -81,7 +107,72 @@ pub const API_TOKEN_FILE: &str = "api-token.txt";
 /// [`load_or_create_token`] for why zero was not safe.
 const MIN_TOKEN_LEN: usize = 16;
 
-/// Read the API token, generating one if the file does not exist.
+/// The keymanager API's bearer token: read from `token_file` when the operator
+/// named one (`--keymanager-token-file`), otherwise from [`API_TOKEN_FILE`] in
+/// `validators_dir`, generated there if absent.
+pub fn load_token(validators_dir: &Path, token_file: Option<&Path>) -> crate::Result<String> {
+    match token_file {
+        Some(path) => load_token_file(path),
+        None => load_or_create_token(validators_dir),
+    }
+}
+
+/// Read the API token from a file the operator supplies, with the checks
+/// [`load_or_create_token`] applies to its own file.
+///
+/// Read only: nothing here writes or creates `path`. The file is the
+/// operator's, typically one token shared with tooling that calls several
+/// clients' keymanager APIs, so a missing or unusable file is an error rather
+/// than a cue to generate a token that tooling would not hold.
+fn load_token_file(path: &Path) -> crate::Result<String> {
+    let contents = std::fs::read_to_string(path).map_err(|source| Error::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let remedy =
+        format!("write a token of at least {MIN_TOKEN_LEN} visible ASCII characters to it");
+    let token = checked_token(path, &contents, &remedy)?;
+    info!(path = %path.display(), "Read the keymanager API token");
+    Ok(token)
+}
+
+/// `contents` trimmed, or an error if that is not a token a request can
+/// carry, or is shorter than [`MIN_TOKEN_LEN`]. `remedy` ends the error,
+/// telling the operator what to do about it.
+fn checked_token(path: &Path, contents: &str, remedy: &str) -> crate::Result<String> {
+    let token = contents.trim();
+    // A request carries the token in its `Authorization` header, which
+    // `require_bearer` reads through `HeaderValue::to_str`: visible ASCII,
+    // spaces and tabs, nothing else. A token with anything else (a non-ASCII
+    // character, a line break) would start the client with a keymanager API
+    // no request can authenticate to. Exactly that set, so a token that
+    // worked before this check still does. Checked first, so the length
+    // below counts characters as well as bytes.
+    let carried = |c: &char| c.is_ascii_graphic() || *c == ' ' || *c == '\t';
+    if let Some(unusable) = token.chars().find(|c| !carried(c)) {
+        return Err(Error::Keystore {
+            path: path.display().to_string(),
+            reason: format!(
+                "the API token file holds {unusable:?}, which an Authorization header cannot \
+                 carry (only visible ASCII characters, spaces and tabs); {remedy}"
+            ),
+        });
+    }
+    if token.len() < MIN_TOKEN_LEN {
+        return Err(Error::Keystore {
+            path: path.display().to_string(),
+            reason: format!(
+                "the API token file holds {} characters, which is below the {MIN_TOKEN_LEN} \
+                 required; {remedy}",
+                token.len()
+            ),
+        });
+    }
+    Ok(token.to_string())
+}
+
+/// Read the API token from [`API_TOKEN_FILE`] in `validators_dir`, generating
+/// one if the file does not exist.
 ///
 /// # An empty file is refused, not accepted
 ///
@@ -93,9 +184,12 @@ const MIN_TOKEN_LEN: usize = 16;
 /// trailing space strips to `Some("")`, and empty matched empty.
 ///
 /// It was reachable without anyone doing anything unusual:
-/// [`secure_fs::write_private`] opens with `truncate(true)` and then writes,
+/// [`secure_fs::write_private`] opened with `truncate(true)` and then wrote,
 /// so a first boot that failed between those two steps left a zero-byte file
-/// that every later boot accepted.
+/// that every later boot accepted. On unix it now replaces the file by
+/// rename, so a first boot cut partway leaves no token file and the next one
+/// generates a token. The refusal stays for a file written any other way: by
+/// hand, or off unix, where the write still truncates in place.
 ///
 /// Refusing is the right failure here rather than regenerating: a token file
 /// that exists but is unusable means something went wrong that an operator
@@ -104,20 +198,7 @@ const MIN_TOKEN_LEN: usize = 16;
 pub fn load_or_create_token(validators_dir: &Path) -> crate::Result<String> {
     let path = validators_dir.join(API_TOKEN_FILE);
     match std::fs::read_to_string(&path) {
-        Ok(token) => {
-            let token = token.trim().to_string();
-            if token.len() < MIN_TOKEN_LEN {
-                return Err(Error::Keystore {
-                    path: path.display().to_string(),
-                    reason: format!(
-                        "the API token file holds {} characters, which is below the {MIN_TOKEN_LEN} \
-                         required; delete it to have a new token generated",
-                        token.len()
-                    ),
-                });
-            }
-            Ok(token)
-        }
+        Ok(contents) => checked_token(&path, &contents, "delete it to have a new token generated"),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let token = uuid::Uuid::new_v4().simple().to_string();
             secure_fs::write_private(&path, &token).map_err(|source| Error::Io {
@@ -143,6 +224,12 @@ pub fn router(context: KeymanagerContext, token: String) -> Router {
                 .delete(keystores::delete),
         )
         .route(
+            "/eth/v1/remotekeys",
+            get(remotekeys::list)
+                .post(remotekeys::import)
+                .delete(remotekeys::delete),
+        )
+        .route(
             "/eth/v1/validator/{pubkey}/feerecipient",
             get(proposer::get_fee_recipient)
                 .post(proposer::set_fee_recipient)
@@ -160,6 +247,10 @@ pub fn router(context: KeymanagerContext, token: String) -> Router {
                 .post(proposer::set_gas_limit)
                 .delete(proposer::delete_gas_limit),
         )
+        .route(
+            "/eth/v1/validator/{pubkey}/voluntary_exit",
+            post(voluntary_exit::create_signed_voluntary_exit),
+        )
         .with_state(context)
         .layer(middleware::from_fn(require_bearer))
         .layer(Extension(ApiToken(token)))
@@ -172,6 +263,25 @@ pub fn router(context: KeymanagerContext, token: String) -> Router {
 
 /// The largest request body the keymanager API reads.
 const KEYMANAGER_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Serve the keymanager API on `listener` until `shutdown` is cancelled, then
+/// stop accepting requests and return once the ones in flight have answered.
+///
+/// Stopping that way matters to an import. It saves its keys before it
+/// registers them, and takes them off disk again if the registration fails
+/// (see [`keystores::import`]). Dropped in between, as it would be if the
+/// runtime went away under it, it leaves keys that are saved and enabled with
+/// no slashing-protection record, which the next start refuses, and the start
+/// after that.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown: CancellationToken,
+) -> std::io::Result<()> {
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .await
+}
 
 #[derive(Clone)]
 struct ApiToken(String);
@@ -224,8 +334,27 @@ async fn require_bearer(request: Request, next: Next) -> Response {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// The three `voluntary_exit` fields for a test that is not about that
+    /// route: a mock node resolving no validator, mainnet's schedule and a
+    /// clock started at the Unix epoch.
+    pub(crate) fn exit_route_context() -> (Arc<dyn BeaconNodeApi>, Arc<SigningContext>, SlotClock) {
+        use ethlambda_types::beacon::config::Config;
+        use ethlambda_types::beacon::primitives::Root;
+
+        let config = Config::mainnet();
+        let clock = SlotClock::from_config(0, &config);
+        let signing = Arc::new(SigningContext::new(config, Root::ZERO));
+        let node = Arc::new(crate::beacon_node::mock::MockBeaconNode::new());
+        (node, signing, clock)
+    }
+}
+
 #[cfg(all(test, unix))]
-mod tests {
+mod token_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -255,12 +384,31 @@ mod tests {
         assert_eq!(generated, reloaded);
     }
 
+    /// A first boot cut between creating the token's temporary file and
+    /// renaming it into place leaves that temporary behind and no token file.
+    /// The next boot generates a token rather than reading the leftover, and
+    /// clears it.
+    #[test]
+    fn a_token_write_cut_partway_leaves_a_token_to_generate_not_a_short_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let leftover = dir.path().join(format!("{API_TOKEN_FILE}.tmp"));
+        std::fs::write(&leftover, "").expect("writes the leftover");
+
+        let generated = load_or_create_token(dir.path()).expect("generates a token");
+
+        assert!(generated.len() >= MIN_TOKEN_LEN);
+        assert!(!leftover.exists(), "the leftover is cleared");
+        let reloaded = load_or_create_token(dir.path()).expect("reads it back");
+        assert_eq!(generated, reloaded);
+    }
+
     /// The authentication bypass this check exists for.
     ///
-    /// `secure_fs::write_private` truncates before it writes, so a first boot
-    /// that dies between those steps leaves a zero-byte file. Accepting it
-    /// produced an empty expected token, and `ct_eq` matches two empty slices,
-    /// so `Authorization: Bearer ` with a trailing space authenticated.
+    /// `secure_fs::write_private` used to truncate before it wrote, so a
+    /// first boot that died between those steps left a zero-byte file, as it
+    /// still can off unix. Accepting it produced an empty expected token, and
+    /// `ct_eq` matches two empty slices, so `Authorization: Bearer ` with a
+    /// trailing space authenticated.
     #[test]
     fn an_empty_token_file_is_refused_rather_than_accepted() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -301,6 +449,134 @@ mod tests {
         std::fs::write(dir.path().join(API_TOKEN_FILE), chosen).expect("writes it");
 
         assert_eq!(load_or_create_token(dir.path()).expect("accepted"), chosen);
+    }
+
+    /// A `--keymanager-token-file`'s contents as an operator might write them,
+    /// with whitespace around the token and a trailing newline.
+    const SUPPLIED: &str = "  a-token-an-operator-picked\n";
+
+    #[test]
+    fn a_supplied_token_file_is_read_trimmed_and_left_as_it_was() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("keymanager.txt");
+        std::fs::write(&path, SUPPLIED).expect("writes it");
+
+        let token = load_token_file(&path).expect("accepted");
+
+        assert_eq!(token, "a-token-an-operator-picked");
+        let after = std::fs::read_to_string(&path).expect("still there");
+        assert_eq!(after, SUPPLIED, "the file is read, never rewritten");
+    }
+
+    #[test]
+    fn a_short_supplied_token_file_is_refused_without_suggesting_its_deletion() {
+        // Deleting a supplied file only turns this error into a missing-file
+        // one, so the advice the generated file's error gives would be wrong.
+        for contents in ["", "   \n\t  \n", "abc"] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("keymanager.txt");
+            std::fs::write(&path, contents).expect("writes it");
+
+            let err = load_token_file(&path).expect_err("a short token must be refused");
+
+            let Error::Keystore { reason, .. } = err else {
+                panic!("expected the length refusal, got {err}");
+            };
+            assert!(reason.contains("below the"), "should say why: {reason}");
+            assert!(!reason.contains("delete"), "wrong remedy: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_supplied_token_no_request_could_carry_is_refused() {
+        // Long enough, but `require_bearer` reads the header only as visible
+        // ASCII, spaces and tabs, so each would start a keymanager API no
+        // request can authenticate to.
+        for contents in [
+            "token-for-all-clients-\u{fc}",
+            "a-token-an-operator\npicked",
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("keymanager.txt");
+            std::fs::write(&path, contents).expect("writes it");
+
+            let err = load_token_file(&path).expect_err("an unusable token must be refused");
+
+            let Error::Keystore { reason, .. } = err else {
+                panic!("expected the character refusal, got {err}");
+            };
+            assert!(reason.contains("cannot carry"), "should say why: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_supplied_token_with_spaces_inside_is_accepted() {
+        // An `Authorization` header carries spaces and tabs, and
+        // `require_bearer` keeps them after the `Bearer ` prefix, so such a
+        // token authenticates and must not be refused.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("keymanager.txt");
+        std::fs::write(&path, "a shared\tkeymanager token\n").expect("writes it");
+
+        let token = load_token_file(&path).expect("accepted");
+
+        assert_eq!(token, "a shared\tkeymanager token");
+    }
+
+    #[test]
+    fn a_missing_supplied_token_file_is_an_error_and_is_not_created() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("keymanager.txt");
+
+        let err = load_token_file(&path).expect_err("a missing file must not be generated");
+
+        assert!(
+            matches!(&err, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound),
+            "got {err}"
+        );
+        assert!(!path.exists(), "the supplied path must never be written");
+    }
+
+    #[test]
+    fn with_a_token_file_the_validators_directory_gets_no_token_of_its_own() {
+        let validators_dir = tempfile::tempdir().expect("temp dir");
+        let supplied_dir = tempfile::tempdir().expect("temp dir");
+        let path = supplied_dir.path().join("keymanager.txt");
+        let generated = validators_dir.path().join(API_TOKEN_FILE);
+
+        // Missing: an error, not a fallback to the generated file.
+        load_token(validators_dir.path(), Some(&path)).expect_err("a missing file is an error");
+        assert!(!generated.exists());
+        assert!(!path.exists());
+
+        std::fs::write(&path, SUPPLIED).expect("writes it");
+        let token = load_token(validators_dir.path(), Some(&path)).expect("accepted");
+        assert_eq!(token, "a-token-an-operator-picked");
+        assert!(!generated.exists());
+    }
+
+    #[test]
+    fn a_supplied_token_file_wins_over_an_existing_generated_one() {
+        let validators_dir = tempfile::tempdir().expect("temp dir");
+        let generated = load_or_create_token(validators_dir.path()).expect("generates a token");
+        let supplied_dir = tempfile::tempdir().expect("temp dir");
+        let path = supplied_dir.path().join("keymanager.txt");
+        std::fs::write(&path, SUPPLIED).expect("writes it");
+
+        let token = load_token(validators_dir.path(), Some(&path)).expect("accepted");
+
+        assert_eq!(token, "a-token-an-operator-picked");
+        assert_ne!(token, generated);
+    }
+
+    #[test]
+    fn without_a_token_file_the_token_is_generated_as_before() {
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let token = load_token(dir.path(), None).expect("generates a token");
+
+        let written = std::fs::read_to_string(dir.path().join(API_TOKEN_FILE)).expect("written");
+        assert_eq!(token, written);
     }
 
     /// `ct_eq`'s behaviour on empty slices, pinned here because the

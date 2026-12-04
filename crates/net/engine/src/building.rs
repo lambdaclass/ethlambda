@@ -18,7 +18,7 @@ use ethlambda_types::beacon::primitives::{
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::error::EngineError;
-use crate::types::{data, quantity};
+use crate::types::{data, parse_data, parse_fixed, quantity};
 
 /// `PayloadAttributesV3`: what the execution client needs to build the payload
 /// for one slot.
@@ -118,6 +118,9 @@ pub struct BuiltPayload {
     pub blobs_bundle: BlobsBundle,
     /// The EIP-7685 request list, each entry its type byte then its data.
     pub execution_requests: Vec<Vec<u8>>,
+    /// The engine's `shouldOverrideBuilder`: it wants this payload built
+    /// locally whatever a builder bid pays. Absent from an answer means false.
+    pub should_override_builder: bool,
 }
 
 /// `engine_getPayloadV6`'s answer, decoded: [`BuiltPayload`] with Amsterdam's
@@ -150,6 +153,8 @@ pub(crate) struct GetPayloadV5Response {
     execution_payload: ExecutionPayloadJson,
     block_value: String,
     blobs_bundle: BlobsBundleJson,
+    #[serde(default)]
+    should_override_builder: bool,
     #[serde(default)]
     execution_requests: Vec<String>,
 }
@@ -259,6 +264,7 @@ impl TryFrom<GetPayloadV5Response> for BuiltPayload {
             block_value: parse_uint256(&response.block_value)?,
             blobs_bundle,
             execution_requests: decode_requests(&response.execution_requests)?,
+            should_override_builder: response.should_override_builder,
         })
     }
 }
@@ -361,21 +367,6 @@ fn decode(message: &str) -> EngineError {
     EngineError::Decode(message.to_string())
 }
 
-/// A `DATA` of any length.
-fn parse_data(text: &str) -> Result<Vec<u8>, EngineError> {
-    let digits = text
-        .strip_prefix("0x")
-        .ok_or_else(|| decode("DATA must be 0x-prefixed"))?;
-    hex::decode(digits).map_err(|err| EngineError::Decode(format!("DATA is not hex: {err}")))
-}
-
-/// A `DATA` of exactly `N` bytes.
-fn parse_fixed<const N: usize>(text: &str) -> Result<[u8; N], EngineError> {
-    parse_data(text)?.try_into().map_err(|bytes: Vec<u8>| {
-        EngineError::Decode(format!("expected {N} bytes, got {}", bytes.len()))
-    })
-}
-
 /// A `QUANTITY` that fits in 64 bits.
 fn parse_quantity(text: &str) -> Result<u64, EngineError> {
     let digits = text
@@ -452,6 +443,29 @@ mod tests {
         assert_eq!(payload.withdrawals[0].validator_index, 2);
         assert_eq!(uint256(&built.block_value), "0x1bc16d674ec80000");
         assert_eq!(built.execution_requests, vec![vec![0x00, 0xaa]]);
+    }
+
+    #[test]
+    fn a_v5_answer_carries_should_override_builder_and_defaults_it_to_false() {
+        let mut json = response_json();
+        json["shouldOverrideBuilder"] = true.into();
+        let response: GetPayloadV5Response = serde_json::from_value(json).unwrap();
+        assert!(
+            BuiltPayload::try_from(response)
+                .unwrap()
+                .should_override_builder
+        );
+
+        let mut json = response_json();
+        json.as_object_mut()
+            .unwrap()
+            .remove("shouldOverrideBuilder");
+        let response: GetPayloadV5Response = serde_json::from_value(json).unwrap();
+        assert!(
+            !BuiltPayload::try_from(response)
+                .unwrap()
+                .should_override_builder
+        );
     }
 
     #[test]

@@ -1,11 +1,15 @@
-use ethlambda_engine::{CustodyColumns, EngineClient, PayloadStatusV1 as EnginePayloadStatus};
+use ethlambda_engine::{
+    CustodyColumns, EngineClient, EngineError, PayloadStatusV1 as EnginePayloadStatus,
+};
 use ethlambda_network_api::{
     AggregateArrival, BlockAnnouncement, BlockArrival, BlockChainToP2PRef, BlockSource,
     DeferredFrom, FetchRequest, InitP2P,
 };
 use ethlambda_state_transition::beacon::error::Error as BeaconError;
+use ethlambda_state_transition::beacon::fast_confirmation;
 use ethlambda_state_transition::beacon::fork_choice;
 use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt;
+use ethlambda_state_transition::beacon::precheck::{PrecheckError, Reference, precheck_block};
 use ethlambda_state_transition::is_proposer;
 use ethlambda_storage::{ALL_TABLES, CacheKey, Chain, Store};
 use ethlambda_types::{
@@ -34,7 +38,7 @@ use crate::aggregation::{
     run_aggregation_worker,
 };
 use crate::key_manager::ValidatorKeyPair;
-use crate::sync_status::SyncStatusTracker;
+use crate::sync_status::{SyncStatusTracker, SyncThresholds};
 use spawned_concurrency::actor;
 use spawned_concurrency::error::ActorError;
 use spawned_concurrency::message::Message;
@@ -42,21 +46,30 @@ use spawned_concurrency::protocol;
 use spawned_concurrency::send_handler;
 use spawned_concurrency::system::ExecutionGroup;
 use spawned_concurrency::tasks::{
-    ActorRef, ActorStart, Context, Handler, JobKey, JobOptions, JobOutcome, StartError, send_after,
+    ActorRef, ActorStart, Context, Handler, JobHandle, JobKey, JobOptions, JobOutcome, StartError,
+    send_after,
 };
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::beacon_columns::{ColumnParking, ParkedColumn};
 use crate::beacon_envelope::EnvelopeQueues;
 use crate::block_builder::ProposerConfig;
 use crate::events::ChainEvents;
-use crate::import_timing::{BlockImportReport, CascadeTimings, HeadTimings, ImportTimings};
+use crate::import_timing::{
+    BlockImportReport, CascadeTelemetry, CascadeTimings, EngineAnswer, HeadTimings, ImportTimings,
+    SpeculationOutcome,
+};
 use crate::store::StoreError;
 
 pub use events::{ChainEvent, EventBus, Topic, UnknownTopic};
+pub use payload_attributes::{
+    BuildAttributes, FeeRecipients, PayloadPreparation, PreparedPayloads,
+};
 
 pub mod aggregation;
 mod beacon_aggregates;
+mod beacon_blobs;
 mod beacon_columns;
 pub mod beacon_engine;
 mod beacon_envelope;
@@ -71,6 +84,7 @@ mod glamsterdam;
 pub mod import_timing;
 pub mod key_manager;
 pub mod metrics;
+pub mod payload_attributes;
 pub mod reaggregate;
 #[cfg(test)]
 mod sim_tests;
@@ -280,6 +294,7 @@ impl BlockChain {
             skip_redundant_aggregation,
             proposer_config,
             pre_merge_coverage: None,
+            proposal_in_flight: None,
         };
 
         // Warm the XMSS signing caches for the next duties before the first
@@ -312,13 +327,14 @@ impl BlockChain {
 
         Self::start_actor(
             store,
-            SyncStatusTracker::new(gate_duties),
+            SyncStatusTracker::new(gate_duties, SyncThresholds::LEAN),
             sync_status_controller,
             events,
             ChainDuties::Lean(Box::new(lean)),
             Vec::new(),
             None,
             constants::SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY,
+            Default::default(),
             group,
         )
     }
@@ -331,7 +347,7 @@ impl BlockChain {
     /// [`ChainDuties::Beacon`]). Feeding it gossip and calling this from
     /// `run_node` are later slices; this constructor only builds the actor.
     ///
-    /// Uses [`SyncStatusTracker::new`]`(false)`: the tracker still drives the
+    /// Uses [`SyncStatusTracker::new`]`(false, ..)`: the tracker still drives the
     /// `lean_node_sync_status` metric (the name predates beacon support), but
     /// there are no duties on this arm for it to gate.
     ///
@@ -347,6 +363,11 @@ impl BlockChain {
     /// when `--execution-endpoint` was not given, and
     /// `safe_slots_to_import_optimistically` is
     /// `--safe-slots-to-import-optimistically`.
+    ///
+    /// `preparation` says which proposers the `payload_attributes` event is
+    /// published for: the fee recipients the Beacon API records, shared with
+    /// it, and `--always-prepare-payload`.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_beacon(
         store: Store,
         sync_status_controller: SyncStatusController,
@@ -354,6 +375,7 @@ impl BlockChain {
         custody_columns: Vec<u64>,
         engine: Option<EngineClient>,
         safe_slots_to_import_optimistically: u64,
+        preparation: PayloadPreparation,
         group: &ExecutionGroup,
     ) -> Result<BlockChain, StartError> {
         assert_eq!(
@@ -366,13 +388,14 @@ impl BlockChain {
 
         Self::start_actor(
             store,
-            SyncStatusTracker::new(false),
+            SyncStatusTracker::new(false, SyncThresholds::beacon()),
             sync_status_controller,
             events,
             ChainDuties::Beacon,
             custody_columns,
             engine,
             safe_slots_to_import_optimistically,
+            payload_attributes::PayloadAttributesPublisher::new(preparation),
             group,
         )
     }
@@ -390,7 +413,8 @@ impl BlockChain {
     /// `DataAvailability::Columns` evidence to gate on and has no execution
     /// layer, so [`BlockChain::spawn`] passes an empty vector and `None`. It
     /// passes the specification's own default for
-    /// `safe_slots_to_import_optimistically`, which nothing on that arm reads.
+    /// `safe_slots_to_import_optimistically`, which nothing on that arm reads,
+    /// and an inert `payload_attributes` publisher.
     ///
     /// `group` must give the actor a thread of its own: its handlers are long
     /// synchronous CPU (block import, state transition, signing) that would
@@ -408,6 +432,7 @@ impl BlockChain {
         custody_columns: Vec<u64>,
         engine: Option<EngineClient>,
         safe_slots_to_import_optimistically: u64,
+        payload_attributes: payload_attributes::PayloadAttributesPublisher,
         group: &ExecutionGroup,
     ) -> Result<BlockChain, StartError> {
         let genesis_time = store.config().genesis_time;
@@ -434,16 +459,20 @@ impl BlockChain {
             pending_block_parents: HashMap::new(),
             blocks_awaiting_columns: HashMap::new(),
             held_timings: HashMap::new(),
+            cascade_telemetry: CascadeTelemetry::default(),
             sidecars_awaiting_parent: HashMap::new(),
             column_parking: ColumnParking::default(),
             envelopes: EnvelopeQueues::default(),
             beacon_aggregates: Default::default(),
             glamsterdam_banner: Default::default(),
+            payload_attributes,
             custody_columns,
+            blob_asks: beacon_blobs::AskBudget::default(),
             engine,
             safe_slots_to_import_optimistically,
             last_tick_instant: None,
             epoch_precompute_in_flight: None,
+            key_sums_warming: Default::default(),
             sync_status,
             sync_status_controller,
             events,
@@ -511,6 +540,10 @@ pub struct BlockChainServer {
     /// leave one behind.
     held_timings: HashMap<H256, ImportTimings>,
 
+    /// The running import cascade's telemetry record: reset when `on_block`
+    /// opens a cascade, read once its head is recomputed.
+    cascade_telemetry: CascadeTelemetry,
+
     /// Sidecars whose block's parent this node cannot yet transition from,
     /// keyed by that parent's root and replayed when it gains a post-state.
     ///
@@ -556,6 +589,10 @@ pub struct BlockChainServer {
     /// id (see `das::custody_columns`). Empty on lean.
     custody_columns: Vec<u64>,
 
+    /// Admission limits on asking the execution client for a held block's
+    /// blobs (see `beacon_blobs::AskBudget`).
+    blob_asks: beacon_blobs::AskBudget,
+
     /// The execution client this follower validates payloads against, when one
     /// is configured. `None` is `--execution-endpoint` absent, in which case
     /// every block gets [`fork_choice::PayloadValidity::NotRequired`] and the
@@ -576,6 +613,11 @@ pub struct BlockChainServer {
     /// most one runs at a time; see [`epoch_precompute`].
     epoch_precompute_in_flight: Option<epoch_precompute::PrecomputeKey>,
 
+    /// Whether a warm-only key-sum task is running: one started because the
+    /// epoch's state was already cached, so no precompute worker ran to warm
+    /// the sums. At most one runs at a time; see [`epoch_precompute`].
+    key_sums_warming: std::sync::Arc<std::sync::atomic::AtomicBool>,
+
     /// Stateful sync heuristic used by `lean_node_sync_status`. Also gates
     /// validator duties while syncing, unless that gating was disabled at
     /// startup via `--disable-duty-sync-gate` (then it is metric-only). On a
@@ -585,7 +627,7 @@ pub struct BlockChainServer {
 
     /// Shared, read-only mirror of `sync_status` for readers outside the actor
     /// (the RPC `/lean/v0/node/syncing` endpoint). Written from
-    /// `update_sync_status` with the same `SyncStatus` fed to the metric.
+    /// `judge_sync_status` with the same `SyncStatus` fed to the metric.
     sync_status_controller: SyncStatusController,
 
     /// Chain-event publication: the bus and what decides what goes out on
@@ -603,6 +645,11 @@ pub struct BlockChainServer {
     /// Whether the Glamsterdam banner may still be logged. Beacon-only; see
     /// [`crate::glamsterdam`].
     glamsterdam_banner: crate::glamsterdam::GlamsterdamBanner,
+
+    /// What the `payload_attributes` event is published for, and the last
+    /// one published. Beacon-only, inert on lean; see
+    /// [`crate::payload_attributes`].
+    payload_attributes: payload_attributes::PayloadAttributesPublisher,
 
     /// The lean-only or beacon-only half of this actor's state. See
     /// [`ChainDuties`].
@@ -713,6 +760,35 @@ struct LeanDuties {
     /// single-threaded message loop, so no synchronization is needed.
     /// Observability-only.
     pre_merge_coverage: Option<coverage::CoverageSnapshot>,
+
+    /// Our block from the moment its seal job starts until the seal comes
+    /// back (and the block is imported, or the proposal fails). See
+    /// [`ProposalInFlight`].
+    proposal_in_flight: Option<ProposalInFlight>,
+}
+
+/// A proposal whose seal job is still running, and the interval-1 duty held
+/// for it.
+///
+/// Sealing runs off the actor, so the actor's own ticks go on meanwhile. Our
+/// validators' attestations for the block's slot must see that block as
+/// head, so an interval-1 tick that comes first holds them here instead of
+/// signing the parent, and [`BlockChainServer::end_proposal`] runs them once
+/// the block is imported (or the proposal fails). Lean-only.
+struct ProposalInFlight {
+    slot: u64,
+    /// The seal job, cancelled if a newer proposal supersedes this one.
+    seal: JobHandle,
+    held_attestations: Option<AttestationDuty>,
+}
+
+/// One interval-1 attestation duty, with the values its tick read, so a
+/// duty held for [`ProposalInFlight`] acts on them as the tick would have.
+#[derive(Clone, Copy)]
+struct AttestationDuty {
+    slot: u64,
+    is_aggregator: bool,
+    num_validators: u64,
 }
 
 impl LeanDuties {
@@ -734,12 +810,37 @@ impl LeanDuties {
 /// [`BeaconError`]. Wrapping both here, rather than picking one chain's
 /// error type to stand in for both, keeps each chain's own error type
 /// exactly as its own module defines it.
+///
+/// [`ImportError::Precheck`] is the chain actor's own: a beacon block refused
+/// before it could be held for its custody columns (see
+/// [`BlockChainServer::precheck_before_waiting`]).
 #[derive(Debug, thiserror::Error)]
 enum ImportError {
     #[error(transparent)]
     Lean(#[from] StoreError),
     #[error(transparent)]
     Beacon(#[from] BeaconError),
+    #[error("refused before waiting for its custody columns: {0}")]
+    Precheck(#[from] PrecheckError),
+}
+
+/// What a beacon block would wait for, if [`BlockChainServer::precheck_before_waiting`]
+/// lets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// Its parent, which has no post-state yet.
+    Parent,
+    /// Its own custody columns, with the parent already imported.
+    Columns,
+}
+
+impl Wait {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Parent => "parent",
+            Self::Columns => "columns",
+        }
+    }
 }
 
 /// What [`BlockChainServer::process_block`] did with the block it was given.
@@ -786,24 +887,19 @@ pub enum ImportOutcome {
     Held,
 }
 
-/// The availability evidence for `block`, or `None` if a column this node
-/// custodies has not arrived yet.
-///
-/// `None` is not "unavailable": it means the question cannot be answered yet,
-/// which is why the caller holds the block rather than rejecting it. A partial
-/// set must never be passed on as evidence, because
-/// `is_data_available_columns` is vacuously true over an empty list and would
-/// import a block whose data nobody has.
-///
-/// Only fulu blocks reach the column shape. A deneb or electra block carrying
-/// blobs would need the blob-and-proof shape, which this node has no source
-/// for, so it is admitted with a log rather than held forever against a
-/// pipeline that does not exist.
-///
-/// `ethlambda_storage::Table::DataColumns` is never pruned today (see its own
-/// doc comment), which is what lets the sidecar-collecting `.expect()`s below
-/// assume a column confirmed present a moment ago by `custody_columns_present`
-/// is still there to decode; a future pruner has to keep that window safe too.
+/// Why a beacon import has no verdict on its block's payload. Either way the
+/// block is held, but only the first is the execution client's doing, so the
+/// two are logged and counted apart.
+enum NoVerdict {
+    /// No answer after the client's whole retry ladder, or a JSON-RPC error
+    /// answer. Counted in `lean_engine_no_verdict_total`.
+    Engine(EngineError),
+    /// The task that sent the request panicked or was cancelled. A fault in
+    /// this node, not in the execution client, so it is logged as an error
+    /// and not counted as the execution client's no-verdict.
+    Task(tokio::task::JoinError),
+}
+
 /// Whether a block at `block_slot` still falls inside the window this node may
 /// insist on data availability for.
 ///
@@ -822,14 +918,39 @@ pub enum ImportOutcome {
 /// Mirrors lighthouse's `da_check_required_for_epoch`, which asks the same
 /// question of the same boundary.
 fn da_check_required_for_slot(block_slot: u64, current_slot: u64, config: &Config) -> bool {
-    let block_epoch = block_slot / preset::SLOTS_PER_EPOCH;
-    let current_epoch = current_slot / preset::SLOTS_PER_EPOCH;
+    let block_epoch = block_slot / preset::slots_per_epoch();
+    let current_epoch = current_slot / preset::slots_per_epoch();
     let boundary = current_epoch
         .saturating_sub(constants::MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS)
         .max(config.fulu_fork_epoch);
     block_epoch >= boundary
 }
 
+/// The availability evidence for `block`, or `None` if a column this node
+/// custodies has not arrived yet.
+///
+/// `None` is not "unavailable": it means the question cannot be answered yet,
+/// which is why the caller holds the block rather than rejecting it. A partial
+/// set must never be passed on as evidence, because
+/// `is_data_available_columns` is vacuously true over an empty list and would
+/// import a block whose data nobody has.
+///
+/// Only fulu blocks reach the column shape. A deneb or electra block carrying
+/// blobs would need the blob-and-proof shape, which this node has no source
+/// for, so it is admitted with a log rather than held forever against a
+/// pipeline that does not exist.
+///
+/// A fulu block whose custody columns are all present gets
+/// [`fork_choice::DataAvailability::ColumnsVerified`]: the sidecars are not
+/// read or decoded, because the table only ever holds ones already checked in
+/// full (structure, inclusion proof, KZG), and the spec's per-sidecar check
+/// would repeat that work on the import thread. The p2p layer checks every
+/// sidecar it receives; this node's own proposal's are checked by the Beacon
+/// API before it publishes them (`data_columns::verified_sidecars`). Debug
+/// builds keep a safety net on the write side instead, in
+/// `on_checked_data_columns`. Lighthouse skips the same work at import, with
+/// the proof carried by its verified-column types; here nothing in the type
+/// carries it, and the write gate is what makes it hold.
 fn data_availability_for(
     store: &Store,
     block: &SignedBeaconBlock,
@@ -855,7 +976,7 @@ fn data_availability_for(
 
             // An empty custody set means there is nothing outstanding, not
             // that the question is unanswerable: `custody_columns_present`
-            // below is vacuously true and the resulting `Columns(vec![])` is
+            // below is vacuously true and the resulting evidence is
             // vacuously available, which is the right answer for a caller
             // that supplied every block itself. Only the replay harness
             // (`BlockChainServer::for_replay`) is in that position. A node
@@ -867,32 +988,20 @@ fn data_availability_for(
             let block_root = block.message_hash_tree_root();
 
             // Presence first, over the full set: a column this node has not
-            // yet verified must not even be looked up, since silently
-            // dropping the missing ones would hand back a shorter-but-still-
-            // non-empty list that reads as complete evidence to the caller.
+            // yet stored must not be waved through, since evidence built from
+            // a partial set would read as complete to the caller.
             if !custody_columns_present(store, slot, &block_root, custody_columns) {
                 return None;
             }
 
-            let sidecars = custody_columns
-                .iter()
-                .map(|&index| {
-                    let sidecar = store
-                        .get_data_column(slot, &block_root, index)
-                        .expect("a sidecar this node verified before storing decodes")
-                        .expect("presence just confirmed above");
-                    match sidecar {
-                        DataColumnSidecar::Fulu(sidecar) => sidecar,
-                        // The row decodes by its slot's fork, and this arm is
-                        // the fulu block at that slot.
-                        DataColumnSidecar::Gloas(_) => {
-                            unreachable!("a fulu block's slot decodes its rows as fulu")
-                        }
-                    }
-                })
-                .collect();
-
-            Some(fork_choice::DataAvailability::Columns(sidecars))
+            // Present means verified: `DataColumns` takes only sidecars the
+            // p2p layer's column checks accepted, or this node's own
+            // proposal's, which the Beacon API verified before publishing them
+            // (see `on_checked_data_columns`), keyed by the root of the header
+            // they were checked against. So the sidecars are neither read back
+            // nor verified again here; the KZG batch they would cost is the
+            // one each already paid on arrival.
+            Some(fork_choice::DataAvailability::ColumnsVerified)
         }
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
@@ -958,7 +1067,30 @@ fn warn_no_blob_pipeline(block: &SignedBeaconBlock) {
 }
 
 impl BlockChainServer {
+    /// One tick, then the sync gate judged if the tick did not judge it.
+    ///
+    /// A lean tick judges the gate itself, and a beacon tick judges it in the
+    /// head recompute at its end. Judging again every time would decode the
+    /// beacon head block a second time, so this judges only when the tick
+    /// returned before doing so, or when a lean tick moved the head after
+    /// judging (its duties can). That keeps a return added to the tick later
+    /// from leaving the gate unjudged. A judgment by a block arrival earlier
+    /// in the slot counts too: arrivals judge after any head move, so a tick
+    /// that returned early has nothing newer to judge.
     async fn on_tick(&mut self, timestamp_ms: u64, ctx: &Context<Self>) {
+        let slot = self.run_tick(timestamp_ms, ctx).await;
+        // A lean tick judges before its duties, which can move the head (a
+        // proposal, attestations accepted): judged again when they did, so
+        // the published head slot follows it. The lean head is a header read.
+        let lean_head_moved = self.store.chain() == Chain::Lean
+            && self.store.judged_head_slot() != Some(self.store.head_slot());
+        if self.sync_status.judged_through() < slot || lean_head_moved {
+            self.update_sync_status(slot);
+        }
+    }
+
+    /// One tick at `timestamp_ms`; returns its wall-clock slot.
+    async fn run_tick(&mut self, timestamp_ms: u64, ctx: &Context<Self>) -> u64 {
         let time_config = self.store.config().time_grid();
 
         // Calculate current slot and interval from milliseconds
@@ -997,7 +1129,7 @@ impl BlockChainServer {
                 store_time,
                 "Skipping already-processed tick"
             );
-            return;
+            return slot;
         }
 
         // Fail fast: a state with zero validators is invalid and would cause
@@ -1012,12 +1144,18 @@ impl BlockChainServer {
         };
         if self.store.chain() == Chain::Lean && num_validators == 0 {
             error!("Head state has no validators, skipping tick");
-            return;
+            return slot;
         }
 
         // Update current slot metric
         metrics::update_current_slot(slot);
-        self.update_sync_status(slot);
+        // Beacon judges the gate in the head recompute this tick ends in (see
+        // `update_head_from_fork_choice`), off the head it has just read;
+        // judging here too would only be overwritten moments later. `on_tick`
+        // judges after this if nothing did.
+        if self.store.chain() == Chain::Lean {
+            self.update_sync_status(slot);
+        }
 
         // Snapshot the aggregator flag once per tick so all read sites within
         // the tick see a consistent value even if the admin API toggles it
@@ -1086,7 +1224,23 @@ impl BlockChainServer {
                 // votes have to be in fork choice before the head this tick
                 // reports is chosen.
                 self.drain_deferred_aggregates();
-                self.recompute_beacon_head().await;
+                // The Fast Confirmation Rule runs inside this recompute, once
+                // per slot: after the clock advance and the deferred
+                // aggregates (so past slots' attestations are applied) and
+                // after the head, but before `forkchoiceUpdated`, whose safe
+                // block it decides.
+                self.recompute_beacon_head_with(true).await;
+                // Gossip reads states from the cache only, and drops a block
+                // whose parent's post-state is not there unless the head's is,
+                // to check its signature against. Without this, a head state
+                // pushed out of the cache while nothing imports (by Beacon
+                // API state reads, say) would stay out: every gossip block
+                // built on that head is dropped, so none imports to cache a
+                // newer one.
+                self.store
+                    .cache_head_state()
+                    .inspect_err(|err| warn!(%err, "Could not cache the head state"))
+                    .ok();
             }
         }
 
@@ -1107,6 +1261,10 @@ impl BlockChainServer {
         // last-slot block the head without passing through the block handler.
         self.arm_epoch_precompute_check(slot, ctx);
         self.maybe_start_epoch_precompute(epoch_precompute::Trigger::Head, ctx);
+        // Beacon only: the next slot's `payload_attributes`, at this slot's
+        // lookahead point, and now if a catch-up tick lands past it.
+        self.arm_payload_attributes_check(slot, ctx);
+        self.maybe_prepare_payload_attributes(ctx);
 
         // Per-interval duties for this tick. Lean-only, so this is where a
         // beacon follower's tick ends: it has no validator duties (see
@@ -1126,6 +1284,7 @@ impl BlockChainServer {
         // anything, when the clock advance above crosses an epoch boundary and
         // pulls up unrealized checkpoints.
         self.refresh_chain_metrics();
+        slot
     }
 
     /// Push the head, justified and finalized slots to their gauges.
@@ -1207,10 +1366,25 @@ impl BlockChainServer {
                         slot - 1,
                     );
                 }
-                if self.sync_status.duties_allowed() {
-                    self.produce_attestations(slot, is_aggregator);
-                } else if !self.lean().key_manager.validator_ids().is_empty() {
-                    info!(%slot, "Skipping attestations while syncing");
+
+                // Our own block for this slot is still sealing: hold the
+                // duty until it is imported (see `ProposalInFlight`), so our
+                // validators vote for it rather than for its parent.
+                let duty = AttestationDuty {
+                    slot,
+                    is_aggregator,
+                    num_validators,
+                };
+                if let Some(proposal) = self
+                    .lean_mut()
+                    .proposal_in_flight
+                    .as_mut()
+                    .filter(|proposal| proposal.slot == slot)
+                {
+                    info!(%slot, "Holding attestations until our block for this slot is imported");
+                    proposal.held_attestations = Some(duty);
+                } else {
+                    self.attestation_duty(duty);
                 }
 
                 // Schedule the early-aggregation window check. This tick is
@@ -1224,21 +1398,6 @@ impl BlockChainServer {
                         EarlyAggregationCheck,
                     );
                 }
-
-                // Warm the XMSS signing caches for the next slot so the signing
-                // paths don't have to, now that this slot's attestations are
-                // signed: a key caches one bottom subtree, so warming any earlier
-                // evicts the subtree this slot's attestation signs with whenever
-                // the two slots straddle a subtree boundary. This lands before
-                // interval 4 signs the next slot's block. A skipped interval-1
-                // tick costs only latency, since `sign` rebuilds the subtree
-                // itself on a miss. Runs off the actor so a subtree boundary
-                // doesn't stall the tick.
-                let next_slot = slot + 1;
-                let proposer = self.get_our_proposer(next_slot, num_validators);
-                self.lean_mut()
-                    .key_manager
-                    .prepare_keys_in_background(next_slot as u32, proposer);
             }
 
             // ==== interval 2 ====
@@ -1269,9 +1428,10 @@ impl BlockChainServer {
             //
             // Build and publish the NEXT slot's block here, one interval early,
             // so the heavy leanVM work happens during this otherwise-idle
-            // interval. `propose_block` builds and signs on the actor, seals on a
-            // blocking job, and aligns publication to the slot boundary when the
-            // seal comes back. Doing the whole proposal here — rather than
+            // interval. `propose_block` builds and signs on the actor and seals
+            // on a blocking job; when the seal comes back the block is imported
+            // and published at the slot boundary from a job of its own, off the
+            // actor's mailbox. Doing the whole proposal here — rather than
             // stashing it for the interval-0 tick — keeps it robust: `on_tick`
             // skips the interval-0 tick once the build has advanced the store.
             SlotInterval::EndOfSlot => {
@@ -1287,13 +1447,19 @@ impl BlockChainServer {
         }
     }
 
-    /// This chain's head slot: `Store::head_slot` on lean,
-    /// `Store::beacon_head` on beacon, which decode different tables. Zero on
-    /// a beacon store with no head recorded yet.
+    /// This chain's head slot: [`Self::known_head_slot`], zero on a beacon
+    /// store with no head recorded yet.
     fn head_slot(&self) -> u64 {
+        self.known_head_slot().unwrap_or(0)
+    }
+
+    /// This chain's head slot: `Store::head_slot` on lean,
+    /// `Store::beacon_head` on beacon, which decode different tables. `None`
+    /// on a beacon store with no head recorded yet.
+    fn known_head_slot(&self) -> Option<u64> {
         match self.store.chain() {
-            Chain::Lean => self.store.head_slot(),
-            Chain::Beacon => self.store.beacon_head().map_or(0, |(slot, _)| slot),
+            Chain::Lean => Some(self.store.head_slot()),
+            Chain::Beacon => self.store.beacon_head().map(|(slot, _)| slot),
         }
     }
 
@@ -1527,6 +1693,76 @@ impl BlockChainServer {
         lean.our_proposer(slot, num_validators)
     }
 
+    /// The interval-1 attestation duty: sign and publish our validators'
+    /// attestations for the duty's slot (unless the sync gate holds duties
+    /// back), then warm the signing keys for the next slot. Runs at the
+    /// interval-1 tick, or later from [`Self::end_proposal`] when the tick
+    /// held it for our own block. Lean-only.
+    fn attestation_duty(&mut self, duty: AttestationDuty) {
+        let AttestationDuty {
+            slot,
+            is_aggregator,
+            num_validators,
+        } = duty;
+        if self.sync_status.duties_allowed() {
+            self.produce_attestations(slot, is_aggregator);
+        } else if !self.lean().key_manager.validator_ids().is_empty() {
+            info!(%slot, "Skipping attestations while syncing");
+        }
+
+        // Warm the XMSS signing caches for the next slot so the signing
+        // paths don't have to, now that this slot's attestations are
+        // signed: a key caches one bottom subtree, so warming any earlier
+        // evicts the subtree this slot's attestation signs with whenever
+        // the two slots straddle a subtree boundary (which is why a held
+        // duty holds this too). This lands before interval 4 signs the next
+        // slot's block. A skipped interval-1 tick costs only latency, since
+        // `sign` rebuilds the subtree itself on a miss. Runs off the actor so
+        // a subtree boundary doesn't stall the tick.
+        let next_slot = slot + 1;
+        let proposer = self.get_our_proposer(next_slot, num_validators);
+        self.lean_mut()
+            .key_manager
+            .prepare_keys_in_background(next_slot as u32, proposer);
+    }
+
+    /// The proposal for `slot` ended: its block was imported, or it failed.
+    /// Runs the attestation duty the interval-1 tick held for it, if any.
+    ///
+    /// Every way a proposal ends must come through here (or through
+    /// [`Self::release_held_attestations`] when a newer one supersedes it),
+    /// or our validators never attest for that slot. Lean-only.
+    fn end_proposal(&mut self, slot: u64) {
+        let Some(proposal) = self
+            .lean_mut()
+            .proposal_in_flight
+            .take_if(|proposal| proposal.slot == slot)
+        else {
+            return;
+        };
+        self.release_held_attestations(proposal);
+    }
+
+    /// Run the attestation duty held for `proposal`, while its slot lasts.
+    ///
+    /// Past the slot the duty is dropped, as a tick overrunning interval 1
+    /// would drop it: an attestation for a slot that has ended only arrives
+    /// after every vote of the round was counted.
+    fn release_held_attestations(&mut self, proposal: ProposalInFlight) {
+        let Some(duty) = proposal.held_attestations else {
+            return;
+        };
+        let current_slot = self.wall_clock_slot();
+        if current_slot != duty.slot {
+            warn!(
+                slot = duty.slot,
+                current_slot, "Dropping held attestations: their slot ended before our block"
+            );
+            return;
+        }
+        self.attestation_duty(duty);
+    }
+
     /// Lean-only.
     fn produce_attestations(&mut self, slot: u64, is_aggregator: bool) {
         let validator_ids = self.lean().key_manager.validator_ids();
@@ -1589,12 +1825,30 @@ impl BlockChainServer {
     /// by this actor. The actor keeps serving its mailbox meanwhile, and a
     /// shutdown cancels the job and fences its result, so a block is never
     /// published after the actor began to stop. [`BlockSealed`] carries the
-    /// seal back; publication is aligned to the slot boundary there.
+    /// seal back; the block is imported there and published at the slot
+    /// boundary (see [`Self::on_block_sealed`]).
+    ///
+    /// Until then the proposal is in flight ([`ProposalInFlight`]): the
+    /// slot's interval-1 attestations wait for the block, so our validators
+    /// vote for it. A proposal still in flight when the next one starts has
+    /// sealed for a whole slot: the new one supersedes it, and its block is
+    /// never published, since the new block is built without it.
     ///
     /// Lean-only: a beacon follower has no validator duties, so it never
     /// proposes.
     fn propose_block(&mut self, slot: u64, validator_id: u64, ctx: &Context<Self>) {
         info!(%slot, %validator_id, "We are the proposer for this slot");
+
+        if let Some(stale) = self.lean_mut().proposal_in_flight.take() {
+            stale.seal.cancel();
+            warn!(
+                %slot,
+                stale_slot = stale.slot,
+                "Our previous block is still sealing a slot later; dropping it for this proposal"
+            );
+            metrics::inc_block_building_failures();
+            self.release_held_attestations(stale);
+        }
 
         let time_config = self.store.config().time_grid();
         let slot_start_ms = time_config.genesis_time_ms()
@@ -1606,8 +1860,9 @@ impl BlockChainServer {
         // this slot's interval 0 (accepting attestations) before building — one
         // interval ahead of the interval-4 tick we are running in — so the block
         // is built on the interval-0 state rather than the previous slot's end
-        // state. Building early is safe because we publish below (nothing is
-        // stashed for a later tick), and the real interval-0 tick is then skipped
+        // state. Building early is safe because nothing waits on a later tick
+        // (the seal job's result is imported and published from
+        // `on_block_sealed`), and the real interval-0 tick is then skipped
         // by the idempotency guard in `on_tick`, since the store clock is already
         // here.
         //
@@ -1679,14 +1934,33 @@ impl BlockChainServer {
                 outcome,
             },
         );
-        if let Err(err) = started {
-            error!(%slot, %validator_id, %err, "Could not start sealing the block");
-            metrics::inc_block_building_failures();
+        match started {
+            Ok(seal) => {
+                self.lean_mut().proposal_in_flight = Some(ProposalInFlight {
+                    slot,
+                    seal,
+                    held_attestations: None,
+                });
+            }
+            Err(err) => {
+                error!(%slot, %validator_id, %err, "Could not start sealing the block");
+                metrics::inc_block_building_failures();
+            }
         }
     }
 
     /// The seal job of [`Self::propose_block`] ended. Fenced: this never runs
     /// for a replaced proposal or once the actor began to stop.
+    ///
+    /// The block is imported here at once, even before its slot opens: the
+    /// build already advanced the store clock to the slot's interval 0, so
+    /// the store takes it as it would at the boundary, and an early import
+    /// leaves no actor turn between the boundary and publication. Import
+    /// still gates publication: a block that fails it is never published.
+    /// Publication is then aligned to the slot boundary off the actor (see
+    /// [`Self::publish_at_slot_start`]). Last, the proposal ends, which runs
+    /// the attestations the interval-1 tick held for this block, after the
+    /// block is published so peers know the head they vote for.
     async fn on_block_sealed(&mut self, msg: BlockSealed, ctx: &Context<Self>) {
         let BlockSealed {
             slot,
@@ -1694,74 +1968,105 @@ impl BlockChainServer {
             slot_start_ms,
             outcome,
         } = msg;
-        let signed_block = match outcome {
-            Ok(Ok(signed_block)) => signed_block,
+        let sealed = match outcome {
+            Ok(Ok(signed_block)) => Some(signed_block),
             Ok(Err(err)) => {
                 error!(%slot, %validator_id, %err, "Failed to seal block");
                 metrics::inc_block_building_failures();
-                return;
+                None
             }
             Err(err) => {
                 error!(%slot, %validator_id, %err, "Block seal job failed");
                 metrics::inc_block_building_failures();
-                return;
+                None
             }
         };
-
-        info!(%slot, %validator_id, "Finished building block");
-
-        // Align publication to the slot boundary. If the build finished before
-        // the slot opened, hold the block until it does (a timer, so the actor
-        // stays responsive and a stop cancels it); if it overran, publish now.
-        let now_ms = unix_now_ms();
-        if now_ms < slot_start_ms {
-            send_after(
-                Duration::from_millis(slot_start_ms - now_ms),
-                ctx.clone(),
-                PublishBuiltBlock {
-                    slot,
-                    validator_id,
-                    signed_block,
-                },
-            );
-            return;
+        if let Some(signed_block) = sealed {
+            info!(%slot, %validator_id, "Finished building block");
+            if self
+                .import_built_block(slot, validator_id, signed_block.clone())
+                .await
+            {
+                self.publish_at_slot_start(slot, validator_id, slot_start_ms, signed_block, ctx);
+            }
         }
-        self.process_and_publish_block(slot, validator_id, signed_block)
-            .await;
+        self.end_proposal(slot);
     }
 
-    /// Import a freshly built block locally, then publish it to gossip. On
-    /// import failure, logs and counts it, and returns without publishing.
-    /// Lean-only: the block this builds and imports is always a lean
-    /// [`SignedBlock`].
-    async fn process_and_publish_block(
+    /// Import a block this node built. On failure, logs and counts it and
+    /// returns `false`: the block must not be published. Lean-only: the block
+    /// this imports is always a lean [`SignedBlock`].
+    async fn import_built_block(
         &mut self,
         slot: u64,
         validator_id: u64,
         signed_block: SignedBlock,
-    ) {
+    ) -> bool {
         let block_root = signed_block.message.hash_tree_root();
         let attestations = signed_block.message.body.attestations.len();
         let timings = ImportTimings::starting_now();
         let (timings, outcome) = self
-            .process_block(SignedBeaconBlock::Lean(signed_block.clone()), timings)
+            .process_block(SignedBeaconBlock::Lean(signed_block), timings)
             .await;
         self.log_import_report(slot, block_root, attestations, &outcome, timings);
         if let Err(err) = outcome {
             error!(%slot, %validator_id, %err, "Failed to process built block");
             metrics::inc_block_building_failures();
+            return false;
+        }
+        metrics::inc_block_building_success();
+        true
+    }
+
+    /// Publish a block this node built and imported, aligned to its slot's
+    /// start: at once if the slot has opened, otherwise from a job that holds
+    /// it until then.
+    ///
+    /// The job runs off the actor (on its group's helper runtime), so work
+    /// queued in the actor's mailbox meanwhile (a gossip block's import, say)
+    /// cannot push publication past the boundary. It is cancelled with the
+    /// actor, so a block is never published after the actor began to stop;
+    /// a stop between the import and the boundary leaves the block imported
+    /// here but unpublished. Lean-only.
+    fn publish_at_slot_start(
+        &self,
+        slot: u64,
+        validator_id: u64,
+        slot_start_ms: u64,
+        signed_block: SignedBlock,
+        ctx: &Context<Self>,
+    ) {
+        let p2p = self.p2p.clone();
+        let wait_ms = slot_start_ms.saturating_sub(unix_now_ms());
+        if wait_ms == 0 {
+            publish_built_block(p2p.as_ref(), slot, validator_id, signed_block);
             return;
         }
-
-        metrics::inc_block_building_success();
-
-        if let Some(ref p2p) = self.p2p {
-            let _ = p2p
-                .publish_block(signed_block)
-                .inspect_err(|err| error!(%slot, %validator_id, %err, "Failed to publish block"));
-        }
-
-        info!(%slot, %validator_id, "Published block");
+        let job = match ctx.reserve_job(JobOptions::new()) {
+            Ok(job) => job,
+            Err(err) => {
+                // Only when the actor is stopping, or at its deferred-job
+                // bound: never publish a block before its slot instead.
+                error!(%slot, %validator_id, %err, "Could not hold the block until its slot; not publishing it");
+                return;
+            }
+        };
+        job.pipe(
+            move |job_ctx| async move {
+                // The simulator's clock under `spawned_sim`, Tokio's otherwise.
+                spawned_rt::tasks::sleep(Duration::from_millis(wait_ms)).await;
+                // A cancelled job's future is dropped mid-sleep; this covers a
+                // cancellation that lands as the sleep ends.
+                if !job_ctx.is_cancelled() {
+                    publish_built_block(p2p.as_ref(), slot, validator_id, signed_block);
+                }
+            },
+            move |outcome| BlockPublicationEnded {
+                slot,
+                validator_id,
+                outcome,
+            },
+        );
     }
 
     /// Run block import, emit the resulting chain events, and refresh
@@ -1783,6 +2088,10 @@ impl BlockChainServer {
         // post-state the store already holds before ever reaching here.
         let slot = signed_block.slot();
         let block_root = signed_block.message_hash_tree_root();
+        // Copied out before `signed_block` is moved below: the `block` event of
+        // a gloas block names its bid's builder and payload hash.
+        let bid = crate::beacon_payloads::bid_of(&signed_block)
+            .map(|bid| (bid.builder_index, bid.block_hash));
         let is_new = !self
             .store
             .has_state(&block_root)
@@ -1838,9 +2147,28 @@ impl BlockChainServer {
                     let evidence =
                         data_availability_for(&self.store, &beacon_block, &self.custody_columns);
                     timings.da_check_end = Some(Instant::now());
+                    // Only a block with data to wait for has made data
+                    // available; a gloas block or one with no commitments is
+                    // answered `NotRequired`. Exhaustive, so a new kind of
+                    // evidence has to say which it is.
+                    timings.da_columns_required = match &evidence {
+                        Some(
+                            fork_choice::DataAvailability::Columns(_)
+                            | fork_choice::DataAvailability::ColumnsVerified
+                            | fork_choice::DataAvailability::Blobs { .. },
+                        ) => true,
+                        Some(fork_choice::DataAvailability::NotRequired) | None => false,
+                    };
                     match evidence {
                         Some(evidence) => evidence,
                         None => {
+                            if let Err(err) = self.precheck_before_waiting(
+                                &beacon_block,
+                                block_root,
+                                Wait::Columns,
+                            ) {
+                                return (timings, Err(err.into()));
+                            }
                             timings.columns_wait_start =
                                 timings.columns_wait_start.or(timings.da_check_end);
                             self.hold_block_for_columns(beacon_block, current_slot, timings);
@@ -1857,40 +2185,151 @@ impl BlockChainServer {
                 // `is_data_available` runs before `state_transition`, so a
                 // block about to be held for its custody columns is never one
                 // this node asks an execution client about.
-                timings.engine_start = Some(Instant::now());
-                let validity = match &self.engine {
-                    None => fork_choice::PayloadValidity::NotRequired,
-                    Some(client) => match beacon_engine::ask(client, &beacon_block).await {
-                        Ok(None) => fork_choice::PayloadValidity::NotRequired,
-                        Ok(Some(validity)) => validity,
-                        // No answer after the whole ladder.
-                        // `optimistic-sync.md`: a consensus engine MUST NOT
-                        // import the block and MUST NOT apply it to the fork
-                        // choice store. Returning `Held` leaves the block out
-                        // of the store without marking it imported, so the
-                        // cascade does not treat it as having produced a
-                        // post-state.
-                        Err(err) => {
-                            warn!(
-                                %slot,
-                                block_root = %ShortRoot(&block_root.0),
-                                %err,
-                                "No verdict from the execution client; not importing"
-                            );
-                            metrics::inc_engine_no_verdict();
-                            timings.engine_end = Some(Instant::now());
-                            return (timings, Ok(ImportOutcome::Held));
+                //
+                // With an execution client the question is sent from a task
+                // of its own and this actor computes the block's state
+                // transition while the answer is awaited, so the two cost
+                // `max(engine wait, transition)` instead of their sum. The
+                // result stays a local value: it reaches the store only
+                // through `fork_choice::on_block_speculative`, after every
+                // check `on_block` makes and only for a verdict that agrees
+                // with the transition it assumed (see `SpeculativeTransition`).
+                // Without an engine, or without a request to send (pre-merge
+                // forks, gloas), nothing overlaps and the path is the old one.
+                //
+                // The overlap needs the spawned task to run on another thread
+                // while this one computes. In the node it does: this actor runs
+                // on `Backend::Thread`, whose thread blocks on a multi-thread
+                // tokio runtime of its own, and the task runs on that
+                // runtime's workers. On a current-thread runtime (a
+                // `#[tokio::test]` calling this directly) the request only
+                // leaves at the `await`, and the two add up again: the same
+                // result, without the gain.
+                //
+                // The `engine` pair spans the whole question, from building the
+                // request to the later of its answer and the transition's end.
+                // The transition lies inside it and the report subtracts it, so
+                // the `engine` row is what the question cost beyond the
+                // transition: building the request, and any wait left once the
+                // transition is done. A recorded zero without a request. The
+                // execution client's own time is
+                // `lean_engine_new_payload_seconds`, observed around the
+                // request itself.
+                let no_wait = Instant::now();
+                (timings.engine_start, timings.engine_end) = (Some(no_wait), Some(no_wait));
+                // Per pass, like every import-pass mark: a block held here and
+                // re-imported later must not report the earlier pass's
+                // speculation as this one's.
+                (timings.stf_speculative_start, timings.stf_speculative_end) = (None, None);
+                timings.speculation = None;
+                // Likewise the `el_sent` and `el_verdict` rows: only this
+                // pass's answer, if it got one.
+                timings.engine_answer = None;
+                let parent_root = beacon_block.parent_root();
+                let mut speculation: Option<fork_choice::SpeculativeTransition> = None;
+                let request = self.engine.as_ref().and_then(|client| {
+                    let request = beacon_engine::new_payload_request(&beacon_block)?;
+                    Some((client.clone(), request.into_owned()))
+                });
+                let verdict = match request {
+                    None => Ok(fork_choice::PayloadValidity::NotRequired),
+                    Some((client, request)) => {
+                        // Aborted when dropped, so an import abandoned
+                        // mid-await (a timeout or `select!` around this
+                        // handler) does not leave the request running for
+                        // the rest of its retry ladder with nobody to read
+                        // the answer.
+                        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+                            let sent = Instant::now();
+                            let answer = beacon_engine::ask_request(&client, request).await;
+                            (answer, sent, Instant::now())
+                        }));
+                        let speculative_start = Instant::now();
+                        let computed = fork_choice::speculate_transition(
+                            &self.store,
+                            &beacon_block,
+                            &config,
+                            &committees,
+                        );
+                        let speculative_end = Instant::now();
+                        // Charged to `stf` whether or not the import ends up
+                        // using it: it is state-transition work either way.
+                        if computed.is_some() {
+                            timings.stf_speculative_start = Some(speculative_start);
+                            timings.stf_speculative_end = Some(speculative_end);
                         }
-                    },
+                        speculation = computed;
+                        let (answer, answered_at) = match task.await {
+                            Ok((answer, sent, answered_at)) => {
+                                // The request's own instants, taken on the
+                                // task that sent it, for the `el_sent` and
+                                // `el_verdict` rows: the `engine` pair also
+                                // spans building the request and the
+                                // transition computed meanwhile.
+                                if let Some(verdict) = answer.as_ref().ok().and_then(verdict_label)
+                                {
+                                    timings.engine_answer = Some(EngineAnswer {
+                                        sent,
+                                        answered: answered_at,
+                                        verdict,
+                                    });
+                                }
+                                (answer.map_err(NoVerdict::Engine), answered_at)
+                            }
+                            Err(err) => (Err(NoVerdict::Task(err)), Instant::now()),
+                        };
+                        // From building the request (`no_wait`) to the later
+                        // of the answer and the transition's end; the report
+                        // takes the transition back out.
+                        timings.engine_end = Some(answered_at.max(speculative_end));
+                        answer
+                    }
                 };
-                timings.engine_end = Some(Instant::now());
+                // No verdict, whatever the reason. `optimistic-sync.md`: a
+                // consensus engine MUST NOT import the block and MUST NOT
+                // apply it to the fork choice store. Returning `Held` leaves
+                // the block out of the store without marking it imported, so
+                // the cascade does not treat it as having produced a
+                // post-state.
+                let validity = match verdict {
+                    Ok(validity) => validity,
+                    Err(no_verdict) => {
+                        match no_verdict {
+                            // The execution client's doing: no answer after
+                            // the whole ladder, or a JSON-RPC error answer.
+                            NoVerdict::Engine(err) => {
+                                warn!(
+                                    %slot,
+                                    block_root = %ShortRoot(&block_root.0),
+                                    %err,
+                                    "No verdict from the execution client; not importing"
+                                );
+                                metrics::inc_engine_no_verdict();
+                            }
+                            // This node's: the task that sent the request
+                            // panicked or was cancelled. Not counted as the
+                            // execution client's no-verdict.
+                            NoVerdict::Task(err) => {
+                                error!(
+                                    %slot,
+                                    block_root = %ShortRoot(&block_root.0),
+                                    %err,
+                                    "The engine request task failed; not importing"
+                                );
+                            }
+                        }
+                        if speculation.is_some() {
+                            timings.record_speculation(SpeculationOutcome::DiscardedHeld);
+                        }
+                        return (timings, Ok(ImportOutcome::Held));
+                    }
+                };
 
                 // An optimistic import is only permitted for a block that
                 // qualifies. A block that does not, and got a NOT_VALIDATED
                 // answer, is not imported at all.
                 if matches!(validity, fork_choice::PayloadValidity::Optimistic) {
                     let current_slot = self.wall_clock_slot();
-                    let parent_root = beacon_block.parent_root();
                     if !fork_choice::is_optimistic_candidate_block(
                         &self.store,
                         current_slot,
@@ -1905,21 +2344,44 @@ impl BlockChainServer {
                              block and it is not an optimistic candidate"
                         );
                         metrics::inc_engine_not_optimistic_candidate();
+                        if speculation.is_some() {
+                            timings.record_speculation(SpeculationOutcome::DiscardedHeld);
+                        }
                         return (timings, Ok(ImportOutcome::Held));
                     }
                 }
+
+                // The speculation is only worth handing on for a verdict its
+                // `valid()` engine agrees with. `INVALIDATED` makes `on_block`
+                // run the transition itself with `invalid()`, exactly as
+                // before. A discarded speculation stays in the `stf` row, so
+                // the transition run twice shows as twice.
+                // `stands_in_for` is the question `on_block_speculative`
+                // itself asks, so `used` is counted exactly when it is used.
+                let speculation = speculation.and_then(|speculation| {
+                    let outcome = if speculation.stands_in_for(block_root, parent_root, &validity) {
+                        SpeculationOutcome::Used
+                    } else if !speculation.is_for(block_root, parent_root) {
+                        SpeculationOutcome::DiscardedMismatch
+                    } else {
+                        SpeculationOutcome::DiscardedInvalidated
+                    };
+                    timings.record_speculation(outcome);
+                    (outcome == SpeculationOutcome::Used).then_some(speculation)
+                });
 
                 // Drop any hand-off span left by an insert outside this call,
                 // so the one taken below is this block's alone.
                 let _ = self.store.take_state_handoff();
                 timings.stf_start = Some(Instant::now());
-                let imported = fork_choice::on_block(
+                let imported = fork_choice::on_block_speculative(
                     &mut self.store,
                     beacon_block,
                     &config,
                     &evidence,
                     &validity,
                     &committees,
+                    speculation,
                 );
                 timings.stf_end = Some(Instant::now());
                 (timings.writer_wait_start, timings.writer_wait_end) =
@@ -2004,7 +2466,8 @@ impl BlockChainServer {
         // `block` goes out first so subscribers see it ahead of the
         // justified/head/finalized moves its import triggers.
         if is_new {
-            self.events.publish_block(&self.store, slot, block_root);
+            self.events
+                .publish_block(&self.store, slot, block_root, bid);
         }
         // Lean only: a beacon import moves no head of its own, and the
         // cascade's head recompute publishes beacon's events once it runs.
@@ -2071,20 +2534,24 @@ impl BlockChainServer {
             pending_block_parents: HashMap::new(),
             blocks_awaiting_columns: HashMap::new(),
             held_timings: HashMap::new(),
+            cascade_telemetry: CascadeTelemetry::default(),
             sidecars_awaiting_parent: HashMap::new(),
             column_parking: ColumnParking::default(),
             envelopes: EnvelopeQueues::default(),
             custody_columns: Vec::new(),
+            blob_asks: beacon_blobs::AskBudget::default(),
             engine,
             safe_slots_to_import_optimistically,
             last_tick_instant: None,
             epoch_precompute_in_flight: None,
-            sync_status: SyncStatusTracker::new(false),
+            key_sums_warming: Default::default(),
+            sync_status: SyncStatusTracker::new(false, SyncThresholds::beacon()),
             sync_status_controller: SyncStatusController::default(),
             events: ChainEvents::new(EventBus::default(), &store),
             duties: ChainDuties::Beacon,
             beacon_aggregates: Default::default(),
             glamsterdam_banner: Default::default(),
+            payload_attributes: Default::default(),
             store,
         }
     }
@@ -2120,7 +2587,10 @@ impl BlockChainServer {
     /// sole writer of both is starved by the very imports whose progress they
     /// are meant to report. Once per arrival rather than once per block in the
     /// cascade, matching what `Handler<NewBlock>` already does with the store
-    /// clock: a cascade's blocks are all processed at one instant.
+    /// clock: a cascade's blocks are all processed at one instant. A cascade
+    /// that runs into a new wall-clock slot also judges the gate between its
+    /// blocks, publishing the head slot as it goes (see
+    /// [`Self::judge_within_cascade`]).
     ///
     /// Returns what became of `signed_block` itself, for the one caller that
     /// has to know: see [`Self::release_block_if_columns_complete`]. `None`
@@ -2138,6 +2608,7 @@ impl BlockChainServer {
         };
         let mut queue = VecDeque::new();
         queue.push_back((signed_block, timings));
+        self.cascade_telemetry = CascadeTelemetry::default();
         let (outcome, blocks) = self.run_import_cascade(queue, &mut cascade).await;
 
         if self.store.chain() == Chain::Beacon {
@@ -2149,13 +2620,50 @@ impl BlockChainServer {
             // the store clock, which only `on_tick` and an early arrival
             // advance.
             metrics::update_current_slot(self.wall_clock_slot());
+            // Judges the sync gate too.
             let head = self.recompute_beacon_head().await;
             cascade.absorb_head(head);
+        } else {
+            // Lean duties read the gate in the tick that judges it, but the
+            // tick waits behind a catch-up's blocks the same way beacon's
+            // does, and the Lean API, the status gauge and the next arrival's
+            // reaggregation check read it in between.
+            self.update_sync_status(self.wall_clock_slot());
         }
 
         cascade.observe(blocks);
         cascade.log(blocks);
+        ethlambda_telemetry::emit(|| {
+            let on_head = self.head_chain_since(&self.cascade_telemetry.imported);
+            self.cascade_telemetry
+                .events(&cascade, |root| on_head.contains(root))
+        });
         outcome
+    }
+
+    /// The roots on the head's chain from the head back to the lowest slot
+    /// among `imported`: the blocks of a cascade the new head includes, for
+    /// its `attestable` rows. A handful of point lookups, one per slot the
+    /// cascade spans, and none when it imported nothing.
+    fn head_chain_since(&self, imported: &[(u64, H256, &'static str)]) -> HashSet<H256> {
+        let mut on_head = HashSet::new();
+        let Some(lowest) = imported.iter().map(|&(slot, _, _)| slot).min() else {
+            return on_head;
+        };
+        let Some((mut slot, mut root)) = self.store.beacon_head() else {
+            return on_head;
+        };
+        while slot >= lowest {
+            on_head.insert(root);
+            let Some((_, parent)) = self.store.block_entry(&root) else {
+                break;
+            };
+            let Some((parent_slot, _)) = self.store.block_entry(&parent) else {
+                break;
+            };
+            (slot, root) = (parent_slot, parent);
+        }
+        on_head
     }
 
     /// Drain `queue`, importing each block and enqueuing any pending children
@@ -2167,6 +2675,10 @@ impl BlockChainServer {
     /// its import unblocks are the cascade's own business and each have their
     /// own tracking already. The count beside it is every block the cascade
     /// imported, which is what the timing tree reports.
+    ///
+    /// Between two blocks, once the wall clock has moved into a slot not
+    /// judged yet, the sync gate is judged ([`Self::judge_within_cascade`]),
+    /// so the published head slot follows a long cascade.
     async fn run_import_cascade(
         &mut self,
         mut queue: VecDeque<(SignedBeaconBlock, ImportTimings)>,
@@ -2183,6 +2695,10 @@ impl BlockChainServer {
             }
             blocks += 1;
             let outcome = self.process_or_pend_block(block, timings, &mut queue).await;
+            // The last block's judgment is `on_block`'s, right after this.
+            if outcome == Some(ImportOutcome::Imported) && !queue.is_empty() {
+                self.judge_within_cascade(self.wall_clock_slot());
+            }
             if is_first {
                 first = outcome;
                 is_first = false;
@@ -2207,6 +2723,38 @@ impl BlockChainServer {
         }
 
         (first, blocks)
+    }
+
+    /// Judge the sync gate between two blocks of a cascade once the wall clock
+    /// has moved into a slot not judged yet, which publishes the head slot
+    /// (`Store::judged_head_slot`) as the cascade moves the head.
+    ///
+    /// A cascade is one message: the tick waits behind it, and `on_block`
+    /// judges once it has drained. P2P reads the published slot to tell range
+    /// blocks that never import (`expire_range_watermark`), so a cascade
+    /// outlasting the stall window (a by-root backfill releasing a long chain
+    /// of pending children) looked like a flat head there however many blocks
+    /// it imported: the watermark was dropped, the range session ended and the
+    /// sender of the lowest batch suspected. Once a slot is what the tick the
+    /// cascade starves would have judged.
+    ///
+    /// Lean moves the head on every import, so this judges it as it stands.
+    /// Beacon records no head on an import, so this runs fork choice first
+    /// ([`Self::update_head_from_fork_choice`], which judges). The
+    /// `forkchoiceUpdated` call and the head events stay at the cascade's end
+    /// ([`Self::recompute_beacon_head`]): the judgment needs only the head,
+    /// and an `INVALID` verdict mid-cascade would invalidate blocks the queue
+    /// was built on.
+    fn judge_within_cascade(&mut self, wall_slot: u64) {
+        if self.sync_status.judged_through() >= wall_slot {
+            return;
+        }
+        match self.store.chain() {
+            Chain::Lean => self.update_sync_status(wall_slot),
+            Chain::Beacon => {
+                self.update_head_from_fork_choice();
+            }
+        }
     }
 
     /// Re-deliver `block` to this actor once its own slot has started.
@@ -2273,7 +2821,7 @@ impl BlockChainServer {
     /// any of them is subtracted from another. `outcome` is borrowed rather
     /// than taken because the caller still has to act on it.
     fn log_import_report(
-        &self,
+        &mut self,
         slot: u64,
         block_root: H256,
         attestations: usize,
@@ -2293,6 +2841,17 @@ impl BlockChainServer {
             timings,
         };
         report.observe();
+        ethlambda_telemetry::emit(|| report.telemetry_events());
+        // `import_built_block` also reaches here outside any
+        // `on_block`; harmless, since a locally built block has no source
+        // label and so is never recorded.
+        if report.imported_here()
+            && let Some(source) = report.timings.source_label()
+        {
+            self.cascade_telemetry
+                .imported
+                .push((report.slot, report.block_root, source));
+        }
         report.log();
     }
 
@@ -2367,8 +2926,29 @@ impl BlockChainServer {
     /// `forkchoiceUpdated` verdict's) happens inside it. After the
     /// `forkchoiceUpdated` round trip, so `execution_optimistic` reflects the
     /// verdict it carried.
+    ///
+    /// And where the sync gate is judged between ticks, for the same reason
+    /// the head is: on a catch-up the tick waits behind every block range sync
+    /// forwarded, so a gate judged only there kept answering `Synced` to the
+    /// validator client for the whole catch-up, however far behind. The
+    /// judgment is in [`Self::update_head_from_fork_choice`], so it lands
+    /// before the `forkchoiceUpdated` round trip (a slow execution client does
+    /// not delay it by one more engine call) and again whenever an `INVALID`
+    /// verdict moves the head inside that call.
     async fn recompute_beacon_head(&mut self) -> HeadTimings {
-        let mut timings = self.update_head_from_fork_choice();
+        self.recompute_beacon_head_with(false).await
+    }
+
+    /// [`Self::recompute_beacon_head`], optionally running the Fast
+    /// Confirmation Rule between the head computation and the
+    /// `forkchoiceUpdated` that carries its confirmed block as the safe one.
+    /// Only the per-slot tick passes `true`: the rule must run exactly once per
+    /// slot, and imports recompute the head many times a slot.
+    async fn recompute_beacon_head_with(&mut self, run_fast_confirmation: bool) -> HeadTimings {
+        let (mut timings, index) = self.update_head_keeping_index();
+        if run_fast_confirmation && !timings.head_failed {
+            self.run_fast_confirmation(index);
+        }
         if let Some((start, end)) = self.notify_forkchoice_updated().await {
             timings.fcu_start = Some(start);
             timings.fcu_end = Some(end);
@@ -2549,14 +3129,31 @@ impl BlockChainServer {
     /// A failure here means fork choice could not find a head (for instance
     /// every known block is unjustifiable), which is a condition to log and
     /// wait out, not a reason to crash a follower.
+    ///
+    /// Also the beacon sync gate's one judge, since the gate reads the head:
+    /// every tick, arrival and envelope release ends here through
+    /// [`Self::recompute_beacon_head`], and so does an `INVALID`
+    /// `forkchoiceUpdated` verdict that moves the head back, which would
+    /// otherwise leave the gate judging a head that no longer is. Judged off
+    /// the head read here rather than reading it again: on beacon that read is
+    /// a whole-block decode.
     pub(crate) fn update_head_from_fork_choice(&mut self) -> HeadTimings {
+        self.update_head_keeping_index().0
+    }
+
+    /// [`Self::update_head_from_fork_choice`], also handing back the
+    /// [`ethlambda_storage::Store::block_index`] the head computation walked,
+    /// so the Fast Confirmation Rule run right after it does not scan
+    /// `LiveChain` again.
+    fn update_head_keeping_index(&mut self) -> (HeadTimings, HashMap<H256, (u64, H256)>) {
         let _timing = metrics::time_beacon_head_compute();
         let mut timings = HeadTimings {
             head_start: Some(Instant::now()),
             ..HeadTimings::default()
         };
         let config = self.store.config();
-        if let Err(err) = fork_choice::get_head(&mut self.store, &config) {
+        let index = self.store.block_index();
+        if let Err(err) = fork_choice::get_head_with_index(&mut self.store, &config, &index) {
             // An invalidated justified checkpoint reaches here:
             // `filter_block_tree` fails its `block_root in store.blocks` assert
             // once the justified root's row is gone. `optimistic-sync.md`
@@ -2564,14 +3161,102 @@ impl BlockChainServer {
             // what this does: the head simply does not move.
             warn!(%err, "Failed to compute beacon head");
             timings.head_end = Some(Instant::now());
-            return timings;
+            timings.head_failed = true;
+            // The head did not move, but the clock did. Judged on the head
+            // slot judged last, which takes no decode of the head block.
+            let head_slot = self
+                .store
+                .judged_head_slot()
+                .or_else(|| self.known_head_slot());
+            self.judge_sync_status(self.wall_clock_slot(), head_slot);
+            return (timings, index);
         }
         timings.head_end = Some(Instant::now());
-        if let Some((head_slot, _)) = self.store.beacon_head() {
+        timings.head_ok = true;
+        let head = self.store.beacon_head();
+        if let Some((head_slot, _)) = head {
             metrics::update_head_slot(head_slot);
         }
-        self.pin_head_shufflings();
-        timings
+        self.pin_head_shufflings(head);
+        self.judge_sync_status(self.wall_clock_slot(), head.map(|(slot, _)| slot));
+        (timings, index)
+    }
+
+    /// Run the Fast Confirmation Rule once and publish its `fast_confirmation`
+    /// event, from the head fork choice just recorded.
+    ///
+    /// Skipped, and the rule reset ([`Store::reset_fast_confirmation`]), while
+    /// the head is more than [`events::HEAD_EVENT_RECENCY_SLOTS`] behind the
+    /// wall clock: the rule assumes synchrony from the start of the previous
+    /// slot, a catching-up node has none, and its stored heads would be stale
+    /// (and eventually pruned). Same staleness gate as the `head` event.
+    ///
+    /// Also skipped once the slot's attestation deadline has passed (a tick
+    /// held up behind a long import, say): the specification requires
+    /// `update_fast_confirmation_variables` to run before
+    /// `get_attestation_due_ms` into the slot. The slot then has no run, and
+    /// the next one starts over (see `fast_confirmation::run_fast_confirmation`,
+    /// which also logs that). A failed run is logged and the event withheld,
+    /// and the rule is reset.
+    ///
+    /// `index` is the [`ethlambda_storage::Store::block_index`] the head
+    /// computation just walked, handed on so the run does not scan again.
+    fn run_fast_confirmation(&mut self, index: HashMap<H256, (u64, H256)>) {
+        let Some((head_slot, head_root)) = self.store.beacon_head() else {
+            return;
+        };
+        if head_slot + events::HEAD_EVENT_RECENCY_SLOTS < self.wall_clock_slot() {
+            self.store.reset_fast_confirmation();
+            return;
+        }
+        let config = self.store.config();
+        // Read now, after the head computation, rather than at the tick: the
+        // variables are updated by the run below.
+        let slot = fork_choice::get_current_slot(&self.store, &config);
+        // This slot already had its run (a tick that fired while the store
+        // clock still read the slot before). Checked before the deadline,
+        // which for that earlier slot has long passed and would be reported
+        // as a late run.
+        if self.store.fast_confirmation_slot() == Some(slot) {
+            return;
+        }
+        let deadline_ms = config
+            .genesis_time_ms()
+            .saturating_add(slot.saturating_mul(config.slot_duration_ms))
+            .saturating_add(fork_choice::get_attestation_due_ms(
+                compute_epoch_at_slot(slot),
+                &config,
+            ));
+        let now_ms = unix_now_ms();
+        if now_ms >= deadline_ms {
+            warn!(
+                %slot,
+                late_ms = now_ms - deadline_ms,
+                "Skipping this slot's fast confirmation run: past the attestation deadline; \
+                 the next slot's run starts over"
+            );
+            return;
+        }
+        let result = {
+            let _timing = metrics::time_beacon_fast_confirmation();
+            fast_confirmation::run_fast_confirmation_with_index(
+                &self.store,
+                &config,
+                head_root,
+                index,
+            )
+        };
+        match result {
+            Ok(Some(confirmation)) => self.events.publish_fast_confirmation(
+                confirmation.block,
+                confirmation.slot,
+                confirmation.current_slot,
+            ),
+            // Already answered above; the run checks again for its other
+            // callers.
+            Ok(None) => {}
+            Err(err) => warn!(%err, "Fast confirmation run failed; falling back to finalized"),
+        }
     }
 
     /// Point the committee cache's eviction at the head fork choice just
@@ -2585,8 +3270,8 @@ impl BlockChainServer {
     /// longer cached (a reorg back to an old block) keeps the previous head's
     /// pinning until a later head is resident, which at worst lets one of its
     /// shufflings be evicted and rebuilt, never serves a wrong committee.
-    fn pin_head_shufflings(&mut self) {
-        let Some((_, head_root)) = self.store.beacon_head() else {
+    fn pin_head_shufflings(&mut self, head: Option<(u64, H256)>) {
+        let Some((_, head_root)) = head else {
             return;
         };
         let committees = self.store.committee_cache();
@@ -2738,6 +3423,10 @@ impl BlockChainServer {
     ) -> Option<ImportOutcome> {
         let slot = signed_block.slot();
         let block_root = signed_block.message_hash_tree_root();
+        // The first block a cascade processes is the one that arrived.
+        self.cascade_telemetry
+            .arrival
+            .get_or_insert((slot, block_root));
         let parent_root = signed_block.parent_root();
         let proposer = signed_block.proposer_index();
         timings.guards_start = Some(Instant::now());
@@ -2833,6 +3522,25 @@ impl BlockChainServer {
             .has_state(&parent_root)
             .expect("DB read should succeed")
         {
+            if self.store.chain() == Chain::Beacon
+                && let Err(err) =
+                    self.precheck_before_waiting(&signed_block, block_root, Wait::Parent)
+            {
+                warn!(
+                    %slot,
+                    proposer,
+                    block_root = %ShortRoot(&block_root.0),
+                    parent_root = %ShortRoot(&parent_root.0),
+                    %err,
+                    "Refusing a block before it waits for its parent"
+                );
+                // Only this copy is refused. A block's root does not commit
+                // to its signature, so anything parked on this root keeps
+                // waiting for a validly signed copy, as it does after a
+                // failed import; discarding it would let any peer that
+                // answers with a garbled signature drop a parked chain.
+                return None;
+            }
             info!(%slot, %parent_root, %block_root, "Block parent missing, storing as pending");
             timings.guards_end = Some(Instant::now());
             timings.parent_wait_start = timings.parent_wait_start.or(timings.guards_end);
@@ -3173,6 +3881,62 @@ impl BlockChainServer {
         }
     }
 
+    /// Judge a beacon block by [`precheck_block`] before it is kept waiting,
+    /// for its parent or for its custody columns.
+    ///
+    /// A waiting block is kept unjudged until what it waits for arrives, and
+    /// a held one has its columns asked for again every slot until finality
+    /// evicts it. Mainnet gossip carries altered copies of real blocks (a
+    /// blob transaction re-encoded after signing, the original signature
+    /// kept) whose root nobody signed and no peer has columns for, so a block
+    /// that would fail its import is refused before it waits rather than
+    /// after. Gossip validation already refuses those, but range sync and
+    /// by-root fetches never pass through it.
+    ///
+    /// Judged against the parent's post-state when it waits for its columns
+    /// (every rule), and against the head's when it waits for its parent (the
+    /// signature only). A proposer the head state does not hold is let
+    /// through to wait for its parent rather than refused: a node catching up
+    /// after downtime has a head older than the validators registered since,
+    /// and range sync parks every block behind a parent still held for its
+    /// columns, so refusing would throw away real blocks and their parked
+    /// descendants exactly when the node needs them. Only a signature the
+    /// head state shows is forged refuses such a block. Gossip validation
+    /// drops one instead (`gossip::block::queue_if_signed`), which costs a
+    /// real block only its gossip delivery.
+    fn precheck_before_waiting(
+        &self,
+        block: &SignedBeaconBlock,
+        block_root: H256,
+        wait: Wait,
+    ) -> Result<(), PrecheckError> {
+        let config = self.store.config();
+        let reference_root = match wait {
+            Wait::Parent => self.store.head().expect("the head row exists"),
+            Wait::Columns => block.parent_root(),
+        };
+        // Both are post-states the store must have: the head's by the
+        // invariant every head move keeps, the parent's because the caller
+        // only asks once `has_state` said so.
+        let reference_state = self
+            .store
+            .get_state(&reference_root)
+            .expect("DB read should succeed")
+            .expect("the reference block has a post-state");
+        let reference = match wait {
+            Wait::Parent => Reference::Recent(&reference_state),
+            Wait::Columns => Reference::Parent(&reference_state),
+        };
+        let verdict = match (precheck_block(block, block_root, reference, &config), wait) {
+            // See the doc comment: unanswerable, not forged.
+            (Err(PrecheckError::UnknownProposer { .. }), Wait::Parent) => Ok(()),
+            (verdict, _) => verdict,
+        };
+        verdict.inspect_err(|err| {
+            metrics::inc_beacon_blocks_refused_before_waiting(err.label(), wait.label())
+        })
+    }
+
     /// Keep `block` until every column this node custodies for it has arrived.
     ///
     /// The same shape as a block held for a missing parent: the block itself is
@@ -3203,6 +3967,16 @@ impl BlockChainServer {
     /// arrives in; leaving it to the redrive cadence instead made a follower
     /// recovering from a checkpoint sync import roughly one such block per
     /// slot.
+    ///
+    /// The execution client is asked for the block's blobs once, on the first
+    /// hold of a fulu block that commits to any, is at most
+    /// [`beacon_blobs::MAX_ASK_AGE_SLOTS`] behind `current_slot`, and whose
+    /// proposer signature verifies against its parent's state (see
+    /// [`beacon_blobs`]). Unlike the peer ask, that one is made at the tip:
+    /// it asks no peer, so it burns no lookup attempt, and a hit hands the
+    /// custody columns back through the same path gossip uses, so it just
+    /// races gossip to complete the block. A block further behind (range
+    /// sync's) is not asked about; its peer ask starts at once below.
     fn hold_block_for_columns(
         &mut self,
         block: SignedBeaconBlock,
@@ -3229,6 +4003,37 @@ impl BlockChainServer {
             missing = ?missing,
             "Holding block: its custody columns have not all arrived yet"
         );
+
+        // Before the block is moved into the store. Only the first hold asks:
+        // a redelivery of a held root must not re-query the execution client.
+        // Only a recent block does, checked before the signature so range
+        // sync pays for neither the ask nor a second signature check (the
+        // caller's `precheck_before_waiting` already ran the first). Only
+        // within the ask budget (per block slot and in flight, see
+        // `beacon_blobs::AskBudget`), spent before the signature so a flood
+        // of distinct roots for one recent slot cannot buy unbounded BLS work
+        // here. Only a block whose proposer signature verifies does: the
+        // built columns go through every chain check before they leave
+        // `beacon_blobs`, but a block that already fails here is not worth an
+        // engine call and a cell computation.
+        if let (Some(engine), Some(p2p), SignedBeaconBlock::Fulu(inner)) =
+            (&self.engine, &self.p2p, &block)
+            && !inner.message.body.blob_kzg_commitments.is_empty()
+            && !self.blocks_awaiting_columns.contains_key(&block_root)
+            && beacon_blobs::recent_enough_to_ask(slot, current_slot)
+            && let Some(permit) = self.blob_asks.admit(slot, current_slot)
+            && beacon_blobs::signed_by_its_proposer(&self.store, &block, block_root)
+        {
+            beacon_blobs::spawn_fetch(
+                engine.clone(),
+                p2p.clone(),
+                self.store.clone(),
+                inner.clone(),
+                block_root,
+                self.custody_columns.clone(),
+                permit,
+            );
+        }
 
         // Written the same way a parent-missing block is (see
         // `process_or_pend_block`): no `LiveChain` entry, so it stays
@@ -3292,13 +4097,13 @@ impl BlockChainServer {
     ///
     /// Needed because nothing else evicts a withheld hold. A block missing
     /// its parent needs a genuine gap in this node's own chain to end up
-    /// pending; a block held for its columns needs only a claim, since
-    /// nothing about a block's signature or contents is checked before the
-    /// gate can hold it (`data_availability_for` runs on the bare
-    /// `blob_kzg_commitments` field ahead of `fork_choice::on_block`'s own
-    /// verification). A peer can therefore name any known, unfinalized parent,
-    /// claim commitments, and simply never answer the resulting
-    /// `FetchRequest`, pinning the claimed block in this node's memory
+    /// pending; a block held for its columns needs only its proposer's
+    /// signature, since [`Self::precheck_before_waiting`] is all that is
+    /// checked before the gate can hold it (`data_availability_for` runs on
+    /// the bare `blob_kzg_commitments` field ahead of `fork_choice::on_block`'s
+    /// own verification). A proposer can therefore sign a block on any known,
+    /// unfinalized parent, claim commitments, and never publish the columns,
+    /// pinning the claimed block in this node's memory
     /// and in its `BlockHeaders`/`BlockBodies` rows (written by
     /// `hold_block_for_columns`'s `insert_pending_block`) for as long as it
     /// likes, at no cost to itself. Calling this after every tick and every
@@ -3443,6 +4248,11 @@ impl BlockChainServer {
     /// (`ethlambda_state_transition::beacon::gossip::column::chain_checks`)
     /// for any other. Those cost a KZG batch and a BLS verification per
     /// sidecar, which on this thread delayed every block import behind them.
+    /// The one batch that skips the p2p checks, this node's own proposal's
+    /// custody columns, was verified by the Beacon API before it was published
+    /// (`ethlambda_state_transition::beacon::data_columns::verified_sidecars`).
+    /// Block import counts on all of this: it takes a stored column as
+    /// verified and does not check it again.
     ///
     /// Debug builds run the chain checks once more, so a p2p path that
     /// forwards a sidecar it never checked fails a test instead of reaching
@@ -3640,37 +4450,42 @@ impl BlockChainServer {
         }
     }
 
+    /// [`Self::judge_sync_status`] off the head read through
+    /// [`Self::known_head_slot`], which is where the per-chain part of that lives
+    /// (lean's `Store::head_slot` and beacon's `Store::beacon_head` decode
+    /// different tables). For a caller that has not just read the head.
+    fn update_sync_status(&mut self, current_slot: u64) {
+        let head_slot = self.known_head_slot();
+        self.judge_sync_status(current_slot, head_slot);
+    }
+
     /// Refresh the sync-status tracker and its two outputs (the
     /// `lean_node_sync_status` metric and [`SyncStatusController`]).
     ///
-    /// Reads the head through [`Self::head_slot`], which is where the
-    /// per-chain part of that lives (lean's `Store::head_slot` and beacon's
-    /// `Store::beacon_head` decode different tables). The tracker itself is
-    /// chain-agnostic, but the freshest block seen is not: on a beacon
-    /// follower, once the clock is past a fork the node does not follow (see
-    /// [`Self::clock_is_past_followed_forks`]) the network is treated as fresh.
-    fn update_sync_status(&mut self, current_slot: u64) {
-        let head_slot = self.head_slot();
-        let live_max_slot = self
-            .store
-            .max_live_chain_slot()
-            .expect("max live chain slot exists")
-            .unwrap_or(head_slot);
-        let max_seen_slot = match self.store.chain() {
-            Chain::Beacon
-                if Self::clock_is_past_followed_forks(
-                    &self.store.config(),
-                    current_slot,
-                    head_slot,
-                ) =>
-            {
-                current_slot
-            }
-            Chain::Beacon | Chain::Lean => live_max_slot,
+    /// The network's head comes from [`Store::network_head`], the highest head
+    /// the node's peers report in `Status` that it does not already hold. The
+    /// tracker itself is chain-agnostic, with per-chain thresholds; see
+    /// [`SyncThresholds`]. On a beacon follower, once the clock is past a fork
+    /// the node does not follow (see [`Self::clock_is_past_followed_forks`])
+    /// the network is treated as being at the clock, since no peer on that
+    /// fork can tell it so.
+    ///
+    /// `head_slot` is `None` with no head recorded yet, which is judged as a
+    /// head at slot zero.
+    fn judge_sync_status(&mut self, current_slot: u64, head_slot: Option<u64>) {
+        // P2P reads the head slot from here rather than decoding the head.
+        self.store.set_judged_head_slot(head_slot);
+        let head_slot = head_slot.unwrap_or(0);
+        let past_followed_forks = self.store.chain() == Chain::Beacon
+            && Self::clock_is_past_followed_forks(&self.store.config(), current_slot, head_slot);
+        let status = if past_followed_forks {
+            self.sync_status
+                .update_with_network_at_clock(current_slot, head_slot)
+        } else {
+            let network_head = self.store.network_head();
+            self.sync_status
+                .update(current_slot, head_slot, network_head)
         };
-        let status = self
-            .sync_status
-            .update(current_slot, head_slot, max_seen_slot);
         metrics::set_node_sync_status(status);
         self.sync_status_controller.set(status);
     }
@@ -3681,16 +4496,17 @@ impl BlockChainServer {
     /// Every fork is followed today, so this is false; it stays as the guard
     /// for the next fork the node cannot follow.
     ///
-    /// Blocks past the fork do not reach the live chain from the network, so the freshest block
-    /// the store knows stays at the head and the sync tracker would read the
-    /// network as stalled `NETWORK_STALL_THRESHOLD` slots after the fork and
-    /// report `Synced` for good on a node that follows nothing. Nothing else
-    /// tells the node the network is ahead: gossip blocks past the fork are
-    /// ignored in p2p. The fork digest rolls over at runtime, so a node that
-    /// runs across a fork it can follow switches topics and Status digests on
-    /// its own; for a fork it cannot follow that switch brings nothing in. The
-    /// clock is the one signal that is always there, and treating the network
-    /// as fresh lets head lag decide.
+    /// Past such a fork the peers that moved on answer `Status` from a digest
+    /// this node cannot sync from, so none of their heads is recorded (see the
+    /// Status handlers in p2p), and the peers left behind report heads as
+    /// stale as ours. The sync tracker would read that silence as a stalled
+    /// network and report `Synced` for good on a node that follows nothing.
+    /// Nothing else tells the node the network is ahead: gossip blocks past the
+    /// fork are ignored in p2p. The fork digest rolls over at runtime, so a node
+    /// that runs across a fork it can follow switches topics and Status
+    /// digests on its own; for a fork it cannot follow that switch brings
+    /// nothing in. The clock is the one signal that is always there, and
+    /// treating the network as being at the clock lets head lag decide.
     fn clock_is_past_followed_forks(config: &Config, current_slot: u64, head_slot: u64) -> bool {
         let fork_at = |slot: u64| config.fork_at_epoch(compute_epoch_at_slot(slot));
         !fork_at(current_slot).is_followed() && fork_at(head_slot).is_followed()
@@ -3859,6 +4675,7 @@ impl BlockChainServer {
 use ethlambda_network_api::p2p_to_block_chain::{
     DataColumnSidecarsAwaitingParent, NewAggregatedAttestation, NewAttestation, NewBeaconAggregate,
     NewBlock, NewDataColumnSidecars, NewExecutionPayloadEnvelope, NewPayloadAttestationMessage,
+    NewProposerPreferences,
 };
 
 #[send_handler]
@@ -3978,12 +4795,14 @@ impl Handler<NewBlock> for BlockChainServer {
         // The import above may have left a last-slot block as head: the
         // moment to start the next epoch's transition (no-op on lean).
         self.maybe_start_epoch_precompute(epoch_precompute::Trigger::Head, ctx);
+        // A head that moved past the lookahead point gets its own attributes.
+        self.maybe_prepare_payload_attributes(ctx);
     }
 }
 
 #[send_handler]
 impl Handler<NewExecutionPayloadEnvelope> for BlockChainServer {
-    async fn handle(&mut self, msg: NewExecutionPayloadEnvelope, _ctx: &Context<Self>) {
+    async fn handle(&mut self, msg: NewExecutionPayloadEnvelope, ctx: &Context<Self>) {
         // Beacon-only: lean has no execution payload envelopes.
         let ChainDuties::Beacon = &self.duties else {
             return;
@@ -3993,6 +4812,9 @@ impl Handler<NewExecutionPayloadEnvelope> for BlockChainServer {
         self.receive_envelope(*msg.envelope, msg.arrival.wire_ms(picked_up, arrival_ms))
             .await;
         self.settle_envelopes().await;
+        // A verified envelope can turn the head FULL, which changes the
+        // execution block the next proposal extends.
+        self.maybe_prepare_payload_attributes(ctx);
     }
 }
 
@@ -4014,6 +4836,23 @@ impl Handler<NewPayloadAttestationMessage> for BlockChainServer {
             self.on_tick(unix_now_ms(), ctx).await;
         }
         self.apply_payload_attestation_message(&msg.message, &msg.arrival);
+        // The PTC's votes on the head's payload decide whether the next
+        // proposal extends it, and they arrive after the lookahead point.
+        self.maybe_prepare_payload_attributes(ctx);
+    }
+}
+
+#[send_handler]
+impl Handler<NewProposerPreferences> for BlockChainServer {
+    async fn handle(&mut self, msg: NewProposerPreferences, ctx: &Context<Self>) {
+        // Beacon-only, and only the next slot's preferences change an event:
+        // they name its fee recipient and gas target.
+        let ChainDuties::Beacon = &self.duties else {
+            return;
+        };
+        if msg.proposal_slot == self.wall_clock_slot() + 1 {
+            self.maybe_prepare_payload_attributes(ctx);
+        }
     }
 }
 
@@ -4065,9 +4904,12 @@ impl Handler<NewAggregatedAttestation> for BlockChainServer {
 
 #[send_handler]
 impl Handler<NewDataColumnSidecars> for BlockChainServer {
-    async fn handle(&mut self, msg: NewDataColumnSidecars, _ctx: &Context<Self>) {
+    async fn handle(&mut self, msg: NewDataColumnSidecars, ctx: &Context<Self>) {
         self.on_checked_data_columns(msg.sidecars).await;
         self.settle_envelopes().await;
+        // The last column a held block or a parked envelope waited for imports
+        // it, which can move the head or turn it FULL.
+        self.maybe_prepare_payload_attributes(ctx);
     }
 }
 
@@ -4217,13 +5059,16 @@ impl Message for BlockSealed {
     type Result = ();
 }
 
-/// A sealed block held until its slot opens. Lean-only.
-pub(crate) struct PublishBuiltBlock {
+/// The job holding an imported block until its slot opened ended: the
+/// terminal message of the job [`BlockChainServer::publish_at_slot_start`]
+/// starts. Fenced, like every job's: never delivered once the actor began to
+/// stop. Lean-only.
+pub(crate) struct BlockPublicationEnded {
     slot: u64,
     validator_id: u64,
-    signed_block: SignedBlock,
+    outcome: JobOutcome<()>,
 }
-impl Message for PublishBuiltBlock {
+impl Message for BlockPublicationEnded {
     type Result = ();
 }
 
@@ -4238,13 +5083,48 @@ impl Handler<BlockSealed> for BlockChainServer {
 }
 
 #[send_handler]
-impl Handler<PublishBuiltBlock> for BlockChainServer {
-    async fn handle(&mut self, msg: PublishBuiltBlock, _ctx: &Context<Self>) {
-        let ChainDuties::Lean(_) = &self.duties else {
-            return;
-        };
-        self.process_and_publish_block(msg.slot, msg.validator_id, msg.signed_block)
-            .await;
+impl Handler<BlockPublicationEnded> for BlockChainServer {
+    async fn handle(&mut self, msg: BlockPublicationEnded, _ctx: &Context<Self>) {
+        // The job published the block itself; only a failure is news here.
+        let BlockPublicationEnded {
+            slot,
+            validator_id,
+            outcome,
+        } = msg;
+        let _ = outcome
+            .inspect_err(|err| error!(%slot, %validator_id, %err, "Block publication job failed"));
+    }
+}
+
+/// Gossip a block this node built and imported. Free of the actor, so the
+/// publication job of [`BlockChainServer::publish_at_slot_start`] can call it
+/// off the actor's thread.
+fn publish_built_block(
+    p2p: Option<&BlockChainToP2PRef>,
+    slot: u64,
+    validator_id: u64,
+    signed_block: SignedBlock,
+) {
+    if let Some(p2p) = p2p {
+        let _ = p2p
+            .publish_block(signed_block)
+            .inspect_err(|err| error!(%slot, %validator_id, %err, "Failed to publish block"));
+    }
+    info!(%slot, %validator_id, "Published block");
+}
+
+/// The `verdict` a `block_events` row records for an execution client's answer.
+///
+/// `NotRequired` is never one: a block that needs no verdict is not sent, and
+/// a status the execution client returns always reads as one of the other
+/// three (see `beacon_engine::outcome_label`). It writes no `el_verdict` row
+/// rather than a value outside the documented set.
+fn verdict_label(validity: &fork_choice::PayloadValidity) -> Option<&'static str> {
+    match validity {
+        fork_choice::PayloadValidity::NotRequired => None,
+        fork_choice::PayloadValidity::Validated => Some("Valid"),
+        fork_choice::PayloadValidity::Optimistic => Some("Optimistic"),
+        fork_choice::PayloadValidity::Invalidated { .. } => Some("Invalid"),
     }
 }
 
@@ -4539,6 +5419,7 @@ mod tests {
             Vec::new(),
             None,
             constants::SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY,
+            PayloadPreparation::default(),
             &group,
         );
     }
@@ -4552,6 +5433,15 @@ mod tests {
     // with `beacon::gossip::column`.
     // -----------------------------------------------------------------
 
+    /// [`beacon_server`] for a lean store, with lean's sync thresholds. The
+    /// chain duties stay the beacon arm's: nothing these tests drive reaches
+    /// a lean duty.
+    pub(crate) fn lean_server(store: Store) -> BlockChainServer {
+        let mut server = beacon_server(store);
+        server.sync_status = SyncStatusTracker::new(false, SyncThresholds::LEAN);
+        server
+    }
+
     pub(crate) fn beacon_server(store: Store) -> BlockChainServer {
         BlockChainServer {
             events: ChainEvents::new(EventBus::default(), &store),
@@ -4561,17 +5451,21 @@ mod tests {
             pending_block_parents: HashMap::new(),
             blocks_awaiting_columns: HashMap::new(),
             held_timings: HashMap::new(),
+            cascade_telemetry: CascadeTelemetry::default(),
             sidecars_awaiting_parent: HashMap::new(),
             column_parking: ColumnParking::default(),
             envelopes: EnvelopeQueues::default(),
             beacon_aggregates: Default::default(),
             glamsterdam_banner: Default::default(),
+            payload_attributes: Default::default(),
             custody_columns: Vec::new(),
+            blob_asks: beacon_blobs::AskBudget::default(),
             engine: None,
             safe_slots_to_import_optimistically: constants::SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY,
             last_tick_instant: None,
             epoch_precompute_in_flight: None,
-            sync_status: SyncStatusTracker::new(false),
+            key_sums_warming: Default::default(),
+            sync_status: SyncStatusTracker::new(false, SyncThresholds::beacon()),
             sync_status_controller: SyncStatusController::default(),
             duties: ChainDuties::Beacon,
         }
@@ -4650,16 +5544,16 @@ mod tests {
     /// plain snapshot, rather than trying to diff against a parent state
     /// this helper never creates.
     pub(crate) fn bare_state() -> BeaconState {
-        let block_roots = vec![H256::ZERO; preset::SLOTS_PER_HISTORICAL_ROOT]
+        let block_roots = vec![H256::ZERO; preset::slots_per_historical_root()]
             .try_into()
             .expect("exactly the preset length");
-        let state_roots = vec![H256::ZERO; preset::SLOTS_PER_HISTORICAL_ROOT]
+        let state_roots = vec![H256::ZERO; preset::slots_per_historical_root()]
             .try_into()
             .expect("exactly the preset length");
-        let randao_mixes = vec![H256::ZERO; preset::EPOCHS_PER_HISTORICAL_VECTOR]
+        let randao_mixes = vec![H256::ZERO; preset::epochs_per_historical_vector()]
             .try_into()
             .expect("exactly the preset length");
-        let slashings = vec![0u64; preset::EPOCHS_PER_SLASHINGS_VECTOR]
+        let slashings = vec![0u64; preset::epochs_per_slashings_vector()]
             .try_into()
             .expect("exactly the preset length");
         BeaconState::Phase0(phase0::BeaconState {
@@ -4690,15 +5584,60 @@ mod tests {
         })
     }
 
+    /// [`bare_state`] with validator 0, the proposer of every block these
+    /// tests build, registered under the key [`signed_by_proposer`] signs
+    /// with: a block has to pass `precheck_block` against a state like this
+    /// before it may wait, for its parent (against the head's) or for its
+    /// custody columns (against its parent's).
+    pub(crate) fn keyed_bare_state() -> BeaconState {
+        use ethlambda_state_transition::beacon::helpers::test_state;
+
+        let keyed = test_state::with_signing_validators_at(ForkName::Phase0, 1);
+        let validator = keyed.validator(0).expect("one validator").clone();
+        let mut state = bare_state();
+        state
+            .push_validator(validator, preset::MAX_EFFECTIVE_BALANCE)
+            .expect("one validator fits the registry");
+        state.apply_pending_mutations();
+        state
+    }
+
+    /// `block` signed by its proposer's [`keyed_bare_state`] key, under
+    /// `config`'s fork version at the block's epoch: the signature
+    /// `precheck_block` verifies.
+    pub(crate) fn signed_by_proposer(
+        mut block: SignedBeaconBlock,
+        config: &Config,
+    ) -> SignedBeaconBlock {
+        use ethlambda_state_transition::beacon::helpers::test_state::sign_for;
+        use ethlambda_types::beacon::constants::DOMAIN_BEACON_PROPOSER;
+        use ethlambda_types::beacon::signing::{
+            compute_domain, compute_epoch_at_slot, compute_signing_root,
+        };
+
+        let fork_version =
+            config.fork_version(config.fork_at_epoch(compute_epoch_at_slot(block.slot())));
+        // `bare_state`'s genesis validators root.
+        let domain = compute_domain(DOMAIN_BEACON_PROPOSER, fork_version, H256::ZERO);
+        let signing_root = compute_signing_root(block.message_hash_tree_root(), domain);
+        let signature = sign_for(block.proposer_index() as usize, signing_root);
+        match &mut block {
+            SignedBeaconBlock::Phase0(inner) => inner.signature = signature,
+            SignedBeaconBlock::Fulu(inner) => inner.signature = signature,
+            _ => unreachable!("these tests build phase0 and fulu blocks only"),
+        }
+        block
+    }
+
     #[test]
     fn the_availability_gate_stops_at_the_window_peers_must_serve() {
         let config = Config::mainnet();
-        let fulu_start = config.fulu_fork_epoch * preset::SLOTS_PER_EPOCH;
+        let fulu_start = config.fulu_fork_epoch * preset::slots_per_epoch();
         // Far enough past fulu that the retention window, not the fork, is
         // what sets the boundary.
         let current_epoch =
             config.fulu_fork_epoch + constants::MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS + 100;
-        let current_slot = current_epoch * preset::SLOTS_PER_EPOCH;
+        let current_slot = current_epoch * preset::slots_per_epoch();
         let boundary_epoch =
             current_epoch - constants::MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS;
 
@@ -4710,7 +5649,7 @@ mod tests {
             &config
         ));
         assert!(da_check_required_for_slot(
-            boundary_epoch * preset::SLOTS_PER_EPOCH,
+            boundary_epoch * preset::slots_per_epoch(),
             current_slot,
             &config
         ));
@@ -4719,7 +5658,7 @@ mod tests {
         // a block there would stall the chain against data the network is
         // entitled to have dropped.
         assert!(!da_check_required_for_slot(
-            (boundary_epoch - 1) * preset::SLOTS_PER_EPOCH,
+            (boundary_epoch - 1) * preset::slots_per_epoch(),
             current_slot,
             &config
         ));
@@ -4727,7 +5666,7 @@ mod tests {
         // Before fulu there is no column matrix to be available at all, and
         // the boundary must not walk below the fork even when the retention
         // window reaches past it.
-        let just_after_fork = fulu_start + preset::SLOTS_PER_EPOCH;
+        let just_after_fork = fulu_start + preset::slots_per_epoch();
         assert!(da_check_required_for_slot(
             just_after_fork,
             just_after_fork,
@@ -4746,6 +5685,8 @@ mod tests {
     #[derive(Default)]
     pub(crate) struct RecordingP2P {
         pub(crate) checks: std::sync::Mutex<Vec<Vec<DataColumnSidecar>>>,
+        /// The origin each entry of `checks` was handed over with, in order.
+        pub(crate) check_origins: std::sync::Mutex<Vec<ethlambda_network_api::SidecarOrigin>>,
         pub(crate) fetches: std::sync::Mutex<Vec<FetchRequest>>,
     }
 
@@ -4778,7 +5719,10 @@ mod tests {
         fn check_data_column_sidecars(
             &self,
             sidecars: Vec<DataColumnSidecar>,
+            origin: ethlambda_network_api::SidecarOrigin,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            // Origin first: a test waits on `checks`, then reads the origin.
+            self.check_origins.lock().unwrap().push(origin);
             self.checks.lock().unwrap().push(sidecars);
             Ok(())
         }
@@ -5151,7 +6095,26 @@ mod tests {
         }
         assert!(matches!(
             data_availability_for(&store, &block, &CUSTODY).unwrap(),
-            fork_choice::DataAvailability::Columns(sidecars) if sidecars.len() == 2
+            fork_choice::DataAvailability::ColumnsVerified
+        ));
+    }
+
+    #[test]
+    fn complete_columns_are_vouched_for_without_being_read() {
+        // The rows are bytes no sidecar decodes from, so any read of them
+        // would fail: presence alone is what the evidence rests on, since the
+        // table holds only sidecars the p2p layer already checked.
+        let store = beacon_store_fulu_at_genesis(0, 0);
+        let block = fulu_block_with_commitments(&store, 2);
+        let root = block.message_hash_tree_root();
+        for index in CUSTODY {
+            store
+                .put_data_column_sidecar(block.slot(), &root, index, vec![0xff])
+                .unwrap();
+        }
+        assert!(matches!(
+            data_availability_for(&store, &block, &CUSTODY),
+            Some(fork_choice::DataAvailability::ColumnsVerified)
         ));
     }
 
@@ -5163,7 +6126,7 @@ mod tests {
         // where a node is configured, not re-derived per block.
         //
         // With no column to require, `custody_columns_present` is vacuously
-        // true and the collected evidence is `Columns(vec![])` rather than
+        // true and the evidence is `ColumnsVerified` rather than
         // `NotRequired`: the commitments are still there, so this is "nothing
         // outstanding", not "no check needed", but the two are equally
         // admissible to `is_data_available_columns`.
@@ -5175,7 +6138,7 @@ mod tests {
         assert!(
             matches!(
                 evidence,
-                Some(fork_choice::DataAvailability::Columns(sidecars)) if sidecars.is_empty()
+                Some(fork_choice::DataAvailability::ColumnsVerified)
             ),
             "an empty custody set has nothing outstanding, so the block is admissible"
         );
@@ -5219,7 +6182,17 @@ mod tests {
 
     #[tokio::test]
     async fn releasing_once_every_custody_column_arrives_clears_the_hold() {
-        let store = beacon_store(GENESIS_TIME, 0);
+        let mut store = beacon_store(GENESIS_TIME, 0);
+        // The release re-imports the block through `on_block`, and a parent
+        // with no post-state would send it to wait for that parent, judged
+        // against the head's state first. The anchor at the zero root is both
+        // here, so give it one.
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, bare_state())
+            .expect("insert");
         let mut server = beacon_server(store);
         server.custody_columns = CUSTODY.to_vec();
         let block = fulu_block_with_commitments(&server.store, 2);
@@ -5282,11 +6255,13 @@ mod tests {
         // reached once the parent's columns are present) needs a block at the
         // zero root to walk from, the same reason
         // `the_finalized_root_itself_is_on_the_finalized_chain` needs one.
+        // Keyed: a block is held for its columns, or parked behind a held
+        // parent, only once its proposer signature verifies against it.
         store
             .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
             .expect("insert");
         store
-            .insert_state(H256::ZERO, bare_state())
+            .insert_state(H256::ZERO, keyed_bare_state())
             .expect("insert");
         store
             .set_time_ms(seconds_to_milliseconds(
@@ -5295,8 +6270,9 @@ mod tests {
             .unwrap();
         let mut server = beacon_server(store);
         server.custody_columns = CUSTODY.to_vec();
+        let config = server.store.config();
 
-        let parent = fulu_block_with_commitments(&server.store, 2);
+        let parent = signed_by_proposer(fulu_block_with_commitments(&server.store, 2), &config);
         let parent_root = parent.message_hash_tree_root();
 
         // First arrival: no columns yet, so the parent must be held, not
@@ -5314,7 +6290,7 @@ mod tests {
         // separate `on_block` call — exactly the fan-out the defect this
         // guards against needs. Under the bug this reproduces, this call
         // never returns.
-        let child = fulu_block(parent_root, parent.slot() + 1, 0);
+        let child = signed_by_proposer(fulu_block(parent_root, parent.slot() + 1, 0), &config);
         let child_root = child.message_hash_tree_root();
         server.on_block(child, ImportTimings::default()).await;
 
@@ -5358,15 +6334,20 @@ mod tests {
         beacon_server(beacon_store_with_config(GENESIS_TIME, 0, config))
     }
 
+    /// Three epochs in: past the beacon tracker's two-epoch clock tolerance
+    /// with the head still at the anchor (slot 0).
+    fn three_epochs() -> u64 {
+        3 * preset::slots_per_epoch()
+    }
+
     #[test]
     fn the_clock_reaching_a_followed_fork_does_not_force_syncing() {
-        // Gloas is followed, so blocks past the fork do reach the live chain
-        // and the tracker's own stall detection applies as before: with no
-        // block at all it reads a stalled network as synced, the same as when
-        // no fork is scheduled.
+        // Gloas is followed, so the fork rule stays out of it and the peers
+        // decide: every peer as stale as we are is a stalled network, read as
+        // synced, the same as when no fork is scheduled.
         let mut server = syncing_server(Some(1));
-        let past_the_fork = preset::SLOTS_PER_EPOCH + 8;
-        server.update_sync_status(past_the_fork);
+        server.store.set_network_head(Some(0));
+        server.update_sync_status(three_epochs());
         assert_eq!(
             server.sync_status_controller.get(),
             crate::metrics::SyncStatus::Synced
@@ -5378,10 +6359,84 @@ mod tests {
         // The same silence with no gloas scheduled is a stalled network, which
         // the tracker deliberately reports as synced.
         let mut server = syncing_server(None);
-        server.update_sync_status(preset::SLOTS_PER_EPOCH + 8);
+        server.store.set_network_head(Some(0));
+        server.update_sync_status(three_epochs());
         assert_eq!(
             server.sync_status_controller.get(),
             crate::metrics::SyncStatus::Synced
+        );
+    }
+
+    #[test]
+    fn a_follower_behind_its_peers_reads_as_syncing() {
+        // The mainnet follower `docs/beacon_wire.md` describes: catching up,
+        // two epochs and more behind the clock, with peers at the clock. It
+        // used to read synced, since the freshest block it knew of was its own
+        // head.
+        let mut server = syncing_server(None);
+        server.store.set_network_head(Some(three_epochs()));
+        server.update_sync_status(three_epochs());
+        assert_eq!(
+            server.sync_status_controller.get(),
+            crate::metrics::SyncStatus::Syncing
+        );
+    }
+
+    #[test]
+    fn a_head_recompute_judges_the_gate_on_its_own() {
+        // An `INVALID` `forkchoiceUpdated` verdict moves the head through
+        // `update_head_from_fork_choice` alone, inside the engine call and
+        // after `recompute_beacon_head` has judged the gate. The gate has to
+        // follow that head too, so the recompute itself is what judges it.
+        let mut server = syncing_server(None);
+        server
+            .store
+            .set_network_head(Some(server.wall_clock_slot()));
+        server.update_head_from_fork_choice();
+        assert_eq!(
+            server.sync_status_controller.get(),
+            crate::metrics::SyncStatus::Syncing
+        );
+    }
+
+    #[tokio::test]
+    async fn a_block_arrival_judges_the_gate_without_waiting_for_the_tick() {
+        // A node reconnecting to peers far ahead of it: range sync forwards
+        // the whole catch-up at once, and the tick waits in the mailbox behind
+        // every block of it. The gate has to move on the arrivals themselves,
+        // or it answers `Synced` for the whole catch-up. A block whose parent
+        // is unknown is enough: whatever becomes of a block, its arrival ends
+        // in the head recompute.
+        let mut server = syncing_server(None);
+        // The orphan's signature is checked against the head's post-state
+        // before it waits for its parent, so the head needs one. `bare_state`
+        // holds no validators, and a block by a proposer the head state
+        // cannot answer for still waits.
+        server
+            .store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        server
+            .store
+            .insert_state(H256::ZERO, bare_state())
+            .expect("insert");
+        let orphan = || bare_block(1, H256::repeat_byte(0xee));
+
+        // Peers as stale as the node: a stall, synced.
+        server.store.set_network_head(Some(0));
+        server.on_block(orphan(), ImportTimings::default()).await;
+        assert_eq!(
+            server.sync_status_controller.get(),
+            crate::metrics::SyncStatus::Synced
+        );
+
+        // A peer reports a head at the clock; the next arrival closes the gate.
+        let wall_clock_slot = server.wall_clock_slot();
+        server.store.set_network_head(Some(wall_clock_slot));
+        server.on_block(orphan(), ImportTimings::default()).await;
+        assert_eq!(
+            server.sync_status_controller.get(),
+            crate::metrics::SyncStatus::Syncing
         );
     }
 
@@ -5394,7 +6449,7 @@ mod tests {
     fn the_clock_rule_never_holds_while_every_fork_is_followed() {
         // The rule is a guard for a fork the node cannot follow; with gloas
         // followed there is none, whatever the clock and head say.
-        let first_gloas_slot = preset::SLOTS_PER_EPOCH;
+        let first_gloas_slot = preset::slots_per_epoch();
         for (current_slot, head_slot) in [
             (first_gloas_slot + 8, 0),
             (first_gloas_slot - 1, 0),
@@ -5441,16 +6496,89 @@ mod tests {
         assert_eq!(outcome, None);
     }
 
+    /// The arriving block is recorded whatever becomes of it, but only a
+    /// block whose own state transition ran counts as imported: a held one
+    /// does not, and neither does a re-delivery of a stored one, so neither
+    /// gets arrival rows filed under it.
     #[tokio::test]
-    async fn the_descendants_of_a_held_block_wait_for_it_without_re_importing_it() {
-        // A range batch hands the actor a whole chain at once. When its first
-        // block is held for columns, every later block names a held ancestor,
-        // and each used to re-queue that ancestor for another import that
-        // could only hold it again: 68 re-holds of one block on a mainnet
-        // follower's first batch after a checkpoint sync.
+    async fn only_a_block_imported_here_gets_arrival_rows() {
         let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
-        // The held block's parent, as in the test above: a known state is what
-        // lets it reach the availability gate at all.
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, bare_state())
+            .expect("insert");
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                GENESIS_TIME + 5 * Config::mainnet().seconds_per_slot,
+            ))
+            .unwrap();
+        let mut server = beacon_server(store);
+        server.custody_columns = CUSTODY.to_vec();
+        let gossip = || ImportTimings {
+            source: Some(BlockSource::Gossip),
+            ..ImportTimings::starting_now()
+        };
+        let cascade = |base: Instant| CascadeTimings {
+            source: Some(BlockSource::Gossip),
+            cascade_start: Some(base),
+            cascade_end: Some(base),
+            head_start: Some(base),
+            head_end: Some(base),
+            head_ok: true,
+            ..CascadeTimings::default()
+        };
+
+        // Held for its columns: recorded as the arrival, not imported.
+        let held = fulu_block_with_commitments(&server.store, 2);
+        let held_root = held.message_hash_tree_root();
+        server.on_block(held.clone(), gossip()).await;
+        assert_eq!(
+            server.cascade_telemetry.arrival,
+            Some((held.slot(), held_root))
+        );
+        assert!(server.cascade_telemetry.imported.is_empty());
+        assert!(
+            server
+                .cascade_telemetry
+                .events(&cascade(Instant::now()), |_| true)
+                .is_empty()
+        );
+
+        // A re-delivery of a stored beacon block returns early at the
+        // `has_state` check, before any report is logged: it files no arrival
+        // rows. (`imported_here` itself is pinned by import_timing's
+        // `a_block_already_imported_writes_nothing`.)
+        let stored = fulu_block(H256::ZERO, 1, 0);
+        let stored_root = stored.message_hash_tree_root();
+        server
+            .store
+            .insert_signed_block(stored_root, stored.clone())
+            .expect("insert");
+        server
+            .store
+            .insert_state(stored_root, bare_state())
+            .expect("insert");
+        server.on_block(stored.clone(), gossip()).await;
+        assert_eq!(
+            server.cascade_telemetry.arrival,
+            Some((stored.slot(), stored_root))
+        );
+        assert!(server.cascade_telemetry.imported.is_empty());
+        assert!(
+            server
+                .cascade_telemetry
+                .events(&cascade(Instant::now()), |_| true)
+                .is_empty()
+        );
+    }
+
+    /// The arrival is the cascade's first block, not the latest one processed:
+    /// later blocks of the same cascade must not overwrite it.
+    #[tokio::test]
+    async fn the_arrival_is_the_first_block_a_cascade_processes() {
+        let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
         store
             .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
             .expect("insert");
@@ -5465,16 +6593,273 @@ mod tests {
         let mut server = beacon_server(store);
         server.custody_columns = CUSTODY.to_vec();
 
-        let held = fulu_block_with_commitments(&server.store, 2);
+        let first = fulu_block_with_commitments(&server.store, 2);
+        let first_root = first.message_hash_tree_root();
+        let first_slot = first.slot();
+        let child = fulu_block(first_root, first_slot + 1, 0);
+
+        server.cascade_telemetry = CascadeTelemetry::default();
+        for block in [first, child] {
+            let mut queue = VecDeque::new();
+            server
+                .process_or_pend_block(block, ImportTimings::default(), &mut queue)
+                .await;
+        }
+
+        assert_eq!(
+            server.cascade_telemetry.arrival,
+            Some((first_slot, first_root))
+        );
+    }
+
+    /// Through `on_block`: the arrival is the block that arrived, even though
+    /// the cascade then processes a stored ancestor the walk queued behind it,
+    /// and the record is reset once per arrival, not once per block.
+    #[tokio::test]
+    async fn the_arrival_is_the_block_on_block_was_called_with() {
+        let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
+        // Keyed: the child waits for its parent and the ancestor is held for
+        // its columns, each only once its signature verifies against this
+        // state.
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, keyed_bare_state())
+            .expect("insert");
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                GENESIS_TIME + 5 * Config::mainnet().seconds_per_slot,
+            ))
+            .unwrap();
+        let mut server = beacon_server(store);
+        server.custody_columns = CUSTODY.to_vec();
+        let config = server.store.config();
+
+        // Stored as pending from an earlier session: the child's walk finds
+        // it, its parent has a state, and it is queued behind the child. It is
+        // then held for its columns, so no state transition is needed.
+        let first = signed_by_proposer(fulu_block_with_commitments(&server.store, 2), &config);
+        let first_root = first.message_hash_tree_root();
+        server
+            .store
+            .insert_pending_block(first_root, first.clone())
+            .expect("insert");
+        let child = signed_by_proposer(fulu_block(first_root, first.slot() + 1, 0), &config);
+        let child_root = child.message_hash_tree_root();
+        let child_slot = child.slot();
+
+        server
+            .on_block(
+                child,
+                ImportTimings {
+                    source: Some(BlockSource::Gossip),
+                    ..ImportTimings::starting_now()
+                },
+            )
+            .await;
+
+        assert!(
+            server.blocks_awaiting_columns.contains_key(&first_root),
+            "the walk queued the stored ancestor, which then held"
+        );
+        assert_eq!(
+            server.cascade_telemetry.arrival,
+            Some((child_slot, child_root))
+        );
+    }
+
+    /// `da_columns_required` says the check found columns to require, not
+    /// merely that it ran.
+    #[tokio::test]
+    async fn the_columns_required_flag_follows_the_commitments() {
+        let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, bare_state())
+            .expect("insert");
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                GENESIS_TIME + 5 * Config::mainnet().seconds_per_slot,
+            ))
+            .unwrap();
+        let mut server = beacon_server(store);
+        server.custody_columns = CUSTODY.to_vec();
+
+        let bare = fulu_block_with_commitments(&server.store, 0);
+        let (timings, _) = server.process_block(bare, ImportTimings::default()).await;
+        assert!(timings.da_check_end.is_some(), "inside the window");
+        assert!(!timings.da_columns_required, "nothing to make available");
+
+        let with_columns = fulu_block_with_commitments(&server.store, 2);
+        let root = with_columns.message_hash_tree_root();
+        for index in CUSTODY {
+            let sidecar = sidecar_for(&with_columns, index);
+            server
+                .store
+                .put_data_column_sidecar(with_columns.slot(), &root, index, sidecar.to_ssz())
+                .unwrap();
+        }
+        let (timings, _) = server
+            .process_block(with_columns, ImportTimings::default())
+            .await;
+        assert!(timings.da_columns_required, "columns were required");
+    }
+
+    #[tokio::test]
+    async fn a_lean_block_arrival_judges_the_gate_without_waiting_for_the_tick() {
+        // The lean half of the beacon test above: lean duties read the gate in
+        // the tick, but the tick waits behind a catch-up's blocks, so each
+        // arrival judges it too. An orphan is enough, since every arrival ends
+        // in the judgment whatever becomes of the block.
+        let backend = Arc::new(InMemoryBackend::default());
+        let store = Store::from_anchor_state(
+            backend,
+            State::from_genesis(0, Vec::new()),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let mut server = lean_server(store);
+        let orphan = || {
+            SignedBeaconBlock::Lean(ethlambda_types::block::SignedBlock {
+                message: ethlambda_types::block::Block {
+                    slot: 5,
+                    proposer_index: 0,
+                    parent_root: H256::repeat_byte(9),
+                    state_root: H256::ZERO,
+                    body: ethlambda_types::block::BlockBody::default(),
+                },
+                proof: ethlambda_types::block::MultiMessageAggregate::default(),
+            })
+        };
+
+        // No peer has reported: judged, and synced.
+        server.on_block(orphan(), ImportTimings::default()).await;
+        assert_eq!(
+            server.sync_status_controller.get(),
+            crate::metrics::SyncStatus::Synced
+        );
+
+        // A peer at the clock: the next arrival closes the gate.
+        let wall_clock_slot = server.wall_clock_slot();
+        server.store.set_network_head(Some(wall_clock_slot));
+        server.on_block(orphan(), ImportTimings::default()).await;
+        assert_eq!(
+            server.sync_status_controller.get(),
+            crate::metrics::SyncStatus::Syncing
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cascade_publishes_the_head_slot_between_its_blocks() {
+        // Finding: the head slot P2P reads was published once a cascade had
+        // drained, so a cascade outlasting the stall window looked like a flat
+        // head to the range watermark, which dropped the batch above it and
+        // suspected its sender. Two blocks that already have post-states
+        // cascade without a state transition; the fresh tracker has judged no
+        // slot, so the wall clock is past it and the first block's import
+        // judges. `run_import_cascade` alone, so `on_block`'s own judgment
+        // after the cascade cannot be what publishes.
+        let mut store = event_store(GENESIS_TIME);
+        let parent = bare_block(1, G);
+        let parent_root = parent.message_hash_tree_root();
+        let child = bare_block(2, parent_root);
+        let child_root = child.message_hash_tree_root();
+        for (root, block) in [(parent_root, parent.clone()), (child_root, child)] {
+            store.insert_signed_block(root, block).expect("insert");
+            store.insert_state(root, bare_state()).expect("insert");
+        }
+        let mut server = beacon_server(store);
+        server
+            .pending_blocks
+            .insert(parent_root, HashSet::from([child_root]));
+        assert_eq!(server.store.judged_head_slot(), None);
+
+        let queue = VecDeque::from([(parent, ImportTimings::default())]);
+        let mut cascade = CascadeTimings::starting_now();
+        let (outcome, blocks) = server.run_import_cascade(queue, &mut cascade).await;
+        assert_eq!(outcome, Some(ImportOutcome::Imported));
+        assert_eq!(blocks, 2);
+        assert!(server.store.judged_head_slot().is_some());
+    }
+
+    #[test]
+    fn a_cascade_judges_once_a_wall_clock_slot() {
+        // The judgment within a cascade is the starved tick's, so at most one
+        // a slot; on lean it reads the head each import has moved.
+        let backend = Arc::new(InMemoryBackend::default());
+        let store = Store::from_anchor_state(
+            backend,
+            State::from_genesis(0, Vec::new()),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let mut server = lean_server(store);
+        server.judge_within_cascade(10);
+        assert_eq!(server.store.judged_head_slot(), Some(0));
+
+        let block = ethlambda_types::block::SignedBlock {
+            message: ethlambda_types::block::Block {
+                slot: 5,
+                proposer_index: 0,
+                parent_root: server.store.head().expect("a head"),
+                state_root: H256::ZERO,
+                body: ethlambda_types::block::BlockBody::default(),
+            },
+            proof: ethlambda_types::block::MultiMessageAggregate::default(),
+        };
+        let root = block.message.hash_tree_root();
+        server
+            .store
+            .insert_signed_block(root, SignedBeaconBlock::Lean(block))
+            .expect("insert");
+        let head = ForkCheckpoints::head_only(root);
+        server.store.update_checkpoints(head).expect("advance head");
+
+        // Within the slot judged: nothing new.
+        server.judge_within_cascade(10);
+        assert_eq!(server.store.judged_head_slot(), Some(0));
+        // Into the next one: the head as the imports left it.
+        server.judge_within_cascade(11);
+        assert_eq!(server.store.judged_head_slot(), Some(5));
+    }
+
+    #[tokio::test]
+    async fn the_descendants_of_a_held_block_wait_for_it_without_re_importing_it() {
+        // A range batch hands the actor a whole chain at once. When its first
+        // block is held for columns, every later block names a held ancestor,
+        // and each used to re-queue that ancestor for another import that
+        // could only hold it again: 68 re-holds of one block on a mainnet
+        // follower's first batch after a checkpoint sync.
+        let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
+        // The held block's parent, as in the test above: a known state is what
+        // lets it reach the availability gate at all, and a keyed one is what
+        // lets each block's signature pass the precheck before it waits.
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, keyed_bare_state())
+            .expect("insert");
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                GENESIS_TIME + 5 * Config::mainnet().seconds_per_slot,
+            ))
+            .unwrap();
+        let mut server = beacon_server(store);
+        server.custody_columns = CUSTODY.to_vec();
+        let config = server.store.config();
+
+        let held = signed_by_proposer(fulu_block_with_commitments(&server.store, 2), &config);
         let held_root = held.message_hash_tree_root();
         server
             .on_block(held.clone(), ImportTimings::default())
             .await;
         assert!(server.blocks_awaiting_columns.contains_key(&held_root));
 
-        let child = fulu_block(held_root, held.slot() + 1, 0);
+        let child = signed_by_proposer(fulu_block(held_root, held.slot() + 1, 0), &config);
         let child_root = child.message_hash_tree_root();
-        let grandchild = fulu_block(child_root, held.slot() + 2, 0);
+        let grandchild = signed_by_proposer(fulu_block(child_root, held.slot() + 2, 0), &config);
         let grandchild_root = grandchild.message_hash_tree_root();
 
         for block in [child, grandchild] {
@@ -5512,11 +6897,13 @@ mod tests {
         // ancestor as a no-op and never reached the dropped block, so the
         // head stayed put for three hours.
         let mut store = beacon_store(GENESIS_TIME, 0);
+        // The head: keyed, since the arrival's parent has no post-state, so
+        // its signature is checked against the head's state before it waits.
         store
             .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
             .expect("insert");
         store
-            .insert_state(H256::ZERO, bare_state())
+            .insert_state(H256::ZERO, keyed_bare_state())
             .expect("insert");
         let mut server = beacon_server(store);
 
@@ -5555,7 +6942,7 @@ mod tests {
             .pending_block_parents
             .insert(pending_root, imported_root);
 
-        let arrival = bare_block(4, pending_root);
+        let arrival = signed_by_proposer(bare_block(4, pending_root), &server.store.config());
         let mut queue = VecDeque::new();
         let outcome = server
             .process_or_pend_block(arrival, ImportTimings::default(), &mut queue)
@@ -5571,6 +6958,139 @@ mod tests {
             vec![dropped_root],
             "the dropped block is retried, not the imported ancestor"
         );
+    }
+
+    /// Parks `block`, whose parent the store has never seen, on a head whose
+    /// post-state is `head_state`, and says whether it was kept waiting.
+    async fn waits_for_its_parent(head_state: BeaconState, block: SignedBeaconBlock) -> bool {
+        let mut store = beacon_store(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store.insert_state(H256::ZERO, head_state).expect("insert");
+        let mut server = beacon_server(store);
+
+        let block_root = block.message_hash_tree_root();
+        let mut queue = VecDeque::new();
+        let outcome = server
+            .process_or_pend_block(block, ImportTimings::default(), &mut queue)
+            .await;
+        assert_eq!(outcome, None, "a block with no parent state never imports");
+        server.pending_block_parents.contains_key(&block_root)
+    }
+
+    #[tokio::test]
+    async fn a_block_by_a_proposer_the_head_state_lacks_still_waits_for_its_parent() {
+        // A node catching up after downtime: its head predates validators
+        // registered since, and range sync parks blocks behind a parent still
+        // held for its columns. The head state cannot check such a block's
+        // signature, which is no evidence that it is forged. `bare_state`
+        // has no validators, so proposer 0 is one it lacks.
+        let block = bare_block(2, H256::repeat_byte(0x11));
+        assert!(waits_for_its_parent(bare_state(), block).await);
+    }
+
+    #[tokio::test]
+    async fn a_block_the_head_state_shows_forged_is_refused_before_it_waits() {
+        // `keyed_bare_state` holds proposer 0's key, and an unsigned block
+        // carries no signature of that key.
+        let forged = bare_block(2, H256::repeat_byte(0x11));
+        assert!(!waits_for_its_parent(keyed_bare_state(), forged).await);
+
+        let signed = signed_by_proposer(
+            bare_block(2, H256::repeat_byte(0x11)),
+            &beacon_store(GENESIS_TIME, 0).config(),
+        );
+        assert!(waits_for_its_parent(keyed_bare_state(), signed).await);
+    }
+
+    #[tokio::test]
+    async fn a_forged_copy_of_a_missing_parent_leaves_its_parked_children_waiting() {
+        // A block's root does not commit to its signature, so a copy with a
+        // bad one says nothing about the block: a peer can answer a by-root
+        // request with a real block's message and a garbled signature, and
+        // the validly signed copy can still follow. What is parked on that
+        // root has to still be there when it does.
+        let mut store = beacon_store(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, keyed_bare_state())
+            .expect("insert");
+        let mut server = beacon_server(store);
+        let config = server.store.config();
+
+        let forged_parent = bare_block(2, H256::repeat_byte(0x11));
+        let parent_root = forged_parent.message_hash_tree_root();
+        let child = signed_by_proposer(bare_block(3, parent_root), &config);
+        let child_root = child.message_hash_tree_root();
+
+        let mut queue = VecDeque::new();
+        for block in [child, forged_parent] {
+            let outcome = server
+                .process_or_pend_block(block, ImportTimings::default(), &mut queue)
+                .await;
+            assert_eq!(outcome, None, "neither block has a parent state");
+        }
+
+        assert!(
+            !server.pending_block_parents.contains_key(&parent_root),
+            "the forged copy is refused"
+        );
+        assert_eq!(
+            server.pending_block_parents.get(&child_root),
+            Some(&parent_root),
+            "the child still waits for a validly signed parent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forged_copy_of_a_held_block_leaves_the_signed_one_held() {
+        // The columns-wait check runs on every delivery, not only the first
+        // hold: a copy with the held block's root and a garbled signature
+        // must not replace the stored block that the release imports.
+        let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, keyed_bare_state())
+            .expect("insert");
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                GENESIS_TIME + 5 * Config::mainnet().seconds_per_slot,
+            ))
+            .unwrap();
+        let mut server = beacon_server(store);
+        server.custody_columns = CUSTODY.to_vec();
+        let config = server.store.config();
+
+        let forged = fulu_block_with_commitments(&server.store, 2);
+        let signed = signed_by_proposer(forged.clone(), &config);
+        let root = signed.message_hash_tree_root();
+        assert_eq!(
+            forged.message_hash_tree_root(),
+            root,
+            "the signature is not part of the root"
+        );
+
+        server
+            .on_block(signed.clone(), ImportTimings::default())
+            .await;
+        assert!(server.blocks_awaiting_columns.contains_key(&root));
+
+        server.on_block(forged, ImportTimings::default()).await;
+        assert!(
+            server.blocks_awaiting_columns.contains_key(&root),
+            "the signed copy is still held"
+        );
+        let stored = server
+            .store
+            .get_signed_block(&root)
+            .expect("DB read should succeed")
+            .expect("the held block is stored");
+        assert_eq!(stored, signed, "the stored copy is the signed one");
     }
 
     // -----------------------------------------------------------------
@@ -5726,8 +7246,8 @@ mod tests {
     ///
     /// Driven through the real engine client against a closed port, since an
     /// unreachable execution client is exactly the production shape of this:
-    /// `beacon_engine::ask` spends its retry ladder and `process_block`
-    /// answers `Held` with nothing recorded.
+    /// `beacon_engine::ask_request` spends its retry ladder and
+    /// `process_block` answers `Held` with nothing recorded.
     #[tokio::test]
     async fn a_release_that_gets_no_engine_verdict_puts_the_block_back_on_hold() {
         let store = beacon_store(GENESIS_TIME, 0);
@@ -5782,6 +7302,162 @@ mod tests {
                 .expect("DB read should succeed"),
             "the premise: the engine never answered, so nothing imported"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // The state transition overlapped with an answering execution client.
+    //
+    // `process_block` sends `engine_newPayloadV4` from a task and computes
+    // the block's transition meanwhile. These drive it against the mock
+    // execution client the envelope tests use, for the verdicts that must
+    // throw that speculation away. The block is the structurally minimal
+    // fulu one over `bare_state`, so its transition fails whatever the
+    // verdict; what is under test is the verdict's routing, not the import.
+    // -----------------------------------------------------------------
+
+    /// A server asking `client`, holding a post-state for a zero parent root,
+    /// and a payload-carrying fulu block at slot 1 on that parent.
+    fn server_asking(
+        client: EngineClient,
+        genesis_time: u64,
+    ) -> (BlockChainServer, SignedBeaconBlock) {
+        let mut server = beacon_server(beacon_store(genesis_time, 0));
+        server.engine = Some(client);
+        // A block at the zero root too, for `on_block`'s finalized-chain walk.
+        server
+            .store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        server
+            .store
+            .insert_state(H256::ZERO, bare_state())
+            .expect("insert");
+        (server, fulu_block(H256::ZERO, 1, 0))
+    }
+
+    fn new_payload_v4_requests(
+        mock: &Arc<std::sync::Mutex<crate::beacon_envelope::tests::MockState>>,
+    ) -> usize {
+        crate::beacon_envelope::tests::methods(mock)
+            .iter()
+            .filter(|method| *method == "engine_newPayloadV4")
+            .count()
+    }
+
+    /// The `engine` pair runs from building the request to the later of the
+    /// answer and the transition's end, so the speculative transition lies
+    /// inside it and the report can take it back out: nothing the question
+    /// cost before the transition started (building the request) is lost.
+    fn assert_engine_pair_spans_the_speculation(timings: &ImportTimings) {
+        let (Some(engine_start), Some(engine_end)) = (timings.engine_start, timings.engine_end)
+        else {
+            panic!("an asked block records the engine pair");
+        };
+        let (Some(start), Some(end)) = (timings.stf_speculative_start, timings.stf_speculative_end)
+        else {
+            panic!("the premise: a speculation was computed");
+        };
+        assert!(
+            engine_start <= start && end <= engine_end,
+            "the engine pair must span the speculative transition"
+        );
+    }
+
+    /// `INVALID`: the speculation, computed with a `valid()` engine, is
+    /// dropped, `on_block` runs the transition itself with `invalid()`, and
+    /// nothing is imported.
+    #[tokio::test]
+    async fn an_invalid_verdict_discards_the_speculation_and_imports_nothing() {
+        use crate::beacon_envelope::tests::{mock_engine, status_json};
+
+        let (client, mock) =
+            mock_engine(status_json("INVALID", None), status_json("SYNCING", None)).await;
+        let (mut server, block) = server_asking(client, GENESIS_TIME);
+        let block_root = block.message_hash_tree_root();
+        // The store's clock at the block's slot, so `on_block` gets past its
+        // future-block guard and reaches the verdict.
+        let config = server.store.config();
+        fork_choice::on_tick(
+            &mut server.store,
+            GENESIS_TIME + config.seconds_per_slot,
+            &config,
+        );
+
+        let (timings, result) = server.process_block(block, ImportTimings::default()).await;
+
+        assert_eq!(new_payload_v4_requests(&mock), 1, "asked exactly once");
+        assert!(
+            timings.stf_speculative_start.is_some(),
+            "the premise: a speculation was computed while the request was in flight"
+        );
+        assert_engine_pair_spans_the_speculation(&timings);
+        assert_eq!(
+            timings.speculation,
+            Some(SpeculationOutcome::DiscardedInvalidated)
+        );
+        let err = format!(
+            "{:?}",
+            result.expect_err("an INVALID payload does not import")
+        );
+        // The minimal block's own transition error (a fulu block on a phase0
+        // state): `on_block` got past every guard before the transition and
+        // failed in the transition it ran itself, which is where the verdict
+        // is applied, rather than at a guard in front of it.
+        assert!(
+            err.contains("the block's fork matches the state's"),
+            "the import must fail in the transition, not at a guard before it: {err}"
+        );
+        assert!(!server.store.has_state(&block_root).expect("DB read"));
+    }
+
+    /// `SYNCING` for a block that is not an optimistic candidate: there is a
+    /// verdict, but not one the block may be imported on, so it is held and
+    /// the speculation is dropped.
+    #[tokio::test]
+    async fn a_syncing_verdict_for_a_non_candidate_holds_the_block_and_discards_the_speculation() {
+        use crate::beacon_envelope::tests::{mock_engine, status_json};
+
+        let (client, mock) =
+            mock_engine(status_json("SYNCING", None), status_json("SYNCING", None)).await;
+        // Genesis now, so slot 1 is recent by the wall clock and only an
+        // execution parent could make the block a candidate. It has none.
+        let genesis_time = unix_now_ms() / 1000;
+        let (mut server, block) = server_asking(client, genesis_time);
+        let block_root = block.message_hash_tree_root();
+        // The store's clock at the block's slot, as the arrival handler leaves
+        // it, so the block is not refused as one from the future before the
+        // verdict is read. The wall clock, which decides candidacy, stays put.
+        let config = server.store.config();
+        fork_choice::on_tick(
+            &mut server.store,
+            genesis_time + config.seconds_per_slot,
+            &config,
+        );
+        assert!(
+            !fork_choice::is_optimistic_candidate_block(
+                &server.store,
+                server.wall_clock_slot(),
+                block.slot(),
+                block.parent_root(),
+                server.safe_slots_to_import_optimistically,
+            ),
+            "the premise: the block is not an optimistic candidate"
+        );
+
+        let (timings, result) = server.process_block(block, ImportTimings::default()).await;
+
+        assert_eq!(new_payload_v4_requests(&mock), 1, "asked exactly once");
+        assert!(
+            timings.stf_speculative_start.is_some(),
+            "the premise: a speculation was computed while the request was in flight"
+        );
+        assert_engine_pair_spans_the_speculation(&timings);
+        assert_eq!(timings.speculation, Some(SpeculationOutcome::DiscardedHeld));
+        assert_eq!(
+            result.expect("a hold is not a failure"),
+            ImportOutcome::Held
+        );
+        assert!(!server.store.has_state(&block_root).expect("DB read"));
     }
 
     #[tokio::test]
@@ -5909,9 +7585,13 @@ mod tests {
 
     use crate::events::{
         BeaconAttestationEvent, BeaconChainReorgEvent, BeaconFinalizedCheckpointEvent,
-        BeaconHeadEvent, DataColumnSidecarEvent, HEAD_EVENT_RECENCY_SLOTS,
+        BeaconHeadEvent, BeaconHeadV2Event, DataColumnSidecarEvent, ExecutionPayloadAvailableEvent,
+        ExecutionPayloadEvent, HEAD_EVENT_RECENCY_SLOTS, Versioned,
     };
     use ethlambda_storage::ForkCheckpoints;
+    use ethlambda_types::beacon::fork_choice::{
+        BlockPayloadLink, PayloadStatus, PayloadStatusEnum,
+    };
     use tokio::sync::broadcast;
 
     const G: H256 = H256::repeat_byte(0x10);
@@ -5971,7 +7651,7 @@ mod tests {
                 .filter(|(ancestor_slot, _)| *ancestor_slot <= below)
                 .max_by_key(|(ancestor_slot, _)| *ancestor_slot)
                 .map_or(H256::ZERO, |(_, root)| *root);
-            inner.block_roots[below as usize % preset::SLOTS_PER_HISTORICAL_ROOT] = latest;
+            inner.block_roots[below as usize % preset::slots_per_historical_root()] = latest;
         }
         store.insert_state(root, state).expect("insert");
     }
@@ -5982,8 +7662,12 @@ mod tests {
             .expect("update head");
     }
 
+    /// What is on the channel but `head_v2`, which rides every `head` and is
+    /// tested apart (see [`drain_all`]).
     fn drain(rx: &mut broadcast::Receiver<ChainEvent>) -> Vec<ChainEvent> {
-        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| !matches!(event, ChainEvent::BeaconHeadV2(_)))
+            .collect()
     }
 
     fn as_head(event: &ChainEvent) -> &BeaconHeadEvent {
@@ -6120,11 +7804,12 @@ mod tests {
         let (mut store, mut events, mut rx) = fork_fixture(A);
         set_head(&mut store, B);
         events.publish_beacon_changes(&store, 2 + HEAD_EVENT_RECENCY_SLOTS + 1);
-        assert!(drain(&mut rx).is_empty());
+        // Neither `head` nor `head_v2`.
+        assert!(drain_all(&mut rx).is_empty());
 
         // The move was recorded: a recent diff now has nothing to report.
         events.publish_beacon_changes(&store, 2);
-        assert!(drain(&mut rx).is_empty());
+        assert!(drain_all(&mut rx).is_empty());
     }
 
     #[test]
@@ -6146,6 +7831,88 @@ mod tests {
         events.publish_beacon_changes(&store, 2);
 
         assert!(as_head(&drain(&mut rx)[0]).execution_optimistic);
+    }
+
+    /// Records A and B as gloas blocks: A on its pre-gloas parent, B on A's
+    /// payload (`b_parent`). The fixture's bodies are phase0, but the
+    /// optimistic rule reads the recorded link before it would decode one.
+    fn as_gloas_chain(store: &Store, b_parent: PayloadStatus) {
+        let link = |parent_status| BlockPayloadLink::Gloas {
+            parent_status: Some(parent_status),
+        };
+        store.set_payload_link(A, 1, link(PayloadStatus::Full));
+        store.set_payload_link(B, 2, link(b_parent));
+    }
+
+    /// A gloas head is optimistic iff the payload it builds on is not `VALID`.
+    /// A gloas block never enters the optimistic set, so reading only that set
+    /// reported every gloas head as validated, `head_v2` included.
+    #[test]
+    fn a_gloas_head_on_an_unvalidated_payload_says_so_in_head_and_head_v2() {
+        for (verdict, optimistic) in [
+            (PayloadStatusEnum::Syncing, true),
+            (PayloadStatusEnum::Accepted, true),
+            (PayloadStatusEnum::Valid, false),
+        ] {
+            let (mut store, mut events, mut rx) = fork_fixture(A);
+            as_gloas_chain(&store, PayloadStatus::Full);
+            store.insert_beacon_block_payload_status(A, 1, verdict);
+            assert!(!store.is_beacon_optimistic(B), "never in the set");
+
+            set_head(&mut store, B);
+            events.publish_beacon_changes(&store, 2);
+
+            let emitted = drain_all(&mut rx);
+            assert_eq!(emitted.len(), 2, "{emitted:?}");
+            assert_eq!(
+                as_head(&emitted[0]).execution_optimistic,
+                optimistic,
+                "{verdict:?}"
+            );
+            let v2 = &as_head_v2(&emitted[1]).data;
+            assert_eq!(v2.execution_optimistic, optimistic, "{verdict:?}");
+        }
+    }
+
+    /// A head that skipped its parent's payload rests on the one before it:
+    /// A's unvalidated payload does not make B optimistic when B built on A's
+    /// EMPTY branch and A on a validated pre-gloas parent.
+    #[test]
+    fn a_gloas_head_that_skipped_its_parents_payload_reads_the_one_before() {
+        let (mut store, mut events, mut rx) = fork_fixture(A);
+        as_gloas_chain(&store, PayloadStatus::Empty);
+        store.insert_beacon_block_payload_status(A, 1, PayloadStatusEnum::Syncing);
+
+        set_head(&mut store, B);
+        events.publish_beacon_changes(&store, 2);
+        assert!(!as_head(&drain(&mut rx)[0]).execution_optimistic);
+
+        // The pre-gloas block the chain rests on is itself optimistic.
+        store.insert_beacon_optimistic_root(G, 0);
+        set_head(&mut store, A);
+        events.publish_beacon_changes(&store, 2);
+        set_head(&mut store, B);
+        events.publish_beacon_changes(&store, 2);
+        let emitted = drain(&mut rx);
+        assert!(as_head(emitted.last().unwrap()).execution_optimistic);
+    }
+
+    /// The second `head_v2`, sent when the head's payload arrives, carries the
+    /// flag of the payload the head builds on, as the first one does.
+    #[test]
+    fn the_head_v2_for_an_arrived_payload_reads_the_payload_the_head_builds_on() {
+        let (mut store, mut events, mut rx) = fork_fixture(B);
+        as_gloas_chain(&store, PayloadStatus::Full);
+        store.insert_beacon_block_payload_status(A, 1, PayloadStatusEnum::Syncing);
+        store.set_head_payload_status(B, PayloadStatus::Empty);
+        events.publish_beacon_changes(&store, 2);
+        assert!(drain_all(&mut rx).is_empty());
+
+        store.set_head_payload_status(B, PayloadStatus::Full);
+        events.publish_beacon_changes(&store, 2);
+        let emitted = drain_all(&mut rx);
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert!(as_head_v2(&emitted[0]).data.execution_optimistic);
     }
 
     /// Two finality steps between diffs coalesce into one event naming the
@@ -6463,5 +8230,233 @@ mod tests {
             ["proof: emit", "proof: panicked (proof: proof panicked)"]
         );
         actor.child_handle().stop();
+    }
+
+    // -----------------------------------------------------------------
+    // `head_v2`
+    // -----------------------------------------------------------------
+
+    /// Everything on the channel, `head_v2` included. [`drain`] leaves it
+    /// out, so the tests of `head` and `chain_reorg` keep reading the
+    /// events they name.
+    fn drain_all(rx: &mut broadcast::Receiver<ChainEvent>) -> Vec<ChainEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn as_head_v2(event: &ChainEvent) -> &Versioned<BeaconHeadV2Event> {
+        match event {
+            ChainEvent::BeaconHeadV2(head) => head,
+            other => panic!("expected a head_v2 event, got {other:?}"),
+        }
+    }
+
+    /// Every head move announces `head`, then `head_v2` for the same block,
+    /// and a pre-gloas head is `full`.
+    #[test]
+    fn a_head_move_emits_head_v2_right_after_head_and_it_is_full_before_gloas() {
+        let (mut store, mut events, mut rx) = fork_fixture(A);
+        set_head(&mut store, B);
+        events.publish_beacon_changes(&store, 2);
+
+        let emitted = drain_all(&mut rx);
+        assert_eq!(emitted.len(), 2, "{emitted:?}");
+        assert_eq!(as_head(&emitted[0]).block, B);
+        let v2 = as_head_v2(&emitted[1]);
+        assert_eq!(v2.version, "phase0");
+        assert_eq!(
+            v2.data,
+            BeaconHeadV2Event {
+                slot: 2,
+                block: B,
+                state: post_state_root(B),
+                payload_status: "full",
+                epoch_transition: false,
+                // Epoch 0: both dependent roots underflow to genesis.
+                current_epoch_dependent_root: G,
+                next_epoch_dependent_root: G,
+                execution_optimistic: false,
+            }
+        );
+    }
+
+    /// `head_v2`'s roots are `head`'s shifted one epoch: current is the root
+    /// at `start_slot(epoch - 1) - 1`, next the root at `start_slot(epoch) - 1`,
+    /// both the genesis block's on underflow.
+    #[test]
+    fn head_v2_dependent_roots_follow_the_epoch_and_underflow_to_genesis() {
+        let x = H256::repeat_byte(0x21);
+        let y = H256::repeat_byte(0x22);
+        let z = H256::repeat_byte(0x23);
+        let mut store = event_store(GENESIS_TIME);
+        insert_event_block(&mut store, x, 31, G, &[(0, G)]);
+        insert_event_block(&mut store, y, 32, x, &[(0, G), (31, x)]);
+        insert_event_block(&mut store, z, 65, y, &[(0, G), (31, x), (32, y)]);
+        set_head(&mut store, x);
+        let mut events = ChainEvents::new(EventBus::new(16), &store);
+        let mut rx = events.subscribe();
+
+        set_head(&mut store, y);
+        events.publish_beacon_changes(&store, 32);
+        let emitted = drain_all(&mut rx);
+        let head = &as_head_v2(&emitted[1]).data;
+        assert!(head.epoch_transition);
+        // Epoch 1 (slot 32): `start_slot(0) - 1` underflows, `start_slot(1) - 1`
+        // is slot 31.
+        assert_eq!(head.current_epoch_dependent_root, G);
+        assert_eq!(head.next_epoch_dependent_root, x);
+
+        set_head(&mut store, z);
+        events.publish_beacon_changes(&store, 65);
+        let emitted = drain_all(&mut rx);
+        let head = &as_head_v2(&emitted[1]).data;
+        assert!(head.epoch_transition);
+        // Epoch 2 (slot 65): slots 31 and 63.
+        assert_eq!(head.current_epoch_dependent_root, x);
+        assert_eq!(head.next_epoch_dependent_root, y);
+    }
+
+    /// A head whose payload arrives gets `head_v2` a second time, for the same
+    /// block and with no epoch transition; nothing else moves.
+    #[test]
+    fn a_head_whose_payload_arrives_gets_head_v2_again() {
+        let (store, mut events, mut rx) = fork_fixture(B);
+        store.set_head_payload_status(B, PayloadStatus::Empty);
+        // The view starts from the empty head, as after the head's own move.
+        events.publish_beacon_changes(&store, 2);
+        assert!(drain_all(&mut rx).is_empty());
+
+        store.set_head_payload_status(B, PayloadStatus::Full);
+        events.publish_beacon_changes(&store, 2);
+
+        let emitted = drain_all(&mut rx);
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        let v2 = &as_head_v2(&emitted[0]).data;
+        assert_eq!((v2.slot, v2.block), (2, B));
+        assert!(!v2.epoch_transition);
+
+        // Reported once: the view now holds FULL.
+        events.publish_beacon_changes(&store, 2);
+        assert!(drain_all(&mut rx).is_empty());
+    }
+
+    /// The second `head_v2` keeps the recency gate the first one has: a
+    /// payload arriving for a head too old to announce is not announced
+    /// either, and the view still records it.
+    #[test]
+    fn a_stale_heads_payload_arrival_is_gated_but_the_view_still_moves() {
+        let (store, mut events, mut rx) = fork_fixture(B);
+        store.set_head_payload_status(B, PayloadStatus::Empty);
+        events.publish_beacon_changes(&store, 2);
+        assert!(drain_all(&mut rx).is_empty());
+
+        store.set_head_payload_status(B, PayloadStatus::Full);
+        events.publish_beacon_changes(&store, 2 + HEAD_EVENT_RECENCY_SLOTS + 1);
+        assert!(drain_all(&mut rx).is_empty());
+
+        // The arrival was recorded: a recent diff now has nothing to report.
+        events.publish_beacon_changes(&store, 2);
+        assert!(drain_all(&mut rx).is_empty());
+    }
+
+    /// Other transitions are optional in the specification and left out here:
+    /// full to empty, and an empty head that stays empty.
+    #[test]
+    fn only_empty_to_full_repeats_head_v2() {
+        let (store, mut events, mut rx) = fork_fixture(B);
+        store.set_head_payload_status(B, PayloadStatus::Full);
+        events.publish_beacon_changes(&store, 2);
+        store.set_head_payload_status(B, PayloadStatus::Empty);
+        events.publish_beacon_changes(&store, 2);
+        assert!(drain_all(&mut rx).is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // Envelope import events
+    // -----------------------------------------------------------------
+
+    /// An envelope the chain actor imports publishes `execution_payload` and
+    /// `execution_payload_available`, in that order.
+    #[test]
+    fn an_imported_envelope_publishes_execution_payload_then_available() {
+        let (_store, events, mut rx) = fork_fixture(B);
+
+        events.publish_envelope_imported(
+            2,
+            42,
+            H256::repeat_byte(0x77),
+            B,
+            PayloadStatusEnum::Valid,
+        );
+
+        let emitted = drain_all(&mut rx);
+        assert_eq!(emitted.len(), 2, "{emitted:?}");
+        match &emitted[0] {
+            ChainEvent::ExecutionPayload(payload) => assert_eq!(
+                payload,
+                &ExecutionPayloadEvent {
+                    slot: 2,
+                    builder_index: 42,
+                    block_hash: H256::repeat_byte(0x77),
+                    block_root: B,
+                    execution_optimistic: false,
+                }
+            ),
+            other => panic!("expected execution_payload first, got {other:?}"),
+        }
+        match &emitted[1] {
+            ChainEvent::ExecutionPayloadAvailable(available) => assert_eq!(
+                available,
+                &ExecutionPayloadAvailableEvent {
+                    slot: 2,
+                    block_root: B
+                }
+            ),
+            other => panic!("expected execution_payload_available second, got {other:?}"),
+        }
+    }
+
+    /// An envelope imported on a verdict short of `VALID` is reported
+    /// optimistic, whatever the store's optimistic set says: a gloas root never
+    /// enters that set.
+    #[test]
+    fn an_envelope_imported_on_syncing_or_accepted_is_optimistic() {
+        let (store, events, mut rx) = fork_fixture(B);
+        assert!(!store.is_beacon_optimistic(B));
+
+        for verdict in [PayloadStatusEnum::Syncing, PayloadStatusEnum::Accepted] {
+            events.publish_envelope_imported(2, 42, H256::repeat_byte(0x77), B, verdict);
+            match drain_all(&mut rx).as_slice() {
+                [
+                    ChainEvent::ExecutionPayload(payload),
+                    ChainEvent::ExecutionPayloadAvailable(_),
+                ] => {
+                    assert!(payload.execution_optimistic, "{verdict:?}")
+                }
+                other => panic!("expected execution_payload then available, got {other:?}"),
+            }
+        }
+    }
+
+    /// A gloas block's `block` event names its bid's builder and payload
+    /// hash; an earlier block's carries neither.
+    #[test]
+    fn the_block_event_carries_the_bid_of_a_gloas_block_only() {
+        let (store, events, mut rx) = fork_fixture(B);
+
+        events.publish_block(&store, 2, B, Some((42, H256::repeat_byte(0x77))));
+        events.publish_block(&store, 2, B, None);
+
+        let emitted = drain_all(&mut rx);
+        let json: Vec<_> = emitted
+            .iter()
+            .map(|event| serde_json::to_value(event).unwrap())
+            .collect();
+        assert_eq!(json[0]["builder_index"], "42");
+        assert_eq!(
+            json[0]["block_hash"],
+            format!("0x{}", "77".repeat(32)).as_str()
+        );
+        assert!(json[1].get("builder_index").is_none());
+        assert!(json[1].get("block_hash").is_none());
     }
 }

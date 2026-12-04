@@ -5,35 +5,46 @@
 //! `reqwest` from inside the duty logic, makes the interesting behaviour
 //! (a reorg invalidating duties, a node failing mid-slot) untestable.
 
+use std::time::SystemTime;
+
 use async_trait::async_trait;
+use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
 use ethlambda_types::beacon::config::Config;
-use ethlambda_types::beacon::containers::shared::AttestationData;
+use ethlambda_types::beacon::containers::shared::{AttestationData, SignedVoluntaryExit};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{
     BlsPubkey, BlsSignature, Bytes32, Epoch, Root, Slot, ValidatorIndex,
 };
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 
-use crate::beacon_node::block_contents::ProducedBlock;
+use crate::beacon_node::block_contents::{ProducedBlock, Producer};
 use crate::beacon_node::dto::{
     AttesterDutyDto, CommitteeSubscriptionDto, ProposerDutyDto, ProposerPreparationDto, PtcDutyDto,
     SingleAttestationDto, SyncCommitteeSubscriptionDto, SyncDutyDto,
 };
-use crate::error::Result;
+use crate::beacon_node::health::SyncStatus;
+use crate::error::{BeaconNodeFailure, Error, Result};
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra;
 use ethlambda_types::beacon::containers::gloas;
 
 pub mod block_contents;
 pub mod dto;
+pub mod events;
 pub mod fallback;
+pub mod health;
 pub mod http;
 
 #[cfg(test)]
 pub mod mock;
 
-/// Check that `data` is an answer about `slot`, as the contract on
-/// [`BeaconNodeApi::attestation_data`] requires.
+/// Builder registrations per request. Lighthouse's batch size: large enough
+/// that a few thousand validators take a handful of requests, small enough
+/// that one request stays well under a node's body limit.
+pub const REGISTRATION_BATCH: usize = 500;
+
+/// Check that `data` is an answer about `slot`, which is in `fork`, as the
+/// contract on [`BeaconNodeApi::attestation_data`] requires.
 ///
 /// One function rather than two copies, because it is enforced in two places
 /// for two different reasons and they must not drift apart. Each
@@ -42,12 +53,28 @@ pub mod mock;
 /// before signing, since the trait is public and nothing stops an
 /// implementation from being wrong.
 ///
-/// Both fields are checked because both are signable. `slot` is the obvious
-/// one. `target.epoch` matters independently: it selects the signing domain
-/// (see `SigningContext::attestation_signing_root`), so a node answering with
-/// the right slot and a wrong target epoch is a second, distinct way to make
-/// this client sign something it should not.
-pub fn validate_attestation_data(slot: Slot, data: &AttestationData) -> Result<()> {
+/// `slot` and `target.epoch` are checked because both are signable. `slot` is
+/// the obvious one. `target.epoch` matters independently: it selects the
+/// signing domain (see `SigningContext::attestation_signing_root`), so a node
+/// answering with the right slot and a wrong target epoch is a second,
+/// distinct way to make this client sign something it should not.
+///
+/// `index` is checked for liveness rather than safety. A vote whose index
+/// cannot be valid at `fork` is one every peer rejects (gossip's
+/// `attestation.data.index == 0` from electra, `< 2` from gloas), and by
+/// then slashing protection has recorded its target, so the validator has no
+/// second vote to cast in that epoch. Refused here, nothing is recorded for
+/// it, and the `Err` is one failover moves past to a node that may answer
+/// properly. Lodestar's validator client refuses the same before signing
+/// (`validateAttestationDuty`).
+///
+/// `fork` must be the fork `slot` falls in on the caller's schedule, and is
+/// taken on trust: an implementation is handed it with the request and holds
+/// no schedule to check it against, so the bound on `index` is only as right
+/// as the fork it is given. [`crate::attestation::AttestationService`], the
+/// caller that signs, derives it from its own `Config` for the slot it asks
+/// about, and runs this check again under it.
+pub fn validate_attestation_data(slot: Slot, fork: ForkName, data: &AttestationData) -> Result<()> {
     if data.slot != slot {
         return Err(crate::error::Error::InconsistentResponse(format!(
             "requested attestation data for slot {slot}, node answered for slot {}",
@@ -74,7 +101,52 @@ pub fn validate_attestation_data(slot: Slot, data: &AttestationData) -> Result<(
             data.source.epoch, data.target.epoch
         )));
     }
+    let highest_index = highest_attestation_index(fork);
+    if data.index > highest_index {
+        return Err(crate::error::Error::InconsistentResponse(format!(
+            "attestation data for slot {slot} carries index {}, and a {} attestation's is at \
+             most {highest_index}",
+            data.index,
+            fork.as_str()
+        )));
+    }
     Ok(())
+}
+
+/// The highest `AttestationData.index` a vote at `fork` can carry.
+///
+/// Every fork is named rather than compared against, so a fork added after
+/// gloas has to say what its index means instead of inheriting gloas's
+/// answer.
+fn highest_attestation_index(fork: ForkName) -> u64 {
+    match fork {
+        // A committee, and the one the query names: this client only ever
+        // asks about committee 0 (see `BeaconNodeApi::attestation_data`), so
+        // any other index is not an answer to its question.
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb => 0,
+        // EIP-7549 moved the committee out of the signed data and left the
+        // field fixed at zero.
+        ForkName::Electra | ForkName::Fulu => 0,
+        // The payload signal: 0 for a same-slot block or an empty one, 1 for
+        // a block whose payload was seen. Which of the two is right depends
+        // on the node's view of the block, which this client does not have,
+        // so only the range is checked.
+        ForkName::Gloas => 1,
+        // Not a Beacon Chain fork: `Config::fork_at_epoch` never names it, so
+        // a caller that does has a bug of its own. A panic rather than an
+        // `Err`, because this runs after the node has answered: an `Err`
+        // here is `InconsistentResponse`, which failover blames on the node
+        // and retries on every other one, so a local bug would read as every
+        // beacon node failing, every slot.
+        ForkName::Lean => unreachable!(
+            "validate_attestation_data: lean is not a Beacon Chain fork and has no attestation \
+             data of this shape"
+        ),
+    }
 }
 
 /// The chain's genesis, as the beacon node reports it.
@@ -142,6 +214,18 @@ pub struct BlockRequest {
     pub randao_reveal: BlsSignature,
     /// Thirty-two bytes consensus never reads.
     pub graffiti: Bytes32,
+    /// The `builder_boost_factor` to send, or `None` when builder proposals are
+    /// off before gloas. `None` sends `0` and refuses a blinded answer; `Some`
+    /// sends the factor and accepts one. From gloas the factor travels in
+    /// `produceBlockV4`'s body instead of the query, and the proposal service
+    /// always sets it, builder proposals or not, so a pooled p2p bid can win
+    /// on value; a gloas answer is never blinded.
+    pub builder_boost_factor: Option<u64>,
+    /// The smallest p2p bid, in gwei, the node may take for a gloas block
+    /// (`produceBlockV4`'s `min_bid`): `--builder-min-bid`, with or without
+    /// builder proposals, or `u64::MAX` with `--self-build-only`. Not sent
+    /// before gloas, where no endpoint takes it.
+    pub builder_min_bid: u64,
 }
 
 /// What became of a published block.
@@ -157,6 +241,28 @@ pub enum Published {
     Imported,
     /// 202: broadcast, but the node could not import it.
     BroadcastNotImported,
+    /// 200 from `blinded_blocks`: the node handed the signed blinded block to
+    /// its builder, which publishes the block and reveals the payload. Nothing
+    /// says the node imported it.
+    HandedToBuilder,
+}
+
+/// How many of the nodes sent to took something sent to every node.
+///
+/// The caller needs it when what it sends lives on each node separately and
+/// a node that missed it never hears it any other way. Proposer preferences
+/// are such a send: each node gossips only what it accepted, and the service
+/// sends a preference every node holds only once an epoch more, so "some
+/// node accepted" must not be mistaken for "every node did".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Every node it was sent to accepted. The only answer a single node
+    /// gives. A fallback sends only to the nodes on this client's chain, so a
+    /// node skipped for not being on it does not hold it: see
+    /// [`BeaconNodeApi::readmissions`].
+    Everywhere,
+    /// At least one node accepted and at least one refused or did not answer.
+    Partly,
 }
 
 /// Check that `block` is the block that was asked for.
@@ -253,8 +359,47 @@ pub struct ValidatorEntry {
     pub status: String,
 }
 
+/// Whether the node saw one validator act in the epoch asked about. See
+/// [`BeaconNodeApi::liveness`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Liveness {
+    pub index: ValidatorIndex,
+    pub is_live: bool,
+}
+
+/// One validator's registry entry, as much of it as a voluntary exit needs.
+///
+/// `status` is the Beacon API's own string (`active_ongoing`,
+/// `active_exiting`, `exited_unslashed`, ...). The three epochs are what the
+/// exit command checks eligibility against before signing and reports once the
+/// chain has accepted the exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatorDetails {
+    pub index: ValidatorIndex,
+    pub status: String,
+    pub activation_epoch: Epoch,
+    pub exit_epoch: Epoch,
+    pub withdrawable_epoch: Epoch,
+}
+
 #[async_trait]
 pub trait BeaconNodeApi: Send + Sync {
+    /// Who this node is, for a log line that names it: its URL for an HTTP
+    /// node, empty for an implementation with nothing to say.
+    fn describe(&self) -> String {
+        String::new()
+    }
+
+    /// A count that grows each time a node calls may go to is added back: a
+    /// fallback's node let back in by the chain check. A caller that stops
+    /// sending something once every node took it ([`Delivery::Everywhere`])
+    /// sends it again when this moves, since the node let back in was skipped
+    /// by the sends before. Constant for one node, which is every node there
+    /// is.
+    fn readmissions(&self) -> u64 {
+        0
+    }
+
     /// The chain's genesis time and validators root, needed to compute slots
     /// and signing domains before any duty can be served.
     async fn genesis(&self) -> Result<Genesis>;
@@ -283,7 +428,28 @@ pub trait BeaconNodeApi: Send + Sync {
     /// [`crate::error::Error::BeaconNodeSyncing`]. That is a backstop, not the
     /// check: it puts correctness entirely in the node's hands for a rule the
     /// client is the one bound by.
+    ///
+    /// The duty loop does not call this. It reads the same two flags from the
+    /// probe [`health`] takes ahead of every slot, through
+    /// [`Self::sync_status`]. This answers the callers outside the loop: the
+    /// voluntary-exit command, and a node's own check before
+    /// [`Self::liveness`].
     async fn is_optimistic_or_syncing(&self) -> Result<bool>;
+
+    /// The node's `GET /eth/v1/node/syncing` answer in full: the two flags
+    /// [`Self::is_optimistic_or_syncing`] reads, `el_offline`, and the head slot
+    /// and sync distance it reports. What [`health`]'s per-slot probe asks each
+    /// node.
+    async fn sync_status(&self) -> Result<SyncStatus>;
+
+    /// [`Self::sync_status`], with the answer's `Date` header when it carried
+    /// an IMF-fixdate: what [`health`]'s per-slot probe actually asks, so
+    /// [`crate::clock_check`] can compare this client's clock with the node's.
+    /// A node with no such header to give answers `None`, which leaves that
+    /// node to the slot comparison alone.
+    async fn sync_status_with_date(&self) -> Result<(SyncStatus, Option<SystemTime>)> {
+        Ok((self.sync_status().await?, None))
+    }
 
     /// Resolves each pubkey to its current validator index and status, so the
     /// rest of the client can address validators by index, as the Beacon API
@@ -320,15 +486,30 @@ pub trait BeaconNodeApi: Send + Sync {
     /// treats the two the same way will act on a stale proposer schedule.
     async fn proposer_duties(&self, epoch: Epoch) -> Result<ProposerDuties>;
 
+    /// Every proposer duty in `epoch` with v2's `dependent_root`: the block at
+    /// `compute_start_slot_at_epoch(epoch - 1) - 1`, the shuffling dependent
+    /// root fulu's proposer lookahead fixes the epoch's proposers from. Signed
+    /// proposer preferences must carry exactly this root, which v1's
+    /// definition (one epoch later) is not.
+    ///
+    /// The fallback fails over quietly here: when every node fails it logs
+    /// nothing of its own, since both callers report the failure themselves:
+    /// the preferences service once per epoch, and the duty loop, whose
+    /// proposer schedule comes from here from fulu (see
+    /// `duties::ProposerDutiesVersion`), at each fetch. A new caller that
+    /// needs the failure seen must log it.
+    async fn proposer_duties_v2(&self, epoch: Epoch) -> Result<ProposerDuties>;
+
     /// Produce the attestation data for `slot`, which is in `fork`.
     ///
-    /// No committee index is ever a parameter here. Before gloas the query
-    /// still carries `committee_index=0`, which the specification deprecated
+    /// No committee index is ever a parameter here. The query carries
+    /// `committee_index=0` at every fork, which the specification deprecated
     /// from electra on and nodes ignore, so a caller cannot get it wrong. From
-    /// gloas it is omitted, because the answer's `index` is no longer a
-    /// committee but the payload signal (0 for a same-slot block, 1 when the
-    /// attested block's payload was seen as full), and the caller must pass it
-    /// through unchanged: it is signed.
+    /// gloas the specification says to omit it, but Lighthouse still requires
+    /// it (see `HttpBeaconNode::attestation_data_path`). From gloas the
+    /// answer's `index` is no longer a committee but the payload signal (0 for
+    /// a same-slot block, 1 when the attested block's payload was seen as
+    /// full), and the caller must pass it through unchanged: it is signed.
     ///
     /// # Contract: the answer is for `slot`, or this is an `Err`
     ///
@@ -338,6 +519,12 @@ pub trait BeaconNodeApi: Send + Sync {
     /// so a node answering about the wrong slot must never reach the signing
     /// path: a target from the future would raise the validator's watermark
     /// and cost it every attestation until the chain caught up.
+    ///
+    /// It must also reject an `index` that cannot be valid at `fork`: anything
+    /// but 0 before gloas, anything above 1 from it. Such a vote is rejected
+    /// by every peer, after slashing protection has spent the validator's one
+    /// vote for the epoch on it. [`validate_attestation_data`] is every one of
+    /// these checks.
     ///
     /// It matters that this is the *implementation's* job rather than the
     /// caller's, because of where failover sits.
@@ -354,9 +541,11 @@ pub trait BeaconNodeApi: Send + Sync {
     /// envelope in the answer, which saves a round trip inside the proposal's
     /// budget.
     ///
-    /// Returns the block and whatever travelled with it, decoded from SSZ.
-    /// JSON is not used here: see [`block_contents`] for why a block, alone
-    /// among everything this client handles, cannot go through the JSON path.
+    /// Returns the block and whatever travelled with it, decoded into the
+    /// typed container its root is taken from. SSZ is asked for first; before
+    /// gloas a JSON answer is decoded too, for a proxy that rewrites the
+    /// request's `Accept`. See [`block_contents`] for why either way ends in
+    /// the same container, and never in a mapping of this crate's own.
     ///
     /// # Contract: the answer is for this request, or it is an `Err`
     ///
@@ -364,12 +553,13 @@ pub trait BeaconNodeApi: Send + Sync {
     /// returning, so that a node answering about the wrong slot or naming the
     /// wrong proposer is failed over from rather than signed for.
     ///
-    /// # Contract: never a blinded block
+    /// # Contract: a blinded block only when builder proposals are on
     ///
-    /// This client does not implement the builder flow, so it cannot publish a
-    /// blinded block and must not sign one. An implementation must ask for an
-    /// unblinded block and reject a blinded answer rather than returning
-    /// something the caller will sign and then be unable to send.
+    /// A blinded block is returned only when `request.builder_boost_factor` is
+    /// `Some`, since only then does the caller publish one through
+    /// [`Self::publish_blinded_block`]. With `None` an implementation must ask
+    /// for an unblinded block and reject a blinded answer rather than
+    /// returning something the caller will sign and then be unable to send.
     async fn produce_block(&self, request: &BlockRequest) -> Result<ProducedBlock>;
 
     /// Publish an already-signed block, given the SSZ body and the fork it was
@@ -384,6 +574,112 @@ pub trait BeaconNodeApi: Send + Sync {
     /// a `Vec` here would be cloned once per configured node on every
     /// proposal, whether or not the first one succeeded.
     async fn publish_block(&self, fork: ForkName, body: &[u8]) -> Result<Published>;
+
+    /// Publish a signed blinded block, produced under `fork` by `producer`
+    /// (the [`ProducedBlock::producer`] of the block it was signed from), to
+    /// `POST /eth/v2/beacon/blinded_blocks`. The node hands it to its builder.
+    ///
+    /// # Contract: the node that produced it, and no other
+    ///
+    /// Only the producing node's builder holds the payload, and only that node
+    /// claimed the slot. Failover must not offer it elsewhere: the fallback
+    /// sends it to `producer` alone.
+    ///
+    /// # Contract: which error means what
+    ///
+    /// The line is whether the node can have handed the block to its builder.
+    ///
+    /// - **Definite**, an `Err` other than `Error::BlindedUnconfirmed`: the
+    ///   block was not published. A 4xx; a 503, which a syncing node answers
+    ///   before it hands anything to a builder; and a connection that was never
+    ///   established, refused or timed out, since the request never left.
+    /// - **Unconfirmed**, `Error::BlindedUnconfirmed`: every other 5xx, and any
+    ///   failure once the connection was up (no answer in time, a reset). The
+    ///   relay may still publish the block.
+    ///
+    /// The status cannot always tell, and the HTTP implementation documents the
+    /// edges it knowingly reads the wrong way.
+    async fn publish_blinded_block(
+        &self,
+        producer: Producer,
+        fork: ForkName,
+        body: &[u8],
+    ) -> Result<Published>;
+
+    /// Send signed builder registrations to the node in one request, which it
+    /// forwards to its builder. JSON, since a node may forward the body
+    /// unchanged to MEV-Boost. State installed on the node's builder, so
+    /// failover sends it to every node.
+    async fn register_validators(
+        &self,
+        registrations: &[SignedValidatorRegistrationV1],
+    ) -> Result<()>;
+
+    /// Send `registrations` in requests of at most [`REGISTRATION_BATCH`], one
+    /// after another, and say what became of each batch: one outcome per
+    /// batch, in order, `Ok` when the node accepted it.
+    ///
+    /// Batched here, below the fallback's fan-out, so that each node works
+    /// through its own sequence of batches beside the others: a hung node
+    /// holds back only its own. Batched above it, every batch would wait for
+    /// every node before the next one started.
+    ///
+    /// Once the node cannot be reached ([`Error::BeaconNode`]) the batches left
+    /// are not sent, and fail with that error: each would cost another
+    /// timeout, and the send waiting on them holds back the next keymanager
+    /// change (see `crate::registration`). A node that answered with an error
+    /// status is up, so it is still given the rest.
+    ///
+    /// [`Error::BeaconNode`]: crate::error::Error::BeaconNode
+    async fn register_validators_in_batches(
+        &self,
+        registrations: &[SignedValidatorRegistrationV1],
+    ) -> Vec<Result<()>> {
+        let mut outcomes = Vec::new();
+        let mut unreachable: Option<(String, BeaconNodeFailure, String)> = None;
+        for batch in registrations.chunks(REGISTRATION_BATCH) {
+            if let Some((url, failure, detail)) = &unreachable {
+                outcomes.push(Err(Error::BeaconNode {
+                    url: url.clone(),
+                    failure: *failure,
+                    detail: format!(
+                        "not sent, an earlier batch could not reach the node: {detail}"
+                    ),
+                }));
+                continue;
+            }
+            let outcome = self.register_validators(batch).await;
+            if let Err(Error::BeaconNode {
+                url,
+                failure,
+                detail,
+            }) = &outcome
+            {
+                unreachable = Some((url.clone(), *failure, detail.clone()));
+            }
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+
+    /// Submit signed proposer preferences, which the node validates with the
+    /// `proposer_preferences` gossip rules and publishes. `fork` is the
+    /// `Eth-Consensus-Version`: the fork the preferences belong to, that of
+    /// their proposal epoch.
+    ///
+    /// A 400 naming per-index failures is an `Err`: the whole call failed for
+    /// the caller's purposes, although the node may have published the entries
+    /// that passed. A node only short-circuits an identical entry, so one it
+    /// holds for the same `(slot, dependent_root)` with other content fails
+    /// every call that carries it. The caller therefore sends one preference
+    /// per call. State on the node's gossip, so failover sends it to every
+    /// node, and answers [`Delivery::Partly`] when only some of them accepted
+    /// it, so the caller knows to send it again.
+    async fn submit_proposer_preferences(
+        &self,
+        fork: ForkName,
+        preferences: &[gloas::SignedProposerPreferences],
+    ) -> Result<Delivery>;
 
     /// The envelope the node cached for the self-built payload of the block
     /// whose root is `block_root`, proposed at `slot`.
@@ -410,6 +706,27 @@ pub trait BeaconNodeApi: Send + Sync {
         blob_data_included: bool,
     ) -> Result<()>;
 
+    /// [`Self::publish_execution_payload_envelope`] for the envelope of a block
+    /// `producer` produced (the [`ProducedBlock::producer`] of the block it
+    /// reveals the payload of).
+    ///
+    /// A single node has no one to choose and ignores `producer`, which is
+    /// the default. The fallback reads it under `--broadcast blocks`, to send
+    /// the envelope to the producing node first, and for a body without its
+    /// blobs, with or without the flag, to send it to the producing node
+    /// first, the one that cached them, and to the others only if it does not
+    /// take it.
+    async fn publish_execution_payload_envelope_produced_by(
+        &self,
+        producer: Producer,
+        body: &[u8],
+        blob_data_included: bool,
+    ) -> Result<()> {
+        let _ = producer;
+        self.publish_execution_payload_envelope(body, blob_data_included)
+            .await
+    }
+
     /// The payload timeliness committee duties for `indices` in `epoch`.
     ///
     /// An epoch before gloas answers with no duties rather than an error.
@@ -422,6 +739,15 @@ pub trait BeaconNodeApi: Send + Sync {
     /// # Contract: the answer is for `slot`, or this is an `Err`
     ///
     /// For the reason [`Self::attestation_data`] states.
+    ///
+    /// # Not from a node whose last probe said syncing or optimistic
+    ///
+    /// The Beacon API asks for a 503 here only while a node syncs, and the
+    /// answer carries no `execution_optimistic`, so an optimistic node may hand
+    /// out data for a block its execution client has not validated. The
+    /// fallback therefore does not ask a node whose last [`health`] probe
+    /// reported syncing or optimistic, and answers `Err(BeaconNodeSyncing)`
+    /// when that leaves no node to ask.
     async fn payload_attestation_data(
         &self,
         slot: Slot,
@@ -497,6 +823,23 @@ pub trait BeaconNodeApi: Send + Sync {
     /// before it is signed rather than assumed.
     async fn prepare_beacon_proposer(&self, preparations: &[ProposerPreparationDto]) -> Result<()>;
 
+    /// [`Self::prepare_beacon_proposer`] for a caller that sends it again
+    /// every slot and reports a failure itself. The same request; what
+    /// differs is the logging around it. The fallback logs a refusing node at
+    /// `debug!` and says nothing when none accepts, where the plain call warns
+    /// for each refusal and then that the duty was likely missed: once a slot,
+    /// for as long as a node is down, and on slots with no duty.
+    ///
+    /// The default is the plain call because the logging is the fallback's
+    /// alone: one node (`HttpBeaconNode`) logs nothing about its answer either
+    /// way, so it has nothing to quieten.
+    async fn prepare_beacon_proposer_quietly(
+        &self,
+        preparations: &[ProposerPreparationDto],
+    ) -> Result<()> {
+        self.prepare_beacon_proposer(preparations).await
+    }
+
     /// Tells the node which committees this client's validators care about
     /// this epoch, so it can manage subnet subscriptions on their behalf.
     async fn subscribe_committees(&self, subscriptions: &[CommitteeSubscriptionDto]) -> Result<()>;
@@ -519,6 +862,14 @@ pub trait BeaconNodeApi: Send + Sync {
     /// execution client has not validated. Mapping it to the same error a 503
     /// gets makes failover try the next node rather than hand this one's root
     /// to the signer.
+    ///
+    /// # Not from a node whose last probe said syncing
+    ///
+    /// A syncing node that is not optimistic answers its stale head with
+    /// `execution_optimistic: false`, and the Beacon API defines no 503 for this
+    /// endpoint. The fallback therefore does not ask a node whose last
+    /// [`health`] probe reported syncing or optimistic, and answers
+    /// `Err(BeaconNodeSyncing)` when that leaves no node to ask.
     async fn head_block_root(&self) -> Result<Root>;
 
     /// Submit signed sync committee messages to the node's pool. Returns how
@@ -562,6 +913,87 @@ pub trait BeaconNodeApi: Send + Sync {
         &self,
         subscriptions: &[SyncCommitteeSubscriptionDto],
     ) -> Result<()>;
+
+    /// One validator's registry entry at the node's head, or `None` when the
+    /// node knows no validator with that key (404), which is an ordinary
+    /// answer for a key whose deposit has not been processed, not an error.
+    ///
+    /// `GET /eth/v1/beacon/states/head/validators/{pubkey}`. Unlike
+    /// [`Self::validator_indices`] this carries the activation and exit
+    /// epochs, which is what a voluntary exit is checked against.
+    async fn validator(&self, pubkey: &BlsPubkey) -> Result<Option<ValidatorDetails>>;
+
+    /// Hand a signed voluntary exit to the node's pool, which validates it
+    /// against its head state and gossips it. A refusal (400) surfaces as
+    /// [`crate::error::Error::BeaconNodeStatus`] carrying the node's reason.
+    async fn submit_voluntary_exit(&self, exit: &SignedVoluntaryExit) -> Result<()>;
+
+    /// Whether the node saw each of `indices` act in each of `epochs`:
+    /// `POST /eth/v1/validator/liveness/{epoch}` once per epoch, which
+    /// doppelganger protection reads (see [`crate::doppelganger`]). What
+    /// counts as acting is the node's own view; nodes count attestations,
+    /// aggregates and blocks, whether seen on gossip or included on chain.
+    ///
+    /// The answer holds one list per epoch, in the order `epochs` names them.
+    /// Every epoch is answered by the same node, so a caller combining them
+    /// reads one node's view rather than two nodes' halves; a failure on any
+    /// of them fails the whole call, and failover asks the next node about
+    /// all of them.
+    ///
+    /// An empty `indices` answers an empty list per epoch without asking:
+    /// some nodes refuse the request.
+    ///
+    /// # Contract: a syncing node's answer is `Err(BeaconNodeSyncing)`
+    ///
+    /// A node that has not caught up has not seen what the network did, so
+    /// its "nobody is live" would clear a key it should not. An
+    /// implementation must ask the node it is about to ask this of whether
+    /// it is syncing or optimistic (once for the whole call, not once per
+    /// epoch), and answer [`crate::error::Error::BeaconNodeSyncing`] instead
+    /// when it is, so failover moves to a node that can answer. Asking any
+    /// other node, as [`Self::is_optimistic_or_syncing`] through failover
+    /// would, says nothing about the one that answers.
+    ///
+    /// # Contract: one answer per index asked, and no other
+    ///
+    /// Checked by [`validate_liveness`] in the implementation, for each
+    /// epoch, for the reason [`Self::attestation_data`] states: a key the
+    /// answer leaves out has not been shown silent, and must not be read as
+    /// if it had.
+    async fn liveness(
+        &self,
+        epochs: &[Epoch],
+        indices: &[ValidatorIndex],
+    ) -> Result<Vec<Vec<Liveness>>>;
+}
+
+/// Check that `answers` names every one of `asked` exactly once and nothing
+/// else, as the contract on [`BeaconNodeApi::liveness`] requires.
+pub fn validate_liveness(asked: &[ValidatorIndex], answers: &[Liveness]) -> Result<()> {
+    let asked: std::collections::HashSet<ValidatorIndex> = asked.iter().copied().collect();
+    let mut answered = std::collections::HashSet::with_capacity(answers.len());
+    for answer in answers {
+        if !asked.contains(&answer.index) {
+            return Err(Error::InconsistentResponse(format!(
+                "liveness answer names validator {}, which was not asked about",
+                answer.index
+            )));
+        }
+        if !answered.insert(answer.index) {
+            return Err(Error::InconsistentResponse(format!(
+                "liveness answer names validator {} twice",
+                answer.index
+            )));
+        }
+    }
+    if answered.len() != asked.len() {
+        return Err(Error::InconsistentResponse(format!(
+            "liveness answer covers {} of the {} validators asked about",
+            answered.len(),
+            asked.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Check that `contribution` is the one asked for, as the contract on
@@ -609,21 +1041,103 @@ mod tests {
     /// Slot 100 is in epoch 3 on the mainnet preset.
     #[test]
     fn attestation_data_with_a_source_at_or_past_its_target_is_refused() {
-        assert!(validate_attestation_data(100, &data(100, 2, 3)).is_ok());
-        assert!(validate_attestation_data(100, &data(100, 0, 3)).is_ok());
-        let err = validate_attestation_data(100, &data(100, 3, 3)).expect_err("source == target");
+        let fork = ForkName::Fulu;
+        assert!(validate_attestation_data(100, fork, &data(100, 2, 3)).is_ok());
+        assert!(validate_attestation_data(100, fork, &data(100, 0, 3)).is_ok());
+        let err =
+            validate_attestation_data(100, fork, &data(100, 3, 3)).expect_err("source == target");
         assert!(err.to_string().contains("source epoch 3"), "{err}");
-        assert!(validate_attestation_data(100, &data(100, 4, 3)).is_err());
+        assert!(validate_attestation_data(100, fork, &data(100, 4, 3)).is_err());
     }
 
     /// At genesis both checkpoints are epoch 0, and that is the one valid
     /// shape where the source does not precede the target.
     #[test]
     fn genesis_attestation_data_is_accepted() {
-        assert!(validate_attestation_data(0, &data(0, 0, 0)).is_ok());
+        let fork = ForkName::Phase0;
+        assert!(validate_attestation_data(0, fork, &data(0, 0, 0)).is_ok());
         assert!(
-            validate_attestation_data(0, &data(0, 1, 0)).is_err(),
+            validate_attestation_data(0, fork, &data(0, 1, 0)).is_err(),
             "a source past a genesis target is not the genesis shape"
         );
+    }
+
+    fn with_index(index: u64) -> AttestationData {
+        AttestationData {
+            index,
+            ..data(100, 2, 3)
+        }
+    }
+
+    /// Before gloas the index is zero: the committee this client asks about
+    /// up to deneb, and EIP-7549's fixed zero from electra. Anything else is
+    /// a vote no peer accepts.
+    #[test]
+    fn a_nonzero_index_is_refused_before_gloas() {
+        let before_gloas = ForkName::ALL
+            .iter()
+            .copied()
+            .filter(|fork| *fork < ForkName::Gloas);
+        for fork in before_gloas {
+            assert!(
+                validate_attestation_data(100, fork, &with_index(0)).is_ok(),
+                "{fork:?} takes index 0"
+            );
+            let err = validate_attestation_data(100, fork, &with_index(1))
+                .expect_err("an index of 1 before gloas");
+            assert!(
+                matches!(err, crate::error::Error::InconsistentResponse(_)),
+                "{fork:?}: failover must be able to move past it, got {err}"
+            );
+            assert!(err.to_string().contains("carries index 1"), "{err}");
+        }
+    }
+
+    /// From gloas the index is the payload signal, 0 or 1, and passes through
+    /// as the node gave it. Only a value outside that range is refused.
+    #[test]
+    fn a_gloas_index_is_zero_or_one() {
+        let fork = ForkName::Gloas;
+        assert!(validate_attestation_data(100, fork, &with_index(0)).is_ok());
+        assert!(validate_attestation_data(100, fork, &with_index(1)).is_ok());
+        let err = validate_attestation_data(100, fork, &with_index(2)).expect_err("an index of 2");
+        assert!(err.to_string().contains("at most 1"), "{err}");
+        assert!(validate_attestation_data(100, fork, &with_index(u64::MAX)).is_err());
+    }
+
+    /// Lean is not on the Beacon Chain's fork timeline and no schedule names
+    /// it, so a caller that does has a bug, reported as one rather than as a
+    /// node answering badly.
+    #[test]
+    #[should_panic(expected = "lean is not a Beacon Chain fork")]
+    fn the_lean_fork_is_a_bug_in_the_caller() {
+        let _ = validate_attestation_data(100, ForkName::Lean, &with_index(0));
+    }
+
+    fn liveness(answers: &[(ValidatorIndex, bool)]) -> Vec<Liveness> {
+        answers
+            .iter()
+            .map(|&(index, is_live)| Liveness { index, is_live })
+            .collect()
+    }
+
+    /// Every index asked about, once each, in any order, is an answer.
+    /// Anything else is a node to fail over from, never a key to clear.
+    #[test]
+    fn a_liveness_answer_must_cover_exactly_the_indices_asked() {
+        let asked = [3, 5];
+        assert!(validate_liveness(&asked, &liveness(&[(5, false), (3, true)])).is_ok());
+        for wrong in [
+            liveness(&[(3, false)]),
+            liveness(&[(3, false), (5, false), (9, false)]),
+            liveness(&[(3, false), (3, false)]),
+            liveness(&[(3, false), (9, false)]),
+        ] {
+            let err = validate_liveness(&asked, &wrong).expect_err("not an answer");
+            assert!(
+                matches!(err, crate::error::Error::InconsistentResponse(_)),
+                "got {err}"
+            );
+        }
     }
 }

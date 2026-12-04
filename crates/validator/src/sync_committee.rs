@@ -3,7 +3,9 @@
 //! # What is owed
 //!
 //! A member of the current sync committee signs the head block root once per
-//! slot (`SyncCommitteeMessage`), at the sync-message deadline. The 512 seats
+//! slot (`SyncCommitteeMessage`), when the slot's block arrives or at the
+//! sync-message deadline, whichever comes first (see
+//! [`crate::head_monitor`]). The 512 seats
 //! are split into four subcommittees; within each, a few members are selected
 //! by a hash of their selection proof to fold the subcommittee's messages into
 //! a `SyncCommitteeContribution` and publish it, which is how the messages
@@ -11,8 +13,9 @@
 //!
 //! # Which slot, and which root
 //!
-//! The message carries the wall slot and the head root at the deadline, which
-//! may be an older block when slots were skipped. A member assigned to wall
+//! The message carries the wall slot and the head root when it is signed (on
+//! the slot's block, or at the deadline), which may be an older block when
+//! slots were skipped. A member assigned to wall
 //! slot `S` signs for `S - 1`; the caller picks the duties accordingly (see
 //! [`crate::duties::DutiesService::sync_at_slot`]).
 //!
@@ -21,6 +24,12 @@
 //! The optimistic-sync specification forbids signing `DOMAIN_SYNC_COMMITTEE`
 //! over an optimistic head, so [`BeaconNodeApi::head_block_root`] fails with
 //! `BeaconNodeSyncing` for one, and nothing is signed.
+//!
+//! A node that is syncing but not optimistic answers its stale head with
+//! `execution_optimistic: false`, and the Beacon API has no 503 for it. The
+//! fallback therefore does not ask a node whose last sync probe reported
+//! syncing or optimistic for the head (see [`crate::beacon_node::health`]):
+//! with every node in that state, the fetch answers `BeaconNodeSyncing` too.
 //!
 //! # Duplicates
 //!
@@ -34,8 +43,8 @@ use ethlambda_types::beacon::constants::{
     SYNC_COMMITTEE_SUBNET_COUNT, TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE,
 };
 use ethlambda_types::beacon::containers::altair::{
-    ContributionAndProof, SYNC_SUBCOMMITTEE_SIZE, SignedContributionAndProof,
-    SyncCommitteeContribution, SyncCommitteeMessage,
+    ContributionAndProof, SignedContributionAndProof, SyncCommitteeContribution,
+    SyncCommitteeMessage, sync_subcommittee_size,
 };
 use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature, Root, Slot, ValidatorIndex};
 use sha2::{Digest, Sha256};
@@ -46,7 +55,7 @@ use crate::beacon_node::dto::{SyncDutyDto, parse_pubkey};
 use crate::beacon_node::{BeaconNodeApi, validate_sync_contribution};
 use crate::error::{Error, Result};
 use crate::keys::ValidatorStore;
-use crate::signing::SigningContext;
+use crate::signing::{SigningContext, sign_all};
 
 /// How many slots of dedup history are kept.
 const HISTORY_SLOTS: u64 = 64;
@@ -55,7 +64,8 @@ const HISTORY_SLOTS: u64 = 64;
 /// the selection proof's SHA-256, little-endian, divide evenly by
 /// `max(1, SYNC_SUBCOMMITTEE_SIZE / TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE)`.
 pub fn is_sync_committee_aggregator(selection_proof: &BlsSignature) -> bool {
-    let modulo = (SYNC_SUBCOMMITTEE_SIZE as u64 / TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE).max(1);
+    let modulo =
+        (sync_subcommittee_size() as u64 / TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE).max(1);
     let digest = Sha256::digest(selection_proof.0);
     let mut head = [0u8; 8];
     head.copy_from_slice(&digest[..8]);
@@ -68,7 +78,7 @@ pub fn subnets_of(duty: &SyncDutyDto) -> BTreeSet<u64> {
     duty.validator_sync_committee_indices
         .iter()
         .filter_map(|seat| {
-            let subnet = seat / SYNC_SUBCOMMITTEE_SIZE as u64;
+            let subnet = seat / sync_subcommittee_size() as u64;
             if subnet < SYNC_COMMITTEE_SUBNET_COUNT as u64 {
                 Some(subnet)
             } else {
@@ -109,18 +119,11 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
         duties: &[SyncDutyDto],
         store: &RwLock<ValidatorStore>,
     ) -> Result<Option<Root>> {
-        let pending: Vec<&SyncDutyDto> = {
-            let done = self.lock();
-            duties
-                .iter()
-                .filter(|duty| !done.contains(&(duty.validator_index, slot)))
-                .collect()
-        };
-        if pending.is_empty() {
+        if self.pending(slot, duties).is_empty() {
             return Ok(None);
         }
 
-        let root = match self.beacon_node.head_block_root().await {
+        let root = match self.head_block_root().await {
             Ok(root) => root,
             Err(Error::BeaconNodeSyncing) => {
                 warn!(%slot, "Head is optimistic or the node is syncing; not signing sync committee messages");
@@ -128,36 +131,73 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
             }
             Err(err) => return Err(err),
         };
+        self.publish_messages_over(slot, duties, store, root).await
+    }
 
-        let mut messages = Vec::with_capacity(pending.len());
-        {
-            let _timing = crate::metrics::time_signing();
-            let store = store.read().await;
-            for duty in pending {
-                let pubkey = match parse_pubkey(&duty.pubkey) {
-                    Ok(pubkey) => pubkey,
-                    Err(err) => {
-                        error!(%slot, validator = duty.validator_index, %err, "Duty carried an unreadable pubkey");
-                        continue;
-                    }
-                };
-                if !self.record(duty.validator_index, slot) {
+    /// The head root a message would sign, with nothing recorded and nothing
+    /// signed. `BeaconNodeSyncing` for a head the node reports optimistic.
+    ///
+    /// For a caller that must look at the root before committing to it: the
+    /// duty loop's early trigger signs only the block a head event announced,
+    /// and otherwise leaves the duty to its deadline (see
+    /// [`crate::head_monitor`]).
+    pub async fn head_block_root(&self) -> Result<Root> {
+        self.beacon_node.head_block_root().await
+    }
+
+    /// [`Self::publish_messages`] over `root`, a head root already fetched
+    /// with [`Self::head_block_root`], instead of fetching it here.
+    pub async fn publish_messages_over(
+        &self,
+        slot: Slot,
+        duties: &[SyncDutyDto],
+        store: &RwLock<ValidatorStore>,
+        root: Root,
+    ) -> Result<Option<Root>> {
+        let pending = self.pending(slot, duties);
+        if pending.is_empty() {
+            return Ok(None);
+        }
+
+        // Recorded one by one, then signed all at once, each within the
+        // signing budget: a hung remote signer costs only its own keys'
+        // messages, not the whole batch's.
+        let mut to_sign = Vec::with_capacity(pending.len());
+        for duty in pending {
+            let pubkey = match parse_pubkey(&duty.pubkey) {
+                Ok(pubkey) => pubkey,
+                Err(err) => {
+                    error!(%slot, validator = duty.validator_index, %err, "Duty carried an unreadable pubkey");
                     continue;
                 }
-                match self
-                    .context
-                    .sign_sync_committee_message(&store, &pubkey, slot, root)
-                {
-                    Ok(signature) => messages.push(SyncCommitteeMessage {
-                        slot,
-                        beacon_block_root: root,
-                        validator_index: duty.validator_index,
-                        signature,
-                    }),
-                    Err(err) => {
-                        error!(%slot, validator = duty.validator_index, %err, "Failed to sign sync committee message");
-                        crate::metrics::inc_signing_failures();
-                    }
+            };
+            if self.record(duty.validator_index, slot) {
+                to_sign.push((duty.validator_index, pubkey));
+            }
+        }
+        let signatures = {
+            let _timing = crate::metrics::time_signing();
+            sign_all(to_sign.iter().map(|(_, pubkey)| {
+                (
+                    *pubkey,
+                    self.context
+                        .sign_sync_committee_message(store, pubkey, slot, root),
+                )
+            }))
+            .await
+        };
+        let mut messages = Vec::with_capacity(to_sign.len());
+        for ((validator_index, _), signature) in to_sign.into_iter().zip(signatures) {
+            match signature {
+                Ok(signature) => messages.push(SyncCommitteeMessage {
+                    slot,
+                    beacon_block_root: root,
+                    validator_index,
+                    signature,
+                }),
+                Err(err) => {
+                    error!(%slot, validator = validator_index, %err, "Failed to sign sync committee message");
+                    crate::metrics::inc_signing_failures();
                 }
             }
         }
@@ -191,32 +231,40 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
         duties: &[SyncDutyDto],
         store: &RwLock<ValidatorStore>,
     ) -> Result<usize> {
+        // Every (validator, subnet) pair's selection proof, asked for at once
+        // and each within the signing budget.
+        let mut seats = Vec::new();
+        for duty in duties {
+            let pubkey = match parse_pubkey(&duty.pubkey) {
+                Ok(pubkey) => pubkey,
+                Err(err) => {
+                    error!(%slot, validator = duty.validator_index, %err, "Duty carried an unreadable pubkey");
+                    continue;
+                }
+            };
+            for subnet in subnets_of(duty) {
+                seats.push((duty.validator_index, pubkey, subnet));
+            }
+        }
+        let proofs = sign_all(seats.iter().map(|(_, pubkey, subnet)| {
+            (
+                *pubkey,
+                self.context
+                    .sign_sync_selection_proof(store, pubkey, slot, *subnet),
+            )
+        }))
+        .await;
         // (validator, pubkey, subnet, selection proof) for each selected pair.
         let mut selected: Vec<(ValidatorIndex, BlsPubkey, u64, BlsSignature)> = Vec::new();
-        {
-            let store = store.read().await;
-            for duty in duties {
-                let pubkey = match parse_pubkey(&duty.pubkey) {
-                    Ok(pubkey) => pubkey,
-                    Err(err) => {
-                        error!(%slot, validator = duty.validator_index, %err, "Duty carried an unreadable pubkey");
-                        continue;
-                    }
-                };
-                for subnet in subnets_of(duty) {
-                    match self
-                        .context
-                        .sign_sync_selection_proof(&store, &pubkey, slot, subnet)
-                    {
-                        Ok(proof) if is_sync_committee_aggregator(&proof) => {
-                            selected.push((duty.validator_index, pubkey, subnet, proof));
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            error!(%slot, validator = duty.validator_index, %err, "Failed to sign sync selection proof");
-                            crate::metrics::inc_signing_failures();
-                        }
-                    }
+        for ((validator, pubkey, subnet), proof) in seats.into_iter().zip(proofs) {
+            match proof {
+                Ok(proof) if is_sync_committee_aggregator(&proof) => {
+                    selected.push((validator, pubkey, subnet, proof));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    error!(%slot, validator, %err, "Failed to sign sync selection proof");
+                    crate::metrics::inc_signing_failures();
                 }
             }
         }
@@ -258,27 +306,33 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
             fetched.insert(*subnet, answer);
         }
 
-        let mut signed = Vec::new();
-        {
-            let store = store.read().await;
-            for (validator, pubkey, subnet, proof) in selected {
-                let Some(Some(contribution)) = fetched.get(&subnet) else {
-                    continue;
-                };
-                let message = ContributionAndProof {
-                    aggregator_index: validator,
-                    contribution: contribution.clone(),
-                    selection_proof: proof,
-                };
-                match self
-                    .context
-                    .sign_contribution_and_proof(&store, &pubkey, &message)
-                {
-                    Ok(signature) => signed.push(SignedContributionAndProof { message, signature }),
-                    Err(err) => {
-                        error!(%slot, validator, %err, "Failed to sign contribution and proof");
-                        crate::metrics::inc_signing_failures();
-                    }
+        let mut to_sign = Vec::new();
+        for (validator, pubkey, subnet, proof) in selected {
+            let Some(Some(contribution)) = fetched.get(&subnet) else {
+                continue;
+            };
+            let message = ContributionAndProof {
+                aggregator_index: validator,
+                contribution: contribution.clone(),
+                selection_proof: proof,
+            };
+            to_sign.push((pubkey, message));
+        }
+        let signatures = sign_all(to_sign.iter().map(|(pubkey, message)| {
+            (
+                *pubkey,
+                self.context
+                    .sign_contribution_and_proof(store, pubkey, message),
+            )
+        }))
+        .await;
+        let mut signed = Vec::with_capacity(to_sign.len());
+        for ((_, message), signature) in to_sign.into_iter().zip(signatures) {
+            match signature {
+                Ok(signature) => signed.push(SignedContributionAndProof { message, signature }),
+                Err(err) => {
+                    error!(%slot, validator = message.aggregator_index, %err, "Failed to sign contribution and proof");
+                    crate::metrics::inc_signing_failures();
                 }
             }
         }
@@ -292,6 +346,15 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
         info!(%slot, count = signed.len(), "Published sync committee contributions");
         crate::metrics::inc_sync_contributions_published(signed.len() as u64);
         Ok(signed.len())
+    }
+
+    /// The duties not yet served for `slot`.
+    fn pending<'d>(&self, slot: Slot, duties: &'d [SyncDutyDto]) -> Vec<&'d SyncDutyDto> {
+        let done = self.lock();
+        duties
+            .iter()
+            .filter(|duty| !done.contains(&(duty.validator_index, slot)))
+            .collect()
     }
 
     fn record(&self, validator: ValidatorIndex, slot: Slot) -> bool {
@@ -327,10 +390,7 @@ mod tests {
     }
 
     fn context() -> Arc<SigningContext> {
-        Arc::new(SigningContext {
-            config: Config::mainnet(),
-            genesis_validators_root: Root::ZERO,
-        })
+        Arc::new(SigningContext::new(Config::mainnet(), Root::ZERO))
     }
 
     fn store() -> (RwLock<ValidatorStore>, BlsPubkey) {
@@ -367,7 +427,7 @@ mod tests {
     /// A signature hashing to a multiple of the modulus, or to a non-multiple.
     fn found(selected: bool) -> BlsSignature {
         let modulo =
-            (SYNC_SUBCOMMITTEE_SIZE as u64 / TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE).max(1);
+            (sync_subcommittee_size() as u64 / TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE).max(1);
         for seed in 0u32..100_000 {
             let mut bytes = [0u8; 96];
             bytes[..4].copy_from_slice(&seed.to_le_bytes());
@@ -390,7 +450,7 @@ mod tests {
     #[test]
     fn seats_map_to_subnets_and_stray_ones_are_dropped() {
         let (_, pubkey) = store();
-        let size = SYNC_SUBCOMMITTEE_SIZE as u64;
+        let size = sync_subcommittee_size() as u64;
         let subnets = subnets_of(&duty(
             &pubkey,
             1,
@@ -452,16 +512,13 @@ mod tests {
 
     /// Duty with a seat in every subnet, on the first slot where the selection
     /// is a mix, so "only selected pairs fetch" is not satisfied by all or none.
-    fn mixed_slot(context: &SigningContext, store: &ValidatorStore, pubkey: &BlsPubkey) -> Slot {
+    async fn mixed_slot(
+        context: &SigningContext,
+        store: &RwLock<ValidatorStore>,
+        pubkey: &BlsPubkey,
+    ) -> Slot {
         for slot in 3200..4200 {
-            let picks = (0..4)
-                .filter(|subnet| {
-                    let proof = context
-                        .sign_sync_selection_proof(store, pubkey, slot, *subnet)
-                        .expect("signs");
-                    is_sync_committee_aggregator(&proof)
-                })
-                .count();
+            let picks = picked_subnets(context, store, pubkey, slot).await.len();
             if picks > 0 && picks < 4 {
                 return slot;
             }
@@ -469,8 +526,28 @@ mod tests {
         panic!("no mixed slot found");
     }
 
+    /// The subnets whose selection proof selects this key at `slot`.
+    async fn picked_subnets(
+        context: &SigningContext,
+        store: &RwLock<ValidatorStore>,
+        pubkey: &BlsPubkey,
+        slot: Slot,
+    ) -> Vec<u64> {
+        let mut picked = Vec::new();
+        for subnet in 0..4 {
+            let proof = context
+                .sign_sync_selection_proof(store, pubkey, slot, subnet)
+                .await
+                .expect("signs");
+            if is_sync_committee_aggregator(&proof) {
+                picked.push(subnet);
+            }
+        }
+        picked
+    }
+
     fn all_subnet_duty(pubkey: &BlsPubkey) -> SyncDutyDto {
-        let size = SYNC_SUBCOMMITTEE_SIZE as u64;
+        let size = sync_subcommittee_size() as u64;
         duty(pubkey, 9, vec![0, size, 2 * size, 3 * size])
     }
 
@@ -478,10 +555,7 @@ mod tests {
     async fn only_selected_pairs_fetch_and_a_published_contribution_verifies() {
         let (store, pubkey) = store();
         let context = context();
-        let slot = {
-            let guard = store.read().await;
-            mixed_slot(&context, &guard, &pubkey)
-        };
+        let slot = mixed_slot(&context, &store, &pubkey).await;
         let root = Root::repeat_byte(4);
         let mut node = MockBeaconNode::new();
         for subnet in 0..4 {
@@ -495,15 +569,7 @@ mod tests {
             .await
             .expect("aggregates");
 
-        let guard = store.read().await;
-        let expected: Vec<u64> = (0..4)
-            .filter(|subnet| {
-                let proof = context
-                    .sign_sync_selection_proof(&guard, &pubkey, slot, *subnet)
-                    .expect("signs");
-                is_sync_committee_aggregator(&proof)
-            })
-            .collect();
+        let expected = picked_subnets(&context, &store, &pubkey, slot).await;
         let requested: Vec<u64> = node
             .contribution_requests()
             .iter()
@@ -535,10 +601,7 @@ mod tests {
     async fn a_mismatched_contribution_is_not_published() {
         let (store, pubkey) = store();
         let context = context();
-        let slot = {
-            let guard = store.read().await;
-            mixed_slot(&context, &guard, &pubkey)
-        };
+        let slot = mixed_slot(&context, &store, &pubkey).await;
         let root = Root::repeat_byte(4);
         let mut node = MockBeaconNode::new();
         for subnet in 0..4 {
@@ -561,22 +624,15 @@ mod tests {
         let (store, pubkey) = store();
         let context = context();
         // A slot where at least two subnets are selected.
-        let (slot, picked) = {
-            let guard = store.read().await;
-            (3200..6000)
-                .find_map(|slot| {
-                    let picked: Vec<u64> = (0..4)
-                        .filter(|subnet| {
-                            let proof = context
-                                .sign_sync_selection_proof(&guard, &pubkey, slot, *subnet)
-                                .expect("signs");
-                            is_sync_committee_aggregator(&proof)
-                        })
-                        .collect();
-                    (picked.len() >= 2).then_some((slot, picked))
-                })
-                .expect("a slot selecting two subnets")
-        };
+        let mut found = None;
+        for slot in 3200..6000 {
+            let picked = picked_subnets(&context, &store, &pubkey, slot).await;
+            if picked.len() >= 2 {
+                found = Some((slot, picked));
+                break;
+            }
+        }
+        let (slot, picked) = found.expect("a slot selecting two subnets");
         let root = Root::repeat_byte(4);
         // Only the last picked subnet has a contribution; the first answers 404.
         let kept = *picked.last().expect("nonempty");

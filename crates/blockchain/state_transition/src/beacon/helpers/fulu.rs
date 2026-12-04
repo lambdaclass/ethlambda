@@ -48,17 +48,16 @@
 //! function mutates state at an epoch boundary, and every other fork's
 //! equivalent epoch-processing step lives in `crate::beacon::stf`, not in a
 //! `helpers::<fork>` module (see [`super::altair`]'s module docs, which make
-//! the same point about `process_attestation`). [`fulu_state`] is kept
-//! alongside [`fulu_state_ref`] for whenever that step is written, the same
-//! way altair keeps a mutable state projection ready for its own
-//! not-yet-written processing steps.
+//! the same point about `process_attestation`). It is
+//! `crate::beacon::stf::epoch::fulu::process_proposer_lookahead`, which writes
+//! the window through [`proposer_lookahead_mut`] rather than [`fulu_state`].
 
 use crate::beacon::constants;
 use crate::beacon::containers::{BeaconState, fulu};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::hash::hash;
 use crate::beacon::preset;
-use crate::beacon::primitives::{Bytes32, Epoch, ValidatorIndex};
+use crate::beacon::primitives::{Bytes32, Epoch, Slot, ValidatorIndex};
 
 use super::accessors::{get_active_validator_indices, get_current_epoch, get_seed};
 use super::electra::compute_proposer_index;
@@ -92,8 +91,8 @@ pub fn compute_proposer_indices(
 ) -> Result<Vec<ValidatorIndex>> {
     let start_slot = compute_start_slot_at_epoch(epoch);
 
-    let mut proposer_indices = Vec::with_capacity(preset::SLOTS_PER_EPOCH as usize);
-    for offset in 0..preset::SLOTS_PER_EPOCH {
+    let mut proposer_indices = Vec::with_capacity(preset::slots_per_epoch() as usize);
+    for offset in 0..preset::slots_per_epoch() {
         let mut input = Vec::with_capacity(32 + 8);
         input.extend_from_slice(&seed.0);
         input.extend_from_slice(&(start_slot + offset).to_le_bytes());
@@ -181,7 +180,7 @@ pub(crate) fn proposer_lookahead_mut<'a>(
 /// both `Fulu` and `Gloas` here rather than gloas carrying a copy of its own.
 pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> {
     let lookahead = proposer_lookahead(state, "get_beacon_proposer_index")?;
-    let index = (state.slot() % preset::SLOTS_PER_EPOCH) as usize;
+    let index = (state.slot() % preset::slots_per_epoch()) as usize;
     lookahead
         .get(index)
         .copied()
@@ -189,6 +188,21 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
             index,
             len: lookahead.len(),
         })
+}
+
+/// The proposer of `slot` as `state`'s `proposer_lookahead` names it, without
+/// advancing the state: `None` when `slot` is before the state's epoch, past
+/// the window's `MIN_SEED_LOOKAHEAD` epochs beyond it, or the state predates
+/// fulu.
+///
+/// Exact, not an estimate: an epoch transition only shifts the window and
+/// appends a new last epoch, so the entry a state holds for a later slot is the
+/// one that slot's own state will hold.
+pub fn lookahead_proposer(state: &BeaconState, slot: Slot) -> Option<ValidatorIndex> {
+    let lookahead = proposer_lookahead(state, "lookahead_proposer").ok()?;
+    let window_start = compute_start_slot_at_epoch(get_current_epoch(state));
+    let index = usize::try_from(slot.checked_sub(window_start)?).ok()?;
+    lookahead.get(index).copied()
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +223,7 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
 pub fn initialize_proposer_lookahead(state: &BeaconState) -> Result<Vec<ValidatorIndex>> {
     let current_epoch = get_current_epoch(state);
 
-    let mut lookahead = Vec::with_capacity(preset::PROPOSER_LOOKAHEAD_LENGTH);
+    let mut lookahead = Vec::with_capacity(preset::proposer_lookahead_length());
     for offset in 0..=preset::MIN_SEED_LOOKAHEAD {
         lookahead.extend(get_beacon_proposer_indices(state, current_epoch + offset)?);
     }
@@ -222,13 +236,13 @@ pub fn initialize_proposer_lookahead(state: &BeaconState) -> Result<Vec<Validato
 
 /// The fulu state, mutably, or an error naming the function that needs one.
 ///
-/// Only [`get_beacon_proposer_index`] needs this: it is the one function in
-/// this module that reads `proposer_lookahead` itself rather than working
-/// through fork-invariant accessors. Kept alongside [`fulu_state_ref`] for
-/// `process_proposer_lookahead`, which will need to write through this same
-/// projection once it is written (see the module docs); nothing in this file
-/// calls it yet.
-#[allow(dead_code)]
+/// The write-side counterpart of [`fulu_state_ref`], for code that writes
+/// fulu-only fields directly, such as `latest_execution_payload_header`, and
+/// must refuse any other fork by name rather than panic. Its callers are
+/// `process_execution_payload` and `assemble_blinded_block`.
+///
+/// `proposer_lookahead` deliberately does not go through here: see
+/// [`proposer_lookahead_mut`].
 pub(crate) fn fulu_state<'a>(
     state: &'a mut BeaconState,
     function: &'static str,
@@ -287,7 +301,7 @@ mod tests {
     fn initialize_proposer_lookahead_fills_the_whole_window() {
         let state = fulu_state_with_validators(32);
         let lookahead = initialize_proposer_lookahead(&state).unwrap();
-        assert_eq!(lookahead.len(), preset::PROPOSER_LOOKAHEAD_LENGTH);
+        assert_eq!(lookahead.len(), preset::proposer_lookahead_length());
         assert!(lookahead.iter().all(|index| *index < 32));
     }
 
@@ -311,7 +325,7 @@ mod tests {
     fn get_beacon_proposer_index_reads_the_current_slot_out_of_the_lookahead() {
         let state = fulu_state_with_validators(32);
         let expected = if let BeaconState::Fulu(fulu_state) = &state {
-            fulu_state.proposer_lookahead[(state.slot() % preset::SLOTS_PER_EPOCH) as usize]
+            fulu_state.proposer_lookahead[(state.slot() % preset::slots_per_epoch()) as usize]
         } else {
             unreachable!()
         };
@@ -322,5 +336,31 @@ mod tests {
     fn get_beacon_proposer_index_rejects_a_state_older_than_fulu() {
         let phase0_state = crate::beacon::helpers::test_state::with_validators(4);
         assert!(get_beacon_proposer_index(&phase0_state).is_err());
+    }
+
+    #[test]
+    fn lookahead_proposer_reads_any_slot_of_the_window() {
+        let state = fulu_state_with_validators(32);
+        assert_eq!(
+            lookahead_proposer(&state, state.slot()),
+            Some(get_beacon_proposer_index(&state).unwrap())
+        );
+        let next_epoch = get_current_epoch(&state) + 1;
+        let next_epoch_proposers = get_beacon_proposer_indices(&state, next_epoch).unwrap();
+        for (offset, expected) in next_epoch_proposers.into_iter().enumerate() {
+            let slot = compute_start_slot_at_epoch(next_epoch) + offset as u64;
+            assert_eq!(lookahead_proposer(&state, slot), Some(expected));
+        }
+    }
+
+    #[test]
+    fn lookahead_proposer_is_none_outside_the_window() {
+        let state = fulu_state_with_validators(32);
+        let window_start = compute_start_slot_at_epoch(get_current_epoch(&state));
+        assert_eq!(lookahead_proposer(&state, window_start - 1), None);
+        let past_window = window_start + preset::proposer_lookahead_length() as u64;
+        assert_eq!(lookahead_proposer(&state, past_window), None);
+        let phase0_state = crate::beacon::helpers::test_state::with_validators(4);
+        assert_eq!(lookahead_proposer(&phase0_state, phase0_state.slot()), None);
     }
 }

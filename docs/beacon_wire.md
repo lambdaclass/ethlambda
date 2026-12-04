@@ -96,7 +96,10 @@ and on `Queue`, since the actor holds an envelope whose block is not imported
 yet. A payload attestation is validated on the attestation permit pool and goes
 to the actor on `Accept` only: a vote for a block not imported here is dropped,
 since it is valid only within its own slot. Bids and preferences are the
-builder market: they never reach the chain actor. Their rules live in
+builder market: they never reach the chain actor, which only hears, by
+proposal slot, that preferences were accepted (from gossip or the Beacon API),
+since its `payload_attributes` event carries the fee recipient and gas target
+they name. Their rules live in
 `state_transition::beacon::gossip::{execution_payload_bid, proposer_preferences}`,
 the cheap half runs in p2p's triage (`p2p/src/beacon/builder_market.rs`) and the
 stateful half on a permit pool of their own (`builder_validation_permits`), so
@@ -183,15 +186,36 @@ operation topics. A
 mainnet slot carries up to `MAX_COMMITTEES_PER_SLOT *
 TARGET_AGGREGATORS_PER_COMMITTEE` aggregates alone, arriving every slot rather
 than only during a range sync, which is why that traffic needs a pool of its
-own rather than sharing the block and column one. Accept propagates the
+own rather than sharing the block and column one. Each pool's occupancy,
+refusals and blocking-pool queue delay are metrics, with the queries that tell
+whether validation competes with block import: see "Validation contention" in
+[`metrics.md`](metrics.md). Accept propagates the
 message; a message whose dependency is not ready yet is IGNOREd. See
 [Aggregate attestations](#aggregate-attestations) for the two topics with
 their own section.
 
-Blocks and data column sidecars are, either way, handed to the chain actor,
-which parks what it cannot import yet and imports the rest immediately, such
-as a sidecar whose slot merely falls outside its parent state's proposer
-lookahead. An aggregate reaches the chain actor only on `Accept`, carrying the
+A block reaches the chain actor only once its proposer signature has
+verified: on `Accept`, or on `Queue` for one whose parent has no post-state
+yet but whose signature the cached head state checked. A block gossip could
+not judge that far (no cached head state, a proposer that state does not
+hold, or no free validation permit) is dropped, because the chain actor keeps
+a waiting block unjudged until its parent and then its custody columns
+arrive, and mainnet gossip carries altered copies of real blocks that no peer
+has columns for. A real block dropped here still arrives through a child's
+by-root fetch or range sync, and the chain actor checks the signature of
+those too before it lets one wait (see
+`lean_beacon_blocks_refused_before_waiting_total` in
+[metrics.md](./metrics.md)). The one exception is a block waiting for its
+parent whose proposer the head state does not hold: the actor parks it
+rather than refusing it, since a node catching up after downtime has a head
+older than the validators registered since, and range sync parks every block
+behind a parent still held for its columns. A refused copy takes nothing
+parked behind its root with it: the root does not cover the signature, so a
+validly signed copy can still follow. Data column sidecars are, either way,
+handed to the chain actor, which parks what it cannot import yet and imports
+the rest
+immediately, such as a sidecar whose slot merely falls outside its parent
+state's proposer lookahead. An aggregate reaches the chain actor only on `Accept`, carrying the
 attesting indices gossip validation resolved. A subnet attestation never
 reaches it at all, on any outcome: verifying and relaying it is the whole of
 what this node owes the topic (see above), so there is nothing further for the
@@ -295,10 +319,12 @@ Three differences from lighthouse:
   `MESH_DELIVERY_MAX_HEAD_LAG` slots, and back on only after an epoch within
   that lag, so the counters have refilled. While P3 is off its threshold and
   weight are zero but its cap is not, so the counters keep counting to their
-  real ceiling. `SyncStatus` cannot serve as this gate: on the mainnet
-  follower it reported `synced` through a 10-minute catch-up up to 98 slots
-  behind, since its network-stall rule reads a lagging freshest-known block
-  as a stalled network.
+  real ceiling. `SyncStatus` is not this gate: it reports syncing only past
+  two epochs of lag, and only once peers report a head ahead, where P3 must
+  be off from `MESH_DELIVERY_MAX_HEAD_LAG` slots. (It also used to read a
+  lagging freshest-known block as a stalled network, and reported `synced`
+  through a 10-minute catch-up up to 98 slots behind on the mainnet
+  follower.)
 - **Leaving a topic waits out the peers' backoff.** Gossipsub's default
   backoff after unsubscribing (10 s) is shorter than its prune backoff
   (60 s), and a rust-libp2p peer that sees a mesh peer unsubscribe backs off
@@ -319,6 +345,44 @@ validators, P3 off) until the first refresh, which runs at startup. Every 10
 s the swarm task disconnects peers below the graylist. There is no ban list:
 a peer's negative score is kept for `retain_score` (100 epochs) after it
 leaves, so a peer that reconnects comes back graylisted and is dropped again.
+
+The same check also disconnects a peer gossipsub reported as slow (`SlowPeer`:
+its send queue refused a message, or a message expired in it) in each of the
+last `SLOW_PEER_CHECK_LIMIT` checks. This is for a dead gossipsub stream, not
+for slowness in general. The connection handler disables itself for good after
+a few substream negotiations on one connection, successful ones included, and
+then never takes another message off the queue. Gossipsub keeps queueing for
+the peer until the queue is full, and a queued message is only dropped when
+the handler takes it off, so the queue's message copies stay in memory for as
+long as other protocols keep the connection open. On the mainnet follower,
+such queues held about 490 MB. Gossipsub's own penalty for these failures
+(`slow_peer_weight`) left the peer in the `negative` band, never near the
+graylist. Lighthouse penalizes `SlowPeer` reports through its peer manager
+instead.
+
+Two limits keep a slow node of our own from costing it its peers. Gossipsub
+counts a forward that waited too long in a peer's queue as the same failure as
+a full queue, so a saturated uplink or a stalled runtime on our side makes
+every peer look slow at once:
+
+- A report counts only when its priority or its non-priority failures exceed
+  `SLOW_PEER_REPORT_THRESHOLD`. Lighthouse applies the same cut. A dead stream
+  fails every message queued for the peer; a few failures in a heartbeat are
+  more likely late forwards.
+- One check disconnects at most `MAX_SLOW_PEER_DISCONNECTS_PER_CHECK` peers,
+  the ones with the most failed messages first. The others keep their streak,
+  so a peer still failing at the next check is disconnected then. Peers held
+  back this way are logged as a warning, since many peers failing together
+  points at our side.
+
+The cap bounds the rate, not the total. A node whose own uplink stays too slow
+for gossip past the streak still loses up to `MAX_SLOW_PEER_DISCONNECTS_PER_CHECK`
+peers per check while discovery refills them. That case is deliberately left
+alone: bandwidth that slow is not something the node can solve from its side.
+
+A dead stream on a peer that gets little traffic, such as one gossipsub has
+already pruned from the mesh, may stay under the threshold. Its queue then
+stays pinned until the connection closes, as it did before this check existed.
 
 Around a fork-digest boundary the node holds two digests' topics, and every
 held digest gets the whole parameter set (exits and slashings included),
@@ -638,6 +702,56 @@ NUMBER_OF_COLUMNS`) bounds what one request may ask for; an answer over that
 is truncated, not refused, matching how the block protocols treat a peer
 built to an older, wider ceiling.
 
+*Checking* what arrives over req/resp, and what gossip left unjudged, is
+`beacon/column_checks.rs`. The sidecars of one call are grouped by block (a
+fulu sidecar's signed header root, a gloas sidecar's `beacon_block_root`),
+keeping the first sidecar of each block and column index: an honest answer
+never repeats one, a faulty one's repeats are dropped unjudged and counted as
+`already_seen`, and that bounds what one block can send to the KZG proofs at
+`NUMBER_OF_COLUMNS` sidecars. Each group is then checked in two stages, on
+`column_check_permits` permits.
+
+First, every rule before the KZG proofs, sidecar by sidecar on one thread, in
+the order `chain_checks` has always run them (`ChainPrechecks`). The rules that
+read only what the block's sidecars share run once for the group, when the
+first sidecar gets that far: for fulu, everything judged against the signed
+header (the parent's post-state, or the head-state signature check before
+parking, then `NotAfterParent`, the signature, the proposer and the finalized
+ancestry), remembered under the header's root and signature, so a forged
+signature is judged on its own; for gloas, the lookup and decode of the block
+the sidecar names. The sidecars this settles, parked or dropped, are forwarded
+at once.
+
+Second, the proofs of every sidecar still standing, in near-equal sub-batches
+of at most 16 columns (`KZG_BATCH_COLUMNS`), each one
+`verify_cell_kzg_proof_batch` call (`kzg_verdicts`) on a permit of its own, the
+first on the group's. The proofs are the last rule on this path, so each
+sidecar's verdict is the one it would have had alone. A batch that fails says
+nothing about which sidecar is at fault, so each of its sidecars is verified
+again by itself and only the ones that fail are rejected. A block's kept
+sidecars go to the chain actor as one batch once its last sub-batch is back,
+not when the whole call is. Gossip keeps one message, one verdict, and is not
+batched.
+
+The sub-batch size trades wall-clock against CPU. Measured locally at 9 blobs
+(`bench_kzg_batch_against_separate_calls`), one column's proofs take 3.2 ms, a
+batch of 8 columns 7.9 ms, of 16 12.6 ms, and of 128 73 ms, each on one
+thread. Computed from those, assuming free permits and cores: a node's 8
+sampled columns are one batch, taking 7.9 ms of wall-clock and 7.9 ms of CPU,
+where eight separate checks running side by side would take 3.2 ms of
+wall-clock but 25.8 ms of CPU between them, so the batch is slower to finish
+for a third of the CPU. A supernode's 128 are 8 sub-batches, about 13 ms of
+wall-clock against 73 ms as one batch and 26 ms as separate checks, for 101 ms
+of CPU against 73 ms and 414 ms. A permit is held for one group's prechecks
+and first sub-batch, or for one further sub-batch, so a block's proofs never
+hold one permit from first column to last; the prechecks' share of a hold
+runs the group's sidecars in turn and is not measured on its own:
+`lean_beacon_validation_run_seconds{kind="column_check"}` times the prechecks
+and the KZG sub-batches together (see "Validation contention" in
+[`metrics.md`](metrics.md)). The envelope checks
+that share the pool wait in arrival order behind only what was queued before
+them.
+
 *Asking* happens on two paths, bulk and per block.
 
 The bulk one rides with range sync: every `BeaconBlocksByRange` batch sends a
@@ -682,11 +796,19 @@ hits this on every held block, and without it such a follower imported
 roughly one block per slot, waiting out the redrive below for a request
 gossip was never going to answer. Either way, `redrive_held_blocks` runs on
 every slot tick: for each block still held it sends the same request for
-exactly the columns still missing, with
-`MAX_FETCH_RETRIES` attempts and backoff doubling from `INITIAL_BACKOFF_MS`, a
-peer that has already failed this lookup excluded until the whole pool is
-exhausted. A lookup that runs out of peers or
-retries stops asking until the next tick asks again; see
+exactly the columns still missing. One lookup is split across peers, and each
+request settles on its own once its answer has been through the chain checks:
+what passed leaves the lookup, and what the peer left out is asked again at
+once, without waiting for the lookup's other requests, with
+`MAX_FETCH_RETRIES` attempts and backoff doubling from `INITIAL_BACKOFF_MS`.
+Only a request that left something out spends an attempt. A peer whose request
+failed, or that sent a sidecar the checks refused, is not asked again in that
+lookup. A peer that answered without a column is asked for it again only
+while the block is at the tip (it may not have received the column yet), and
+then after every other candidate; past the tip it is not. Before a
+retry asks, the columns the store already holds (gossip often delivers them
+meanwhile) are taken off. A lookup that runs out of retries, or has nobody
+left to ask, stops asking until the next tick asks again; see
 `lean_data_column_fetch_failures_total` in [metrics.md](./metrics.md). The
 block is released the moment its last missing column arrives, and dropped
 along with any pending descendants once finality passes its slot, whichever
@@ -701,8 +823,12 @@ the spec's own observation that "due to the deterministic custody functions, a
 node knows exactly what a peer should be able to respond to". The count comes
 from `metadata/3`, requested once per connection right behind `Status`, and is
 seeded from the ENR `cgc` for a peer this node dialed; a peer that has supplied
-neither is not assumed to custody anything, and the by-root path falls back to
-asking one at random for whatever no known custodian covers. At mainnet's
+neither is not assumed to custody anything, and both paths send whatever no
+known custodian covers to such a peer rather than to one that has said what it
+keeps. The by-root path gives as many of those columns as it can to one such
+peer at a time; only a column none of them can be asked for goes to a peer of
+known custody, once per lookup, since such a peer may hold more than it
+custodies. At mainnet's
 `CUSTODY_REQUIREMENT` a peer holds 8 of 128 columns, so this is the difference
 between a request that can be answered and one that usually cannot.
 
@@ -737,7 +863,7 @@ Both paths now import. A fetched block reaches the chain actor as
 `BlockSource::Sync`, keeping every per-block range and root check on the way in,
 and the by-root path is what resolves a gossiped block's missing parent.
 
-Range sync is paced by `P2PServer::beacon_fetched_through`, the highest slot
+Range sync is paced by `P2PServer::range_fetched_through`, the highest slot
 handed to the actor, not by the store's head. Delivery is a message and import
 is work, so the store trails a delivered batch by the whole actor mailbox.
 Driven off the head, every resync tick re-requested the part still draining,
@@ -750,8 +876,44 @@ follower that had caught up and then imported from gossip kept it at its last
 range batch, and every peer that connected later was asked again for every block
 since: 748 blocks in 66 bursts on one follower. A `Status` answer is
 therefore measured against the higher of the watermark and the store's head
-(`beacon_sync_target`). The head is a safe floor, since a head block's whole
-ancestry is already imported.
+(`range_sync_target`). The head is a safe floor, since a head block's whole
+ancestry is already imported. Lean range sync reads the same watermark, for
+the same reason. A watermark the head stays below, unmoved, for longer than
+the stall window is dropped back to the head
+(`P2PServer::expire_range_watermark`): blocks handed over that never imported
+(an invalid answer, a fork the head did not follow) would otherwise never be
+asked for again. The count starts at the first tick that sees blocks handed
+over since the head last moved, so a batch gets a whole window to import, and
+later deliveries do not restart it: a whole window of them that has not moved
+the head is not importing. A drop ends the running session, cancels its
+requests in flight, and makes the senders of the lowest batch the head never
+reached suspects (`PeerHeads::suspects`): not synced towards and not counted
+towards the network head until the head passes what they handed over, or for
+4 stall windows at most. Batches above that one could not connect without
+it, so their senders are not held to them. A batch is judged by the end it
+was asked for, not the last block it handed over, unless the next batch's
+first block sits past that end and names that last block as its parent,
+which shows the slots between empty on that chain. A gap between the
+once-a-slot ticks counts as two slots at most, so a process that was paused
+does not find the window spent at its first tick after the resume, and a wall
+clock stepped back (one that ran ahead, corrected) counts nothing rather than
+stopping the count until it passes its old reading again. Each drop
+at the same head doubles the wait before the next. A peer that fails a range request is not
+synced towards again for a refresh interval, since its own `Status` requests
+are not rate limited and the highest head gets the next batch.
+
+Each peer is also re-asked for its `Status` every half epoch, so the head it
+reported at the handshake does not go stale for the sync gate (see
+`crates/net/p2p/src/peer_heads.rs`). An answer to that refresh starts a range
+sync only when it leads the same floor by more than an epoch
+(`status_sync_target`): a node keeping up with gossip sees peers a slot ahead
+all the time, and a one-block range request would only race gossip. A peer's
+own `Status` request is held to the same lead and can start one too, as in
+Lighthouse, where requests and answers both go through `process_status`: a
+request postpones this node's refresh to that peer, so a peer that always asks
+first would otherwise never be synced from. A `Status` naming a head this node
+has already imported, a head past the clock, or coming from a peer no longer
+connected starts nothing.
 
 `Status` is store-derived: head from `Store::beacon_head`, the finalized
 checkpoint from `Store::beacon_finalized_checkpoint`, and
@@ -806,7 +968,7 @@ as a query filter, so a `quic`-only record is invisible to it.
 | `lean_beacon_gossip_messages_total{topic,result}` | Gossip received, by topic and by `decoded` / `decode_failed` / `decompress_failed` / `unsupported_fork` |
 | `lean_beacon_gossip_validation_total{kind,outcome,reason}` | Gossip verdicts, now including `beacon_aggregate_and_proof` and `beacon_attestation`; see [metrics.md](./metrics.md#beacon-gossip-validation) |
 | `lean_beacon_gossip_verdict_expired_total{kind}` | Verdicts that came too late to propagate anything; should stay at zero |
-| `lean_beacon_status_digest_mismatch_total` | Handshakes seen from another fork digest |
+| `lean_beacon_status_digest_mismatch_total` | Peers whose `Status` moved onto another fork digest, once per move (not per refresh) |
 | `lean_beacon_fork_digest{digest}` | The digest computed at startup, as a label |
 | `lean_beacon_aggregate_decode_seconds` | Time spent decoding one aggregate off the wire |
 | `lean_beacon_aggregate_mailbox_wait_seconds` | How long an aggregate sat in the chain actor's mailbox |
@@ -816,6 +978,7 @@ as a query filter, so a `quic`-only record is invisible to it.
 | `lean_beacon_aggregates_deferred` | Aggregates held until their own slot has passed |
 | `lean_gossipsub_peers_by_score{band}` | Gossipsub peers by score band; see [Peer scoring](#peer-scoring) |
 | `lean_gossipsub_score_disconnects_total` | Peers disconnected for a score below the graylist |
+| `lean_gossipsub_slow_peer_disconnects_total` | Peers disconnected for persistently failing to take gossipsub messages; see [Peer scoring](#peer-scoring) |
 | `lean_gossipsub_mesh_delivery_scoring` | 1 while P3 is scored, 0 while the head lags or is warming up |
 | `lean_beacon_publish_data_columns_seconds` | Time to compute and verify a published block's cells and build its sidecars; see [metrics.md](./metrics.md) |
 
@@ -887,7 +1050,9 @@ sync committee messages, blocks with their columns, operations), plus relayed
 validated gossip.
 
 `seeds=17` proves the built-in list parsed; a lower number means a bootnode
-ENR was skipped with a warning. `topics=17` proves the subscription set: the 7
+ENR was skipped with a warning. That holds for a run without `--bootnodes`,
+whose entries are counted on top (in `seeds` only when they carry a discv5
+port). `topics=17` proves the subscription set: the 7
 global topics, the 8 column subnets this run's (randomly generated) node id
 selected, and the 2 attestation subnets the same id selected; `columns=8` and
 `attestation_subnets=[…]` confirm the two families directly.
@@ -905,7 +1070,7 @@ reached its first decoded block 16 seconds after start and its first aggregate
 at 24 seconds, then took a block every slot. `bytes` on mainnet is typically
 100 KB to 310 KB for a block and about 500 for an aggregate, and `attesters`
 sits in the low hundreds. Peer lifecycle lines (`Peer connected`, `Beacon
-handshake complete`) are at `trace`: at mainnet peer counts they are what
+Status answered`) are at `trace`: at mainnet peer counts they are what
 drowned the log, so raise the level to see them.
 
 What each failure looks like:
@@ -914,8 +1079,8 @@ What each failure looks like:
 | --- | --- |
 | `Peer said goodbye reason=129` right after a connection | nothing local: 129 is lighthouse's `TooManyPeers` |
 | `fork_digest` is not what a live crawl reports | the blob-schedule branch, or the schedule itself |
-| connections but no `Beacon handshake complete` | the `Status` encoding, or answering the wrong version |
-| `Handshake answered from another fork digest` | the digest |
+| connections but no `Beacon Status answered` | the `Status` encoding, or answering the wrong version |
+| `Status answered from another fork digest` | the digest |
 | `Beacon gossip decode failed` for `beacon_block` | the fork selection or the slot offset |
 | the same for `beacon_aggregate_and_proof` alone | the electra boundary in `decode_gossip`; the block path is fine |
 | connected peers above zero, no gossip at all | the topic hash: almost always the digest's hex formatting or `compute_message_id` |

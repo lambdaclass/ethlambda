@@ -101,17 +101,21 @@ recomputes the head with [LMD GHOST](./lmd_ghost.md) (`crates/blockchain/fork_ch
 
 XMSS proving costs hundreds of milliseconds, so it cannot run on the actor loop: a blocked
 actor stops importing blocks. The actor instead snapshots aggregation inputs from the store,
-ranks candidates by consensus value, and hands a job list to a `spawn_blocking` worker
-(`crates/blockchain/src/aggregation.rs`). The worker holds no store access, streams one
-`AggregateProduced` message back per finished job, and ends with `AggregationDone`. The actor
-publishes each result on gossip when it arrives.
+ranks candidates by consensus value, and hands a job list to a worker that runs as a blocking
+job owned by the actor (`pipe_blocking`, `crates/blockchain/src/aggregation.rs`). The worker
+holds no store access, emits one `AggregateProduced` message back per finished job, and ends
+with `AggregationDone`, the job's terminal message. The actor publishes each result on gossip
+when it arrives.
 
-A soft deadline cancels the worker through a `CancellationToken`, so an overrunning slot
-cannot eat the next one. The session can also start up to `EARLY_AGGREGATION_WINDOW` before
-interval 2, once two thirds of the expected signatures are in. Either entry point counts as
-the slot's one session, so a slot aggregates once. Starting early buys proving time, not an
-earlier publication: the worker holds each finished aggregate until the interval-2 boundary
-before delivering it to the actor.
+Past a soft deadline (`aggregation_deadline`, one interval) the worker starts no new proof, so
+an overrunning slot cannot eat the next one; the proof in hand still finishes, since a proof
+cannot be interrupted. The job is keyed, so the next session's start cancels a session still
+running and fences its queued results, and a shutdown cancels it the same way. The session can
+also start up to `EARLY_AGGREGATION_WINDOW` before interval 2, once two thirds of the expected
+signatures are in. Either entry point counts as the slot's one session, so a slot aggregates
+once. Starting early buys proving time, not an earlier publication: an aggregate finished
+before the interval-2 boundary is emitted at the boundary (`emit_at_blocking`), fenced with
+the job, so a cancelled session's held aggregate is never delivered.
 
 Block import runs a second, smaller aggregation path. `reaggregate.rs` splits an imported
 block's merged proof back into per-attestation aggregates and folds them into the local pool,
@@ -166,12 +170,31 @@ flag unset on a placement that does not cover every subnet.
 
 ### Sync gate
 
-`sync_status.rs` tracks how far the local head lags the slot clock. Past the threshold the
-node reports itself syncing and stops attesting and proposing, since a head derived from a
-partial view is not worth voting for. A hysteresis band stops the state from flapping at the
-boundary, and a network-wide stall (nobody else is ahead either) leaves the node synced so
-its validators can help the chain recover. The same status feeds the `lean_node_sync_status`
-metric and, through a shared controller, the `/lean/v0/node/syncing` endpoint.
+`sync_status.rs` decides whether the node is behind. It is syncing, and stops attesting
+and proposing, when its head trails the slot clock **and** the head its peers report is
+ahead of its own, since a head derived from a partial view is not worth voting for. The
+peers' head is the highest of each connected peer's latest `Status`, re-requested every few
+slots per peer (spread over the interval, so a node with hundreds of peers never asks them
+all at once), not counting a head the node has already imported, nor a report older than
+four refresh intervals, which p2p publishes on `Store::network_head`
+(`crates/net/p2p/src/peer_heads.rs`). The thresholds, and the refresh
+cadence they depend on, are `SyncThresholds` in `crates/net/api/src/sync.rs`, shared by both
+actors. A hysteresis band stops the state from flapping at the boundary, and a network-wide
+stall (nobody else is ahead either) leaves the node synced so its validators can help the
+chain recover. So does starting up before any peer has reported, as in Lighthouse: assuming
+the network is at the clock would idle every node at once whenever all of them are behind it.
+A lead the head does not advance towards for a whole stall window reads as a
+stall too, so a peer claiming a head it never serves cannot idle the node for longer than
+that at one head (two windows around an outage). This departs from leanSpec's rule; see `docs/spec_deviations.md`. The gate is judged
+on every tick and again whenever the head can move between ticks (every lean block arrival,
+every beacon head recompute, `INVALID` `forkchoiceUpdated` verdicts included): on a
+catch-up, range sync puts the whole span into the actor's mailbox at once and the tick
+waits behind all of it, so a gate judged only on the tick kept reading synced until the
+catch-up was over. An import cascade that runs into a new wall-clock slot is judged between
+its blocks as well, beacon running fork choice for it, since each judgment also publishes the
+head slot p2p's range watermark reads (`Store::judged_head_slot`) and a long cascade would
+otherwise look like a flat head there. The same status feeds the `lean_node_sync_status` metric and, through a
+shared controller, the `/lean/v0/node/syncing` endpoint.
 `--disable-duty-sync-gate` reduces the gate to observe-only.
 
 ### Missing parents
@@ -246,10 +269,12 @@ spawn is fail-fast, so a misconfigured node stops at boot instead of hours later
 
 1. Install the tracing subscriber, parse CLI options, register metrics, raise the
    file-descriptor limit for RocksDB's unbounded table cache.
-2. Load the node key, then genesis config, validator config, bootnode ENRs and validator keys.
-3. Open the database, then pick an anchor: resume from disk if the on-disk head is recent
-   enough, otherwise [checkpoint sync](./checkpoint_sync.md) from the configured URLs, and
-   otherwise build the genesis state. A stale database with no checkpoint URL configured is
+2. Load genesis config, validator config, bootnode ENRs and validator keys.
+3. Open the database, then load the node key: `--node-key`, else the `node.key` stored in
+   the data directory, generated there on its first start. Then pick an anchor: resume from
+   disk if the on-disk head is recent enough, otherwise
+   [checkpoint sync](./checkpoint_sync.md) from the configured URLs, and otherwise build the
+   genesis state. A stale database with no checkpoint URL configured is
    resumed anyway, with a warning, since that is the setup the node was given.
 4. Build the shared handles: aggregator controller, sync-status controller, event bus, and
    the subnet set that both the swarm and the actor need to agree on.
@@ -257,8 +282,13 @@ spawn is fail-fast, so a misconfigured node stops at boot instead of hours later
    swarm, spawn `P2PServer`, and wire the two together with `InitP2P` and `InitBlockChain`.
 6. Spawn the API and metrics servers.
 
-Shutdown runs in reverse: the first ctrl+c stops both actors and cancels the servers'
-shutdown token, and three more force the process to exit if a graceful stop hangs.
+Shutdown runs in reverse: one `ActorSystem` owns the chain actor, the P2P actor and the HTTP
+server, and the first ctrl+c or SIGTERM has it stop them in reverse admission order (the HTTP
+server, given `HTTP_SHUTDOWN_TIMEOUT` of it, then P2P, then the chain actor), cancelling each
+actor's jobs with it, all within `SHUTDOWN_DEADLINE` (8 s, under Docker's 10 s stop grace). A
+shutdown that misses the deadline logs which actors are still running (`log_incomplete_shutdown`)
+and exits non-zero. Three more signals, of either kind, force the process to exit if a graceful
+stop hangs.
 
 > Note: booting with `HIVE_LEAN_TEST_DRIVER=1` short-circuits everything from step 2 on and
 > exposes only the Hive test-driver endpoints, so a driver run never touches the node key,

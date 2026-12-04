@@ -23,34 +23,83 @@ env:
   # Incremental state is pure cost on a runner: `Swatinem/rust-cache` deletes
   # `target/*/incremental` before saving, so it is never restored, and every job
   # here starts from whatever the cache holds rather than from its own previous
-  # build. Nothing reads it, and it is comparable in size to the build output
-  # itself, on a filesystem that a cold workspace build has already outgrown.
+  # build. Nothing reads it, yet writing it costs about as much disk as the
+  # build output itself.
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # `lint`, `presets` and `tooling` were one job. Split because serially they
-  # took 34 minutes and, between them, more disk than a runner has: a full disk
-  # reaches `rust-lld` through `mmap`, so it is reported as
+  # Whether this change touches anything the jobs below build or run. A pull
+  # request or merge group made only of documentation and repository metadata
+  # skips all of them; the list of such paths, and the rule for deciding, are in
+  # the detect-changes action.
+  #
+  # Every job below gates on it with the same condition:
+  #
+  #   if: ${{ !cancelled() && needs.detect-changes.outputs.run_tests != 'false' }}
+  #
+  # `!= 'false'` and `!cancelled()` make it fail open. Without `!cancelled()`,
+  # a failure here would skip every dependent job, and a skipped job satisfies
+  # a required check, so a broken change detector would let anything merge
+  # untested. With it, a failure leaves the output empty and everything runs.
+  # (The filter step itself cannot fail the job: it continues on error and
+  # reports `true`. What remains is a failure of the job around it, e.g. its
+  # checkout.)
+  #
+  # The jobs gate at job level, so a skip shows as skipped, which GitHub counts
+  # as passing for a required check. That only holds for a check name that
+  # exists: a matrix job skipped this way reports one check under its
+  # unexpanded name (`Test (${{ matrix.half }})`), so the per-leg checks branch
+  # protection requires would never report. Hence the test halves and the two
+  # beacon presets are separate jobs rather than matrix legs.
+  detect-changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # dorny/paths-filter lists a pull request's files through the REST API.
+      pull-requests: read
+    outputs:
+      run_tests: ${{ steps.changes.outputs.run_tests }}
+    steps:
+      # Needed for merge groups, which paths-filter diffs with git.
+      - uses: actions/checkout@v6.1.0
+
+      - uses: $/.github/actions/detect-changes
+        id: changes
+
+  # No job here deletes the runner's preinstalled toolchains first (the
+  # free-disk action, which kurtosis_assertoor.yml still uses). It took 1.5-3.5
+  # min per job, and hosted runners now have a 145 GB root disk: the daily run,
+  # which never freed anything, ended each test half at 65-70 GB used. The test
+  # halves and the beacon jobs still print `df -h /` after their build, so a
+  # runner change that leaves too little room shows up there. If one does, a
+  # full disk reaches `rust-lld` through `mmap`, so it is reported as
   # `ld terminated with signal 7 [Bus error]` rather than as ENOSPC.
+  #
+  # `lint`, `presets` and `tooling` were one job. Split because serially they
+  # took 34 minutes and, at the time, more disk than a runner had.
   lint:
     name: Lint
     runs-on: ${{ vars.ETHLAMBDA_RUNNER || 'ubuntu-latest' }}
+    needs: detect-changes
+    if: ${{ !cancelled() && needs.detect-changes.outputs.run_tests != 'false' }}
     steps:
       - uses: actions/checkout@v6.1.0
 
-      - uses: $/.github/actions/free-disk
-
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: $/.github/actions/setup-rust
         with:
-          toolchain: "1.97.1"
+          cache-key: lint
           components: rustfmt, clippy
-
-      - name: Setup cache
-        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      # The compile-time half of what the docs-only skip in `detect-changes`
+      # assumes. The Makefile target says what it checks and what it cannot;
+      # `make lint` runs it too.
+      - name: No build reads a docs-only path
+        run: make inert-paths-check
 
       - name: Cargo check
         run: cargo check --locked --workspace --all-targets
@@ -65,51 +114,63 @@ jobs:
       - name: Clippy (skipped spectests)
         run: cargo clippy --locked --workspace --test forkchoice_spectests --test signature_spectests --test stf_spectests --test ssz_spectests --test interchange_vectors -- -D warnings
 
+      # `ethlambda-storage` with its `rocksdb` feature off, test targets
+      # included. Every other build of its tests goes through the workspace,
+      # where `bin/ethlambda` turns the feature on, so a test or helper that
+      # names `RocksDBBackend` without the feature would break a plain
+      # `cargo test -p ethlambda-storage` and nothing else would notice.
+      - name: Clippy (storage without RocksDB)
+        run: cargo clippy --locked -p ethlambda-storage --all-targets -- -D warnings
+
+      # The binary alone, with the features it ships with. Every other build of
+      # it in this workflow, `Cargo check` above and `Test (node)` included,
+      # unifies the dev-dependencies' features in (`bin/ethlambda` enables
+      # tokio's `test-util`), so code that compiles only because of one would
+      # pass them all and break `cargo build --release`. The `Benchmark smoke`
+      # job's `cargo run` used to be the build that caught it.
+      - name: Cargo check (binary, shipped features)
+        run: cargo check --locked -p ethlambda
+
   # Two features gate code that no step in `lint` reaches, so both would rot
   # silently between merges.
   #
   # `beacon-spec-tests` guards the beacon spec-test target, which declares it as
   # a required feature so that `cargo test` skips a suite whose fixtures are a
   # multi-gigabyte download. `--all-targets` in `lint` therefore never builds
-  # it. The `beacon-spec-tests` job below does download them and run the suite
+  # it. The `beacon-spec-tests-*` jobs below do download them and run the suite
   # for real, so this job is not what proves the runners work; it is here
-  # because that job is by far the slowest in the workflow, and because this is
-  # the only place the runners are linted at `-D warnings`.
+  # because those jobs are by far the slowest in the workflow, and because this
+  # is the only place the runners are linted at `-D warnings`.
   #
-  # `preset-minimal` is a whole second compilation, because the beacon
-  # containers' SSZ bounds are const-generic arguments and everything in `lint`
-  # builds the default (mainnet) preset only. The fixture-reading unit tests
-  # stay `ignore`d here, since `beacon-spec-tests` is off.
+  # The preset is selected at runtime, but a unit-test binary never selects
+  # one, so `preset-minimal` (which makes minimal the default) is how the
+  # `--lib` tests run under minimal. It is a second compilation of these two
+  # crates, and only of the tests: the binary never enables it. The
+  # fixture-reading unit tests stay `ignore`d here, since `beacon-spec-tests`
+  # is off.
   #
   # `--lib`: this job downloads no fixtures, and the integration targets
   # (`ssz_spectests`, `stf_spectests`) walk the leanSpec tree, which only `test`
-  # has. Both presets, not just the default: the spec suite's `genesis` runner
-  # is `#![cfg(feature = "preset-minimal")]`, so a mainnet build type-checks
-  # every runner except the sole coverage `beacon::genesis` has.
+  # has.
   presets:
     name: Test minimal preset
     runs-on: ${{ vars.ETHLAMBDA_RUNNER || 'ubuntu-latest' }}
+    needs: detect-changes
+    if: ${{ !cancelled() && needs.detect-changes.outputs.run_tests != 'false' }}
     steps:
       - uses: actions/checkout@v6.1.0
 
-      - uses: $/.github/actions/free-disk
-
+      # Its own entry. These builds share almost no artifacts with `lint`'s,
+      # so on one key each run would evict the other's.
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: $/.github/actions/setup-rust
         with:
-          toolchain: "1.97.1"
+          cache-key: presets
           components: clippy
-
-      # Its own entry, keyed on the job id by the action's default. These
-      # builds share almost no artifacts with `lint`'s, so on one key each run
-      # would evict the other's.
-      - name: Setup cache
-        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Check the beacon spec-test suite compiles
         run: |
           cargo clippy -p ethlambda-state-transition --all-targets --features beacon-spec-tests -- -D warnings
-          cargo clippy -p ethlambda-state-transition --all-targets --features beacon-spec-tests,preset-minimal -- -D warnings
 
       - name: Check the minimal preset
         run: |
@@ -126,18 +187,16 @@ jobs:
   tooling:
     name: Tooling
     runs-on: ${{ vars.ETHLAMBDA_RUNNER || 'ubuntu-latest' }}
+    needs: detect-changes
+    if: ${{ !cancelled() && needs.detect-changes.outputs.run_tests != 'false' }}
     steps:
       - uses: actions/checkout@v6.1.0
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: $/.github/actions/setup-rust
         with:
-          toolchain: "1.97.1"
+          cache-key: tooling
           components: rustfmt, clippy
-
-      - name: Setup cache
-        uses: Swatinem/rust-cache@v2.9.3
-        with:
           workspaces: tooling/event-monitor
 
       - name: Lint tooling
@@ -152,56 +211,44 @@ jobs:
 
   # The workspace suite in two halves; `CONSENSUS_CRATES` in the Makefile
   # defines them and says why. Both need the leanSpec fixtures and share one
-  # cache entry for them, so only the first leg to arrive downloads anything.
-  test:
-    name: Test (${{ matrix.half }})
+  # cache entry for them, so only the first job to arrive downloads anything.
+  # Two jobs rather than a matrix: see `detect-changes`.
+  test-consensus:
+    name: Test (consensus)
     runs-on: ${{ vars.ETHLAMBDA_RUNNER || 'ubuntu-latest' }}
-    strategy:
-      # Which half broke is most of the triage, so report both.
-      fail-fast: false
-      matrix:
-        half: [consensus, node]
+    needs: detect-changes
+    if: ${{ !cancelled() && needs.detect-changes.outputs.run_tests != 'false' }}
     steps:
       - uses: actions/checkout@v6.1.0
-
-      - uses: $/.github/actions/free-disk
 
       - name: Run fixture-based tests
         uses: $/.github/actions/run-fixture-tests
         with:
-          make-target: test-${{ matrix.half }}
+          make-target: test-consensus
 
-  # Validates the benchmark harness and its JSON contract. This used to be a
-  # step in `Test (node)`, on the theory that the binary was already built there.
-  # It was not: `cargo test` never links the plain binary, and it builds with the
-  # dev-dependencies' features unified in (`bin/ethlambda` enables tokio's
-  # `test-util`), which `cargo run` leaves out. So the step rebuilt tokio and
-  # everything above it (libp2p, hyper, axum, the ethrex crates) into a target
-  # dir the test build had already brought to the disk ceiling, and the job then
-  # failed at random in the cache save step with ENOSPC. Here it builds only the
-  # binary's own graph. No fixtures: with `--mock-crypto` the synthetic benchmark
-  # generates its chain and reads no files.
-  benchmark-smoke:
-    name: Benchmark smoke
+  test-node:
+    name: Test (node)
     runs-on: ${{ vars.ETHLAMBDA_RUNNER || 'ubuntu-latest' }}
+    needs: detect-changes
+    if: ${{ !cancelled() && needs.detect-changes.outputs.run_tests != 'false' }}
     steps:
       - uses: actions/checkout@v6.1.0
 
-      - uses: $/.github/actions/free-disk
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@master
+      - name: Run fixture-based tests
+        uses: $/.github/actions/run-fixture-tests
         with:
-          toolchain: "1.97.1"
+          make-target: test-node
 
-      - name: Setup cache
-        uses: Swatinem/rust-cache@v2.9.3
-
-      - name: Benchmark smoke (mock crypto)
-        run: |
-          cargo run --locked --profile release-fast --bin ethlambda -- benchmark synthetic --mock-crypto \
-            --num-validators 4 --warmup-slots 4 --iterations 3 --format json \
-            | jq -e '.schema_version == 1 and (.samples | length == 3)'
+  # The benchmark smoke check (the harness and its JSON report contract) used to
+  # be a job of its own here, running `cargo run ... benchmark synthetic` under
+  # `jq -e`. It is an integration test now, `bin/ethlambda/tests/
+  # benchmark_smoke.rs`, which `Test (node)` runs. A `cargo run` step inside the
+  # test job would have rebuilt tokio and everything above it, because `cargo
+  # run` resolves features without the dev-dependencies' (`bin/ethlambda`
+  # enables tokio's `test-util`). An integration test does not: cargo builds the
+  # binary for it with the test build's own features, so the only extra work is
+  # the binary crate itself. That retires a job which compiled the whole node a
+  # second time, and its 1.8 GB cache entry.
 
   # Stable cargo ignores the publish-age cooldown in .cargo/config.toml, so the
   # lockfile can pin too-young crates. Fail the build when either lockfile does.
@@ -211,6 +258,8 @@ jobs:
   cooldown:
     name: Dependency cooldown
     runs-on: ubuntu-latest
+    needs: detect-changes
+    if: ${{ !cancelled() && needs.detect-changes.outputs.run_tests != 'false' }}
     steps:
       - uses: actions/checkout@v6.1.0
 
@@ -240,65 +289,40 @@ jobs:
             fi
           done
           exit $status
-  beacon-spec-tests:
-    name: Beacon spec tests (${{ matrix.preset }})
+
+  # One job per preset rather than a matrix (see `detect-changes`); the steps
+  # are in the run-beacon-spec-tests action. They walk different fixture trees,
+  # so whether a failure is preset-specific or common to both is most of the
+  # triage, and as separate jobs neither cancels the other.
+  #
+  # Far and away the longest jobs here: a fixture tree to fetch and a
+  # release-grade build before the first case runs. Bounded well above what a
+  # healthy run takes, purely so a hang is reaped in tens of minutes rather than
+  # sitting on a runner for GitHub's six-hour default.
+  beacon-spec-tests-mainnet:
+    name: Beacon spec tests (mainnet)
     runs-on: ${{ vars.ETHLAMBDA_RUNNER || 'ubuntu-latest' }}
-    # Far and away the longest job here: two full fixture trees to fetch and a
-    # release-grade build before the first case runs. Bounded well above what a
-    # healthy run takes, purely so a hang is reaped in tens of minutes rather
-    # than sitting on a runner for GitHub's six-hour default.
+    needs: detect-changes
+    if: ${{ !cancelled() && needs.detect-changes.outputs.run_tests != 'false' }}
     timeout-minutes: 120
-    strategy:
-      # Report both presets rather than cancelling the second the moment the
-      # first fails. They walk different fixture trees, and whether a failure is
-      # preset-specific or common to both is most of the triage.
-      fail-fast: false
-      matrix:
-        preset: [mainnet, minimal]
-    env:
-      # Read by the Makefile, which declares this `?=` and so defers to the
-      # environment. A run reads its own preset's tree and nothing else, so
-      # fetching the other preset's would be the largest single download in the
-      # workflow spent on files no case opens. The preset-independent BLS/KZG
-      # vectors are a separate download (`make cryptography-specs`) below.
-      CONSENSUS_SPEC_TESTS_CONFIGS: ${{ matrix.preset }}
     steps:
       - uses: actions/checkout@v6.1.0
 
-      - uses: $/.github/actions/free-disk
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@master
+      - name: Run the Beacon Chain spec tests
+        uses: $/.github/actions/run-beacon-spec-tests
         with:
-          toolchain: "1.97.1"
+          preset: mainnet
 
-      # Keyed per preset. The preset fixes the beacon containers' SSZ bounds,
-      # which are const-generic arguments, so the two legs share no artifacts at
-      # all; on one key they would evict each other on every single run.
-      - name: Setup cache
-        uses: Swatinem/rust-cache@v2.9.3
-        with:
-          key: beacon-${{ matrix.preset }}
-
-      # Deliberately not cached. The trees expand to several GiB, which against a
-      # repository-wide 10 GiB cache budget would evict the Rust build caches
-      # that actually save time here. The assets are pinned to a release and
-      # served from the same CDN as the runner, so re-fetching is the cheap half
-      # of that trade.
-      #
-      # Its own step rather than leaning on the make prerequisite, so the log
-      # separates download time from build-and-test time and a fixture outage is
-      # not reported as a test failure.
-      - name: Download the consensus spec test fixtures
-        run: make consensus-spec-tests
-
-      - name: Download the BLS/KZG test vectors
-        run: make cryptography-specs
+  beacon-spec-tests-minimal:
+    name: Beacon spec tests (minimal)
+    runs-on: ${{ vars.ETHLAMBDA_RUNNER || 'ubuntu-latest' }}
+    needs: detect-changes
+    if: ${{ !cancelled() && needs.detect-changes.outputs.run_tests != 'false' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6.1.0
 
       - name: Run the Beacon Chain spec tests
-        run: make test-beacon-${{ matrix.preset }}
-
-      # See the same step in the run-fixture-tests action.
-      - name: Report disk usage after the build
-        if: always()
-        run: df -h /
+        uses: $/.github/actions/run-beacon-spec-tests
+        with:
+          preset: minimal

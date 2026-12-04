@@ -61,10 +61,12 @@ pub mod file;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::beacon_node::dto::encode_hex;
@@ -76,13 +78,77 @@ use crate::error::{Error, Result};
 /// a change, a file write, with no `.await` inside. Async callers go through
 /// [`blocking`], so neither the write nor waiting for another holder's write
 /// holds up the executor.
-pub type SharedProtection = Arc<Mutex<SlashingProtection>>;
+///
+/// It also carries the signal that the record has become unusable. A panic
+/// while the lock is held poisons it for the life of the process, since
+/// nothing here recovers a record a panic may have left half-updated in
+/// memory: from then on no attestation and no block can be signed. The
+/// remedy is a restart, which reads the record back from disk, where every
+/// write either replaced it whole or left it alone. [`blocking`] raises the
+/// signal from the access that poisons the lock, or first finds it poisoned,
+/// and [`crate::run`] stops the client on it, for its supervisor to restart.
+#[derive(Clone)]
+pub struct SharedProtection {
+    record: Arc<Mutex<SlashingProtection>>,
+    unusable: CancellationToken,
+    /// The record's own, shared so it is read without the mutex.
+    outcomes: Arc<Outcomes>,
+}
+
+impl SharedProtection {
+    pub fn new(protection: SlashingProtection) -> Self {
+        Self {
+            outcomes: protection.outcomes.clone(),
+            record: Arc::new(Mutex::new(protection)),
+            unusable: CancellationToken::new(),
+        }
+    }
+
+    /// Whether the record's last write succeeded and the last access through
+    /// [`blocking`] reached it within [`RECORD_WAIT`]: what `/health` reports
+    /// as `slashing_protection.last_write_ok`. A failed write keeps it false
+    /// until a later write succeeds, whatever is read in between.
+    ///
+    /// Never waits on the record's lock, which a stuck write may be holding.
+    pub fn last_write_ok(&self) -> bool {
+        self.outcomes.last_write_ok()
+    }
+
+    /// Lock the record on the calling thread, waiting out any other holder.
+    /// For synchronous callers; an async one goes through [`blocking`].
+    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, SlashingProtection>> {
+        self.record.lock()
+    }
+
+    /// Resolves once the record is unusable, and never on a healthy one.
+    pub async fn unusable(&self) {
+        self.unusable.cancelled().await;
+    }
+}
 
 /// How long [`blocking`] waits for the record before refusing, and how often
 /// it looks. A flush takes milliseconds on a healthy disk; a quarter of a
 /// 12-second slot is what a slow one gets.
 const RECORD_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 const RECORD_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// How the record's last write and last wait for it went, for
+/// [`SharedProtection::last_write_ok`]. Two flags, not one: an access that
+/// reaches the record clears the wait's, and only a write that succeeds
+/// clears the write's, so a read in between never hides a failed write.
+#[derive(Debug, Default)]
+struct Outcomes {
+    /// The last write of the file failed, [`Error::Unflushed`] included.
+    write_failed: AtomicBool,
+    /// The last access through [`blocking`] gave up after [`RECORD_WAIT`].
+    wait_timed_out: AtomicBool,
+}
+
+impl Outcomes {
+    fn last_write_ok(&self) -> bool {
+        !self.write_failed.load(Ordering::Relaxed) && !self.wait_timed_out.load(Ordering::Relaxed)
+    }
+}
 
 /// Run `operation` on the record on tokio's blocking pool, and wait for it.
 ///
@@ -94,11 +160,12 @@ const RECORD_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 /// The operation's own error comes back as it is, so a caller can still tell
 /// a write that failed (`Error::Io`, a disk to look at) from a record that
 /// could not be reached at all (`Error::SlashingProtectionUnusable`): the
-/// lock is poisoned, because an operation panicked while holding it, and
-/// stays so until the process restarts, since nothing here recovers a record
-/// that a panic may have left half-updated in memory. The panic that poisons
-/// it is reported the same way on the call that raised it, which sees it as
-/// the blocking task's `JoinError`.
+/// lock is poisoned, because an operation panicked while holding it. The call
+/// whose own operation panicked sees that as the blocking task's `JoinError`
+/// and is told the panic was its own; every later call is told an earlier
+/// access panicked. Either way the access raises the handle's signal (see
+/// [`SharedProtection`]), from the blocking task rather than from the caller,
+/// who may be gone by then.
 ///
 /// The operation runs to completion even if the caller is dropped, as a duty
 /// abandoned at its deadline is: that is safe, since a record written for a
@@ -113,13 +180,16 @@ pub async fn blocking<T: Send + 'static>(
     protection: &SharedProtection,
     operation: impl FnOnce(&mut SlashingProtection) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let poisoned = || Error::SlashingProtectionUnusable {
-        reason: "an earlier access panicked while holding the record, so nothing is signed \
-                 until the validator client is restarted"
-            .to_string(),
-    };
-    let protection = protection.clone();
+    let SharedProtection {
+        record,
+        unusable,
+        outcomes,
+    } = protection.clone();
     tokio::task::spawn_blocking(move || {
+        // Declared before the guard, so on a panic in `operation` it drops
+        // after the guard has poisoned the lock: nobody is told the record is
+        // unusable before it is.
+        let _signal = SignalIfPanicking(&unusable);
         // A bounded wait rather than `lock()`: a write normally holds the
         // record for milliseconds, so a wait this long means a flush is
         // stuck, and refusing then keeps a stuck disk from piling up one
@@ -127,11 +197,15 @@ pub async fn blocking<T: Send + 'static>(
         // on a refusal.
         let deadline = std::time::Instant::now() + RECORD_WAIT;
         let mut protection = loop {
-            match protection.try_lock() {
+            match record.try_lock() {
                 Ok(guard) => break guard,
-                Err(std::sync::TryLockError::Poisoned(_)) => return Err(poisoned()),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    unusable.cancel();
+                    return Err(poisoned_earlier());
+                }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
+                        outcomes.wait_timed_out.store(true, Ordering::Relaxed);
                         return Err(Error::SlashingProtectionUnusable {
                             reason: format!(
                                 "the record has been held by other accesses for {} s: a write \
@@ -144,18 +218,46 @@ pub async fn blocking<T: Send + 'static>(
                 }
             }
         };
+        outcomes.wait_timed_out.store(false, Ordering::Relaxed);
         operation(&mut protection)
     })
     .await
     .map_err(|err| {
-        if err.is_panic() {
-            poisoned()
+        let reason = if err.is_panic() {
+            // This call's own operation panicked, and it held the record when
+            // it did: nothing else in the task can panic. Said as this
+            // access's failure, since "an earlier access" would send whoever
+            // reads it looking for another event. The panic's message and
+            // location are what the panic hook printed, so they are not
+            // repeated here.
+            "this access panicked while holding the record, so no attestation or block is signed \
+             until the validator client is restarted; the panic is reported just before this"
+                .to_string()
         } else {
-            Error::SlashingProtectionUnusable {
-                reason: format!("the record could not be consulted: {err}"),
-            }
-        }
+            format!("the record could not be consulted: {err}")
+        };
+        Error::SlashingProtectionUnusable { reason }
     })?
+}
+
+/// Raises the record's signal when dropped by a panic unwinding past it.
+struct SignalIfPanicking<'a>(&'a CancellationToken);
+
+impl Drop for SignalIfPanicking<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.cancel();
+        }
+    }
+}
+
+/// What a caller is told when it finds the record's lock already poisoned.
+fn poisoned_earlier() -> Error {
+    Error::SlashingProtectionUnusable {
+        reason: "an earlier access panicked while holding the record, so no attestation or block \
+                 is signed until the validator client is restarted"
+            .to_string(),
+    }
 }
 
 /// Whether an attestation's source epoch is at or past its target, which is
@@ -377,6 +479,8 @@ pub struct SlashingProtection {
     records: HashMap<BlsPubkey, Record>,
     /// `None` only for [`Self::in_memory`].
     storage: Option<Storage>,
+    /// Written by [`Self::commit`], read through [`SharedProtection`].
+    outcomes: Arc<Outcomes>,
 }
 
 impl SlashingProtection {
@@ -485,6 +589,7 @@ impl SlashingProtection {
             genesis_validators_root,
             records,
             storage: Some(Storage { path, _lock: lock }),
+            outcomes: Arc::default(),
         })
     }
 
@@ -516,6 +621,7 @@ impl SlashingProtection {
             genesis_validators_root,
             records,
             storage: Some(Storage { path, _lock: lock }),
+            outcomes: Arc::default(),
         })
     }
 
@@ -529,11 +635,12 @@ impl SlashingProtection {
     /// production caller can reach it.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn in_memory() -> SharedProtection {
-        Arc::new(Mutex::new(Self {
+        SharedProtection::new(Self {
             genesis_validators_root: Root::ZERO,
             records: HashMap::new(),
             storage: None,
-        }))
+            outcomes: Arc::default(),
+        })
     }
 
     /// The record's path, or `None` for the in-memory record of the tests.
@@ -803,7 +910,10 @@ impl SlashingProtection {
                 .filter(|(pubkey, _)| !changes.contains_key(*pubkey))
                 .chain(changes.iter());
             let _timing = crate::metrics::time_slashing_protection_write();
-            if let Err(err) = file::write(&storage.path, self.genesis_validators_root, next) {
+            let written = file::write(&storage.path, self.genesis_validators_root, next);
+            let failed = &self.outcomes.write_failed;
+            failed.store(written.is_err(), Ordering::Relaxed);
+            if let Err(err) = written {
                 crate::metrics::inc_slashing_protection_write_failures();
                 if matches!(err, Error::Unflushed { .. }) {
                     self.records.extend(changes);
@@ -874,11 +984,14 @@ mod tests {
             .expect("the record is written")
     }
 
+    /// What [`SlashingProtection::in_memory`] shares, held directly.
     fn memory() -> SlashingProtection {
-        Arc::into_inner(SlashingProtection::in_memory())
-            .expect("sole owner")
-            .into_inner()
-            .expect("not poisoned")
+        SlashingProtection {
+            genesis_validators_root: Root::ZERO,
+            records: HashMap::new(),
+            storage: None,
+            outcomes: Arc::default(),
+        }
     }
 
     fn open(dir: &Path, keys: &[u8], init: bool) -> Result<SlashingProtection> {
@@ -1459,6 +1572,35 @@ mod tests {
         assert!(propose(&mut fresh, 1, 97).is_err());
     }
 
+    /// An export writes nothing to the validators directory, and the lock is
+    /// an `flock` on the directory itself, which a read-only descriptor can
+    /// take: keys mounted read-only can still hand their history over.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_needs_no_writable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if running_as_root() {
+            eprintln!("skipped: root bypasses directory permissions");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = open(dir.path(), &[1], true).expect("init");
+        propose(&mut protection, 1, 97).expect("propose");
+        drop(protection);
+
+        let read_only = std::fs::Permissions::from_mode(0o500);
+        std::fs::set_permissions(dir.path(), read_only).expect("chmod");
+        let exported = SlashingProtection::open_offline(dir.path(), None)
+            .and_then(|protection| protection.export(&[pubkey(1)]));
+        let writable = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(dir.path(), writable).expect("chmod back");
+
+        let exported = exported.expect("locks, reads and exports with no write access");
+        let json: serde_json::Value = serde_json::from_str(&exported).expect("json");
+        assert_eq!(json["data"][0]["signed_blocks"][0]["slot"], "97");
+    }
+
     #[test]
     fn opening_offline_needs_a_record_or_a_chain_to_create_one_for() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1516,5 +1658,182 @@ mod tests {
             attest(&mut protection, 2, &data(96, 2, 3, 0xaa)),
             Err(Refusal::Unregistered)
         );
+    }
+
+    // A poisoned record.
+
+    /// How long a test waits for a signal that should have been raised.
+    const RAISED: std::time::Duration = std::time::Duration::from_secs(5);
+    /// How long a test watches for a signal that should not be.
+    const QUIET: std::time::Duration = std::time::Duration::from_millis(20);
+
+    /// Poisoned the way a bug would poison it: a panic while the lock is
+    /// held. Around [`blocking`], so nothing has observed it yet.
+    fn poison(protection: &SharedProtection) {
+        let held = protection.clone();
+        std::thread::spawn(move || {
+            let _guard = held.lock().expect("not poisoned yet");
+            panic!("a bug while holding the record");
+        })
+        .join()
+        .expect_err("the thread panics");
+    }
+
+    /// The access whose own operation panics is told the panic was its own,
+    /// and only the ones after it that an earlier access panicked: the same
+    /// wording for both points the first at an event that never happened. It
+    /// also raises the signal the client stops on, with nothing else having
+    /// to touch the record first.
+    #[tokio::test]
+    async fn the_access_that_panics_is_told_so_and_raises_the_signal() {
+        let protection = SlashingProtection::in_memory();
+        blocking(&protection, |_| Ok(()))
+            .await
+            .expect("a healthy record answers");
+        tokio::time::timeout(QUIET, protection.unusable())
+            .await
+            .expect_err("a healthy record raises nothing");
+
+        let own = blocking(&protection, |_| -> Result<()> {
+            panic!("a bug in the record")
+        })
+        .await
+        .expect_err("the operation panicked");
+        assert!(
+            matches!(own, Error::SlashingProtectionUnusable { .. }),
+            "got {own}"
+        );
+        assert!(!own.is_retryable(), "nothing to try again");
+        assert!(own.to_string().contains("this access panicked"), "{own}");
+        tokio::time::timeout(RAISED, protection.unusable())
+            .await
+            .expect("the panicking access raises the signal");
+
+        let later = blocking(&protection, |_| Ok(()))
+            .await
+            .expect_err("the record is poisoned")
+            .to_string();
+        assert!(later.contains("an earlier access panicked"), "{later}");
+    }
+
+    /// A lock poisoned without anyone seeing it raises nothing until an
+    /// access finds it so, and that access raises the signal.
+    #[tokio::test]
+    async fn the_access_that_finds_the_record_poisoned_raises_the_signal() {
+        let protection = SlashingProtection::in_memory();
+        poison(&protection);
+        tokio::time::timeout(QUIET, protection.unusable())
+            .await
+            .expect_err("nothing has looked at the record yet");
+
+        blocking(&protection, |_| Ok(()))
+            .await
+            .expect_err("the record is poisoned");
+        tokio::time::timeout(RAISED, protection.unusable())
+            .await
+            .expect("the access that found it raises the signal");
+    }
+
+    /// The signal comes from the blocking task, not from the caller awaiting
+    /// it: a duty abandoned at its deadline drops the caller and leaves the
+    /// task running, and a panic after that must still stop the client.
+    #[tokio::test]
+    async fn the_signal_is_raised_even_when_the_caller_is_gone() {
+        let protection = SlashingProtection::in_memory();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let call = blocking(&protection, move |_| -> Result<()> {
+            held.recv().expect("released");
+            panic!("a bug after the caller left")
+        });
+        // Polled, so the task is running, then dropped at the timeout.
+        tokio::time::timeout(QUIET, call)
+            .await
+            .expect_err("the operation is still held");
+
+        release.send(()).expect("the task is still running");
+        tokio::time::timeout(RAISED, protection.unusable())
+            .await
+            .expect("the task itself raises the signal");
+    }
+
+    /// A failed write turns `last_write_ok` off, an access that writes
+    /// nothing leaves it off, and the next write that succeeds turns it back
+    /// on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_write_is_reported_until_a_later_write_succeeds() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if running_as_root() {
+            eprintln!("skipped: root bypasses directory permissions");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let protection = SharedProtection::new(open(dir.path(), &[1], true).expect("init"));
+        assert!(protection.last_write_ok(), "nothing has failed yet");
+
+        let read_only = std::fs::Permissions::from_mode(0o500);
+        std::fs::set_permissions(dir.path(), read_only).expect("chmod");
+        let failed = blocking(&protection, |record| {
+            record.check_and_record_block(&pubkey(1), 10)
+        })
+        .await;
+        let writable = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(dir.path(), writable).expect("chmod back");
+        assert!(
+            failed.is_err(),
+            "the write must fail in a read-only directory"
+        );
+        assert!(!protection.last_write_ok());
+
+        let read = blocking(&protection, |record| Ok(record.check_block(&pubkey(1), 10)));
+        assert!(read.await.expect("reached").is_ok(), "nothing was recorded");
+        assert!(
+            !protection.last_write_ok(),
+            "an access that writes nothing does not clear a failed write"
+        );
+
+        blocking(&protection, |record| {
+            record.check_and_record_block(&pubkey(1), 10)
+        })
+        .await
+        .expect("written")
+        .expect("slot 10 is still signable");
+        assert!(protection.last_write_ok());
+    }
+
+    /// An access that gives up on a record held past [`RECORD_WAIT`] turns
+    /// `last_write_ok` off, and the next access that reaches it turns it back
+    /// on. Waits out the real `RECORD_WAIT`, since the wait is on a blocking
+    /// thread's clock. The record is held until the refused access returns,
+    /// however late its task starts.
+    #[tokio::test]
+    async fn a_record_held_past_the_wait_is_reported_until_an_access_reaches_it() {
+        let protection = SlashingProtection::in_memory();
+        let (locked, held) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let protection = protection.clone();
+            std::thread::spawn(move || {
+                let _guard = protection.lock().expect("not poisoned");
+                locked.send(()).expect("the test is waiting");
+                released.recv().expect("released");
+            })
+        };
+        held.recv().expect("the holder took the record");
+
+        let refused = blocking(&protection, |_| Ok(())).await;
+        assert!(
+            matches!(refused, Err(Error::SlashingProtectionUnusable { .. })),
+            "got {refused:?}"
+        );
+        assert!(!protection.last_write_ok());
+
+        release.send(()).expect("the holder is waiting");
+        holder.join().expect("the holder ends");
+        blocking(&protection, |_| Ok(()))
+            .await
+            .expect("the record is free again");
+        assert!(protection.last_write_ok());
     }
 }

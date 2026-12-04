@@ -15,7 +15,9 @@
 
 use std::time::{Duration, Instant};
 
-use ethlambda_network_api::{AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource};
+use ethlambda_network_api::{
+    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, GossipEvent,
+};
 use ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome};
 use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt as _;
@@ -42,7 +44,7 @@ use spawned_concurrency::tasks::{
 };
 use tracing::{debug, error, warn};
 
-use crate::beacon::{builder_market, column_checks};
+use crate::beacon::column_checks;
 use crate::gossipsub::operation_kind;
 use crate::{P2PServer, metrics};
 
@@ -176,6 +178,24 @@ impl Validated {
         }
     }
 
+    /// A copy of this object to send on if its stateful checks overrun
+    /// [`STATEFUL_CHECK_DEADLINE`], when the object itself is still inside the
+    /// running check. Only a column gets one: [`Self::forward`] sends a
+    /// column on without a verdict, through [`column_checks`], exactly as it
+    /// does on `Ignore(Overloaded)`. Every other kind is dropped on an
+    /// `Ignore` (a block too, since its signature may not have been checked),
+    /// so a copy would be dropped unused.
+    ///
+    /// Taken for every column, since a deadline cannot be known in advance. A
+    /// column is a few tens of kilobytes, which is small next to the KZG
+    /// checks the copy waits on.
+    fn unjudged_copy(&self) -> Option<Self> {
+        match self {
+            Self::Column(sidecar) => Some(Self::Column(sidecar.clone())),
+            _ => None,
+        }
+    }
+
     /// Record this object as the first valid one for its key. `false` when
     /// another verdict recorded one first.
     fn record_seen(&self, server: &mut P2PServer) -> bool {
@@ -215,9 +235,10 @@ impl Validated {
             Self::ExecutionPayloadBid { bid, .. } => {
                 server.builder_market.record_bid((**bid).clone())
             }
-            Self::ProposerPreferences(preferences) => server
-                .builder_market
-                .record_preferences((**preferences).clone(), builder_market::wall_slot(server)),
+            Self::ProposerPreferences(preferences) => server.builder_market.record_preferences(
+                (**preferences).clone(),
+                crate::wall_clock_slot(&server.store),
+            ),
             Self::PayloadAttestation(message) => server
                 .seen_payload_attestations
                 .record(message.data.slot, message.validator_index),
@@ -236,8 +257,16 @@ impl Validated {
     /// Hand this object on towards the chain actor, given its gossip
     /// `outcome`.
     ///
-    /// A block goes straight to the chain actor whatever the outcome, since
-    /// its import runs the state transition, which judges it again. A column
+    /// A block goes on only on `Accept` or `Queue`, the two outcomes that
+    /// mean its proposer signature verified (see
+    /// `gossip::block::queue_if_signed`). Its import runs the state transition,
+    /// which judges it again, but a block that has to wait first (for its
+    /// parent, then for its custody columns) is kept unjudged the whole time,
+    /// so one whose signature nobody checked must never reach the actor:
+    /// mainnet gossip carries altered copies of real blocks that no peer has
+    /// columns for. Anything else (`Overloaded` included) is dropped, and a
+    /// real block dropped here still arrives through a child's by-root fetch
+    /// or range sync. A column
     /// goes straight there only on `Accept`: the chain actor keeps a column
     /// without checking it, so one gossip did not finish judging goes through
     /// [`column_checks`] first. An aggregate goes on only on `Accept`, and
@@ -257,6 +286,9 @@ impl Validated {
     /// actor checks it before it parks one. Any other outcome keeps it away. A
     /// payload attestation goes on only when accepted: it is only valid within
     /// its own slot, and the specification makes queueing one optional.
+    /// Accepted preferences go on as their proposal slot alone, for the
+    /// actor's `payload_attributes` event; the market already holds them. A
+    /// bid never does.
     ///
     /// What an accepted subnet attestation does feed is the attestation pool,
     /// when its subnet is one a validator client's aggregator had this node
@@ -271,6 +303,7 @@ impl Validated {
     fn forward(self, server: &P2PServer, received_at: Instant, outcome: Outcome) {
         if outcome == Outcome::Accept {
             record_liveness(server, &self);
+            publish_gossip_event(server, &self);
         }
         if let Self::Aggregate { aggregate, .. } = &self
             && outcome == Outcome::Accept
@@ -331,7 +364,7 @@ impl Validated {
             return;
         };
         match self {
-            Self::Block { block, .. } => {
+            Self::Block { block, .. } if matches!(outcome, Outcome::Accept | Outcome::Queue(_)) => {
                 // `decode_start` is the wire arrival, so the import's decode
                 // section spans the decode and gossip validation.
                 let arrival = BlockArrival {
@@ -340,9 +373,8 @@ impl Validated {
                     deferred_from: None,
                 };
                 // Only a block that passed validation is announced: one
-                // forwarded on `Queue` or `Ignore(Overloaded)` still imports,
-                // but `block_gossip` names blocks that passed the topic's
-                // rules.
+                // forwarded on `Queue` still imports, but `block_gossip`
+                // names blocks that passed the topic's rules.
                 let announcement = if outcome == Outcome::Accept {
                     BlockAnnouncement::Announce
                 } else {
@@ -353,11 +385,26 @@ impl Validated {
                     .inspect_err(|err| warn!(%err, "Failed to forward a gossip block"));
             }
             Self::Column(sidecar) if outcome == Outcome::Accept => {
+                // Accept means gossip already ran every rule. This instant is
+                // taken in `forward`, after the verdict's trip back through
+                // the p2p actor, where `check_and_forward` takes the instant
+                // its check finished.
+                ethlambda_telemetry::emit(|| {
+                    column_checks::passed_rows(
+                        &sidecar,
+                        column_checks::ColumnArrival::received("gossip", received_at),
+                        Instant::now(),
+                    )
+                });
                 let _ = blockchain
                     .new_data_column_sidecars(vec![*sidecar])
                     .inspect_err(|err| warn!(%err, "Failed to forward a data column sidecar"));
             }
-            Self::Column(sidecar) => column_checks::check_and_forward(server, vec![*sidecar]),
+            Self::Column(sidecar) => column_checks::check_and_forward(
+                server,
+                vec![*sidecar],
+                column_checks::ColumnArrival::received("gossip", received_at),
+            ),
             Self::Aggregate {
                 aggregate,
                 attesting_indices,
@@ -390,11 +437,19 @@ impl Validated {
                     .new_payload_attestation_message(message, arrival)
                     .inspect_err(|err| warn!(%err, "Failed to forward a payload attestation"));
             }
-            Self::Aggregate { .. }
+            Self::ProposerPreferences(preferences) if outcome == Outcome::Accept => {
+                // The market recorded them in `settle`; the actor only hears
+                // that they exist, for its `payload_attributes` event.
+                let proposal_slot = preferences.message.proposal_slot;
+                let _ = blockchain
+                    .new_proposer_preferences(proposal_slot)
+                    .inspect_err(|err| warn!(%err, "Failed to report proposer preferences"));
+            }
+            Self::Block { .. }
+            | Self::Aggregate { .. }
             | Self::Attestation { .. }
             | Self::Envelope(_)
-            // The SSE `execution_payload_bid` and `proposer_preferences` events
-            // hook in here once the events endpoint lands.
+            // Their events went out above, in `publish_gossip_event`.
             | Self::ExecutionPayloadBid { .. }
             | Self::ProposerPreferences(_)
             | Self::PayloadAttestation(_)
@@ -403,6 +458,47 @@ impl Validated {
             | Self::SyncContribution(_) => {}
         }
     }
+}
+
+/// Report an accepted object on the Beacon API's event stream, for the topics
+/// whose objects never reach the chain actor that publishes the rest (bids
+/// and preferences stop here, the actor hearing only a preference's slot; a
+/// payload attestation message only ever feeds fork choice, and a subnet
+/// attestation is relayed and nothing more).
+///
+/// Only on `Accept`, since each event names objects that passed the topic's
+/// rules. A queued envelope has not, so `execution_payload_gossip` waits for
+/// the copy that does. Behind the subscriber check, because a bid is cloned
+/// into the event.
+fn publish_gossip_event(server: &P2PServer, object: &Validated) {
+    let Some(sink) = &server.gossip_events else {
+        return;
+    };
+    let event = match object {
+        Validated::Envelope(envelope) => GossipEvent::ExecutionPayloadGossip {
+            slot: envelope.message.payload.slot_number,
+            builder_index: envelope.message.builder_index,
+            block_hash: envelope.message.payload.block_hash,
+            block_root: envelope.message.beacon_block_root,
+        },
+        Validated::ExecutionPayloadBid { bid, .. } if sink.has_subscribers() => {
+            GossipEvent::ExecutionPayloadBid(bid.clone())
+        }
+        Validated::ProposerPreferences(preferences) if sink.has_subscribers() => {
+            GossipEvent::ProposerPreferences(preferences.clone())
+        }
+        Validated::PayloadAttestation(message) if sink.has_subscribers() => {
+            GossipEvent::PayloadAttestationMessage(message.clone())
+        }
+        // The highest-rate event the node has (every attestation on its
+        // backbone subnets), so nothing is cloned for a node nobody listens
+        // to. Any subscriber turns it on, whatever its topics.
+        Validated::Attestation { attestation, .. } if sink.has_subscribers() => {
+            GossipEvent::SingleAttestation(attestation.clone())
+        }
+        _ => return,
+    };
+    sink.emit(event);
 }
 
 /// Mark the validators an accepted aggregate or subnet attestation names as
@@ -531,6 +627,9 @@ pub(crate) enum Dispatch {
 pub(crate) struct GossipVerdict {
     id: GossipId,
     checked: JobOutcome<(Outcome, Validated)>,
+    /// What goes on when the check overran its deadline, the object itself
+    /// being still inside it: [`Validated::unjudged_copy`].
+    unjudged: Option<Validated>,
 }
 
 impl Message for GossipVerdict {
@@ -550,30 +649,73 @@ fn settle(server: &mut P2PServer, outcome: Outcome, object: &Validated) -> Outco
     }
 }
 
+/// [`settle`] for the gossip message delivered as `message_id`.
+///
+/// An accepted column the execution-layer path published under the same id
+/// keeps its `Accept` without being recorded: the key is taken by that very
+/// column, and that publish sent nothing, so this copy is the only one
+/// gossipsub can relay. See [`crate::beacon::engine_columns`]'s module doc.
+pub(crate) fn settle_message(
+    server: &mut P2PServer,
+    message_id: &MessageId,
+    outcome: Outcome,
+    object: &Validated,
+) -> Outcome {
+    if outcome == Outcome::Accept
+        && matches!(object, Validated::Column(_))
+        && server.engine_published_columns.take(message_id)
+    {
+        return Outcome::Accept;
+    }
+    settle(server, outcome, object)
+}
+
 #[send_handler]
 impl Handler<GossipVerdict> for P2PServer {
     async fn handle(&mut self, msg: GossipVerdict, _ctx: &Context<Self>) {
-        let GossipVerdict { id, checked } = msg;
-        let (outcome, object) = match checked {
-            Ok((outcome, object)) => (settle(self, outcome, &object), Some(object)),
+        let GossipVerdict {
+            id,
+            checked,
+            unjudged,
+        } = msg;
+        let received_at = id.received_at;
+        match checked {
+            Ok((outcome, object)) => {
+                let outcome = settle_message(self, &id.message_id, outcome, &object);
+                // Only an Accept or a Queue forwards from here.
+                if report(self, id, outcome) {
+                    object.forward(self, received_at, outcome);
+                }
+            }
+            // The check still runs, holding its permit; its result will be
+            // dropped. Its object goes on as it would on `Overloaded` (see
+            // `report_overloaded`): a column through the copy taken for
+            // this, which `forward` sends through `column_checks`, so a slow
+            // check of a valid column does not leave the chain actor to learn
+            // of it through a by-root fetch. A block is dropped, as there.
+            Err(JobError::DeadlineExceeded) => {
+                warn!(
+                    kind = id.kind,
+                    deadline_secs = STATEFUL_CHECK_DEADLINE.as_secs(),
+                    forwarded = unjudged.is_some(),
+                    "Beacon gossip validation overran its deadline; reporting Ignore"
+                );
+                let outcome = Outcome::Ignore(IgnoreReason::ValidationTimeout);
+                report(self, id, outcome);
+                if let Some(object) = unjudged {
+                    object.forward(self, received_at, outcome);
+                }
+            }
             // A panic inside validation (a `Store` read's `.expect()` on a DB
             // error, say) must still produce a verdict, or gossipsub would hold
-            // the message until its cache evicts it.
+            // the message until its cache evicts it. Nothing goes on: the
+            // check failed rather than ran out of time.
             Err(JobError::Panicked(panic_message)) => {
                 error!(
                     panic_message,
                     "Beacon gossip validation panicked; reporting Ignore(Internal)"
                 );
-                (Outcome::Ignore(IgnoreReason::Internal), None)
-            }
-            // The check still runs, holding its permit; its result is dropped.
-            Err(JobError::DeadlineExceeded) => {
-                warn!(
-                    kind = id.kind,
-                    deadline_secs = STATEFUL_CHECK_DEADLINE.as_secs(),
-                    "Beacon gossip validation overran its deadline; reporting Ignore"
-                );
-                (Outcome::Ignore(IgnoreReason::ValidationTimeout), None)
+                report(self, id, Outcome::Ignore(IgnoreReason::Internal));
             }
             // `JobError` is `#[non_exhaustive]`: a way of
             // ending spawned adds later still yields the one verdict.
@@ -582,15 +724,8 @@ impl Handler<GossipVerdict> for P2PServer {
                     kind = id.kind,
                     "Beacon gossip validation ended without a result; reporting Ignore(Internal)"
                 );
-                (Outcome::Ignore(IgnoreReason::Internal), None)
+                report(self, id, Outcome::Ignore(IgnoreReason::Internal));
             }
-        };
-        let received_at = id.received_at;
-        // Only an Accept or a Queue forwards, and both come with the object.
-        if report(self, id, outcome)
-            && let Some(object) = object
-        {
-            object.forward(self, received_at, outcome);
         }
     }
 }
@@ -635,27 +770,35 @@ fn permits_for<'a>(
     server: &'a P2PServer,
     object: &Validated,
 ) -> &'a std::sync::Arc<tokio::sync::Semaphore> {
+    match pool_of(object) {
+        "gossip" => &server.gossip_validation_permits,
+        "attestation" => &server.attestation_validation_permits,
+        "builder" => &server.builder_validation_permits,
+        _ => &server.sync_validation_permits,
+    }
+}
+
+/// The label (see [`metrics::VALIDATION_POOLS`]) of the permit pool
+/// [`permits_for`] draws `object`'s permit from. The one `match` on the
+/// object kind, so the pool metrics and the pool actually used cannot differ.
+fn pool_of(object: &Validated) -> &'static str {
     match object {
-        Validated::Block { .. } | Validated::Column(_) | Validated::Envelope(_) => {
-            &server.gossip_validation_permits
-        }
+        Validated::Block { .. } | Validated::Column(_) | Validated::Envelope(_) => "gossip",
         Validated::Aggregate { .. }
         | Validated::Attestation { .. }
         | Validated::PayloadAttestation(_)
-        | Validated::Operation(_) => &server.attestation_validation_permits,
-        Validated::ExecutionPayloadBid { .. } | Validated::ProposerPreferences(_) => {
-            &server.builder_validation_permits
-        }
-        Validated::SyncCommitteeMessage { .. } | Validated::SyncContribution(_) => {
-            &server.sync_validation_permits
-        }
+        | Validated::Operation(_) => "attestation",
+        Validated::ExecutionPayloadBid { .. } | Validated::ProposerPreferences(_) => "builder",
+        Validated::SyncCommitteeMessage { .. } | Validated::SyncContribution(_) => "sync",
     }
 }
 
 /// How long an object's stateful checks may run before it is reported
 /// `Ignore(ValidationTimeout)` anyway. One mainnet slot: a check that has not
 /// finished by then is hung, and gossipsub would otherwise hold its message
-/// until the cache evicts it.
+/// until the cache evicts it. Past it the check's own result is dropped, but
+/// a column still goes on, as on `Ignore(Overloaded)` (see
+/// [`Validated::unjudged_copy`]); a block is dropped, as on that outcome.
 pub(crate) const STATEFUL_CHECK_DEADLINE: Duration = Duration::from_secs(12);
 
 /// Run `object`'s stateful checks off the actor, as a job owned by the p2p
@@ -671,14 +814,17 @@ pub(crate) const STATEFUL_CHECK_DEADLINE: Duration = Duration::from_secs(12);
 ///
 /// With every permit taken, the object is reported `Ignore(Overloaded)`
 /// instead of queued: queueing it would only make its verdict later than
-/// gossipsub's cache can wait for, so it never propagates unvalidated. A block
-/// still goes on towards the chain actor regardless: its import runs the
-/// state transition, which judges it again. A column goes through
-/// [`column_checks`] instead (see [`Validated::forward`]); dropping either
-/// here would leave the actor to learn of it only through a child's by-root
-/// fetch or range sync, both far slower than gossip. An aggregate or a subnet
-/// attestation is not forwarded on this outcome at all: see
-/// [`Validated::forward`]'s own documentation for why.
+/// gossipsub's cache can wait for, so it never propagates unvalidated. A
+/// column still goes on, through [`column_checks`] (see
+/// [`Validated::forward`]); dropping it here would leave the actor to learn of
+/// it only through a by-root fetch, far slower than gossip. A block is
+/// dropped: its signature went unchecked, and [`Validated::forward`] keeps
+/// every such block off the chain actor. None was measured overloaded on the
+/// mainnet followers over the 24 hours before this changed. An aggregate or a
+/// subnet attestation is not forwarded on this outcome either: see
+/// [`Validated::forward`]'s own documentation for why. A check that overruns
+/// [`STATEFUL_CHECK_DEADLINE`] is treated the same way, with
+/// `Ignore(ValidationTimeout)`.
 ///
 /// The check runs as a blocking job (`pipe_blocking`, on Tokio's blocking
 /// pool). The p2p actor's native-job budget is
@@ -690,7 +836,9 @@ pub(crate) fn spawn_stateful_checks(
     id: GossipId,
     object: Validated,
 ) {
+    let pool = pool_of(&object);
     let Ok(permit) = permits_for(server, &object).clone().try_acquire_owned() else {
+        metrics::inc_validation_permit_exhausted(pool);
         report_overloaded(server, id, object);
         return;
     };
@@ -707,8 +855,13 @@ pub(crate) fn spawn_stateful_checks(
         }
     };
     let store = server.store.clone();
-    pipe_checks(job, id, move || {
+    let in_use = metrics::PoolInUse::new(pool);
+    let task = metrics::BlockingTask::new(id.kind);
+    let unjudged = object.unjudged_copy();
+    pipe_checks(job, id, unjudged, move || {
         let _permit = permit;
+        let _in_use = in_use;
+        let _run = task.start();
         let mut object = object;
         let outcome = object.stateful_checks(&store);
         (outcome, object)
@@ -732,15 +885,27 @@ fn checks_options(deadline: Duration) -> JobOptions {
 
 /// Run `checks` as the reserved blocking `job` (reserved with
 /// [`checks_options`]) and deliver its one [`GossipVerdict`] (also on a
-/// panic, as `JobError::Panicked`).
+/// panic, as `JobError::Panicked`). `unjudged` is what goes on if the job
+/// overruns its deadline ([`Validated::unjudged_copy`]); it is dropped
+/// otherwise.
 fn pipe_checks(
     job: BlockingJobPermit<P2PServer>,
     id: GossipId,
+    unjudged: Option<Validated>,
     checks: impl FnOnce() -> (Outcome, Validated) + Send + 'static,
 ) {
     job.pipe_blocking(
         move |_job| checks(),
-        move |checked| GossipVerdict { id, checked },
+        move |checked| {
+            // Only a missed deadline leaves no object to send on: drop the
+            // copy here otherwise, rather than carry it through the mailbox.
+            let unjudged = unjudged.filter(|_| matches!(checked, Err(JobError::DeadlineExceeded)));
+            GossipVerdict {
+                id,
+                checked,
+                unjudged,
+            }
+        },
     );
 }
 
@@ -750,7 +915,7 @@ mod tests {
 
     use ethlambda_network_api::ToP2PToBlockChainRef as _;
     use ethlambda_network_api::p2p_to_block_chain::{
-        NewBlock, NewExecutionPayloadEnvelope, NewPayloadAttestationMessage,
+        NewBlock, NewExecutionPayloadEnvelope, NewPayloadAttestationMessage, NewProposerPreferences,
     };
     use ethlambda_state_transition::beacon::gossip::{QueueReason, RejectReason};
     use ethlambda_types::beacon::config::Config;
@@ -987,8 +1152,9 @@ mod tests {
     /// `Ignore`/`Reject` too, since `forward`'s guard is the same `if let ...
     /// if outcome == Outcome::Accept` for all three) must never reach the
     /// chain actor.
-    /// `block_gossip` names blocks that passed validation, so a block
-    /// forwarded on any other verdict still imports but is not announced.
+    /// `block_gossip` names blocks that passed validation. A queued block is
+    /// still forwarded, to import once it can, but is not announced; one the
+    /// validation pool never judged (`Overloaded`) is not forwarded at all.
     #[tokio::test]
     async fn only_an_accepted_gossip_block_is_announced() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
@@ -1018,11 +1184,7 @@ mod tests {
             .collect();
         assert_eq!(
             announcements,
-            [
-                BlockAnnouncement::Announce,
-                BlockAnnouncement::Silent,
-                BlockAnnouncement::Silent
-            ]
+            [BlockAnnouncement::Announce, BlockAnnouncement::Silent]
         );
         chain.assert_no_unexpected();
     }
@@ -1043,6 +1205,32 @@ mod tests {
         );
 
         assert_nothing_sent(&chain).await;
+    }
+
+    /// A block reaches the chain actor only on the outcomes that mean its
+    /// signature verified: a block the validation pool had no permit for was
+    /// never judged at all, so it is dropped rather than handed on.
+    #[tokio::test]
+    async fn only_an_accepted_or_queued_block_is_forwarded() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let cases = [
+            (Outcome::Accept, true),
+            (Outcome::Queue(QueueReason::ParentNotReady), true),
+            (Outcome::Ignore(IgnoreReason::Overloaded), false),
+            (Outcome::Ignore(IgnoreReason::SignatureUnverified), false),
+            (Outcome::Reject(RejectReason::BadSignature), false),
+        ];
+        for (outcome, expected) in cases {
+            let chain = recording_chain(&mut server);
+            let object = Validated::Block {
+                block: Box::new(fulu_block(5, 1)),
+                block_root: Root::repeat_byte(5),
+            };
+            object.forward(&server, Instant::now(), outcome);
+            chain.settle().await;
+            let forwarded = !chain.take_all::<NewBlock>().is_empty();
+            assert_eq!(forwarded, expected, "{outcome:?}");
+        }
     }
 
     /// An accepted electra aggregate is what block production packs other
@@ -1194,6 +1382,59 @@ mod tests {
         object.forward(&server, Instant::now(), Outcome::Accept);
 
         assert_nothing_sent(&chain).await;
+    }
+
+    /// A sink that keeps what p2p reported, with a switchable audience.
+    #[derive(Default)]
+    struct RecordingSink {
+        subscribed: bool,
+        events: std::sync::Mutex<Vec<GossipEvent>>,
+    }
+
+    impl ethlambda_network_api::GossipEventSink for RecordingSink {
+        fn has_subscribers(&self) -> bool {
+            self.subscribed
+        }
+
+        fn emit(&self, event: GossipEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    /// A subnet attestation reaches the event sink on `Accept` alone, and only
+    /// when someone listens.
+    #[tokio::test]
+    async fn an_accepted_subnet_attestation_reaches_the_event_sink_only_when_listened_to() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let forward = |server: &P2PServer, outcome| {
+            Validated::Attestation {
+                attestation: Box::new(electra_attestation(5, 1)),
+                subnet_id: 0,
+            }
+            .forward(server, Instant::now(), outcome)
+        };
+
+        // No subscriber: the `has_subscribers` guard keeps even an accepted
+        // attestation from being cloned and sent.
+        let silent = Arc::new(RecordingSink::default());
+        server.gossip_events = Some(silent.clone());
+        forward(&server, Outcome::Accept);
+        assert!(silent.events.lock().unwrap().is_empty());
+
+        let sink = Arc::new(RecordingSink {
+            subscribed: true,
+            ..Default::default()
+        });
+        server.gossip_events = Some(sink.clone());
+        forward(&server, Outcome::Ignore(IgnoreReason::Overloaded));
+        forward(&server, Outcome::Reject(RejectReason::BadSignature));
+        assert!(sink.events.lock().unwrap().is_empty());
+        forward(&server, Outcome::Accept);
+        let events = sink.events.lock().unwrap();
+        let [GossipEvent::SingleAttestation(attestation)] = events.as_slice() else {
+            panic!("expected exactly one single attestation event, got {events:?}");
+        };
+        assert_eq!(**attestation, electra_attestation(5, 1));
     }
 
     pub(crate) fn payload_attestation(slot: u64, validator: u64) -> PayloadAttestationMessage {
@@ -1456,12 +1697,13 @@ mod tests {
         assert!(server.builder_market.preferences(40, Root::ZERO).is_some());
     }
 
-    /// Neither builder market type has a consumer on the chain actor, on any
-    /// outcome.
+    /// A bid never reaches the chain actor, on any outcome. Preferences reach
+    /// it on `Accept` alone, and only as their proposal slot: the market holds
+    /// them, and the actor's `payload_attributes` event reads them there.
     #[tokio::test]
-    async fn bids_and_preferences_never_reach_the_chain_actor() {
+    async fn only_accepted_preferences_reach_the_chain_actor_and_only_as_a_slot() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
-        let chain = silent_chain(&mut server);
+        let chain = recording_chain(&mut server);
 
         for outcome in [
             Outcome::Accept,
@@ -1469,14 +1711,32 @@ mod tests {
             Outcome::Ignore(IgnoreReason::Overloaded),
         ] {
             bid_object(&server, bid(5, 3, 10)).forward(&server, Instant::now(), outcome);
+        }
+        assert_nothing_sent(&chain).await;
+
+        for outcome in [
+            Outcome::Queue(QueueReason::BlockUnknown),
+            Outcome::Ignore(IgnoreReason::Overloaded),
+            Outcome::Reject(RejectReason::BadSignature),
+        ] {
             Validated::ProposerPreferences(Box::new(preferences(40, 5))).forward(
                 &server,
                 Instant::now(),
                 outcome,
             );
         }
-
         assert_nothing_sent(&chain).await;
+
+        Validated::ProposerPreferences(Box::new(preferences(40, 5))).forward(
+            &server,
+            Instant::now(),
+            Outcome::Accept,
+        );
+        chain.settle().await;
+        assert_eq!(chain.received().len(), 1);
+        let sent: Vec<NewProposerPreferences> = chain.take_all();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].proposal_slot, 40);
     }
 
     /// Bids and preferences draw from a pool of their own, so a burst of them
@@ -1823,26 +2083,27 @@ mod tests {
         }
     }
 
-    /// Start `checks` on a running p2p actor under `kind`, with `deadline`.
+    /// Start `checks` on a running p2p actor under `kind`, with `deadline`
+    /// and `unjudged` as what goes on if it is missed. The actor's chain
+    /// actor is a recording mock, returned with it.
     async fn run_checks(
         kind: &'static str,
         deadline: Duration,
+        unjudged: Option<Validated>,
         checks: impl FnOnce() -> (Outcome, Validated) + Send + 'static,
-    ) -> spawned_concurrency::tasks::ActorRef<P2PServer> {
+    ) -> (spawned_concurrency::tasks::ActorRef<P2PServer>, MockRef) {
         use spawned_concurrency::tasks::ActorStart as _;
-        let server = unconnected_beacon_server(Config::mainnet(), 0)
-            .await
-            .start()
-            .await
-            .expect("the p2p actor starts");
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let chain = recording_chain(&mut server);
+        let server = server.start().await.expect("the p2p actor starts");
         in_actor(&server, move |_, ctx| {
             let job = ctx
                 .reserve_blocking_job(checks_options(deadline))
                 .expect("the p2p actor runs");
-            pipe_checks(job, test_id(kind), checks)
+            pipe_checks(job, test_id(kind), unjudged, checks)
         })
         .await;
-        server
+        (server, chain)
     }
 
     /// Wait (up to 5 s) until `kind` has at least `n` verdicts.
@@ -1857,7 +2118,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_panicking_check_still_yields_exactly_one_verdict() {
         const KIND: &str = "test_panicking_check";
-        let server = run_checks(KIND, Duration::from_secs(5), || panic!("a DB read failed")).await;
+        let (server, _chain) = run_checks(KIND, Duration::from_secs(5), None, || {
+            panic!("a DB read failed")
+        })
+        .await;
         verdicts_reach(KIND, 1).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
@@ -1870,7 +2134,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hung_check_is_reported_at_its_deadline_and_its_late_result_dropped() {
         const KIND: &str = "test_hung_check";
-        let server = run_checks(KIND, Duration::from_millis(50), || {
+        let (server, chain) = run_checks(KIND, Duration::from_millis(50), None, || {
             std::thread::sleep(Duration::from_millis(500));
             (Outcome::Accept, sync_message_object(5, 11, 1, vec![(1, 0)]))
         })
@@ -1883,13 +2147,64 @@ mod tests {
         // The check returns Accept long after: no second verdict.
         tokio::time::sleep(Duration::from_millis(800)).await;
         assert_eq!(metrics::beacon_gossip_verdicts(KIND, "", "").0, 1);
+        assert_nothing_sent(&chain).await;
         server.child_handle().stop();
+    }
+
+    /// A block whose check overruns its deadline never reaches the chain
+    /// actor, as an overloaded one does not: its signature may be
+    /// unchecked. The check's late `Accept` sends nothing either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hung_block_check_forwards_nothing() {
+        const KIND: &str = "test_hung_block_check";
+        let block = || Validated::Block {
+            block: Box::new(fulu_block(5, 1)),
+            block_root: Root::repeat_byte(1),
+        };
+        let unjudged = block().unjudged_copy();
+        assert!(unjudged.is_none());
+        let (server, chain) = run_checks(KIND, Duration::from_millis(50), unjudged, move || {
+            std::thread::sleep(Duration::from_millis(500));
+            (Outcome::Accept, block())
+        })
+        .await;
+        verdicts_reach(KIND, 1).await;
+        assert_eq!(
+            metrics::beacon_gossip_verdicts(KIND, "ignore", "validation_timeout"),
+            (1, 1)
+        );
+        // Past the check's late return: still one verdict, and no block.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(metrics::beacon_gossip_verdicts(KIND, "", "").0, 1);
+        assert_nothing_sent(&chain).await;
+        server.child_handle().stop();
+    }
+
+    /// Only a column has a copy to send on without a verdict.
+    #[test]
+    fn only_columns_have_an_unjudged_copy() {
+        let block = Validated::Block {
+            block: Box::new(fulu_block(5, 1)),
+            block_root: Root::repeat_byte(1),
+        };
+        assert!(block.unjudged_copy().is_none());
+        let aggregate = Validated::Aggregate {
+            aggregate: Box::new(phase0_aggregate(5, 1)),
+            attesting_indices: Vec::new(),
+        };
+        assert!(aggregate.unjudged_copy().is_none());
+        let sync_message = sync_message_object(5, 11, 1, vec![(1, 0)]);
+        assert!(sync_message.unjudged_copy().is_none());
+        let column = Validated::Column(Box::new(DataColumnSidecar::Fulu(valid_shaped_sidecar(
+            5, 0,
+        ))));
+        assert!(matches!(column.unjudged_copy(), Some(Validated::Column(_))));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn no_verdict_reaches_an_actor_that_stopped_during_the_check() {
         const KIND: &str = "test_check_during_stop";
-        let server = run_checks(KIND, Duration::from_secs(5), || {
+        let (server, _chain) = run_checks(KIND, Duration::from_secs(5), None, || {
             std::thread::sleep(Duration::from_millis(300));
             (Outcome::Accept, sync_message_object(5, 11, 1, vec![(1, 0)]))
         })

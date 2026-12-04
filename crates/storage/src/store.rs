@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -12,6 +13,9 @@ use crate::committee_cache::CommitteeCache;
 use crate::error::Error;
 use crate::liveness::ObservedLiveness;
 use crate::pools::{AttestationPool, OperationPool};
+use crate::proto_array::{ProtoArray, ProtoArrayError, RebuildReason, WeightRules};
+use crate::pubkey_index_cache::PubkeyIndexCache;
+use crate::target_balance_cache::TargetBalanceCache;
 
 use ethlambda_crypto::signature::ValidatorSignature;
 use ethlambda_types::{
@@ -29,10 +33,10 @@ use ethlambda_types::{
         },
         fork::ForkName,
         fork_choice::{
-            BlockPayloadLink, JustifiedBalances, LatestMessage, PayloadStatus, PayloadStatusEnum,
-            PayloadStatusV1, PowBlock,
+            BlockPayloadLink, FastConfirmationVariables, ForkChoiceNode, JustifiedBalances,
+            LatestMessage, PayloadStatus, PayloadStatusEnum, PayloadStatusV1, PowBlock,
         },
-        preset::{PTC_SIZE, Preset, SLOTS_PER_EPOCH},
+        preset::{Preset, ptc_size, slots_per_epoch},
         primitives::ExecutionBlockHash,
     },
     block::{
@@ -47,8 +51,8 @@ use libssz::{SszDecode, SszEncode};
 use crate::metrics::StateCacheMethod;
 use crate::state_codec::encode_state_value;
 use crate::state_writer::{
-    CacheKey, PendingStates, STATE_WRITE_QUEUE_CAPACITY, StateCache, StateWriteRequest,
-    StateWriterHandle, cache_get, read_state,
+    CacheKey, PendingStates, STATE_WRITE_QUEUE_CAPACITY, StateCache, StateRebuilds,
+    StateWriteRequest, StateWriterHandle, cache_get, read_state,
 };
 use thiserror::Error;
 use tracing::{info, warn};
@@ -137,18 +141,18 @@ const KEY_DB_VERSION: &[u8] = b"db_version";
 /// [`Chain::selector`] byte, not SSZ: it predates being able to decode
 /// anything else in the directory.
 const KEY_CHAIN: &[u8] = b"chain";
-/// Key for which SSZ preset the build that wrote this directory used. Its
-/// value is a single [`Preset::selector`] byte, raw for the same reason
-/// [`KEY_CHAIN`] is, and more sharply: the preset is what *decides* the shape
-/// of the containers in `States`, so it has to be readable before anything in
-/// the directory is decoded, including by a build that would decode them into
-/// the wrong shape.
+/// Key for which SSZ preset the process that wrote this directory ran
+/// ([`Preset::active`]). Its value is a single [`Preset::selector`] byte, raw
+/// for the same reason [`KEY_CHAIN`] is, and more sharply: the preset is what
+/// *decides* the shape of the containers in `States`, so it has to be readable
+/// before anything in the directory is decoded, including by a process that
+/// would decode them into the wrong shape.
 ///
 /// Written beside [`KEY_CONFIG`] by both bootstrap paths and checked by
-/// [`Store::from_db_state`]. Unlike [`KEY_DB_VERSION`], a mismatch here is not
-/// something this build could fix by migrating: the other preset's states are
-/// a different protocol's states (see this crate's `preset` module), so the
-/// only answer is to refuse.
+/// [`Store::from_db_state`] against the preset the network selected. Unlike
+/// [`KEY_DB_VERSION`], a mismatch here is not something this build could fix
+/// by migrating: the other preset's states are a different protocol's states
+/// (see `ethlambda_types::beacon::preset`), so the only answer is to refuse.
 const KEY_PRESET: &[u8] = b"preset";
 /// Key for the beacon store's unrealized justified checkpoint.
 ///
@@ -169,6 +173,16 @@ const KEY_BEACON_UNREALIZED_FINALIZED: &[u8] = b"beacon_unrealized_finalized";
 /// [`KEY_LATEST_FINALIZED`] is seeded to the anchor too, but moves with the
 /// chain, so after the first finalization nothing else on disk can answer this.
 const KEY_ANCHOR_SLOT: &[u8] = b"anchor_slot";
+/// The root the Fast Confirmation Rule last reported as confirmed, the one
+/// piece of its state worth keeping across a restart. Its value has type
+/// [`H256`] and it's SSZ-encoded; absent means no run has confirmed anything
+/// yet.
+///
+/// Read once per process, by [`Store::fast_confirmation_restart_root`], for the
+/// specification's `get_restart_resilient_confirmed_root`; rewritten whenever
+/// a run reports a different root. Adding it did not bump [`DB_VERSION`]: an
+/// older directory simply has no row.
+const KEY_BEACON_FAST_CONFIRMED_ROOT: &[u8] = b"beacon_fast_confirmed_root";
 /// The exclusive upper bound of every slot [`Store::prune_finalized_states`]
 /// has already deleted from `States` and `StateDiffs`, which is also the start
 /// of the next range it will delete. Its value has type [`u64`] and it's
@@ -252,6 +266,15 @@ impl Chain {
 /// (e.g. a block's `parent_state` right after import). A miss falls back to a
 /// snapshot read or a diff-chain reconstruction.
 const STATE_CACHE_CAPACITY: usize = 32;
+
+/// The marker for an unset slot: [`Store::network_head`] with no peer
+/// reporting, and [`Store::judged_head_slot`] before the chain actor's first
+/// judgment. No slot reaches it.
+///
+/// No report can be this slot: P2P drops a head more than a slot past the
+/// wall clock. `Relaxed` is enough on both sides, since the value is the
+/// whole message: nothing else is published with it.
+const UNSET_SLOT: u64 = u64::MAX;
 
 /// Keep block proofs for at least this many slots below the tip, even once
 /// finalized. Proofs older than this window are pruned only when the window
@@ -680,6 +703,43 @@ impl GossipSignatureBuffer {
 /// per index up to the highest seen.
 const MAX_PLAUSIBLE_VALIDATOR_INDEX: u64 = 1 << 26;
 
+/// Spare entries [`Store::set_latest_message`] reserves past the index that
+/// outgrew the dense vote table, so a registry growing by a few validators an
+/// epoch reallocates the table rarely rather than on every new index. The
+/// table never shrinks, which is fine because the registry does not either.
+const LATEST_MESSAGES_HEADROOM: usize = 1 << 12;
+
+/// The dense vote table's slot for validator `index`.
+///
+/// The assertion is the tripwire for an index that did not come from a
+/// validated attestation; see [`Store::set_latest_message`].
+fn latest_message_slot(index: u64) -> usize {
+    debug_assert!(
+        index < MAX_PLAUSIBLE_VALIDATOR_INDEX,
+        "validator index {index} would grow the dense vote table far past any registry"
+    );
+    usize::try_from(index).expect("validator index fits in usize")
+}
+
+/// Grows the vote table's capacity to hold `slot`, plus
+/// [`LATEST_MESSAGES_HEADROOM`] spare entries; does nothing when it already
+/// holds `slot`.
+///
+/// Exact growth plus headroom rather than `resize`'s amortized doubling:
+/// successive attestations reference validators in no particular order, so the
+/// table is first sized by one high index and then doubled by a slightly higher one,
+/// leaving about half of a registry-sized table unused for the life of the
+/// process.
+fn reserve_latest_message_slot(messages: &mut Vec<Option<LatestMessage>>, slot: usize) {
+    if messages.capacity() <= slot {
+        let target = slot
+            .checked_add(1 + LATEST_MESSAGES_HEADROOM)
+            .expect("validator index plus headroom fits in usize");
+        // `len <= capacity <= slot < target`, so this cannot underflow.
+        messages.reserve_exact(target - messages.len());
+    }
+}
+
 /// How many epoch-boundary [`JustifiedBalances`] snapshots the store keeps.
 const JUSTIFIED_BALANCES_CAPACITY: usize = 8;
 
@@ -739,6 +799,19 @@ impl JustifiedBalancesCache {
         }
         self.entries.push((sequence, balances));
     }
+}
+
+/// Where [`BeaconScratch::fast_confirmation_restart_root`] stands.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartRoot {
+    /// Not asked for yet: the previous process's persisted root, if any, is
+    /// still to be read.
+    #[default]
+    Unread,
+    /// A root the rule may restore.
+    Held(H256),
+    /// Nothing to restore: none was persisted, or the held one was dropped.
+    Gone,
 }
 
 /// Beacon fork-choice state that is per-slot or per-epoch scratch rather than
@@ -809,11 +882,34 @@ pub(crate) struct BeaconScratch {
     /// snapshot balances in index order, not hash order. `None` is a validator
     /// that has not voted (or an index below the highest one seen).
     pub(crate) latest_messages: Vec<Option<LatestMessage>>,
+    /// The head walk's weights, kept current as `latest_messages` and
+    /// `equivocating_indices` change (see [`crate::proto_array`]). Beside them
+    /// under the one lock, so a vote and its weight change are one step.
+    /// Scratch like its inputs: a restart starts it stale, and the first head
+    /// computation rebuilds it from the latest messages it has by then.
+    pub(crate) proto_array: ProtoArray,
     /// Epoch-boundary balances, flattened for the vote loop
     /// and keyed by their own checkpoint. A derived cache: a miss is rebuilt
     /// from `checkpoint_states`, so nothing needs to persist it.
     pub(crate) justified_balances: JustifiedBalancesCache,
     pub(crate) pow_blocks: HashMap<H256, PowBlock>,
+    /// The Fast Confirmation Rule's variables and the slot of the run that
+    /// wrote them. `None` until the first run of this process, and again after
+    /// [`Store::reset_fast_confirmation`]; the next run then starts from
+    /// `get_fast_confirmation_store`'s conservative values. Not persisted: the
+    /// variables are rebuilt within an epoch, as the specification intends for
+    /// a restarted node.
+    pub(crate) fast_confirmation: Option<(u64, FastConfirmationVariables)>,
+    /// The root the last run reported as confirmed (see
+    /// `fast_confirmation::run_fast_confirmation`), which `forkchoiceUpdated`'s
+    /// safe block reads and [`KEY_BEACON_FAST_CONFIRMED_ROOT`] persists. Not
+    /// always the variables' `confirmed_root`: while a restored root wins, it
+    /// is that one. Kept as `(slot, root)`, so the safe block's on-chain check
+    /// reads the slot without decoding the block.
+    pub(crate) fast_confirmed_root: Option<(u64, H256)>,
+    /// The root the previous process reported last, which
+    /// `get_restart_resilient_confirmed_root` may restore.
+    pub(crate) fast_confirmation_restart_root: RestartRoot,
     /// In-memory half of `Table::BeaconUnrealizedJustifications`; see this
     /// struct's own documentation for why this map, unlike its neighbours,
     /// has a persisted backing table.
@@ -1076,6 +1172,16 @@ pub(crate) fn block_slot(backend: &dyn StorageBackend, chain: Chain, root: &H256
 /// second read view while holding the first can deadlock against a writer
 /// queued between the two on a backend whose read lock is not reentrant.
 pub(crate) fn block_slot_in(view: &dyn StorageReadView, chain: Chain, root: &H256) -> Option<u64> {
+    try_block_slot_in(view, chain, root).expect("read")
+}
+
+/// [`block_slot_in`], returning a failed read rather than panicking on it,
+/// for the state rebuild in `read_state`, whose callers handle a storage error.
+pub(crate) fn try_block_slot_in(
+    view: &dyn StorageReadView,
+    chain: Chain,
+    root: &H256,
+) -> Result<Option<u64>, crate::api::Error> {
     match chain {
         Chain::Beacon => {
             view.read_with(Table::BlockHeaders, &root.to_ssz(), peek_beacon_block_slot)
@@ -1086,7 +1192,6 @@ pub(crate) fn block_slot_in(view: &dyn StorageReadView, chain: Chain, root: &H25
                 .slot
         }),
     }
-    .expect("read")
 }
 
 /// Fork choice store backed by a pluggable storage backend.
@@ -1170,6 +1275,10 @@ pub struct Store {
     /// States handed to the writer but not yet committed; see
     /// [`PendingStates`].
     pending_states: Arc<PendingStates>,
+    /// Block-state rebuilds under way, shared with the writer thread, so
+    /// concurrent misses on one root read it from storage once; see
+    /// [`StateRebuilds`].
+    state_rebuilds: Arc<StateRebuilds>,
     /// Committee shufflings shared across everything that asks a beacon state
     /// which validators attest at a slot: the state transition as it
     /// processes a block's attestations, fork choice as it replays those same
@@ -1196,6 +1305,15 @@ pub struct Store {
     /// node's own API), which is why it lives on the `Store` all three share.
     /// See [`ObservedLiveness`]. Always empty on lean.
     observed_liveness: Arc<ObservedLiveness>,
+    /// The highest head slot this node's peers report in `Status` that it has
+    /// not already imported, as P2P last published it, or [`UNSET_SLOT`]
+    /// while no connected peer reports one. Written by P2P, read by the chain
+    /// actor's sync tracker; see [`Store::network_head`].
+    network_head: Arc<AtomicU64>,
+    /// The head slot as the chain actor last judged the sync gate at, or
+    /// [`UNSET_SLOT`] before its first judgment. Written by the chain
+    /// actor, read by P2P; see [`Store::judged_head_slot`].
+    judged_head_slot: Arc<AtomicU64>,
     /// The total active balance per epoch, shared the way
     /// [`Self::committee_cache`] is: by the chain actor's state transition
     /// and anything else holding a `Store` clone. See
@@ -1203,6 +1321,15 @@ pub struct Store {
     /// `beacon::helpers::accessors::ActiveBalanceCacheExt` for the
     /// state-aware half. Always empty on lean.
     active_balance_cache: Arc<ActiveBalanceCache>,
+    /// Each imported block's unslashed target balances, so the pulled-up tip
+    /// extends its parent's instead of rescanning the registry. See
+    /// [`TargetBalanceCache`]. Always empty on lean.
+    target_balance_cache: Arc<TargetBalanceCache>,
+    /// Pubkey to validator index, shared like [`Self::active_balance_cache`].
+    /// See [`PubkeyIndexCache`], and `ethlambda-state-transition`'s
+    /// `beacon::helpers::accessors::PubkeyIndexCacheExt` for the state-aware
+    /// half. Always empty on lean.
+    pubkey_index_cache: Arc<PubkeyIndexCache>,
     /// Beacon fork-choice scratch. Empty and untouched on a lean chain.
     pub(crate) beacon: Arc<Mutex<BeaconScratch>>,
     /// The background writer, joined when the last clone of this `Store`
@@ -1327,19 +1454,19 @@ impl Store {
             }
 
             // Before the config decode below and well before any state read:
-            // the preset fixes every SSZ container bound in the directory, so
-            // a build holding the other one would not be reading the same
-            // shapes back. The version check above cannot stand in for this,
+            // the preset fixes every preset-sized container bound in the
+            // directory, so a process running the other one would not be
+            // reading the same shapes back. The version check above cannot stand in for this,
             // since both presets write the same *layout* at the same version.
             let found_preset = view
                 .read_with(Table::Metadata, KEY_PRESET, |bytes| bytes.first().copied())
                 .expect("read preset")
                 .flatten()
                 .and_then(Preset::from_selector);
-            if found_preset != Some(Preset::ACTIVE) {
+            if found_preset != Some(Preset::active()) {
                 return Err(Error::PresetMismatch {
                     found: found_preset.map(Preset::name),
-                    expected: Preset::ACTIVE.name(),
+                    expected: Preset::active().name(),
                 });
             }
 
@@ -1660,7 +1787,7 @@ impl Store {
             let metadata_entries = vec![
                 (KEY_DB_VERSION.to_vec(), DB_VERSION.to_ssz()),
                 (KEY_CHAIN.to_vec(), vec![Chain::Lean.selector()]),
-                (KEY_PRESET.to_vec(), vec![Preset::ACTIVE.selector()]),
+                (KEY_PRESET.to_vec(), vec![Preset::active().selector()]),
                 // Genesis, not zero: `KEY_TIME` is an absolute UNIX
                 // millisecond, so the value that means "the clock has not
                 // advanced past genesis" is genesis itself.
@@ -1774,7 +1901,7 @@ impl Store {
         let metadata_entries = vec![
             (KEY_DB_VERSION.to_vec(), DB_VERSION.to_ssz()),
             (KEY_CHAIN.to_vec(), vec![Chain::Beacon.selector()]),
-            (KEY_PRESET.to_vec(), vec![Preset::ACTIVE.selector()]),
+            (KEY_PRESET.to_vec(), vec![Preset::active().selector()]),
             // Genesis rather than zero, for the reason `init_store` gives.
             // `get_forkchoice_store` overwrites this immediately with the
             // anchor's own time; the seed matters only for the window before
@@ -1823,11 +1950,13 @@ impl Store {
     ) -> Self {
         let state_cache = new_state_cache();
         let pending_states = Arc::new(PendingStates::default());
+        let state_rebuilds = Arc::new(StateRebuilds::default());
         let state_writer = Arc::new(StateWriterHandle::spawn(
             backend.clone(),
             chain,
             state_cache.clone(),
             pending_states.clone(),
+            state_rebuilds.clone(),
         ));
         Self {
             backend,
@@ -1844,9 +1973,14 @@ impl Store {
             operation_pool: Default::default(),
             state_cache,
             pending_states,
+            state_rebuilds,
             committee_cache: Arc::new(CommitteeCache::default()),
             observed_liveness: Arc::new(ObservedLiveness::default()),
+            network_head: Arc::new(AtomicU64::new(UNSET_SLOT)),
+            judged_head_slot: Arc::new(AtomicU64::new(UNSET_SLOT)),
             active_balance_cache: Arc::new(ActiveBalanceCache::default()),
+            target_balance_cache: Arc::new(TargetBalanceCache::default()),
+            pubkey_index_cache: Arc::new(PubkeyIndexCache::default()),
             beacon: Default::default(),
             state_writer,
             state_handoff: Default::default(),
@@ -2178,6 +2312,10 @@ impl Store {
                     }
                 }
                 Chain::Beacon => {
+                    // An entry below the finalized epoch is never read again:
+                    // a block consults its parent's only within one epoch.
+                    self.target_balance_cache
+                        .prune_below(finalized.slot / slots_per_epoch());
                     // `finalized.slot` is the finalized *epoch's* start slot
                     // (`Store::beacon_checkpoint_as_stored`), which can name a
                     // slot nobody ever built a block for. Pruning to it
@@ -2408,6 +2546,12 @@ impl Store {
             .delete_batch(Table::LiveChain, keys_to_delete)
             .expect("delete non-finalized chain entries");
         batch.commit().expect("commit");
+        // The cached fork-choice weights drop the same blocks by rebuilding.
+        self.beacon
+            .lock()
+            .unwrap()
+            .proto_array
+            .mark_stale(RebuildReason::Prune);
         Ok(count)
     }
 
@@ -2434,10 +2578,11 @@ impl Store {
     /// the blocks either side of them at the same slots must survive.
     ///
     /// Dropping the row is the whole of "remove this block from fork choice":
-    /// [`block_index`](Self::block_index) is the only source
+    /// [`block_index`](Self::block_index) is the only block source
     /// `filter_block_tree`, `compute_node_weights` and `walk_head` read, so a
     /// root with no row contributes no weight to any ancestor and can never be
-    /// walked to.
+    /// walked to. The cached fork-choice weights are marked stale here, so the
+    /// next head computation rebuilds them from the index without the rows.
     ///
     /// The block and its state stay in their own tables. Nothing reads them
     /// once the index row is gone, and keeping them means an operator can still
@@ -2455,6 +2600,14 @@ impl Store {
             .delete_batch(Table::LiveChain, keys)
             .expect("delete live chain entries");
         batch.commit().expect("commit");
+        // A removed block's votes must stop counting for its ancestors. The
+        // cached fork-choice weights drop them by rebuilding, which also
+        // forgets the node indices the removal invalidates.
+        self.beacon
+            .lock()
+            .unwrap()
+            .proto_array
+            .mark_stale(RebuildReason::Removal);
     }
 
     /// Prune gossip signatures for slots <= finalized_slot.
@@ -2633,7 +2786,7 @@ impl Store {
     fn snapshot_interval_at(&self, slot: u64) -> u64 {
         let fork = match self.chain {
             Chain::Lean => ForkName::Lean,
-            Chain::Beacon => self.config.fork_at_epoch(slot / SLOTS_PER_EPOCH),
+            Chain::Beacon => self.config.fork_at_epoch(slot / slots_per_epoch()),
         };
         fork.snapshot_interval()
     }
@@ -2808,7 +2961,7 @@ impl Store {
     /// A stored, slot-denominated [`Checkpoint`] read as a beacon one.
     fn as_beacon_checkpoint(checkpoint: Checkpoint) -> BeaconCheckpoint {
         BeaconCheckpoint {
-            epoch: checkpoint.slot / SLOTS_PER_EPOCH,
+            epoch: checkpoint.slot / slots_per_epoch(),
             root: checkpoint.root,
         }
     }
@@ -2822,7 +2975,7 @@ impl Store {
     pub fn beacon_checkpoint_as_stored(checkpoint: BeaconCheckpoint) -> Checkpoint {
         Checkpoint {
             root: checkpoint.root,
-            slot: checkpoint.epoch * SLOTS_PER_EPOCH,
+            slot: checkpoint.epoch * slots_per_epoch(),
         }
     }
 
@@ -3246,12 +3399,25 @@ impl Store {
     /// [`read_state`](crate::state_writer::read_state), which this calls
     /// directly rather than restating: one copy of the algorithm is one copy
     /// that can go stale.
+    ///
+    /// Safe to call from many threads for the same root at once: a miss
+    /// that finds a rebuild of `root` already under way waits for it and
+    /// returns its state rather than reading the state again. See
+    /// [`StateRebuilds`].
+    ///
+    /// `Ok(None)` when no state is stored for `root`. `Err` when a read from
+    /// the backend fails or a stored row does not decode
+    /// ([`Error::CorruptState`]), wrapped in [`Error::StateRebuild`]. A
+    /// corrupt state is shared with every caller that waited on its rebuild;
+    /// a failed read is returned only by the caller that ran it, and a caller
+    /// that waited on it reads again.
     pub fn get_state(&self, root: &H256) -> Result<Option<Arc<BeaconState>>, Error> {
         read_state(
             self.backend.as_ref(),
             self.chain,
             &self.state_cache,
             &self.pending_states,
+            &self.state_rebuilds,
             root,
         )
     }
@@ -3275,6 +3441,30 @@ impl Store {
         self.state_cache.lock().unwrap().put(key, state);
     }
 
+    /// Loads the head block's post-state into the state cache, unless it is
+    /// there already.
+    ///
+    /// Beacon gossip validation reads states only through
+    /// [`Self::cached_state`], and checks the proposer signature of a block
+    /// whose parent has no post-state yet against the head's, dropping one it
+    /// finds no state for. An import caches its own post-state, but nothing
+    /// else puts the head's there: not after a resume, before the first
+    /// import (fork choice judges a head from an earlier epoch by its
+    /// persisted unrealized justification, not its state), and not once other
+    /// state reads push it out while nothing imports. So the resume path calls
+    /// this, and so does the beacon chain actor's slot tick, where it is
+    /// usually a cache hit.
+    ///
+    /// A head with no state leaves the cache as it was: the resume path has
+    /// already refused a directory like that before it gets here.
+    pub fn cache_head_state(&self) -> Result<(), Error> {
+        let head = self.head()?;
+        if let Some(state) = self.get_state(&head)? {
+            self.cache_state(CacheKey::BlockState(head), state);
+        }
+        Ok(())
+    }
+
     /// The committee-shuffling cache shared by every clone of this `Store`.
     ///
     /// Returns a cloned `Arc` (an atomic increment, like [`Self::config`])
@@ -3294,11 +3484,71 @@ impl Store {
         &self.observed_liveness
     }
 
+    /// The highest head slot this node's peers report that it has not already
+    /// imported, or `None` while no connected peer reports one.
+    ///
+    /// The sync tracker's evidence that the network is ahead of this node. It
+    /// is a peer *claim*, not a verified block: P2P drops a head past the wall
+    /// clock and does not count a head this node already holds, and the
+    /// tracker requires the node's own head to trail the clock, so no claim
+    /// can stop a node that is current, and gives up on a lead its head does
+    /// not advance towards, so no claim can hold a stalled node for long.
+    /// Runtime-only and shared by every clone of this `Store`.
+    pub fn network_head(&self) -> Option<u64> {
+        let slot = self.network_head.load(Ordering::Relaxed);
+        (slot != UNSET_SLOT).then_some(slot)
+    }
+
+    /// Publish the peers' head; see [`Self::network_head`]. P2P is the only
+    /// writer.
+    pub fn set_network_head(&self, slot: Option<u64>) {
+        // A slot at the sentinel would read back as no report: clamp it.
+        let slot = slot.map_or(UNSET_SLOT, |slot| slot.min(UNSET_SLOT - 1));
+        self.network_head.store(slot, Ordering::Relaxed);
+    }
+
+    /// The head slot the chain actor last judged the sync gate at, which P2P
+    /// reads instead of the head itself: on beacon, reading the head decodes
+    /// the whole head block, and the chain actor has just read it anyway.
+    /// `None` before the actor's first judgment, and while a beacon head row
+    /// names a block the store holds no header for yet (see
+    /// [`Store::beacon_head`]). As old as the latest judgment, which follows
+    /// every head change on both chains (a lean tick that moved the head
+    /// judges again after it, and an import cascade judges between its blocks
+    /// once a wall-clock slot, beacon running fork choice for it). Runtime-only
+    /// and shared by every clone of this `Store`.
+    pub fn judged_head_slot(&self) -> Option<u64> {
+        let slot = self.judged_head_slot.load(Ordering::Relaxed);
+        (slot != UNSET_SLOT).then_some(slot)
+    }
+
+    /// Publish the head slot, `None` for no head; see
+    /// [`Self::judged_head_slot`]. The chain actor is the only writer.
+    pub fn set_judged_head_slot(&self, slot: Option<u64>) {
+        // A slot at the sentinel would read back as no head: clamp it.
+        let slot = slot.map_or(UNSET_SLOT, |slot| slot.min(UNSET_SLOT - 1));
+        self.judged_head_slot.store(slot, Ordering::Relaxed);
+    }
+
     /// The total-active-balance cache shared by every clone of this store.
     ///
     /// An owned `Arc` for the same reason as [`Self::committee_cache`].
     pub fn active_balance_cache(&self) -> Arc<ActiveBalanceCache> {
         Arc::clone(&self.active_balance_cache)
+    }
+
+    /// The per-block target-balance cache shared by every clone of this store.
+    ///
+    /// An owned `Arc` for the same reason as [`Self::committee_cache`].
+    pub fn target_balance_cache(&self) -> Arc<TargetBalanceCache> {
+        Arc::clone(&self.target_balance_cache)
+    }
+
+    /// The pubkey-index cache shared by every clone of this store.
+    ///
+    /// An owned `Arc` for the same reason as [`Self::committee_cache`].
+    pub fn pubkey_index_cache(&self) -> Arc<PubkeyIndexCache> {
+        Arc::clone(&self.pubkey_index_cache)
     }
 
     /// Returns whether a state is available for the given block root.
@@ -3886,13 +4136,12 @@ impl Store {
             .contains(&index)
     }
 
-    /// Marks `index` as equivocating.
+    /// Marks `index` as equivocating, and takes its vote out of the cached
+    /// fork-choice weights: an equivocator's vote counts for neither side.
     pub fn insert_equivocating_index(&mut self, index: u64) {
-        self.beacon
-            .lock()
-            .unwrap()
-            .equivocating_indices
-            .insert(index);
+        let mut beacon = self.beacon.lock().unwrap();
+        beacon.equivocating_indices.insert(index);
+        beacon.proto_array.remove_vote(index);
     }
 
     /// Gloas: whether `root`'s execution payload envelope has been locally
@@ -4190,10 +4439,10 @@ impl Store {
         for root in gloas_roots {
             scratch
                 .payload_timeliness_vote
-                .insert(root, vec![None; PTC_SIZE]);
+                .insert(root, vec![None; ptc_size()]);
             scratch
                 .payload_data_availability_vote
-                .insert(root, vec![None; PTC_SIZE]);
+                .insert(root, vec![None; ptc_size()]);
         }
     }
 
@@ -4268,17 +4517,202 @@ impl Store {
     /// attestation (a member of a committee of the registry), never from raw
     /// input: a wild index would allocate a table to match. The assertion is
     /// the tripwire for that in debug builds and fixtures.
+    ///
+    /// A batch of one for the cached fork-choice weights; an equivocator's
+    /// message is recorded but counts nowhere. The production path records a
+    /// whole attestation at once through [`Store::record_latest_messages`],
+    /// which reserves the table for its batch itself; a caller recording a
+    /// batch through this one should call [`Store::reserve_latest_messages`]
+    /// first.
     pub fn set_latest_message(&mut self, index: u64, message: LatestMessage) {
-        debug_assert!(
-            index < MAX_PLAUSIBLE_VALIDATOR_INDEX,
-            "validator index {index} would grow the dense vote table far past any registry"
-        );
-        let slot = usize::try_from(index).expect("validator index fits in usize");
-        let mut beacon = self.beacon.lock().unwrap();
+        let slot = latest_message_slot(index);
+        let mut guard = self.beacon.lock().unwrap();
+        let beacon = &mut *guard;
         if beacon.latest_messages.len() <= slot {
+            reserve_latest_message_slot(&mut beacon.latest_messages, slot);
+            // Capacity now exceeds `slot`, so this cannot reallocate.
             beacon.latest_messages.resize(slot + 1, None);
         }
         beacon.latest_messages[slot] = Some(message);
+        let equivocating =
+            !beacon.equivocating_indices.is_empty() && beacon.equivocating_indices.contains(&index);
+        if equivocating {
+            beacon.proto_array.remove_vote(index);
+        } else {
+            beacon.proto_array.apply_votes(&[index], &message);
+        }
+    }
+
+    /// Makes room in the vote table for every index up to `highest`, so the
+    /// batch of [`Store::set_latest_message`] calls that follows reallocates
+    /// the table once at most.
+    ///
+    /// An aggregate lists its attesters in ascending index order. Grown one
+    /// index at a time, the table would be copied whenever an index passed the
+    /// headroom: hundreds of copies of a table sized to the registry, for a
+    /// single aggregate that spans it. [`Store::record_latest_messages`], the
+    /// production path, makes the same reservation for its own batch.
+    ///
+    /// The same precondition as [`Store::set_latest_message`]: `highest` must
+    /// come from a validated attestation, since this allocates a table up to it
+    /// at once.
+    pub fn reserve_latest_messages(&mut self, highest: u64) {
+        let slot = latest_message_slot(highest);
+        let mut beacon = self.beacon.lock().unwrap();
+        reserve_latest_message_slot(&mut beacon.latest_messages, slot);
+    }
+
+    /// Records `message` as the latest message of every validator in
+    /// `indices` that is not a known equivocator and whose current latest
+    /// message `should_replace` answers `true` for (a validator with none is
+    /// always recorded), and moves their weight in the cached fork-choice
+    /// weights: one vote batch, under one lock.
+    ///
+    /// `should_replace` is the fork's ordering of messages, which this crate
+    /// cannot name: target epoch before gloas, slot from gloas on.
+    ///
+    /// The indices must come from a validated attestation, for the reason
+    /// [`Store::set_latest_message`] gives. Its one production caller, fork
+    /// choice's `update_latest_messages`, runs only on attestations whose
+    /// committees were already resolved against the registry, and it is the
+    /// only production path recording votes at all; the table is rebuilt from
+    /// fresh attestations through it after a restart.
+    pub fn record_latest_messages(
+        &mut self,
+        indices: &[u64],
+        message: LatestMessage,
+        should_replace: impl Fn(&LatestMessage) -> bool,
+    ) {
+        let mut guard = self.beacon.lock().unwrap();
+        let beacon = &mut *guard;
+        // One reservation for the whole batch. The table grows exactly (plus
+        // a fixed headroom) rather than by doubling, and an indexed
+        // attestation's indices are sorted, so growing it per index would copy
+        // it every time an ascending index passed the headroom. Equivocators
+        // skipped below count towards the highest index on purpose: they are
+        // in the registry, so the table reaches them anyway, and leaving them
+        // out would cost a pass over the equivocation set for at most one
+        // headroom of capacity. `max` rather than `last`, so an unsorted list
+        // still reserves enough.
+        if let Some(&highest) = indices.iter().max() {
+            let highest_slot = latest_message_slot(highest);
+            reserve_latest_message_slot(&mut beacon.latest_messages, highest_slot);
+        }
+        let mut recorded = Vec::with_capacity(indices.len());
+        // Most of the time nobody has equivocated, so skip the set probe per
+        // attester, as `for_each_non_equivocating_latest_message` does.
+        let any_equivocators = !beacon.equivocating_indices.is_empty();
+        for &index in indices {
+            let slot = latest_message_slot(index);
+            if any_equivocators && beacon.equivocating_indices.contains(&index) {
+                continue;
+            }
+            if beacon.latest_messages.len() <= slot {
+                // Capacity covers the batch's highest index, so this cannot
+                // reallocate.
+                beacon.latest_messages.resize(slot + 1, None);
+            }
+            let entry = &mut beacon.latest_messages[slot];
+            if entry.as_ref().is_none_or(&should_replace) {
+                *entry = Some(message);
+                recorded.push(index);
+            }
+        }
+        beacon.proto_array.apply_votes(&recorded, &message);
+    }
+
+    /// Adds a block to the cached fork-choice weights, for `on_block` to call
+    /// just before it stores the block itself. In that order, a head
+    /// computation on another thread never reads a block index row whose node
+    /// is missing, which would cost it a full rebuild.
+    ///
+    /// A block stored any other way still counts: the next head computation
+    /// finds its row without a node and rebuilds.
+    pub fn insert_fork_choice_node(
+        &self,
+        root: H256,
+        slot: u64,
+        parent_root: H256,
+        link: BlockPayloadLink,
+    ) {
+        self.beacon
+            .lock()
+            .unwrap()
+            .proto_array
+            .insert_node(root, slot, parent_root, link);
+    }
+
+    /// The head walk's node weights from the cached fork-choice weights:
+    /// every node at or above `bound` that `index` holds, before the proposer
+    /// boost, with zero weights left out. The same map
+    /// `fork_choice::compute_node_weights` builds from its tally, which is what
+    /// this replaces on the head computation's path.
+    ///
+    /// Rebuilds the cache first when it is stale or does not follow these
+    /// inputs (another balances snapshot, the other rule set, a block in
+    /// `index` it has no node for), and refreshes its subtree totals when a
+    /// vote moved since the last read. Payload links are read from this
+    /// store's records: under the gloas rules the caller records those of the
+    /// blocks at or above `bound` first.
+    ///
+    /// Holds the scratch lock throughout, calling nothing that takes it again.
+    pub fn proto_array_weights(
+        &self,
+        index: &HashMap<H256, (u64, H256)>,
+        balances: &Arc<JustifiedBalances>,
+        bound: u64,
+        rules: WeightRules,
+    ) -> Result<HashMap<ForkChoiceNode, u64>, ProtoArrayError> {
+        let mut guard = self.beacon.lock().unwrap();
+        let BeaconScratch {
+            proto_array,
+            payload_links,
+            latest_messages,
+            equivocating_indices,
+            ..
+        } = &mut *guard;
+        proto_array.fill_missing_links(payload_links);
+        if let Some(reason) = proto_array.rebuild_reason(index, balances, rules) {
+            crate::metrics::inc_proto_array_rebuilds(reason.label());
+            let _timing = crate::metrics::time_proto_array_rebuild();
+            // Rebuilt from a scan made now, under the lock, not from the
+            // caller's `index`: a caller on another thread scanned before
+            // locking, and a removal committed in between (whose stale mark
+            // comes after its commit) would otherwise be rebuilt back in and
+            // its mark cleared. The chain actor's own `index` is this scan,
+            // since nothing else writes the table. The caller's `index` still
+            // filters what is read out below.
+            let live_chain = self.get_live_chain().expect("live chain scan");
+            proto_array.rebuild(
+                &live_chain,
+                |root| payload_links.get(root).map(|&(_, link)| link),
+                latest_messages,
+                equivocating_indices,
+                Arc::clone(balances),
+                rules,
+            );
+        }
+        proto_array.refresh();
+        proto_array.weights(index, bound)
+    }
+
+    /// Test support: whether the cached fork-choice weights, as votes, blocks
+    /// and equivocations have moved them since their last rebuild, equal a
+    /// rebuild from the same inputs, node by node and vote by vote. `Err`
+    /// describes the first difference, or says the cache is stale (nothing
+    /// incremental to compare). `index` is the block index the cache follows.
+    #[doc(hidden)]
+    pub fn proto_array_diff_against_rebuild(
+        &self,
+        index: &HashMap<H256, (u64, H256)>,
+    ) -> Result<(), String> {
+        let beacon = self.beacon.lock().unwrap();
+        beacon.proto_array.diff_against_rebuild(
+            index,
+            |root| beacon.payload_links.get(root).map(|&(_, link)| link),
+            &beacon.latest_messages,
+            &beacon.equivocating_indices,
+        )
     }
 
     /// Gloas: the payload timeliness committee's per-member votes on whether
@@ -4484,6 +4918,12 @@ impl Store {
 
     /// Whether `root` was imported on a `NOT_VALIDATED` answer and has not
     /// since been resolved.
+    ///
+    /// Only a pre-gloas block can be: a gloas block's import asks the
+    /// execution layer nothing, so this is `false` for every gloas root. The
+    /// `execution_optimistic` flag a response or event carries is
+    /// [`Store::is_beacon_block_optimistic`], which reads a gloas block's
+    /// payload verdicts too.
     pub fn is_beacon_optimistic(&self, root: H256) -> bool {
         self.beacon
             .lock()
@@ -4616,6 +5056,118 @@ impl Store {
             .unwrap()
             .envelope_seen_ms
             .retain(|_, (slot, _)| *slot >= finalized_slot);
+    }
+
+    // ============ Fast Confirmation Rule ============
+
+    /// The Fast Confirmation Rule's variables, or `None` before this process
+    /// has run it (or after a reset).
+    pub fn fast_confirmation(&self) -> Option<FastConfirmationVariables> {
+        self.beacon
+            .lock()
+            .unwrap()
+            .fast_confirmation
+            .map(|(_, variables)| variables)
+    }
+
+    /// The slot of the run that wrote [`Self::fast_confirmation`]'s variables.
+    pub fn fast_confirmation_slot(&self) -> Option<u64> {
+        self.beacon
+            .lock()
+            .unwrap()
+            .fast_confirmation
+            .map(|(slot, _)| slot)
+    }
+
+    /// The root the last run reported as confirmed, or `None` before the
+    /// first run (and after a reset).
+    ///
+    /// What `forkchoiceUpdated`'s safe block is read from: callers fall back
+    /// to the finalized root, which is where the rule's own initialization
+    /// puts `confirmed_root`.
+    pub fn fast_confirmed_root(&self) -> Option<H256> {
+        self.fast_confirmed_block().map(|(_, root)| root)
+    }
+
+    /// [`Self::fast_confirmed_root`] with its block's slot.
+    pub fn fast_confirmed_block(&self) -> Option<(u64, H256)> {
+        self.beacon.lock().unwrap().fast_confirmed_root
+    }
+
+    /// Records a run for `slot`: the rule's `variables` and the block it
+    /// reported (`confirmed_slot`, `confirmed_root`), persisting that root when
+    /// it differs from the last one.
+    pub fn set_fast_confirmation(
+        &self,
+        slot: u64,
+        variables: FastConfirmationVariables,
+        confirmed_slot: u64,
+        confirmed_root: H256,
+    ) {
+        let previous = {
+            let mut scratch = self.beacon.lock().unwrap();
+            scratch.fast_confirmation = Some((slot, variables));
+            scratch
+                .fast_confirmed_root
+                .replace((confirmed_slot, confirmed_root))
+        };
+        if previous.map(|(_, root)| root) != Some(confirmed_root) {
+            self.set_metadata(KEY_BEACON_FAST_CONFIRMED_ROOT, &confirmed_root);
+        }
+    }
+
+    /// Forgets the rule's variables and the root it reported, so the safe
+    /// block falls back to the finalized one and the next run starts from the
+    /// finalized checkpoint, as the rule's initialization does.
+    ///
+    /// For a run that cannot follow on from the previous one: a slot went by
+    /// without a run, a run failed, or the node is too far behind the clock to
+    /// run at all (its stored heads would be stale then, and may be pruned).
+    /// Each of those breaks the synchrony the rule assumes, so the root
+    /// reported before it is *not* offered to
+    /// `get_restart_resilient_confirmed_root`: the specification restores a
+    /// root only across a node restart, and only the previous process's
+    /// persisted root is that ([`Self::fast_confirmation_restart_root`]).
+    pub fn reset_fast_confirmation(&self) {
+        let mut scratch = self.beacon.lock().unwrap();
+        scratch.fast_confirmation = None;
+        scratch.fast_confirmed_root = None;
+    }
+
+    /// The root the previous process reported last, read on the first ask of
+    /// this process. Held until [`Self::drop_fast_confirmation_restart_root`].
+    ///
+    /// The specification's implementation-defined
+    /// `get_root_confirmed_before_restart`.
+    pub fn fast_confirmation_restart_root(&self) -> Option<H256> {
+        let mut scratch = self.beacon.lock().unwrap();
+        if scratch.fast_confirmation_restart_root == RestartRoot::Unread {
+            let view = self.backend.begin_read().expect("read view");
+            let persisted = view
+                .read_with(Table::Metadata, KEY_BEACON_FAST_CONFIRMED_ROOT, |bytes| {
+                    H256::from_ssz_bytes(bytes).expect("valid encoding")
+                })
+                .expect("read");
+            scratch.fast_confirmation_restart_root =
+                persisted.map_or(RestartRoot::Gone, RestartRoot::Held);
+        }
+        match scratch.fast_confirmation_restart_root {
+            RestartRoot::Held(root) => Some(root),
+            RestartRoot::Unread | RestartRoot::Gone => None,
+        }
+    }
+
+    /// Lets go of the restart root, once the rule no longer needs it.
+    pub fn drop_fast_confirmation_restart_root(&self) {
+        self.beacon.lock().unwrap().fast_confirmation_restart_root = RestartRoot::Gone;
+    }
+
+    /// Every validator index observed equivocating, as one snapshot.
+    ///
+    /// For a reader that needs the whole set and would otherwise take this
+    /// store's lock once per validator through [`Store::is_equivocating`].
+    pub fn equivocating_indices(&self) -> HashSet<u64> {
+        self.beacon.lock().unwrap().equivocating_indices.clone()
     }
 
     /// Returns `root`'s unrealized justification, if this store has computed
@@ -4868,7 +5420,7 @@ impl Store {
         slot: u64,
         encoded: &[u8],
     ) -> Result<DataColumnSidecar, Error> {
-        let fork = self.config.fork_at_epoch(slot / SLOTS_PER_EPOCH);
+        let fork = self.config.fork_at_epoch(slot / slots_per_epoch());
         DataColumnSidecar::from_ssz(fork, encoded)
             .map_err(|_| Error::UndecodableDataColumn { slot, fork })
     }
@@ -5635,7 +6187,7 @@ mod tests {
             .expect("preset written at bootstrap");
         assert_eq!(
             preset.first().copied().and_then(Preset::from_selector),
-            Some(Preset::ACTIVE)
+            Some(Preset::active())
         );
     }
 
@@ -5652,7 +6204,7 @@ mod tests {
         // one that is depends on the feature this crate was compiled with, and
         // the check must hold either way round, so the value is derived rather
         // than written as a literal.
-        let other = match Preset::ACTIVE {
+        let other = match Preset::active() {
             Preset::Mainnet => Preset::Minimal,
             Preset::Minimal => Preset::Mainnet,
         };
@@ -5670,7 +6222,7 @@ mod tests {
             panic!("expected a preset mismatch, got {err}");
         };
         assert_eq!(found, Some(other.name()));
-        assert_eq!(expected, Preset::ACTIVE.name());
+        assert_eq!(expected, Preset::active().name());
     }
 
     #[test]
@@ -7090,10 +7642,10 @@ mod tests {
                 slot,
                 ..Default::default()
             },
-            block_roots: vec![H256::ZERO; preset::SLOTS_PER_HISTORICAL_ROOT]
+            block_roots: vec![H256::ZERO; preset::slots_per_historical_root()]
                 .try_into()
                 .expect("the vector is built at its exact length"),
-            state_roots: vec![H256::ZERO; preset::SLOTS_PER_HISTORICAL_ROOT]
+            state_roots: vec![H256::ZERO; preset::slots_per_historical_root()]
                 .try_into()
                 .expect("the vector is built at its exact length"),
             historical_roots: Default::default(),
@@ -7102,10 +7654,10 @@ mod tests {
             eth1_deposit_index: 0,
             validators: Default::default(),
             balances: Default::default(),
-            randao_mixes: vec![H256::ZERO; preset::EPOCHS_PER_HISTORICAL_VECTOR]
+            randao_mixes: vec![H256::ZERO; preset::epochs_per_historical_vector()]
                 .try_into()
                 .expect("the vector is built at its exact length"),
-            slashings: vec![0; preset::EPOCHS_PER_SLASHINGS_VECTOR]
+            slashings: vec![0; preset::epochs_per_slashings_vector()]
                 .try_into()
                 .expect("the vector is built at its exact length"),
             previous_epoch_attestations: Default::default(),
@@ -7190,6 +7742,17 @@ mod tests {
 
         clone.cache_state(key, Arc::new(beacon_test_state(7)));
         assert!(store.cached_state(key).is_some());
+    }
+
+    #[test]
+    fn the_network_head_is_shared_across_store_clones() {
+        let store = Store::test_store();
+        let clone = store.clone();
+        assert_eq!(store.network_head(), None);
+        clone.set_network_head(Some(42));
+        assert_eq!(store.network_head(), Some(42));
+        clone.set_network_head(None);
+        assert_eq!(store.network_head(), None);
     }
 
     #[test]
@@ -7288,6 +7851,35 @@ mod tests {
                 .cached_state(CacheKey::CheckpointState { epoch: 6, root })
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_resumed_store_caches_its_head_state_on_request() {
+        let backend = Arc::new(InMemoryBackend::new());
+        {
+            // `beacon_test_store` names `H256::ZERO` as the head. Dropping the
+            // store drains its state writer, so the state is on the backend,
+            // not only in this instance's cache, before the resume below.
+            // The block row comes first: a state is keyed by its block's slot,
+            // which a read finds through that row. Its parent is one the store
+            // never saw, so the state is written as a snapshot.
+            let parent = H256::repeat_byte(0xcc);
+            let mut store = beacon_test_store(backend.clone());
+            store
+                .insert_signed_block(H256::ZERO, beacon_test_block(7, parent))
+                .expect("insert block");
+            store
+                .insert_state(H256::ZERO, beacon_test_state_with_parent(7, parent))
+                .expect("insert");
+        }
+
+        let resumed = Store::from_db_state(backend).unwrap().unwrap();
+        let key = CacheKey::BlockState(H256::ZERO);
+        assert!(resumed.cached_state(key).is_none());
+
+        resumed.cache_head_state().expect("cache head state");
+        let cached = resumed.cached_state(key).expect("the head state is cached");
+        assert_eq!(cached.slot(), 7);
     }
 
     #[test]
@@ -7466,6 +8058,44 @@ mod tests {
         for (root, encoded) in expected.into_iter().rev() {
             let state = cold.get_state(&root).expect("get").expect("present");
             assert_eq!(state.to_ssz(), encoded);
+        }
+    }
+
+    #[test]
+    fn a_corrupt_beacon_state_reads_back_as_an_error_and_is_not_cached() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_test_store(backend.clone());
+        // Slot 0 is a snapshot and slot 1 a delta on it, so the two reads
+        // below cover a snapshot that does not decode and a delta that has
+        // the wrong base to apply to.
+        let tip = insert_beacon_chain(&mut store, 0..=1, H256::ZERO);
+        drop(store);
+
+        let snapshot_root = beacon_chain_root(0);
+        let truncated = vec![(
+            encode_slot_root_key(0, &snapshot_root),
+            vec![ForkName::Electra.selector(), 0, 1, 2],
+        )];
+        let mut batch = backend.begin_write().expect("write batch");
+        batch
+            .put_batch(Table::States, truncated)
+            .expect("put state");
+        batch.commit().expect("commit");
+
+        let cold = beacon_test_store(backend);
+        for root in [snapshot_root, tip] {
+            let err = cold
+                .get_state(&root)
+                .expect_err("a corrupt state is an error, not a panic");
+            assert!(
+                matches!(
+                    &err,
+                    Error::StateRebuild(shared)
+                        if matches!(**shared, Error::CorruptState { root: r, .. } if r == root)
+                ),
+                "got {err:?}"
+            );
+            assert!(cold.cached_state(CacheKey::BlockState(root)).is_none());
         }
     }
 
@@ -8853,10 +9483,10 @@ mod tests {
         let backend = beacon_backend_finalized_at(root);
         let mut store = reopen(backend.clone());
         store
-            .insert_signed_block(root, gloas_test_block(SLOTS_PER_EPOCH, H256::ZERO))
+            .insert_signed_block(root, gloas_test_block(slots_per_epoch(), H256::ZERO))
             .expect("insert block");
-        store.insert_verified_payload(SLOTS_PER_EPOCH, &test_envelope(root));
-        store.insert_beacon_el_block_hash(root, SLOTS_PER_EPOCH, H256::from([9u8; 32]));
+        store.insert_verified_payload(slots_per_epoch(), &test_envelope(root));
+        store.insert_beacon_el_block_hash(root, slots_per_epoch(), H256::from([9u8; 32]));
 
         assert!(store.remove_verified_payload(&root));
         assert_eq!(store.beacon_el_block_hash(root), None);
@@ -8873,10 +9503,10 @@ mod tests {
         let backend = beacon_backend_finalized_at(root);
         let mut store = reopen(backend.clone());
         store
-            .insert_signed_block(root, gloas_test_block(SLOTS_PER_EPOCH, H256::ZERO))
+            .insert_signed_block(root, gloas_test_block(slots_per_epoch(), H256::ZERO))
             .expect("insert block");
         let envelope = test_envelope(root);
-        store.insert_verified_payload(SLOTS_PER_EPOCH, &envelope);
+        store.insert_verified_payload(slots_per_epoch(), &envelope);
         assert!(store.has_verified_payload(&root));
 
         let reopened = reopen(backend);
@@ -8896,7 +9526,7 @@ mod tests {
         let backend = beacon_backend_finalized_at(root);
         let mut store = reopen(backend.clone());
         store
-            .insert_signed_block(root, gloas_test_block(SLOTS_PER_EPOCH, H256::ZERO))
+            .insert_signed_block(root, gloas_test_block(slots_per_epoch(), H256::ZERO))
             .expect("insert block");
         store.set_gloas_block_timeliness(root, [true, false]);
 
@@ -8911,7 +9541,7 @@ mod tests {
         let backend = beacon_backend_finalized_at(root);
         let mut store = reopen(backend.clone());
         store
-            .insert_signed_block(root, beacon_test_block(SLOTS_PER_EPOCH, H256::ZERO))
+            .insert_signed_block(root, beacon_test_block(slots_per_epoch(), H256::ZERO))
             .expect("insert block");
         store.set_block_timeliness(root, [true, true]);
 
@@ -8927,18 +9557,18 @@ mod tests {
         let backend = beacon_backend_finalized_at(gloas_root);
         let mut store = reopen(backend.clone());
         store
-            .insert_signed_block(gloas_root, gloas_test_block(SLOTS_PER_EPOCH, H256::ZERO))
+            .insert_signed_block(gloas_root, gloas_test_block(slots_per_epoch(), H256::ZERO))
             .expect("insert block");
         store
             .insert_signed_block(
                 phase0_root,
-                beacon_test_block(SLOTS_PER_EPOCH + 1, gloas_root),
+                beacon_test_block(slots_per_epoch() + 1, gloas_root),
             )
             .expect("insert block");
 
         let reopened = reopen(backend);
 
-        let empty = vec![None; PTC_SIZE];
+        let empty = vec![None; ptc_size()];
         assert_eq!(
             reopened.payload_timeliness_vote(&gloas_root),
             Some(empty.clone())
@@ -8980,11 +9610,11 @@ mod tests {
         let backend = beacon_backend_finalized_at(finalized);
         let mut store = reopen(backend.clone());
         let rows = [
-            (old, SLOTS_PER_EPOCH - 3, H256::ZERO, 0xa1),
-            (finalized, SLOTS_PER_EPOCH - 2, old, 0xa2),
-            (child, SLOTS_PER_EPOCH - 1, finalized, 0xa3),
+            (old, slots_per_epoch() - 3, H256::ZERO, 0xa1),
+            (finalized, slots_per_epoch() - 2, old, 0xa2),
+            (child, slots_per_epoch() - 1, finalized, 0xa3),
             // A zero payload hash is a pre-merge shape: no entry.
-            (premerge, SLOTS_PER_EPOCH, child, 0),
+            (premerge, slots_per_epoch(), child, 0),
         ];
         for (root, slot, parent, byte) in rows {
             let hash = ExecutionBlockHash::repeat_byte(byte);
@@ -9018,9 +9648,9 @@ mod tests {
         let backend = beacon_backend_finalized_at(finalized);
         let mut store = reopen(backend.clone());
         let slots = [
-            (old, SLOTS_PER_EPOCH - 3, H256::ZERO),
-            (finalized, SLOTS_PER_EPOCH - 2, old),
-            (child, SLOTS_PER_EPOCH - 1, finalized),
+            (old, slots_per_epoch() - 3, H256::ZERO),
+            (finalized, slots_per_epoch() - 2, old),
+            (child, slots_per_epoch() - 1, finalized),
         ];
         for (root, slot, parent) in slots {
             store
@@ -9093,7 +9723,7 @@ mod tests {
         let mut store = Store::test_store();
         let message = |epoch| LatestMessage {
             epoch,
-            slot: epoch * SLOTS_PER_EPOCH,
+            slot: epoch * slots_per_epoch(),
             root: H256::from([epoch as u8; 32]),
             payload_present: false,
         };
@@ -9113,6 +9743,80 @@ mod tests {
         assert_eq!(store.latest_message(3), None, "a gap is not a vote");
         assert_eq!(store.latest_message(1_000), None, "past the table");
         assert_eq!(store.latest_message(u64::MAX), None);
+    }
+
+    #[test]
+    fn the_latest_message_table_grows_with_headroom_rather_than_doubling() {
+        let mut store = Store::test_store();
+        let message = LatestMessage {
+            epoch: 1,
+            slot: slots_per_epoch(),
+            root: H256::from([1u8; 32]),
+            payload_present: false,
+        };
+        let capacity = |store: &Store| store.beacon.lock().unwrap().latest_messages.capacity();
+
+        let headroom = u64::try_from(LATEST_MESSAGES_HEADROOM).unwrap();
+        let slot = |index: u64| usize::try_from(index).unwrap();
+
+        // The first vote sizes the table to its index plus the headroom. The
+        // upper bounds below are what tell exact growth from doubling, so they
+        // stay: `reserve_exact` promises only "at least", but std's `Vec` takes
+        // exactly what it asks for, and a doubling would overshoot by a whole
+        // table rather than by any rounding.
+        let first = 100_000;
+        store.set_latest_message(first, message);
+        let sized = capacity(&store);
+        assert!(sized > slot(first));
+        assert!(sized <= slot(first) + 1 + LATEST_MESSAGES_HEADROOM);
+
+        // The highest index inside the headroom fits without a reallocation.
+        store.set_latest_message(first + headroom, message);
+        assert_eq!(capacity(&store), sized);
+
+        // Past the headroom, the table grows to the new index plus headroom.
+        let higher = first + headroom + 1_000;
+        store.set_latest_message(higher, message);
+        let grown = capacity(&store);
+        assert!(grown > slot(higher));
+        assert!(grown <= slot(higher) + 1 + LATEST_MESSAGES_HEADROOM);
+        assert_eq!(store.latest_message(higher).map(|vote| vote.epoch), Some(1));
+    }
+
+    #[test]
+    fn a_reserved_batch_of_ascending_votes_never_moves_the_table() {
+        let mut store = Store::test_store();
+        let message = LatestMessage {
+            epoch: 1,
+            slot: slots_per_epoch(),
+            root: H256::from([1u8; 32]),
+            payload_present: false,
+        };
+        let table = |store: &Store| {
+            let beacon = store.beacon.lock().unwrap();
+            (
+                beacon.latest_messages.as_ptr(),
+                beacon.latest_messages.capacity(),
+            )
+        };
+
+        // An aggregate's attesters, ascending and spread wider apart than
+        // the headroom: grown index by index, each would reallocate.
+        let stride = u64::try_from(LATEST_MESSAGES_HEADROOM).unwrap() + 1;
+        let attesters: Vec<u64> = (1..=64).map(|i| i * stride).collect();
+        let highest = *attesters.last().unwrap();
+
+        store.reserve_latest_messages(highest);
+        let reserved = table(&store);
+        assert!(reserved.1 > usize::try_from(highest).unwrap());
+        for &index in &attesters {
+            store.set_latest_message(index, message);
+            assert_eq!(table(&store), reserved, "index {index} moved the table");
+        }
+        assert_eq!(
+            store.latest_message(highest).map(|vote| vote.epoch),
+            Some(1)
+        );
     }
 
     #[test]
@@ -9152,6 +9856,41 @@ mod tests {
         assert_eq!(
             store.beacon_payload_status(ExecutionBlockHash::repeat_byte(5)),
             None
+        );
+    }
+
+    /// The restart root is the persisted row, read on the first ask and held,
+    /// not taken, until it is dropped; a reset forgets the run and the root it
+    /// reported, and does not make that root a restart root.
+    #[test]
+    fn the_fast_confirmation_restart_root_is_held_until_dropped() {
+        let store = Store::test_store();
+        let variables = FastConfirmationVariables::at_finalized(BeaconCheckpoint::default());
+        let (first, second) = (H256::repeat_byte(1), H256::repeat_byte(2));
+
+        // The row an earlier process left, read on the first ask.
+        store.set_fast_confirmation(5, variables, 4, first);
+        assert_eq!(store.fast_confirmed_root(), Some(first));
+        assert_eq!(store.fast_confirmed_block(), Some((4, first)));
+        assert_eq!(store.fast_confirmation_slot(), Some(5));
+        assert_eq!(store.fast_confirmation_restart_root(), Some(first));
+        assert_eq!(store.fast_confirmation_restart_root(), Some(first), "held");
+        store.drop_fast_confirmation_restart_root();
+        assert_eq!(
+            store.fast_confirmation_restart_root(),
+            None,
+            "not read again"
+        );
+
+        store.set_fast_confirmation(6, variables, 5, second);
+        store.reset_fast_confirmation();
+        assert_eq!(store.fast_confirmation(), None);
+        assert_eq!(store.fast_confirmation_slot(), None);
+        assert_eq!(store.fast_confirmed_root(), None);
+        assert_eq!(
+            store.fast_confirmation_restart_root(),
+            None,
+            "a reset within a process restores nothing"
         );
     }
 
@@ -9483,7 +10222,7 @@ mod tests {
             root: H256::from([7u8; 32]),
         };
         let stored = Store::beacon_checkpoint_as_stored(cp);
-        assert_eq!(stored.slot, 3 * SLOTS_PER_EPOCH);
+        assert_eq!(stored.slot, 3 * slots_per_epoch());
         store
             .update_checkpoints(ForkCheckpoints::new(anchor_root, Some(stored), None))
             .expect("advance justified");
@@ -9748,7 +10487,7 @@ mod tests {
     fn a_gloas_sidecar_round_trips_through_both_column_tables() {
         let store = gloas_scheduled_store();
         let root = H256::repeat_byte(7);
-        let slot = 2 * SLOTS_PER_EPOCH + 3;
+        let slot = 2 * slots_per_epoch() + 3;
         let sidecar = gloas_sidecar_at(slot, 4, root);
 
         store.put_data_column(&sidecar).unwrap();
@@ -9775,16 +10514,16 @@ mod tests {
     #[test]
     fn a_row_decodes_as_the_fork_its_slot_names() {
         let store = gloas_scheduled_store();
-        let fulu = fulu_sidecar_at(SLOTS_PER_EPOCH, 1);
+        let fulu = fulu_sidecar_at(slots_per_epoch(), 1);
         let root = fulu.block_root();
         store.put_data_column(&fulu).unwrap();
         assert_eq!(
-            store.get_data_column(SLOTS_PER_EPOCH, &root, 1).unwrap(),
+            store.get_data_column(slots_per_epoch(), &root, 1).unwrap(),
             Some(fulu)
         );
 
         // The same bytes filed under a gloas slot are not a gloas sidecar.
-        let gloas_slot = 2 * SLOTS_PER_EPOCH;
+        let gloas_slot = 2 * slots_per_epoch();
         let encoded = fulu_sidecar_at(gloas_slot, 1).to_ssz();
         assert!(matches!(
             store.decode_data_column_sidecar(gloas_slot, &encoded),
@@ -10426,6 +11165,8 @@ mod tests {
             vec![1].into(),
             1,
             vec![1].into(),
+            Box::default(),
+            1,
         ))
     }
 

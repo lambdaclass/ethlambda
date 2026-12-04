@@ -1,27 +1,35 @@
-//! What `produceBlockV3` returns and `publishBlockV2` takes, as SSZ.
+//! What `produceBlockV3` returns and `publishBlockV2` takes.
 //!
-//! The SSZ counterpart to [`super::dto`], and here for the same reason those
-//! types are: these are shapes of one transport, not of the chain. The
-//! difference is that this transport is the one that matters for a block.
+//! The block-shaped counterpart to [`super::dto`], and here for the same
+//! reason those types are: these are shapes of one transport, not of the
+//! chain.
 //!
-//! # Why SSZ rather than the JSON this crate uses everywhere else
+//! # SSZ first, JSON when that is all the node sends
 //!
 //! To sign a block this client must compute its `hash_tree_root`, and a root
-//! can only be computed from the typed container. Going through JSON would
-//! mean hand-writing a field-for-field mapping of an entire `BeaconBlockBody`,
-//! its `ExecutionPayload`, and every operation list inside them, and then
-//! trusting that mapping to be exact: a single wrong field order, a missing
-//! list, one integer read as decimal that was meant as hex, and the client
-//! signs a root that is not the block's. The failure is silent at the point it
-//! happens and shows up as a block the network rejects.
+//! can only be computed from the typed container. Whatever the encoding, the
+//! answer is therefore decoded straight into that container, never into a
+//! mapping of this crate's own: a hand-written field-for-field copy of an
+//! entire `BeaconBlockBody`, its `ExecutionPayload` and every operation list
+//! inside them would be a large surface on which one wrong field order, one
+//! missing list or one integer read as decimal that was meant as hex makes the
+//! client sign a root that is not the block's, silently, and see it only as a
+//! block the network rejects.
 //!
-//! Decoding the specification's own serialization removes that whole class of
-//! bug. The bytes the beacon node sent *are* the block; the root falls out of
-//! it.
+//! SSZ is preferred, because then the bytes the beacon node sent *are* the
+//! block and the root falls out of them. `produceBlockV3` is asked for SSZ at
+//! `q=1.0` and JSON at `q=0.9`, and a JSON answer is decoded too, because a
+//! proxy may make it the only answer there is: ethereum-package's blobber
+//! rewrites the request's `Accept` to `application/json` on that endpoint and
+//! relays the node's answer unchanged (see `HttpBeaconNode::get_block_v3`).
+//! JSON goes through the containers' own serde support in `ethlambda-types`,
+//! the one an ethlambda beacon node serves this endpoint and reads a published
+//! JSON block with, so it is still the typed container the root is taken from.
 //!
-//! The endpoints support it: `Accept: application/octet-stream` on
-//! `produceBlockV3`, `Content-Type: application/octet-stream` on
-//! `publishBlockV2`.
+//! Everything else stays SSZ. `publishBlockV2` and `publishBlindedBlockV2` are
+//! sent `Content-Type: application/octet-stream`, which blobber passes through
+//! untouched, and gloas's `produceBlockV4`, which blobber does not intercept,
+//! is asked for SSZ alone.
 //!
 //! # `BlockContents` is not a consensus container
 //!
@@ -42,7 +50,19 @@
 //! | Fork | Produced | Published |
 //! |---|---|---|
 //! | Deneb, Electra, Fulu | `BlockContents` | `SignedBlockContents` |
+//! | Blinded (electra, fulu) | `BlindedBeaconBlock` | `SignedBlindedBeaconBlock` |
 //! | Gloas and later | `GloasBlockContents` (block and self-built envelope) or a bare block | bare signed block, then the envelope separately |
+//!
+//! # Blinded blocks
+//!
+//! When the beacon node's builder wins the slot, `produceBlockV3` answers with
+//! a [`BlindedBeaconBlock`] (`Eth-Execution-Payload-Blinded: true`): the block
+//! carries the payload's header, and the builder reveals the payload once this
+//! client has signed. No blobs travel with it, since the builder publishes
+//! them. Its root is the full block's, so signing and slashing protection work
+//! as for any other block. Electra and fulu share one blinded container.
+//! Electra blinded blocks are for third-party beacon nodes: an ethlambda node
+//! serves blinded blocks for fulu only.
 //!
 //! # Gloas
 //!
@@ -85,6 +105,7 @@
 //! thirty-two blobs would fail to decode, in a client that had been correct for
 //! months.
 
+use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedBlindedBeaconBlock};
 use ethlambda_types::beacon::containers::deneb::Blob;
 use ethlambda_types::beacon::containers::electra::{BeaconBlock, SignedBeaconBlock};
 use ethlambda_types::beacon::containers::gloas;
@@ -118,10 +139,16 @@ pub type CellKzgProofs = SszList<
 pub type Blobs = SszList<Blob, { preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;
 
 /// `produceBlockV3`'s body for deneb and electra.
-#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode)]
+///
+/// Also its JSON `data`: the proofs as an array of hex strings, the blobs as
+/// an array of hex strings each decoded through the blob's SSZ, so a wrong
+/// length fails as it would on the wire.
+#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode, serde::Deserialize)]
 pub struct BlockContents {
     pub block: BeaconBlock,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
     pub kzg_proofs: BlobKzgProofs,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::ssz_hex_seq")]
     pub blobs: Blobs,
 }
 
@@ -139,10 +166,16 @@ pub struct SignedBlockContents {
 
 /// `produceBlockV3`'s body for fulu. See the module doc for why this is not
 /// [`BlockContents`].
-#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode)]
+///
+/// Read from JSON as the beacon node's own `FuluBlockContents` writes it
+/// (`ethlambda-rpc`'s `beacon::proposal`): the same field attributes, which
+/// that crate's validator client tests hold the two to.
+#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode, serde::Deserialize)]
 pub struct FuluBlockContents {
     pub block: BeaconBlock,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
     pub kzg_proofs: CellKzgProofs,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::ssz_hex_seq")]
     pub blobs: Blobs,
 }
 
@@ -233,6 +266,33 @@ pub struct ProducedBlock {
     /// told which.
     pub fork: ForkName,
     pub contents: Contents,
+    /// Which configured node produced it, for a blinded block's publish to go
+    /// back to. See [`Producer`].
+    pub producer: Producer,
+}
+
+/// Which of the configured beacon nodes produced a block.
+///
+/// A blinded block can only be published where it was produced: that node's
+/// builder holds the payload, and that node claimed the slot. The fallback
+/// fills this in when it returns a block and reads it when the signed block
+/// is published, so the block carries its own way back: the proposal path
+/// takes the producer from the very block it signed. A single node has
+/// nothing to choose and leaves it at the default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Producer(usize);
+
+impl Producer {
+    /// The node at `position` in the fallback's list.
+    pub(crate) fn at(position: usize) -> Self {
+        Self(position)
+    }
+
+    /// The position in the fallback's list of the node that produced the
+    /// block.
+    pub(crate) fn position(self) -> usize {
+        self.0
+    }
 }
 
 /// The block and the blob material that came with it.
@@ -256,6 +316,41 @@ pub enum Contents {
         block: gloas::BeaconBlock,
         payload: Option<Box<GloasPayload>>,
     },
+    /// Electra or fulu, when a builder supplied the payload: the block carries
+    /// the payload's header, and the builder reveals the payload after this
+    /// client signs. No blobs travel with it; the builder publishes them.
+    Blinded { block: BlindedBeaconBlock },
+}
+
+/// A `produceBlockV3` body as it arrived: an SSZ answer's bytes, or a JSON
+/// answer's `data`. Both decode into the one container the fork selects, so
+/// which encoding the node chose changes nothing downstream.
+enum Body<'a> {
+    Ssz(&'a [u8]),
+    Json(serde_json::Value),
+}
+
+impl Body<'_> {
+    /// Decode into `T`, the error naming `what` was being decoded for `fork`.
+    fn decode<T>(self, what: &str, fork: ForkName) -> crate::error::Result<T>
+    where
+        T: SszDecode + serde::de::DeserializeOwned,
+    {
+        match self {
+            Self::Ssz(bytes) => T::from_ssz_bytes(bytes).map_err(|err| {
+                Error::Decode(format!(
+                    "produced {what} for fork {} did not decode: {err:?}",
+                    fork.as_str()
+                ))
+            }),
+            Self::Json(data) => serde_json::from_value(data).map_err(|err| {
+                Error::Decode(format!(
+                    "produced {what} for fork {} did not decode from JSON: {err}",
+                    fork.as_str()
+                ))
+            }),
+        }
+    }
 }
 
 impl ProducedBlock {
@@ -274,17 +369,25 @@ impl ProducedBlock {
     /// `SingleAttestation` and have no earlier form, so a pre-electra chain is
     /// one it cannot serve whatever it does with blocks.
     pub fn from_ssz(fork: ForkName, bytes: &[u8]) -> crate::error::Result<Self> {
-        let decode = |what: &str, err: libssz::DecodeError| {
-            Error::Decode(format!(
-                "produced block: {what} for fork {} did not decode: {err:?}",
-                fork.as_str()
-            ))
-        };
+        Self::from_body(fork, Body::Ssz(bytes))
+    }
 
+    /// Decode a JSON `produceBlockV3` answer's `data` into the container
+    /// [`Self::from_ssz`] would decode the same block's SSZ into, refusing
+    /// the forks it refuses.
+    ///
+    /// `fork` is still the caller's to supply, now from the answer's
+    /// `version` (or `Eth-Consensus-Version` when the body leaves it out):
+    /// JSON has no more of a type tag than SSZ, and a fulu `data` is valid
+    /// electra JSON at any ordinary blob count.
+    pub fn from_json(fork: ForkName, data: serde_json::Value) -> crate::error::Result<Self> {
+        Self::from_body(fork, Body::Json(data))
+    }
+
+    fn from_body(fork: ForkName, body: Body<'_>) -> crate::error::Result<Self> {
         match fork {
             ForkName::Electra => {
-                let contents = BlockContents::from_ssz_bytes(bytes)
-                    .map_err(|err| decode("block contents", err))?;
+                let contents: BlockContents = body.decode("block: block contents", fork)?;
                 Ok(Self {
                     fork,
                     contents: Contents::WithBlobProofs {
@@ -292,11 +395,12 @@ impl ProducedBlock {
                         kzg_proofs: contents.kzg_proofs,
                         blobs: contents.blobs,
                     },
+                    producer: Producer::default(),
                 })
             }
             ForkName::Fulu => {
-                let contents = FuluBlockContents::from_ssz_bytes(bytes)
-                    .map_err(|err| decode("fulu block contents", err))?;
+                let contents: FuluBlockContents =
+                    body.decode("block: fulu block contents", fork)?;
                 Ok(Self {
                     fork,
                     contents: Contents::WithCellProofs {
@@ -304,6 +408,7 @@ impl ProducedBlock {
                         kzg_proofs: contents.kzg_proofs,
                         blobs: contents.blobs,
                     },
+                    producer: Producer::default(),
                 })
             }
             // Gloas needs one more fact than the fork: whether the node
@@ -324,6 +429,55 @@ impl ProducedBlock {
                 fork.as_str()
             ))),
         }
+    }
+
+    /// Decode a blinded `produceBlockV3` body (`Eth-Execution-Payload-Blinded:
+    /// true`). Electra and fulu share one blinded container; every other fork is
+    /// refused, as [`Self::from_ssz`] refuses them.
+    pub fn from_blinded_ssz(fork: ForkName, bytes: &[u8]) -> crate::error::Result<Self> {
+        Self::from_blinded_body(fork, Body::Ssz(bytes))
+    }
+
+    /// [`Self::from_blinded_ssz`] for a JSON answer's `data`
+    /// (`execution_payload_blinded: true`), as [`Self::from_json`] is
+    /// [`Self::from_ssz`]'s.
+    pub fn from_blinded_json(
+        fork: ForkName,
+        data: serde_json::Value,
+    ) -> crate::error::Result<Self> {
+        Self::from_blinded_body(fork, Body::Json(data))
+    }
+
+    fn from_blinded_body(fork: ForkName, body: Body<'_>) -> crate::error::Result<Self> {
+        match fork {
+            ForkName::Electra | ForkName::Fulu => {
+                let block: BlindedBeaconBlock = body.decode("blinded block", fork)?;
+                Ok(Self {
+                    fork,
+                    contents: Contents::Blinded { block },
+                    producer: Producer::default(),
+                })
+            }
+            // Named, as `from_ssz` names its arms, so a new fork forces a
+            // decision here instead of being refused by default.
+            ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Gloas
+            | ForkName::Lean => Err(Error::InconsistentResponse(format!(
+                "beacon node produced a blinded block for fork {}; blinded blocks exist for \
+                 electra and fulu only",
+                fork.as_str()
+            ))),
+        }
+    }
+
+    /// Whether a builder supplied the payload, so the block is published to
+    /// `blinded_blocks` and its fee recipient is the builder's.
+    pub fn is_blinded(&self) -> bool {
+        matches!(self.contents, Contents::Blinded { .. })
     }
 
     /// Decode a gloas `produceBlockV4` body. `payload_included` is the node's
@@ -355,6 +509,7 @@ impl ProducedBlock {
         Ok(Self {
             fork: ForkName::Gloas,
             contents: Contents::Gloas { block, payload },
+            producer: Producer::default(),
         })
     }
 
@@ -365,6 +520,7 @@ impl ProducedBlock {
                 block.slot
             }
             Contents::Gloas { block, .. } => block.slot,
+            Contents::Blinded { block } => block.slot,
         }
     }
 
@@ -375,6 +531,7 @@ impl ProducedBlock {
                 block.proposer_index
             }
             Contents::Gloas { block, .. } => block.proposer_index,
+            Contents::Blinded { block } => block.proposer_index,
         }
     }
 
@@ -387,11 +544,51 @@ impl ProducedBlock {
                 block.hash_tree_root()
             }
             Contents::Gloas { block, .. } => block.hash_tree_root(),
+            Contents::Blinded { block } => block.hash_tree_root(),
+        }
+    }
+
+    /// The block's header: the block with its body replaced by the body's
+    /// root. It merkleizes to [`Self::block_root`], which is what lets the
+    /// signing path take the header (a remote signer reads it) and sign the
+    /// block's root all the same.
+    pub fn header(&self) -> ethlambda_types::beacon::containers::shared::BeaconBlockHeader {
+        use ethlambda_types::beacon::containers::shared::BeaconBlockHeader;
+        use ethlambda_types::beacon::primitives::HashTreeRoot as _;
+        match &self.contents {
+            Contents::WithBlobProofs { block, .. } | Contents::WithCellProofs { block, .. } => {
+                BeaconBlockHeader {
+                    slot: block.slot,
+                    proposer_index: block.proposer_index,
+                    parent_root: block.parent_root,
+                    state_root: block.state_root,
+                    body_root: block.body.hash_tree_root(),
+                }
+            }
+            Contents::Gloas { block, .. } => BeaconBlockHeader {
+                slot: block.slot,
+                proposer_index: block.proposer_index,
+                parent_root: block.parent_root,
+                state_root: block.state_root,
+                body_root: block.body.hash_tree_root(),
+            },
+            // A blinded body merkleizes to the full body's root, the payload
+            // header standing in for the payload, so its header is the full
+            // block's as well, and a remote signer is asked for the block the
+            // builder will publish.
+            Contents::Blinded { block } => BeaconBlockHeader {
+                slot: block.slot,
+                proposer_index: block.proposer_index,
+                parent_root: block.parent_root,
+                state_root: block.state_root,
+                body_root: block.body.hash_tree_root(),
+            },
         }
     }
 
     /// Where the block pays its execution-layer rewards: the payload's fee
-    /// recipient before gloas, the bid's from it on.
+    /// recipient before gloas, the bid's from it on. For a blinded block, the
+    /// header's, which is the builder's address rather than the validator's.
     pub fn fee_recipient(&self) -> ethlambda_types::beacon::primitives::ExecutionAddress {
         match &self.contents {
             Contents::WithBlobProofs { block, .. } | Contents::WithCellProofs { block, .. } => {
@@ -404,6 +601,7 @@ impl ProducedBlock {
                     .message
                     .fee_recipient
             }
+            Contents::Blinded { block } => block.body.execution_payload_header.fee_recipient,
         }
     }
 
@@ -441,10 +639,12 @@ impl ProducedBlock {
             Contents::Gloas { payload, .. } => {
                 payload.as_ref().map_or(0, |payload| payload.blobs.len())
             }
+            Contents::Blinded { block } => block.body.blob_kzg_commitments.len(),
         }
     }
 
-    /// Attach `signature` and encode the body `publishBlockV2` expects.
+    /// Attach `signature` and encode the body `publishBlockV2` expects, or
+    /// `publishBlindedBlockV2` for a blinded block.
     ///
     /// Consumes the block: the proofs and blobs are moved into the published
     /// body rather than copied, and a blob is 128 KiB, so a six-blob block
@@ -481,6 +681,11 @@ impl ProducedBlock {
             // this body, and are expected to have been taken out already by
             // `take_gloas_payload`.
             Contents::Gloas { block, .. } => gloas::SignedBeaconBlock {
+                message: block,
+                signature,
+            }
+            .to_ssz(),
+            Contents::Blinded { block } => SignedBlindedBeaconBlock {
                 message: block,
                 signature,
             }
@@ -767,6 +972,51 @@ mod tests {
         for fork in [ForkName::Capella, ForkName::Deneb] {
             let err =
                 ProducedBlock::from_ssz(fork, &contents_bytes(0, 0)).expect_err("must refuse");
+            assert!(
+                matches!(err, Error::InconsistentResponse(_)),
+                "{} gave {err:?}",
+                fork.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn a_blinded_block_decodes_and_keeps_the_full_blocks_root() {
+        let full = empty_block_for(5, 7);
+        let blinded = BlindedBeaconBlock::from(full.clone());
+
+        let produced =
+            ProducedBlock::from_blinded_ssz(ForkName::Fulu, &blinded.to_ssz()).expect("decodes");
+
+        assert!(produced.is_blinded());
+        assert_eq!(produced.slot(), 5);
+        assert_eq!(produced.proposer_index(), 7);
+        assert_eq!(produced.block_root(), full.hash_tree_root());
+        assert_eq!(
+            produced.header().hash_tree_root(),
+            full.hash_tree_root(),
+            "the header the signer is sent is the full block's"
+        );
+        assert_eq!(produced.blob_count(), 0);
+    }
+
+    #[test]
+    fn a_signed_blinded_block_encodes_as_signed_blinded_beacon_block() {
+        let blinded = BlindedBeaconBlock::from(empty_block_for(5, 7));
+        let produced =
+            ProducedBlock::from_blinded_ssz(ForkName::Electra, &blinded.to_ssz()).expect("ok");
+
+        let signed = produced.into_signed_ssz(BlsSignature([6; 96]));
+        let decoded = SignedBlindedBeaconBlock::from_ssz_bytes(&signed).expect("decodes");
+        assert_eq!(decoded.message, blinded);
+        assert_eq!(decoded.signature, BlsSignature([6; 96]));
+    }
+
+    #[test]
+    fn a_blinded_block_for_gloas_or_deneb_is_refused() {
+        let bytes = BlindedBeaconBlock::from(empty_block_for(5, 7)).to_ssz();
+        for fork in [ForkName::Gloas, ForkName::Deneb] {
+            let err = ProducedBlock::from_blinded_ssz(fork, &bytes).expect_err("must refuse");
             assert!(
                 matches!(err, Error::InconsistentResponse(_)),
                 "{} gave {err:?}",

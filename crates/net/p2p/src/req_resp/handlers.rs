@@ -17,6 +17,7 @@ use ethlambda_storage::{Chain, Store};
 use libp2p::{PeerId, request_response};
 use rand::seq::SliceRandom;
 use spawned_concurrency::tasks::{Context, send_after};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
 
@@ -40,7 +41,7 @@ use super::{
     messages::{ResponseCode, error_message},
 };
 use crate::beacon::BeaconWire;
-use crate::beacon::column_checks;
+use crate::beacon::column_checks::{self, ColumnVerdict};
 use crate::beacon::decode::fork_at_slot;
 use crate::beacon::handler::{self as beacon_handler, StatusVersion};
 use crate::beacon::messages::{
@@ -53,12 +54,13 @@ use crate::beacon::transition;
 use crate::discovery::enr::node_id_from_peer_id;
 use crate::lean::messages::{BlocksByRootRequest, RequestedBlockRoots, Status};
 use crate::lean::protocols::MAX_REQUEST_BLOCKS;
+use crate::peer_heads::{self, Report};
 use crate::req_resp::messages::BlocksByRangeRequest;
 use crate::{
-    BACKOFF_MULTIPLIER, CustodyWait, INITIAL_BACKOFF_MS, MAX_FETCH_RETRIES, MAX_SYNC_RANGE,
-    P2PServer, PendingColumnRequest, PendingRequest, PendingRequestKind, RANGE_BATCH_CUSTODY_WAIT,
-    RangeSyncState, ReqRespProtocol, ReqRespRequestId, UNKNOWN_CUSTODY_RANGE_PEERS, metrics,
-    p2p_protocol,
+    BACKOFF_MULTIPLIER, BatchBlock, CustodyWait, INITIAL_BACKOFF_MS, MAX_FETCH_RETRIES,
+    MAX_SYNC_RANGE, P2PServer, PendingColumnRequest, PendingRequest, PendingRequestKind,
+    RANGE_BATCH_CUSTODY_WAIT, RangeSyncState, ReqRespProtocol, ReqRespRequestId,
+    UNKNOWN_CUSTODY_RANGE_PEERS, metrics, p2p_protocol,
 };
 use ethlambda_types::time::unix_now_ms;
 use libp2p::request_response::ResponseChannel;
@@ -125,7 +127,7 @@ pub async fn handle_req_resp_message(
                             kind = "beacon_status_request",
                             peer_count, "P2P message received"
                         );
-                        handle_status_request(server, peer, peer_status, channel).await;
+                        handle_status_request(server, peer, peer_status, channel, ctx).await;
                     }
                     Request::Ping(ping) => {
                         trace!(kind = "beacon_ping", peer_count, "P2P message received");
@@ -247,11 +249,20 @@ pub async fn handle_req_resp_message(
                             // event: this response is the terminal outcome for
                             // the id either way.
                             match server.outbound_requests.remove(&request_id) {
-                                Some(PendingRequestKind::Columns(block_root, requested)) => {
+                                Some(PendingRequestKind::Columns {
+                                    block_root,
+                                    columns,
+                                    lookup,
+                                }) => {
+                                    let request = ColumnRequest {
+                                        block_root,
+                                        lookup,
+                                        peer,
+                                        columns,
+                                    };
                                     handle_data_column_sidecars_response(
-                                        server, peer, block_root, &requested, sidecars, ctx,
-                                    )
-                                    .await;
+                                        server, request, sidecars, ctx,
+                                    );
                                 }
                                 Some(PendingRequestKind::ColumnRange {
                                     start_slot,
@@ -313,9 +324,11 @@ pub async fn handle_req_resp_message(
                                 Some(PendingRequestKind::EnvelopeRange {
                                     start_slot,
                                     end_slot,
+                                    session,
                                 }) => {
+                                    let span = (start_slot, end_slot);
                                     handle_envelopes_by_range_response(
-                                        server, peer, start_slot, end_slot, envelopes, ctx,
+                                        server, peer, span, session, envelopes, ctx,
                                     )
                                     .await;
                                 }
@@ -325,7 +338,7 @@ pub async fn handle_req_resp_message(
                                 Some(
                                     kind @ (PendingRequestKind::Root(_)
                                     | PendingRequestKind::Range { .. }
-                                    | PendingRequestKind::Columns(..)
+                                    | PendingRequestKind::Columns { .. }
                                     | PendingRequestKind::ColumnRange { .. }),
                                 ) => {
                                     error!(
@@ -384,7 +397,7 @@ pub async fn handle_req_resp_message(
                                 // data column protocol, which answers with
                                 // `DataColumnSidecars`, never with `Blocks`.
                                 Some(
-                                    kind @ (PendingRequestKind::Columns(..)
+                                    kind @ (PendingRequestKind::Columns { .. }
                                     | PendingRequestKind::ColumnRange { .. }
                                     | PendingRequestKind::EnvelopeRoot(_)
                                     | PendingRequestKind::EnvelopeRange { .. }),
@@ -406,8 +419,8 @@ pub async fn handle_req_resp_message(
                         debug!(%peer, ?code, %error_str, "Received error response");
 
                         match server.outbound_requests.remove(&request_id) {
-                            Some(PendingRequestKind::Range { .. }) => {
-                                fail_range_request(server, &peer);
+                            Some(PendingRequestKind::Range { end_slot, .. }) => {
+                                fail_range_request(server, &peer, end_slot);
                             }
                             Some(PendingRequestKind::Root(root)) => {
                                 // An error response completes the exchange, so
@@ -416,11 +429,21 @@ pub async fn handle_req_resp_message(
                                 // forever and deduplicates every later fetch.
                                 handle_fetch_failure(server, root, peer, ctx).await;
                             }
-                            Some(PendingRequestKind::Columns(block_root, _)) => {
+                            Some(PendingRequestKind::Columns {
+                                block_root,
+                                columns,
+                                lookup,
+                            }) => {
                                 // Same reasoning as the `Root` arm above: an
                                 // error response is the whole exchange, so
-                                // this is the only place that can retire it.
-                                handle_column_fetch_failure(server, block_root, peer, ctx).await;
+                                // this is the only place that can settle it.
+                                let request = ColumnRequest {
+                                    block_root,
+                                    lookup,
+                                    peer,
+                                    columns,
+                                };
+                                handle_column_fetch_failure(server, request, ctx);
                             }
                             // Nothing to retire: a range prefetch has no
                             // pending entry and nothing waits on it. A peer
@@ -435,10 +458,20 @@ pub async fn handle_req_resp_message(
                             // Nothing retries it, and the chain actor re-asks
                             // by root; but range pacing waits on the answer,
                             // so it must be released here.
-                            Some(PendingRequestKind::EnvelopeRange { .. }) => {
-                                release_envelope_gate(server, ctx).await;
+                            Some(PendingRequestKind::EnvelopeRange { session, .. }) => {
+                                release_envelope_gate(server, ctx, session).await;
                             }
-                            None => {}
+                            // An untracked request. A `Status` answered with
+                            // an error (`RateLimited`, say) ends a handshake
+                            // as surely as a failure does, or the peer would
+                            // never be refreshed. Carrying no head, it does
+                            // not count as the handshake's answer (see
+                            // `PeerHeads::answered`).
+                            None => {
+                                if is_status_protocol(request_id.protocol) {
+                                    server.peer_heads.end_status_request(&peer);
+                                }
+                            }
                         }
                     }
                 }
@@ -467,7 +500,7 @@ pub async fn handle_req_resp_message(
                     start_slot,
                     end_slot,
                 }) => {
-                    fail_range_request(server, &peer);
+                    fail_range_request(server, &peer, end_slot);
                     debug!(
                         %peer,
                         start_slot,
@@ -475,8 +508,18 @@ pub async fn handle_req_resp_message(
                         "BlocksByRange request failed; retry is disabled"
                     );
                 }
-                Some(PendingRequestKind::Columns(block_root, _)) => {
-                    handle_column_fetch_failure(server, block_root, peer, ctx).await;
+                Some(PendingRequestKind::Columns {
+                    block_root,
+                    columns,
+                    lookup,
+                }) => {
+                    let request = ColumnRequest {
+                        block_root,
+                        lookup,
+                        peer,
+                        columns,
+                    };
+                    handle_column_fetch_failure(server, request, ctx);
                 }
                 // Nothing waits on a range prefetch, so a failure is only
                 // worth a line: the blocks it rode alongside have their own
@@ -499,6 +542,7 @@ pub async fn handle_req_resp_message(
                 Some(PendingRequestKind::EnvelopeRange {
                     start_slot,
                     end_slot,
+                    session,
                 }) => {
                     debug!(
                         %peer,
@@ -506,7 +550,7 @@ pub async fn handle_req_resp_message(
                         end_slot,
                         "ExecutionPayloadEnvelopesByRange request failed; envelopes fall back to the by-root path"
                     );
-                    release_envelope_gate(server, ctx).await;
+                    release_envelope_gate(server, ctx, session).await;
                 }
                 // The handshake is the only *tracked* request kind absent
                 // here: every other outcome for a `Root`, `Range` or `Columns`
@@ -514,12 +558,20 @@ pub async fn handle_req_resp_message(
                 // untracked handshake or an id this process never recorded.
                 // Only the former is worth acting on: a peer that has dropped
                 // `status/1` refuses the stream outright, and without a
-                // handshake it never enters the sync peer set at all.
+                // handshake it never enters the sync peer set at all. Only a
+                // refused `status/1` is retried at once, on `status/2`. A
+                // refused `status/2` is not, or the two would bounce off a
+                // peer that speaks neither; it is noted instead, so the next
+                // refresh asks in `status/1` rather than repeating a version
+                // the peer has dropped (a refresh asks in whichever version
+                // the peer last answered).
                 None => {
-                    if matches!(
+                    let unsupported = matches!(
                         error,
                         request_response::OutboundFailure::UnsupportedProtocols
-                    ) {
+                    );
+                    if on_status_failure(server, peer, request_id.protocol, unsupported) {
+                        // The handshake goes on, on `status/2`.
                         crate::beacon::handler::retry_status_on_other_version(server, peer).await;
                     }
                 }
@@ -579,6 +631,17 @@ pub(super) fn respond(
         .send_response(channel, Response::success(payload));
 }
 
+/// Whether `protocol` is one of the `Status` protocols, whose requests
+/// `outbound_requests` does not track.
+fn is_status_protocol(protocol: ReqRespProtocol) -> bool {
+    matches!(
+        protocol,
+        ReqRespProtocol::LeanStatus
+            | ReqRespProtocol::BeaconStatusV1
+            | ReqRespProtocol::BeaconStatusV2
+    )
+}
+
 /// Answer a request with an error code and a reason.
 pub(super) fn refuse(
     server: &mut P2PServer,
@@ -600,40 +663,122 @@ async fn handle_lean_status_request(
     trace!(finalized_slot=%request.finalized.slot, head_slot=%request.head.slot, "Received status request from peer {peer}");
     let our_status = build_status(&server.store);
     respond(server, channel, ResponsePayload::LeanStatus(our_status));
+
+    // A peer's `Status` request tells us its head as surely as its answer to
+    // ours does, and it postpones our own refresh to that peer (see
+    // `PeerHeads::due_for_refresh`). Between two nodes whose refresh timers
+    // fire at different points in the slot, one of them only ever receives
+    // requests, so a request that shows a lead has to be able to start the
+    // sync too. Lighthouse does the same: both go through `process_status`.
+    // At most one a slot per peer is acted on: requests are not rate limited
+    // on the wire, and each now reads the store and may start a batch.
+    // Connected first, so a request handled after the disconnect does not
+    // use up the next connection's slot.
+    let wall_slot = crate::wall_clock_slot(&server.store);
+    if server.connected_peers.contains_key(&peer) && server.peer_heads.inbound_due(peer, wall_slot)
+    {
+        on_lean_status_request(server, peer, &request).await;
+    }
 }
 
-async fn handle_lean_status_response(server: &mut P2PServer, status: Status, peer: PeerId) {
-    trace!(finalized_slot=%status.finalized.slot, head_slot=%status.head.slot, "Received status response from peer {peer}");
+/// A lean peer's own `Status` request, once answered: recorded, and synced
+/// towards like an answer to a refresh, whose lead it is held to since it
+/// arrives as often as one.
+async fn on_lean_status_request(server: &mut P2PServer, peer: PeerId, status: &Status) {
+    let refresh_lead = Some(peer_heads::thresholds(&server.store).peer_lead);
+    on_lean_status(server, peer, status, refresh_lead).await;
+}
 
-    let our_head_slot = server.store.head_slot();
-    if status.head.slot <= our_head_slot {
+/// Record a lean peer's `Status`, whether its request or its answer to ours,
+/// and start or extend a range sync when it leaves this node behind (see
+/// [`status_sync_target`] for `refresh_lead`).
+async fn on_lean_status(
+    server: &mut P2PServer,
+    peer: PeerId,
+    status: &Status,
+    refresh_lead: Option<u64>,
+) {
+    // A head this node already imported leaves nothing to fetch from this
+    // peer, and one past the clock or from a peer already gone is not synced
+    // towards at all.
+    if peer_heads::observe(server, peer, status.head.slot, status.head.root) != Report::Counted {
         return;
     }
-    let gap = status.head.slot - our_head_slot;
+    let our_head_slot = server.store.head_slot();
+    if sync_towards_peer(server, peer, status.head.slot, our_head_slot, refresh_lead) {
+        request_next_range_batch(server).await;
+        trace!(%peer, "Long-range sync: using BlocksByRange");
+    }
+}
+
+/// Start a range sync towards `peer`'s advertised head, or extend the running
+/// one, when [`status_sync_target`] says its `Status` leaves this node behind.
+/// Returns whether it did, for the caller to send the next batch over its own
+/// chain's protocol. A batch already in flight stays the only one: the next
+/// goes out when it completes.
+fn sync_towards_peer(
+    server: &mut P2PServer,
+    peer: PeerId,
+    peer_head_slot: u64,
+    head_slot: u64,
+    refresh_lead: Option<u64>,
+) -> bool {
+    // A peer that just failed a range request is not synced towards again
+    // for a refresh interval (see `PeerHeads::range_cooling_down`), nor one
+    // whose blocks left the head where it was (see `PeerHeads::suspects`).
+    let wall_slot = crate::wall_clock_slot(&server.store);
+    let cooldown = peer_heads::thresholds(&server.store).status_refresh_slots;
+    if server
+        .peer_heads
+        .range_cooling_down(&peer, wall_slot, cooldown)
+        || server.peer_heads.is_suspect(&peer)
+    {
+        return false;
+    }
+    let fetched_through = server.range_fetched_through;
+    let Some(target_range) =
+        status_sync_target(fetched_through, head_slot, peer_head_slot, refresh_lead)
+    else {
+        return false;
+    };
     debug!(
         %peer,
-        peer_head_slot = status.head.slot,
-        local_head_slot = our_head_slot,
-        slot_gap = gap,
-        "Peer status head is ahead of local head"
+        peer_head_slot,
+        head_slot,
+        fetched_through,
+        start_slot = target_range.start,
+        end_exclusive = target_range.end,
+        "Peer status head is ahead of what has been fetched"
     );
-
-    let start_slot = our_head_slot.saturating_add(1);
-    let end_exclusive = start_slot.saturating_add(gap.min(MAX_SYNC_RANGE));
-
+    let end_exclusive = target_range.end;
     match &mut server.range_sync_state {
-        Some(state) => state.merge_peer(peer, status.head.slot, end_exclusive),
+        Some(state) => state.merge_peer(peer, peer_head_slot, end_exclusive),
         None => {
-            server.range_sync_state = Some(RangeSyncState::new(
-                start_slot..end_exclusive,
-                peer,
-                status.head.slot,
-            ));
+            server.range_sync_state = Some(RangeSyncState::new(target_range, peer, peer_head_slot));
         }
     }
+    true
+}
 
-    request_next_range_batch(server).await;
-    trace!(%peer, start_slot, gap, "Long-range sync: using BlocksByRange");
+/// Record the peer's answer to our `Status`, and start or extend range sync
+/// when [`status_sync_target`] says it leaves this node behind.
+///
+/// Measured from the higher of the store's head and
+/// [`P2PServer::range_fetched_through`], as beacon's is: a range session that
+/// handed its blocks to the chain actor and completed leaves them queued
+/// behind the actor's mailbox, and an answer measured from the head alone
+/// would fetch them all again.
+async fn handle_lean_status_response(server: &mut P2PServer, status: Status, peer: PeerId) {
+    trace!(finalized_slot=%status.finalized.slot, head_slot=%status.head.slot, "Received status response from peer {peer}");
+    // Checked first, so an answer delivered after the disconnect does not
+    // count against the next connection's handshake.
+    let connected = server.connected_peers.contains_key(&peer);
+    if connected {
+        server.peer_heads.end_status_request(&peer);
+    }
+    let refresh = connected && server.peer_heads.answer_is_refresh(peer);
+    let refresh_lead = refresh.then(|| peer_heads::thresholds(&server.store).peer_lead);
+    on_lean_status(server, peer, &status, refresh_lead).await;
 }
 
 async fn handle_lean_blocks_by_root_request(
@@ -814,41 +959,89 @@ async fn handle_lean_blocks_by_range_response(
 ) {
     trace!(%peer, count = blocks.len(), "Received BlocksByRange response");
 
+    let blocks: Vec<_> = blocks
+        .into_iter()
+        .filter(|block| {
+            let slot = block.message.slot;
+            let in_range = (start_slot..=end_slot).contains(&slot);
+            if !in_range {
+                debug!(%peer, %slot, start_slot, end_slot, "Received block outside requested range");
+            }
+            in_range
+        })
+        .collect();
+    // No block in the range asked for is as good as no answer, below the head
+    // the peer claims too, although an honest chain can skip every slot of
+    // such a span: the two cannot be told apart from here, and a peer excused
+    // for it would take a batch on every `Status` it sends, the session's
+    // cursor never moving past the span (see the stall window in
+    // `docs/spec_deviations.md`).
     if blocks.is_empty() {
-        fail_range_request(server, &peer);
-        debug!(%peer, start_slot, end_slot, "Received empty BlocksByRange response");
+        fail_range_request(server, &peer, end_slot);
+        debug!(%peer, start_slot, end_slot, "Received no block in the requested range");
         return;
     }
 
     let Some(ref blockchain) = server.blockchain else {
-        server.range_sync_state = None;
+        server.end_range_session();
         debug!(%peer, "No blockchain handler available");
         return;
     };
 
+    // The lowest block's parent links this batch to the one below it; see
+    // `HeadWatch::note_delivery`.
+    let first = blocks
+        .iter()
+        .map(|block| &block.message)
+        .min_by_key(|block| block.slot)
+        .map(|block| BatchBlock {
+            slot: block.slot,
+            root: block.parent_root,
+        });
+    let mut handed_over_through: Option<BatchBlock> = None;
     for block in blocks {
         let slot = block.message.slot;
-
-        if slot < start_slot || slot > end_slot {
-            debug!(%peer, %slot, start_slot, end_slot, "Received block outside requested range");
-            continue;
-        }
-
         let block_root = block.message.hash_tree_root();
-        if let Err(err) = blockchain.new_block(
+        let handed_over = blockchain.new_block(
             SignedBeaconBlock::Lean(block),
             BlockSource::Sync,
             BlockArrival::now(),
             BlockAnnouncement::Silent,
-        ) {
-            error!(
+        );
+        match handed_over {
+            // Highest slot handed to the actor, not the highest imported; see
+            // `range_sync_target`.
+            Ok(_) => {
+                server.range_fetched_through = server.range_fetched_through.max(slot);
+                if handed_over_through.is_none_or(|last| last.slot < slot) {
+                    handed_over_through = Some(BatchBlock {
+                        slot,
+                        root: block_root,
+                    });
+                }
+            }
+            Err(err) => error!(
                 %err, %slot, %peer,
                 block_root = %ethlambda_types::ShortRoot(&block_root.0),
                 "Failed to forward range-fetched block to blockchain"
-            );
+            ),
         }
     }
 
+    // Whether what was handed over imports is judged by the head: reaching it
+    // ends the peer's run of failures, and a whole window without reaching it
+    // makes the peer a suspect (see `expire_range_watermark`).
+    let (Some(first), Some(last)) = (first, handed_over_through) else {
+        // Nothing reached the chain actor, whose mailbox is gone: the session
+        // makes no progress, and the peer is not to blame.
+        server.end_range_session();
+        return;
+    };
+    // Judged by the end it was asked for, unless the next batch shows the
+    // slots after its last block empty (see `HeadWatch::note_delivery`).
+    server
+        .head_watch
+        .note_delivery(peer, end_slot, first, Some(last));
     if let Some(state) = &mut server.range_sync_state {
         state.complete_batch(end_slot);
         if range_session_exhausted(state) {
@@ -1039,9 +1232,9 @@ pub(crate) fn record_peer_custody(server: &mut P2PServer, peer: PeerId, custody_
 /// The peers known to custody `column`, among those currently connected.
 ///
 /// A peer with no entry is omitted rather than assumed: its custody is unknown,
-/// and [`fetch_data_columns_from_peer`] falls back to the whole connected set
-/// when this comes back empty, so an unknown peer is still reachable — just not
-/// preferred over one we know holds the column.
+/// and [`fetch_data_columns_from_peer`] asks such a peer for a column no known
+/// custodian covers, so an unknown peer is still reachable — just not preferred
+/// over one we know holds the column.
 pub(crate) fn columns_custodied_by(server: &P2PServer, column: u64) -> Vec<PeerId> {
     server
         .connected_peers
@@ -1060,14 +1253,22 @@ pub(crate) fn columns_custodied_by(server: &P2PServer, column: u64) -> Vec<PeerI
 /// somewhere it can actually be answered.
 ///
 /// Returns one entry per chosen peer with the columns that peer holds, plus the
-/// columns no connected peer is known to custody. Mirrors lighthouse's
-/// `select_columns_by_range_peers_to_request`: pick per column, prefer the peer
-/// carrying the fewest of this lookup's columns so one peer is not asked for
-/// everything, and report the gap rather than papering over it.
+/// columns no connected peer outside `exclude` is known to custody. Mirrors
+/// lighthouse's `select_columns_by_range_peers_to_request`: pick per column,
+/// prefer the peer carrying the fewest of this lookup's columns so one peer is
+/// not asked for everything, and report the gap rather than papering over it.
+///
+/// A custodian already asked for a column without delivering it (`missed`)
+/// is not asked for it again, unless `retry_missed` (the block is at the tip,
+/// where it may simply not have had the column yet): then it comes after
+/// every other custodian of that column, so a retry tries someone new first
+/// and comes back to it when it is the only one.
 fn group_columns_by_custody_peer(
     server: &P2PServer,
     columns: &[u64],
     exclude: &HashSet<PeerId>,
+    missed: &HashSet<(PeerId, u64)>,
+    retry_missed: bool,
 ) -> (HashMap<PeerId, Vec<u64>>, Vec<u64>) {
     let mut by_peer: HashMap<PeerId, Vec<u64>> = HashMap::new();
     let mut uncovered = Vec::new();
@@ -1076,13 +1277,15 @@ fn group_columns_by_custody_peer(
         let candidates: Vec<PeerId> = columns_custodied_by(server, column)
             .into_iter()
             .filter(|peer| !exclude.contains(peer))
+            .filter(|peer| retry_missed || !missed.contains(&(*peer, column)))
             .collect();
         // `min_by_key` over the load already assigned in this same call, with
         // the peer id breaking ties so the choice is deterministic for a given
         // peer set rather than dependent on HashSet iteration order.
-        let chosen = candidates
-            .iter()
-            .min_by_key(|peer| (by_peer.get(*peer).map_or(0, Vec::len), **peer));
+        let chosen = candidates.iter().min_by_key(|peer| {
+            let load = by_peer.get(*peer).map_or(0, Vec::len);
+            (missed.contains(&(**peer, column)), load, **peer)
+        });
         match chosen {
             Some(&peer) => by_peer.entry(peer).or_default().push(column),
             None => uncovered.push(column),
@@ -1092,9 +1295,23 @@ fn group_columns_by_custody_peer(
     (by_peer, uncovered)
 }
 
-/// Ask a connected peer for specific columns of `block_root`, mirroring
-/// [`fetch_block_from_peer`]'s peer selection, dedup and retry bookkeeping
-/// against `pending_column_requests` rather than `pending_root_requests`.
+/// A fresh id for a column lookup, which its requests carry (see
+/// [`PendingColumnRequest::lookup`]).
+fn next_column_lookup() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Ask connected peers for `columns` of `block_root`, starting a lookup in
+/// `pending_column_requests` or adding to the one already there. Returns
+/// whether any request went out.
+///
+/// Each column goes to a peer known to custody it; see
+/// [`plan_column_requests`] for where the rest go. Peers this lookup has
+/// written off (`failed_peers`) are not asked. A column with nobody left to
+/// go to is not asked at all: the lookup ends once nothing else is open (see
+/// [`retire_column_lookup`]), and the chain actor's per-slot re-ask starts a
+/// new one against whatever peers it has then.
 ///
 /// Beacon-only, unconditionally: unlike [`fetch_block_from_peer`], which has
 /// to dispatch on `server.wire` because both chains serve a block-shaped
@@ -1112,76 +1329,22 @@ pub async fn fetch_data_columns_from_peer(
         return false;
     }
 
-    // Same pool-narrowing-then-fallback shape as `fetch_block_from_peer`.
-    let failed = server
-        .pending_column_requests
-        .get(&block_root)
-        .map(|p| &p.failed_peers);
-    let pool: Vec<_> = if failed.is_none_or(|f| f.is_empty()) {
-        server.connected_peers.keys().copied().collect()
-    } else {
-        let failed = failed.unwrap();
-        server
-            .connected_peers
-            .keys()
-            .copied()
-            .filter(|p| !failed.contains(p))
-            .collect()
-    };
+    let plan = plan_column_requests(server, block_root, &columns);
+    let excluded = plan.excluded;
+    let lookup = plan.lookup;
 
-    let pool = if pool.is_empty() {
-        debug!(%block_root, "All peers failed for this lookup, retrying with full peer set");
-        if let Some(pending) = server.pending_column_requests.get_mut(&block_root) {
-            pending.failed_peers.clear();
-        }
-        server.connected_peers.keys().copied().collect()
-    } else {
-        pool
-    };
-    let excluded = server.connected_peers.len() - pool.len();
-
-    // Aim each column at a peer that custodies it. Whatever no connected peer
-    // is known to custody falls back to one random peer from the pool, which
-    // is all this function could ever do before: it may hold the column and
-    // simply not have told us its count yet.
-    let exclude: HashSet<PeerId> = server
-        .connected_peers
-        .keys()
-        .filter(|peer| !pool.contains(peer))
-        .copied()
-        .collect();
-    let (mut by_peer, uncovered) = group_columns_by_custody_peer(server, &columns, &exclude);
-
-    if !uncovered.is_empty() {
-        match pool.choose(&mut rand::thread_rng()) {
-            Some(&peer) => {
-                debug!(
-                    %block_root,
-                    %peer,
-                    count = uncovered.len(),
-                    "No connected peer is known to custody these columns; asking one at random"
-                );
-                by_peer.entry(peer).or_default().extend(uncovered);
-            }
-            None => {
-                debug!(%block_root, "Failed to select random peer");
-                return false;
-            }
-        }
-    }
-
-    let mut sent_count = 0usize;
-    for (peer, columns) in by_peer {
-        let count = columns.len();
-        let requested = columns.clone();
-        let column_indices = match ColumnIndices::try_from(columns) {
+    let mut sent: Vec<(PeerId, Vec<u64>)> = Vec::new();
+    for (peer, peer_columns) in plan.by_peer {
+        let count = peer_columns.len();
+        let column_indices = match ColumnIndices::try_from(peer_columns.clone()) {
             Ok(indices) => indices,
             Err(err) => {
-                // A caller asking for more than one block's worth of columns is a
-                // programming error on the chain-actor side, not a peer or wire
-                // fault, so this does not retry.
+                // Unreachable: a lookup holds distinct column indices, so no
+                // request can name more than NUMBER_OF_COLUMNS of them. Were it
+                // ever reached, these columns would stay unasked, and the lookup
+                // would end once nothing else of it is on the wire.
                 error!(%block_root, ?err, "Too many columns requested in one DataColumnsByRoot lookup");
-                return false;
+                continue;
             }
         };
         let identifier = DataColumnsByRootIdentifier {
@@ -1202,40 +1365,184 @@ pub async fn fetch_data_columns_from_peer(
             debug!(%block_root, %peer, "Failed to send DataColumnsByRoot request (swarm adapter closed)");
             continue;
         };
-        server.outbound_requests.insert(
-            request_id,
-            PendingRequestKind::Columns(block_root, requested),
-        );
-        sent_count += 1;
+        let kind = PendingRequestKind::Columns {
+            block_root,
+            columns: peer_columns.clone(),
+            lookup,
+        };
+        server.outbound_requests.insert(request_id, kind);
+        sent.push((peer, peer_columns));
     }
 
-    if sent_count == 0 {
+    if sent.is_empty() {
         return false;
     }
 
-    // `or_insert` rather than unconditional insert: a retry re-enters here
-    // with the same root already tracked, and must not reset `attempts` back
-    // to a fresh lookup's value.
-    let pending =
-        server
-            .pending_column_requests
-            .entry(block_root)
-            .or_insert(PendingColumnRequest {
-                columns,
-                attempts: 1,
-                failed_peers: HashSet::new(),
-                in_flight: 0,
-                last_asked: Instant::now(),
-            });
-    // Set rather than added to: every request from the previous round has
-    // already reported back, since this round only starts once the last one
-    // did (see `PendingColumnRequest::in_flight`).
-    pending.in_flight = sent_count;
-    // Each round's own timestamp, not the lookup's first: a ladder still
+    // `or_insert_with` rather than an unconditional insert: a retry re-enters
+    // here with the same root already tracked, and must not reset `attempts`
+    // back to a fresh lookup's value. A new lookup tracks every column it was
+    // asked for, sent or not, so one nobody could be asked for still counts
+    // as missing.
+    let pending = server
+        .pending_column_requests
+        .entry(block_root)
+        .or_insert_with(|| PendingColumnRequest::new(columns, lookup));
+    for (peer, peer_columns) in sent {
+        if plan.beyond_custody == Some(peer) {
+            pending.asked_beyond_custody = true;
+        }
+        for column in peer_columns {
+            pending.asked.insert(column, peer);
+        }
+    }
+    // Each send's own timestamp, not the lookup's first: a ladder still
     // working through the peer set is alive, however long it has been running.
     pending.last_asked = Instant::now();
 
     true
+}
+
+/// Which peer [`fetch_data_columns_from_peer`] asks for which column.
+struct ColumnPlan {
+    /// The lookup's id: the existing one's, or a fresh one's.
+    lookup: u64,
+    by_peer: HashMap<PeerId, Vec<u64>>,
+    /// How many connected peers the lookup's history rules out.
+    excluded: usize,
+    /// The peer asked for columns outside its known custody, if one is.
+    beyond_custody: Option<PeerId>,
+}
+
+/// Plan the requests for `columns` of `block_root`'s lookup (a new one when
+/// there is none yet).
+///
+/// Each column goes to a peer known to custody it. Whatever no known
+/// custodian covers goes to a peer whose custody is unknown, the same bet the
+/// range path makes (see [`peers_of_unknown_custody`]), one peer taking as many
+/// of those columns as it may be asked for, so they cost as few requests as
+/// possible.
+///
+/// A peer that already answered this lookup without a column is asked for it
+/// again only while the block is at the tip (its slot is the wall clock's or
+/// later), and then after every peer that has not: at the tip it may have
+/// received the column since, as `hold_block_for_columns` explains. Past the
+/// tip there is no gossip left to bring it, so asking again would only spend
+/// the ladder; that peer is still asked for the columns it has not missed. A
+/// lookup that has not read the block's slot yet counts as past the tip.
+///
+/// Only when no peer of unknown custody can take an uncovered column does it
+/// go to a peer that has said what it keeps, and only once per lookup. Such a
+/// peer may hold more than it custodies, and asking one at random each slot is
+/// all this node did before custody was known; but walking every one of them,
+/// a round each, is what a lookup for a column nobody holds used to cost.
+fn plan_column_requests(server: &P2PServer, block_root: H256, columns: &[u64]) -> ColumnPlan {
+    let no_peers = HashSet::new();
+    let no_misses = HashSet::new();
+    let pending = server.pending_column_requests.get(&block_root);
+    let lookup = pending.map_or_else(next_column_lookup, |pending| pending.lookup);
+    let failed = pending.map_or(&no_peers, |pending| &pending.failed_peers);
+    let missed = pending.map_or(&no_misses, |pending| &pending.missed);
+    let beyond_custody_spent = pending.is_some_and(|pending| pending.asked_beyond_custody);
+    let wall_slot = server.wire.beacon().map(BeaconWire::wall_slot);
+    let at_tip = pending
+        .and_then(|pending| pending.slot)
+        .zip(wall_slot)
+        .is_some_and(|(slot, now)| slot >= now);
+
+    let (mut by_peer, uncovered) =
+        group_columns_by_custody_peer(server, columns, failed, missed, at_tip);
+    let excluded = failed
+        .iter()
+        .filter(|peer| server.connected_peers.contains_key(*peer))
+        .count();
+    let mut plan = ColumnPlan {
+        lookup,
+        by_peer: HashMap::new(),
+        excluded,
+        beyond_custody: None,
+    };
+
+    let may_ask = |peer: &PeerId, column: u64| at_tip || !missed.contains(&(*peer, column));
+    let misses = |peer: &PeerId, columns: &[u64]| {
+        columns
+            .iter()
+            .filter(|&&column| missed.contains(&(*peer, column)))
+            .count()
+    };
+    let unknown: Vec<PeerId> = peers_of_unknown_custody(server, usize::MAX)
+        .into_iter()
+        .filter(|peer| !failed.contains(peer))
+        .collect();
+    let mut remaining = uncovered;
+    let mut picked: HashSet<PeerId> = HashSet::new();
+    while !remaining.is_empty() {
+        let candidates: Vec<PeerId> = unknown
+            .iter()
+            .filter(|peer| !picked.contains(*peer))
+            .filter(|peer| remaining.iter().any(|&column| may_ask(peer, column)))
+            .copied()
+            .collect();
+        let Some(fewest) = candidates.iter().map(|peer| misses(peer, &remaining)).min() else {
+            break;
+        };
+        let least_missed: Vec<PeerId> = candidates
+            .into_iter()
+            .filter(|peer| misses(peer, &remaining) == fewest)
+            .collect();
+        let Some(&peer) = least_missed.choose(&mut rand::thread_rng()) else {
+            break;
+        };
+        let (asked, left): (Vec<u64>, Vec<u64>) = remaining
+            .iter()
+            .partition(|&&column| may_ask(&peer, column));
+        debug!(
+            %block_root,
+            %peer,
+            count = asked.len(),
+            "No connected peer is known to custody these columns; asking one whose custody is unknown"
+        );
+        picked.insert(peer);
+        by_peer.entry(peer).or_default().extend(asked);
+        remaining = left;
+    }
+
+    if !remaining.is_empty() && !beyond_custody_spent {
+        let known: Vec<PeerId> = server
+            .connected_peers
+            .keys()
+            .filter(|peer| server.peer_custody.contains_key(*peer) && !failed.contains(*peer))
+            .filter(|peer| {
+                remaining
+                    .iter()
+                    .any(|&column| !missed.contains(&(**peer, column)))
+            })
+            .copied()
+            .collect();
+        if let Some(&peer) = known.choose(&mut rand::thread_rng()) {
+            let (asked, left): (Vec<u64>, Vec<u64>) = remaining
+                .iter()
+                .partition(|&&column| !missed.contains(&(peer, column)));
+            debug!(
+                %block_root,
+                %peer,
+                count = asked.len(),
+                "No peer of unknown custody can take these columns; asking one beyond its custody, once"
+            );
+            plan.beyond_custody = Some(peer);
+            by_peer.entry(peer).or_default().extend(asked);
+            remaining = left;
+        }
+    }
+
+    if !remaining.is_empty() {
+        debug!(
+            %block_root,
+            count = remaining.len(),
+            "No connected peer is known to custody these columns, and none is left to ask"
+        );
+    }
+    plan.by_peer = by_peer;
+    plan
 }
 
 async fn request_next_range_batch(server: &mut P2PServer) -> bool {
@@ -1277,7 +1584,7 @@ async fn request_next_range_batch(server: &mut P2PServer) -> bool {
             count,
             "Failed to send BlocksByRange request"
         );
-        fail_range_request(server, &peer);
+        fail_range_request(server, &peer, batch.end.saturating_sub(1));
         return false;
     };
 
@@ -1391,7 +1698,7 @@ pub(super) async fn request_next_beacon_range_batch(
             planned,
             "Failed to send BeaconBlocksByRange request"
         );
-        fail_range_request(server, &peer);
+        fail_range_request(server, &peer, batch.end.saturating_sub(1));
         return false;
     }
 
@@ -1495,7 +1802,47 @@ fn columns_without_known_custodian(server: &P2PServer, columns: &[u64]) -> Vec<u
         .collect()
 }
 
-fn fail_range_request(server: &mut P2PServer, peer: &PeerId) {
+/// Act on a failed untracked request to `peer` over `protocol`, where
+/// `unsupported` says the peer refused the protocol outright. Only a `Status`
+/// request is acted on. Returns whether to retry the handshake on
+/// `status/2`, which leaves it out; any other failure of a `Status` request
+/// ends it.
+fn on_status_failure(
+    server: &mut P2PServer,
+    peer: PeerId,
+    protocol: ReqRespProtocol,
+    unsupported: bool,
+) -> bool {
+    let refused = unsupported && server.connected_peers.contains_key(&peer);
+    if protocol == ReqRespProtocol::BeaconStatusV2 && refused {
+        // A peer asked in `status/2` either answered in it before (and has
+        // dropped it) or refused `status/1` just now: on a peer last noted as
+        // `status/1`, both are refused, and refreshing it is pointless.
+        if server.peer_heads.status_version(&peer) == StatusVersion::V1 {
+            server.peer_heads.mute(peer);
+        } else {
+            server
+                .peer_heads
+                .note_status_version(peer, StatusVersion::V1);
+        }
+    }
+    if protocol == ReqRespProtocol::BeaconStatusV1 && refused {
+        return true;
+    }
+    if is_status_protocol(protocol) {
+        // A handshake that failed is over: the refresh takes its place. A
+        // failed refresh changes nothing here.
+        server.peer_heads.end_status_request(&peer);
+    }
+    false
+}
+
+/// Count a failed range request, whose last slot is `end_slot`, against
+/// `peer` (a cooldown, and suspicion once they add up; see
+/// [`peer_heads::note_range_failure`]), and take it out of the range session,
+/// which ends with no peer left.
+fn fail_range_request(server: &mut P2PServer, peer: &PeerId, end_slot: u64) {
+    peer_heads::note_range_failure(server, peer, end_slot);
     let should_clear = if let Some(state) = &mut server.range_sync_state {
         state.fail_peer(peer);
         state.peer_set.is_empty()
@@ -1503,8 +1850,11 @@ fn fail_range_request(server: &mut P2PServer, peer: &PeerId) {
         false
     };
 
+    // With no peer left the session ends the one way every other path ends
+    // it, its requests with it. None should be out, one batch being in
+    // flight at a time, but one left would complete a later session's batch.
     if should_clear {
-        server.range_sync_state = None;
+        server.end_range_session();
     }
 }
 
@@ -1554,89 +1904,184 @@ pub(super) fn retire_root_attempt(pending: &mut PendingRequest, peer: PeerId) ->
     Some(Duration::from_millis(backoff_ms))
 }
 
-/// Retire one failed attempt at fetching `block_root`'s missing columns.
-///
-/// Mirrors [`handle_fetch_failure`]'s funnel and invariant: every path that
-/// ends an attempt must come through here, or `block_root` stays in
-/// `pending_column_requests` and `fetch_missing_columns` folds every later
-/// call into it rather than starting a second lookup, for the life of the
-/// process.
-///
-/// `MAX_FETCH_RETRIES` attempts, each bounded by the request-response layer's
-/// own per-request timeout and spaced by the doubling backoff below, is the
-/// whole bound on how long a lookup persists; see the comment above that
-/// constant's definition. A held block is reclaimed by finality on its own
-/// schedule regardless, and the ladder stays well inside that window.
-async fn handle_column_fetch_failure(
-    server: &mut P2PServer,
-    block_root: H256,
-    peer: PeerId,
-    ctx: &Context<P2PServer>,
-) {
-    let Some(pending) = server.pending_column_requests.get_mut(&block_root) else {
-        return;
-    };
+/// One request of a column lookup: which lookup sent it, to whom, and for
+/// which columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ColumnRequest {
+    pub(crate) block_root: H256,
+    /// The lookup that sent it (see [`PendingColumnRequest::lookup`]).
+    pub(crate) lookup: u64,
+    pub(crate) peer: PeerId,
+    /// The columns it asked for.
+    pub(crate) columns: Vec<u64>,
+}
 
-    match retire_column_attempt(pending, peer) {
-        ColumnAttemptOutcome::RoundIncomplete { in_flight } => {
-            trace!(
-                %block_root,
-                %peer,
-                in_flight,
-                "One peer of this column lookup failed; waiting for the rest of the round"
-            );
-        }
-        ColumnAttemptOutcome::GiveUp { attempts } => {
-            error!(%block_root, %peer, attempts,
-                   "Data column fetch failed after max retries, giving up");
-            server.pending_column_requests.remove(&block_root);
-            metrics::inc_data_column_fetch_failure("max_retries");
-        }
-        ColumnAttemptOutcome::Retry { attempts, backoff } => {
-            debug!(%block_root, %peer, attempts, ?backoff, "Data column fetch failed, scheduling retry");
-            send_after(
-                backoff,
-                ctx.clone(),
-                p2p_protocol::RetryDataColumnFetch { block_root },
-            );
-        }
+/// How one request of a column lookup ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ColumnReport {
+    pub(crate) request: ColumnRequest,
+    pub(crate) reply: ColumnReply,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ColumnReply {
+    /// No answer: the request failed on the wire, timed out, or was refused
+    /// with an error response.
+    Failed,
+    /// An answer, with each sidecar it carried for the request and what the
+    /// chain checks made of it. Empty when it carried none.
+    Answered(Vec<(u64, ColumnVerdict)>),
+}
+
+impl ColumnReport {
+    /// The requested columns whose sidecars passed the checks, or were already
+    /// stored.
+    fn delivered(&self) -> Vec<u64> {
+        let ColumnReply::Answered(verdicts) = &self.reply else {
+            return Vec::new();
+        };
+        verdicts
+            .iter()
+            .filter(|(column, verdict)| {
+                *verdict == ColumnVerdict::Delivered && self.request.columns.contains(column)
+            })
+            .map(|(column, _)| *column)
+            .collect()
+    }
+
+    /// Whether the peer is not asked again in this lookup: its request failed,
+    /// or it sent a sidecar the checks refused.
+    ///
+    /// An answer without a column is not held against the peer, whether it
+    /// was asked as a known custodian or on the chance that it held the
+    /// column. The specification lets a peer answer with what it has, and at
+    /// the tip a peer often has not received the column yet, which is why the
+    /// chain actor waits a slot before asking for a block still at the tip
+    /// (see `hold_block_for_columns`). Such a peer is recorded in `missed`
+    /// instead (see `plan_column_requests` for when it is asked again).
+    fn peer_at_fault(&self) -> bool {
+        matches!(self.reply, ColumnReply::Failed) || self.sent_invalid()
+    }
+
+    /// Whether the answer carried a sidecar the checks refused.
+    fn sent_invalid(&self) -> bool {
+        let ColumnReply::Answered(verdicts) = &self.reply else {
+            return false;
+        };
+        verdicts
+            .iter()
+            .any(|(_, verdict)| *verdict == ColumnVerdict::Rejected)
     }
 }
 
-/// What a failed request means for the lookup it belonged to.
+/// What one request reporting back means for its lookup.
 #[derive(Debug, PartialEq, Eq)]
 enum ColumnAttemptOutcome {
-    /// Other requests from this same attempt are still open, so the attempt
-    /// has no outcome yet.
-    RoundIncomplete { in_flight: usize },
-    /// The ladder is exhausted; the caller retires the lookup.
-    GiveUp { attempts: u32 },
-    /// The attempt is spent and another is due after `backoff`.
+    /// Every column the lookup wanted has arrived. The lookup is retired.
+    Complete,
+    /// Nothing to ask for now: every column still missing is on the wire with
+    /// another request (`asked` columns are), or a retry already due will ask
+    /// for it.
+    Waiting { asked: usize },
+    /// Ask for whatever no open request covers after `backoff`: zero, and no
+    /// attempt spent, when the request delivered everything it asked for.
     Retry { attempts: u32, backoff: Duration },
+    /// The ladder is exhausted. The lookup is retired.
+    GiveUp { attempts: u32 },
 }
 
-/// Charge `peer`'s failure against `pending` and say what follows.
+/// Settle one request of `pending` and say what follows.
 ///
-/// Split out from [`handle_column_fetch_failure`] so the round arithmetic can
-/// be tested without an actor context: everything the decision depends on is in
-/// `pending`, and everything it causes (the store mutation, the metric, the
-/// timer) is the caller's.
+/// Split out from [`report_column_request`] so the arithmetic can be tested
+/// without a server: everything the decision depends on is in `pending` and
+/// the report.
 ///
-/// One attempt is one round, however many peers it was split across. While any
-/// request of the round is still open, a sibling's failure is not the attempt's
-/// outcome: the round may still be answered, and treating each failure as its
-/// own attempt would burn the ladder several times faster *and* schedule one
-/// fan-out per failure, which squares with every retry.
-fn retire_column_attempt(pending: &mut PendingColumnRequest, peer: PeerId) -> ColumnAttemptOutcome {
-    pending.failed_peers.insert(peer);
-    pending.in_flight = pending.in_flight.saturating_sub(1);
+/// A lookup is split across the peers that custody its columns, so each
+/// request settles its own columns only: what it delivered leaves the lookup,
+/// and what it left out is asked again at once (after the backoff), without
+/// waiting for the lookup's other requests, which may be waiting out a request
+/// timeout. A lookup used to be retired on its first non-empty answer, which
+/// left every column asked of another peer to wait for the chain actor's next
+/// per-slot re-ask: on a devnet, about one gloas envelope in twenty waited
+/// ~11.7 s for its columns.
+///
+/// Only a request that left out a column it was asked for spends an attempt
+/// and doubles the backoff. A request that delivered its whole share spent
+/// nothing: what is left is another request's, or a column merged into the
+/// lookup after it was sent, which is asked for at once. However many of a
+/// lookup's requests come back short, one retry is due at a time, and it asks
+/// for all of their leftovers.
+///
+/// A short request whose leftover rides on a retry already due spends nothing
+/// either, even when that retry is the zero-backoff one a whole share
+/// scheduled: one leftover can then be asked again without backing off. That
+/// is bounded: it takes a whole share to schedule such a retry, a whole share
+/// takes columns off the lookup, and the next request to come back short
+/// after the retry has fired spends an attempt as usual.
+fn settle_column_report(
+    pending: &mut PendingColumnRequest,
+    report: &ColumnReport,
+) -> ColumnAttemptOutcome {
+    let request = &report.request;
+    let delivered = report.delivered();
+    pending.columns.retain(|column| !delivered.contains(column));
 
-    if pending.in_flight > 0 {
-        return ColumnAttemptOutcome::RoundIncomplete {
-            in_flight: pending.in_flight,
+    // A request of a lookup this one replaced: its columns are here all the
+    // same, but it is not one of this lookup's requests, so it closes none of
+    // them and spends nothing. A peer that sent an invalid sidecar for this
+    // root is still not one to ask for it again; a failure, though, may be
+    // what got the old lookup replaced, and says little about the peer now.
+    if request.lookup != pending.lookup {
+        if report.sent_invalid() {
+            pending.failed_peers.insert(request.peer);
+        }
+        return if pending.columns.is_empty() {
+            ColumnAttemptOutcome::Complete
+        } else {
+            ColumnAttemptOutcome::Waiting {
+                asked: pending.asked.len(),
+            }
         };
     }
 
+    for column in &request.columns {
+        if pending.asked.get(column) == Some(&request.peer) {
+            pending.asked.remove(column);
+        }
+    }
+    if pending.columns.is_empty() {
+        return ColumnAttemptOutcome::Complete;
+    }
+
+    let left_out: Vec<u64> = request
+        .columns
+        .iter()
+        .copied()
+        .filter(|column| !delivered.contains(column))
+        .collect();
+    for &column in &left_out {
+        pending.missed.insert((request.peer, column));
+    }
+    if report.peer_at_fault() {
+        pending.failed_peers.insert(request.peer);
+    }
+
+    if pending.retry_due || pending.unasked().is_empty() {
+        return ColumnAttemptOutcome::Waiting {
+            asked: pending.asked.len(),
+        };
+    }
+
+    let missed = left_out
+        .iter()
+        .any(|column| pending.columns.contains(column));
+    if !missed {
+        pending.retry_due = true;
+        return ColumnAttemptOutcome::Retry {
+            attempts: pending.attempts,
+            backoff: Duration::ZERO,
+        };
+    }
     if pending.attempts >= MAX_FETCH_RETRIES {
         return ColumnAttemptOutcome::GiveUp {
             attempts: pending.attempts,
@@ -1646,11 +2091,270 @@ fn retire_column_attempt(pending: &mut PendingColumnRequest, peer: PeerId) -> Co
     let backoff_ms = INITIAL_BACKOFF_MS * BACKOFF_MULTIPLIER.pow(pending.attempts - 1);
     let attempts = pending.attempts;
     pending.attempts += 1;
-
+    pending.retry_due = true;
     ColumnAttemptOutcome::Retry {
         attempts,
         backoff: Duration::from_millis(backoff_ms),
     }
+}
+
+/// Settle `report` against its lookup, retiring the lookup when it is complete
+/// or its ladder has run out. `None` when no lookup is waiting on this root:
+/// it completed, gave up, or ran out of peers to ask before this request
+/// reported back.
+///
+/// Every request of a lookup must report through here exactly once, or its
+/// columns stay on the wire for good and are never asked again until the
+/// lookup goes stale (see `STALE_COLUMN_LOOKUP`).
+fn report_column_request(
+    server: &mut P2PServer,
+    report: &ColumnReport,
+) -> Option<ColumnAttemptOutcome> {
+    let block_root = report.request.block_root;
+    let pending = server.pending_column_requests.get_mut(&block_root)?;
+    let outcome = settle_column_report(pending, report);
+    match outcome {
+        ColumnAttemptOutcome::Complete => {
+            retire_column_lookup(server, block_root, Retirement::Complete);
+        }
+        ColumnAttemptOutcome::GiveUp { attempts } => {
+            // A ladder spent only on columns no connected peer is known to
+            // keep has found nobody holding them, which is not a fault of
+            // this node's or of any peer's.
+            let uncovered_only =
+                server
+                    .pending_column_requests
+                    .get(&block_root)
+                    .is_some_and(|pending| {
+                        pending
+                            .columns
+                            .iter()
+                            .all(|&column| columns_custodied_by(server, column).is_empty())
+                    });
+            let why = if uncovered_only {
+                Retirement::NobodyToAsk
+            } else {
+                let peer = report.request.peer;
+                Retirement::GaveUp { attempts, peer }
+            };
+            retire_column_lookup(server, block_root, why);
+        }
+        ColumnAttemptOutcome::Waiting { .. } | ColumnAttemptOutcome::Retry { .. } => {}
+    }
+    Some(outcome)
+}
+
+/// Settle one request of a column lookup and schedule what follows: a failed
+/// one from the request-response layer, an answer once its sidecars have been
+/// through the checks.
+pub(crate) fn settle_column_request(
+    server: &mut P2PServer,
+    report: ColumnReport,
+    ctx: &Context<P2PServer>,
+) {
+    if let Some(outcome) = report_column_request(server, &report) {
+        follow_column_attempt(&report.request, &outcome, ctx);
+    }
+}
+
+/// A column request that got no answer: failed on the wire, timed out, or was
+/// refused with an error response.
+fn handle_column_fetch_failure(
+    server: &mut P2PServer,
+    request: ColumnRequest,
+    ctx: &Context<P2PServer>,
+) {
+    let report = ColumnReport {
+        request,
+        reply: ColumnReply::Failed,
+    };
+    settle_column_request(server, report, ctx);
+}
+
+/// Schedule what [`report_column_request`] decided. A retired lookup has
+/// nothing left to schedule: [`retire_column_lookup`] already said why.
+fn follow_column_attempt(
+    request: &ColumnRequest,
+    outcome: &ColumnAttemptOutcome,
+    ctx: &Context<P2PServer>,
+) {
+    let block_root = request.block_root;
+    let peer = request.peer;
+    match *outcome {
+        ColumnAttemptOutcome::Waiting { asked } => {
+            trace!(
+                %block_root,
+                %peer,
+                asked,
+                "A data column request reported back; the rest of the lookup is still on the wire"
+            );
+        }
+        ColumnAttemptOutcome::Retry { attempts, backoff } => {
+            debug!(%block_root, %peer, attempts, ?backoff, "Data column lookup still missing columns, scheduling retry");
+            let retry = p2p_protocol::RetryDataColumnFetch {
+                block_root,
+                lookup: request.lookup,
+            };
+            send_after(backoff, ctx.clone(), retry);
+        }
+        ColumnAttemptOutcome::Complete | ColumnAttemptOutcome::GiveUp { .. } => {}
+    }
+}
+
+/// Why a column lookup ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Retirement {
+    /// Every column it wanted has arrived.
+    Complete,
+    /// The ladder ran out, ending on a request to `peer`.
+    GaveUp { attempts: u32, peer: PeerId },
+    /// Nobody connected was found holding what is still missing: nothing is
+    /// on the wire and no peer is left to ask (none is known to custody it,
+    /// or every one asked past the tip answered without it), or the ladder
+    /// ran out on columns no connected peer is known to custody.
+    NobodyToAsk,
+    /// Nothing is on the wire, and every connected peer has been written off
+    /// in this lookup (a failed request or a refused sidecar), so whether one
+    /// of them holds what is missing was never learned.
+    PeersExhausted,
+    /// Nothing is on the wire, and nothing is connected at all.
+    NoPeers,
+}
+
+/// Retire `block_root`'s lookup, saying why. The one place a lookup ends;
+/// `fetch_missing_columns` also drops a stale one to start its replacement.
+///
+/// A lookup that ends short of its columns is not lost for good: the chain
+/// actor asks again on every slot tick for every block or envelope still
+/// held, and that ask starts a new lookup against whatever peers this node
+/// has by then.
+fn retire_column_lookup(server: &mut P2PServer, block_root: H256, why: Retirement) {
+    let Some(pending) = server.pending_column_requests.remove(&block_root) else {
+        return;
+    };
+    match why {
+        Retirement::Complete => {
+            trace!(%block_root, "Every column of this data column lookup has arrived");
+        }
+        Retirement::GaveUp { attempts, peer } => {
+            error!(%block_root, %peer, attempts,
+                   "Data column fetch failed after max retries, giving up");
+            metrics::inc_data_column_fetch_failure("max_retries");
+        }
+        // Not an error, unlike running out of retries: the columns are not
+        // anywhere this node can reach yet, and the next re-ask may find a
+        // peer that connected since.
+        Retirement::NobodyToAsk => {
+            let missing = pending.columns;
+            debug!(
+                %block_root,
+                ?missing,
+                "No connected peer is left to ask for these columns; leaving them to the next re-ask"
+            );
+            metrics::inc_data_column_fetch_failure("no_custodian");
+        }
+        // The old lookup cleared its written-off peers and asked them all
+        // again; the next re-ask's fresh lookup does that now, a slot later.
+        Retirement::PeersExhausted => {
+            let missing = pending.columns;
+            debug!(
+                %block_root,
+                ?missing,
+                "Every connected peer failed this lookup; leaving its columns to the next re-ask"
+            );
+            metrics::inc_data_column_fetch_failure("peers_exhausted");
+        }
+        // Counted as `no_peers` where the send found nobody connected.
+        Retirement::NoPeers => {
+            debug!(%block_root, "No connected peers to ask for this lookup's columns");
+        }
+    }
+}
+
+/// The retry a column lookup scheduled for what its requests left out.
+pub(crate) async fn retry_column_lookup(server: &mut P2PServer, block_root: H256, lookup: u64) {
+    let Some(pending) = server
+        .pending_column_requests
+        .get_mut(&block_root)
+        .filter(|pending| pending.lookup == lookup)
+    else {
+        trace!(%block_root, "Data column lookup ended during backoff, skipping retry");
+        return;
+    };
+    pending.retry_due = false;
+    ask_unasked_columns(server, block_root).await;
+}
+
+/// Ask for the columns of `block_root`'s lookup that no open request covers.
+///
+/// The store is read first: gossip often delivers a column while a lookup
+/// started at the tip is still asking for it, and asking again would download
+/// a sidecar the checks then drop as already stored. When that leaves nothing
+/// missing, the lookup is complete. When something is missing but none of it
+/// can be asked for and nothing is on the wire, the lookup ends: nothing would
+/// ever ask for it again within it.
+pub(crate) async fn ask_unasked_columns(server: &mut P2PServer, block_root: H256) {
+    drop_stored_columns(server, block_root);
+    let Some(pending) = server.pending_column_requests.get(&block_root) else {
+        return;
+    };
+    if pending.columns.is_empty() {
+        retire_column_lookup(server, block_root, Retirement::Complete);
+        return;
+    }
+    let unasked = pending.unasked();
+    if unasked.is_empty() {
+        return;
+    }
+    let sent = fetch_data_columns_from_peer(server, block_root, unasked).await;
+    let open = server
+        .pending_column_requests
+        .get(&block_root)
+        .is_some_and(|pending| !pending.asked.is_empty());
+    if !sent && !open {
+        let all_failed = server
+            .pending_column_requests
+            .get(&block_root)
+            .is_some_and(|pending| {
+                server
+                    .connected_peers
+                    .keys()
+                    .all(|peer| pending.failed_peers.contains(peer))
+            });
+        let why = if server.connected_peers.is_empty() {
+            Retirement::NoPeers
+        } else if all_failed {
+            Retirement::PeersExhausted
+        } else {
+            Retirement::NobodyToAsk
+        };
+        retire_column_lookup(server, block_root, why);
+    }
+}
+
+/// Take off `block_root`'s lookup the columns the store already holds.
+///
+/// The block's slot is read once per lookup, and only here: on beacon,
+/// [`Store::block_entry`] decodes the whole block. A block the store does not
+/// have leaves the lookup as it is.
+fn drop_stored_columns(server: &mut P2PServer, block_root: H256) {
+    let store = &server.store;
+    let Some(pending) = server.pending_column_requests.get_mut(&block_root) else {
+        return;
+    };
+    let slot = match pending.slot {
+        Some(slot) => slot,
+        None => {
+            let Some((slot, _)) = store.block_entry(&block_root) else {
+                return;
+            };
+            pending.slot = Some(slot);
+            slot
+        }
+    };
+    pending
+        .columns
+        .retain(|&column| !store.has_data_column(slot, &block_root, column));
 }
 
 /// The beacon wire, or a refusal sent on `channel`.
@@ -1684,19 +2388,17 @@ fn beacon_wire_or_refuse(
 ///
 /// Does not use [`beacon_wire_or_refuse`]: that helper takes `&mut P2PServer`
 /// and returns a `&BeaconWire` tied to its whole lifetime, which is fine for
-/// [`handle_ping`] and [`handle_metadata_request`] below, neither of which
-/// needs another field of `server` alive at the same time. This handler does:
-/// `build_status` now reads `&server.store` alongside `wire`, and a `wire`
-/// borrowed through that helper's `&mut P2PServer` parameter would hold the
-/// whole server borrowed for as long as it lives, not just `server.wire`,
-/// which would make `&server.store` a conflicting borrow. Reading
-/// `server.wire.beacon()` directly, as below, borrows only that one field, so
-/// `&server.store` can be taken alongside it.
+/// [`handle_ping`] and [`handle_metadata_request`] below, which need nothing
+/// else of `server` while it lives. This handler reads the peer's digest
+/// against `wire` and then needs `server` again (the cached `Status`, the
+/// peer's records), so it reads `server.wire.beacon()` directly: a borrow of
+/// that one field, which ends where `wire` is last used.
 async fn handle_status_request(
     server: &mut P2PServer,
     peer: PeerId,
     peer_status: BeaconStatus,
     channel: ResponseChannel<Response>,
+    ctx: &Context<P2PServer>,
 ) {
     if server.wire.beacon().is_none() {
         warn!(%peer, "Beacon request arrived on a lean node; refusing");
@@ -1711,29 +2413,96 @@ async fn handle_status_request(
     // Re-taken as a shared borrow of just `server.wire`, now that the
     // `refuse` above (which needs `&mut server`) is behind us.
     let wire = server.wire.beacon().expect("checked above");
+    let peer_digest = peer_status.fork_digest();
+    let our_digest = wire.fork_digest;
+    let held = wire.holds_digest(peer_digest);
+    // Recorded only from a digest this node syncs from, as an answer is
+    // below: a peer still on a superseded digest is not on the chain being
+    // followed.
+    let syncable = held && transition::is_syncable_digest(wire, peer_digest, unix_now_ms());
 
-    if !wire.holds_digest(peer_status.fork_digest()) {
+    // Answered first, so recording the peer's head (store lookups, possibly a
+    // range batch) never holds up the answer. Cached (see
+    // `P2PServer::beacon_status_v2`), however many requests arrive.
+    let Some(our_status_v2) = server.beacon_status_v2() else {
+        return;
+    };
+    let our_status =
+        beacon_handler::status_in_version(&our_status_v2, StatusVersion::of(&peer_status));
+    respond(server, channel, ResponsePayload::Status(our_status));
+
+    // Recorded only for a peer still connected: `forget` has already run for
+    // one that is not.
+    // At most one request a slot per peer is acted on, as on lean.
+    let wall_slot = crate::wall_clock_slot(&server.store);
+    let connected = server.connected_peers.contains_key(&peer);
+    // A peer on a digest this node does not sync from has no claim on the
+    // chain being followed, however soon after its last request it says so.
+    // Dropping one is cheap; it is the rest that is paced.
+    if connected && !syncable {
+        peer_heads::drop_claim(server, &peer);
+    }
+    let act_on = connected && server.peer_heads.inbound_due(peer, wall_slot);
+    if act_on {
+        server
+            .peer_heads
+            .note_status_version(peer, StatusVersion::of(&peer_status));
+    }
+    let mut counted = false;
+    if !act_on {
+        // Nothing to record.
+    } else if !held {
         // Not grounds for closing the stream: the peer told us who it is and we
         // answer honestly. Counting it is how a digest that has moved under us
-        // becomes visible.
-        warn!(
-            %peer,
-            peer_digest = %hex::encode(peer_status.fork_digest()),
-            our_digest = %hex::encode(wire.fork_digest),
-            "Peer is on another fork digest"
-        );
-        metrics::inc_beacon_status_digest_mismatch();
+        // becomes visible, so it is counted when the peer moves onto it, not
+        // again on every `Status` the peer sends from there.
+        if server.peer_heads.note_digest(peer, Some(peer_digest)) {
+            warn!(
+                %peer,
+                peer_digest = %hex::encode(peer_digest),
+                our_digest = %hex::encode(our_digest),
+                "Peer is on another fork digest"
+            );
+            metrics::inc_beacon_status_digest_mismatch();
+        } else {
+            debug!(%peer, peer_digest = %hex::encode(peer_digest), "Peer still on another fork digest");
+        }
     } else {
+        server.peer_heads.note_digest(peer, None);
         trace!(
             %peer,
             peer_head_slot = peer_status.head_slot(),
             peer_finalized_epoch = peer_status.finalized_epoch(),
             "Beacon status received"
         );
+        if syncable {
+            let report = peer_heads::observe(
+                server,
+                peer,
+                peer_status.head_slot(),
+                peer_status.head_root(),
+            );
+            counted = report == Report::Counted;
+        }
     }
-    let our_status =
-        beacon_handler::build_status(&server.store, wire, StatusVersion::of(&peer_status));
-    respond(server, channel, ResponsePayload::Status(our_status));
+
+    // As on lean (see `handle_lean_status_request`), a request that shows a
+    // lead starts the sync the way a refresh answer does.
+    if !counted {
+        return;
+    }
+    let head_slot = server.head_slot();
+    let refresh_lead = Some(peer_heads::thresholds(&server.store).peer_lead);
+    if sync_towards_peer(
+        server,
+        peer,
+        peer_status.head_slot(),
+        head_slot,
+        refresh_lead,
+    ) {
+        request_next_beacon_range_batch(server, ctx).await;
+        trace!(%peer, "Beacon long-range sync: using BeaconBlocksByRange");
+    }
 }
 
 /// Answer `ping/1` with our metadata sequence number.
@@ -1789,7 +2558,7 @@ fn handle_goodbye(peer: PeerId, goodbye: Goodbye) {
 /// How far this node has the chain is the higher of two floors, because each
 /// one misses blocks the other sees:
 ///
-/// - `fetched_through` is `server.beacon_fetched_through`, the highest slot a
+/// - `fetched_through` is `server.range_fetched_through`, the highest slot a
 ///   range answer has handed to the chain actor. Delivery is a message and
 ///   import is work, so the store's head lags a delivered batch by the whole
 ///   actor mailbox. Driven off the store's head alone, the live follower kept
@@ -1803,9 +2572,9 @@ fn handle_goodbye(peer: PeerId, goodbye: Goodbye) {
 ///   which held a gossip block 4.2 s in the chain actor's queue. The head is
 ///   a safe floor, since a head block's whole ancestry is already imported.
 ///
-/// Bounded by [`MAX_SYNC_RANGE`], the same ceiling
-/// `handle_lean_status_response` bounds its own request span by.
-fn beacon_sync_target(
+/// Bounded by [`MAX_SYNC_RANGE`], the same ceiling both chains' range syncs
+/// are bounded by.
+fn range_sync_target(
     fetched_through: u64,
     head_slot: u64,
     peer_head_slot: u64,
@@ -1820,14 +2589,38 @@ fn beacon_sync_target(
     Some(start_slot..end_exclusive)
 }
 
-/// Record the peer's answer to our handshake, and start or extend the
-/// anchor-to-head range sync when [`beacon_sync_target`] says it leaves this
+/// The range a peer's `Status` should start or extend a range sync over, on
+/// either chain: [`range_sync_target`], unless the `Status` is an answer to a
+/// *refresh* or the peer's own request (`refresh_lead` is then
+/// `SyncThresholds::peer_lead`) and leads what this node has fetched by no
+/// more than that.
+///
+/// A handshake answer starts a range sync at any lead, as it always has.
+/// Refreshes and requests land every few slots on a node that is keeping up
+/// with gossip, where a peer a slot ahead is ordinary and a one-block range
+/// request would only race gossip; past the lead the sync gate reads as
+/// behind, and one of the two is what notices, since nothing else would
+/// start the sync.
+fn status_sync_target(
+    fetched_through: u64,
+    head_slot: u64,
+    peer_head_slot: u64,
+    refresh_lead: Option<u64>,
+) -> Option<std::ops::Range<u64>> {
+    let target = range_sync_target(fetched_through, head_slot, peer_head_slot)?;
+    match refresh_lead {
+        Some(lead) if target.end - target.start <= lead => None,
+        _ => Some(target),
+    }
+}
+
+/// Record the peer's answer to our `Status`, and start or extend the
+/// anchor-to-head range sync when [`status_sync_target`] says it leaves this
 /// node behind.
 ///
 /// The beacon counterpart of `handle_lean_status_response`: same merge-or-
 /// create on `range_sync_state` and the same kick of the first batch,
-/// differing only in what "behind" is measured against (see
-/// [`beacon_sync_target`]) and in which function sends the batch
+/// differing only in which function sends the batch
 /// ([`request_next_beacon_range_batch`], so the beacon protocol id and
 /// `MAX_REQUEST_BLOCKS_DENEB` apply).
 async fn handle_status_response(
@@ -1836,68 +2629,82 @@ async fn handle_status_response(
     status: BeaconStatus,
     ctx: &Context<P2PServer>,
 ) {
+    // An answer delivered after the disconnect: `forget` has already run, and
+    // nothing recorded now would ever be cleared.
+    if !server.connected_peers.contains_key(&peer) {
+        return;
+    }
+    // Any answer ends the handshake, from whatever digest: the peer may be
+    // refreshed from now on.
+    server.peer_heads.end_status_request(&peer);
     let Some(wire) = server.wire.beacon() else {
         return;
     };
-    if !wire.holds_digest(status.fork_digest()) {
-        warn!(
-            %peer,
-            peer_digest = %hex::encode(status.fork_digest()),
-            our_digest = %hex::encode(wire.fork_digest),
-            "Handshake answered from another fork digest"
-        );
-        metrics::inc_beacon_status_digest_mismatch();
+    let peer_digest = status.fork_digest();
+    let our_digest = wire.fork_digest;
+    let held = wire.holds_digest(peer_digest);
+    let syncable = held && transition::is_syncable_digest(wire, peer_digest, unix_now_ms());
+    server
+        .peer_heads
+        .note_status_version(peer, StatusVersion::of(&status));
+    if !held {
+        // Counted when the peer moves onto the digest, not again on every
+        // refresh of a connection that stays there; see the request side.
+        if server.peer_heads.note_digest(peer, Some(peer_digest)) {
+            warn!(
+                %peer,
+                peer_digest = %hex::encode(peer_digest),
+                our_digest = %hex::encode(our_digest),
+                "Status answered from another fork digest"
+            );
+            metrics::inc_beacon_status_digest_mismatch();
+        } else {
+            debug!(%peer, peer_digest = %hex::encode(peer_digest), "Peer still on another fork digest");
+        }
+        peer_heads::drop_claim(server, &peer);
         return;
     }
+    server.peer_heads.note_digest(peer, None);
     // Answered at any held digest, but only synced from on the current one (or
     // the next, within clock skew): after a boundary, a peer still on the old
     // digest has not upgraded, and its chain is not the one being followed.
-    if !transition::is_syncable_digest(wire, status.fork_digest(), unix_now_ms()) {
+    if !syncable {
         debug!(
             %peer,
-            peer_digest = %hex::encode(status.fork_digest()),
-            our_digest = %hex::encode(wire.fork_digest),
+            peer_digest = %hex::encode(peer_digest),
+            our_digest = %hex::encode(our_digest),
             "Not syncing from a peer on a superseded fork digest"
         );
+        peer_heads::drop_claim(server, &peer);
         return;
     }
+    // The handshake is the first answer this node can sync from, whatever it
+    // shows: one from another digest around a fork boundary must not use up
+    // its any-lead start, but one with a head this node holds (or past the
+    // clock) does, since the handshake found nothing to fetch and later
+    // leads are the refresh's to judge.
+    let refresh = server.peer_heads.answer_is_refresh(peer);
     let peer_head_slot = status.head_slot();
     trace!(
         %peer,
         peer_head_slot,
         peer_finalized_epoch = status.finalized_epoch(),
-        "Beacon handshake complete"
+        refresh,
+        "Beacon Status answered"
     );
-
-    // A whole-block decode per handshake, the same one `build_status` already
-    // pays to send ours.
-    let head_slot = server.store.beacon_head().map_or(0, |(slot, _)| slot);
-    let Some(target_range) =
-        beacon_sync_target(server.beacon_fetched_through, head_slot, peer_head_slot)
-    else {
+    // A head this node already imported leaves nothing to fetch from this
+    // peer (on a node keeping up, that is nearly every refresh answer), and
+    // one past the clock or from a peer already gone is not synced towards.
+    if peer_heads::observe(server, peer, peer_head_slot, status.head_root()) != Report::Counted {
         return;
-    };
-
-    debug!(
-        %peer,
-        peer_head_slot,
-        fetched_through = server.beacon_fetched_through,
-        head_slot,
-        start_slot = target_range.start,
-        end_exclusive = target_range.end,
-        "Beacon peer status head is ahead of what has been fetched"
-    );
-
-    let end_exclusive = target_range.end;
-    match &mut server.range_sync_state {
-        Some(state) => state.merge_peer(peer, peer_head_slot, end_exclusive),
-        None => {
-            server.range_sync_state = Some(RangeSyncState::new(target_range, peer, peer_head_slot));
-        }
     }
 
-    request_next_beacon_range_batch(server, ctx).await;
-    trace!(%peer, "Beacon long-range sync: using BeaconBlocksByRange");
+    let head_slot = server.head_slot();
+    let refresh_lead = refresh.then(|| peer_heads::thresholds(&server.store).peer_lead);
+    if sync_towards_peer(server, peer, peer_head_slot, head_slot, refresh_lead) {
+        request_next_beacon_range_batch(server, ctx).await;
+        trace!(%peer, "Beacon long-range sync: using BeaconBlocksByRange");
+    }
 }
 
 /// Record a pong. Nothing is driven off one yet.
@@ -2328,7 +3135,8 @@ pub(crate) async fn request_beacon_data_columns_by_range(
 
     // No exclusions: unlike a by-root retry, this has no failed-peer history to
     // avoid, and a peer that cannot answer simply returns nothing.
-    let (mut by_peer, uncovered) = group_columns_by_custody_peer(server, &columns, &HashSet::new());
+    let (mut by_peer, uncovered) =
+        group_columns_by_custody_peer(server, &columns, &HashSet::new(), &HashSet::new(), true);
     if !uncovered.is_empty() {
         // "Uncovered" means no peer is *known* to custody these, and custody is
         // only known once a peer's `metadata/3` answer or its ENR `cgc` has
@@ -2430,27 +3238,6 @@ pub async fn request_beacon_block_by_root(
     Some(request_id)
 }
 
-/// Take delivery of a `DataColumnsByRoot` response and run every sidecar it
-/// carried through the chain checks (`beacon::column_checks`), which send the
-/// chain actor the ones that pass. The specification requires a sidecar
-/// obtained by any other means to be treated as if it had arrived on gossip;
-/// the chain checks are gossip's rules less the two that only mean something
-/// on a topic (the subnet and the seen cache), and the chain actor keeps what
-/// reaches it without checking it again, so they are the only checks a
-/// fetched sidecar gets.
-///
-/// Unlike a block-by-root answer, which names exactly one document that
-/// either matches the requested root or doesn't, the specification permits a
-/// peer to return fewer sidecars than were asked for ("Clients MUST respond
-/// with at least one sidecar, if they have it" — not with every one), so a
-/// non-empty answer is treated as this lookup's success regardless of
-/// whether it is the full requested set. Whatever is still missing is the
-/// next task's concern: it is driven by a fresh `fetch_block` call naming
-/// what is still missing once the held block is re-checked, not by this
-/// function retrying for the remainder. Zero sidecars is the one case that is
-/// not success: it means this peer had none of what was asked, and is charged
-/// as a failed attempt the same way an empty `BlocksByRoot` answer is, backed
-/// off and retried against another peer.
 /// Take delivery of a `DataColumnsByRange` prefetch and forward what it carries.
 ///
 /// No failure handling, unlike the by-root path: nothing is waiting on this
@@ -2470,6 +3257,7 @@ async fn handle_data_column_sidecars_range_response(
     end_slot: u64,
     sidecars: Vec<DataColumnSidecar>,
 ) {
+    let received_at = Instant::now();
     let received = sidecars.len();
     trace!(%peer, start_slot, end_slot, received, "Received DataColumnsByRange response");
 
@@ -2493,12 +3281,20 @@ async fn handle_data_column_sidecars_range_response(
         return;
     }
 
-    // One batch through the checks, which forward what passes as one
-    // message. A range answer is the largest batch this node ever takes
-    // delivery of, and it arrives precisely when the chain actor is busiest
-    // draining a backlog, so a message per sidecar would put that many
-    // mailbox hops between the answer and the imports waiting on it.
-    column_checks::check_and_forward(server, in_range);
+    // The whole answer through the checks in one call, which forward per
+    // block: the sidecars that pass as one message and the ones waiting on a
+    // block as another, so at most two per block, not one per sidecar. A range
+    // answer is the largest batch this node ever takes delivery of, and it
+    // arrives precisely when the chain actor is busiest draining a backlog, so
+    // a message per sidecar would put that many mailbox hops between the
+    // answer and the imports waiting on it; a message per block lets the
+    // actor count a block's columns toward availability as soon as that block
+    // is checked, rather than after the slowest block of the span.
+    column_checks::check_and_forward(
+        server,
+        in_range,
+        column_checks::ColumnArrival::received("by_range", received_at),
+    );
 }
 
 /// Keep the sidecars of `sidecars` that answer the request: the requested
@@ -2523,18 +3319,70 @@ fn retain_requested_columns(
     (kept, dropped)
 }
 
-async fn handle_data_column_sidecars_response(
+/// Take delivery of a `DataColumnsByRoot` response and run every sidecar it
+/// carried through the chain checks (`beacon::column_checks`), which send the
+/// chain actor the ones that pass. The specification requires a sidecar
+/// obtained by any other means to be treated as if it had arrived on gossip;
+/// the chain checks are gossip's rules less the two that only mean something
+/// on a topic (the subnet and the seen cache), and the chain actor keeps what
+/// reaches it without checking it again, so they are the only checks a
+/// fetched sidecar gets.
+///
+/// The request's lookup is settled once the checks are done, on what passed
+/// them ([`settle_column_request`], through the actor's own mailbox), not on
+/// what the peer sent: a sidecar with the right root and index can still fail
+/// them, and a gloas one carries no signature. Until then its columns count
+/// as still on the wire, so they are not asked of anyone else meanwhile.
+///
+/// Unlike a block-by-root answer, which names exactly one document that
+/// either matches the requested root or doesn't, the specification permits a
+/// peer to return fewer sidecars than were asked for ("Clients MUST respond
+/// with at least one sidecar, if they have it" — not with every one). So a
+/// short answer settles what it brought, and the rest is asked again (see
+/// [`settle_column_report`]); zero sidecars is the shortest answer, settled
+/// at once since there is nothing to check.
+///
+/// The sidecars are checked and forwarded whether or not a lookup is still
+/// waiting on them: one that already completed, gave up or was replaced has
+/// no use for them, but the chain actor may.
+fn handle_data_column_sidecars_response(
     server: &mut P2PServer,
-    peer: PeerId,
-    block_root: H256,
-    requested: &[u64],
+    request: ColumnRequest,
     sidecars: Vec<DataColumnSidecar>,
     ctx: &Context<P2PServer>,
 ) {
+    let received_at = Instant::now();
+    let back = ctx.clone();
+    let on_checked = move |report: ColumnReport| {
+        let message = p2p_protocol::ColumnAnswerChecked { report };
+        let _ = back
+            .send(message)
+            .inspect_err(|err| warn!(%err, "Failed to settle a checked DataColumnsByRoot answer"));
+    };
+    let outcome = take_column_answer(server, request.clone(), sidecars, received_at, on_checked);
+    if let Some(outcome) = outcome {
+        follow_column_attempt(&request, &outcome, ctx);
+    }
+}
+
+/// [`handle_data_column_sidecars_response`] without the actor: keep what
+/// answers `request`, then either settle an answer with nothing left at once,
+/// or hand the rest to the checks, which call `on_checked` with the report to
+/// settle once they are done. Returns the outcome of a request settled here.
+/// `received_at` is when the answer was delivered, for the telemetry rows.
+fn take_column_answer(
+    server: &mut P2PServer,
+    request: ColumnRequest,
+    sidecars: Vec<DataColumnSidecar>,
+    received_at: Instant,
+    on_checked: impl FnOnce(ColumnReport) + Send + 'static,
+) -> Option<ColumnAttemptOutcome> {
+    let block_root = request.block_root;
+    let peer = request.peer;
     let received = sidecars.len();
     trace!(%peer, %block_root, received, "Received DataColumnsByRoot response");
 
-    let (sidecars, unrequested) = retain_requested_columns(sidecars, block_root, requested);
+    let (sidecars, unrequested) = retain_requested_columns(sidecars, block_root, &request.columns);
     if unrequested > 0 {
         debug!(
             %peer,
@@ -2546,21 +3394,25 @@ async fn handle_data_column_sidecars_response(
 
     if sidecars.is_empty() {
         debug!(%peer, %block_root, "DataColumnsByRoot response carried no sidecars");
-        handle_column_fetch_failure(server, block_root, peer, ctx).await;
-        return;
+        let report = ColumnReport {
+            request,
+            reply: ColumnReply::Answered(Vec::new()),
+        };
+        return report_column_request(server, &report);
     }
-
-    // The lookup is done, whether or not every requested column arrived; see
-    // this function's own doc comment for why a partial answer still retires
-    // the entry rather than triggering a same-lookup retry for the rest.
-    server.pending_column_requests.remove(&block_root);
 
     if server.blockchain.is_none() {
         debug!(%peer, %block_root, "No blockchain handler available");
-        return;
     }
-
-    column_checks::check_and_forward(server, sidecars);
+    let done: column_checks::Done = Box::new(move |verdicts| {
+        on_checked(ColumnReport {
+            request,
+            reply: ColumnReply::Answered(verdicts),
+        });
+    });
+    let arrival = column_checks::ColumnArrival::received("by_root", received_at);
+    column_checks::check_and_forward_then(server, sidecars, arrival, Some(done));
+    None
 }
 
 /// Take delivery of a range answer, checking it against what was asked for,
@@ -2570,7 +3422,8 @@ async fn handle_data_column_sidecars_response(
 /// answer has no counterpart here, because it needs none:
 /// [`handle_blocks_by_root_response`] answers for both wires. A block outside
 /// the range is dropped on its own rather than failing the batch, since the
-/// rest of the answer may still be what was requested. The chunk-level checks
+/// rest of the answer may still be what was requested; an answer with no
+/// block in the range fails it, like an empty one. The chunk-level checks
 /// that *do* fail the whole answer, on the fork digest and the SSZ shape,
 /// already ran in the codec.
 async fn handle_beacon_blocks_by_range_response(
@@ -2583,9 +3436,22 @@ async fn handle_beacon_blocks_by_range_response(
 ) {
     trace!(%peer, count = blocks.len(), "Received beacon blocks response");
 
+    let received = blocks.len();
+    let blocks: Vec<_> = blocks
+        .into_iter()
+        .filter(|block| {
+            let slot = block.slot();
+            let in_range = (start_slot..=end_slot).contains(&slot);
+            if !in_range {
+                debug!(%peer, %slot, start_slot, end_slot, "Beacon block outside requested range");
+            }
+            in_range
+        })
+        .collect();
+    // As on lean: no block in the range asked for is as good as no answer.
     if blocks.is_empty() {
-        fail_range_request(server, &peer);
-        debug!(%peer, start_slot, end_slot, "Received empty BeaconBlocksByRange response");
+        fail_range_request(server, &peer, end_slot);
+        debug!(%peer, start_slot, end_slot, "Received no block in the requested range");
         return;
     }
 
@@ -2593,25 +3459,35 @@ async fn handle_beacon_blocks_by_range_response(
         // No actor to forward into. A range session makes no progress either
         // way, so it is dropped rather than spun uselessly on further
         // batches, matching handle_lean_blocks_by_range_response.
-        server.range_sync_state = None;
+        server.end_range_session();
         debug!(%peer, "No blockchain handler available");
         return;
     };
 
-    let received = blocks.len();
-    let mut accepted = 0usize;
+    let in_range = blocks.len();
     let mut highest_forwarded_slot: Option<u64> = None;
+    // As on lean: the lowest block's parent links this batch to the one
+    // below it, and the highest block's root, when it stops short of the end
+    // asked for, to the one above. That root is a whole-block merkleization,
+    // so it is paid for a short batch alone.
+    let first = blocks
+        .iter()
+        .min_by_key(|block| block.slot())
+        .map(|block| BatchBlock {
+            slot: block.slot(),
+            root: block.parent_root(),
+        });
+    let short_tail = blocks
+        .iter()
+        .max_by_key(|block| block.slot())
+        .filter(|block| block.slot() < end_slot)
+        .map(|block| BatchBlock {
+            slot: block.slot(),
+            root: block.message_hash_tree_root(),
+        });
 
     for block in blocks {
         let slot = block.slot();
-        if slot < start_slot || slot > end_slot {
-            debug!(%peer, %slot, start_slot, end_slot, "Beacon block outside requested range");
-            continue;
-        }
-
-        highest_forwarded_slot =
-            Some(highest_forwarded_slot.map_or(slot, |max: u64| max.max(slot)));
-        accepted += 1;
 
         // No block root in the failure log: reaching it means the actor
         // mailbox send failed, which `%peer` and `%slot` already identify,
@@ -2619,7 +3495,7 @@ async fn handle_beacon_blocks_by_range_response(
         // (execution payload included) that would then be paid for every
         // block on the sync path. [`handle_blocks_by_root_response`] computes
         // one because it has an answer to check; a range batch does not.
-        let _ = blockchain
+        let handed_over = blockchain
             .new_block(
                 block,
                 BlockSource::Sync,
@@ -2629,9 +3505,17 @@ async fn handle_beacon_blocks_by_range_response(
             .inspect_err(
                 |err| error!(%err, %slot, %peer, "Failed to forward beacon block to blockchain"),
             );
+        if handed_over.is_ok() {
+            highest_forwarded_slot = highest_forwarded_slot.max(Some(slot));
+        }
     }
 
-    debug!(%peer, received, accepted, "Beacon blocks received");
+    debug!(%peer, received, in_range, "Beacon blocks received");
+    let (Some(first), Some(highest)) = (first, highest_forwarded_slot) else {
+        // As on lean: nothing reached the chain actor, whose mailbox is gone.
+        server.end_range_session();
+        return;
+    };
 
     // The batch's blocks are all in the actor's mailbox now; ask for the
     // envelopes of the same span only after that. On a gloas span the next
@@ -2646,11 +3530,17 @@ async fn handle_beacon_blocks_by_range_response(
     .await;
 
     // Highest slot *handed to* the actor, not the highest imported: see
-    // [`beacon_sync_target`] for why range sync reads this beside the store's
+    // [`range_sync_target`] for why range sync reads this beside the store's
     // head rather than the head alone.
-    if let Some(highest) = highest_forwarded_slot {
-        server.beacon_fetched_through = server.beacon_fetched_through.max(highest);
-    }
+    // As on lean: what was handed over is judged by the head.
+    server.range_fetched_through = server.range_fetched_through.max(highest);
+    // As on lean: judged by the end it was asked for, unless the next batch
+    // shows the slots after its last block empty. A last block that never
+    // reached the actor links nothing.
+    let short_tail = short_tail.filter(|last| last.slot == highest);
+    server
+        .head_watch
+        .note_delivery(peer, end_slot, first, short_tail);
     if let Some(state) = &mut server.range_sync_state {
         state.complete_batch(end_slot);
         if range_session_exhausted(state) {
@@ -2677,15 +3567,27 @@ async fn retire_unanswered(
 ) {
     match kind {
         PendingRequestKind::Root(root) => handle_fetch_failure(server, root, peer, ctx).await,
-        PendingRequestKind::Range { .. } => fail_range_request(server, &peer),
-        PendingRequestKind::Columns(block_root, _) => {
-            handle_column_fetch_failure(server, block_root, peer, ctx).await;
+        PendingRequestKind::Range { end_slot, .. } => fail_range_request(server, &peer, end_slot),
+        PendingRequestKind::Columns {
+            block_root,
+            columns,
+            lookup,
+        } => {
+            let request = ColumnRequest {
+                block_root,
+                lookup,
+                peer,
+                columns,
+            };
+            handle_column_fetch_failure(server, request, ctx);
         }
         PendingRequestKind::ColumnRange { .. } => {}
         PendingRequestKind::EnvelopeRoot(block_root) => {
             handle_envelope_fetch_failure(server, block_root, peer, ctx).await;
         }
-        PendingRequestKind::EnvelopeRange { .. } => release_envelope_gate(server, ctx).await,
+        PendingRequestKind::EnvelopeRange { session, .. } => {
+            release_envelope_gate(server, ctx, session).await;
+        }
     }
 }
 
@@ -2693,6 +3595,7 @@ async fn retire_unanswered(
 pub(crate) mod tests {
     use super::*;
     use crate::ConnectionDirection;
+    use ethlambda_network_api::sync::SyncThresholds;
     use ethlambda_storage::{ForkCheckpoints, backend::InMemoryBackend};
     use ethlambda_types::beacon::containers::gloas;
     use ethlambda_types::constants::DEFAULT_MILLISECONDS_PER_SLOT;
@@ -2773,13 +3676,17 @@ pub(crate) mod tests {
             blockchain: None,
             wire: built.wire,
             connected_peers: HashMap::new(),
+            peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),
             pending_root_requests: HashMap::new(),
             pending_envelope_requests: HashMap::new(),
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
             range_sync_state: None,
-            beacon_fetched_through: 0,
+            range_fetched_through: 0,
+            beacon_status: None,
+            head_watch: crate::HeadWatch::default(),
+            peer_heads: Default::default(),
             bootnode_addrs: HashMap::new(),
             node_names: HashMap::new(),
             discovery: Some(crate::discovery::dial::DiscoveryState::new(
@@ -2790,6 +3697,9 @@ pub(crate) mod tests {
                 crate::SEEN_BLOCKS_CAPACITY,
             ),
             seen_columns: ethlambda_state_transition::beacon::gossip::SeenColumns::new(
+                crate::SEEN_COLUMNS_CAPACITY,
+            ),
+            engine_published_columns: crate::beacon::engine_columns::PublishedColumns::new(
                 crate::SEEN_COLUMNS_CAPACITY,
             ),
             seen_block_columns: ethlambda_state_transition::beacon::gossip::SeenBlockColumns::new(
@@ -2804,8 +3714,8 @@ pub(crate) mod tests {
                 ),
             seen_aggregates:
                 ethlambda_state_transition::beacon::gossip::aggregate::SeenAggregates::new(
-                    crate::SEEN_AGGREGATES_CAPACITY,
-                    crate::SEEN_AGGREGATES_CAPACITY,
+                    crate::seen_aggregates_capacity(),
+                    crate::seen_aggregates_capacity(),
                 ),
             seen_attestations:
                 ethlambda_state_transition::beacon::gossip::attestation::SeenAttestations::new(
@@ -2839,6 +3749,7 @@ pub(crate) mod tests {
                 crate::BUILDER_VALIDATION_PERMITS,
             )),
             sync_committee_pool: Default::default(),
+            gossip_events: None,
             aggregator_subnets: HashMap::new(),
             peer_scoring: None,
         }
@@ -2884,11 +3795,13 @@ pub(crate) mod tests {
         server.peer_custody.insert(holder_of_2, vec![2]);
         server.peer_custody.insert(holder_of_both, vec![1, 2]);
 
-        let (by_peer, uncovered) = group_columns_by_custody_peer(&server, &[1, 2], &HashSet::new());
+        let (by_peer, uncovered) =
+            group_columns_by_custody_peer(&server, &[1, 2], &HashSet::new(), &HashSet::new(), true);
 
         // Column 3 is nobody's, so it is reported rather than pinned on a peer
         // that would answer empty.
-        let (_, uncovered_3) = group_columns_by_custody_peer(&server, &[3], &HashSet::new());
+        let (_, uncovered_3) =
+            group_columns_by_custody_peer(&server, &[3], &HashSet::new(), &HashSet::new(), true);
         assert_eq!(uncovered_3, vec![3]);
 
         assert!(uncovered.is_empty());
@@ -2913,7 +3826,8 @@ pub(crate) mod tests {
         // "custodies everything": the caller has its own random fallback for
         // this, and silently treating unknown as a holder would put us back to
         // asking arbitrary peers for specific columns.
-        let (by_peer, uncovered) = group_columns_by_custody_peer(&server, &[7], &HashSet::new());
+        let (by_peer, uncovered) =
+            group_columns_by_custody_peer(&server, &[7], &HashSet::new(), &HashSet::new(), true);
 
         assert!(by_peer.is_empty());
         assert_eq!(uncovered, vec![7]);
@@ -2984,7 +3898,7 @@ pub(crate) mod tests {
     fn only_a_range_reaching_fulu_waits_for_column_custodians() {
         let config = Config::mainnet();
         let first_fulu_slot =
-            config.fulu_fork_epoch * ethlambda_types::beacon::preset::SLOTS_PER_EPOCH;
+            config.fulu_fork_epoch * ethlambda_types::beacon::preset::slots_per_epoch();
         let custody = [4, 5];
 
         // Every slot before fulu: no columns exist, so nothing to wait for.
@@ -3018,65 +3932,769 @@ pub(crate) mod tests {
 
         // The exclusion set is how a retry avoids the peer that just failed;
         // custody must not override it, or a retry would loop on one peer.
-        let (by_peer, uncovered) =
-            group_columns_by_custody_peer(&server, &[4], &HashSet::from([failed]));
+        let (by_peer, uncovered) = group_columns_by_custody_peer(
+            &server,
+            &[4],
+            &HashSet::from([failed]),
+            &HashSet::new(),
+            true,
+        );
 
         assert!(by_peer.is_empty());
         assert_eq!(uncovered, vec![4]);
     }
 
+    #[tokio::test]
+    async fn a_custodian_that_missed_a_column_is_asked_after_the_others() {
+        let mut server = unconnected_server().await;
+        let first = PeerId::random();
+        let second = PeerId::random();
+        for peer in [first, second] {
+            server
+                .connected_peers
+                .insert(peer, ConnectionDirection::Inbound);
+            server.peer_custody.insert(peer, vec![4]);
+        }
+        let (asked_first, _) =
+            group_columns_by_custody_peer(&server, &[4], &HashSet::new(), &HashSet::new(), true);
+        let tried = *asked_first.keys().next().expect("a custodian is chosen");
+        let other = if tried == first { second } else { first };
+
+        // A retry tries the custodian that has not missed this column yet.
+        let missed = HashSet::from([(tried, 4)]);
+        let (by_peer, _) =
+            group_columns_by_custody_peer(&server, &[4], &HashSet::new(), &missed, true);
+        assert_eq!(by_peer, HashMap::from([(other, vec![4])]));
+
+        // And comes back to one that has, rather than to nobody: at the tip a
+        // custodian may simply not have had the column yet.
+        let missed = HashSet::from([(first, 4), (second, 4)]);
+        let (by_peer, uncovered) =
+            group_columns_by_custody_peer(&server, &[4], &HashSet::new(), &missed, true);
+        assert_eq!(by_peer.values().flatten().count(), 1);
+        assert!(uncovered.is_empty());
+
+        // Past the tip nothing is still arriving, so it does not.
+        let (by_peer, uncovered) =
+            group_columns_by_custody_peer(&server, &[4], &HashSet::new(), &missed, false);
+        assert!(by_peer.is_empty());
+        assert_eq!(uncovered, vec![4]);
+    }
+
+    /// The id of a lookup built by hand. `next_column_lookup` starts at 1, so
+    /// no lookup started through `fetch_data_columns_from_peer` has it.
+    const LOOKUP: u64 = 0;
+
+    const FIRST_BACKOFF: Duration = Duration::from_millis(INITIAL_BACKOFF_MS);
+
+    fn column_lookup(columns: Vec<u64>, asked: &[(u64, PeerId)]) -> PendingColumnRequest {
+        let mut pending = PendingColumnRequest::new(columns, LOOKUP);
+        pending.asked = asked.iter().copied().collect();
+        pending
+    }
+
+    fn column_request(block_root: H256, peer: PeerId, columns: &[u64]) -> ColumnRequest {
+        ColumnRequest {
+            block_root,
+            lookup: LOOKUP,
+            peer,
+            columns: columns.to_vec(),
+        }
+    }
+
+    fn column_report(peer: PeerId, columns: &[u64], reply: ColumnReply) -> ColumnReport {
+        ColumnReport {
+            request: column_request(H256::repeat_byte(0xC0), peer, columns),
+            reply,
+        }
+    }
+
+    /// An answer carrying `columns`, every one of which passed the checks.
+    fn delivering(columns: &[u64]) -> ColumnReply {
+        let verdicts = columns
+            .iter()
+            .map(|&column| (column, ColumnVerdict::Delivered))
+            .collect();
+        ColumnReply::Answered(verdicts)
+    }
+
     #[test]
-    fn a_split_lookup_spends_one_attempt_however_many_peers_it_used() {
+    fn failures_across_a_split_lookup_share_one_retry() {
         // Three requests open for one root, the shape custody-aware splitting
-        // produces. Before `in_flight`, each failure was its own attempt and
-        // scheduled its own fan-out, so one unanswered lookup against eight
-        // custodians became eight retries, then sixty-four.
-        let mut pending = PendingColumnRequest {
-            columns: vec![1, 2, 3],
-            attempts: 1,
-            failed_peers: HashSet::new(),
-            in_flight: 3,
-            last_asked: Instant::now(),
-        };
+        // produces. Each failure used to be able to schedule its own fan-out,
+        // so one unanswered lookup against eight custodians became eight
+        // retries, then sixty-four. The first failure's leftover is asked
+        // after the first backoff; the others ride on that retry.
+        let [a, b, c] = [PeerId::random(), PeerId::random(), PeerId::random()];
+        let mut pending = column_lookup(vec![1, 2, 3], &[(1, a), (2, b), (3, c)]);
 
+        let failed = column_report(a, &[1], ColumnReply::Failed);
         assert_eq!(
-            retire_column_attempt(&mut pending, PeerId::random()),
-            ColumnAttemptOutcome::RoundIncomplete { in_flight: 2 }
-        );
-        assert_eq!(
-            retire_column_attempt(&mut pending, PeerId::random()),
-            ColumnAttemptOutcome::RoundIncomplete { in_flight: 1 }
-        );
-        assert_eq!(pending.attempts, 1, "the round's attempt is not spent yet");
-
-        // Only the last failure of the round is the attempt's outcome, and it
-        // schedules exactly one retry.
-        assert_eq!(
-            retire_column_attempt(&mut pending, PeerId::random()),
+            settle_column_report(&mut pending, &failed),
             ColumnAttemptOutcome::Retry {
                 attempts: 1,
-                backoff: Duration::from_millis(INITIAL_BACKOFF_MS),
+                backoff: FIRST_BACKOFF,
             }
         );
-        assert_eq!(pending.attempts, 2);
+        let failed = column_report(b, &[2], ColumnReply::Failed);
+        assert_eq!(
+            settle_column_report(&mut pending, &failed),
+            ColumnAttemptOutcome::Waiting { asked: 1 }
+        );
+        let failed = column_report(c, &[3], ColumnReply::Failed);
+        assert_eq!(
+            settle_column_report(&mut pending, &failed),
+            ColumnAttemptOutcome::Waiting { asked: 0 }
+        );
+
+        assert_eq!(pending.attempts, 2, "one attempt for the three failures");
+        assert_eq!(pending.failed_peers, HashSet::from([a, b, c]));
+        assert_eq!(pending.unasked(), vec![1, 2, 3], "all for the one retry");
     }
 
     #[test]
     fn a_column_lookup_gives_up_once_the_ladder_is_exhausted() {
-        let mut pending = PendingColumnRequest {
-            columns: vec![1],
-            attempts: MAX_FETCH_RETRIES,
-            failed_peers: HashSet::new(),
-            in_flight: 1,
-            last_asked: Instant::now(),
-        };
+        let peer = PeerId::random();
+        let mut pending = column_lookup(vec![1], &[(1, peer)]);
+        pending.attempts = MAX_FETCH_RETRIES;
 
+        let failed = column_report(peer, &[1], ColumnReply::Failed);
         assert_eq!(
-            retire_column_attempt(&mut pending, PeerId::random()),
+            settle_column_report(&mut pending, &failed),
             ColumnAttemptOutcome::GiveUp {
                 attempts: MAX_FETCH_RETRIES
             }
         );
+    }
+
+    #[test]
+    fn an_answer_carrying_every_missing_column_completes_the_lookup() {
+        let peer = PeerId::random();
+        let mut pending = column_lookup(vec![1, 2], &[(1, peer), (2, peer)]);
+
+        let answer = column_report(peer, &[1, 2], delivering(&[1, 2]));
+        assert_eq!(
+            settle_column_report(&mut pending, &answer),
+            ColumnAttemptOutcome::Complete
+        );
+        assert!(pending.failed_peers.is_empty());
+    }
+
+    #[test]
+    fn a_short_answer_has_its_leftover_asked_without_waiting_for_its_siblings() {
+        // A custodian of column 1 whose request hangs, and a peer of unknown
+        // custody asked for 2 and 3 that answers with 2 only: the devnet's
+        // shape. The leftover used to wait out the hung request's 10 s
+        // timeout before anything asked for it again.
+        let custodian = PeerId::random();
+        let other = PeerId::random();
+        let mut pending = column_lookup(vec![1, 2, 3], &[(1, custodian), (2, other), (3, other)]);
+
+        let short = column_report(other, &[2, 3], delivering(&[2]));
+        assert_eq!(
+            settle_column_report(&mut pending, &short),
+            ColumnAttemptOutcome::Retry {
+                attempts: 1,
+                backoff: FIRST_BACKOFF,
+            }
+        );
+        assert_eq!(pending.columns, vec![1, 3]);
+        assert_eq!(
+            pending.unasked(),
+            vec![3],
+            "1 is still on the wire with the custodian"
+        );
+        assert!(
+            pending.failed_peers.is_empty(),
+            "at the tip it may not have had 3 yet"
+        );
+        assert!(pending.missed.contains(&(other, 3)));
+    }
+
+    #[test]
+    fn a_custodian_answering_without_its_own_column_is_not_written_off() {
+        // At the tip a custodian often has not received every column yet. It
+        // used to be excluded for the rest of the lookup, leaving its column
+        // to peers known not to keep it.
+        let custodian = PeerId::random();
+        let mut pending = column_lookup(vec![1, 2], &[(1, custodian), (2, custodian)]);
+
+        let short = column_report(custodian, &[1, 2], delivering(&[1]));
+        assert_eq!(
+            settle_column_report(&mut pending, &short),
+            ColumnAttemptOutcome::Retry {
+                attempts: 1,
+                backoff: FIRST_BACKOFF,
+            }
+        );
+        assert!(pending.failed_peers.is_empty());
+        assert!(
+            pending.missed.contains(&(custodian, 2)),
+            "another custodian of 2 is tried first, when there is one"
+        );
+    }
+
+    #[test]
+    fn a_request_that_delivered_its_whole_share_spends_no_attempt() {
+        // Column 4 merged into the lookup after the request for 1 went out.
+        // Nobody failed, so the retry that asks for it is due at once and
+        // spends nothing.
+        let peer = PeerId::random();
+        let mut pending = column_lookup(vec![1, 4], &[(1, peer)]);
+
+        let whole = column_report(peer, &[1], delivering(&[1]));
+        assert_eq!(
+            settle_column_report(&mut pending, &whole),
+            ColumnAttemptOutcome::Retry {
+                attempts: 1,
+                backoff: Duration::ZERO,
+            }
+        );
+        assert_eq!(pending.columns, vec![4]);
+        assert!(pending.failed_peers.is_empty());
+
+        // However many such rounds a lookup takes, one column delivered and
+        // another merged in each time, none of them reaches the end of the
+        // ladder.
+        let rounds = 2 * u64::from(MAX_FETCH_RETRIES);
+        for column in 4..4 + rounds {
+            pending.retry_due = false;
+            pending.asked.insert(column, peer);
+            pending.columns.push(column + 1);
+            let whole = column_report(peer, &[column], delivering(&[column]));
+            assert_eq!(
+                settle_column_report(&mut pending, &whole),
+                ColumnAttemptOutcome::Retry {
+                    attempts: 1,
+                    backoff: Duration::ZERO,
+                }
+            );
+        }
+        assert_eq!(pending.attempts, 1);
+    }
+
+    #[test]
+    fn a_report_from_a_replaced_lookup_settles_nothing_of_the_new_one() {
+        // `STALE_COLUMN_LOOKUP` (8 s) is shorter than the request timeout
+        // (10 s), so a request of a replaced lookup can report after its
+        // replacement has started. Its failure used to close one of the new
+        // lookup's requests early.
+        let new_peer = PeerId::random();
+        let old_peer = PeerId::random();
+        let mut pending = column_lookup(vec![1, 2], &[(1, new_peer), (2, new_peer)]);
+        let mut late = column_report(old_peer, &[1, 2], ColumnReply::Failed);
+        late.request.lookup = LOOKUP + 1;
+
+        assert_eq!(
+            settle_column_report(&mut pending, &late),
+            ColumnAttemptOutcome::Waiting { asked: 2 }
+        );
+        assert_eq!(
+            pending.asked.len(),
+            2,
+            "the new lookup's requests stay open"
+        );
+        assert_eq!(pending.attempts, 1);
+        assert!(
+            pending.failed_peers.is_empty(),
+            "a failure may be what got the old lookup replaced"
+        );
+
+        // An invalid sidecar still writes its sender off for this root.
+        late.reply = ColumnReply::Answered(vec![(1, ColumnVerdict::Rejected)]);
+        settle_column_report(&mut pending, &late);
+        assert_eq!(pending.failed_peers, HashSet::from([old_peer]));
+        assert_eq!(pending.asked.len(), 2);
+
+        // What such a request delivers is here all the same.
+        late.reply = delivering(&[1, 2]);
+        assert_eq!(
+            settle_column_report(&mut pending, &late),
+            ColumnAttemptOutcome::Complete
+        );
+    }
+
+    #[test]
+    fn a_sidecar_the_checks_refuse_stays_missing_and_is_held_against_its_sender() {
+        // The right root and index used to be enough to take a column off the
+        // lookup and clear its sender, whatever its cells and proofs were.
+        let custodian = PeerId::random();
+        let mut pending = column_lookup(vec![1, 2], &[(1, custodian), (2, custodian)]);
+
+        let verdicts = vec![(1, ColumnVerdict::Delivered), (2, ColumnVerdict::Rejected)];
+        let answer = column_report(custodian, &[1, 2], ColumnReply::Answered(verdicts));
+        assert_eq!(
+            settle_column_report(&mut pending, &answer),
+            ColumnAttemptOutcome::Retry {
+                attempts: 1,
+                backoff: FIRST_BACKOFF,
+            }
+        );
+        assert_eq!(pending.columns, vec![2]);
+        assert!(pending.failed_peers.contains(&custodian));
+    }
+
+    #[test]
+    fn an_undecided_sidecar_stays_missing_without_blaming_its_sender() {
+        let peer = PeerId::random();
+        let mut pending = column_lookup(vec![1], &[(1, peer)]);
+
+        let verdicts = vec![(1, ColumnVerdict::Undecided)];
+        let answer = column_report(peer, &[1], ColumnReply::Answered(verdicts));
+        assert!(matches!(
+            settle_column_report(&mut pending, &answer),
+            ColumnAttemptOutcome::Retry { .. }
+        ));
+        assert_eq!(pending.columns, vec![1]);
+        assert!(pending.failed_peers.is_empty());
+    }
+
+    /// A beacon server with `peers` connected, each with the custody it has
+    /// told this node (`None`: nothing yet).
+    async fn beacon_server_with(peers: &[(PeerId, Option<Vec<u64>>)]) -> P2PServer {
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        for (peer, custody) in peers {
+            server
+                .connected_peers
+                .insert(*peer, ConnectionDirection::Inbound);
+            if let Some(custody) = custody {
+                server.peer_custody.insert(*peer, custody.clone());
+            }
+        }
+        server
+    }
+
+    /// A shaped fulu sidecar of `index`, with the root of the block it names.
+    fn sidecar_of(index: u64) -> (DataColumnSidecar, H256) {
+        let sidecar = DataColumnSidecar::Fulu(crate::test_support::valid_shaped_sidecar(5, index));
+        let root = sidecar.block_root();
+        (sidecar, root)
+    }
+
+    #[tokio::test]
+    async fn a_column_no_known_custodian_covers_goes_only_to_a_peer_that_has_said_nothing() {
+        // Uniformly random used to include peers whose recorded custody
+        // excludes the column, and asking one of them is a round spent on a
+        // request that cannot be answered.
+        let holder = PeerId::random();
+        let elsewhere = PeerId::random();
+        let silent = PeerId::random();
+        let mut server = beacon_server_with(&[
+            (holder, Some(vec![1])),
+            (elsewhere, Some(vec![9])),
+            (silent, None),
+        ])
+        .await;
+        let root = H256::repeat_byte(0x51);
+
+        assert!(fetch_data_columns_from_peer(&mut server, root, vec![1, 2, 3]).await);
+
+        let pending = &server.pending_column_requests[&root];
+        assert_eq!(
+            pending.asked,
+            HashMap::from([(1, holder), (2, silent), (3, silent)])
+        );
+        assert_eq!(server.outbound_requests.len(), 2);
+        assert!(server.outbound_requests.values().all(|kind| matches!(
+            kind,
+            PendingRequestKind::Columns { lookup, .. } if *lookup == pending.lookup
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_column_nobody_is_known_to_keep_is_asked_beyond_custody_once_per_lookup() {
+        // A held block's column that no connected peer keeps used to cost
+        // every remaining rung of the ladder, a random peer a rung, then an
+        // error and the max-retries count, once a slot. With nobody of unknown
+        // custody connected, one peer that has said what it keeps is asked
+        // once (it may hold more), and then the lookup ends quietly.
+        let elsewhere = PeerId::random();
+        let mut server = beacon_server_with(&[(elsewhere, Some(vec![9]))]).await;
+        let root = H256::repeat_byte(0x52);
+
+        assert!(fetch_data_columns_from_peer(&mut server, root, vec![2]).await);
+        let pending = &server.pending_column_requests[&root];
+        let lookup = pending.lookup;
+        assert_eq!(pending.asked, HashMap::from([(2, elsewhere)]));
+        assert!(pending.asked_beyond_custody);
+
+        // It does not have 2 after all.
+        let mut empty = column_report(elsewhere, &[2], delivering(&[]));
+        empty.request.block_root = root;
+        empty.request.lookup = lookup;
+        assert!(matches!(
+            report_column_request(&mut server, &empty),
+            Some(ColumnAttemptOutcome::Retry { .. })
+        ));
+
+        let before = metrics::data_column_fetch_failures_total("no_custodian");
+        retry_column_lookup(&mut server, root, lookup).await;
+
+        assert!(server.pending_column_requests.is_empty());
+        assert_eq!(
+            server.outbound_requests.len(),
+            1,
+            "nobody was asked a second time"
+        );
+        assert!(
+            metrics::data_column_fetch_failures_total("no_custodian") > before,
+            "counted as having nobody to ask, not as running out of retries"
+        );
+    }
+
+    #[tokio::test]
+    async fn at_the_tip_a_peer_that_answered_short_is_asked_again() {
+        // The devnet's shape: a custodian of one column, and the only peer of
+        // unknown custody asked for the rest, which at the tip has 2 but not
+        // yet 3. Writing it off would leave 3 nobody to ask until the next
+        // slot's re-ask, the ~12 s hold this lookup exists to remove.
+        let custodian = PeerId::random();
+        let silent = PeerId::random();
+        let mut server = beacon_server_with(&[(custodian, Some(vec![1])), (silent, None)]).await;
+        let root = H256::repeat_byte(0x56);
+        let now = server.wire.beacon().expect("a beacon wire").wall_slot();
+
+        assert!(fetch_data_columns_from_peer(&mut server, root, vec![1, 2, 3]).await);
+        let pending = server
+            .pending_column_requests
+            .get_mut(&root)
+            .expect("a lookup");
+        pending.slot = Some(now);
+        let lookup = pending.lookup;
+        let mut short = column_report(silent, &[2, 3], delivering(&[2]));
+        short.request.block_root = root;
+        short.request.lookup = lookup;
+        assert!(matches!(
+            report_column_request(&mut server, &short),
+            Some(ColumnAttemptOutcome::Retry { .. })
+        ));
+        let mut whole = column_report(custodian, &[1], delivering(&[1]));
+        whole.request.block_root = root;
+        whole.request.lookup = lookup;
+        report_column_request(&mut server, &whole);
+
+        retry_column_lookup(&mut server, root, lookup).await;
+
+        assert_eq!(
+            server.pending_column_requests[&root].asked,
+            HashMap::from([(3, silent)])
+        );
+    }
+
+    #[tokio::test]
+    async fn past_the_tip_each_peer_is_asked_for_a_column_once() {
+        // The mainnet case: a held block re-asked a slot later for a
+        // column no connected peer is known to keep. Nothing is still arriving
+        // by then, so a peer that answered without it is not asked again: each
+        // peer of unknown custody is asked once, and then the lookup ends
+        // quietly instead of walking the ladder.
+        let [first, second] = [PeerId::random(), PeerId::random()];
+        let mut server = beacon_server_with(&[(first, None), (second, None)]).await;
+        let root = H256::repeat_byte(0x58);
+
+        assert!(fetch_data_columns_from_peer(&mut server, root, vec![2]).await);
+        let pending = server
+            .pending_column_requests
+            .get_mut(&root)
+            .expect("a lookup");
+        pending.slot = Some(5);
+        let lookup = pending.lookup;
+        let before = metrics::data_column_fetch_failures_total("no_custodian");
+
+        for _ in 0..2 {
+            let asked = server.pending_column_requests[&root].asked[&2];
+            let mut empty = column_report(asked, &[2], delivering(&[]));
+            empty.request.block_root = root;
+            empty.request.lookup = lookup;
+            report_column_request(&mut server, &empty);
+            retry_column_lookup(&mut server, root, lookup).await;
+        }
+
+        assert!(server.pending_column_requests.is_empty());
+        assert_eq!(server.outbound_requests.len(), 2, "one ask each");
+        assert!(metrics::data_column_fetch_failures_total("no_custodian") > before);
+    }
+
+    #[tokio::test]
+    async fn past_the_tip_a_peer_is_still_asked_for_the_columns_it_has_not_missed() {
+        // It used to be passed over for every uncovered column once it had
+        // missed any one of them, so a column merged in after its short answer
+        // went to nobody and waited for the next slot's re-ask.
+        let silent = PeerId::random();
+        let mut server = beacon_server_with(&[(silent, None)]).await;
+        let root = H256::repeat_byte(0x59);
+        let mut pending = column_lookup(vec![1, 2], &[]);
+        pending.slot = Some(5);
+        pending.missed.insert((silent, 1));
+        server.pending_column_requests.insert(root, pending);
+
+        ask_unasked_columns(&mut server, root).await;
+
+        assert_eq!(
+            server.pending_column_requests[&root].asked,
+            HashMap::from([(2, silent)])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lookup_every_peer_failed_ends_as_peers_exhausted() {
+        // Not "nobody holds the columns": nobody was left to say.
+        let custodian = PeerId::random();
+        let mut server = beacon_server_with(&[(custodian, Some(vec![1]))]).await;
+        let root = H256::repeat_byte(0x5A);
+        let mut pending = column_lookup(vec![1], &[]);
+        pending.failed_peers.insert(custodian);
+        server.pending_column_requests.insert(root, pending);
+        let before = metrics::data_column_fetch_failures_total("peers_exhausted");
+
+        ask_unasked_columns(&mut server, root).await;
+
+        assert!(server.pending_column_requests.is_empty());
+        assert!(metrics::data_column_fetch_failures_total("peers_exhausted") > before);
+    }
+
+    /// An empty fulu block at `slot`.
+    fn fulu_block_at(slot: u64) -> SignedBeaconBlock {
+        use ethlambda_types::beacon::containers::electra;
+        SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index: 0,
+                parent_root: H256::ZERO,
+                state_root: H256::ZERO,
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_lookup_reads_the_tip_from_its_held_block_in_the_store() {
+        // Nothing tells a lookup its block's slot: a held envelope's block is
+        // imported and a held fulu block is written as pending, so the store
+        // has it, and a peer that answered short at the tip is asked again.
+        let silent = PeerId::random();
+        let mut server = beacon_server_with(&[(silent, None)]).await;
+        let now = server.wire.beacon().expect("a beacon wire").wall_slot();
+        let root = H256::repeat_byte(0x5B);
+        server
+            .store
+            .insert_pending_block(root, fulu_block_at(now))
+            .expect("stored");
+        let mut pending = column_lookup(vec![1], &[]);
+        pending.missed.insert((silent, 1));
+        server.pending_column_requests.insert(root, pending);
+
+        ask_unasked_columns(&mut server, root).await;
+
+        let pending = &server.pending_column_requests[&root];
+        assert_eq!(pending.slot, Some(now));
+        assert_eq!(pending.asked, HashMap::from([(1, silent)]));
+    }
+
+    #[tokio::test]
+    async fn a_retry_asks_only_for_what_the_store_does_not_have() {
+        // Gossip often delivers a column while a lookup started at the tip is
+        // still asking for it.
+        let silent = PeerId::random();
+        let mut server = beacon_server_with(&[(silent, None)]).await;
+        let (stored, root) = sidecar_of(1);
+        server.store.put_data_column(&stored).expect("stored");
+        let mut pending = column_lookup(vec![1, 2], &[]);
+        pending.slot = Some(5);
+        pending.retry_due = true;
+        server.pending_column_requests.insert(root, pending);
+
+        retry_column_lookup(&mut server, root, LOOKUP).await;
+
+        let pending = &server.pending_column_requests[&root];
+        assert_eq!(pending.columns, vec![2]);
+        assert_eq!(pending.asked, HashMap::from([(2, silent)]));
+        assert!(!pending.retry_due);
+
+        // Once the store has everything, the lookup is complete and the next
+        // retry asks nobody.
+        let (also_stored, _) = sidecar_of(2);
+        server.store.put_data_column(&also_stored).expect("stored");
+        let asked_before = server.outbound_requests.len();
+        retry_column_lookup(&mut server, root, LOOKUP).await;
+        assert!(server.pending_column_requests.is_empty());
+        assert_eq!(server.outbound_requests.len(), asked_before);
+    }
+
+    #[tokio::test]
+    async fn a_retry_for_a_lookup_that_was_replaced_does_nothing() {
+        let silent = PeerId::random();
+        let mut server = beacon_server_with(&[(silent, None)]).await;
+        let root = H256::repeat_byte(0x53);
+        let mut pending = column_lookup(vec![1], &[]);
+        pending.retry_due = true;
+        server.pending_column_requests.insert(root, pending);
+
+        retry_column_lookup(&mut server, root, LOOKUP + 1).await;
+
+        assert!(server.outbound_requests.is_empty());
+        assert!(server.pending_column_requests[&root].retry_due);
+    }
+
+    #[tokio::test]
+    async fn a_column_merged_into_a_lookup_is_asked_at_once() {
+        // The re-ask that merges it used to send nothing while the lookup was
+        // younger than `STALE_COLUMN_LOOKUP`, leaving it to the lookup's next
+        // retry, which a hung request could hold back for its whole timeout.
+        let holder = PeerId::random();
+        let silent = PeerId::random();
+        let mut server = beacon_server_with(&[(holder, Some(vec![1])), (silent, None)]).await;
+        let root = H256::repeat_byte(0x54);
+        server
+            .pending_column_requests
+            .insert(root, column_lookup(vec![1, 2], &[(1, holder)]));
+
+        ask_unasked_columns(&mut server, root).await;
+
+        assert_eq!(
+            server.pending_column_requests[&root].asked,
+            HashMap::from([(1, holder), (2, silent)])
+        );
+        let sent: Vec<_> = server.outbound_requests.values().collect();
+        assert!(matches!(
+            sent.as_slice(),
+            [PendingRequestKind::Columns { columns, lookup: LOOKUP, .. }] if *columns == vec![2]
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_answer_settles_its_lookup_once_its_sidecars_are_checked() {
+        use crate::beacon::column_checks::tests::RecordingChain;
+
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, None)]).await;
+        let (sender, _forwarded) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        // Stored already, so the checks find the column here without the
+        // parent state a sidecar of a new block would need.
+        let (sidecar, root) = sidecar_of(1);
+        server.store.put_data_column(&sidecar).expect("stored");
+        server
+            .pending_column_requests
+            .insert(root, column_lookup(vec![1], &[(1, peer)]));
+
+        let (reports, mut checked) = tokio::sync::mpsc::unbounded_channel();
+        let request = column_request(root, peer, &[1]);
+        let outcome = take_column_answer(
+            &mut server,
+            request,
+            vec![sidecar],
+            Instant::now(),
+            move |report| {
+                let _ = reports.send(report);
+            },
+        );
+
+        assert_eq!(outcome, None, "nothing is settled before the checks");
+        assert_eq!(
+            server.pending_column_requests[&root].asked,
+            HashMap::from([(1, peer)]),
+            "a column being checked is not asked of anyone else"
+        );
+
+        let report = checked.recv().await.expect("the checks report back");
+        assert_eq!(
+            report.reply,
+            ColumnReply::Answered(vec![(1, ColumnVerdict::Delivered)])
+        );
+        assert_eq!(
+            report_column_request(&mut server, &report),
+            Some(ColumnAttemptOutcome::Complete)
+        );
+        assert!(
+            server.pending_column_requests.is_empty(),
+            "a complete lookup is retired"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_no_lookup_waits_on_is_still_checked_and_forwarded() {
+        use crate::beacon::column_checks::tests::{Forwarded, RecordingChain};
+
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, None)]).await;
+        let (sender, mut forwarded) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        // Its parent is not in the store, so the chain actor parks it.
+        let (sidecar, root) = sidecar_of(1);
+
+        let (reports, mut checked) = tokio::sync::mpsc::unbounded_channel();
+        let request = column_request(root, peer, &[1]);
+        let outcome = take_column_answer(
+            &mut server,
+            request,
+            vec![sidecar.clone()],
+            Instant::now(),
+            move |report| {
+                let _ = reports.send(report);
+            },
+        );
+
+        assert_eq!(outcome, None);
+        assert_eq!(
+            forwarded.recv().await,
+            Some(Forwarded::AwaitingParent(vec![sidecar]))
+        );
+        let report = checked.recv().await.expect("the checks report back");
+        assert_eq!(report_column_request(&mut server, &report), None);
+        assert!(
+            server.pending_column_requests.is_empty(),
+            "nothing is resurrected"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_at_the_end_of_the_ladder_gives_the_lookup_up() {
+        // A custodian, so running out is a failure to fetch what someone
+        // should have had.
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, Some(vec![1, 2]))]).await;
+        let root = H256::repeat_byte(0x55);
+        let mut pending = column_lookup(vec![1, 2], &[(1, peer), (2, peer)]);
+        pending.attempts = MAX_FETCH_RETRIES;
+        server.pending_column_requests.insert(root, pending);
+        let before = metrics::data_column_fetch_failures_total("max_retries");
+
+        let request = column_request(root, peer, &[1, 2]);
+        let outcome = take_column_answer(&mut server, request, Vec::new(), Instant::now(), |_| {
+            unreachable!("an empty answer has nothing to check")
+        });
+
+        assert_eq!(
+            outcome,
+            Some(ColumnAttemptOutcome::GiveUp {
+                attempts: MAX_FETCH_RETRIES
+            })
+        );
+        assert!(server.pending_column_requests.is_empty());
+        assert!(metrics::data_column_fetch_failures_total("max_retries") > before);
+    }
+
+    #[tokio::test]
+    async fn a_ladder_spent_on_columns_nobody_keeps_ends_as_no_custodian() {
+        // Not an error: nobody connected was known to hold them.
+        let silent = PeerId::random();
+        let mut server = beacon_server_with(&[(silent, None)]).await;
+        let root = H256::repeat_byte(0x57);
+        let mut pending = column_lookup(vec![1], &[(1, silent)]);
+        pending.attempts = MAX_FETCH_RETRIES;
+        server.pending_column_requests.insert(root, pending);
+        let before = metrics::data_column_fetch_failures_total("no_custodian");
+
+        let request = column_request(root, silent, &[1]);
+        let outcome = take_column_answer(&mut server, request, Vec::new(), Instant::now(), |_| {
+            unreachable!("an empty answer has nothing to check")
+        });
+
+        assert!(matches!(outcome, Some(ColumnAttemptOutcome::GiveUp { .. })));
+        assert!(server.pending_column_requests.is_empty());
+        assert!(metrics::data_column_fetch_failures_total("no_custodian") > before);
     }
 
     #[test]
@@ -3160,37 +4778,979 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn beacon_sync_target_keys_off_fetched_through_while_the_head_lags() {
+    fn range_sync_target_keys_off_fetched_through_while_the_head_lags() {
         // A batch already handed to the chain actor but not yet imported
         // leaves the store's own head behind `fetched_through`; the sync
         // target must still be computed from `fetched_through`. See
-        // `beacon_sync_target`'s own doc comment for why the store's head
+        // `range_sync_target`'s own doc comment for why the store's head
         // alone is the wrong signal to drive this off: it is what pulled
         // 11,213 blocks off the wire to import 100 on the live follower.
-        assert_eq!(beacon_sync_target(100, 40, 150), Some(101..151));
+        assert_eq!(range_sync_target(100, 40, 150), Some(101..151));
         // A peer at or behind what has already been fetched has nothing to
         // offer, regardless of what the store's own (possibly much lower)
         // head happens to be.
-        assert_eq!(beacon_sync_target(150, 40, 150), None);
-        assert_eq!(beacon_sync_target(150, 40, 100), None);
+        assert_eq!(range_sync_target(150, 40, 150), None);
+        assert_eq!(range_sync_target(150, 40, 100), None);
     }
 
     #[test]
-    fn beacon_sync_target_starts_after_a_head_gossip_moved_past_fetched_through() {
+    fn range_sync_target_starts_after_a_head_gossip_moved_past_fetched_through() {
         // A caught-up follower imports from gossip, which leaves
         // `fetched_through` at its last range batch. A peer one block ahead
         // is owed that one block, not every block since that batch.
-        assert_eq!(beacon_sync_target(100, 149, 150), Some(150..151));
+        assert_eq!(range_sync_target(100, 149, 150), Some(150..151));
         // A peer at or behind the head has nothing to offer, however far
         // behind `fetched_through` is.
-        assert_eq!(beacon_sync_target(100, 150, 150), None);
-        assert_eq!(beacon_sync_target(100, 160, 150), None);
+        assert_eq!(range_sync_target(100, 150, 150), None);
+        assert_eq!(range_sync_target(100, 160, 150), None);
     }
 
     #[test]
-    fn beacon_sync_target_is_bounded_by_max_sync_range() {
-        let target = beacon_sync_target(0, 0, u64::MAX).expect("peer is far ahead");
+    fn range_sync_target_is_bounded_by_max_sync_range() {
+        let target = range_sync_target(0, 0, u64::MAX).expect("peer is far ahead");
         assert_eq!(target, 1..(1 + MAX_SYNC_RANGE));
+    }
+
+    #[test]
+    fn a_handshake_answer_starts_a_range_sync_at_any_lead() {
+        assert_eq!(status_sync_target(0, 10, 11, None), Some(11..12));
+    }
+
+    #[test]
+    fn a_refresh_answer_starts_one_only_past_the_peer_lead() {
+        let lead = SyncThresholds::beacon().peer_lead;
+        assert_eq!(status_sync_target(0, 100, 100 + lead, Some(lead)), None);
+        assert_eq!(
+            status_sync_target(0, 100, 101 + lead, Some(lead)),
+            Some(101..(102 + lead))
+        );
+    }
+
+    #[test]
+    fn a_refresh_answer_measures_its_lead_past_what_was_fetched() {
+        // Finding: a lean catch-up handed slots up to 2000 to the chain actor,
+        // which has imported only up to 1200. A peer at 2050 is 50 past what
+        // was fetched, so the range starts at 2001, not back at 1201.
+        let lead = SyncThresholds::LEAN.peer_lead;
+        assert_eq!(
+            status_sync_target(2000, 1200, 2050, Some(lead)),
+            Some(2001..2051)
+        );
+        assert_eq!(
+            status_sync_target(2000, 1200, 2000 + lead, Some(lead)),
+            None
+        );
+    }
+
+    fn lean_status_at(root: H256, slot: u64) -> Status {
+        Status {
+            finalized: Checkpoint::default(),
+            head: Checkpoint { root, slot },
+        }
+    }
+
+    /// A peer this server counts as connected, which is what lets its
+    /// `Status` count.
+    fn connected_peer(server: &mut P2PServer) -> PeerId {
+        let peer = PeerId::random();
+        server
+            .connected_peers
+            .insert(peer, ConnectionDirection::Inbound);
+        peer
+    }
+
+    #[tokio::test]
+    async fn a_lean_refresh_answer_starts_range_sync_only_past_the_lead() {
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let lead = SyncThresholds::LEAN.peer_lead;
+        let unknown = H256::repeat_byte(0x11);
+        let our_head = server.store.head().expect("head exists");
+        // The handshake's answer, level with us: every later one is to a
+        // refresh.
+        handle_lean_status_response(&mut server, lean_status_at(our_head, 0), peer).await;
+
+        handle_lean_status_response(&mut server, lean_status_at(unknown, lead), peer).await;
+        assert!(server.range_sync_state.is_none());
+        // The answer still counts towards the network head the gate reads.
+        assert_eq!(server.store.network_head(), Some(lead));
+
+        handle_lean_status_response(&mut server, lean_status_at(unknown, lead + 1), peer).await;
+        let state = server.range_sync_state.as_ref().expect("past the lead");
+        assert_eq!(state.current_range, 1..(lead + 2));
+    }
+
+    #[tokio::test]
+    async fn a_lean_status_answer_skips_blocks_already_handed_to_the_chain() {
+        // Finding: lean had no fetched-through watermark, so every answer
+        // during a catch-up re-requested blocks still queued for import.
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let unknown = H256::repeat_byte(0x11);
+        server.range_fetched_through = 2000;
+
+        handle_lean_status_response(&mut server, lean_status_at(unknown, 2000), peer).await;
+        assert!(server.range_sync_state.is_none());
+
+        handle_lean_status_response(&mut server, lean_status_at(unknown, 2050), peer).await;
+        let state = server
+            .range_sync_state
+            .as_ref()
+            .expect("past what was fetched");
+        assert_eq!(state.current_range.start, 2001);
+    }
+
+    #[tokio::test]
+    async fn a_lean_answer_naming_a_block_this_node_holds_is_no_lead() {
+        // Finding: a peer whose head we already imported (here our own head,
+        // under any slot it likes) is not ahead of us, so it neither moves the
+        // network head nor starts a range sync.
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let our_head = server.store.head().expect("head exists");
+
+        handle_lean_status_response(&mut server, lean_status_at(our_head, 50), peer).await;
+        assert!(server.range_sync_state.is_none());
+        assert_eq!(server.store.network_head(), None);
+    }
+
+    #[tokio::test]
+    async fn a_lean_status_request_past_the_lead_starts_range_sync() {
+        // Finding: a request postpones our own refresh to its sender, so
+        // between two nodes one may only ever receive requests. The request's
+        // head starts the sync, held to a refresh answer's lead (the lead the
+        // request handler passes).
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let lead = SyncThresholds::LEAN.peer_lead;
+        let unknown = H256::repeat_byte(0x11);
+
+        on_lean_status_request(&mut server, peer, &lean_status_at(unknown, lead)).await;
+        assert!(server.range_sync_state.is_none());
+
+        on_lean_status_request(&mut server, peer, &lean_status_at(unknown, 500)).await;
+        let state = server.range_sync_state.as_ref().expect("past the lead");
+        assert_eq!(state.current_range, 1..501);
+        assert!(state.in_flight, "the first batch goes out at once");
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_failed_a_range_request_is_not_synced_towards_at_once() {
+        // Finding: a peer's requests are not rate limited and the highest head
+        // gets the next batch, so a peer claiming a head it does not serve
+        // rejoined after every failure and took every batch.
+        let mut server = unconnected_server().await;
+        let liar = connected_peer(&mut server);
+        let unknown = H256::repeat_byte(0x11);
+        on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 500)).await;
+        assert!(server.range_sync_state.is_some());
+
+        fail_range_request(&mut server, &liar, 10);
+        assert!(server.range_sync_state.is_none());
+        on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 501)).await;
+        assert!(server.range_sync_state.is_none());
+        // Nor does its claim count towards the network head the gate reads.
+        assert_eq!(server.store.network_head(), None);
+
+        // An honest peer is synced from meanwhile.
+        let honest = connected_peer(&mut server);
+        on_lean_status_request(&mut server, honest, &lean_status_at(unknown, 400)).await;
+        let state = server.range_sync_state.as_ref().expect("honest peer");
+        assert!(state.peer_set.contains_key(&honest));
+        assert!(!state.peer_set.contains_key(&liar));
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_no_block_in_range_is_a_failure() {
+        // Finding: one stray block counted as a successful answer, which
+        // cleared the peer's cooldown without serving anything, so a liar
+        // kept the highest head and took every batch.
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let stray = vec![signed_block(500, H256::ZERO)];
+        handle_lean_blocks_by_range_response(&mut server, stray, peer, 10, 20).await;
+        let wall = crate::wall_clock_slot(&server.store);
+        let interval = SyncThresholds::LEAN.status_refresh_slots;
+        assert!(server.peer_heads.range_cooling_down(&peer, wall, interval));
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_below_the_claimed_head_still_counts() {
+        // Excusing an empty answer below the head a peer claims (where an
+        // honest chain can have skipped every slot) let a liar claiming a
+        // high head take a batch on every `Status` it sent, with nothing held
+        // against it: the session's cursor never moves past an empty span, so
+        // the batch holding its head was never asked for.
+        let mut server = unconnected_server().await;
+        let liar = connected_peer(&mut server);
+        let unknown = H256::repeat_byte(0x11);
+        on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 500)).await;
+        assert!(server.range_sync_state.is_some());
+        handle_lean_blocks_by_range_response(&mut server, Vec::new(), liar, 10, 20).await;
+        let wall = crate::wall_clock_slot(&server.store);
+        let interval = SyncThresholds::LEAN.status_refresh_slots;
+        assert!(server.peer_heads.range_cooling_down(&liar, wall, interval));
+        assert!(server.range_sync_state.is_none());
+        // Its next `Status` starts no session towards it.
+        on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 501)).await;
+        assert!(server.range_sync_state.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_peer_whose_claim_lapsed_is_suspected_through_its_session_head() {
+        // Finding: a peer whose claim expired while its third failing
+        // request was out escaped suspicion, there being no head to suspect
+        // it through.
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let unknown = H256::repeat_byte(0x11);
+        on_lean_status_request(&mut server, peer, &lean_status_at(unknown, 500)).await;
+        fail_range_request(&mut server, &peer, 10);
+        fail_range_request(&mut server, &peer, 10);
+        server.range_sync_state = Some(RangeSyncState::new(1..500, peer, 500));
+        server.peer_heads.expire(u64::MAX, 0);
+        assert_eq!(server.peer_heads.claimed_head(&peer), None);
+        assert!(!server.peer_heads.is_suspect(&peer));
+        fail_range_request(&mut server, &peer, 10);
+        assert!(server.peer_heads.is_suspect(&peer));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_left_the_session_is_suspected_through_its_failed_request() {
+        // Finding: a peer whose claim was dropped (and with it its place in
+        // the range session) while its third failing request was out had no
+        // head left to suspect it through.
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let other = connected_peer(&mut server);
+        let unknown = H256::repeat_byte(0x11);
+        on_lean_status_request(&mut server, peer, &lean_status_at(unknown, 500)).await;
+        fail_range_request(&mut server, &peer, 10);
+        fail_range_request(&mut server, &peer, 10);
+        // Back in a session another peer keeps alive, then out of it with its
+        // claim, its third request still out.
+        let mut session = RangeSyncState::new(1..501, other, 500);
+        session.merge_peer(peer, 500, 501);
+        server.range_sync_state = Some(session);
+        peer_heads::drop_claim(&mut server, &peer);
+        let state = server.range_sync_state.as_ref().expect("kept alive");
+        assert!(!state.peer_set.contains_key(&peer));
+        assert!(!server.peer_heads.is_suspect(&peer));
+        fail_range_request(&mut server, &peer, 20);
+        assert!(server.peer_heads.is_suspect(&peer));
+        // Through that request's last slot: cleared once the head passes it.
+        let wall = crate::wall_clock_slot(&server.store);
+        peer_heads::clear_suspects(&mut server, 19, wall);
+        assert!(server.peer_heads.is_suspect(&peer));
+        peer_heads::clear_suspects(&mut server, 20, wall);
+        assert!(!server.peer_heads.is_suspect(&peer));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_lowers_its_claim_is_suspected_through_its_session_head() {
+        // Finding: suspicion ran through the peer's current claim first, which
+        // the peer controls. One that joined the session on a high head, then
+        // sent a `Status` with a head just above ours and a root this node
+        // does not hold, kept its place in the session at the high head (that
+        // `Status` syncs towards nothing, so it is never merged), and its
+        // suspicion, through the lowered claim, cleared at the next tick.
+        let mut server = unconnected_server().await;
+        let liar = connected_peer(&mut server);
+        let high = lean_status_at(H256::repeat_byte(0x11), 5_000);
+        on_lean_status_request(&mut server, liar, &high).await;
+        fail_range_request(&mut server, &liar, 64);
+        fail_range_request(&mut server, &liar, 64);
+        // Back in the session on its high head, as once its cooldown runs
+        // out, then a claim lowered to slot 1.
+        server.range_sync_state = Some(RangeSyncState::new(1..5_001, liar, 5_000));
+        let lowered = lean_status_at(H256::repeat_byte(0x22), 1);
+        on_lean_status_request(&mut server, liar, &lowered).await;
+        assert_eq!(server.peer_heads.claimed_head(&liar), Some(1));
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.peer_set.get(&liar), Some(&5_000));
+        fail_range_request(&mut server, &liar, 64);
+        assert!(server.peer_heads.is_suspect(&liar));
+        // Through the session's head: a head past the claim and past the
+        // failed request does not clear it, one at the session's head does.
+        let wall = crate::wall_clock_slot(&server.store);
+        peer_heads::clear_suspects(&mut server, 64, wall);
+        assert!(server.peer_heads.is_suspect(&liar));
+        peer_heads::clear_suspects(&mut server, 4_999, wall);
+        assert!(server.peer_heads.is_suspect(&liar));
+        peer_heads::clear_suspects(&mut server, 5_000, wall);
+        assert!(!server.peer_heads.is_suspect(&liar));
+    }
+
+    #[tokio::test]
+    async fn a_claim_found_held_at_a_publish_takes_its_peer_out_of_the_session() {
+        // Finding: a claim whose head was imported after it was counted was
+        // dropped at the next publish, but its peer stayed in the range
+        // session, to be sent a batch on a head it had nothing above.
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let block = signed_block(5, server.store.head().expect("a head"));
+        let root = block.message.hash_tree_root();
+        on_lean_status_request(&mut server, peer, &lean_status_at(root, 5)).await;
+        assert!(server.range_sync_state.is_some());
+        server
+            .store
+            .insert_signed_block(root, SignedBeaconBlock::Lean(block))
+            .expect("insert");
+        let head = ForkCheckpoints::head_only(root);
+        server.store.update_checkpoints(head).expect("advance head");
+        peer_heads::publish(&mut server);
+        assert_eq!(server.store.network_head(), None);
+        assert!(server.range_sync_state.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_peer_leaves_the_range_session() {
+        // A member that had no batch in flight stayed in the session after
+        // its disconnect, to be picked for a batch it could not answer.
+        let mut server = unconnected_server().await;
+        let (gone, other) = (connected_peer(&mut server), connected_peer(&mut server));
+        let mut session = RangeSyncState::new(1..501, other, 500);
+        session.merge_peer(gone, 600, 601);
+        server.range_sync_state = Some(session);
+        server.connected_peers.remove(&gone);
+        peer_heads::forget(&mut server, &gone);
+        let state = server.range_sync_state.as_ref().expect("kept alive");
+        assert!(!state.peer_set.contains_key(&gone));
+        assert!(state.peer_set.contains_key(&other));
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_that_empties_the_session_ends_it_with_its_batch() {
+        // libp2p reports the closed connection before the batch's own
+        // failure, which then finds no request: nothing is left in flight to
+        // answer for a later session.
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let unknown = H256::repeat_byte(0x11);
+        on_lean_status_request(&mut server, peer, &lean_status_at(unknown, 500)).await;
+        assert!(server.range_sync_state.is_some());
+        server.connected_peers.remove(&peer);
+        peer_heads::forget(&mut server, &peer);
+        assert!(server.range_sync_state.is_none());
+        let batch_in_flight = server
+            .outbound_requests
+            .values()
+            .any(|kind| matches!(kind, PendingRequestKind::Range { .. }));
+        assert!(!batch_in_flight);
+    }
+
+    #[tokio::test]
+    async fn a_peer_whose_head_this_node_holds_leaves_the_range_session() {
+        // Its session head was merged in on an earlier claim: it has nothing
+        // left to give, and a batch to it would fail on a head it left.
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let unknown = H256::repeat_byte(0x11);
+        on_lean_status_request(&mut server, peer, &lean_status_at(unknown, 500)).await;
+        assert!(server.range_sync_state.is_some());
+        let ours = server.store.head().expect("a head");
+        on_lean_status_request(&mut server, peer, &lean_status_at(ours, 0)).await;
+        assert!(server.range_sync_state.is_none());
+        let batch_in_flight = server
+            .outbound_requests
+            .values()
+            .any(|kind| matches!(kind, PendingRequestKind::Range { .. }));
+        assert!(!batch_in_flight);
+    }
+
+    #[tokio::test]
+    async fn a_peer_whose_claim_is_dropped_leaves_the_range_session() {
+        // Finding: a peer whose claim was dropped (a head past the clock, a
+        // digest this node does not sync from) stayed in the range session,
+        // where the next batch could still go to it on the head it merged
+        // in before.
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let unknown = H256::repeat_byte(0x11);
+        let batch_in_flight = |server: &P2PServer| {
+            server
+                .outbound_requests
+                .values()
+                .any(|kind| matches!(kind, PendingRequestKind::Range { .. }))
+        };
+        on_lean_status_request(&mut server, peer, &lean_status_at(unknown, 500)).await;
+        assert!(server.range_sync_state.is_some());
+        assert!(batch_in_flight(&server));
+        let future = crate::wall_clock_slot(&server.store) + 100;
+        on_lean_status_request(&mut server, peer, &lean_status_at(unknown, future)).await;
+        assert!(server.range_sync_state.is_none());
+        // Its batch goes with the session: answered after another peer
+        // started one, it would complete that session's batch.
+        assert!(!batch_in_flight(&server));
+
+        on_lean_status_request(&mut server, peer, &lean_status_at(unknown, 500)).await;
+        assert!(server.range_sync_state.is_some());
+        peer_heads::drop_claim(&mut server, &peer);
+        assert!(server.range_sync_state.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_peer_refusing_both_status_versions_is_no_longer_refreshed() {
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+        server.peer_heads.due_for_refresh([peer], 10, 2);
+        server.peer_heads.begin_status_request(peer, 10);
+        // The handshake opens on `status/1`. Refused, it goes on on
+        // `status/2`, still out.
+        let v1 = ReqRespProtocol::BeaconStatusV1;
+        assert!(on_status_failure(&mut server, peer, v1, true));
+        assert!(server.peer_heads.is_awaiting_answer(&peer));
+        // Refused too: the handshake is over, and the peer is not asked again.
+        let v2 = ReqRespProtocol::BeaconStatusV2;
+        assert!(!on_status_failure(&mut server, peer, v2, true));
+        assert!(!server.peer_heads.is_awaiting_answer(&peer));
+        assert!(
+            server
+                .peer_heads
+                .due_for_refresh([peer], 1_000, 2)
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_from_a_peer_already_gone_records_nothing() {
+        // Handled after the disconnect, a refusal would mute the peer, or note
+        // its version, past `forget` and into its next connection.
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let gone = PeerId::random();
+        let v1 = ReqRespProtocol::BeaconStatusV1;
+        assert!(!on_status_failure(&mut server, gone, v1, true));
+        let v2 = ReqRespProtocol::BeaconStatusV2;
+        assert!(!on_status_failure(&mut server, gone, v2, true));
+        assert_eq!(server.peer_heads.status_version(&gone), StatusVersion::V1);
+        server.peer_heads.due_for_refresh([gone], 10, 2);
+        assert_eq!(
+            server.peer_heads.due_for_refresh([gone], 1_000, 2),
+            vec![gone]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_drops_status_2_is_asked_in_status_1() {
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+        server.peer_heads.due_for_refresh([peer], 10, 2);
+        server
+            .peer_heads
+            .note_status_version(peer, StatusVersion::V2);
+        server.peer_heads.begin_status_request(peer, 10);
+        let v2 = ReqRespProtocol::BeaconStatusV2;
+        assert!(!on_status_failure(&mut server, peer, v2, true));
+        assert_eq!(server.peer_heads.status_version(&peer), StatusVersion::V1);
+        assert_eq!(
+            server.peer_heads.due_for_refresh([peer], 1_000, 2),
+            vec![peer]
+        );
+        // A failure other than a refusal (a timeout) only ends the request.
+        server.peer_heads.begin_status_request(peer, 1_000);
+        let v1 = ReqRespProtocol::BeaconStatusV1;
+        assert!(!on_status_failure(&mut server, peer, v1, false));
+        assert!(!server.peer_heads.is_awaiting_answer(&peer));
+        assert_eq!(server.peer_heads.status_version(&peer), StatusVersion::V1);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_keeps_failing_becomes_a_suspect_for_its_claim() {
+        // Finding: a cooldown runs out, and with the head moving on by gossip
+        // each return of the claim started the stall window over, so a peer
+        // failing every range request kept duties flapping off.
+        let mut server = unconnected_server().await;
+        let liar = connected_peer(&mut server);
+        let unknown = H256::repeat_byte(0x11);
+        on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 500)).await;
+        for _ in 0..2 {
+            fail_range_request(&mut server, &liar, 10);
+            assert!(!server.peer_heads.is_suspect(&liar));
+        }
+        fail_range_request(&mut server, &liar, 10);
+        assert!(server.peer_heads.is_suspect(&liar));
+    }
+
+    #[tokio::test]
+    async fn a_head_past_the_clock_starts_no_range_sync() {
+        // Finding: a head past the clock was left out of the network head but
+        // still merged into the range sync, where `next_batch` prefers the
+        // highest head, so the liar got the next batch on every refresh.
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let future = crate::wall_clock_slot(&server.store) + 100;
+        let unknown = H256::repeat_byte(0x11);
+
+        handle_lean_status_response(&mut server, lean_status_at(unknown, future), peer).await;
+        assert!(server.range_sync_state.is_none());
+        assert_eq!(server.store.network_head(), None);
+    }
+
+    #[tokio::test]
+    async fn a_status_from_a_peer_no_longer_connected_is_ignored() {
+        // Finding: a `Status` handled after its sender's disconnect left a
+        // head that `forget` had already run for, so nothing removed it.
+        let mut server = unconnected_server().await;
+        let gone = PeerId::random();
+        let unknown = H256::repeat_byte(0x11);
+
+        handle_lean_status_response(&mut server, lean_status_at(unknown, 500), gone).await;
+        assert!(server.range_sync_state.is_none());
+        assert_eq!(server.store.network_head(), None);
+    }
+
+    #[tokio::test]
+    async fn the_refresh_asks_one_slots_share_of_the_due_peers() {
+        let mut server = unconnected_server().await;
+        let interval = SyncThresholds::LEAN.status_refresh_slots;
+        let wall = crate::wall_clock_slot(&server.store);
+        // Five, so that asking nobody (five still due, three returned) and
+        // asking the share (three awaiting an answer) cannot look alike.
+        let peers: Vec<PeerId> = (0..5).map(|_| PeerId::random()).collect();
+        for &peer in &peers {
+            server
+                .connected_peers
+                .insert(peer, ConnectionDirection::Inbound);
+            // Last heard from an interval ago, so due now.
+            server
+                .peer_heads
+                .record(peer, 0, H256::ZERO, wall.saturating_sub(interval), false);
+        }
+
+        server.refresh_due_peer_statuses_at(wall).await;
+
+        // This slot's share was asked, and awaits its answers.
+        let share = peers.len().div_ceil(interval as usize);
+        let asked = peers
+            .iter()
+            .filter(|peer| server.peer_heads.is_awaiting_answer(peer))
+            .count();
+        assert_eq!(asked, share);
+    }
+
+    /// [`crate::HeadWatch::flat_for`] once a slot through `walls`, as the
+    /// refresh timer calls it, returning the last count.
+    fn flat_through(
+        watch: &mut crate::HeadWatch,
+        head: u64,
+        walls: std::ops::RangeInclusive<u64>,
+        delivering: bool,
+    ) -> u64 {
+        walls
+            .map(|wall| watch.flat_for(head, wall, delivering))
+            .last()
+            .expect("at least one slot")
+    }
+
+    /// [`P2PServer::expire_range_watermark`] once a slot through `walls`, as
+    /// the refresh timer runs it.
+    fn expire_through(server: &mut P2PServer, walls: std::ops::RangeInclusive<u64>) {
+        for wall in walls {
+            server.expire_range_watermark(wall);
+        }
+    }
+
+    #[test]
+    fn a_head_watch_counts_from_the_first_delivery_since_the_head_moved() {
+        let mut watch = crate::HeadWatch::default();
+        assert_eq!(watch.flat_for(5, 10, false), 0);
+        assert_eq!(flat_through(&mut watch, 5, 11..=20, false), 10);
+        // A delivery starts the count afresh, once: later ones do not move it.
+        flat_through(&mut watch, 5, 21..=29, false);
+        assert_eq!(watch.flat_for(5, 30, true), 0);
+        assert_eq!(flat_through(&mut watch, 5, 31..=40, true), 10);
+        assert_eq!(flat_through(&mut watch, 5, 41..=45, false), 15);
+        // A head that keeps moving, however slowly, is never flat for long.
+        for (head, wall) in [(6, 50), (7, 65), (8, 80)] {
+            assert_eq!(watch.flat_for(head, wall, true), 0);
+            assert_eq!(
+                flat_through(&mut watch, head, wall + 1..=wall + 14, true),
+                14
+            );
+        }
+        // Moving back counts as moving.
+        assert_eq!(watch.flat_for(4, 100, false), 0);
+        // The head reaching what a peer handed over takes it off the list:
+        // that, not an answer reaching the chain actor, clears its failures.
+        let served = PeerId::random();
+        watch.note_whole_batch(served, 105);
+        assert!(watch.reached(104).is_empty());
+        assert_eq!(watch.reached(105), vec![served]);
+        // A peer whose blocks the head has not reached is still on the hook
+        // after the head moves: a valid prefix does not clear the rest.
+        let partly_valid = PeerId::random();
+        watch.note_whole_batch(partly_valid, 120);
+        assert_eq!(watch.flat_for(110, 101, false), 0);
+        assert_eq!(watch.note_drop(110, 102), vec![(partly_valid, 120)]);
+        assert_eq!(watch.flat_for(4, 103, false), 0);
+        // A drop hands back who delivered; each drop at a head doubles the
+        // wait, and moving resets it.
+        watch.note_whole_batch(PeerId::random(), 200);
+        assert_eq!(watch.patience(16), 16);
+        assert_eq!(watch.note_drop(4, 110).len(), 1);
+        assert_eq!(watch.patience(16), 32);
+        assert!(watch.note_drop(4, 140).is_empty());
+        assert_eq!(watch.patience(16), 64);
+        assert_eq!(watch.flat_for(5, 150, false), 0);
+        assert_eq!(watch.patience(16), 16);
+        // The wait is capped.
+        for wall in 0..10 {
+            watch.note_drop(5, 200 + wall);
+        }
+        assert_eq!(watch.patience(16), 16 * 16);
+    }
+
+    #[test]
+    fn a_drop_blames_only_the_lowest_batch_the_head_never_reached() {
+        // Finding: every deliverer since the head last moved was made a
+        // suspect, an honest peer serving later batches too, whose blocks
+        // could not connect without the bad batch below them.
+        let mut watch = crate::HeadWatch::default();
+        let (first, later) = (PeerId::random(), PeerId::random());
+        watch.note_whole_batch(first, 164);
+        watch.note_whole_batch(later, 228);
+        watch.note_whole_batch(later, 292);
+        watch.note_whole_batch(first, 356);
+        assert_eq!(watch.note_drop(100, 200), vec![(first, 356)]);
+        // The rest are forgotten, not held for the next drop.
+        assert!(watch.note_drop(100, 300).is_empty());
+    }
+
+    #[test]
+    fn a_long_run_of_batches_keeps_its_lowest_end_for_the_blame() {
+        // Finding: over the cap, a peer's oldest (and lowest) batch end was
+        // forgotten first, so a liar delivering a bad batch and then many
+        // more had a lowest end above an honest peer's and escaped the blame.
+        let mut watch = crate::HeadWatch::default();
+        let (liar, honest) = (PeerId::random(), PeerId::random());
+        watch.note_whole_batch(liar, 1_124);
+        watch.note_whole_batch(honest, 2_148);
+        for batch in 3..=20u64 {
+            watch.note_whole_batch(liar, batch * 1_024 + 100);
+        }
+        assert_eq!(watch.note_drop(100, 200), vec![(liar, 20 * 1_024 + 100)]);
+    }
+
+    #[test]
+    fn over_the_cap_the_only_lowest_or_highest_end_is_kept_wherever_it_sits() {
+        // Finding: with every end the lowest or the highest, the one at index
+        // 1 was forgotten, which can be the only copy of either.
+        let (low, mid, high) = (300, 400, 500);
+        let over_cap = 17;
+
+        // The only lowest at index 1: forgotten, the drop blamed the honest
+        // peer in between.
+        let mut watch = crate::HeadWatch::default();
+        let (liar, honest) = (PeerId::random(), PeerId::random());
+        watch.note_whole_batch(honest, mid);
+        watch.note_whole_batch(liar, high);
+        watch.note_whole_batch(liar, low);
+        for _ in 2..over_cap {
+            watch.note_whole_batch(liar, high);
+        }
+        assert_eq!(watch.note_drop(100, 200), vec![(liar, high)]);
+
+        // The only highest at index 1: forgotten, the suspicion ran only
+        // through the lowest.
+        let mut watch = crate::HeadWatch::default();
+        watch.note_whole_batch(liar, low);
+        watch.note_whole_batch(liar, high);
+        for _ in 2..over_cap {
+            watch.note_whole_batch(liar, low);
+        }
+        assert_eq!(watch.note_drop(100, 200), vec![(liar, high)]);
+    }
+
+    #[test]
+    fn a_short_batch_the_next_one_builds_on_is_held_to_its_last_block() {
+        // Finding: a batch whose last slots were missed on the chain was held
+        // to the end it was asked for, which the head never reaches, so its
+        // honest sender took the blame when the batch above never imported.
+        let (honest, liar) = (PeerId::random(), PeerId::random());
+        let last = BatchBlock {
+            slot: 560,
+            root: H256::repeat_byte(0x56),
+        };
+        let deliver_short = |watch: &mut crate::HeadWatch| {
+            let first = BatchBlock {
+                slot: 501,
+                root: H256::repeat_byte(0x50),
+            };
+            watch.note_delivery(honest, 564, first, Some(last));
+        };
+
+        // The batch above names its last block as the parent, past its end:
+        // slots 561 to 564 are empty on that chain.
+        let mut watch = crate::HeadWatch::default();
+        deliver_short(&mut watch);
+        let builds_on = BatchBlock {
+            slot: 565,
+            root: last.root,
+        };
+        watch.note_delivery(liar, 628, builds_on, None);
+        assert_eq!(watch.reached(560), vec![honest]);
+        assert_eq!(watch.note_drop(560, 600), vec![(liar, 628)]);
+
+        // Any other parent, or a first block within its span, leaves it held
+        // to its end: the chain has a block there it did not hand over.
+        let elsewhere = [
+            BatchBlock {
+                slot: 565,
+                root: H256::repeat_byte(0x99),
+            },
+            BatchBlock {
+                slot: 563,
+                root: last.root,
+            },
+        ];
+        for first in elsewhere {
+            let mut watch = crate::HeadWatch::default();
+            deliver_short(&mut watch);
+            watch.note_delivery(liar, 628, first, None);
+            assert!(watch.reached(560).is_empty());
+            assert_eq!(watch.note_drop(560, 600), vec![(honest, 564)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_range_failure_after_the_disconnect_leaves_no_cooldown() {
+        // Finding: libp2p reports a closed connection before the request it
+        // failed, so the failure was noted after `forget` and held back the
+        // peer's next handshake.
+        let mut server = unconnected_server().await;
+        let peer = PeerId::random();
+        fail_range_request(&mut server, &peer, 10);
+        let wall = crate::wall_clock_slot(&server.store);
+        assert!(!server.peer_heads.range_cooling_down(&peer, wall, 2));
+    }
+
+    #[tokio::test]
+    async fn a_watermark_the_head_never_reaches_is_dropped_after_a_stall_window() {
+        // Finding: the watermark only ever rose, so blocks handed over above
+        // the head that never imported were never range-requested again.
+        let mut server = unconnected_server().await;
+        let head = server.store.head_slot();
+        let window = SyncThresholds::LEAN.stall_window;
+        // The count starts at the first tick that sees blocks handed over,
+        // however long the head was flat before, so they get a whole window.
+        server.range_fetched_through = 2000;
+        expire_through(&mut server, 100..=100 + window);
+        assert_eq!(server.range_fetched_through, 2000);
+        server.expire_range_watermark(101 + window);
+        assert_eq!(server.range_fetched_through, head);
+
+        // Handed over again at the same head: a window twice as long.
+        server.range_fetched_through = 2000;
+        let delivered = 102 + window;
+        expire_through(&mut server, delivered..=delivered + 2 * window);
+        assert_eq!(server.range_fetched_through, 2000);
+        server.expire_range_watermark(delivered + 2 * window + 1);
+        assert_eq!(server.range_fetched_through, head);
+    }
+
+    #[tokio::test]
+    async fn a_pause_is_not_time_the_head_sat_flat() {
+        // Finding: the count was a difference of wall-clock slots, so a
+        // process paused for longer than the window (`docker pause`, a host
+        // suspend) found it spent on its first tick after the resume, before
+        // the chain actor had imported anything: the session was purged and
+        // the lowest batch's sender suspected, its blocks being fine.
+        let mut server = unconnected_server().await;
+        let head = server.store.head_slot();
+        let window = SyncThresholds::LEAN.stall_window;
+        let honest = connected_peer(&mut server);
+        server.range_sync_state = Some(RangeSyncState::new(1..2000, honest, 2000));
+        server.range_fetched_through = 64;
+        server.head_watch.note_whole_batch(honest, 64);
+        expire_through(&mut server, 100..=103);
+        // Paused for ten windows: the resume's tick counts a step.
+        let resumed = 103 + 10 * window;
+        server.expire_range_watermark(resumed);
+        assert_eq!(server.range_fetched_through, 64);
+        assert!(server.range_sync_state.is_some());
+        assert!(!server.peer_heads.is_suspect(&honest));
+        // A head that stays flat while watched still runs the window out:
+        // three slots before the pause, two for the resume, the rest after.
+        let last_watched = resumed + window - 5;
+        expire_through(&mut server, resumed + 1..=last_watched);
+        assert_eq!(server.range_fetched_through, 64);
+        server.expire_range_watermark(last_watched + 1);
+        assert_eq!(server.range_fetched_through, head);
+        assert!(server.peer_heads.is_suspect(&honest));
+    }
+
+    #[test]
+    fn a_clock_stepped_back_does_not_stop_the_head_watch() {
+        // Finding: the count was a difference of wall-clock slots, so a clock
+        // that ran ahead and was then stepped back read zero until it passed
+        // the old reading again, and blocks that never imported were not
+        // fetched again for as long as the step.
+        let mut watch = crate::HeadWatch::default();
+        assert_eq!(watch.flat_for(5, 100, true), 0);
+        assert_eq!(flat_through(&mut watch, 5, 101..=103, true), 3);
+        // One tick with the clock a hundred slots ahead, a gap counted as
+        // two slots; then the clock is stepped back to the right time.
+        assert_eq!(watch.flat_for(5, 203, true), 5);
+        assert_eq!(watch.flat_for(5, 104, true), 5);
+        assert_eq!(flat_through(&mut watch, 5, 105..=110, true), 11);
+    }
+
+    #[tokio::test]
+    async fn a_head_that_moves_back_below_the_watermark_lowers_it_at_once() {
+        // Finding: after a range sync completed, a head moved back (an
+        // `INVALID` cut) left the watermark above it, so the cut-out range
+        // was never asked for again from the branch the head now follows.
+        let mut server = unconnected_server().await;
+        server.store.set_judged_head_slot(Some(100));
+        server.range_fetched_through = 100;
+        server.expire_range_watermark(200);
+        assert_eq!(server.range_fetched_through, 100);
+        // A session was running, with a batch delivered by a peer.
+        let peer = connected_peer(&mut server);
+        server.range_sync_state = Some(RangeSyncState::new(101..200, peer, 200));
+        server.head_watch.note_whole_batch(peer, 100);
+        server.store.set_judged_head_slot(Some(90));
+        server.expire_range_watermark(201);
+        assert_eq!(server.range_fetched_through, 90);
+        // The session goes, its cursor being past the cut-out span, and the
+        // delivery is held against nobody.
+        assert!(server.range_sync_state.is_none());
+        assert!(server.head_watch.reached(u64::MAX).is_empty());
+        assert!(!server.peer_heads.has_suspects());
+    }
+
+    #[tokio::test]
+    async fn the_count_waits_for_blocks_above_the_head() {
+        // Finding: a session that delivered nothing, or the watermark seeded
+        // at the anchor on startup, started the count, so the first real
+        // batch, a window later, was dropped at the next tick and its honest
+        // sender made a suspect.
+        let mut server = unconnected_server().await;
+        let head = server.store.head_slot();
+        let window = SyncThresholds::LEAN.stall_window;
+        let honest = connected_peer(&mut server);
+        server.range_sync_state = Some(RangeSyncState::new(1..2000, honest, 2000));
+        for wall in 100..=100 + 2 * window {
+            server.expire_range_watermark(wall);
+        }
+        // The first batch lands: it gets a whole window from here.
+        server.range_fetched_through = 64;
+        server.head_watch.note_whole_batch(honest, 64);
+        let delivered = 101 + 2 * window;
+        expire_through(&mut server, delivered..=delivered + window);
+        assert_eq!(server.range_fetched_through, 64);
+        assert!(!server.peer_heads.is_suspect(&honest));
+        server.expire_range_watermark(delivered + window + 1);
+        assert_eq!(server.range_fetched_through, head);
+    }
+
+    #[tokio::test]
+    async fn a_peer_whose_blocks_never_import_is_cut_off_after_a_window() {
+        // Finding: a peer answering every batch with in-range blocks that
+        // never import kept the watermark rising and its count restarting,
+        // so honest peers' heads stayed below it and were never synced from.
+        let mut server = unconnected_server().await;
+        let liar = connected_peer(&mut server);
+        let honest = connected_peer(&mut server);
+        let window = SyncThresholds::LEAN.stall_window;
+        server.range_sync_state = Some(RangeSyncState::new(1..2000, liar, 2000));
+        // Its next batch is in flight when the drop comes.
+        let in_flight = server
+            .swarm_handle
+            .send_request(
+                liar,
+                Request::BlocksByRange(BlocksByRangeRequest::new(1, 10)),
+                ReqRespProtocol::LeanBlocksByRange,
+            )
+            .await
+            .expect("a request id");
+        let batch = PendingRequestKind::Range {
+            start_slot: 1,
+            end_slot: 10,
+        };
+        server.outbound_requests.insert(in_flight, batch);
+        // And its envelope request, for the same blocks.
+        let envelopes_in_flight = server
+            .swarm_handle
+            .send_request(
+                liar,
+                Request::BlocksByRange(BlocksByRangeRequest::new(1, 10)),
+                ReqRespProtocol::LeanBlocksByRange,
+            )
+            .await
+            .expect("a request id");
+        let session = server.range_sync_state.as_ref().map(|state| state.id);
+        let envelopes = PendingRequestKind::EnvelopeRange {
+            start_slot: 1,
+            end_slot: 10,
+            session,
+        };
+        server
+            .outbound_requests
+            .insert(envelopes_in_flight, envelopes);
+        // A batch every slot, none of which moves the head.
+        for (batch, wall) in (100..=101 + window).enumerate() {
+            server.range_fetched_through = 100 * (batch as u64 + 1);
+            server
+                .head_watch
+                .note_whole_batch(liar, server.range_fetched_through);
+            server.expire_range_watermark(wall);
+        }
+        let head = server.store.head_slot();
+        assert_eq!(server.range_fetched_through, head);
+        assert!(server.range_sync_state.is_none(), "the session ends");
+        assert!(
+            !server.outbound_requests.contains_key(&in_flight),
+            "its answer is not taken"
+        );
+        assert!(!server.outbound_requests.contains_key(&envelopes_in_flight));
+        assert!(server.peer_heads.is_suspect(&liar));
+        // Its claims do not count, and its requests start nothing.
+        let unknown = H256::repeat_byte(0x11);
+        on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 900)).await;
+        assert_eq!(server.store.network_head(), None);
+        assert!(server.range_sync_state.is_none());
+
+        // The honest peer is synced from, starting at the head.
+        on_lean_status_request(&mut server, honest, &lean_status_at(unknown, 500)).await;
+        let state = server.range_sync_state.as_ref().expect("honest peer");
+        assert_eq!(state.current_range.start, head + 1);
+        assert!(!state.peer_set.contains_key(&liar));
+    }
+
+    #[tokio::test]
+    async fn a_claim_whose_head_was_imported_since_is_no_lead() {
+        // Finding: whether a claim's head is held was checked only when its
+        // `Status` arrived, so a head imported later (a lighter branch) went
+        // on counting as a lead until the peer's next `Status`.
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let wall = crate::wall_clock_slot(&server.store);
+        let our_head = server.store.head().expect("head exists");
+        // Counted when it arrived, as if the block was not held then...
+        server.peer_heads.record(peer, 50, our_head, wall, false);
+        // ...and held now: the next publish drops it.
+        peer_heads::publish(&mut server);
+        assert_eq!(server.store.network_head(), None);
+    }
+
+    #[tokio::test]
+    async fn the_refresh_timer_ages_out_a_claim_nobody_repeats() {
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let wall = crate::wall_clock_slot(&server.store);
+        let lifetime = SyncThresholds::LEAN.report_lifetime();
+        let reported_at = wall.saturating_sub(lifetime + 1);
+        server
+            .peer_heads
+            .record(peer, 100, H256::ZERO, reported_at, false);
+        // As published when the report arrived.
+        let published = server.peer_heads.network_head(reported_at, 2);
+        server.store.set_network_head(published);
+        assert_eq!(server.store.network_head(), Some(100));
+
+        server.refresh_due_peer_statuses().await;
+        assert_eq!(server.store.network_head(), None);
     }
 
     #[test]

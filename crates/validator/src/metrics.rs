@@ -7,9 +7,11 @@
 use std::sync::LazyLock;
 
 use ethlambda_metrics::{
-    Histogram, IntCounter, IntGauge, TimingGuard, register_histogram, register_int_counter,
-    register_int_gauge,
+    GaugeVec, Histogram, IntCounter, IntCounterVec, IntGauge, TimingGuard, register_gauge_vec,
+    register_histogram, register_int_counter, register_int_counter_vec, register_int_gauge,
 };
+
+use crate::head_monitor::{Duty, Fired};
 
 static VALIDATORS_LOADED: LazyLock<IntGauge> = LazyLock::new(|| {
     register_int_gauge!(
@@ -109,6 +111,82 @@ static BLOCKS_BROADCAST_NOT_IMPORTED_TOTAL: LazyLock<IntCounter> = LazyLock::new
     register_int_counter!(
         "ethlambda_validator_blocks_broadcast_not_imported_total",
         "Blocks broadcast by a beacon node that could not import them"
+    )
+    .unwrap()
+});
+
+/// Builder registrations a beacon node accepted, counted per registration so a
+/// full `REGISTRATION_BATCH` reads as that many.
+static BUILDER_REGISTRATIONS_SENT_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_builder_registrations_sent_total",
+        "Builder registrations a beacon node accepted"
+    )
+    .unwrap()
+});
+
+/// Registration batches no beacon node accepted. A missed registration costs
+/// at most a builder block, never a duty, so this is a warning sign rather
+/// than a failure.
+static BUILDER_REGISTRATION_FAILURES_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_builder_registration_failures_total",
+        "Registration batches no beacon node accepted"
+    )
+    .unwrap()
+});
+
+/// Proposer preferences a beacon node accepted. Counted per preference, so a
+/// full epoch's worth reads as that many, and once, when the first node
+/// accepts it: the re-sends to nodes that missed it do not count again.
+static PROPOSER_PREFERENCES_PUBLISHED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_proposer_preferences_published_total",
+        "Proposer preferences a beacon node accepted"
+    )
+    .unwrap()
+});
+
+/// Proposer preference sends some beacon node refused or did not answer, one
+/// count per preference per attempt, re-sends included. The next slot retries,
+/// so this is a warning sign: a node that misses one never gossips it, and
+/// until some node accepts it, builders' bids for the slot are ignored. A send
+/// whose slot started before the nodes answered is not counted.
+static PROPOSER_PREFERENCES_FAILURES_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_proposer_preferences_failures_total",
+        "Proposer preference sends some beacon node refused or did not answer"
+    )
+    .unwrap()
+});
+
+/// v2 proposer-duty fetches no beacon node answered, one count per target epoch
+/// per attempt. Without the duties no preference is signed for that epoch, so a
+/// node that is syncing or lacks the endpoint shows up here and not as refused
+/// preferences.
+static PROPOSER_PREFERENCES_DUTY_FETCH_FAILURES_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_proposer_preferences_duty_fetch_failures_total",
+        "v2 proposer-duty fetches no beacon node answered"
+    )
+    .unwrap()
+});
+
+/// Blinded blocks a beacon node handed to its builder.
+static BLINDED_BLOCKS_PROPOSED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_blinded_blocks_proposed_total",
+        "Blinded blocks a beacon node handed to its builder"
+    )
+    .unwrap()
+});
+
+/// Blinded blocks the beacon node did not confirm. The relay may still have
+/// published them, so this is not a count of missed proposals.
+static BLINDED_BLOCKS_UNCONFIRMED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_blinded_blocks_unconfirmed_total",
+        "Blinded blocks the beacon node did not confirm, which the relay may still have published"
     )
     .unwrap()
 });
@@ -229,20 +307,70 @@ static AGGREGATION_FAILURES_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     .unwrap()
 });
 
-static BEACON_NODE_AVAILABLE: LazyLock<IntGauge> = LazyLock::new(|| {
-    register_int_gauge!(
-        "ethlambda_validator_beacon_node_available",
-        "1 when a beacon node answered the last duty refresh or attestation"
+/// Slots the duty loop signed nothing in, because every beacon node that
+/// answered the slot's sync probe reported syncing or optimistic. See
+/// `beacon_node::health`.
+static SLOTS_SKIPPED_SYNCING_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_slots_skipped_syncing_total",
+        "Slots with no duty signed because every beacon node that answered the slot's sync probe \
+         was syncing or optimistic"
     )
     .unwrap()
 });
 
+/// Set on every scrape from the same report `/health` answers with. See
+/// `crate::client_health`.
+static BEACON_NODE_AVAILABLE: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "ethlambda_validator_beacon_node_available",
+        "1 when at least one beacon node answered its latest sync probe neither syncing nor \
+         optimistic"
+    )
+    .unwrap()
+});
+
+/// What `/health` answers, as a series: 1 for its `200`, 0 for its `503`.
+/// Set on every scrape from the same report, so an alert on it and a probe of
+/// the endpoint cannot disagree. See `crate::client_health`.
+static HEALTHY: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "ethlambda_validator_healthy",
+        "1 when /health answers 200: the client has started, a beacon node is usable and the \
+         last slashing-protection write went through"
+    )
+    .unwrap()
+});
+
+/// How long a duty waited for its batch of signatures.
+///
+/// For local keys that is the signing itself, well under a millisecond a key.
+/// With remote keys it is the batch's slowest answer, round trip and
+/// verification included, and at most the signing budget
+/// (`signing::SIGNING_BUDGET`): a sample at the top bucket means a signer
+/// that did not answer in time, not slow arithmetic. What one signer request
+/// takes is `remote_signer_request_duration_seconds`.
 static SIGNING_DURATION_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
     register_histogram!(
         "ethlambda_validator_signing_duration_seconds",
-        "Time spent signing one slot's batch of attestations, read lock included",
+        "Time a duty waited for its batch of signatures, remote signer round trips included",
         vec![
-            0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5
+            0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5
+        ]
+    )
+    .unwrap()
+});
+
+/// One request to a remote signer, from sending it to its answer or failure.
+///
+/// The top bucket is the client's own request timeout; a request the signing
+/// budget cut off before that is recorded at the moment it was dropped.
+static REMOTE_SIGNER_REQUEST_DURATION_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
+    register_histogram!(
+        "ethlambda_validator_remote_signer_request_duration_seconds",
+        "Time one signing request to a remote signer took, whatever its outcome",
+        vec![
+            0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 8.0
         ]
     )
     .unwrap()
@@ -322,6 +450,82 @@ static SYNC_DUTIES_HELD: LazyLock<IntGauge> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Keys doppelganger protection still withholds attestations and blocks for.
+/// Zero with the protection off, and once every key has passed.
+static DOPPELGANGER_DETECTING: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "ethlambda_validator_doppelganger_detecting",
+        "Validator keys doppelganger protection has not yet cleared to sign"
+    )
+    .unwrap()
+});
+
+/// Doppelganger checks (one a slot while a key is withheld) that got no
+/// liveness answer: a query failed, or every beacon node was syncing. Only a
+/// failure at an epoch's last slot costs anything, an epoch of signing.
+static DOPPELGANGER_CHECK_FAILURES_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_doppelganger_check_failures_total",
+        "Doppelganger checks, one a slot while a key is withheld, that got no liveness answer"
+    )
+    .unwrap()
+});
+
+/// What started each slot's attestation, sync committee message and payload
+/// timeliness committee vote, once per duty per slot. See
+/// `crate::head_monitor`.
+///
+/// `event` is the beacon node's event for the slot's block (its payload, for
+/// the vote), confirmed by the node's own data. `deadline` is the clock's
+/// offset with no such event before it, which is every slot with the event
+/// stream off or down. `mismatch` is an event the node's data did not bear
+/// out (or had not answered by the deadline), so the duty waited for its
+/// deadline after all: a rise there points
+/// at beacon nodes that disagree with each other, or a vote whose payload was
+/// announced but not seen present.
+static DUTY_TRIGGERS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "ethlambda_validator_duty_triggers_total",
+        "Slot duties by what started them: the beacon node's event, or the clock's deadline",
+        &["duty", "trigger"]
+    )
+    .unwrap()
+});
+
+/// Each beacon node's clock minus this client's, labelled by the node's
+/// position in `--beacon-nodes`, from zero. See `clock_check`. Labelled by
+/// position, not URL: a URL can carry credentials.
+static BEACON_NODE_CLOCK_OFFSET_SECONDS: LazyLock<GaugeVec> = LazyLock::new(|| {
+    register_gauge_vec!(
+        "ethlambda_validator_beacon_node_clock_offset_seconds",
+        "A beacon node's clock minus this client's, from its Date header, else what its sync \
+         status's slots allow; positive when this client's clock is behind",
+        &["node"]
+    )
+    .unwrap()
+});
+
+/// Event streams open, one per beacon node and topic. Zero with
+/// `--disable-event-stream`.
+static EVENT_STREAMS_OPEN: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "ethlambda_validator_event_streams_open",
+        "Beacon node event streams open, one per node and topic"
+    )
+    .unwrap()
+});
+
+/// Steps of this client's wall clock against its monotonic one, found by the
+/// duty loop. See `clock_check::StepWatch`.
+static CLOCK_STEPS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_clock_steps_total",
+        "Steps of half a second or more of this client's wall clock, forward or back, against its \
+         monotonic clock"
+    )
+    .unwrap()
+});
+
 /// Register every series with the Prometheus registry so `/metrics` lists them
 /// at zero from startup, rather than only after whatever first touches them.
 ///
@@ -341,6 +545,13 @@ pub fn init() {
     LazyLock::force(&ATTESTATION_DEADLINE_MISSED_TOTAL);
     LazyLock::force(&BLOCKS_PROPOSED_TOTAL);
     LazyLock::force(&BLOCKS_BROADCAST_NOT_IMPORTED_TOTAL);
+    LazyLock::force(&BUILDER_REGISTRATIONS_SENT_TOTAL);
+    LazyLock::force(&BUILDER_REGISTRATION_FAILURES_TOTAL);
+    LazyLock::force(&PROPOSER_PREFERENCES_PUBLISHED_TOTAL);
+    LazyLock::force(&PROPOSER_PREFERENCES_FAILURES_TOTAL);
+    LazyLock::force(&PROPOSER_PREFERENCES_DUTY_FETCH_FAILURES_TOTAL);
+    LazyLock::force(&BLINDED_BLOCKS_PROPOSED_TOTAL);
+    LazyLock::force(&BLINDED_BLOCKS_UNCONFIRMED_TOTAL);
     LazyLock::force(&BLOCKS_REFUSED_TOTAL);
     LazyLock::force(&BLOCK_PROPOSAL_FAILURES_TOTAL);
     LazyLock::force(&ENVELOPES_PUBLISHED_TOTAL);
@@ -352,15 +563,30 @@ pub fn init() {
     LazyLock::force(&SYNC_CONTRIBUTIONS_PUBLISHED_TOTAL);
     LazyLock::force(&SYNC_CONTRIBUTION_FAILURES_TOTAL);
     LazyLock::force(&SYNC_DUTIES_HELD);
+    LazyLock::force(&DOPPELGANGER_DETECTING);
+    LazyLock::force(&DOPPELGANGER_CHECK_FAILURES_TOTAL);
     LazyLock::force(&BLOCK_PUBLICATION_DELAY_SECONDS);
     LazyLock::force(&AGGREGATES_PUBLISHED_TOTAL);
     LazyLock::force(&AGGREGATION_FAILURES_TOTAL);
     LazyLock::force(&FEE_RECIPIENT_MISMATCHES_TOTAL);
+    LazyLock::force(&SLOTS_SKIPPED_SYNCING_TOTAL);
     LazyLock::force(&BEACON_NODE_AVAILABLE);
+    LazyLock::force(&HEALTHY);
     LazyLock::force(&SIGNING_DURATION_SECONDS);
+    LazyLock::force(&REMOTE_SIGNER_REQUEST_DURATION_SECONDS);
     LazyLock::force(&PUBLICATION_DELAY_SECONDS);
     LazyLock::force(&SLASHING_PROTECTION_WRITE_SECONDS);
     LazyLock::force(&SLASHING_PROTECTION_WRITE_FAILURES_TOTAL);
+    // A labelled series exists only once a label pair is touched.
+    for duty in Duty::ALL {
+        for fired in Fired::ALL {
+            DUTY_TRIGGERS_TOTAL.with_label_values(&[duty.as_str(), fired.as_str()]);
+        }
+    }
+    LazyLock::force(&EVENT_STREAMS_OPEN);
+    // A labelled gauge has no series until a node's first answer sets one.
+    LazyLock::force(&BEACON_NODE_CLOCK_OFFSET_SECONDS);
+    LazyLock::force(&CLOCK_STEPS_TOTAL);
 }
 
 pub fn set_validators_loaded(count: u64) {
@@ -405,6 +631,34 @@ pub fn inc_blocks_proposed() {
 
 pub fn inc_blocks_broadcast_not_imported() {
     BLOCKS_BROADCAST_NOT_IMPORTED_TOTAL.inc();
+}
+
+pub fn inc_builder_registrations_sent(count: usize) {
+    BUILDER_REGISTRATIONS_SENT_TOTAL.inc_by(count as u64);
+}
+
+pub fn inc_builder_registration_failures() {
+    BUILDER_REGISTRATION_FAILURES_TOTAL.inc();
+}
+
+pub fn inc_proposer_preferences_published(count: usize) {
+    PROPOSER_PREFERENCES_PUBLISHED_TOTAL.inc_by(count as u64);
+}
+
+pub fn inc_proposer_preferences_failures() {
+    PROPOSER_PREFERENCES_FAILURES_TOTAL.inc();
+}
+
+pub fn inc_proposer_preferences_duty_fetch_failures() {
+    PROPOSER_PREFERENCES_DUTY_FETCH_FAILURES_TOTAL.inc();
+}
+
+pub fn inc_blinded_blocks_proposed() {
+    BLINDED_BLOCKS_PROPOSED_TOTAL.inc();
+}
+
+pub fn inc_blinded_blocks_unconfirmed() {
+    BLINDED_BLOCKS_UNCONFIRMED_TOTAL.inc();
 }
 
 pub fn inc_blocks_refused() {
@@ -468,17 +722,39 @@ pub fn inc_fee_recipient_mismatches() {
     FEE_RECIPIENT_MISMATCHES_TOTAL.inc();
 }
 
+pub fn inc_slots_skipped_syncing() {
+    SLOTS_SKIPPED_SYNCING_TOTAL.inc();
+}
+
 pub fn set_beacon_node_available(available: bool) {
     BEACON_NODE_AVAILABLE.set(i64::from(available));
 }
 
-/// Time one slot's signing loop. The returned guard records to
-/// `ethlambda_validator_signing_duration_seconds` when dropped; hold it only
-/// across the synchronous signing loop, never across an await, or the sample
-/// stops meaning "how long the signing took" and starts meaning "how long
-/// the signing took plus whatever else shared the guard's scope".
+pub fn set_healthy(healthy: bool) {
+    HEALTHY.set(i64::from(healthy));
+}
+
+pub fn set_doppelganger_detecting(count: u64) {
+    DOPPELGANGER_DETECTING.set(count as i64);
+}
+
+pub fn inc_doppelganger_check_failures() {
+    DOPPELGANGER_CHECK_FAILURES_TOTAL.inc();
+}
+
+/// Time one duty's batch of signatures. The returned guard records to
+/// `ethlambda_validator_signing_duration_seconds` when dropped; hold it
+/// across the `signing::sign_all` call and nothing else, or the sample stops
+/// meaning "how long the duty waited for its signatures" and starts meaning
+/// that plus whatever else shared the guard's scope.
 pub fn time_signing() -> TimingGuard {
     TimingGuard::new(&SIGNING_DURATION_SECONDS)
+}
+
+/// Time one request to a remote signer. The returned guard records to
+/// `ethlambda_validator_remote_signer_request_duration_seconds` when dropped.
+pub fn time_remote_signer_request() -> TimingGuard {
+    TimingGuard::new(&REMOTE_SIGNER_REQUEST_DURATION_SECONDS)
 }
 
 pub fn time_slashing_protection_write() -> TimingGuard {
@@ -489,21 +765,75 @@ pub fn inc_slashing_protection_write_failures() {
     SLASHING_PROTECTION_WRITE_FAILURES_TOTAL.inc();
 }
 
+/// Count what started one slot's `duty`.
+pub fn inc_duty_trigger(duty: Duty, fired: Fired) {
+    DUTY_TRIGGERS_TOTAL
+        .with_label_values(&[duty.as_str(), fired.as_str()])
+        .inc();
+}
+
+/// One event stream counted as open, for as long as this is held.
+///
+/// A guard rather than an increment and a decrement: a reader aborted while
+/// its stream is open (`HeadMonitor`'s drop) never reaches the code after the
+/// stream ends, but its future's locals are still dropped.
+pub struct OpenEventStream(());
+
+impl OpenEventStream {
+    pub fn count() -> Self {
+        EVENT_STREAMS_OPEN.inc();
+        Self(())
+    }
+}
+
+impl Drop for OpenEventStream {
+    fn drop(&mut self) {
+        EVENT_STREAMS_OPEN.dec();
+    }
+}
+
 /// Record how long after a slot's start its attestations were accepted.
 pub fn observe_publication_delay(seconds: f64) {
     PUBLICATION_DELAY_SECONDS.observe(seconds);
 }
 
-/// A Prometheus endpoint for this process.
+/// Record what the clock check last read for the node at `position`.
+pub fn set_beacon_node_clock_offset(position: usize, seconds: f64) {
+    BEACON_NODE_CLOCK_OFFSET_SECONDS
+        .with_label_values(&[position.to_string().as_str()])
+        .set(seconds);
+}
+
+/// Drop the node at `position`'s clock offset series: it did not answer the
+/// probe the check read.
+pub fn clear_beacon_node_clock_offset(position: usize) {
+    // An error only says there was no series yet.
+    let _ = BEACON_NODE_CLOCK_OFFSET_SECONDS.remove_label_values(&[position.to_string().as_str()]);
+}
+
+pub fn inc_clock_steps() {
+    CLOCK_STEPS_TOTAL.inc();
+}
+
+/// A Prometheus endpoint for this process, and `/health`, both answered from
+/// `health`.
 ///
 /// Deliberately not `ethlambda-rpc`'s router: reaching that would put the
 /// blockchain and storage crates, and RocksDB with them, on a process that
 /// only signs attestations.
-pub fn router() -> axum::Router {
+pub fn router(health: std::sync::Arc<crate::client_health::ClientHealth>) -> axum::Router {
+    use std::sync::Arc;
+
+    use axum::extract::State;
     use axum::response::IntoResponse;
     use axum::routing::get;
 
-    async fn serve() -> impl IntoResponse {
+    use crate::client_health::ClientHealth;
+
+    async fn serve(State(health): State<Arc<ClientHealth>>) -> impl IntoResponse {
+        // The gauges that mirror `/health`, from the report it would answer
+        // now, before the series are read.
+        crate::client_health::publish(&health.report());
         match ethlambda_metrics::gather_default_metrics() {
             Ok(body) => (
                 [(
@@ -520,14 +850,16 @@ pub fn router() -> axum::Router {
         }
     }
 
-    async fn health() -> impl IntoResponse {
-        (
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
-            r#"{"status":"healthy","service":"ethlambda-validator"}"#,
-        )
+    /// `200` when the client can do its duties, `503` when it cannot or has
+    /// not started yet, with the checks behind the answer. See
+    /// `crate::client_health`.
+    async fn report(State(health): State<Arc<ClientHealth>>) -> impl IntoResponse {
+        let report = health.report();
+        (report.status_code(), axum::Json(report))
     }
 
     axum::Router::new()
         .route("/metrics", get(serve))
-        .route("/health", get(health))
+        .route("/health", get(report))
+        .with_state(health)
 }
