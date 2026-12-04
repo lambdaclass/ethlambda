@@ -107,8 +107,13 @@ async fn get_version(version: &'static str) -> Response {
 /// devnet orchestrator wiring bootnodes, say) dials it.
 ///
 /// The addresses are only as good as `--discovery.advertise-ip`: without it the
-/// node does not know the address peers reach it on, so the lists are empty and
-/// the ENR carries no IP.
+/// node does not know the address peers reach it on at startup, so the address
+/// lists are empty (the live ENR starts from the bind or last saved address and
+/// follows IP voting).
+///
+/// `enr` is the record discovery serves, read at request time, so it follows
+/// discv5's IP voting and the `eth2` entry a fork boundary republishes. The
+/// addresses do not: they are built at startup from the flags above.
 ///
 /// `metadata` is the `MetaData` peers get over req/resp, read at request time.
 /// Its `seq_number` versions that `MetaData` alone, so it is not the ENR's
@@ -117,6 +122,11 @@ async fn get_version(version: &'static str) -> Response {
 /// raised past the ENR's `cgc` since startup.
 async fn get_identity(peer_id: String, identity: Option<crate::BeaconIdentity>) -> Response {
     let identity = identity.unwrap_or_default();
+    let enr = identity
+        .live_enr
+        .as_ref()
+        .and_then(ethlambda_network_api::LocalEnrReader::current)
+        .unwrap_or(identity.enr);
     let metadata = match identity.metadata {
         Some(metadata) => {
             let metadata = metadata.get();
@@ -138,7 +148,7 @@ async fn get_identity(peer_id: String, identity: Option<crate::BeaconIdentity>) 
     crate::json_response(serde_json::json!({
         "data": {
             "peer_id": peer_id,
-            "enr": identity.enr,
+            "enr": enr,
             "p2p_addresses": identity.p2p_addresses,
             "discovery_addresses": identity.discovery_addresses,
             "metadata": metadata,
@@ -416,6 +426,7 @@ mod tests {
         let fixture = beacon_fixture(ANCHOR_SLOT);
         let identity = crate::BeaconIdentity {
             enr: "enr:-abc".to_string(),
+            live_enr: None,
             p2p_addresses: vec!["/ip4/10.0.0.1/tcp/9001/p2p/test-peer".to_string()],
             discovery_addresses: vec!["/ip4/10.0.0.1/udp/9000/p2p/test-peer".to_string()],
             metadata: None,
@@ -438,6 +449,49 @@ mod tests {
             json["data"]["discovery_addresses"][0],
             "/ip4/10.0.0.1/udp/9000/p2p/test-peer"
         );
+    }
+
+    /// `enr` is read from the p2p layer's live view on each request, so a
+    /// record re-signed after the router was built (a fork boundary's new
+    /// `eth2` entry, an address IP voting found) is what the next answer
+    /// reports, not the one signed at startup.
+    #[tokio::test]
+    async fn identity_reports_the_enr_discovery_serves_now() {
+        use std::sync::{Arc, RwLock};
+
+        let fixture = beacon_fixture(ANCHOR_SLOT);
+        let served = Arc::new(RwLock::new(Some("enr:-startup".to_string())));
+        let reader = {
+            let served = Arc::clone(&served);
+            ethlambda_network_api::LocalEnrReader::new(move || {
+                served.read().expect("test lock").clone()
+            })
+        };
+        let identity = crate::BeaconIdentity {
+            enr: "enr:-startup".to_string(),
+            live_enr: Some(reader),
+            ..Default::default()
+        };
+        let app = routes("ethlambda/test", "test-peer".into())
+            .with_state(fixture.store)
+            .layer(Extension(identity));
+        let identity_enr = |app: Router| async move {
+            let request = Request::builder()
+                .uri("/eth/v1/node/identity")
+                .body(Body::empty())
+                .unwrap();
+            let json = body_json(app.oneshot(request).await.unwrap()).await;
+            json["data"]["enr"].clone()
+        };
+        assert_eq!(identity_enr(app.clone()).await, "enr:-startup");
+
+        *served.write().expect("test lock") = Some("enr:-after-the-boundary".to_string());
+        assert_eq!(identity_enr(app.clone()).await, "enr:-after-the-boundary");
+
+        // A record that cannot be read leaves the startup one as the answer
+        // rather than an empty string.
+        *served.write().expect("test lock") = None;
+        assert_eq!(identity_enr(app).await, "enr:-startup");
     }
 
     /// `metadata` is read from the p2p layer's handle on each request, so a

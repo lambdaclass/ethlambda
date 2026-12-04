@@ -41,8 +41,8 @@ use std::{
 
 use either::Either;
 use ethlambda_network_api::{
-    ConnectedPeer, FetchRequest, GossipEventSink, InitBlockChain, MetaDataController,
-    P2PToBlockChainRef, PeerDirection, PeerTableController, SidecarOrigin,
+    ConnectedPeer, FetchRequest, GossipEventSink, InitBlockChain, LocalEnrReader,
+    MetaDataController, P2PToBlockChainRef, PeerDirection, PeerTableController, SidecarOrigin,
     block_chain_to_p2p::{
         BlockStateReady, CheckDataColumnSidecars, FetchBlock, PublishAggregatedAttestation,
         PublishAttestation, PublishBlock,
@@ -1643,9 +1643,12 @@ fn build_swarm_with_filter(
 /// Public handle to the P2P actor.
 pub struct P2P {
     handle: ActorRef<P2PServer>,
-    /// This node's ENR as published at startup, for the Beacon API's
-    /// `/eth/v1/node/identity`. `None` when discovery is disabled.
+    /// This node's ENR as published at startup. `None` when discovery is
+    /// disabled.
     local_enr: Option<String>,
+    /// The ENR discovery serves now, read live, for the Beacon API's
+    /// `/eth/v1/node/identity`. `None` when discovery is disabled.
+    live_enr: Option<LocalEnrReader>,
     /// The beacon `MetaData` this node answers peers with, for the same
     /// endpoint. `None` on a lean wire, which has no `MetaData`.
     local_metadata: Option<MetaDataController>,
@@ -1680,7 +1683,7 @@ impl P2P {
         sync_committee_pool: SharedSyncCommitteePool,
         gossip_events: Option<Arc<dyn GossipEventSink>>,
     ) -> Result<P2P, DiscoveryError> {
-        let (discovery, local_enr) = match discovery {
+        let (discovery, local_enr, live_enr) = match discovery {
             Some(config) => {
                 // The record this node last served, which the new one starts
                 // from. One that does not decode is as good as none.
@@ -1691,11 +1694,12 @@ impl P2P {
                 });
                 let discovery = spawn_discovery(config, previous).await?;
                 let local_enr = discovery.local_enr.clone();
-                (Some(discovery), Some(local_enr))
+                let live_enr = discovery.served.reader();
+                (Some(discovery), Some(local_enr), Some(live_enr))
             }
             None => {
                 info!("discv5 discovery disabled; peering from the static bootnode list only");
-                (None, None)
+                (None, None, None)
             }
         };
         let (swarm_stream, swarm_handle) =
@@ -1840,6 +1844,7 @@ impl P2P {
         Ok(P2P {
             handle,
             local_enr,
+            live_enr,
             local_metadata,
             peer_table,
         })
@@ -1849,12 +1854,20 @@ impl P2P {
         &self.handle
     }
 
-    /// This node's ENR, `enr:`-prefixed, as published at startup. discv5 may
-    /// re-sign it later with a higher sequence number if IP voting changes the
-    /// external address; this is the startup record. `None` when discovery is
-    /// disabled, since then no ENR is published.
+    /// This node's ENR, `enr:`-prefixed, as published at startup. discv5
+    /// re-signs it later with a higher sequence number when IP voting changes
+    /// the external address, and so does a fork boundary that changes its
+    /// `eth2` entry; this is the startup record, and [`Self::live_enr`] reads
+    /// the one served now. `None` when discovery is disabled, since then no ENR
+    /// is published.
     pub fn local_enr(&self) -> Option<&str> {
         self.local_enr.as_deref()
+    }
+
+    /// A read-only view of the ENR discovery serves now, which follows IP
+    /// voting and fork boundaries. `None` when discovery is disabled.
+    pub fn live_enr(&self) -> Option<LocalEnrReader> {
+        self.live_enr.clone()
     }
 
     /// A live view of the beacon `MetaData` this node answers peers with,

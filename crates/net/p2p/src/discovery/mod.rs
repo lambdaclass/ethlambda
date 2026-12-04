@@ -7,6 +7,12 @@
 //! the swarm every address a peer advertises (`quic` and `tcp`) in one attempt
 //! and let libp2p race them.
 //!
+//! This node's ENR lives in one lock-free slot ([`SharedLocalNode`]) that
+//! discovery serves from. discv5's IP voting re-signs it when the address
+//! moves, [`LocalEnrWriter`] re-signs it when a fork-digest boundary moves the
+//! `eth2` entry, and [`ServedEnr`] reads it, for saving it and for the Beacon
+//! API.
+//!
 //! See `docs/discovery.md` for the operator-facing description.
 
 pub mod admission;
@@ -15,19 +21,22 @@ pub mod enr;
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
+use ethlambda_network_api::LocalEnrReader;
 use ethrex_p2p::discovery::{DiscoveryConfig, DiscoveryServer};
 use ethrex_p2p::peer_table::{PeerTable, PeerTableServer};
-use ethrex_p2p::types::{LocalNode, Node, NodeRecord, SharedLocalNode};
+use ethrex_p2p::types::{LocalNode, Node, NodeError, NodeRecord, SharedLocalNode};
+use libssz::SszEncode;
+use secp256k1::SecretKey;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::Bootnode;
 use admission::LeanFilter;
-use enr::{EnrForkId, LocalEnrParams, build_local_enr_after};
+use enr::{ETH2_ENR_KEY, EnrForkId, LocalEnrParams, build_local_enr_after};
 
 /// Dials per second the loop opens when this node has no peers at all.
 ///
@@ -138,11 +147,12 @@ pub struct DiscoverySpawnConfig {
 /// What the P2P actor needs from a running discovery server.
 pub struct DiscoveryHandle {
     pub peer_table: PeerTable,
-    /// This node's ENR as an `enr:`-prefixed string. `spawn_discovery` already
-    /// logs it; this copy is what the tests assert the published record against,
-    /// and what a future RPC identity endpoint would read. Reflects startup
-    /// state; discv5 may bump the sequence number later if PONG voting changes
-    /// our external IP.
+    /// This node's ENR as an `enr:`-prefixed string, as it was signed at
+    /// startup. `spawn_discovery` already logs it, and the tests assert the
+    /// published record against it. The record served later moves on: discv5
+    /// re-signs it when IP voting changes our external address, and
+    /// [`LocalEnrWriter`] when a fork boundary changes its `eth2` entry.
+    /// [`ServedEnr`] reads that one.
     pub local_enr: String,
     /// The admission policy the peer table judges records with, kept so the dial
     /// loop can apply the same rules when it turns a contact into a dial target.
@@ -151,37 +161,139 @@ pub struct DiscoveryHandle {
     /// The configured [`DiscoverySpawnConfig::target_peers`], carried through to
     /// the dial loop, which is the only thing it governs.
     pub target_peers: usize,
-    /// The record discovery serves right now, for saving it; see [`ServedEnr`].
+    /// The record discovery serves right now, for saving it and for the
+    /// Beacon API; see [`ServedEnr`].
     pub(crate) served: ServedEnr,
+    /// The write side of the same record, which a fork boundary republishes
+    /// `eth2` through; see [`LocalEnrWriter`].
+    pub(crate) enr_writer: LocalEnrWriter,
 }
 
 /// The record discovery serves right now.
 ///
-/// discv5's IP voting re-signs the record at runtime with a new address and a
-/// higher `seq`, and ethrex writes every record it re-signs into the
-/// [`SharedLocalNode`] it was started with. This reads through that, which is
-/// how the dial loop notices the record has moved and saves it
-/// ([`dial::save_served_enr`]).
+/// The record lives in one [`SharedLocalNode`] slot, an `ArcSwap`, which is
+/// the only copy of it: discovery reads it for every PING, PONG, NODES and
+/// handshake it sends, and swaps a re-signed record in whenever discv5's IP
+/// voting moves the address. [`LocalEnrWriter`] swaps one in when a fork
+/// boundary moves the `eth2` entry. Reading through the slot is how the dial
+/// loop notices the record has moved and saves it
+/// ([`dial::save_served_enr`]), and how the Beacon API's
+/// `/eth/v1/node/identity` reports the record peers get rather than the one
+/// signed at startup.
+///
+/// Read-only, so safe to hand outside this crate through [`Self::reader`]:
+/// editing takes the node key, which only [`LocalEnrWriter`] holds. Every read
+/// is a lock-free snapshot ([`SharedLocalNode::load`]).
 #[derive(Clone)]
 pub(crate) struct ServedEnr(SharedLocalNode);
 
 impl ServedEnr {
-    /// The `seq` of the served record, or `None` if the lock is poisoned.
-    pub(crate) fn seq(&self) -> Option<u64> {
-        Some(self.0.read().ok()?.record.seq)
+    /// The `seq` of the served record.
+    pub(crate) fn seq(&self) -> u64 {
+        self.0.load().record.seq
     }
 
-    /// The served record itself, or `None` if the lock is poisoned.
-    pub(crate) fn record(&self) -> Option<NodeRecord> {
-        Some(self.0.read().ok()?.record.clone())
+    /// The served record itself.
+    pub(crate) fn record(&self) -> NodeRecord {
+        self.0.load().record.clone()
     }
 
-    /// Put `record` where ethrex writes each record it re-signs, as discv5's
-    /// IP voting does.
-    #[cfg(test)]
-    pub(crate) fn replace_for_test(&self, record: NodeRecord) {
-        self.0.write().expect("local node lock").record = record;
+    /// The served record as an `enr:` string, EIP-778's unpadded base64, or
+    /// `None` if it cannot be encoded.
+    ///
+    /// Encoding cannot fail for a record `spawn_discovery` already encoded,
+    /// since the edits after it only replace entries it already carried; this
+    /// answers `None` rather than panic in whichever caller asked.
+    pub fn enr_url(&self) -> Option<String> {
+        enr_text(&self.0.load().record)
+            .inspect_err(|err| warn!(%err, "Could not encode the served local ENR"))
+            .ok()
     }
+
+    /// A read-only handle on [`Self::enr_url`], for the Beacon API.
+    pub(crate) fn reader(&self) -> LocalEnrReader {
+        let served = self.clone();
+        LocalEnrReader::new(move || served.enr_url())
+    }
+}
+
+/// The write side of [`ServedEnr`]: edits the record discovery serves.
+///
+/// Holds the node key every edit is re-signed with, which is why it is a type
+/// of its own that stays inside this crate rather than a method on
+/// [`ServedEnr`], whose reader is handed to the RPC server.
+pub(crate) struct LocalEnrWriter {
+    slot: SharedLocalNode,
+    signer: SecretKey,
+}
+
+impl LocalEnrWriter {
+    /// Serve `fork_id` as this node's `eth2` entry. Returns whether the served
+    /// record changed.
+    ///
+    /// Does nothing when the served record already carries it. Every edit bumps
+    /// `seq`, and a bumped `seq` sends each peer that next sees our PING or PONG
+    /// back for the whole record, so a call that changes nothing must not edit.
+    ///
+    /// Otherwise the record is re-signed once with `seq` one higher, and peers
+    /// that discover this node after a fork boundary read the digest it is on
+    /// now. Without this they would read the startup digest and reject the
+    /// record, so a long-running node would grow harder to find with every
+    /// boundary until it restarted.
+    ///
+    /// The edit goes through [`SharedLocalNode::edit_record`], which swaps the
+    /// result in by compare-and-swap and re-applies the edit on top of a record
+    /// IP voting swapped in first, so neither edit erases the other. An edit
+    /// ethrex refuses (a record over EIP-778's 300 bytes, a `seq` at
+    /// `u64::MAX`) leaves the served record as it was and is logged.
+    pub(crate) fn publish_fork_id(&self, fork_id: &EnrForkId) -> bool {
+        let expected = fork_id.to_ssz();
+        let unchanged = self
+            .slot
+            .load()
+            .record
+            .pairs()
+            .extra(ETH2_ENR_KEY)
+            .is_some_and(|served| served.as_ref() == expected.as_slice());
+        if unchanged {
+            return false;
+        }
+
+        let fork_digest = hex::encode(fork_id.fork_digest);
+        let next_fork_epoch = fork_id.next_fork_epoch;
+        // The edit runs again on a newer record whenever IP voting swaps one in
+        // first, so it must come out the same every time: it only replaces the
+        // one entry, from bytes computed once above.
+        self.slot
+            .edit_record(&self.signer, |entries| {
+                let stored = entries.set_extra(ETH2_ENR_KEY, expected.clone());
+                debug_assert!(stored, "eth2 is outside the ENR dictionary");
+            })
+            .inspect(|updated| {
+                info!(
+                    %fork_digest,
+                    next_fork_epoch,
+                    seq = updated.record.seq,
+                    "Republished local ENR with updated eth2 entry"
+                )
+            })
+            .inspect_err(|err| {
+                warn!(
+                    %fork_digest,
+                    next_fork_epoch,
+                    %err,
+                    "Could not republish the local ENR's eth2 entry; peers keep reading the old one"
+                )
+            })
+            .is_ok()
+    }
+}
+
+/// `record` as an `enr:` string, EIP-778's unpadded base64, which lighthouse
+/// requires. The one place the text form is made, so the record logged at
+/// startup and the one the Beacon API serves later read alike.
+fn enr_text(record: &NodeRecord) -> Result<String, NodeError> {
+    Ok(record.enr_url()?.trim_end_matches('=').to_string())
 }
 
 /// Bind the discv5 socket, build the local ENR, and start ethrex's discovery
@@ -237,12 +349,7 @@ pub async fn spawn_discovery(
     };
     let local_node = params.local_node();
     let local_record = build_local_enr_after(&params, carried.seq)?;
-    // EIP-778's text form is URL-safe base64 *without* padding
-    let local_enr = local_record
-        .enr_url()
-        .map_err(DiscoveryError::EncodeEnr)?
-        .trim_end_matches('=')
-        .to_string();
+    let local_enr = enr_text(&local_record).map_err(DiscoveryError::EncodeEnr)?;
 
     // `spawn` rather than `spawn_with_filter` would install ethrex's own filter,
     // which wants an EIP-2124 `eth` entry compatible with an execution chain lean
@@ -271,28 +378,32 @@ pub async fn spawn_discovery(
         "Starting discv5 discovery"
     );
 
-    // The record we hand over is the same one `enr_url` above reported, so what
-    // ethrex answers discv5 queries with carries the consensus entries (`eth2`,
-    // `attnets`, `quic`) and the `tcp` port of the fallback transport, and a
-    // lean peer applying our own admission rules to it admits us. ethrex
-    // re-signs it under `params.signer` whenever IP voting bumps the sequence
-    // number, keeping the extra entries.
+    // The record we hand over is the same one `enr_text` above reported, so
+    // what ethrex answers discv5 queries with carries the consensus entries
+    // (`eth2`, `attnets`, `quic`) and the `tcp` port of the fallback transport,
+    // and a lean peer applying our own admission rules to it admits us.
     //
-    // ethrex mirrors each re-signed record into the shared identity for its own
-    // RPC and shutdown. `ServedEnr` keeps a clone to read the served record
-    // back through, for saving it. The fork id channel republishes an execution
-    // chain's EIP-2124 `eth` entry, which a consensus record does not carry: it
-    // starts at `None` and its sender is dropped at once, which ethrex reads as
-    // "never changes".
-    let shared_local_node: SharedLocalNode = Arc::new(RwLock::new(LocalNode {
-        node: local_node.clone(),
-        record: local_record.clone(),
-    }));
+    // `shared_local_node` is the only copy of that identity: discovery serves
+    // from it, and re-signs it under `params.signer` whenever IP voting bumps
+    // the sequence number, keeping the extra entries. `ServedEnr` and
+    // `LocalEnrWriter` keep clones, so what is saved and what the identity
+    // endpoint reports is the record discv5 actually serves, and a fork
+    // boundary edits that same record. The fork id channel republishes an
+    // execution chain's EIP-2124 `eth` entry, which a consensus record does not
+    // carry: it starts at `None` and its sender is dropped at once, which
+    // ethrex reads as "never changes".
+    let shared_local_node = SharedLocalNode::new(LocalNode {
+        node: local_node,
+        record: local_record,
+    });
     let served = ServedEnr(shared_local_node.clone());
+    let enr_writer = LocalEnrWriter {
+        slot: shared_local_node.clone(),
+        signer: params.signer,
+    };
     let (_, no_fork_id) = watch::channel(None);
     DiscoveryServer::spawn(
-        local_node,
-        local_record,
+        shared_local_node.clone(),
         params.signer,
         Arc::new(socket),
         peer_table.clone(),
@@ -309,7 +420,6 @@ pub async fn spawn_discovery(
                 .advertise_ip
                 .is_some_and(|ip| !unspecified_as_published(ip)),
         },
-        shared_local_node,
         no_fork_id,
     )
     .await
@@ -337,36 +447,8 @@ pub async fn spawn_discovery(
         filter,
         target_peers: config.target_peers,
         served,
+        enr_writer,
     })
-}
-
-/// Publish a new `eth2` entry in the ENR this node serves over discv5.
-///
-/// Not possible with the discovery stack this node is built on, so this only
-/// says so. [`DiscoveryServer::spawn`] takes the local record by value, moves it
-/// into an actor it starts itself, and returns `()`: no actor handle comes back,
-/// and `DiscoveryServerProtocol` (`raw_packet`, `lookup_*`, `revalidate_*`,
-/// `enr_lookup`, `prune`, `shutdown`) has no message that replaces the record.
-/// The record is re-signed only internally, by discv5 IP voting
-/// (`update_local_ip`), which edits the address and nothing else. What would
-/// close the gap is a protocol message on `DiscoveryServer` that edits the
-/// local record and bumps its `seq`, or `spawn` returning the actor's handle.
-///
-/// Until then the record served to discv5 queries keeps the `eth2` entry it
-/// started with. Peers already connected are unaffected (they handshake on
-/// `Status`, which does follow the switch) and the admission filter does move,
-/// but a peer that discovers this node after a boundary reads the stale digest
-/// and rejects the record, so a long-running node becomes harder to find until
-/// it is restarted. A restart signs a new record at a higher `seq`
-/// ([`enr::build_local_enr`]), which is what makes peers holding the old one
-/// fetch it.
-pub(crate) fn update_served_enr(fork_id: &EnrForkId) {
-    warn!(
-        fork_digest = %hex::encode(fork_id.fork_digest),
-        next_fork_epoch = fork_id.next_fork_epoch,
-        "The served ENR keeps its startup eth2 entry: the discovery server offers no way to \
-         replace its record at runtime. Restart the node to publish the new fork digest"
-    );
 }
 
 /// Whether a start takes `last`, the address its last record carried, as the
@@ -403,6 +485,7 @@ mod tests {
     use ethrex_p2p::peer_filter::PeerFilter;
     use ethrex_p2p::types::NodeRecord;
     use ethrex_rlp::decode::RLPDecode;
+    use ethrex_rlp::encode::RLPEncode;
     use std::net::Ipv4Addr;
 
     fn config(discovery_port: u16, advertise_ip: Option<IpAddr>) -> DiscoverySpawnConfig {
@@ -421,6 +504,22 @@ mod tests {
             fork_id: EnrForkId::local(),
             custody_group_count: None,
         }
+    }
+
+    /// A digest no test config starts on, with nothing scheduled after it.
+    fn new_fork_id() -> EnrForkId {
+        EnrForkId {
+            fork_digest: [0x8c, 0x9f, 0x62, 0xfe],
+            next_fork_version: [0x06, 0x00, 0x00, 0x00],
+            next_fork_epoch: enr::FAR_FUTURE_EPOCH,
+        }
+    }
+
+    /// The `eth2` entry a record carries.
+    fn eth2_of(record: &NodeRecord) -> EnrForkId {
+        use libssz::SszDecode;
+        let raw = record.pairs().extra(ETH2_ENR_KEY).expect("eth2 entry");
+        EnrForkId::from_ssz_bytes(&raw).expect("a valid ENRForkID")
     }
 
     fn decode_enr(local_enr: &str) -> NodeRecord {
@@ -475,6 +574,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_fork_id_is_what_discovery_serves_next() {
+        let config = config(0, None);
+        let committee_count = config.attestation_committee_count;
+        let handle = spawn_discovery(config, None)
+            .await
+            .expect("discovery spawns");
+        let before = handle.served.record();
+        assert_eq!(handle.served.enr_url(), Some(handle.local_enr.clone()));
+        let next = new_fork_id();
+
+        assert!(handle.enr_writer.publish_fork_id(&next));
+
+        let after = handle.served.record();
+        assert_eq!(eth2_of(&after), next);
+        // One edit, one bump: peers learn of the edit from the higher `seq` in
+        // our next PING or PONG.
+        assert_eq!(after.seq, before.seq + 1);
+        assert!(after.verify_signature(), "re-signed with the node key");
+        // Nothing else a peer judges or dials us by moved.
+        for key in [enr::ATTNETS_ENR_KEY, enr::QUIC_ENR_KEY] {
+            assert_eq!(after.pairs().extra(key), before.pairs().extra(key));
+        }
+        assert_eq!(after.pairs().tcp_port, before.pairs().tcp_port);
+        assert_eq!(after.pairs().ip, before.pairs().ip);
+        assert_eq!(after.pairs().udp_port, before.pairs().udp_port);
+        assert_eq!(after.pairs().secp256k1, before.pairs().secp256k1);
+        // What the Beacon API reads is the edited record, in EIP-778's
+        // unpadded text form.
+        let text = handle
+            .served
+            .reader()
+            .current()
+            .expect("the served ENR encodes");
+        assert!(!text.contains('='), "{text}");
+        // Compared encoded: the wire form sorts the entries, while the edited
+        // record keeps the one it replaced last, so the structs differ in order
+        // alone.
+        assert_eq!(decode_enr(&text).encode_to_vec(), after.encode_to_vec());
+        // A peer already on the new digest admits the record, where it
+        // rejected the startup one; a peer still on the old digest now rejects
+        // it.
+        let on_new = LeanFilter::new(next, committee_count);
+        assert!(on_new.accepts(&after));
+        assert!(!on_new.accepts(&before));
+        assert!(!handle.filter.accepts(&after));
+    }
+
+    #[tokio::test]
+    async fn republishing_the_served_fork_id_leaves_the_record_alone() {
+        let handle = spawn_discovery(config(0, None), None)
+            .await
+            .expect("discovery spawns");
+        let before = handle.served.record();
+
+        // `config` publishes `EnrForkId::local()`, and `transition::apply`
+        // offers the entry on every call, boundary or not.
+        assert!(!handle.enr_writer.publish_fork_id(&EnrForkId::local()));
+
+        let after = handle.served.record();
+        assert_eq!(
+            after.seq, before.seq,
+            "no edit, so no `seq` for peers to chase"
+        );
+        assert_eq!(
+            after.encode_to_vec(),
+            before.encode_to_vec(),
+            "the record is byte for byte the one served before"
+        );
+    }
+
+    /// Over real discv5 on loopback: a node started on one digest that moves to
+    /// another is found and admitted by a peer that only admits the new one.
+    /// The peer is seeded with the node's address and key alone, no record, so
+    /// the record it admits is the one discovery served it over UDP. Before the
+    /// served record could be edited, discovery answered from a private copy
+    /// of the startup record, which this peer rejects.
+    #[tokio::test]
+    async fn a_fork_id_update_is_served_to_new_discv5_peers() {
+        use ethrex_p2p::peer_table::PeerTableServerProtocol as _;
+
+        let new = new_fork_id();
+        // An advertised address of its own keeps IP voting off on both nodes,
+        // so nothing but the edit below moves either record's `seq`.
+        let loopback = Some(IpAddr::from(Ipv4Addr::LOCALHOST));
+
+        let node = spawn_discovery(config(0, loopback), None)
+            .await
+            .expect("the node's discovery spawns");
+        let startup = node.served.record();
+        assert_eq!(eth2_of(&startup), EnrForkId::local());
+        assert!(node.enr_writer.publish_fork_id(&new));
+        let node_id = Node::from_enr(&startup).expect("a valid node").node_id();
+
+        let mut peer_config = config(0, loopback);
+        peer_config.fork_id = new;
+        peer_config.bootnodes = crate::parse_enrs(vec![node.local_enr.clone()]);
+        assert_eq!(peer_config.bootnodes.len(), 1, "the node seeds the peer");
+        let peer = spawn_discovery(peer_config, None)
+            .await
+            .expect("the peer's discovery spawns");
+        assert!(
+            !peer.filter.accepts(&startup),
+            "the peer must reject the startup record for this test to tell"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let contact = loop {
+            let contact = peer
+                .peer_table
+                .get_contact(node_id)
+                .await
+                .expect("the peer table answers");
+            match contact {
+                Some(contact) if contact.record.is_some() => break contact,
+                _ => {}
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the peer never fetched the node's record over discv5"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        let fetched = contact.record.expect("checked above");
+        assert_eq!(fetched.seq, startup.seq + 1);
+        assert_eq!(eth2_of(&fetched), new);
+        assert_eq!(
+            fetched.encode_to_vec(),
+            node.served.record().encode_to_vec()
+        );
+        assert_eq!(contact.passes_filter, Some(true), "the peer admits it");
+    }
+
+    #[tokio::test]
     async fn spawn_fails_loudly_on_a_busy_port() {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let busy = socket.local_addr().unwrap().port();
@@ -511,7 +744,7 @@ mod tests {
         let served = decode_enr(&handle.local_enr);
         assert_eq!(enr::read_ip(served.pairs()), Some(voted));
         assert!(served.seq > last.seq, "and peers take it over the last one");
-        assert_eq!(handle.served.record(), Some(served));
+        assert_eq!(handle.served.record(), served);
     }
 
     #[tokio::test]

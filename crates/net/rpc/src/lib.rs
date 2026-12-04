@@ -252,8 +252,13 @@ pub struct CustodyColumns(pub Vec<u64>);
 /// How peers reach this node, as `/eth/v1/node/identity` reports it.
 #[derive(Debug, Clone, Default)]
 pub struct BeaconIdentity {
-    /// The node's ENR, `enr:`-prefixed.
+    /// The node's ENR, `enr:`-prefixed, as signed at startup. Served only
+    /// without `live_enr`, or when that cannot be read.
     pub enr: String,
+    /// The ENR discovery serves now, read per request, since IP voting and
+    /// fork boundaries re-sign it at runtime. `None` without discovery, which
+    /// leaves `enr` as the answer.
+    pub live_enr: Option<ethlambda_network_api::LocalEnrReader>,
     /// libp2p multiaddrs the node listens on, each ending in `/p2p/<peer id>`.
     pub p2p_addresses: Vec<String>,
     /// discv5 multiaddrs, likewise.

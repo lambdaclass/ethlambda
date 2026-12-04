@@ -157,9 +157,9 @@ pub(crate) struct LocalEnrParams {
     /// higher). This node's actual custody only ever meets or exceeds it
     /// (`sampling_size` never samples fewer groups than that), so advertising
     /// it never overstates what this node stores and serves. Fixed for the
-    /// process: ethrex's discovery server cannot replace the record, so a
-    /// runtime raise reaches `MetaData` only. `None` on lean, which has no
-    /// data-availability domain.
+    /// process: nothing writes it into the served record after startup
+    /// (`LocalEnrWriter` could, as it does `eth2`), so a runtime raise reaches
+    /// `MetaData` only. `None` on lean, which has no data-availability domain.
     pub(crate) custody_group_count: Option<u64>,
 }
 
@@ -257,19 +257,17 @@ pub(crate) fn build_local_enr_after(
 /// or one past `previous_seq`, the `seq` of the record it last served, where
 /// the clock has not got that far.
 ///
-/// A peer fetches a record again only once its `seq` grows. Starting every boot
-/// from [`INITIAL_ENR_SEQ`] would serve a record at or behind the copy peers
-/// cached from the previous run, and they would keep that one. That is what
-/// makes a restart publish what the running node cannot: the served `eth2`
-/// entry keeps its startup fork digest across a boundary
-/// ([`update_served_enr`](super::update_served_enr)), and only a restart whose
-/// record peers take replaces it. An upgrade that changes which entries the
-/// record carries depends on it the same way.
+/// A peer fetches a record again only once its `seq` grows, and a running node
+/// bumps it (discv5 IP voting, and each fork-digest boundary moving `eth2`,
+/// [`LocalEnrWriter::publish_fork_id`](super::LocalEnrWriter::publish_fork_id)).
+/// Starting every boot from [`INITIAL_ENR_SEQ`] would serve a record at or
+/// behind the copy peers cached from the previous run, and they would keep that
+/// one, stale `eth2` and address included. An upgrade that changes which
+/// entries the record carries depends on it the same way.
 ///
-/// The clock alone clears the previous run in every ordinary case: the only
-/// edits to a running record are discv5 IP voting's, one `seq` each, so that
-/// run would have had to edit its record more than once per millisecond of
-/// uptime to pass it. `previous_seq` is for the other case, a clock that reads
+/// The clock alone clears the previous run in every ordinary case: every edit
+/// to a running record bumps `seq` by one, so that run would have had to edit
+/// its record more than once per millisecond of uptime to pass it. `previous_seq` is for the other case, a clock that reads
 /// earlier than it did while the previous run was serving. It is known when
 /// the node kept its last record ([`carried_over`]); a first start, or one
 /// under a new key, has the clock alone. geth does the same with the counter

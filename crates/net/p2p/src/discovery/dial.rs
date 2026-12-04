@@ -18,7 +18,7 @@ use tracing::trace;
 use super::admission::{DiscoveredPeer, LeanFilter, rank_candidates};
 use super::{
     DIAL_INTERVAL_AT_TARGET, DIAL_INTERVAL_AT_ZERO_PEERS, DISCOVERY_CANDIDATE_BATCH,
-    DiscoveryHandle, ServedEnr,
+    DiscoveryHandle, LocalEnrWriter, ServedEnr,
 };
 use crate::swarm_adapter::DialOutcome;
 use crate::{ConnectionDirection, P2PServer, metrics};
@@ -53,6 +53,10 @@ pub(crate) struct DiscoveryState {
     /// A handle on the admission policy the peer table also runs, so a fork
     /// boundary can move both with one call. See [`LeanFilter::set_fork_id`].
     filter: LeanFilter,
+    /// The write side of the record discovery serves, so a fork boundary can
+    /// move its `eth2` entry along with the filter. See
+    /// [`LocalEnrWriter::publish_fork_id`].
+    enr_writer: LocalEnrWriter,
 }
 
 impl DiscoveryState {
@@ -69,12 +73,24 @@ impl DiscoveryState {
             local_peer_id,
             target_peers: handle.target_peers,
             filter: handle.filter,
+            enr_writer: handle.enr_writer,
         }
     }
 
     /// The admission policy shared with the peer table.
     pub(crate) fn filter(&self) -> &LeanFilter {
         &self.filter
+    }
+
+    /// The write side of the record discovery serves.
+    pub(crate) fn enr_writer(&self) -> &LocalEnrWriter {
+        &self.enr_writer
+    }
+
+    /// The record discovery serves, read live.
+    #[cfg(test)]
+    pub(crate) fn served(&self) -> &ServedEnr {
+        &self.served
     }
 
     /// Connected-peer count above which the loop stops dialing.
@@ -105,24 +121,25 @@ const CONTACT_POLL_IDLE: Duration = Duration::from_millis(250);
 /// Save the record discovery serves to the data directory, if it is not the
 /// one last saved.
 ///
-/// Called on every dial tick, which runs for as long as discovery does. The
-/// record moves without this actor's doing whenever discv5's IP voting
-/// re-signs it, so there is no event to save it on: a tick reads the served
-/// `seq` and writes only when it has moved, a handful of times in a process's
-/// life. What is saved is what the next start takes its address and its `seq`
-/// floor from ([`enr::carried_over`](super::enr::carried_over)), so a restart
-/// does not put a record at `0.0.0.0` in place of the one peers hold.
+/// Called on every dial tick, which runs for as long as discovery does, and by
+/// a fork boundary right after it republishes the `eth2` entry
+/// (`beacon::transition::apply`). The record also moves without this actor's
+/// doing whenever discv5's IP voting re-signs it, so there is no event to save
+/// it on: a tick reads the served `seq` and writes only when it has moved, a
+/// handful of times in a process's life. What is saved is what the next start
+/// takes its address and its `seq` floor from
+/// ([`enr::carried_over`](super::enr::carried_over)), so a restart does not put
+/// a record at `0.0.0.0` in place of the one peers hold.
 pub(crate) fn save_served_enr(server: &mut P2PServer) {
     let Some(discovery) = server.discovery.as_mut() else {
         return;
     };
-    let served_seq = discovery.served.seq();
-    if served_seq.is_none() || served_seq == discovery.saved_enr_seq {
+    if Some(discovery.served.seq()) == discovery.saved_enr_seq {
         return;
     }
-    let Some(record) = discovery.served.record() else {
-        return;
-    };
+    // Read again rather than reusing the `seq` above: should the record move
+    // in between, the newer one is saved, and its own `seq` is what is noted.
+    let record = discovery.served.record();
     server.store.set_local_enr(&record.encode_to_vec());
     discovery.saved_enr_seq = Some(record.seq);
 }
@@ -562,54 +579,45 @@ mod tests {
 
     #[tokio::test]
     async fn the_served_record_is_saved_once_and_again_when_it_moves() {
-        use super::super::enr::{EnrForkId, LocalEnrParams, build_local_enr_after};
+        use super::super::enr::EnrForkId;
         use ethrex_p2p::types::NodeRecord;
         use ethrex_rlp::decode::RLPDecode;
 
         let config = ethlambda_types::beacon::config::Config::mainnet();
         let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
-        let saved = |server: &P2PServer| {
-            let bytes = server.store.local_enr()?;
-            Some(NodeRecord::decode(&bytes).expect("what was saved decodes"))
-        };
+        // Compared as the bytes saved: the wire form sorts the entries, and an
+        // edited record keeps the one it replaced last, so two records that
+        // encode alike can still differ as structs.
+        let saved = |server: &P2PServer| server.store.local_enr();
         let served = |server: &P2PServer| {
             let discovery = server.discovery.as_ref().expect("discovery runs");
-            discovery.served.record().expect("the served record reads")
+            discovery.served.record()
         };
         assert_eq!(saved(&server), None);
 
         save_served_enr(&mut server);
         let first = saved(&server).expect("the startup record is saved");
-        assert_eq!(first, served(&server));
+        assert_eq!(first, served(&server).encode_to_vec());
+        let first = NodeRecord::decode(&first).expect("what was saved decodes");
 
-        // discv5's IP voting re-signs the record at a higher `seq` and writes
-        // it where this node reads it: the next tick saves that one over the
-        // first.
-        let voted = build_local_enr_after(
-            &LocalEnrParams {
-                signer: secp256k1::SecretKey::new(&mut rand::rngs::OsRng),
-                ip: std::net::Ipv4Addr::new(203, 0, 113, 7).into(),
-                discovery_port: 9000,
-                p2p_port: 9001,
-                subscription_subnets: HashSet::new(),
-                attestation_committee_count: 1,
-                fork_id: EnrForkId::local(),
-                custody_group_count: None,
-            },
-            Some(first.seq),
-        )
-        .expect("a record builds");
-        assert!(voted.seq > first.seq);
+        // Something re-signs the served record at a higher `seq`, as discv5's
+        // IP voting and a fork boundary both do: the next tick saves that one
+        // over the first. IP voting is internal to ethrex, and its slot takes
+        // no foreign record, so the boundary's writer stands in for both.
+        let mut moved = EnrForkId::local();
+        moved.fork_digest = [0xde, 0xad, 0xbe, 0xef];
         let discovery = server.discovery.as_ref().expect("discovery runs");
-        discovery.served.replace_for_test(voted.clone());
+        assert!(discovery.enr_writer().publish_fork_id(&moved));
+        let moved_record = served(&server);
+        assert_eq!(moved_record.seq, first.seq + 1);
 
         save_served_enr(&mut server);
-        assert_eq!(saved(&server), Some(voted));
+        assert_eq!(saved(&server), Some(moved_record.encode_to_vec()));
 
         // Nothing moved: the tick after that writes nothing, and the saved
         // record is still the served one.
         save_served_enr(&mut server);
-        assert_eq!(saved(&server), Some(served(&server)));
+        assert_eq!(saved(&server), Some(served(&server).encode_to_vec()));
     }
 
     #[test]

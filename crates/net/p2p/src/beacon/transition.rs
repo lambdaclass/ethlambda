@@ -114,9 +114,10 @@ pub(crate) fn advance(server: &mut P2PServer) -> Option<Duration> {
 ///    aggregator-subnet topics already held for the current slot.
 /// 3. Leave the topics of every digest the window no longer covers.
 /// 4. If the current digest changed, switch what this node publishes and
-///    advertises: digest, fork, metadata sequence number, metric, and the
-///    `eth2` entry.
-/// 5. Point the admission filter at the new entry, admitting every held digest.
+///    advertises: digest, fork, metadata sequence number and metric.
+/// 5. Point the admission filter at the `eth2` entry the schedule prescribes at
+///    `epoch`, admitting every held digest, serve that entry in the ENR, and
+///    save the ENR when it changed.
 pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
     let mut changes = Changes::default();
     let Wire::Beacon(wire) = &mut server.wire else {
@@ -268,12 +269,19 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
         .iter()
         .map(|topics| topics.fork_digest)
         .collect();
-    // Without discovery there is no peer table whose admission to update.
-    if let Some(state) = &server.discovery {
+    // Without discovery there is no peer table whose admission to update and
+    // no ENR to serve. The ENR is offered the entry on every call, not only on
+    // a switch, so a moved `next_fork_*` reaches it too: the writer skips an
+    // entry the record already carries, so this costs a byte comparison
+    // between boundaries. A record it did change is saved at once rather than
+    // on the next dial tick, so a restart right after a boundary starts from
+    // the record peers were just handed.
+    let republished = server.discovery.as_ref().is_some_and(|state| {
         state.filter().set_fork_id(fork_id, also_admitted);
-    }
-    if switched {
-        discovery::update_served_enr(&fork_id);
+        state.enr_writer().publish_fork_id(&fork_id)
+    });
+    if republished {
+        discovery::dial::save_served_enr(server);
     }
     changes
 }
@@ -289,8 +297,11 @@ fn sync_committee_topic(digest: ForkDigest, subnet_id: u64) -> IdentTopic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::enr::{ETH2_ENR_KEY, EnrForkId};
     use crate::test_support::unconnected_beacon_server;
     use ethlambda_types::beacon::fork::ForkName;
+    use ethrex_p2p::types::NodeRecord;
+    use ethrex_rlp::encode::RLPEncode;
     use libssz_types::SszList;
 
     use ethlambda_types::beacon::config::BlobScheduleEntry;
@@ -399,6 +410,65 @@ mod tests {
                 .subscription_allowlist
                 .contains(&block_under(gloas.digest))
         );
+    }
+
+    /// The record discovery serves, and the bytes saved in the store, which
+    /// are its encoding when it was saved. Encodings rather than records: the
+    /// wire form sorts the entries, and an edited record keeps the one it
+    /// replaced last.
+    fn served_and_saved(server: &P2PServer) -> (NodeRecord, Option<Vec<u8>>) {
+        let served = server
+            .discovery
+            .as_ref()
+            .expect("the test server runs discovery")
+            .served()
+            .record();
+        (served, server.store.local_enr())
+    }
+
+    /// The `eth2` entry a record carries.
+    fn eth2_of(record: &NodeRecord) -> EnrForkId {
+        use libssz::SszDecode;
+        let raw = record.pairs().extra(ETH2_ENR_KEY).expect("eth2 entry");
+        EnrForkId::from_ssz_bytes(&raw).expect("a valid ENRForkID")
+    }
+
+    #[tokio::test]
+    async fn a_crossing_moves_the_served_eth2_entry_once() {
+        let mut server = unconnected_beacon_server(config(), 0).await;
+        let schedule = server.wire.beacon().expect("beacon").schedule.clone();
+
+        // The test server starts discovery on lean's entry, so the first call
+        // brings the record onto the schedule's.
+        apply(&mut server, BPO - 1);
+        let (served, saved) = served_and_saved(&server);
+        assert_eq!(eth2_of(&served), schedule.enr_fork_id(BPO - 1));
+        assert!(served.verify_signature());
+        assert_eq!(
+            saved,
+            Some(served.encode_to_vec()),
+            "saved at once, not on the next dial tick"
+        );
+
+        // Between boundaries the entry is already right, so the record is left
+        // alone: a bumped `seq` would send peers back for an identical record.
+        apply(&mut server, BPO - 1);
+        assert_eq!(served_and_saved(&server), (served.clone(), saved));
+
+        // At the boundary peers discovering the node read the new digest, under
+        // one new `seq`, and that record is the one saved.
+        apply(&mut server, BPO);
+        let (crossed, crossed_saved) = served_and_saved(&server);
+        assert_eq!(eth2_of(&crossed), schedule.enr_fork_id(BPO));
+        assert_eq!(eth2_of(&crossed).fork_digest, schedule.digest_at(BPO));
+        assert_eq!(crossed.seq, served.seq + 1);
+        assert!(crossed.verify_signature(), "re-signed with the node key");
+        assert_eq!(crossed_saved, Some(crossed.encode_to_vec()));
+
+        // A timer that fires twice at the boundary edits nothing the second
+        // time.
+        apply(&mut server, BPO);
+        assert_eq!(served_and_saved(&server).0.seq, crossed.seq);
     }
 
     #[tokio::test]

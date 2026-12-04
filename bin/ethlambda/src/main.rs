@@ -155,6 +155,7 @@ fn beacon_identity(
     let family = if ip.is_ipv4() { "ip4" } else { "ip6" };
     ethlambda_rpc::BeaconIdentity {
         enr: enr.to_string(),
+        live_enr: None,
         // QUIC first, matching the order this node dials in.
         p2p_addresses: vec![
             format!("/{family}/{ip}/udp/{gossipsub_port}/quic-v1/p2p/{peer_id}"),
@@ -1017,6 +1018,7 @@ async fn run_node(
         ChainActor::Lean(..) => ethlambda_rpc::CustodyColumns::default(),
     };
     let rpc_identity = ethlambda_rpc::BeaconIdentity {
+        live_enr: p2p.live_enr(),
         metadata: p2p.local_metadata(),
         peers: Some(p2p.peer_table()),
         ..beacon_identity(

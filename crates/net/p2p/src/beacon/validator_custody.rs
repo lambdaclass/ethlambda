@@ -41,10 +41,11 @@
 //! store and serve. A requirement past the custodied set is recorded and
 //! warned about; the next start applies it.
 //!
-//! The ENR's `cgc` keeps its startup value until a restart, as the `eth2`
-//! entry does across a fork boundary: ethrex's `DiscoveryServer` cannot
-//! replace the record it serves. That understates this node's custody to a
-//! peer reading only the record, which costs that peer nothing it relied on.
+//! The ENR's `cgc` keeps its startup value until a restart. The served record
+//! can be edited (`discovery::LocalEnrWriter` moves `eth2` at a fork
+//! boundary), but nothing writes `cgc` to it yet. That understates this node's
+//! custody to a peer reading only the record, which costs that peer nothing it
+//! relied on.
 
 use ethlambda_network_api::AttachedValidators;
 use ethlambda_state_transition::beacon::{das, fork_choice};

@@ -558,6 +558,37 @@ impl MetaDataController {
     }
 }
 
+/// Read-only view of the ENR this node's discovery serves right now, as an
+/// `enr:` string.
+///
+/// The served record changes at runtime: discv5's IP voting re-signs it with a
+/// new address, and a fork-digest boundary re-signs it with a new `eth2`
+/// entry. The p2p layer builds this over the record discovery serves from, so
+/// the Beacon API's `/eth/v1/node/identity` reports what peers get over discv5
+/// rather than the record logged at startup. It can only read: editing the
+/// record takes the node key, which stays in the p2p layer.
+#[derive(Clone)]
+pub struct LocalEnrReader(Arc<dyn Fn() -> Option<String> + Send + Sync>);
+
+impl LocalEnrReader {
+    /// A reader that answers with whatever `read` returns at the time it is
+    /// asked.
+    pub fn new(read: impl Fn() -> Option<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+
+    /// The served ENR, or `None` if it could not be read.
+    pub fn current(&self) -> Option<String> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for LocalEnrReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("LocalEnrReader").finish_non_exhaustive()
+    }
+}
+
 // --- Shared state: RPC -> P2P ---
 
 /// The validators a validator client has said it runs on this node, each with

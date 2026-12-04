@@ -1081,17 +1081,20 @@ the block under it really sits at that slot. This matters because it is the
 slot a checkpoint-syncing peer asks for right after reading the finalized
 state. A slot the store holds nothing at is still a `404`.
 
-`/eth/v1/node/identity` reports the peer id, the ENR discv5 publishes, and the
-node's QUIC, TCP and discv5 multiaddrs. The multiaddrs need
+`/eth/v1/node/identity` reports the peer id, the ENR discv5 serves, and the
+node's QUIC, TCP and discv5 multiaddrs. The ENR is read at request time, so it
+follows discv5's IP voting and the `eth2` entry each fork-digest boundary
+republishes; the multiaddrs are built at startup and do not. They need
 `--discovery.advertise-ip`, since a node bound to `0.0.0.0` does not know the
-address peers reach it on; without the flag they are empty and the ENR carries
-no IP. `metadata` is the `MetaData` the node answers peers with over req/resp,
+address peers reach it on; without the flag the address lists are empty (the
+live ENR starts from the bind address or last saved address and follows IP
+voting). `metadata` is the `MetaData` the node answers peers with over req/resp,
 read at request time, so `syncnets` and `seq_number` follow the sync committee
 subnets a validator client asks for. That `seq_number` versions `MetaData`
 alone: the p2p specification counts it separately from the ENR's `seq`.
 `metadata.custody_group_count` is `MetaData` v3's: the count the node started
 with (the ENR's `cgc`), or higher once validator custody has raised it at
-runtime, which the ENR cannot follow until a restart (see
+runtime, which nothing writes to the ENR yet (see
 [Validator custody](./beacon_wire.md#validator-custody)).
 
 `/eth/v1/node/peers`, `/eth/v1/node/peers/{peer_id}` and

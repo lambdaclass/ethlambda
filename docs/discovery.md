@@ -62,7 +62,7 @@ The layout follows the discovery domain of the beacon-chain
 | `secp256k1` | compressed public key from `--node-key` |
 | `eth2` | SSZ `ENRForkID`, 16 bytes |
 | `attnets` | subscribed attestation subnet bitfield |
-| `cgc` | `--custody-group-count`, on `beacon` only; omitted on lean, which has no data-availability domain |
+| `cgc` | startup custody group count (`--custody-group-count`, or the recorded validator custody count when higher), on `beacon` only; omitted on lean, which has no data-availability domain |
 
 `tcp` and `quic` share the same port number: TCP and UDP are separate
 namespaces, so `build_swarm` binds both without a collision. Advertising both
@@ -83,15 +83,43 @@ This same record is handed to ethrex's `DiscoveryServer`, so it is what answers
 discv5 queries: what we report and what peers see are the same bytes. If IP
 voting later changes our external address, ethrex edits and re-signs that record
 rather than rebuilding one, so the consensus entries survive the bump; only the
-sequence number and `ip` move, which the reported ENR then lags.
+sequence number and `ip` move.
+
+The record lives in one slot shared with ethrex (`SharedLocalNode`, an
+`ArcSwap`), and that slot is the only copy: discovery reads it for every PING,
+PONG, NODES and handshake it sends, and every edit swaps a whole new record in
+by compare-and-swap. Nothing takes a lock.
+
+| Who | Reads or edits | How |
+| --- | --- | --- |
+| discv5 IP voting | the `ip` (or `ip6`) entry | ethrex, internally |
+| A fork-digest boundary | the `eth2` entry | `discovery::LocalEnrWriter::publish_fork_id`, from `beacon::transition::apply` |
+| The dial tick, and a boundary that edited the record | reads the whole record, to save it | `discovery::ServedEnr`, `dial::save_served_enr` |
+| `/eth/v1/node/identity` | reads the whole record | `discovery::ServedEnr`, through a read-only `LocalEnrReader` |
+
+An edit is re-signed with `seq` bumped once, and discovery advertises the new
+`seq` in its next PING or PONG, which is what sends peers back for the record.
+If IP voting swaps a record in between an edit's read and its swap, the edit is
+re-applied on top of that record rather than overwriting it, so both survive.
+`publish_fork_id` is offered the schedule's `ENRForkID` on every call of
+`apply`, boundary or not, and edits only when the served entry differs: a
+needless `seq` bump would send every peer back for an identical record. A record
+it did change is saved to the data directory at once, not on the next dial
+tick.
+
+The writer holds the node key the record is signed with, so it stays inside the
+p2p crate; the RPC server gets only the read side. `/eth/v1/node/identity`
+therefore reports the record discovery serves *now*, after IP voting and after a
+boundary alike. Its multiaddrs are still built at startup from
+`--discovery.advertise-ip` and the ports, so they do not follow IP voting.
 
 The record starts each boot at `seq` = the current time in milliseconds, not at
 a constant. A peer identifies a record by (node id, seq) and takes a replacement
 only at a strictly higher `seq`, and ethrex's WHOAREYOU responder does not even
 send the record when the requester's `enr_seq` already matches. A restart that
 began again from a constant would therefore serve a record at or behind the one
-peers cached from the previous run (which IP voting may have bumped), and they
-would keep the cached copy, stale `eth2`, address and all. The same goes for an
+peers cached from the previous run (which IP voting and every fork boundary
+bumped), and they would keep the cached copy, stale `eth2`, address and all. The same goes for an
 upgrade that changes which entries the record carries. The clock clears the
 previous run in every ordinary case: that run would have had to edit its record
 more than once per millisecond of uptime to pass it. The node also keeps the
@@ -121,10 +149,9 @@ A discovered peer is admitted only if:
 The digest compared against is the caller's, not a constant: lean passes its
 hardcoded dummy and `beacon` passes the digest it derived at startup and moves
 it at each fork-digest boundary, so one admission policy serves both chains. The
-record this node serves is not refreshed at a boundary (ethrex's
-`DiscoveryServer` cannot replace it at runtime), so its `eth2` entry keeps the
-startup digest until a restart, whose record peers take because it starts at a
-higher `seq` (see [The ENR](#the-enr)); see
+record this node serves moves with it: the same call republishes its `eth2`
+entry (see [The ENR](#the-enr)), so a peer running these rules keeps admitting
+the node after a boundary; see
 [beacon_wire.md](./beacon_wire.md#the-fork-digest).
 
 A differing `next_fork_version` or `next_fork_epoch` is *not* grounds for

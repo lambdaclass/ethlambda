@@ -42,7 +42,7 @@ mod http;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use ethrex::cli::compute_effective_datadir;
 use ethrex::initializers::{
@@ -190,10 +190,10 @@ pub async fn start(config: EthrexConfig) -> Result<EmbeddedEthrex, StartError> {
     let signer = get_signer(&datadir);
     let (local_p2p_node, network_config) = get_local_p2p_node(&opts, &signer);
     let local_node_record = get_local_node_record(&datadir, &local_p2p_node, &signer);
-    let shared_local_node: SharedLocalNode = Arc::new(RwLock::new(LocalNode {
+    let shared_local_node: SharedLocalNode = SharedLocalNode::new(LocalNode {
         node: local_p2p_node.clone(),
         record: local_node_record,
-    }));
+    });
 
     let peer_table =
         PeerTableServer::spawn(local_p2p_node.node_id(), opts.target_peers, store.clone());
@@ -387,13 +387,9 @@ impl EmbeddedEthrex {
 
         if !is_memory_datadir(&self.datadir) {
             let path = self.datadir.join("node_config.json");
-            // Cloned out so the guard is dropped before the await below.
-            let record = self
-                .shared_local_node
-                .read()
-                .expect("shared_local_node poisoned")
-                .record
-                .clone();
+            // The current record, including any update discovery made since
+            // startup.
+            let record = self.shared_local_node.load().record.clone();
             let node_config = NodeConfigFile::new(self.peer_table, record).await;
             store_node_config_file(node_config, path);
         }
