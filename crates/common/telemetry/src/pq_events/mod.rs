@@ -723,7 +723,7 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
         "instrumentation_revision": if bn {
             "ethlambda-eth.telemetry/0.5; registry 0.10.0; decoded original vote/bitlist/proof sizes; actual ordered committee length at validation; compressed payload bytes on receipt and publish; traffic nominal UTC boundaries anchored to fixed observer-start paired reading; duty cutoff (deadline_unix_ns): a committee seat's broadcast time, at which the node stops proving the seat and discards a proof finished later"
         } else {
-            "ethlambda-eth.telemetry/0.5; registry 0.10.0; duty cutoff (deadline_unix_ns): a proposal's slot attestation-due time, at which a block not yet handed to the beacon node is abandoned"
+            "ethlambda-eth.telemetry/0.5; registry 0.10.0; the validator client emits no duty, gossip or proving events: the beacon node it submits to schedules and closes every PQ duty, as the one process that sees the libp2p publication; a proposal the validator client abandons at its cutoff (the slot's attestation-due time) before handing it over stays unfinished there"
         },
         "hooks": {
             "receipt": {
@@ -738,7 +738,7 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
                 "deduplication": "before",
             },
             "validation_start": if bn {
-                "ethlambda_p2p::beacon::pq::triage_pq_aggregate"
+                "ethlambda_p2p::beacon::pq::PqValidated::stateful_checks, on the blocking validation thread, before ethlambda_state_transition::beacon::gossip::pq::aggregate_stateful_checks (the vote state lookup, committee derivation, aggregator signature and proof verification); the cheap checks before it, inline on the p2p actor, are outside the interval"
             } else {
                 "not_exposed"
             },
@@ -749,27 +749,27 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
                 "Not applicable: validator client submits duties to the beacon node over HTTP."
             },
             "validation_finish": if bn {
-                "ethlambda_p2p::beacon::pq::triage_pq_aggregate after STARK proof verification"
+                "ethlambda_p2p::beacon::pq::PqValidated::stateful_checks, when aggregate_stateful_checks returns its verdict"
             } else {
                 "not_exposed"
             },
             "usable": if bn {
-                "ethlambda_storage::Store::insert_pq_aggregate after proposal-pool insertion"
+                "ethlambda_p2p::beacon::pq::PqValidated::forward, right after ethlambda_storage::pools::PqAggregatePool::insert_outcome kept the aggregate for block production"
             } else {
                 "not_exposed"
             },
             "publish": if bn {
-                "ethlambda_p2p::swarm_adapter around gossipsub::Behaviour::publish (Ok -> network accepted/none, Duplicate -> duplicate_suppressed/duplicate, NoPeersSubscribedToTopic -> failed/no_peers, AllQueuesFull -> failed/queue_full, MessageTooLarge|SigningError|TransformFailed -> failed/encode_error, other PublishError -> failed/other; API acceptance does not confirm peer receipt)"
+                "ethlambda_p2p::swarm_adapter around gossipsub::Behaviour::publish (Ok -> network accepted/none, Duplicate -> duplicate_suppressed/duplicate, NoPeersSubscribedToTopic -> failed/no_peers, AllQueuesFull -> failed/queue_full, MessageTooLarge|SigningError|TransformFailed -> failed/encode_error, other PublishError -> failed/other; API acceptance does not confirm peer receipt; publish returns the message ID only on success, so on a failure the ID is the gossip message-id function applied to the uncompressed SSZ the publish path already holds)"
             } else {
                 "not_exposed: HTTP submission is not network gossipsub publication"
             },
             "backend_start": if bn {
-                "ethlambda_crypto::stark immediately before leanvm_prover::aggregate"
+                "ethlambda_crypto::stark::leanvm::LeanVmBackend::aggregate, immediately before leanvm_prover::aggregate"
             } else {
                 "not_exposed: STARK aggregation backend runs in beacon node"
             },
             "backend_finish": if bn {
-                "ethlambda_crypto::stark immediately after leanvm_prover::aggregate returns"
+                "ethlambda_crypto::stark::leanvm::LeanVmBackend::aggregate, immediately after leanvm_prover::aggregate returns"
             } else {
                 "not_exposed"
             },
@@ -780,7 +780,7 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
                 "not_exposed; validator client has no gossip or STARK prover stack"
             },
             "proof_verify_scope": if bn {
-                "Synchronous ethlambda_crypto::stark::verify_aggregated_signature wall elapsed"
+                "Wall time of the synchronous verify_aggregates call in ethlambda_state_transition::beacon::gossip::pq::aggregate_stateful_checks (leanVM proof decode and verification against the attestation statements); excludes the statement derivation before it"
             } else {
                 "not_exposed"
             },
