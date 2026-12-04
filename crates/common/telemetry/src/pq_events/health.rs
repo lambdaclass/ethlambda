@@ -109,6 +109,53 @@ static EXPORT_WARNINGS: LazyLock<IntCounter> = LazyLock::new(|| {
     .expect("pq_measurement_export_warnings_total metric registration")
 });
 
+/// Every labelled child series, resolved once: an increment is then an atomic
+/// add on a held counter, with no lookup or lock on the hook's path.
+struct Children {
+    generated: Vec<IntCounter>,
+    dropped: Vec<Vec<IntCounter>>,
+    unconfirmed: Vec<IntCounter>,
+    evicted: Vec<IntCounter>,
+    rejected: Vec<IntCounter>,
+}
+
+static CHILDREN: LazyLock<Children> = LazyLock::new(|| Children {
+    generated: EVENT_NAMES
+        .iter()
+        .map(|name| GENERATED.with_label_values(&[name]))
+        .collect(),
+    dropped: EVENT_NAMES
+        .iter()
+        .map(|name| {
+            DropReason::ALL
+                .iter()
+                .map(|reason| DROPPED.with_label_values(&[name, reason.as_str()]))
+                .collect()
+        })
+        .collect(),
+    unconfirmed: EVENT_NAMES
+        .iter()
+        .map(|name| UNCONFIRMED.with_label_values(&[name]))
+        .collect(),
+    evicted: EVENT_NAMES
+        .iter()
+        .map(|name| EVICTED.with_label_values(&[name]))
+        .collect(),
+    rejected: EVENT_NAMES
+        .iter()
+        .map(|name| EXPORT_REJECTED.with_label_values(&[name]))
+        .collect(),
+});
+
+impl DropReason {
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|reason| *reason == self)
+            .expect("every reason is in ALL")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FamilyCounters {
     pub generated: u64,
@@ -147,23 +194,15 @@ impl Health {
     /// collection starts (`EXPORTER_HEALTH.md`): every `pq.*` and `eth.cl.*`
     /// event, whichever families are on (a fixed, documented superset).
     pub(crate) fn initialize_metrics() {
-        for name in EVENT_NAMES {
-            let _ = GENERATED.with_label_values(&[name]);
-            for reason in DropReason::ALL {
-                let _ = DROPPED.with_label_values(&[name, reason.as_str()]);
-            }
-            let _ = UNCONFIRMED.with_label_values(&[name]);
-            let _ = EVICTED.with_label_values(&[name]);
-            let _ = EXPORT_REJECTED.with_label_values(&[name]);
-        }
+        let _ = LazyLock::force(&CHILDREN);
         let _ = LazyLock::force(&EXPORT_ERRORS);
         let _ = LazyLock::force(&EXPORT_WARNINGS);
     }
 
     pub(crate) fn generated(&self, index: usize) {
-        if let (Some(f), Some(&name)) = (self.families.get(index), EVENT_NAMES.get(index)) {
+        if let (Some(f), Some(child)) = (self.families.get(index), CHILDREN.generated.get(index)) {
             f.generated.fetch_add(1, Ordering::Relaxed);
-            GENERATED.with_label_values(&[name]).inc();
+            child.inc();
         }
     }
 
@@ -171,11 +210,9 @@ impl Health {
         if count == 0 {
             return;
         }
-        if let (Some(f), Some(&name)) = (self.families.get(index), EVENT_NAMES.get(index)) {
+        if let (Some(f), Some(children)) = (self.families.get(index), CHILDREN.dropped.get(index)) {
             f.dropped.fetch_add(count, Ordering::Relaxed);
-            DROPPED
-                .with_label_values(&[name, reason.as_str()])
-                .inc_by(count);
+            children[reason.index()].inc_by(count);
         }
     }
 
@@ -183,9 +220,9 @@ impl Health {
         if count == 0 {
             return;
         }
-        if let (Some(f), Some(&name)) = (self.families.get(index), EVENT_NAMES.get(index)) {
+        if let (Some(f), Some(child)) = (self.families.get(index), CHILDREN.unconfirmed.get(index)) {
             f.unconfirmed.fetch_add(count, Ordering::Relaxed);
-            UNCONFIRMED.with_label_values(&[name]).inc_by(count);
+            child.inc_by(count);
         }
     }
 
@@ -193,9 +230,9 @@ impl Health {
         if count == 0 {
             return;
         }
-        if let (Some(f), Some(&name)) = (self.families.get(index), EVENT_NAMES.get(index)) {
+        if let (Some(f), Some(child)) = (self.families.get(index), CHILDREN.evicted.get(index)) {
             f.evicted.fetch_add(count, Ordering::Relaxed);
-            EVICTED.with_label_values(&[name]).inc_by(count);
+            child.inc_by(count);
         }
     }
 
@@ -208,9 +245,9 @@ impl Health {
         if count == 0 {
             return;
         }
-        if let (Some(f), Some(&name)) = (self.families.get(index), EVENT_NAMES.get(index)) {
+        if let (Some(f), Some(child)) = (self.families.get(index), CHILDREN.rejected.get(index)) {
             f.rejected.fetch_add(count, Ordering::Relaxed);
-            EXPORT_REJECTED.with_label_values(&[name]).inc_by(count);
+            child.inc_by(count);
         }
     }
 

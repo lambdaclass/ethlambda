@@ -142,18 +142,24 @@ impl ExportSettings {
         let ignored_instance_id = resources.remove("service.instance.id").is_some();
         resources.insert("service.name".into(), service_name.clone());
 
-        let headers = parse_pairs(setting("HEADERS").as_deref().unwrap_or(""), "OTLP headers")?;
+        // Header names are case-insensitive, and gRPC sends them lowercased
+        // (HTTP/2): a name given as `Authorization` is the same header.
+        let mut headers = BTreeMap::new();
+        for (key, value) in
+            parse_pairs(setting("HEADERS").as_deref().unwrap_or(""), "OTLP headers")?
+        {
+            if headers.insert(key.to_ascii_lowercase(), value).is_some() {
+                return Err("duplicate key in OTLP headers".into());
+            }
+        }
         for (key, value) in &headers {
             http::header::HeaderName::from_bytes(key.as_bytes())
                 .map_err(|_| "invalid OTLP header name")?;
             let hv = http::header::HeaderValue::from_str(value)
                 .map_err(|_| "invalid OTLP header value")?;
             if protocol == Protocol::Grpc {
-                if key.ends_with("-bin") || key.bytes().any(|b| b.is_ascii_uppercase()) {
-                    return Err(
-                        "OTLP gRPC headers require lowercase ASCII names; binary headers are unsupported"
-                            .into(),
-                    );
+                if key.ends_with("-bin") {
+                    return Err("OTLP gRPC binary headers are unsupported".into());
                 }
                 if hv.as_bytes().iter().any(|&b| !(0x20..=0x7e).contains(&b)) {
                     return Err("invalid OTLP gRPC metadata value".into());
@@ -162,9 +168,9 @@ impl ExportSettings {
         }
 
         let gzip = match setting("COMPRESSION").as_deref() {
-            None => false,
+            None | Some("none") => false,
             Some("gzip") => true,
-            _ => return Err("OTLP Logs compression must be unset (uncompressed) or gzip".into()),
+            _ => return Err("OTLP Logs compression must be unset, none or gzip".into()),
         };
 
         let timeout = match setting("TIMEOUT") {
@@ -372,15 +378,27 @@ mod tests {
             ("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "0"),
             ("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "NaN"),
             ("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "zstd"),
-            ("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "none"),
             ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "broken"),
             ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "authorization=%zz"),
             ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "authorization=a%0Db"),
             ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "x=a,x=b"),
+            ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "x=a,X=b"),
             ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "x-bin=raw"),
         ] {
             assert!(parse(&[(name, value)]).is_err(), "{name}={value}");
         }
+        // `none` is the standard spelling of no compression, and a header
+        // name's case does not matter: gRPC sends it lowercased.
+        let standard = parse(&[
+            ("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "none"),
+            (
+                "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+                "Authorization=Basic%20abc",
+            ),
+        ])
+        .unwrap();
+        assert!(!standard.gzip);
+        assert_eq!(standard.headers["authorization"], "Basic abc");
         assert!(parse(&[("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", "/definitely/missing")]).is_err());
     }
 }
