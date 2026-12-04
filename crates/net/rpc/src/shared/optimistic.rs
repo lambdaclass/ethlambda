@@ -34,14 +34,17 @@ mod tests {
     /// beacon checkpoint's stored slot is its epoch's start, which may be
     /// above the block's own), then prunes as the chain actor's finality
     /// sweep does.
+    ///
+    /// The head moves to `root` with it: a finalized block is on the head's
+    /// branch, and that is what puts it and its ancestors in the canonical
+    /// index.
     fn finalize(store: &mut Store, root: H256, checkpoint_slot: u64) {
-        let head = store.head().expect("head");
         let finalized = Checkpoint {
             root,
             slot: checkpoint_slot,
         };
         store
-            .update_checkpoints(ForkCheckpoints::new(head, None, Some(finalized)))
+            .update_checkpoints(ForkCheckpoints::new(root, None, Some(finalized)))
             .expect("move finality");
         store.prune_beacon_optimistic_roots(checkpoint_slot, root);
         store.prune_beacon_block_payload_statuses(checkpoint_slot, root);
@@ -217,6 +220,45 @@ mod tests {
         for root in below {
             assert!(!block_is_optimistic(&fixture.store, root));
         }
+    }
+
+    /// A block of a fork that lost stays stored below finality and can be
+    /// asked for by root. The finalized chain's verdict is not its own: it
+    /// rests on a payload of its own fork, which nothing vouched for.
+    #[test]
+    fn a_block_of_a_losing_fork_below_finality_does_not_take_the_finalized_flag() {
+        let mut fixture = gloas_fixture();
+        let (g1, g1_slot) = fixture.g1;
+        let (g2, g2_slot) = fixture.g2;
+        let (g3, g3_slot) = fixture.g3;
+        for (root, slot) in [(g1, g1_slot), (g2, g2_slot)] {
+            fixture
+                .store
+                .insert_beacon_block_payload_status(root, slot, PayloadStatusEnum::Valid);
+        }
+        // A fork off the pre-gloas head, beside g1 and g2: `s2` builds on
+        // `s1`'s payload, which has no verdict.
+        let hash = |n: u8| H256::from([n; 32]);
+        let s1 = gloas_beacon_block(g1_slot, fixture.head_root, hash(0), hash(7));
+        let s1_root = s1.message_hash_tree_root();
+        let s2 = gloas_beacon_block(g2_slot, s1_root, hash(7), hash(8));
+        let s2_root = s2.message_hash_tree_root();
+        for (root, block) in [(s1_root, s1), (s2_root, s2)] {
+            fixture
+                .store
+                .insert_signed_block(root, block)
+                .expect("insert");
+        }
+        assert!(block_is_optimistic(&fixture.store, s2_root));
+
+        finalize(&mut fixture.store, g3, g3_slot);
+
+        // The finalized block and its ancestors are validated...
+        for root in [g3, g2, g1] {
+            assert!(!block_is_optimistic(&fixture.store, root));
+        }
+        // ...and the fork beside them is as unvalidated as it was.
+        assert!(block_is_optimistic(&fixture.store, s2_root));
     }
 
     /// The same rule before gloas, where the finalized block's flag is its
