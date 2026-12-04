@@ -26,7 +26,7 @@ use std::{
     fmt::Write as _,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, TryLockError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -38,8 +38,9 @@ use super::{CL_ENABLED, GLOBAL, LossReason, Mode, Point, Recorder, Reference, St
 /// First-observation window, in receiver slots (`limits.dedup_slots`).
 pub const DEDUP_SLOTS: u64 = 64;
 /// Retained first-observation keys, recovery markers included; and, as one
-/// shared budget of the same size, pending summaries together with stage
-/// correlations (`limits.max_tracked_receipts`).
+/// shared budget of the same size, pending summaries (processing attempts
+/// and publications) together with stage correlations
+/// (`limits.max_tracked_receipts`).
 pub const MAX_TRACKED: usize = 4_096;
 /// Slots after which an unresolved summary or publication closes as expired
 /// (`limits.summary_timeout_slots`).
@@ -313,6 +314,10 @@ struct State {
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 
+/// Publications open now: each holds one entry of the shared budget from
+/// [`Publication::new`] until it is dropped, whatever closed it.
+static OPEN_PUBLICATIONS: AtomicUsize = AtomicUsize::new(0);
+
 /// The state, unless another hook holds it: no hook waits for it.
 fn try_state() -> Option<MutexGuard<'static, State>> {
     match STATE.get_or_init(Default::default).try_lock() {
@@ -336,8 +341,11 @@ fn update_lost(at: &Point) {
 }
 
 impl State {
-    /// Retire keys whose window ended by `slot`.
+    /// Retire keys, and stage correlations, whose window ended by `slot`.
+    /// Run at every receipt, so the shared budget frees itself as the
+    /// receiver's slots pass, whatever else happens.
     fn retire(&mut self, slot: u64) {
+        self.retire_correlations(slot);
         while let Some((expires, _)) = self.retirement.front() {
             if *expires > slot {
                 break;
@@ -387,6 +395,8 @@ impl State {
         }
         let suppressed =
             matches!(prior, Some(Entry::Suppressed { expires_at_slot }) if slot < *expires_at_slot);
+        // The retirement queue already holds this key at this expiry.
+        let queued_expiry = prior.map(Entry::expires_at_slot);
         let expires_at_slot = slot.saturating_add(DEDUP_SLOTS);
         if prior.is_none() && self.observations.len() >= MAX_TRACKED {
             LOSS_UNTIL.fetch_max(expires_at_slot, Ordering::Relaxed);
@@ -397,7 +407,9 @@ impl State {
             // An uncertain copy could start a later window for this key alone.
             self.observations
                 .insert(key.clone(), Entry::Suppressed { expires_at_slot });
-            self.push_retirement(expires_at_slot, key);
+            if queued_expiry != Some(expires_at_slot) {
+                self.push_retirement(expires_at_slot, key);
+            }
             return Observed::Withheld;
         }
         let receipt = new_receipt();
@@ -408,7 +420,9 @@ impl State {
                 first_slot: slot,
             },
         );
-        self.push_retirement(expires_at_slot, key);
+        if queued_expiry != Some(expires_at_slot) {
+            self.push_retirement(expires_at_slot, key);
+        }
         Observed::New(receipt)
     }
 
@@ -418,7 +432,7 @@ impl State {
         if self.pending.contains_key(gossip_id) {
             return true;
         }
-        if self.pending.len() + self.correlations.len() >= MAX_TRACKED {
+        if self.budget_spent() {
             return false;
         }
         self.expiry
@@ -433,6 +447,13 @@ impl State {
             });
         }
         true
+    }
+
+    /// Whether the shared budget (attempts, correlations and publications)
+    /// has no entry left.
+    fn budget_spent(&self) -> bool {
+        self.pending.len() + self.correlations.len() + OPEN_PUBLICATIONS.load(Ordering::Relaxed)
+            >= MAX_TRACKED
     }
 
     /// Remove every pending summary whose horizon has passed at `now_mono`.
@@ -810,6 +831,14 @@ fn close(recorder: &Recorder, pending: Pending, close: Close, at: &Point) {
         recorder.record_observation_losses(PROCESSED, LossReason::Contention, 1);
         return;
     }
+    // A failed decode is a definitive result already in hand: an attempt
+    // the horizon or shutdown reaches before its verdict closes on it.
+    let close = match close {
+        Close::Expired | Close::Interrupted if pending.decode_failed => {
+            Close::Resolved(Disposition::DecodeError)
+        }
+        close => close,
+    };
     let data = summary(pending, close, at);
     recorder.emit(PROCESSED, at, Mode::Production, data);
 }
@@ -951,11 +980,27 @@ impl Publication {
     /// The complete signed object is handed to the publication path: the
     /// Beacon API hands it to the p2p actor, before that actor's mailbox, the
     /// topic choice, SSZ encoding, compression and the swarm's command queue.
+    /// `None` when the family is off, or when the publication cannot take an
+    /// entry of the shared budget (counted lost: the budget is spent, or the
+    /// state was held by another hook).
     pub fn new(object: Object, role: Role) -> Option<Self> {
-        let recorder = recorder()?;
+        let (recorder, clock) = (recorder()?, chain_clock()?);
         let handoff = recorder.point();
-        if let Some(clock) = chain_clock() {
-            expire(recorder, clock, &handoff);
+        let Some(mut state) = try_state() else {
+            recorder.record_observation_losses(PUBLICATION, LossReason::Contention, 1);
+            return None;
+        };
+        state.retire_correlations(receiver_slot(clock, &handoff));
+        let expired = state.take_expired(mono(&handoff), horizon_ns(clock));
+        let admitted = !state.budget_spent();
+        if admitted {
+            OPEN_PUBLICATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(state);
+        close_expired(recorder, expired, &handoff);
+        if !admitted {
+            recorder.record_observation_losses(PUBLICATION, LossReason::Capacity, 1);
+            return None;
         }
         Some(Self {
             id: recorder.reference(),
@@ -1087,9 +1132,11 @@ impl Publication {
 }
 
 impl Drop for Publication {
-    /// Dropped with no result: the message or command carrying it was
-    /// discarded before `publish` (the actor or the swarm loop stopped).
+    /// Releases the publication's budget entry, and closes one dropped with
+    /// no result: the message or command carrying it was discarded before
+    /// `publish` (the actor or the swarm loop stopped).
     fn drop(&mut self) {
+        OPEN_PUBLICATIONS.fetch_sub(1, Ordering::Relaxed);
         if self.closed {
             return;
         }
@@ -1454,6 +1501,30 @@ mod tests {
     }
 
     #[test]
+    fn retired_correlations_free_the_budget_for_new_attempts() {
+        let mut state = State::default();
+        for id in 0..MAX_TRACKED {
+            let attempt = pending(id, 0);
+            state.correlate(
+                10,
+                Origin {
+                    receipt: None,
+                    attempt: attempt.attempt,
+                    message: attempt.message,
+                },
+            );
+        }
+        // Every entry is a correlation and no attempt is open, so no
+        // conclusion will come to retire them: the receipts must.
+        assert!(!state.open(b"new", pending(0, 0)));
+        state.retire(10 + DEDUP_SLOTS - 1);
+        assert!(!state.open(b"new", pending(0, 0)));
+        state.retire(10 + DEDUP_SLOTS);
+        assert!(state.correlations.is_empty());
+        assert!(state.open(b"new", pending(0, 0)));
+    }
+
+    #[test]
     fn resolved_attempts_and_superseded_keys_do_not_grow_the_queues() {
         let mut state = State::default();
         for id in 0..4 * MAX_TRACKED {
@@ -1472,5 +1543,13 @@ mod tests {
         }
         assert_eq!(state.observations.len(), 1);
         assert!(state.retirement.len() <= 2 * MAX_TRACKED);
+        // Withheld again and again within one slot: one queue entry.
+        let other = (ObjectKind::BeaconBlock, "t".to_owned(), vec![2]);
+        state.observe(other.clone(), 7, || reference(0));
+        let queued = state.retirement.len();
+        for _ in 0..4 * MAX_TRACKED {
+            state.observe(other.clone(), 7, || reference(0));
+        }
+        assert_eq!(state.retirement.len(), queued);
     }
 }
