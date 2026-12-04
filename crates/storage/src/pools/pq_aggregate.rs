@@ -48,6 +48,22 @@ pub struct PooledPqAggregate {
     pub proof: AttestationProof,
 }
 
+/// What [`PqAggregatePool::insert_outcome`] did with an aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqPoolInsert {
+    /// Kept: it covers more attesters than what the pool held for its data
+    /// and committee, or the pool held nothing.
+    Inserted,
+    /// Not kept: its slot is below the retention window.
+    BelowRetention,
+    /// Not kept: the pool already holds an aggregate whose attesters include
+    /// all of this one's.
+    Covered,
+    /// Not kept: the pool holds an aggregate with as many attesters or more,
+    /// but not all of this one's.
+    NotBetter,
+}
+
 /// Validated PQ aggregates by slot, then by `(data root, committee)`.
 #[derive(Debug, Default)]
 pub struct PqAggregatePool {
@@ -59,7 +75,12 @@ impl PqAggregatePool {
     /// committee covering at least as many attesters. Returns whether it was
     /// kept. Drops everything more than [`retained_slots`] below the newest
     /// slot held.
-    pub fn insert(&mut self, mut aggregate: PooledPqAggregate) -> bool {
+    pub fn insert(&mut self, aggregate: PooledPqAggregate) -> bool {
+        self.insert_outcome(aggregate) == PqPoolInsert::Inserted
+    }
+
+    /// [`Self::insert`], saying why an aggregate was not kept.
+    pub fn insert_outcome(&mut self, mut aggregate: PooledPqAggregate) -> PqPoolInsert {
         aggregate.attesting_indices.sort_unstable();
         let slot = aggregate.attestation.data.slot;
         let newest = self
@@ -68,7 +89,7 @@ impl PqAggregatePool {
             .map_or(slot, |(&newest, _)| newest.max(slot));
         let floor = newest.saturating_sub(retained_slots());
         if slot < floor {
-            return false;
+            return PqPoolInsert::BelowRetention;
         }
         self.by_slot = self.by_slot.split_off(&floor);
         let key = (
@@ -76,13 +97,26 @@ impl PqAggregatePool {
             aggregate.committee_index,
         );
         let held = self.by_slot.entry(slot).or_default();
-        let better = held.get(&key).is_none_or(|current| {
-            aggregate.attesting_indices.len() > current.attesting_indices.len()
-        });
-        if better {
-            held.insert(key, Arc::new(aggregate));
+        match held.get(&key) {
+            Some(current)
+                if aggregate.attesting_indices.len() <= current.attesting_indices.len() =>
+            {
+                // Both lists are sorted.
+                let covered = aggregate
+                    .attesting_indices
+                    .iter()
+                    .all(|index| current.attesting_indices.binary_search(index).is_ok());
+                if covered {
+                    PqPoolInsert::Covered
+                } else {
+                    PqPoolInsert::NotBetter
+                }
+            }
+            _ => {
+                held.insert(key, Arc::new(aggregate));
+                PqPoolInsert::Inserted
+            }
         }
-        better
     }
 
     /// Every aggregate held for a slot at or below `latest_slot`.
