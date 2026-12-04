@@ -3440,6 +3440,20 @@ impl Store {
             .flatten()
     }
 
+    /// [`canonical_root_at_slot`](Self::canonical_root_at_slot) for a caller
+    /// that must not panic on a failed read: `None` then too, as for a slot
+    /// the index does not name.
+    pub(crate) fn try_canonical_root_at_slot(&self, slot: u64) -> Option<H256> {
+        let view = self.backend.begin_read().ok()?;
+        let key = encode_block_root_key(slot);
+        view.read_with(Table::BlockRoots, &key, |bytes| {
+            H256::from_ssz_bytes(bytes).ok()
+        })
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
     /// `root`'s slot and parent root, without decoding its body.
     ///
     /// The two chains keep different shapes in `Table::BlockHeaders`: a lean

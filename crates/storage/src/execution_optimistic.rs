@@ -22,9 +22,12 @@
 //! crate cannot depend on the API's.
 //!
 //! Finality prunes both records, and a block's flag is still asked for after
-//! it. A block below the finalized one answers with the finalized block's
-//! flag: nothing below finality can be validated apart from it, and its own
-//! verdict is gone by design. The finalized block itself reads the payload
+//! it. A block the finalized one descends from answers with the finalized
+//! block's flag: nothing below finality can be validated apart from it, and
+//! its own verdict is gone by design. A stored block below it on a fork that
+//! lost is not such a block, so it is still read on its own: the finalized
+//! chain's verdict says nothing about that fork's payloads, and with its
+//! verdict pruned a gloas one reads as optimistic. The finalized block itself reads the payload
 //! it builds on, which is below it, so that one verdict is kept through the
 //! prune ([`Store::beacon_finalized_payload_base`],
 //! [`Store::prune_beacon_block_payload_statuses`]).
@@ -75,8 +78,9 @@ impl Store {
     /// Whether the block at `root` rests on a payload that is not `VALID`: the
     /// flag a block, state, header or head response or event carries.
     ///
-    /// A block below the finalized one answers with the finalized block's
-    /// flag (see the module documentation). Any other is read from
+    /// A block the finalized one descends from answers with the finalized
+    /// block's flag (see the module documentation). Any other, a block of a
+    /// fork that lost below finality included, is read from
     /// [`Self::verdict_source`]: a pre-gloas block from the optimistic set,
     /// a gloas block from the verdict of the FULL payload it builds on, where
     /// none recorded is `NOT_VALIDATED`. A
@@ -85,7 +89,7 @@ impl Store {
     /// link that cannot be read is optimistic.
     pub fn is_beacon_block_optimistic(&self, root: H256) -> bool {
         let finalized = self.beacon_finalized_checkpoint().root;
-        let source = if root == finalized || self.is_below_block(root, finalized) {
+        let source = if root == finalized || self.is_finalized_ancestor(root, finalized) {
             self.finalized_verdict_source(finalized)
         } else {
             self.verdict_source(root)
@@ -187,18 +191,26 @@ impl Store {
         }
     }
 
-    /// Whether `root` is a stored block at a lower slot than `other`'s.
+    /// Whether `root` is a block the finalized one descends from: a stored
+    /// block at a lower slot that the canonical index names at that slot.
     ///
-    /// `false` when either slot cannot be read, which leaves `root` to be
-    /// judged on its own.
-    fn is_below_block(&self, root: H256, other: H256) -> bool {
-        match (
+    /// The slot alone is not enough. A block of a fork that lost stays stored
+    /// after finality passes its slot, and can be asked for by root. The
+    /// finalized chain's verdict says nothing about its payloads. The index
+    /// holds one root per slot on the branch ending at the head, which the
+    /// finalized block is on, so below that block it names its ancestors only.
+    ///
+    /// `false` when a slot cannot be read or the index does not name `root`
+    /// (a slot below the index's first row included), which leaves `root` to
+    /// be judged on its own.
+    fn is_finalized_ancestor(&self, root: H256, finalized: H256) -> bool {
+        let (Some(slot), Some(finalized_slot)) = (
             self.try_beacon_block_slot(&root),
-            self.try_beacon_block_slot(&other),
-        ) {
-            (Some(slot), Some(other_slot)) => slot < other_slot,
-            _ => false,
-        }
+            self.try_beacon_block_slot(&finalized),
+        ) else {
+            return false;
+        };
+        slot < finalized_slot && self.try_canonical_root_at_slot(slot) == Some(root)
     }
 
     /// `root`'s payload link: the one fork choice recorded, or one derived

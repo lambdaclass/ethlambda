@@ -1009,12 +1009,17 @@ Finality prunes both records, so at and below it the flag is read differently:
   unfinalized window's, and a `VALID` answer for a head that builds on it
   validates it, since the walk a `VALID` answer starts stops at the finalized
   block;
-- a **block below the finalized one**, gloas or not, answers with the finalized
-  block's flag. Its own verdict is gone, and nothing below finality is
-  validated apart from the finalized block. Before gloas this differs from
+- a **block the finalized one descends from**, gloas or not, answers with the
+  finalized block's flag. Its own verdict is gone, and nothing below finality
+  is validated apart from the finalized block. Before gloas this differs from
   reading the optimistic set only while the finalized block itself is
   optimistic: an older block then reads `true` where the pruned set alone
-  would have said `false`.
+  would have said `false`;
+- a **block of a fork that lost**, which stays stored below finality and can
+  be asked for by root, does not take that flag: the canonical index
+  (`BlockRoots`) does not name it at its slot, so it is read on its own. With
+  its verdict pruned a gloas one reads `true`, and a pre-gloas one `false`,
+  as the pruned optimistic set says.
 
 Pre-gloas responses are otherwise unchanged. `Store::is_beacon_block_optimistic` and
 `Store::is_beacon_payload_optimistic` (`ethlambda-storage`'s
