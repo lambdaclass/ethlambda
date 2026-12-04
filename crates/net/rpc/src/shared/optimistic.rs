@@ -261,6 +261,74 @@ mod tests {
         assert!(block_is_optimistic(&fixture.store, s2_root));
     }
 
+    /// An import moves the finalized checkpoint before the head is
+    /// recomputed. Until it is, the canonical index still names the old
+    /// head's branch, which the finalized block is not on, so a block of that
+    /// branch must not pass for one of its ancestors.
+    #[test]
+    fn a_block_of_the_old_heads_branch_does_not_take_the_finalized_flag() {
+        let mut fixture = gloas_fixture();
+        let (_, g1_slot) = fixture.g1;
+        let (g2, g2_slot) = fixture.g2;
+        let (g3, g3_slot) = fixture.g3;
+        // The head is on g1..g3, whose payloads nothing vouched for.
+        fixture
+            .store
+            .update_checkpoints(ForkCheckpoints::new(g3, None, None))
+            .expect("move the head");
+        // A validated fork beside it, off the pre-gloas block.
+        let hash = |n: u8| H256::from([n; 32]);
+        let mut fork = Vec::new();
+        let mut parent = (fixture.head_root, hash(0));
+        for (slot, block_hash) in [(g1_slot, hash(7)), (g2_slot, hash(8)), (g3_slot, hash(9))] {
+            let block = gloas_beacon_block(slot, parent.0, parent.1, block_hash);
+            let root = block.message_hash_tree_root();
+            fixture
+                .store
+                .insert_signed_block(root, block)
+                .expect("insert");
+            fixture
+                .store
+                .insert_beacon_block_payload_status(root, slot, PayloadStatusEnum::Valid);
+            fork.push(root);
+            parent = (root, block_hash);
+        }
+        let [s1, s2, s3] = fork[..] else {
+            unreachable!("three blocks were built")
+        };
+        assert!(block_is_optimistic(&fixture.store, g2));
+
+        // Finality moves to the fork's tip with the head left where it was,
+        // then finality's sweep prunes.
+        let finalized = Checkpoint {
+            root: s3,
+            slot: g3_slot,
+        };
+        fixture
+            .store
+            .update_checkpoints(ForkCheckpoints::new(g3, None, Some(finalized)))
+            .expect("move finality");
+        fixture.store.prune_beacon_optimistic_roots(g3_slot, s3);
+        fixture
+            .store
+            .prune_beacon_block_payload_statuses(g3_slot, s3);
+
+        assert!(!block_is_optimistic(&fixture.store, s3));
+        // The index still names g2 at its slot, and it is not below s3: it
+        // rests on g1's payload, as unvalidated as before.
+        assert!(block_is_optimistic(&fixture.store, g2));
+
+        // The head follows, and the index names the finalized branch.
+        fixture
+            .store
+            .update_checkpoints(ForkCheckpoints::new(s3, None, None))
+            .expect("move the head");
+        for root in [s3, s2, s1] {
+            assert!(!block_is_optimistic(&fixture.store, root));
+        }
+        assert!(block_is_optimistic(&fixture.store, g2));
+    }
+
     /// The same rule before gloas, where the finalized block's flag is its
     /// place in the optimistic set.
     #[test]

@@ -1019,7 +1019,10 @@ Finality prunes both records, so at and below it the flag is read differently:
   be asked for by root, does not take that flag: the canonical index
   (`BlockRoots`) does not name it at its slot, so it is read on its own. With
   its verdict pruned a gloas one reads `true`, and a pre-gloas one `false`,
-  as the pruned optimistic set says.
+  as the pruned optimistic set says. The index follows the head, which an
+  import recomputes after it has moved the finalized checkpoint, so the index
+  must name the finalized block too before it is believed: until the head has
+  followed finality, no block below the finalized one takes its flag.
 
 Pre-gloas responses are otherwise unchanged. `Store::is_beacon_block_optimistic` and
 `Store::is_beacon_payload_optimistic` (`ethlambda-storage`'s

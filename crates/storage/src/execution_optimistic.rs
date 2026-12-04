@@ -192,17 +192,26 @@ impl Store {
     }
 
     /// Whether `root` is a block the finalized one descends from: a stored
-    /// block at a lower slot that the canonical index names at that slot.
+    /// block at a lower slot, on the branch of the canonical index that the
+    /// finalized block is on too.
     ///
     /// The slot alone is not enough. A block of a fork that lost stays stored
     /// after finality passes its slot, and can be asked for by root. The
-    /// finalized chain's verdict says nothing about its payloads. The index
-    /// holds one root per slot on the branch ending at the head, which the
-    /// finalized block is on, so below that block it names its ancestors only.
+    /// finalized chain's verdict says nothing about its payloads.
     ///
-    /// `false` when a slot cannot be read or the index does not name `root`
-    /// (a slot below the index's first row included), which leaves `root` to
-    /// be judged on its own.
+    /// The index holds one root per slot on the branch ending at the stored
+    /// head. That is the finalized block's branch only once the head has
+    /// followed finality there: an import moves the finalized checkpoint
+    /// first and recomputes the head after, and in between the index still
+    /// names the old head's branch, which the finalized block may not be on.
+    /// So the index has to name the finalized block as well, and that is
+    /// asked first: an index that held the finalized block when it was read
+    /// holds nothing but its ancestors below it from then on, since no later
+    /// head leaves a finalized block's branch.
+    ///
+    /// `false` when a slot cannot be read or the index names either block
+    /// differently or not at all (a slot below its first row included), which
+    /// leaves `root` to be judged on its own.
     fn is_finalized_ancestor(&self, root: H256, finalized: H256) -> bool {
         let (Some(slot), Some(finalized_slot)) = (
             self.try_beacon_block_slot(&root),
@@ -210,7 +219,11 @@ impl Store {
         ) else {
             return false;
         };
-        slot < finalized_slot && self.try_canonical_root_at_slot(slot) == Some(root)
+        if slot >= finalized_slot {
+            return false;
+        }
+        let [at_finalized, at_block] = self.try_canonical_roots_at_slots([finalized_slot, slot]);
+        at_finalized == Some(finalized) && at_block == Some(root)
     }
 
     /// `root`'s payload link: the one fork choice recorded, or one derived
