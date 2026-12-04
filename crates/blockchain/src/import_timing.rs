@@ -152,6 +152,10 @@ pub struct ImportTimings {
     /// for the same reason they do: only the arriving message knows it, and
     /// the report is built long after that message is gone.
     pub source: Option<BlockSource>,
+    /// The `cl` measurement family's link to the gossip attempt (or own
+    /// publication) the block came from, which its `import` stage names. It
+    /// travels with the block for the same reason `source` does.
+    pub cl: Option<ethlambda_telemetry::pq_events::cl::Correlation>,
 
     // --- Off-actor: the p2p side and the mailbox hop. ---
     /// The payload came off the wire, before decompression.

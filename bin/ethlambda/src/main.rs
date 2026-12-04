@@ -795,13 +795,24 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                 }
             };
 
-            if let Some(ref families) = mainnet.telemetry_events {
-                ethlambda_telemetry::pq_events::event_families(families)
-                    .map_err(|e| eyre::eyre!(e))?;
+            if let Some(ref selectors) = mainnet.telemetry_events {
+                let requested =
+                    ethlambda_telemetry::pq_events::Families::parse(selectors, &["pq", "cl"])
+                        .map_err(|e| eyre::eyre!(e))?;
                 ethlambda_telemetry::pq_events::ExportSettings::from_env("ethlambda-bn")
                     .map_err(|e| eyre::eyre!(e))?;
                 let cfg = store.config();
-                if cfg.pq_fork_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
+                let far_future = ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
+                // Each family runs only where it has objects to measure: `pq`
+                // on a network that schedules PQ, `cl` (blocks and their
+                // separate payload envelopes) on one that schedules gloas or
+                // PQ.
+                let families = ethlambda_telemetry::pq_events::Families {
+                    pq: requested.pq && cfg.pq_fork_epoch != far_future,
+                    cl: requested.cl
+                        && (cfg.gloas_fork_epoch != far_future || cfg.pq_fork_epoch != far_future),
+                };
+                if families.pq || families.cl {
                     use ethlambda_crypto::stark::{
                         self,
                         leanvm::{LEANVM_REV, LeanVmConfig},
@@ -815,6 +826,8 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     ethlambda_telemetry::pq_events::start(
                         ethlambda_telemetry::pq_events::StartParams {
                             role: "bn",
+                            families,
+                            execution_engine: engine.is_some(),
                             network: cfg.config_name.as_str(),
                             genesis_root: format!(
                                 "0x{}",
@@ -830,7 +843,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                         },
                     )
                     .map_err(|e| eyre::eyre!(e))?;
-                    info!("Exporting eth.telemetry/0.5 PQ measurement events over OTLP Logs");
+                    info!(
+                        families = families.as_str(),
+                        "Exporting eth.telemetry/0.5 measurement events over OTLP Logs"
+                    );
                 }
             }
 

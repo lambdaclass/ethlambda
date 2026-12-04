@@ -357,6 +357,11 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         {
             ethlambda_telemetry::pq_events::start(ethlambda_telemetry::pq_events::StartParams {
                 role: "vc",
+                families: ethlambda_telemetry::pq_events::Families {
+                    pq: true,
+                    cl: false,
+                },
+                execution_engine: false,
                 network: spec.config_name.as_str(),
                 genesis_root: format!("0x{}", hex::encode(genesis.genesis_validators_root.0)),
                 genesis_time: genesis.genesis_time,

@@ -210,6 +210,11 @@ pub struct BlockArrival {
     /// held block's end-to-end timing still start where it really started,
     /// rather than at the re-delivery.
     pub deferred_from: Option<DeferredFrom>,
+    /// The `cl` measurement family's link from this delivery to the chain
+    /// actor's native stages (import, data availability, execution): the
+    /// gossip attempt it came from, or this node's own publication. `None`
+    /// when the family is off or the delivery is untracked (req/resp).
+    pub cl: Option<ethlambda_telemetry::pq_events::cl::Correlation>,
 }
 
 /// Where a re-delivered block was before it was re-delivered.
@@ -251,6 +256,7 @@ impl BlockArrival {
             decode_start: None,
             handed_off: Instant::now(),
             deferred_from: None,
+            cl: None,
         }
     }
 }
