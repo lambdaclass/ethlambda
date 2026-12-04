@@ -67,6 +67,29 @@ use tracing::{debug, info, warn};
 use crate::metrics;
 use crate::payload_attributes::advance_for_proposal;
 
+/// A merge's measurement record, emitted as a success when its result is
+/// installed for its consumer ([`PackedAttestations::installed`]), or as
+/// `discarded_late` when the last copy of an uninstalled result is dropped.
+#[derive(Clone, Default)]
+struct Installation(
+    Option<
+        Arc<
+            std::sync::Mutex<
+                Option<(
+                    ethlambda_telemetry::pq_events::proof::Completion,
+                    &'static str,
+                )>,
+            >,
+        >,
+    >,
+);
+
+impl std::fmt::Debug for Installation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Installation")
+    }
+}
+
 /// What a PQ block packs: its attestations and the proof of all of them.
 #[derive(Debug, Clone, Default)]
 pub struct PackedAttestations {
@@ -81,6 +104,8 @@ pub struct PackedAttestations {
     /// tell whether the pool changed since: by identity, and holding them
     /// keeps an address from being reused in between.
     candidates: Vec<Arc<PooledPqAggregate>>,
+    /// The merge's pending measurement record, if it merged.
+    installation: Installation,
 }
 
 impl PackedAttestations {
@@ -95,6 +120,25 @@ impl PackedAttestations {
             proof,
             complete,
             candidates,
+            installation: Installation::default(),
+        }
+    }
+
+    /// The result is installed for its consumer: block production about to
+    /// use it, or the prepared slot that production reads. Closes the merge's
+    /// measurement record as a success then, and not before.
+    pub fn installed(&self) {
+        let Some(slot) = &self.installation.0 else {
+            return;
+        };
+        let pending = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some((completion, kind)) = pending
+            && let Some(operation) = completion.ready(kind)
+        {
+            ethlambda_telemetry::pq_events::duty::remember_result(&self.proof, operation);
         }
     }
 
@@ -210,6 +254,9 @@ pub async fn pack_attestations(
     let Some(remaining) = merge_budget(config, slot) else {
         return fall_back("skipped", "no time left to merge");
     };
+    // The merge's inputs are fixed here, and handed to its executor: the
+    // permit wait and the blocking pool come next.
+    let queued = ethlambda_telemetry::pq_events::point();
     let permit = match merge_permit(permit_wait, remaining).await {
         Ok(permit) => permit,
         // Nobody reads it: no fallback to pack, nothing to warn about.
@@ -260,6 +307,9 @@ pub async fn pack_attestations(
                 duty_ref.clone(),
             );
             if let Some(ref p) = plan {
+                if let Some(queued) = queued {
+                    p.queued_at(queued);
+                }
                 use ethlambda_state_transition::beacon::helpers::accessors::get_domain;
                 use ethlambda_types::{
                     beacon::{constants::DOMAIN_BEACON_ATTESTER, signing::compute_signing_root},
@@ -292,25 +342,8 @@ pub async fn pack_attestations(
             .flat_map(|(statements, _)| statements)
             .map(|statement| statement.pubkeys.len())
             .sum();
-        if let (Some(p), Ok(_)) = (&plan, &proof) {
-            let mut unique_claims: Vec<([u8; 32], [u8; 32])> = packed
-                .children
-                .iter()
-                .flat_map(|(statements, _)| statements)
-                .flat_map(|s| s.pubkeys.iter().map(move |pk| (*pk, s.message)))
-                .collect();
-            let input_sum = unique_claims.len();
-            unique_claims.sort_unstable();
-            unique_claims.dedup();
-            let unique_len = unique_claims.len();
-            p.set_claims(serde_json::json!({
-                "input_sum": input_sum,
-                "input_unique": unique_len,
-                "baseline_unique": 0,
-                "output_unique": unique_len,
-                "added_unique": unique_len,
-            }));
-        }
+        // No `claims`: they are optional, and counting unique claims would be
+        // work done for telemetry alone; the merge itself never counts them.
         let completion = plan.as_ref().and_then(|p| p.take_completion());
         let has_duty = duty_ref.is_some();
         info!(
@@ -329,11 +362,6 @@ pub async fn pack_attestations(
     match tokio::time::timeout(remaining, job).await {
         Ok(Ok(Ok((packed, proof, completion, has_duty)))) => {
             metrics::inc_pq_merges(phase, "merged");
-            if let Some(completion) = completion
-                && let Some(op) = completion.ready(if has_duty { "proposal" } else { "reusable" })
-            {
-                ethlambda_telemetry::pq_events::duty::remember_result(&proof, op);
-            }
             info!(
                 %slot,
                 attestations = packed.attestations.len(),
@@ -341,7 +369,13 @@ pub async fn pack_attestations(
                 proof_bytes = proof.len(),
                 "Packed PQ attestations"
             );
-            PackedAttestations::new(packed.attestations, proof, true, candidates)
+            let mut result = PackedAttestations::new(packed.attestations, proof, true, candidates);
+            let kind = if has_duty { "proposal" } else { "reusable" };
+            result.installation = Installation(
+                completion
+                    .map(|completion| Arc::new(std::sync::Mutex::new(Some((completion, kind))))),
+            );
+            result
         }
         Ok(Ok(Err(err))) => fall_back("failed", &format!("the merge failed: {err}")),
         Ok(Err(err)) => fall_back("failed", &format!("the merge task failed: {err}")),
@@ -496,9 +530,11 @@ impl PreparedPqAttestations {
             };
             let packed = pack_attestations(&store, &state, &config, wait).await;
             if claim.abandoned.load(Ordering::Acquire) {
+                // Dropped uninstalled: its merge is recorded as discarded.
                 debug!(%slot, head_root = %ShortRoot(&head_root.0), "Abandoned the next PQ block's attestation packing");
                 return;
             }
+            packed.installed();
             info!(
                 %slot,
                 head_root = %ShortRoot(&head_root.0),

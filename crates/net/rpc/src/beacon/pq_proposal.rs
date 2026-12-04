@@ -248,7 +248,7 @@ async fn produce(
         prepared_fee_recipient(fee_recipients, proposer).unwrap_or(ExecutionAddress::ZERO);
     // The execution client's version, for the graffiti, is asked alongside
     // the build, as gloas's production does.
-    let (built, (attestations, proof), el_version) = tokio::join!(
+    let (built, (attestations, proof, selection), el_version) = tokio::join!(
         build_payload(store, engine, fee_recipient, custody, &inputs, ahead),
         attestations_for_block(store, &state, &config, head_root, ahead_attestations),
         graffiti::execution_client_version(engine, own_version),
@@ -292,17 +292,25 @@ async fn produce(
         ..inputs.clone()
     });
     let produced = match assemble_pq_block(&state, inputs, &config, Default::default()) {
-        Ok(produced) => produced,
+        Ok(produced) => {
+            // The block carries what was selected.
+            record_proposal_selection(slot, selection);
+            produced
+        }
         Err(err) => {
             let Some(fallback) = fallback else {
                 warn!(%slot, %err, "The PQ block failed to build");
                 return Err(ApiError::Internal("the block failed to build"));
             };
             warn!(%slot, %err, "The PQ block failed to build with its attestations; building it without");
-            assemble_pq_block(&state, fallback, &config, Default::default()).map_err(|err| {
-                warn!(%slot, %err, "The PQ block failed to build");
-                ApiError::Internal("the block failed to build")
-            })?
+            let produced = assemble_pq_block(&state, fallback, &config, Default::default())
+                .map_err(|err| {
+                    warn!(%slot, %err, "The PQ block failed to build");
+                    ApiError::Internal("the block failed to build")
+                })?;
+            // The block carries none of the selection.
+            record_proposal_selection(slot, proposal_selection(head_root, &[], &[]));
+            produced
         }
     };
     let attestations = produced.block.body.attestations.len();
@@ -325,7 +333,7 @@ async fn attestations_for_block(
     config: &Config,
     head_root: Root,
     prepared: Option<&PreparedPqAttestations>,
-) -> (Vec<pq::Attestation>, Vec<u8>) {
+) -> (Vec<pq::Attestation>, Vec<u8>, Option<serde_json::Value>) {
     let slot = state.slot();
     if let Some(prepared) = prepared {
         // The whole merge budget: a packing under way for this slot and head
@@ -341,24 +349,36 @@ async fn attestations_for_block(
                 proof_bytes = packed.proof.len(),
                 "Collected the PQ attestations packed ahead of the slot"
             );
-            record_proposal_selection(slot, head_root, &packed.attestations, &packed.proof);
-            return (packed.attestations, packed.proof);
+            let selection = proposal_selection(head_root, &packed.attestations, &packed.proof);
+            return (packed.attestations, packed.proof, selection);
         }
     }
     let packed = pack_attestations(store, state, config, PermitWait::TryOnce).await;
-    record_proposal_selection(slot, head_root, &packed.attestations, &packed.proof);
-    (packed.attestations, packed.proof)
+    // Installed for this proposal: its merge's record closes now.
+    packed.installed();
+    let selection = proposal_selection(head_root, &packed.attestations, &packed.proof);
+    (packed.attestations, packed.proof, selection)
 }
 
-fn record_proposal_selection(
-    slot: Slot,
+/// Record on the proposal duty what its block actually carries: called once
+/// assembly settled whether the selection went in.
+fn record_proposal_selection(slot: Slot, selection: Option<serde_json::Value>) {
+    if let Some(selection) = selection {
+        ethlambda_telemetry::pq_events::duty::details(
+            &ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+            selection,
+        );
+    }
+}
+
+/// The proposal duty's selection details for `attestations` and their
+/// `proof`, read at the selection. `None` with measurement events off.
+fn proposal_selection(
     parent_root: Root,
     attestations: &[pq::Attestation],
     proof: &[u8],
-) {
-    let Some(selection_time) = ethlambda_telemetry::pq_events::point() else {
-        return;
-    };
+) -> Option<serde_json::Value> {
+    let selection_time = ethlambda_telemetry::pq_events::point()?;
     let mut selected_ops = Vec::new();
     let mut reused_msgs = Vec::new();
     if !proof.is_empty() {
@@ -380,15 +400,12 @@ fn record_proposal_selection(
         .into_iter()
         .map(|(s, claims)| serde_json::json!({ "slot": s, "claims": claims }))
         .collect();
-    ethlambda_telemetry::pq_events::duty::details(
-        &ethlambda_telemetry::pq_events::duty::proposal_key(slot),
-        serde_json::json!({
-            "selection_time": selection_time,
-            "parent_root": format!("0x{}", hex::encode(parent_root.0)),
-            "selected_operations": selected_ops,
-            "reused_messages": reused_msgs,
-            "attestation_records": attestations.len(),
-            "claims_by_slot": claims_by_slot,
-        }),
-    );
+    Some(serde_json::json!({
+        "selection_time": selection_time,
+        "parent_root": format!("0x{}", hex::encode(parent_root.0)),
+        "selected_operations": selected_ops,
+        "reused_messages": reused_msgs,
+        "attestation_records": attestations.len(),
+        "claims_by_slot": claims_by_slot,
+    }))
 }

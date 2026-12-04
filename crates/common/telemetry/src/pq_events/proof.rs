@@ -29,6 +29,9 @@ struct State {
     last: Option<Reference>,
     messages: BTreeMap<[u8; 32], u64>,
     drop_reason: &'static str,
+    /// When the plan's inputs were fixed and handed to its executor, if
+    /// before the plan started on its worker: the first call's `queued`.
+    queued: Option<super::Point>,
 }
 
 /// Scope for one fixed-input proving plan on its blocking worker thread.
@@ -93,6 +96,7 @@ impl Plan {
             last: None,
             messages: BTreeMap::new(),
             drop_reason: "other",
+            queued: None,
         }));
         let previous = CURRENT.with(|current| current.replace(Some(Rc::clone(&state))));
         Some(Self { state, previous })
@@ -100,6 +104,13 @@ impl Plan {
 
     pub fn messages(&self, messages: impl IntoIterator<Item = ([u8; 32], u64)>) {
         self.state.borrow_mut().messages.extend(messages);
+    }
+
+    /// The plan's inputs were fixed and submitted to its executor at
+    /// `queued`, before its worker started: the first call is admitted then,
+    /// so its executor wait is part of its queue time.
+    pub fn queued_at(&self, queued: super::Point) {
+        self.state.borrow_mut().queued = Some(queued);
     }
 
     pub fn unfinished_reason(&self, reason: &'static str) {
@@ -212,16 +223,18 @@ impl Call {
         }
         let operation = recorder.reference();
         plan.last = Some(operation.clone());
+        // A later call of the plan is queued as the one before it returns.
+        let queued = plan.queued.take().unwrap_or_else(|| point.clone());
         let mut record = json!({
             "operation": operation,
             "workload": workload,
-            "queued": point,
+            "queued": queued,
         });
         if let Some((duty_ref, revision)) = &plan.duty {
             record["duty"] = json!(duty_ref);
             record["duty_revision"] = json!(revision);
         }
-        recorder.emit("pq.operation_admitted", &point, plan.mode, record.clone());
+        recorder.emit("pq.operation_admitted", &queued, plan.mode, record.clone());
         record["started"] = json!(point);
         record["backend_finished"] = json!({ "missing": "not_reached" });
         record["ready"] = json!({ "missing": "not_reached" });
