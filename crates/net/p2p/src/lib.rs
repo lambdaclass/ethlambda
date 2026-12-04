@@ -2390,6 +2390,7 @@ impl Handler<PublishPqWaggleAggregate> for P2PServer {
             msg.aggregate,
             msg.committee_index,
             msg.attesting_indices,
+            msg.handoff,
         );
     }
 }

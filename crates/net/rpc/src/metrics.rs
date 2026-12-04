@@ -122,7 +122,8 @@ fn pq_proof_size_buckets() -> Vec<f64> {
 /// Count `count` committee aggregates the aggregator seat at `position` was
 /// due to prove, by what became of them: `proved` before the seat's broadcast
 /// time, `late` (proved after it, and not used), `failed`, `already_proven`
-/// (an earlier seat of this node proved every signature collected) or
+/// (an earlier seat of this node proved every signature collected, or as
+/// many as this seat's time holds) or
 /// `unproved` (the seat's time ran out first).
 ///
 /// An aggregate is one committee's signatures on one vote, which is what a
@@ -140,6 +141,23 @@ pub(crate) fn inc_pq_committee_proofs(position: u64, outcome: &str, count: u64) 
     });
     LEAN_BEACON_PQ_COMMITTEE_PROOFS_TOTAL
         .with_label_values(&[&position.to_string(), outcome])
+        .inc_by(count);
+}
+
+/// Count the signatures a seat's committees collected and its proofs left
+/// out, for the proofs to be ready by the seat's broadcast time.
+pub(crate) fn inc_pq_committee_signatures_left_out(position: u64, count: u64) {
+    static LEAN_BEACON_PQ_COMMITTEE_SIGNATURES_LEFT_OUT_TOTAL: LazyLock<IntCounterVec> =
+        LazyLock::new(|| {
+            register_int_counter_vec!(
+                "lean_beacon_pq_committee_signatures_left_out_total",
+                "Signatures a committee collected that its PQ aggregate proof left out, so that the proof was ready by its seat's broadcast time, by seat",
+                &["position"]
+            )
+            .unwrap()
+        });
+    LEAN_BEACON_PQ_COMMITTEE_SIGNATURES_LEFT_OUT_TOTAL
+        .with_label_values(&[&position.to_string()])
         .inc_by(count);
 }
 

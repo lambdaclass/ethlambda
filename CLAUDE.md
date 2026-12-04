@@ -421,7 +421,7 @@ actual_slot = finalized_slot + 1 + relative_index
     which must be electra or fulu: under a gloas head every operation is IGNOREd) and feed
     `Store::operation_pool`; the attestation pool is in `Store` too. Both are in memory, and
     block production packs the operation pool through `pack_operations`
-- **Waggle** (`/waggle/1.0`, `p2p/src/waggle/`): PQ aggregates only, per EIP-8529 (WOOF). This branch is the `pq-devnet-2-waggle-announce-pull` arm of pq-devnet-2's transport comparison, so a PQ digest has **no gossipsub `beacon_aggregate_and_proof` topic** (`PQ_TOPIC_KINDS`); the topic of that name is a Waggle one. The aggregator signs an `AggregateHeader` (the proof replaced by the root of its 64 chunks), the validator client still posts a `SignedAggregateAndProof` whose signature is over that header, and `p2p/src/beacon/waggle_aggregates.rs` pushes, announces and requests chunks. The header is judged when it arrives with a chunk (`gossip::pq::aggregate_header_checks`, sender penalized), the vote and proof once all chunks are held (`aggregate_completion_checks`, nobody penalized). `PUSH_PHASE` and `REQUEST_DELAY` there are the only difference from `pq-devnet-2-waggle` (0 / 0 here, so only the aggregator's node pushes and every other node announces and is asked; 250 ms / 100 ms there). See [`docs/beacon_pq.md`](docs/beacon_pq.md#aggregates-over-waggle)
+- **Waggle** (`/waggle/1.0`, `p2p/src/waggle/`): PQ aggregates only, per EIP-8529 (WOOF). This branch is the `pq-devnet-2-waggle-announce-pull` arm of pq-devnet-2's transport comparison, so a PQ digest has **no gossipsub `beacon_aggregate_and_proof` topic** (`PQ_TOPIC_KINDS`); the topic of that name is a Waggle one. The aggregator signs an `AggregateHeader` (the proof replaced by the root of its 64 chunks), the validator client still posts a `SignedAggregateAndProof` whose signature is over that header, and `p2p/src/beacon/waggle_aggregates.rs` pushes, announces and requests chunks. The header is judged when it arrives with a chunk (`gossip::pq::aggregate_header_checks`, sender penalized), the vote and proof once all chunks are held (`aggregate_completion_checks`, nobody penalized). `PUSH_PHASE` and `REQUEST_DELAY` there are the only difference from `pq-devnet-2-waggle` (0 / 0 here, so only the aggregator's node pushes and every other node announces and is asked; 250 ms / 100 ms there), and telemetry's `pq.context` states them (`aggregate_transports.waggle.dissemination_policy`). The service owns telemetry's receive tracker and publication record of each aggregate (`pq_events::waggle`, wire 0.6): a new place that stops tracking an aggregate must end its tracker. See [`docs/beacon_pq.md`](docs/beacon_pq.md#aggregates-over-waggle)
 - **Req/Resp**: Status, BlocksByRoot, BlocksByRange (snappy frame compression + varint length)
   - Beacon adds `beacon_blocks_by_{range,root}/2` alongside its Status/Ping/MetaData/Goodbye set.
     Both serve from the checkpoint-anchored store, and `build_status` advertises it
@@ -927,7 +927,10 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   (`ethlambda_crypto::pq_keys`) and attests (each vote published as soon as
   it is signed, `pq::sign_each`, not once the batch is), aggregates (staggered by its seat
   in the aggregation committee, each seat on its own; the node skips a seat's
-  proof when an earlier seat of its own already proved every vote collected),
+  proof when an earlier seat of its own already proved every vote collected, and
+  proves only as many of a committee's signatures as fit the time left before
+  the seat's broadcast, at the rate its earlier proofs ran at, since a late
+  proof is discarded: `signatures_that_fit` in `rpc/src/beacon/pq_aggregation.rs`),
   casts PTC votes and proposes, each signature at its leaf. The VRF tree (`ethlambda_crypto::vrf`, Keccak-256 over all
   `2^31` leaves, each committing to its slot's secret) takes about 100 s of
   every core per key, so a background thread hashes it after startup (in a

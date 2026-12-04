@@ -1,5 +1,5 @@
 //! Bounded non-blocking correlation for PQ aggregate gossip receipt, validation,
-//! proposal-pool insertion, and publication (`eth.telemetry/0.5`).
+//! proposal-pool insertion, and publication (`eth.telemetry/0.6`).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -91,6 +91,16 @@ impl AggregateMetadata {
         }
     }
 
+    /// The sizes of an aggregate that travelled as a header and proof
+    /// chunks: no whole gossipsub object exists on that path, so its SSZ and
+    /// compressed payload sizes are not exposed and the proof's stays.
+    pub fn without_gossipsub_sizes(mut self) -> Self {
+        let missing = json!({ "missing": "not_exposed" });
+        self.sizes["ssz_bytes"] = missing.clone();
+        self.sizes["compressed_payload_bytes"] = missing;
+        self
+    }
+
     pub fn set_compressed_bytes(&mut self, bytes: Option<usize>) {
         if let Some(bytes) = bytes {
             self.sizes["compressed_payload_bytes"] = json!(bytes);
@@ -104,7 +114,7 @@ impl AggregateMetadata {
         });
     }
 
-    fn add_to(&self, data: &mut Value, committee: Option<&Value>) {
+    pub(super) fn add_to(&self, data: &mut Value, committee: Option<&Value>) {
         data["metadata_status"] = json!("decoded");
         data["vote"] = self.vote.clone();
         data["sizes"] = self.sizes.clone();
@@ -112,6 +122,17 @@ impl AggregateMetadata {
             data["vote"]["committee"] = committee.clone();
         }
     }
+}
+
+/// The typed reference of an aggregate gossipsub carried
+/// (`{topic, transport: "gossipsub", gossip_message_id}`): its full
+/// fork-qualified topic and the stack's own message ID, as `0x` hex.
+pub fn message(topic: &str, gossip_message_id: &str) -> Value {
+    json!({
+        "topic": topic,
+        "transport": "gossipsub",
+        "gossip_message_id": gossip_message_id,
+    })
 }
 
 #[derive(Clone)]
@@ -129,7 +150,8 @@ struct Attempt {
 
 #[derive(Clone)]
 struct Receipt {
-    topic: String,
+    /// The typed reference of the aggregate, as every record of it names it.
+    message: Value,
     /// The first observation's attempt, `None` for a message delivered while
     /// first-receipt evidence was lost: its receipt is not regenerated.
     first: Option<Reference>,
@@ -196,7 +218,7 @@ fn window_ns() -> u64 {
     super::cl::window_ns(super::cl::DEDUP_SLOTS).unwrap_or(u64::MAX)
 }
 
-fn mono(point: &Point) -> u64 {
+pub(super) fn mono(point: &Point) -> u64 {
     point.mono_ns.parse().unwrap_or_default()
 }
 
@@ -248,6 +270,37 @@ pub fn received(
     ssz_bytes: Option<usize>,
     compressed_bytes: Option<usize>,
 ) {
+    open_receipt(
+        gossip_id,
+        message(topic, gossip_id),
+        Value::Null,
+        ssz_bytes,
+        compressed_bytes,
+    );
+}
+
+/// The typed reference of the aggregate tracked under `key`, while its
+/// receipt is kept.
+pub fn message_of(key: &str) -> Option<Value> {
+    with_state_result(|state| {
+        state
+            .messages
+            .get(key)
+            .map(|receipt| receipt.message.clone())
+    })
+    .flatten()
+}
+
+/// Open the tracking of the aggregate `message` names under `key`, at its
+/// first complete delivery, and emit its `pq.aggregate_received` with the
+/// fields of `extra` (an object, or null) beside its identity and timing.
+pub(super) fn open_receipt(
+    gossip_id: &str,
+    message: Value,
+    extra: Value,
+    ssz_bytes: Option<usize>,
+    compressed_bytes: Option<usize>,
+) {
     let Some(recorder) = global() else { return };
     let received_pt = recorder.point();
     let now_mono = mono(&received_pt);
@@ -278,7 +331,7 @@ pub fn received(
         state.messages.insert(
             gossip_id.to_owned(),
             Receipt {
-                topic: topic.to_owned(),
+                message: message.clone(),
                 first: first_seen.then(|| attempt.clone()),
                 current: fresh_attempt(attempt.clone()),
                 metadata: None,
@@ -303,13 +356,23 @@ pub fn received(
             "pq.aggregate_received",
             &received_pt,
             Mode::Production,
-            json!({
-                "message": { "topic": topic, "gossip_id": gossip_id },
-                "attempt": attempt,
-                "received": received_pt,
-            }),
+            received_data(message, attempt, &received_pt, extra),
         );
     }
+}
+
+/// The payload of a `pq.aggregate_received`: identity and timing, and what
+/// the transport adds to them.
+fn received_data(message: Value, attempt: Reference, received: &Point, extra: Value) -> Value {
+    let mut data = json!({
+        "message": message,
+        "attempt": attempt,
+        "received": received,
+    });
+    if let (Some(target), Value::Object(extra)) = (data.as_object_mut(), extra) {
+        target.extend(extra);
+    }
+    data
 }
 
 /// Fill in the sizes of a message [`received`] recorded, once they are known
@@ -650,7 +713,7 @@ fn complete_if(
     };
 
     let mut data = json!({
-        "message": { "topic": receipt.topic, "gossip_id": gossip_id },
+        "message": &receipt.message,
         "attempt": attempt.reference,
         "receipt_attempt": receipt
             .first
@@ -843,10 +906,17 @@ impl Drop for RetryGuard {
 }
 
 /// Emit `pq.aggregate_publication` after gossipsub publish returns.
+///
+/// `handoff` is where the application gave the complete aggregate to the
+/// networking side, when the caller read it. `origin_dispatch`, the first
+/// peer send queue to take the message, is never timed: gossipsub fills its
+/// peers' queues inside the call. An accepted result says one took it
+/// (`not_exposed`); every other result says none did (`not_reached`).
 #[allow(clippy::too_many_arguments)]
 pub fn published(
     topic: &str,
     gossip_id: Option<&str>,
+    handoff: Option<&Point>,
     invoked: &Point,
     returned: &Point,
     outcome: &str,
@@ -877,13 +947,19 @@ pub fn published(
         }
     };
     let message = gossip_id.map_or_else(
-        || json!({ "topic": topic, "missing": "not_created" }),
-        |id| json!({ "topic": topic, "gossip_id": id }),
+        || json!({ "topic": topic, "transport": "gossipsub", "missing": "not_created" }),
+        |id| message(topic, id),
     );
+    let origin_dispatch = if outcome == "accepted" {
+        "not_exposed"
+    } else {
+        "not_reached"
+    };
     let mut data = json!({
         "message": message,
         "publication": publication,
         "invoked": invoked,
+        "origin_dispatch": { "missing": origin_dispatch },
         "result": {
             "stage": "network",
             "outcome": outcome,
@@ -895,6 +971,9 @@ pub fn published(
             "cause": "resolved",
         },
     });
+    if let Some(handoff) = handoff {
+        data["handoff"] = json!(handoff);
+    }
     if let (Some(target), Some(extra_obj)) = (data.as_object_mut(), extra.as_object()) {
         target.extend(extra_obj.iter().map(|(k, v)| (k.clone(), v.clone())));
     }

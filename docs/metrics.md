@@ -930,6 +930,7 @@ once the node has done the work they measure, and lean nodes never emit them.
 | `lean_beacon_pq_committee_proof_signatures` | Histogram | Signatures the proof proves | Same | | 1, 2, 4, … 4096 (powers of two) |
 | `lean_beacon_pq_committee_proof_size_bytes` | Histogram | Bytes size of the proof | Same | | 131072, 163840, 196608, 229376, 262144, 327680, 393216, 524288, 786432, 1048576 |
 | `lean_beacon_pq_committee_proofs_total` | Counter | Committee aggregates an aggregator seat of this node was due to prove, by what became of them | Once per seat, when its proving pass ends | position=0..3, outcome=proved,late,failed,already_proven,unproved,no_inputs | |
+| `lean_beacon_pq_committee_signatures_left_out_total` | Counter | Signatures a committee collected that its proof left out, so that the proof was ready by its seat's broadcast time | Once per seat, when its proving pass ends | position=0..3 | |
 | `lean_beacon_pq_merge_seconds` | Histogram | Time leanVM took to merge a block's attestation proofs into one | When a merge ends, in time or not | phase=ahead,production | 0.1, 0.2, 0.4, 0.6, 0.8, 1, 1.5, 2, 3, 4, 6, 8, 12 |
 | `lean_beacon_pq_merge_children` | Histogram | Child proofs the merge folded | Same | | 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64 |
 | `lean_beacon_pq_merged_proof_size_bytes` | Histogram | Bytes size of the merged proof | When a merge ends with a proof | | 131072, 163840, 196608, 229376, 262144, 327680, 393216, 524288, 786432, 1048576 |
@@ -955,8 +956,9 @@ vote, each proved on its own, so the outcomes of a seat can add up to more than
 its committees. `proved` plus `late` is the sample count of
 `committee_proof_seconds`. `late` is a proof finished after its seat's
 broadcast time, which is discarded; `unproved` is an aggregate the seat ran out
-of time before starting; `already_proven` is one an earlier seat of this node
-proved in full, which is the staggered design working and not a miss;
+of time before starting, or had less time left for than a proof takes; `already_proven` is one an earlier seat of this node
+proved in full, or as much of as this seat's time holds, which is the
+staggered design working and not a miss;
 `no_inputs` is a committee that had collected no signature at the seat's
 cutoff, counted once, so there was nothing to prove. `late` or `unproved`
 climbing means the host's prover does not keep up with its committees:

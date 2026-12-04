@@ -48,6 +48,9 @@ pub(crate) enum PqPublishHook {
         aggregator_index: u64,
         metadata: ethlambda_telemetry::pq_events::gossip::AggregateMetadata,
         extra: serde_json::Value,
+        /// Where the Beacon API gave the aggregate up for publication. Boxed
+        /// to keep the two variants near one size.
+        handoff: Option<Box<ethlambda_telemetry::pq_events::Point>>,
         /// The uncompressed payload the publish path already held, for the
         /// ID gossipsub gives the message: `publish` returns it only on
         /// success, and a duplicate or a failure still names it, computed
@@ -715,6 +718,7 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                         aggregator_index,
                         metadata,
                         extra,
+                        handoff,
                         uncompressed,
                         proof_key,
                     } => {
@@ -727,6 +731,7 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                         if let Some(pub_ref) = ethlambda_telemetry::pq_events::gossip::published(
                             &topic_str,
                             id_opt.as_deref(),
+                            handoff.as_deref(),
                             &requested,
                             &returned,
                             outcome,
@@ -1217,16 +1222,29 @@ mod tests {
                 prover_backend: Some("leanvm"),
                 log_inverse_rate: Some(2),
                 effective_prover_threads: Some(8),
-                aggregate_dissemination: Some("push_phase_ms=250, request_delay_ms=100"),
+                waggle: Some(ethlambda_telemetry::pq_events::WagglePolicy {
+                    push_phase_ms: 250,
+                    request_delay_ms: 100,
+                    description: "push_phase_ms=250, request_delay_ms=100",
+                }),
             },
             "ethlambda-0",
         );
-        let publish_hook = ctx["hooks"]["publish"].as_str().unwrap();
+        // A node whose aggregates travel over Waggle declares that transport
+        // alone: the service taking an aggregate up as its origin is the
+        // acceptance, ahead of any peer's send queue.
+        assert!(ctx["aggregate_transports"].get("gossipsub").is_none());
+        let publish = &ctx["aggregate_transports"]["waggle"]["publish"];
+        assert_eq!(publish["acceptance"], "origin_admission");
+        let publish_hook = publish["code_location"].as_str().unwrap();
         for expected in [
             "accepted/none",
             "duplicate_suppressed/duplicate",
-            "failed/queue_full",
-            "failed/shutdown",
+            "suppressed/stale",
+            "failed/other",
+            "failed/invalid",
+            "rejected/queue_full",
+            "rejected/shutdown",
         ] {
             assert!(
                 publish_hook.contains(expected),

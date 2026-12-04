@@ -1,4 +1,4 @@
-//! End-to-end lifecycle test for `eth.telemetry/0.5` PQ events and Prometheus
+//! End-to-end lifecycle test for `eth.telemetry/0.6` PQ events and Prometheus
 //! exporter-health metrics (`EXPORTER_HEALTH.md`).
 //!
 //! The context is the one a beacon node announces (`pq_events::context_data`)
@@ -79,7 +79,9 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
             prover_backend: Some("leanvm"),
             log_inverse_rate: Some(2),
             effective_prover_threads: Some(8),
-            aggregate_dissemination: Some("push_phase_ms=250, request_delay_ms=100"),
+            // This test drives the gossipsub hooks, so its context declares
+            // gossipsub; `waggle_lifecycle.rs` is the Waggle one.
+            waggle: None,
         },
         "ethlambda-0",
     );
@@ -184,12 +186,9 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         gossip::finished(gossip_id);
     }
     gossip::pool_result(gossip_id, "inserted");
-    duty::remember_message(
-        proof_bytes,
-        json!({ "topic": topic, "gossip_id": gossip_id }),
-    );
+    duty::remember_message(proof_bytes, gossip::message(topic, gossip_id));
 
-    // 2b. Exercise 0.5 decode, precheck, queue-drop, validation-reject, and
+    // 2b. Exercise decode, precheck, queue-drop, validation-reject, and
     //     already-covered pool outcomes on distinct gossip messages.
     let bad_decode_id = "0x1111111111111111111111111111111111111111";
     gossip::received(topic, bad_decode_id, Some(42), Some(40));
@@ -235,12 +234,14 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
 
     // 3. Publish our local committee aggregate and complete the committee duty,
     //    plus exercise duplicate-suppressed and failed publication shapes.
+    let handoff_pt = recorder.point();
     let req_pt = recorder.point();
     let ret_pt = recorder.point();
     let pub_extra = duty::publication_metadata(10, Some(42), proof_bytes);
     let pub_ref = gossip::published(
         topic,
         Some("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        Some(&handoff_pt),
         &req_pt,
         &ret_pt,
         "accepted",
@@ -262,6 +263,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     let _ = gossip::published(
         topic,
         Some("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        Some(&handoff_pt),
         &req_pt,
         &ret_pt,
         "duplicate_suppressed",
@@ -272,6 +274,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     let _ = gossip::published(
         topic,
         Some("0xcccccccccccccccccccccccccccccccccccccccc"),
+        None,
         &req_pt,
         &ret_pt,
         "failed",
@@ -281,6 +284,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     );
     let _ = gossip::published(
         topic,
+        None,
         None,
         &req_pt,
         &ret_pt,
@@ -402,6 +406,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         let reference = gossip::published(
             topic,
             Some("0xdddddddddddddddddddddddddddddddddddddddd"),
+            None,
             &req_pt,
             &ret_pt,
             if result == duty::Published::Accepted {
@@ -513,7 +518,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
 
     // Verify monotonic contiguous event_seq starting at 0 with zero drops.
     for (idx, rec) in recs.iter().enumerate() {
-        assert_eq!(rec.schema_version, "eth.telemetry/0.5");
+        assert_eq!(rec.schema_version, "eth.telemetry/0.6");
         assert_eq!(rec.event_seq, idx as u64);
     }
     if let Ok(path) = std::env::var("PQ_EVENTS_DUMP") {
@@ -530,7 +535,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         std::fs::write(path, serde_json::to_string_pretty(&hex_batches).unwrap()).unwrap();
     }
 
-    // Wire 0.5's duty fields: every schedule names its nominal publication
+    // The duty fields: every schedule names its nominal publication
     // target, and a cutoff is on abandoned duties and no others.
     let scheduled: Vec<_> = named(&recs, "pq.duty_scheduled");
     assert_eq!(scheduled.len(), 9);
@@ -627,7 +632,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         processed
             .iter()
             .copied()
-            .find(|data| data["message"]["gossip_id"] == gid)
+            .find(|data| data["message"]["gossip_message_id"] == gid)
             .unwrap_or_else(|| panic!("missing pq.aggregate_processed for {gid}"))
     };
     let dropped = by_gossip_id(dropped_id);
@@ -649,6 +654,50 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     assert_eq!(unobserved["admission"]["outcome"], "rejected");
     assert_eq!(unobserved["admission"]["reason"], "queue_full");
     assert_eq!(unobserved["submitted"], json!({ "missing": "not_exposed" }));
+
+    // Wire 0.6: every aggregate reference names its transport, and a
+    // publication says what is known of the first peer queue to take it.
+    for event in [
+        "pq.aggregate_received",
+        "pq.aggregate_processed",
+        "pq.aggregate_publication",
+    ] {
+        for data in named(&recs, event) {
+            assert_eq!(data["message"]["transport"], "gossipsub", "{event}");
+            assert_eq!(data["message"]["topic"], topic, "{event}");
+            assert!(data["message"].get("gossip_id").is_none(), "{event}");
+        }
+    }
+    let publications = named(&recs, "pq.aggregate_publication");
+    for data in &publications {
+        let dispatch = if data["result"]["outcome"] == "accepted" {
+            "not_exposed"
+        } else {
+            "not_reached"
+        };
+        assert_eq!(data["origin_dispatch"], json!({ "missing": dispatch }));
+    }
+    // The accepted publication and its duplicate carried a handoff, read
+    // before the call; the one that failed before its ID existed names the
+    // transport all the same.
+    assert_eq!(publications[0]["handoff"], json!(handoff_pt));
+    assert_eq!(publications[1]["handoff"], json!(handoff_pt));
+    assert!(publications[2].get("handoff").is_none());
+    assert_eq!(
+        publications[3]["message"],
+        json!({ "topic": topic, "transport": "gossipsub", "missing": "not_created" })
+    );
+    let reused: Vec<_> = named(&recs, "pq.duty_completed")
+        .into_iter()
+        .filter_map(|data| data.get("reused_messages"))
+        .flat_map(|messages| messages.as_array().cloned().unwrap_or_default())
+        .collect();
+    assert!(
+        reused
+            .iter()
+            .all(|message| message["transport"] == "gossipsub"),
+        "{reused:?}"
+    );
 
     // Verify Prometheus exporter-health series are registered and populated.
     let families = ethlambda_metrics::gather();
