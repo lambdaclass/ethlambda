@@ -210,7 +210,13 @@ impl PqValidated {
     /// accepted, an envelope also when queued (the actor holds one whose block
     /// it has not imported). Subnet attestations, slashings, bids and
     /// preferences stop at relay, as gloas's do.
-    pub(crate) fn forward(self, server: &P2PServer, received_at: StdInstant, outcome: Outcome) {
+    pub(crate) fn forward(
+        self,
+        server: &P2PServer,
+        received_at: StdInstant,
+        outcome: Outcome,
+        cl: Option<ethlambda_telemetry::pq_events::cl::Correlation>,
+    ) {
         if outcome == Outcome::Accept {
             self.observe_vote_arrival(&server.store, received_at);
         }
@@ -269,6 +275,7 @@ impl PqValidated {
                     decode_start: Some(received_at),
                     handed_off: StdInstant::now(),
                     deferred_from: None,
+                    cl: None,
                 };
                 let _ = blockchain
                     .new_pq_payload_attestation_message(message, arrival)
@@ -279,6 +286,7 @@ impl PqValidated {
                     decode_start: Some(received_at),
                     handed_off: StdInstant::now(),
                     deferred_from: None,
+                    cl,
                 };
                 let envelope = Box::new(SignedExecutionPayloadEnvelope::Pq(envelope));
                 let _ = blockchain
@@ -421,12 +429,21 @@ pub(crate) fn triage(
             Some(compressed_len),
         );
     }
+    // The `cl` family tracks the envelope topic; its receipt and decode start
+    // were stamped by the gossip handler.
+    let cl_gossip_id = (kind == beacon_topics::EXECUTION_PAYLOAD)
+        .then_some(message_id)
+        .flatten()
+        .map(|id| id.0.as_slice());
     let metric_kind = beacon_topics::metric_kind(kind).unwrap_or(kind);
     let decoded = match beacon_decode::decode_pq_gossip(kind, payload) {
         Ok(decoded) => decoded,
         Err(err) => {
             if let Some(ref gid) = pq_agg_id {
                 ethlambda_telemetry::pq_events::gossip::decode_failed(gid);
+            }
+            if let Some(gossip_id) = cl_gossip_id {
+                ethlambda_telemetry::pq_events::cl::decoded(gossip_id, None);
             }
             metrics::inc_beacon_gossip(metric_kind, "unsupported_fork");
             debug!(kind, %err, bytes = payload.len(), "PQ gossip decode failed");
@@ -441,6 +458,16 @@ pub(crate) fn triage(
             build_aggregate_metadata(signed, payload.len(), Some(compressed_len)),
         );
     }
+    if let (Some(gossip_id), PqGossip::Envelope(envelope)) = (cl_gossip_id, &decoded) {
+        ethlambda_telemetry::pq_events::cl::decoded(
+            gossip_id,
+            Some(crate::beacon::cl_telemetry::envelope_object(
+                &envelope.message.payload,
+                envelope.message.beacon_block_root,
+                envelope.message.builder_index,
+            )),
+        );
+    }
     metrics::inc_beacon_gossip(metric_kind, "decoded");
     trace!(
         kind,
@@ -449,6 +476,9 @@ pub(crate) fn triage(
         "PQ gossip decoded"
     );
     let now_ms = unix_now_ms();
+    if let Some(gossip_id) = cl_gossip_id {
+        ethlambda_telemetry::pq_events::cl::validation_started(gossip_id);
+    }
     let store = &server.store;
     let cheap = match &decoded {
         PqGossip::Aggregate(signed) => {
@@ -790,20 +820,21 @@ mod tests {
             Outcome::Ignore(IgnoreReason::Overloaded),
             Outcome::Queue(gossip::QueueReason::BlockUnknown),
         ] {
-            attestation_object().forward(&server, Instant::now(), outcome);
-            aggregate_object().forward(&server, Instant::now(), outcome);
+            attestation_object().forward(&server, Instant::now(), outcome, None);
+            aggregate_object().forward(&server, Instant::now(), outcome, None);
         }
         // Accepted, and not a vote.
         PqValidated::ProposerSlashing(Box::default()).forward(
             &server,
             Instant::now(),
             Outcome::Accept,
+            None,
         );
         assert_eq!(arrivals(), before);
 
-        attestation_object().forward(&server, Instant::now(), Outcome::Accept);
+        attestation_object().forward(&server, Instant::now(), Outcome::Accept, None);
         assert_eq!(arrivals(), [before[0] + 1.0, before[1]]);
-        aggregate_object().forward(&server, Instant::now(), Outcome::Accept);
+        aggregate_object().forward(&server, Instant::now(), Outcome::Accept, None);
         assert_eq!(arrivals(), [before[0] + 1.0, before[1] + 1.0]);
     }
 

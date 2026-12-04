@@ -14,6 +14,7 @@
 //! the `<context-bytes>` field is, and how a chunk body becomes a block.
 
 pub mod builder_market;
+pub(crate) mod cl_telemetry;
 pub mod column_checks;
 pub mod decode;
 pub mod encoding;

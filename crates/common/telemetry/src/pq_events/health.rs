@@ -137,14 +137,15 @@ pub(crate) struct FamilyAtomic {
 
 #[derive(Debug, Default)]
 pub(crate) struct Health {
-    pub(crate) families: [FamilyAtomic; 10],
+    pub(crate) families: [FamilyAtomic; EVENT_NAMES.len()],
     pub(crate) export_errors: AtomicU64,
     pub(crate) export_warnings: AtomicU64,
 }
 
 impl Health {
-    /// Register and zero-initialize all supported counter series when PQ event
-    /// collection starts (`EXPORTER_HEALTH.md`).
+    /// Register and zero-initialize all supported counter series when event
+    /// collection starts (`EXPORTER_HEALTH.md`): every `pq.*` and `eth.cl.*`
+    /// event, whichever families are on (a fixed, documented superset).
     pub(crate) fn initialize_metrics() {
         for name in EVENT_NAMES {
             let _ = GENERATED.with_label_values(&[name]);

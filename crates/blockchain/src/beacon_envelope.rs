@@ -49,14 +49,15 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use ethlambda_engine::EngineError;
 use ethlambda_engine::types::PayloadStatusValue;
+use ethlambda_engine::{EngineError, PayloadStatusV1};
 use ethlambda_network_api::FetchRequest;
 use ethlambda_state_transition::beacon::fork_choice::{
     self, PayloadStatus, PayloadStatusEnum, PayloadValidity,
 };
 use ethlambda_state_transition::beacon::stf::ExecutionEngine;
 use ethlambda_state_transition::beacon::stf::gloas as stf_gloas;
+use ethlambda_telemetry::pq_events::cl;
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::{
     SignedBeaconBlock, SignedExecutionPayloadEnvelope, gloas,
@@ -159,6 +160,12 @@ pub(crate) struct HeldEnvelope {
     /// is advanced to before verifying so the timeliness deadlines are judged
     /// at arrival rather than at redrive.
     event_ms: u64,
+    /// The `cl` measurement family's link to the gossip attempt (or own
+    /// publication) this delivery came from, which its native stages name.
+    cl: Option<cl::Correlation>,
+    /// Its `data_availability` result is reported: a held envelope passes the
+    /// availability check again on every redrive, and the result is one.
+    availability_reported: bool,
 }
 
 impl HeldEnvelope {
@@ -173,8 +180,55 @@ impl HeldEnvelope {
             envelope,
             slot,
             event_ms,
+            cl: None,
+            availability_reported: false,
         }
     }
+
+    /// The `cl` family's identity of this envelope, its signed root the one
+    /// computed above for deduplication.
+    fn cl_object(&self, slot: u64) -> cl::Object {
+        cl::Object::Envelope {
+            slot,
+            beacon_block_root: self.envelope.beacon_block_root().0,
+            builder_index: self.envelope.builder_index(),
+            execution_block_hash: self.envelope.payload().block_hash.0,
+            signed_envelope_root: Some(self.envelope_root.0),
+        }
+    }
+
+    /// Report one native stage result of this envelope.
+    fn report_stage(&self, slot: u64, stage: cl::Stage, outcome: cl::StageOutcome) {
+        if cl::is_enabled() {
+            cl::stage(&self.cl_object(slot), &cl::owner(self.cl), stage, outcome);
+        }
+    }
+}
+
+/// The `execution` stage outcome of a raw `newPayload` answer, read before it
+/// is collapsed into a payload validity.
+fn execution_stage_outcome(
+    asked: &Result<PayloadStatusV1, EngineError>,
+) -> Option<cl::StageOutcome> {
+    Some(match asked {
+        Ok(raw) => match raw.status {
+            PayloadStatusValue::Valid => cl::StageOutcome::Valid,
+            PayloadStatusValue::InvalidBlockHash => cl::StageOutcome::InvalidBlockHash,
+            // A null `latestValidHash` is a hash mismatch, which some
+            // execution clients answer as plain `INVALID`.
+            PayloadStatusValue::Invalid if raw.latest_valid_hash.is_none() => {
+                cl::StageOutcome::InvalidBlockHash
+            }
+            PayloadStatusValue::Invalid => cl::StageOutcome::Invalid,
+            PayloadStatusValue::Syncing => cl::StageOutcome::Syncing,
+            PayloadStatusValue::Accepted => cl::StageOutcome::Accepted,
+        },
+        // The request was never sent: this node's own check found the
+        // envelope does not match its block. No execution client result.
+        Err(EngineError::EnvelopeMismatch(_)) => return None,
+        Err(EngineError::Timeout(_)) => cl::StageOutcome::Timeout,
+        Err(_) => cl::StageOutcome::RpcError,
+    })
 }
 
 /// The three queues, and the list of roots whose envelope may have become
@@ -323,20 +377,34 @@ impl BlockChainServer {
     /// arrives. Callers may hand over envelopes nothing has checked (a
     /// checkpoint source's, for one); the actor verifies them itself. The
     /// caller then settles the queues.
+    #[cfg(test)]
     pub(crate) async fn receive_envelope(
         &mut self,
         envelope: impl Into<SignedExecutionPayloadEnvelope>,
         event_ms: u64,
     ) {
+        self.receive_correlated_envelope(envelope, event_ms, None)
+            .await;
+    }
+
+    /// [`Self::receive_envelope`], for a delivery the `cl` measurement family
+    /// tracks: `correlation` is what its native stages name as their owner.
+    pub(crate) async fn receive_correlated_envelope(
+        &mut self,
+        envelope: impl Into<SignedExecutionPayloadEnvelope>,
+        event_ms: u64,
+        correlation: Option<cl::Correlation>,
+    ) {
         let config = self.store.config();
         let arrival_slot = fork_choice::get_current_slot(&self.store, &config);
-        self.apply_or_hold_envelope(HeldEnvelope::new(envelope, arrival_slot, event_ms))
-            .await;
+        let mut held = HeldEnvelope::new(envelope, arrival_slot, event_ms);
+        held.cl = correlation;
+        self.apply_or_hold_envelope(held).await;
     }
 
     /// Verify `held` against its block, or put it back in the queue for what it
     /// is waiting on. `true` when the envelope was verified and recorded.
-    async fn apply_or_hold_envelope(&mut self, held: HeldEnvelope) -> bool {
+    async fn apply_or_hold_envelope(&mut self, mut held: HeldEnvelope) -> bool {
         let root = held.envelope.beacon_block_root();
         if self
             .store
@@ -417,6 +485,7 @@ impl BlockChainServer {
         // by `on_execution_payload_envelope` when it is applied: gossip
         // validation does not reach it for an envelope it queued.
         if !envelope_matches_bid(&held.envelope, bid, slot) {
+            held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::InvalidObject);
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),
@@ -435,6 +504,13 @@ impl BlockChainServer {
         {
             self.hold_envelope_awaiting_columns(root, slot, held, missing);
             return false;
+        }
+        // The resolver's decision: every sampled column is stored (none
+        // needed with no commitments). Once per envelope, though a redrive
+        // passes here again.
+        if !held.availability_reported {
+            held.availability_reported = true;
+            held.report_stage(slot, cl::Stage::DataAvailability, cl::StageOutcome::Success);
         }
 
         // Every sampled column is stored, and a stored column has passed the
@@ -457,6 +533,7 @@ impl BlockChainServer {
         ) {
             // p2p judged the envelope before it got here, so no peer is
             // penalized from this side.
+            held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::InvalidObject);
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),
@@ -476,6 +553,11 @@ impl BlockChainServer {
             Some(client) => {
                 let asked =
                     beacon_engine::ask_envelope_status(&client, &block, &held.envelope).await;
+                // The execution client's own answer, before it is collapsed
+                // into a payload validity below.
+                if let Some(outcome) = execution_stage_outcome(&asked) {
+                    held.report_stage(slot, cl::Stage::Execution, outcome);
+                }
                 // The client answered, so the envelopes waiting on it can be
                 // asked about in this same pass.
                 if asked.is_ok() {
@@ -526,6 +608,7 @@ impl BlockChainServer {
                         }
                     },
                     Err(EngineError::EnvelopeMismatch(reason)) => {
+                        held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::InvalidObject);
                         warn!(
                             %slot,
                             block_root = %ShortRoot(&root.0),
@@ -573,6 +656,9 @@ impl BlockChainServer {
         // Lets `latestValidHash` find this FULL node.
         self.store
             .insert_beacon_el_block_hash(root, slot, held.envelope.payload().block_hash);
+        // Committed: fork choice and the store hold the payload, and no event
+        // about it has gone out yet.
+        held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::Success);
         self.envelopes.verified.push_back(root);
         self.events.publish_envelope_imported(
             slot,
@@ -655,6 +741,7 @@ impl BlockChainServer {
             return None;
         };
         if !envelope_matches_bid(&held.envelope, bid, slot) {
+            held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::InvalidObject);
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),
@@ -754,6 +841,7 @@ impl BlockChainServer {
         // shut the honest envelope out. One BLS verification per root, against
         // the state of the block it names.
         if !self.envelope_signature_holds(root, &held.envelope) {
+            held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::InvalidObject);
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),

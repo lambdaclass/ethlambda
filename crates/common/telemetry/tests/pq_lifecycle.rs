@@ -65,6 +65,11 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     let context_data = pq_events::context_data(
         &pq_events::StartParams {
             role: "bn",
+            families: pq_events::Families {
+                pq: true,
+                cl: false,
+            },
+            execution_engine: false,
             network: "pq-devnet-2",
             genesis_root: format!("0x{}", "11".repeat(32)),
             genesis_time: 1_799_988_000,

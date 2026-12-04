@@ -11,6 +11,7 @@ use ethlambda_state_transition::beacon::fork_choice;
 use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt;
 use ethlambda_state_transition::is_proposer;
 use ethlambda_storage::{ALL_TABLES, CacheKey, Chain, Store};
+use ethlambda_telemetry::pq_events::cl;
 use ethlambda_types::{
     ShortRoot,
     aggregator::AggregatorController,
@@ -1828,6 +1829,14 @@ impl BlockChainServer {
             .store
             .has_state(&block_root)
             .expect("DB read should succeed");
+        // The `cl` family's identity of a block of the split-envelope model,
+        // from the root just computed for the import itself.
+        let cl_object = (cl::is_enabled() && signed_block.fork_name().has_payload_envelopes())
+            .then(|| cl::Object::Block {
+                slot,
+                root: Some(block_root.0),
+                proposer_index: signed_block.proposer_index(),
+            });
         let outcome = match signed_block {
             SignedBeaconBlock::Lean(lean_block) => {
                 match store::on_block(&mut self.store, lean_block) {
@@ -2115,7 +2124,27 @@ impl BlockChainServer {
                         None => (None, None),
                     };
                 if let Err(err) = imported {
+                    // Every import error is a consensus rule the block broke:
+                    // storage failures panic rather than return.
+                    if let Some(object) = &cl_object {
+                        cl::stage(
+                            object,
+                            &cl::owner(timings.cl),
+                            cl::Stage::Import,
+                            cl::StageOutcome::InvalidObject,
+                        );
+                    }
                     return (timings, Err(err.into()));
+                }
+                // Committed: fork choice and the store hold the block, and no
+                // event about it has gone out yet.
+                if let Some(object) = &cl_object {
+                    cl::stage(
+                        object,
+                        &cl::owner(timings.cl),
+                        cl::Stage::Import,
+                        cl::StageOutcome::Success,
+                    );
                 }
 
                 // The block is already in the store whatever the rest of this
@@ -2533,6 +2562,7 @@ impl BlockChainServer {
                     at: now,
                     source: timings.source.unwrap_or(BlockSource::Gossip),
                 }),
+                cl: timings.cl,
             },
             // The first delivery already announced it, if anything did.
             announcement: BlockAnnouncement::Silent,
@@ -4431,6 +4461,7 @@ impl Handler<NewBlock> for BlockChainServer {
         let deferred = msg.arrival.deferred_from;
         let mut timings = ImportTimings {
             source: Some(deferred.map_or(msg.source, |from| from.source)),
+            cl: msg.arrival.cl,
             // Gossip decodes the block itself and reports both ends; the
             // req/resp codec has already decoded by the time a handler sees a
             // block, so that path reports no decode at all rather than a zero.
@@ -4537,8 +4568,12 @@ impl Handler<NewExecutionPayloadEnvelope> for BlockChainServer {
         };
         let arrival_ms = unix_now_ms();
         let picked_up = Instant::now();
-        self.receive_envelope(*msg.envelope, msg.arrival.wire_ms(picked_up, arrival_ms))
-            .await;
+        self.receive_correlated_envelope(
+            *msg.envelope,
+            msg.arrival.wire_ms(picked_up, arrival_ms),
+            msg.arrival.cl,
+        )
+        .await;
         self.settle_envelopes().await;
         // A verified envelope can turn the head FULL, which changes the
         // execution block the next proposal extends.

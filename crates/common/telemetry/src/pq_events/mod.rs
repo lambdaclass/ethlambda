@@ -1,12 +1,14 @@
-//! Post-quantum measurement events (`eth.telemetry/0.5`) and operational
-//! Prometheus exporter-health accounting (`EXPORTER_HEALTH.md`).
+//! Measurement events (`eth.telemetry/0.5`): the `pq` family and the `cl`
+//! consensus-object family, plus operational Prometheus exporter-health
+//! accounting (`EXPORTER_HEALTH.md`).
 //!
-//! Enabled solely via `--telemetry-events=pq` on `ethlambda beacon` and
-//! `ethlambda validator`. Does not install a `tracing` subscriber or forward
-//! application logs; hooks check an atomic fast path and enqueue onto a bounded
-//! channel with `try_send` so collector connectivity never blocks validator
-//! duties.
+//! Enabled solely via `--telemetry-events` (`pq` on `ethlambda beacon` and
+//! `ethlambda validator`, `cl` on `ethlambda beacon`). Does not install a
+//! `tracing` subscriber or forward application logs; hooks check an atomic
+//! fast path and enqueue onto a bounded channel with `try_send` so collector
+//! connectivity never blocks validator duties.
 
+pub mod cl;
 pub mod duty;
 pub mod gossip;
 pub mod hardware;
@@ -34,7 +36,11 @@ use otlp::{Exporter, QueuedEntry, build_resource, now_unix_ns, to_log_record};
 
 pub const SCHEMA_VERSION: &str = "eth.telemetry/0.5";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
-pub const EVENT_NAMES: [&str; 10] = [
+/// Every event this process can emit, in the order of the exporter-health
+/// series and of the exporter's per-event request groups. The first
+/// [`PQ_EVENT_COUNT`] are the `pq` family, the rest the `cl` family; each
+/// family's context is its first entry.
+pub const EVENT_NAMES: [&str; 15] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_processed",
@@ -45,21 +51,88 @@ pub const EVENT_NAMES: [&str; 10] = [
     "pq.duty_scheduled",
     "pq.duty_completed",
     "pq.aggregate_traffic",
+    "eth.cl.context",
+    "eth.cl.object_publication",
+    "eth.cl.object_received",
+    "eth.cl.object_processed",
+    "eth.cl.object_stage",
 ];
 
-static GLOBAL: OnceLock<Arc<Recorder>> = OnceLock::new();
-static ENABLED: AtomicBool = AtomicBool::new(false);
+/// The budget a context record is checked against: a context is announced
+/// once per process and describes every hook in words, so it is allowed more
+/// than a per-event record ([`Config::max_record_bytes`]).
+const MAX_CONTEXT_BYTES: usize = 262_144;
 
-/// Validate `--telemetry-events` selector list (`pq` is the one family emitted).
-pub fn event_families(value: &str) -> Result<String, String> {
-    if value.split(',').all(|family| family == "pq") {
-        Ok("pq".to_owned())
-    } else {
-        Err(
-            "--telemetry-events accepts pq (comma-separated, case-sensitive, no whitespace or empty selectors)"
-                .into(),
-        )
+/// How many of [`EVENT_NAMES`] belong to the `pq` family.
+pub const PQ_EVENT_COUNT: usize = 10;
+
+/// The [`EVENT_NAMES`] index of a family's context event.
+pub(crate) const PQ_CONTEXT_INDEX: usize = 0;
+pub(crate) const CL_CONTEXT_INDEX: usize = PQ_EVENT_COUNT;
+
+/// Whether event `index` of [`EVENT_NAMES`] is a `cl` family event.
+pub(crate) const fn is_cl_index(index: usize) -> bool {
+    index >= PQ_EVENT_COUNT
+}
+
+static GLOBAL: OnceLock<Arc<Recorder>> = OnceLock::new();
+/// The `pq` family is enabled (its hooks emit).
+static ENABLED: AtomicBool = AtomicBool::new(false);
+/// The `cl` family is enabled (its hooks emit). See [`cl`].
+static CL_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// The event families a `--telemetry-events` value selects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Families {
+    pub pq: bool,
+    pub cl: bool,
+}
+
+impl Families {
+    /// Parse a `--telemetry-events` value: a case-sensitive, comma-separated
+    /// list of selectors with no whitespace, empty items or wildcards. A
+    /// selector given twice is idempotent. `allowed` names the selectors this
+    /// process implements; any other one, registered (`bandwidth`, or `cl` on
+    /// a validator client) or not, is a configuration error, as a client that
+    /// does not implement a family must refuse it.
+    pub fn parse(value: &str, allowed: &[&str]) -> Result<Self, String> {
+        let mut families = Self::default();
+        for selector in value.split(',') {
+            match selector {
+                "pq" if allowed.contains(&"pq") => families.pq = true,
+                "cl" if allowed.contains(&"cl") => families.cl = true,
+                _ => {
+                    return Err(format!(
+                        "--telemetry-events accepts {} (comma-separated, case-sensitive, no whitespace or empty selectors)",
+                        allowed.join(", ")
+                    ));
+                }
+            }
+        }
+        Ok(families)
     }
+
+    /// The canonical selector list for these families.
+    pub fn as_str(self) -> &'static str {
+        match (self.pq, self.cl) {
+            (true, true) => "pq,cl",
+            (true, false) => "pq",
+            (false, true) => "cl",
+            (false, false) => "",
+        }
+    }
+}
+
+/// Validate a validator client's `--telemetry-events` (`pq` is the one family
+/// it emits: it publishes over HTTP and has no gossip stack, so it has no
+/// `cl` hook to measure).
+pub fn event_families(value: &str) -> Result<String, String> {
+    Families::parse(value, &["pq"]).map(|f| f.as_str().to_owned())
+}
+
+/// Validate a beacon node's `--telemetry-events` (`pq`, `cl` or both).
+pub fn beacon_event_families(value: &str) -> Result<String, String> {
+    Families::parse(value, &["pq", "cl"]).map(|f| f.as_str().to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,8 +199,13 @@ pub struct Config {
     pub endpoint: String,
     pub node_id: String,
     pub service_name: String,
+    /// The `pq.context` identity and payload.
     pub context_id: String,
     pub context_data: Value,
+    /// Whether `pq.context` is announced: only when the `pq` family is on.
+    pub pq_context: bool,
+    /// The `eth.cl.context` identity and payload, when the `cl` family is on.
+    pub cl_context: Option<(String, Value)>,
     pub settings: ExportSettings,
     pub queue_capacity: usize,
     pub batch_size: usize,
@@ -160,6 +238,8 @@ impl Config {
             service_name: settings.service_name.clone(),
             context_id: context_id.into(),
             context_data,
+            pq_context: true,
+            cl_context: None,
             export_timeout: settings.timeout,
             settings,
             queue_capacity: 2_048,
@@ -195,12 +275,33 @@ impl Config {
         Self::from_settings(settings, context_id, context_data)
     }
 
+    /// Announce `eth.cl.context` (`id`, `data`) too, so `cl` events can be
+    /// emitted.
+    pub fn with_cl_context(mut self, id: impl Into<String>, data: Value) -> Result<Self, String> {
+        self.cl_context = Some((id.into(), data));
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Announce no `pq.context`: the `pq` family is off.
+    pub fn without_pq_context(mut self) -> Result<Self, String> {
+        self.pq_context = false;
+        self.validate()?;
+        Ok(self)
+    }
+
     fn validate(&self) -> Result<(), String> {
         settings::validate_url(&self.endpoint, self.settings.protocol)?;
+        let cl_context_invalid = self
+            .cl_context
+            .as_ref()
+            .is_some_and(|(id, data)| id.is_empty() || *id == self.context_id || !data.is_object());
         if self.node_id.is_empty()
             || self.service_name.is_empty()
             || self.context_id.is_empty()
             || !self.context_data.is_object()
+            || cl_context_invalid
+            || (!self.pq_context && self.cl_context.is_none())
             || self.queue_capacity == 0
             || self.queue_capacity > 65_536
             || self.batch_size == 0
@@ -221,6 +322,8 @@ pub struct Recorder {
     node_id: String,
     service_name: String,
     context_id: String,
+    cl_context_id: Option<String>,
+    families: Families,
     origin: Instant,
     next_seq: AtomicU64,
     next_ref: AtomicU64,
@@ -252,6 +355,11 @@ impl Recorder {
             node_id: config.node_id.clone(),
             service_name: config.service_name.clone(),
             context_id: config.context_id.clone(),
+            cl_context_id: config.cl_context.as_ref().map(|(id, _)| id.clone()),
+            families: Families {
+                pq: config.pq_context,
+                cl: config.cl_context.is_some(),
+            },
             origin: Instant::now(),
             next_seq: AtomicU64::new(1),
             next_ref: AtomicU64::new(0),
@@ -264,31 +372,46 @@ impl Recorder {
             done: done.clone(),
         });
 
-        let context_record = recorder.build_record(
-            "pq.context",
-            0,
-            &recorder.point(),
-            Mode::Production,
-            config.context_data.clone(),
-        );
-        if validate_body(&context_record.data, config.max_record_bytes).is_err() {
-            return Err(
-                "PQ measurement context exceeds export limits or contains unsupported JSON values"
-                    .into(),
-            );
+        // Each enabled family announces its own immutable context, under its
+        // own context ID, from the one process-wide sequence: `pq.context`
+        // keeps sequence 0, and `eth.cl.context` takes the next.
+        let mut announced = Vec::new();
+        if config.pq_context {
+            announced.push((PQ_CONTEXT_INDEX, 0, config.context_data.clone()));
+        }
+        if let Some((_, data)) = &config.cl_context {
+            let seq = recorder.next_seq.fetch_add(1, Ordering::Relaxed);
+            let mut data = data.clone();
+            // The context names the process whose clock every `cl` point is
+            // read from, which is this one, known only now.
+            if let Some(clock) = data.get_mut("clock").and_then(Value::as_object_mut) {
+                clock.insert(
+                    "source_process_id".into(),
+                    Value::String(recorder.process_id.clone()),
+                );
+            }
+            announced.push((CL_CONTEXT_INDEX, seq, data));
+        }
+        let at = recorder.point();
+        let mut contexts = Vec::with_capacity(announced.len());
+        for (index, seq, data) in announced {
+            let record =
+                recorder.build_record(EVENT_NAMES[index], seq, &at, Mode::Production, data);
+            let budget = config.max_record_bytes.max(MAX_CONTEXT_BYTES);
+            if validate_body(&record.data, budget).is_err() {
+                return Err(format!(
+                    "{} exceeds export limits or contains unsupported JSON values",
+                    EVENT_NAMES[index]
+                ));
+            }
+            contexts.push((index, to_log_record(&record, now_unix_ns())));
         }
         Health::initialize_metrics();
-        health.generated(0);
-        let context_log = to_log_record(&context_record, now_unix_ns());
+        for (index, _) in &contexts {
+            health.generated(*index);
+        }
         tokio::spawn(otlp::run(
-            exporter,
-            config,
-            receiver,
-            context_log,
-            health,
-            stop,
-            finished,
-            done,
+            exporter, config, receiver, contexts, health, stop, finished, done,
         ));
         Ok(recorder)
     }
@@ -307,6 +430,16 @@ impl Recorder {
 
     pub fn context_id(&self) -> &str {
         &self.context_id
+    }
+
+    /// The `eth.cl.context` ID, when the `cl` family is on.
+    pub fn cl_context_id(&self) -> Option<&str> {
+        self.cl_context_id.as_deref()
+    }
+
+    /// The families this recorder announced a context for.
+    pub fn families(&self) -> Families {
+        self.families
     }
 
     pub fn point(&self) -> Point {
@@ -344,6 +477,15 @@ impl Recorder {
         let Some(index) = EVENT_NAMES.iter().position(|n| *n == event_name) else {
             return false;
         };
+        // A family without an announced context has no record to build.
+        let announced = if is_cl_index(index) {
+            self.families.cl
+        } else {
+            self.families.pq
+        };
+        if !announced {
+            return false;
+        }
         self.health.generated(index);
         let sequence = self
             .next_seq
@@ -389,6 +531,10 @@ impl Recorder {
         mode: Mode,
         data: Value,
     ) -> Record {
+        let context_id = match &self.cl_context_id {
+            Some(cl) if event_name.starts_with("eth.cl.") => cl.clone(),
+            _ => self.context_id.clone(),
+        };
         Record {
             schema_version: SCHEMA_VERSION.into(),
             event_name: event_name.into(),
@@ -396,7 +542,7 @@ impl Recorder {
             service_name: self.service_name.clone(),
             process_id: self.process_id.clone(),
             event_seq,
-            context_id: self.context_id.clone(),
+            context_id,
             timestamp_unix_ns: at.unix_ns.clone(),
             mode,
             data,
@@ -459,9 +605,11 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn install_global(recorder: Arc<Recorder>) -> Result<(), Arc<Recorder>> {
+    let families = recorder.families();
     let res = GLOBAL.set(recorder);
     if res.is_ok() {
-        ENABLED.store(true, Ordering::Release);
+        ENABLED.store(families.pq, Ordering::Release);
+        CL_ENABLED.store(families.cl, Ordering::Release);
     }
     res
 }
@@ -484,7 +632,11 @@ pub fn emit(event_name: &'static str, at: &Point, mode: Mode, data: Value) -> bo
 
 pub async fn shutdown(timeout: Duration) {
     if let Some(recorder) = GLOBAL.get() {
+        // Close the `cl` summaries still open as interrupted while the
+        // recorder still takes records, so the drain below exports them.
+        cl::interrupt_pending();
         ENABLED.store(false, Ordering::Release);
+        CL_ENABLED.store(false, Ordering::Release);
         let _ = recorder.shutdown(timeout).await;
     }
 }
@@ -494,6 +646,13 @@ pub async fn shutdown(timeout: Duration) {
 /// the global non-blocking [`Recorder`].
 pub struct StartParams<'a> {
     pub role: &'a str,
+    /// The families `--telemetry-events` selected. A validator client only
+    /// ever selects `pq`.
+    pub families: Families,
+    /// Whether an execution client judges this node's envelopes
+    /// (`engine_newPayload`), which is what the `cl` family's `execution`
+    /// stage reports.
+    pub execution_engine: bool,
     pub network: &'a str,
     pub genesis_root: String,
     pub genesis_time: u64,
@@ -514,7 +673,17 @@ pub fn start(params: StartParams<'_>) -> Result<(), String> {
         );
     }
     let data = context_data(&params, &settings.node_id);
-    let config = Config::from_settings(settings, default_service, data)?;
+    let cl_data = params.families.cl.then(|| {
+        cl::configure(params.genesis_time, params.slot_duration);
+        cl::context_data(&params, &settings.node_id)
+    });
+    let mut config = Config::from_settings(settings, default_service.clone(), data)?;
+    if let Some(cl_data) = cl_data {
+        config = config.with_cl_context(format!("{default_service}-cl"), cl_data)?;
+    }
+    if !params.families.pq {
+        config = config.without_pq_context()?;
+    }
     let recorder = Recorder::start(config)?;
     install_global(recorder)
         .map_err(|_| "PQ measurement recorder already initialized in this process".into())

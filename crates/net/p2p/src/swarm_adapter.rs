@@ -59,6 +59,9 @@ pub enum SwarmCommand {
         topic: libp2p::gossipsub::IdentTopic,
         data: Vec<u8>,
         pq_hook: Option<Box<PqPublishHook>>,
+        /// The `cl` family's publication of a block or envelope, finished
+        /// with the result of the `publish` call below.
+        cl: Option<Box<ethlambda_telemetry::pq_events::cl::Publication>>,
     },
     SetTrafficCollector(std::sync::Arc<ethlambda_telemetry::pq_events::traffic::Collector>),
     /// Join a topic after startup: the aggregator subnets, which a validator
@@ -160,14 +163,35 @@ impl SwarmHandle {
         data: Vec<u8>,
         pq_hook: Option<Box<PqPublishHook>>,
     ) {
-        let _ = self
-            .cmd_tx
-            .send(SwarmCommand::Publish {
-                topic,
-                data,
-                pq_hook,
-            })
-            .inspect_err(|_| debug!("Swarm adapter closed, cannot publish"));
+        self.publish_with_hooks(topic, data, pq_hook, None);
+    }
+
+    /// Publish with the measurement hooks that observe the call: the `pq`
+    /// family's and the `cl` family's publication of a block or envelope.
+    pub(crate) fn publish_with_hooks(
+        &self,
+        topic: libp2p::gossipsub::IdentTopic,
+        data: Vec<u8>,
+        pq_hook: Option<Box<PqPublishHook>>,
+        cl: Option<Box<ethlambda_telemetry::pq_events::cl::Publication>>,
+    ) {
+        let sent = self.cmd_tx.send(SwarmCommand::Publish {
+            topic,
+            data,
+            pq_hook,
+            cl,
+        });
+        if let Err(tokio::sync::mpsc::error::SendError(command)) = sent {
+            debug!("Swarm adapter closed, cannot publish");
+            // A definitive local failure: `publish` is never invoked.
+            if let SwarmCommand::Publish { cl: Some(cl), .. } = command {
+                cl.finish(
+                    None,
+                    ethlambda_telemetry::pq_events::cl::PublishResult::FailedLocally("shutdown"),
+                    None,
+                );
+            }
+        }
     }
 
     pub(crate) fn set_traffic_collector(
@@ -594,6 +618,7 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             topic,
             data,
             pq_hook,
+            cl,
         } => {
             let topic_str = topic.hash().into_string();
             let computed_id = pq_hook.is_some().then(|| {
@@ -609,11 +634,18 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                 .is_some()
                 .then(ethlambda_telemetry::pq_events::point)
                 .flatten();
+            let cl_invoked = cl
+                .as_ref()
+                .and_then(|_| ethlambda_telemetry::pq_events::cl::Publication::invoking());
             let res = swarm
                 .behaviour_mut()
                 .gossipsub
                 .publish(topic, data)
                 .inspect_err(|err| debug!(%err, "Swarm adapter: publish failed"));
+            if let Some(cl) = cl {
+                let (result, id) = cl_publish_result(&res);
+                cl.finish(cl_invoked, result, id);
+            }
             let returned = pq_hook
                 .is_some()
                 .then(ethlambda_telemetry::pq_events::point)
@@ -784,6 +816,32 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                 metrics::inc_beacon_gossip_verdict_expired(kind);
             }
         }
+    }
+}
+
+/// A `publish` call's result as the `cl` family's publication result, and
+/// the message ID it returned. Each error variant is gossipsub's own direct
+/// evidence of its cause.
+fn cl_publish_result(
+    res: &Result<libp2p::gossipsub::MessageId, libp2p::gossipsub::PublishError>,
+) -> (
+    ethlambda_telemetry::pq_events::cl::PublishResult,
+    Option<&[u8]>,
+) {
+    use ethlambda_telemetry::pq_events::cl::PublishResult;
+    use libp2p::gossipsub::PublishError;
+    match res {
+        Ok(id) => (PublishResult::Accepted, Some(id.0.as_slice())),
+        Err(PublishError::Duplicate) => (PublishResult::Duplicate, None),
+        Err(PublishError::NoPeersSubscribedToTopic) => (PublishResult::Failed("no_peers"), None),
+        Err(PublishError::AllQueuesFull(_)) => (PublishResult::Failed("queue_full"), None),
+        Err(
+            PublishError::MessageTooLarge
+            | PublishError::SigningError(_)
+            | PublishError::TransformFailed(_),
+        ) => (PublishResult::Failed("encode_error"), None),
+        #[allow(unreachable_patterns)]
+        Err(_) => (PublishResult::Failed("other"), None),
     }
 }
 
@@ -1052,6 +1110,11 @@ mod tests {
         let ctx = ethlambda_telemetry::pq_events::context_data(
             &ethlambda_telemetry::pq_events::StartParams {
                 role: "bn",
+                families: ethlambda_telemetry::pq_events::Families {
+                    pq: true,
+                    cl: false,
+                },
+                execution_engine: false,
                 network: "pq-devnet-2",
                 genesis_root: format!("0x{}", "11".repeat(32)),
                 genesis_time: 1_799_988_000,

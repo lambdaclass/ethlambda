@@ -2142,6 +2142,7 @@ dependencies = [
 name = "ethlambda-network-api"
 version = "1.0.0"
 dependencies = [
+ "ethlambda-telemetry",
  "ethlambda-types",
  "spawned-concurrency",
 ]
