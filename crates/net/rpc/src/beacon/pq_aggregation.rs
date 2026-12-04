@@ -19,6 +19,13 @@
 //! collection after the last seat's. The endpoint then answers with what was
 //! proved, and the aggregate also goes into the pool block production packs
 //! from, since gossip never hands a node its own messages.
+//!
+//! A proof that is not ready by its seat's broadcast time is discarded, and
+//! proving takes time in proportion to the signatures proved. So a committee
+//! that collected more than the time left can hold is proved in part: as many
+//! signatures as [`signatures_that_fit`] at the rate this host's earlier
+//! proofs ran at ([`proving_rate`]). An aggregate of some of a committee's
+//! attesters is a valid one, where a late proof of all of them is nothing.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,11 +51,113 @@ use ethlambda_types::beacon::{
     primitives::Slot,
     signing::compute_epoch_at_slot,
 };
+use ethlambda_types::primitives::HashTreeRoot;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::beacon::validator::head;
 use crate::metrics::{self, PqCommitteeProof};
+
+/// What one signature of a committee proof costs this host's prover, learned
+/// from the committee proofs it makes.
+///
+/// Process-wide, as the prover is. Proving time grows close to linearly with
+/// the signatures proved (about 2 ms each on 14 cores of an Apple M4 Max,
+/// from 128 signatures to 2,048), so one figure tells how many fit a window.
+mod proving_rate {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    /// The rate assumed until a proof was timed: slower than the hosts it was
+    /// measured on, so that a node's first large committee is proved in a
+    /// part that fits and not in a whole that may not.
+    pub(super) const DEFAULT_MICROS_PER_SIGNATURE: u64 = 3_000;
+
+    /// The fewest signatures a proof needs for its time to count: below it,
+    /// what a proof costs whatever its size outweighs the signatures'.
+    pub(super) const MIN_SAMPLE_SIGNATURES: usize = 64;
+
+    /// Zero until a proof was timed.
+    static MICROS_PER_SIGNATURE: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn micros_per_signature() -> u64 {
+        match MICROS_PER_SIGNATURE.load(Ordering::Relaxed) {
+            0 => DEFAULT_MICROS_PER_SIGNATURE,
+            rate => rate,
+        }
+    }
+
+    /// Take a proof of `signatures` that took `proving` into the rate.
+    pub(super) fn observe(signatures: usize, proving: Duration) {
+        let current = MICROS_PER_SIGNATURE.load(Ordering::Relaxed);
+        if let Some(rate) = updated(current, signatures, proving) {
+            MICROS_PER_SIGNATURE.store(rate, Ordering::Relaxed);
+        }
+    }
+
+    /// The rate after a proof of `signatures` that took `proving`, from
+    /// `current` (zero for none yet), or `None` if the proof is too small to
+    /// tell. A slower proof is believed at once and a faster one by half: a
+    /// proof that waited for the prover, which makes one at a time, reads as
+    /// a slow one, and the cost of thinking the host fast is a late proof.
+    pub(super) fn updated(current: u64, signatures: usize, proving: Duration) -> Option<u64> {
+        if signatures < MIN_SAMPLE_SIGNATURES {
+            return None;
+        }
+        let micros = u64::try_from(proving.as_micros()).unwrap_or(u64::MAX);
+        let observed = (micros / signatures as u64).max(1);
+        Some(match current {
+            0 => observed,
+            current if observed >= current => observed,
+            current => current.midpoint(observed),
+        })
+    }
+}
+
+/// The share of the time left before a seat's broadcast that its next proof
+/// is sized for. The rest is for what the rate does not tell: one round took
+/// up to a fifth longer than another of the same size when measured, larger
+/// proofs cost a little more per signature, and the statements are assembled
+/// before the proof starts.
+const PROVING_WINDOW_SHARE: (u32, u32) = (3, 4);
+
+/// How many signatures a proof can hold and still be ready in `remaining`, at
+/// `micros_per_signature`.
+fn signatures_that_fit(remaining: Duration, micros_per_signature: u64) -> usize {
+    let (share, of) = PROVING_WINDOW_SHARE;
+    let usable = remaining * share / of;
+    let fit = usable.as_micros() / u128::from(micros_per_signature.max(1));
+    usize::try_from(fit).unwrap_or(usize::MAX)
+}
+
+/// How much of what a committee collected for one vote a seat proves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Portion {
+    /// Every signature: they fit.
+    All,
+    /// This many of them, which is what fits.
+    Part(usize),
+    /// None: no more fit than an earlier seat of this node proved already.
+    /// The pools keep the aggregate with the most attesters, so another part
+    /// no larger is of no use to anyone.
+    NoMoreThanHeld,
+    /// None: no time is left.
+    NoTime,
+}
+
+/// What to prove of `collected` signatures when `fits` of them fit the time
+/// left and this node holds a proof of `held` of them.
+fn portion_to_prove(collected: usize, fits: usize, held: usize) -> Portion {
+    if fits == 0 {
+        Portion::NoTime
+    } else if fits >= collected {
+        Portion::All
+    } else if fits <= held {
+        Portion::NoMoreThanHeld
+    } else {
+        Portion::Part(fits)
+    }
+}
 
 /// Start proving PQ aggregates at every aggregator's cutoff, if the network
 /// schedules PQ. Stops with `shutdown`.
@@ -244,45 +353,96 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                 groups.push(group);
             }
         }
-        let already_proven = aggregates - groups.len();
+        let mut already_proven = aggregates - groups.len();
         let signatures: usize = groups.iter().map(|group| group.signatures.len()).sum();
         // The larger groups first, in case not every one fits before the
         // deadline.
         groups.sort_by_key(|group| std::cmp::Reverse(group.signatures.len()));
         let (mut proved, mut failed, mut late) = (0usize, 0usize, 0usize);
+        // Signatures collected and left out of a proof that was made, for
+        // the proof to be ready in time.
+        let mut left_out = 0usize;
         let mut prove_ms_total = 0u64;
         let mut group_iter = groups.into_iter();
         while let Some(group) = group_iter.next() {
             let committee = group.committee_index;
             let collected = group.signatures.len();
-            if Instant::now() >= deadline {
-                if budget == 0 {
-                    warn!(%slot, position, "No time left to prove this seat's PQ aggregates");
-                } else {
-                    warn!(%slot, position, "The PQ aggregate deadline passed with committees left to prove");
-                }
-                let missed =
-                    |fate: &mut SeatResult| fate.missed_deadline_unix_ns = Some(deadline_ns);
-                note_group(&mut fates, committee, collected, None, missed);
-                for rem in group_iter {
-                    note_group(
-                        &mut fates,
-                        rem.committee_index,
-                        rem.signatures.len(),
-                        None,
-                        missed,
+            // A proof of everything collected may not be ready in time: only
+            // as many signatures as the time left holds are proved then.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let rate = proving_rate::micros_per_signature();
+            let fits = signatures_that_fit(remaining, rate);
+            // What an earlier seat of this node proved of this vote, which
+            // matters only when not everything fits.
+            let held = if fits < collected {
+                store
+                    .pq_signature_pool()
+                    .proven(slot, HashTreeRoot::hash_tree_root(&group.data), committee)
+                    .map_or(0, |held| held.attesting_indices.len())
+            } else {
+                0
+            };
+            let limit = match portion_to_prove(collected, fits, held) {
+                Portion::All => collected,
+                Portion::Part(limit) => {
+                    info!(
+                        %slot,
+                        committee,
+                        position,
+                        collected,
+                        proving = limit,
+                        remaining_ms = remaining.as_millis() as u64,
+                        micros_per_signature = rate,
+                        "Proving part of a committee's signatures: all of them would not be ready in time"
                     );
+                    limit
                 }
-                break;
-            }
+                Portion::NoMoreThanHeld => {
+                    debug!(
+                        %slot,
+                        committee,
+                        position,
+                        collected,
+                        held,
+                        fits,
+                        "No more of this committee's signatures fit than this node already proved"
+                    );
+                    already_proven += 1;
+                    note_group(&mut fates, committee, collected, None, |fate| {
+                        fate.suppressed = true
+                    });
+                    continue;
+                }
+                Portion::NoTime => {
+                    if budget == 0 {
+                        warn!(%slot, position, "No time left to prove this seat's PQ aggregates");
+                    } else {
+                        warn!(%slot, position, "The PQ aggregate deadline is here with committees left to prove");
+                    }
+                    let missed =
+                        |fate: &mut SeatResult| fate.missed_deadline_unix_ns = Some(deadline_ns);
+                    note_group(&mut fates, committee, collected, None, missed);
+                    for rem in group_iter {
+                        note_group(
+                            &mut fates,
+                            rem.committee_index,
+                            rem.signatures.len(),
+                            None,
+                            missed,
+                        );
+                    }
+                    break;
+                }
+            };
             let duty_ref = duty_by_committee.get(&committee).cloned();
             let committee_started = Instant::now();
-            let result = prove_committee(&store, &state, group, duty_ref);
+            let result = prove_committee(&store, &state, group, limit, duty_ref);
             let took_ms = committee_started.elapsed().as_millis() as u64;
             let on_time = Instant::now() < deadline;
             // Every proof made, late ones too: a late one is what the seat's
             // window could not hold.
             if let Ok((aggregate, proving, _)) = &result {
+                proving_rate::observe(aggregate.attesting_indices.len(), *proving);
                 let proof = PqCommitteeProof {
                     proving: *proving,
                     ready_offset: Duration::from_millis(now_ms().saturating_sub(slot_start)),
@@ -296,11 +456,13 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                     let prove_ms = proving.as_millis() as u64;
                     proved += 1;
                     prove_ms_total += prove_ms;
+                    left_out += collected.saturating_sub(aggregate.attesting_indices.len());
                     info!(
                         %slot,
                         committee,
                         position,
                         attesters = aggregate.attesting_indices.len(),
+                        collected,
                         proof_bytes = aggregate.proof.len(),
                         prove_ms,
                         took_ms,
@@ -395,6 +557,7 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
         for (outcome, count) in outcomes {
             metrics::inc_pq_committee_proofs(position, outcome, count as u64);
         }
+        metrics::inc_pq_committee_signatures_left_out(position, left_out as u64);
         // One line for the seat's whole proving pass: what leanVM was asked
         // for, what it cost, and what the budget left undone.
         info!(
@@ -403,6 +566,7 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
             committees = seated.len(),
             aggregates,
             signatures,
+            left_out,
             proved,
             already_proven,
             failed,
@@ -444,12 +608,16 @@ fn note_group(
 /// positions, signatures in committee order, which is the order
 /// `get_attestation_statements` lists their keys in.
 ///
+/// At most `limit` signatures are proved, the first in committee order: what
+/// the seat's window holds, when the committee collected more.
+///
 /// Also returns how long the proof itself took: the rest of the call is
 /// reading the committee and assembling the statements.
 fn prove_committee(
     store: &Store,
     state: &BeaconState,
     group: CommitteeSignatures,
+    limit: usize,
     duty_ref: Option<(ethlambda_telemetry::pq_events::Reference, u64)>,
 ) -> Result<
     (
@@ -469,6 +637,9 @@ fn prove_committee(
     let mut attesting_indices = Vec::new();
     let mut signatures = Vec::new();
     for (position, &validator) in committee.iter().enumerate() {
+        if signatures.len() >= limit {
+            break;
+        }
         if let Some(signature) = group.signatures.get(&validator) {
             aggregation_bits
                 .set(position, true)
@@ -579,6 +750,121 @@ mod tests {
     /// apart: a test reading them while another's pass ran would count that
     /// one's proofs as its own.
     static PROVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A proof is sized for three quarters of the time left: at 2 ms a
+    /// signature, a seat's whole 2.4 s window holds 900 of the 2,048 a single
+    /// committee per slot collects on a 65,536-validator network, and all of
+    /// the 128 that sixteen committees collect.
+    #[test]
+    fn a_proof_is_sized_for_the_time_left() {
+        let window = Duration::from_millis(2_400);
+        assert_eq!(signatures_that_fit(window, 2_000), 900);
+        assert_eq!(signatures_that_fit(window / 2, 2_000), 450);
+        assert_eq!(signatures_that_fit(Duration::ZERO, 2_000), 0);
+        // A rate of zero is not divided by.
+        assert_eq!(signatures_that_fit(window, 0), 1_800_000);
+
+        assert_eq!(portion_to_prove(128, 900, 0), Portion::All);
+        assert_eq!(portion_to_prove(900, 900, 0), Portion::All);
+        assert_eq!(portion_to_prove(2_048, 900, 0), Portion::Part(900));
+        // A later seat of this node, with less or as much time: another part
+        // no larger than the one held is not proved.
+        assert_eq!(portion_to_prove(2_048, 900, 900), Portion::NoMoreThanHeld);
+        assert_eq!(portion_to_prove(2_048, 700, 900), Portion::NoMoreThanHeld);
+        // With more time it proves a larger part, which replaces the held one.
+        assert_eq!(portion_to_prove(2_048, 1_000, 900), Portion::Part(1_000));
+        assert_eq!(portion_to_prove(2_048, 0, 0), Portion::NoTime);
+        assert_eq!(portion_to_prove(2_048, 0, 900), Portion::NoTime);
+    }
+
+    /// The rate is what the host's proofs ran at: a slower proof is believed
+    /// at once, a faster one by half, and one too small to tell not at all.
+    #[test]
+    fn the_proving_rate_follows_the_proofs_made() {
+        use proving_rate::{DEFAULT_MICROS_PER_SIGNATURE, MIN_SAMPLE_SIGNATURES, updated};
+
+        // The first timed proof replaces the assumption, either way.
+        assert_eq!(updated(0, 1_000, Duration::from_secs(2)), Some(2_000));
+        assert_eq!(updated(0, 1_000, Duration::from_secs(5)), Some(5_000));
+        // Slower than thought: believed at once.
+        assert_eq!(updated(2_000, 1_000, Duration::from_secs(3)), Some(3_000));
+        // Faster than thought: half way.
+        assert_eq!(updated(3_000, 1_000, Duration::from_secs(2)), Some(2_500));
+        // A handful of signatures cost what any proof costs.
+        let few = MIN_SAMPLE_SIGNATURES - 1;
+        assert_eq!(updated(2_000, few, Duration::from_millis(60)), None);
+        assert!(updated(2_000, MIN_SAMPLE_SIGNATURES, Duration::from_millis(60)).is_some());
+        // An instant proof (the reference backend's) still leaves a rate.
+        assert_eq!(updated(0, 1_000, Duration::ZERO), Some(1));
+
+        // The assumption is on the slow side of what was measured (about
+        // 2 ms a signature), and leaves a first proof a part worth making.
+        let first = signatures_that_fit(Duration::from_millis(2_400), DEFAULT_MICROS_PER_SIGNATURE);
+        assert_eq!(first, 600);
+    }
+
+    /// A committee proved in part is the first of its attesters in committee
+    /// order, as many as asked: a valid aggregate of those, with their bits
+    /// alone set.
+    #[tokio::test]
+    async fn a_committee_is_proved_in_part_when_asked() {
+        let _proving = PROVING.lock().await;
+        let mut state = with_validators_at(ForkName::Pq, 256);
+        let window = initialize_aggregation_committee_window(&state).unwrap();
+        let BeaconState::Pq(inner) = &mut state else {
+            unreachable!("built at PQ")
+        };
+        inner.aggregation_committee_window = window;
+        let slot = state.slot();
+        let epoch = compute_epoch_at_slot(slot);
+        let (store, _root) = beacon_store_at(state.clone());
+        let committee = 0;
+        let members = store
+            .committee_cache()
+            .committees(&state, epoch)
+            .committee(slot, committee)
+            .unwrap()
+            .to_vec();
+        assert!(members.len() >= 4, "a committee to prove a part of");
+        let data = AttestationData {
+            slot,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(1),
+            source: state.current_justified_checkpoint(),
+            target: Checkpoint {
+                epoch,
+                root: Root::repeat_byte(2),
+            },
+        };
+        let group = CommitteeSignatures {
+            data,
+            committee_index: committee,
+            signatures: members
+                .iter()
+                .map(|&member| (member, Default::default()))
+                .collect(),
+        };
+
+        let part = 3;
+        let (proved, _, _) = prove_committee(&store, &state, group.clone(), part, None).unwrap();
+        let mut expected = members[..part].to_vec();
+        expected.sort_unstable();
+        assert_eq!(proved.attesting_indices, expected);
+        let bits = &proved.attestation.aggregation_bits;
+        assert_eq!(bits.len(), members.len());
+        for position in 0..members.len() {
+            assert_eq!(
+                bits.get(position).unwrap(),
+                position < part,
+                "bit {position}"
+            );
+        }
+        // Asked for all of them, or more, it proves every one.
+        let (all, _, _) = prove_committee(&store, &state, group, usize::MAX, None).unwrap();
+        assert_eq!(all.attesting_indices.len(), members.len());
+        // The reference proof is the signatures themselves: fewer of them.
+        assert!(proved.proof.len() < all.proof.len());
+    }
 
     /// A seat's proving pass leaves its work on `/metrics`: the proof's
     /// proving time, readiness, signatures and size under the seat's
@@ -747,7 +1033,7 @@ mod tests {
             .into_iter()
             .next()
             .unwrap();
-        let (proved_0, _, _) = prove_committee(&store, &state, group_0, None).unwrap();
+        let (proved_0, _, _) = prove_committee(&store, &state, group_0, usize::MAX, None).unwrap();
         store.pq_signature_pool().insert_proven(proved_0);
 
         let count = |outcome: &str| {

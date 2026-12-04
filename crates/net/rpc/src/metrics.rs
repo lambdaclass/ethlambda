@@ -143,6 +143,23 @@ pub(crate) fn inc_pq_committee_proofs(position: u64, outcome: &str, count: u64) 
         .inc_by(count);
 }
 
+/// Count the signatures a seat's committees collected and its proofs left
+/// out, for the proofs to be ready by the seat's broadcast time.
+pub(crate) fn inc_pq_committee_signatures_left_out(position: u64, count: u64) {
+    static LEAN_BEACON_PQ_COMMITTEE_SIGNATURES_LEFT_OUT_TOTAL: LazyLock<IntCounterVec> =
+        LazyLock::new(|| {
+            register_int_counter_vec!(
+                "lean_beacon_pq_committee_signatures_left_out_total",
+                "Signatures a committee collected that its PQ aggregate proof left out, so that the proof was ready by its seat's broadcast time, by seat",
+                &["position"]
+            )
+            .unwrap()
+        });
+    LEAN_BEACON_PQ_COMMITTEE_SIGNATURES_LEFT_OUT_TOTAL
+        .with_label_values(&[&position.to_string()])
+        .inc_by(count);
+}
+
 pub fn start_prometheus_metrics_api() -> Router {
     Router::new()
         .route("/metrics", get(get_metrics))
