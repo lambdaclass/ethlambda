@@ -2,7 +2,7 @@
 //! proposal-pool insertion, and publication (`eth.telemetry/0.5`).
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
     sync::{
         Arc, Mutex, OnceLock,
@@ -130,7 +130,9 @@ struct Attempt {
 #[derive(Clone)]
 struct Receipt {
     topic: String,
-    first: Reference,
+    /// The first observation's attempt, `None` for a message whose first
+    /// receipt was evicted: its receipt is not regenerated.
+    first: Option<Reference>,
     current: Attempt,
     metadata: Option<Arc<AggregateMetadata>>,
     ssz_bytes: Option<usize>,
@@ -141,6 +143,28 @@ struct Receipt {
 struct State {
     messages: HashMap<String, Receipt>,
     order: VecDeque<String>,
+    /// Messages whose tracking was evicted, by gossip ID, so a later delivery
+    /// of one starts no second first receipt. Bounded like `messages`.
+    evicted: HashSet<String>,
+    evicted_order: VecDeque<String>,
+}
+
+impl State {
+    /// Remember that `gossip_id`'s receipt was evicted. Returns whether an
+    /// older such memory had to go to make room.
+    fn remember_evicted(&mut self, gossip_id: String) -> bool {
+        let mut forgot = false;
+        if self.evicted.len() >= CAPACITY
+            && let Some(oldest) = self.evicted_order.pop_front()
+        {
+            self.evicted.remove(&oldest);
+            forgot = true;
+        }
+        if self.evicted.insert(gossip_id.clone()) {
+            self.evicted_order.push_back(gossip_id);
+        }
+        forgot
+    }
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -215,34 +239,40 @@ pub fn received_at(
             }
             return None;
         }
-        let evicted = if state.messages.len() >= CAPACITY {
-            state
-                .order
-                .pop_front()
-                .and_then(|old| state.messages.remove(&old))
-        } else {
-            None
-        };
+        let mut evictions = 0;
+        if state.messages.len() >= CAPACITY
+            && let Some(old) = state.order.pop_front()
+            && state.messages.remove(&old).is_some()
+        {
+            evictions += 1;
+            if state.remember_evicted(old) {
+                evictions += 1;
+            }
+        }
+        // A message seen before its tracking was evicted keeps its one first
+        // receipt: this delivery is a new attempt without one.
+        let first_seen = !state.evicted.contains(gossip_id);
         let attempt = recorder.reference();
         state.order.push_back(gossip_id.to_owned());
         state.messages.insert(
             gossip_id.to_owned(),
             Receipt {
                 topic: topic.to_owned(),
-                first: attempt.clone(),
+                first: first_seen.then(|| attempt.clone()),
                 current: fresh_attempt(attempt.clone()),
                 metadata: None,
                 ssz_bytes,
                 compressed_bytes,
             },
         );
-        Some((attempt, evicted.is_some()))
+        Some((attempt, evictions, first_seen))
     })
     .flatten();
 
-    if let Some((attempt, evicted)) = captured {
-        if evicted {
-            recorder.record_summary_eviction("pq.aggregate_received");
+    if let Some((attempt, evictions, first_seen)) = captured {
+        recorder.record_summary_evictions("pq.aggregate_received", evictions);
+        if !first_seen {
+            return;
         }
         recorder.emit(
             "pq.aggregate_received",
@@ -553,7 +583,10 @@ fn complete_if(
     let mut data = json!({
         "message": { "topic": receipt.topic, "gossip_id": gossip_id },
         "attempt": attempt.reference,
-        "receipt_attempt": receipt.first,
+        "receipt_attempt": receipt
+            .first
+            .as_ref()
+            .map_or_else(|| json!({ "missing": "not_exposed" }), |first| json!(first)),
         "submitted": submitted,
         "admission": admission,
         "started": if rejected_admission { json!({ "missing": "not_reached" }) } else { point_or_missing(&attempt.started, missing) },
