@@ -611,13 +611,28 @@ fn post_pq_aggregate_and_proofs(
         let checked = pq_gossip::aggregate_cheap_checks(&seen, store, &signed, now_ms)
             .and_then(|()| pq_gossip::aggregate_stateful_checks(store, &signed))
             .map_err(|outcome| format!("{outcome:?}"));
-        let published = checked.and_then(|attesting_indices| {
-            p2p.publish_pq_gossip(ethlambda_network_api::PqGossipObject::Aggregate {
-                aggregate: Box::new(signed),
-                attesting_indices,
-            })
-            .map_err(|_| "the network actor is not running".to_string())
-        });
+        // A refused aggregate settles this node's duty for it: the validator
+        // client does not hand the same one back.
+        let proof = ethlambda_telemetry::pq_events::duty::proof_key(&signed.message.proof);
+        let published = match checked {
+            Err(message) => {
+                if let Some(proof) = proof {
+                    ethlambda_telemetry::pq_events::duty::broadcast_refused(proof, "invalid");
+                }
+                Err(message)
+            }
+            Ok(attesting_indices) => p2p
+                .publish_pq_gossip(ethlambda_network_api::PqGossipObject::Aggregate {
+                    aggregate: Box::new(signed),
+                    attesting_indices,
+                })
+                .map_err(|_| {
+                    if let Some(proof) = proof {
+                        ethlambda_telemetry::pq_events::duty::broadcast_refused(proof, "shutdown");
+                    }
+                    "the network actor is not running".to_string()
+                }),
+        };
         match published {
             Ok(()) => debug!(%slot, aggregator, "Accepted a PQ aggregate for gossip"),
             Err(message) => {
@@ -751,6 +766,10 @@ async fn get_pq_aggregate(store: &Store, query: &AggregateQuery, headers: &Heade
         &aggregate.attesting_indices,
     );
     if covered {
+        // The seat's duty for this aggregate ends here, suppressed: the
+        // validator client publishes nothing on this answer. A repeated
+        // request records nothing more.
+        ethlambda_telemetry::pq_events::duty::broadcast_suppressed(&aggregate.proof);
         return ApiError::NotFound(PQ_AGGREGATE_ALREADY_COVERED).into_response();
     }
     let answer = pq::ProvenAggregate {

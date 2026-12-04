@@ -2,7 +2,7 @@
 //! proposal-pool insertion, and publication (`eth.telemetry/0.5`).
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fmt::Write as _,
     sync::{
         Arc, Mutex, OnceLock,
@@ -130,8 +130,8 @@ struct Attempt {
 #[derive(Clone)]
 struct Receipt {
     topic: String,
-    /// The first observation's attempt, `None` for a message whose first
-    /// receipt was evicted: its receipt is not regenerated.
+    /// The first observation's attempt, `None` for a message delivered while
+    /// first-receipt evidence was lost: its receipt is not regenerated.
     first: Option<Reference>,
     current: Attempt,
     metadata: Option<Arc<AggregateMetadata>>,
@@ -142,33 +142,63 @@ struct Receipt {
 #[derive(Default)]
 struct State {
     messages: HashMap<String, Receipt>,
-    order: VecDeque<String>,
-    /// Messages whose tracking was evicted, by gossip ID, so a later delivery
-    /// of one starts no second first receipt. Bounded like `messages`.
-    evicted: HashSet<String>,
-    evicted_order: VecDeque<String>,
+    /// Message IDs with their receipt's monotonic time, oldest first.
+    order: VecDeque<(u64, String)>,
 }
 
 impl State {
-    /// Remember that `gossip_id`'s receipt was evicted. Returns whether an
-    /// older such memory had to go to make room.
-    fn remember_evicted(&mut self, gossip_id: String) -> bool {
-        let mut forgot = false;
-        if self.evicted.len() >= CAPACITY
-            && let Some(oldest) = self.evicted_order.pop_front()
-        {
-            self.evicted.remove(&oldest);
-            forgot = true;
+    /// Retire the messages received a whole window before `now_mono`: their
+    /// first receipt's evidence has served its window, which is no loss.
+    /// Returns how many retired with an attempt still open.
+    fn retire(&mut self, now_mono: u64, window: u64) -> u64 {
+        let mut open = 0;
+        while let Some((at, _)) = self.order.front() {
+            if now_mono.saturating_sub(*at) < window {
+                break;
+            }
+            let (_, id) = self.order.pop_front().expect("front was Some");
+            if self
+                .messages
+                .remove(&id)
+                .is_some_and(|receipt| !receipt.current.closed)
+            {
+                open += 1;
+            }
         }
-        if self.evicted.insert(gossip_id.clone()) {
-            self.evicted_order.push_back(gossip_id);
-        }
-        forgot
+        open
+    }
+
+    /// Make room for one more message by evicting the oldest, whose window
+    /// has not ended: a later delivery of it would look new, so every unknown
+    /// message is denied a first receipt until that window ends. Returns
+    /// whether the evicted message's attempt was still open.
+    fn evict_oldest(&mut self, window: u64) -> Option<bool> {
+        let (at, id) = self.order.pop_front()?;
+        LOSS_UNTIL.fetch_max(at.saturating_add(window), Ordering::Relaxed);
+        self.messages
+            .remove(&id)
+            .map(|receipt| !receipt.current.closed)
     }
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static LOSS_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// The receipt-loss horizon, in the recorder's monotonic time: until then, a
+/// message this state does not know may be one whose first receipt was lost
+/// (evicted early, or not recorded under contention), so none is emitted for
+/// it. Outside the lock, so a receipt the lock refused can still raise it.
+static LOSS_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// How long a message's first-receipt evidence is kept: the `cl` family's
+/// first-observation window, [`super::cl::DEDUP_SLOTS`] slots. Unbounded
+/// before the chain clock is set.
+fn window_ns() -> u64 {
+    super::cl::window_ns(super::cl::DEDUP_SLOTS).unwrap_or(u64::MAX)
+}
+
+fn mono(point: &Point) -> u64 {
+    point.mono_ns.parse().unwrap_or_default()
+}
 
 fn with_state_result<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     let recorder = global()?;
@@ -209,7 +239,9 @@ fn fresh_attempt(reference: Reference) -> Attempt {
     }
 }
 
-/// Record first application receipt of an aggregate message (`pq.aggregate_received`).
+/// Record first application receipt of an aggregate message
+/// (`pq.aggregate_received`). The only hook that opens a message's
+/// tracking: [`sizes`] fills in what is learned after it.
 pub fn received(
     topic: &str,
     gossip_id: &str,
@@ -218,17 +250,8 @@ pub fn received(
 ) {
     let Some(recorder) = global() else { return };
     let received_pt = recorder.point();
-    received_at(topic, gossip_id, ssz_bytes, compressed_bytes, received_pt);
-}
-
-pub fn received_at(
-    topic: &str,
-    gossip_id: &str,
-    ssz_bytes: Option<usize>,
-    compressed_bytes: Option<usize>,
-    received_pt: Point,
-) {
-    let Some(recorder) = global() else { return };
+    let now_mono = mono(&received_pt);
+    let window = window_ns();
     let captured = with_state_result(|state| {
         if let Some(existing) = state.messages.get_mut(gossip_id) {
             if existing.ssz_bytes.is_none() {
@@ -239,21 +262,19 @@ pub fn received_at(
             }
             return None;
         }
-        let mut evictions = 0;
+        let mut open_lost = state.retire(now_mono, window);
+        let mut evicted = 0;
         if state.messages.len() >= CAPACITY
-            && let Some(old) = state.order.pop_front()
-            && state.messages.remove(&old).is_some()
+            && let Some(open) = state.evict_oldest(window)
         {
-            evictions += 1;
-            if state.remember_evicted(old) {
-                evictions += 1;
-            }
+            evicted += 1;
+            open_lost += u64::from(open);
         }
-        // A message seen before its tracking was evicted keeps its one first
-        // receipt: this delivery is a new attempt without one.
-        let first_seen = !state.evicted.contains(gossip_id);
+        // While first-receipt evidence is missing, this may be a message
+        // already received: a new attempt, without a receipt.
+        let first_seen = now_mono >= LOSS_UNTIL.load(Ordering::Relaxed);
         let attempt = recorder.reference();
-        state.order.push_back(gossip_id.to_owned());
+        state.order.push_back((now_mono, gossip_id.to_owned()));
         state.messages.insert(
             gossip_id.to_owned(),
             Receipt {
@@ -265,12 +286,16 @@ pub fn received_at(
                 compressed_bytes,
             },
         );
-        Some((attempt, evictions, first_seen))
-    })
-    .flatten();
-
-    if let Some((attempt, evictions, first_seen)) = captured {
-        recorder.record_summary_evictions("pq.aggregate_received", evictions);
+        Some((attempt, evicted, open_lost, first_seen))
+    });
+    let Some(captured) = captured else {
+        // Not recorded: no later copy within the window may stand in for it.
+        LOSS_UNTIL.fetch_max(now_mono.saturating_add(window), Ordering::Relaxed);
+        return;
+    };
+    if let Some((attempt, evicted, open_lost, first_seen)) = captured {
+        recorder.record_summary_evictions("pq.aggregate_received", evicted);
+        recorder.record_summary_evictions("pq.aggregate_processed", open_lost);
         if !first_seen {
             return;
         }
@@ -285,6 +310,25 @@ pub fn received_at(
             }),
         );
     }
+}
+
+/// Fill in the sizes of a message [`received`] recorded, once they are known
+/// (the SSZ size after decompression). Opens nothing: a message whose
+/// receipt was not recorded gets no receipt here, after decompression.
+pub fn sizes(gossip_id: &str, ssz_bytes: Option<usize>, compressed_bytes: Option<usize>) {
+    if global().is_none() {
+        return;
+    }
+    with_state(|state| {
+        if let Some(existing) = state.messages.get_mut(gossip_id) {
+            if existing.ssz_bytes.is_none() {
+                existing.ssz_bytes = ssz_bytes;
+            }
+            if existing.compressed_bytes.is_none() {
+                existing.compressed_bytes = compressed_bytes;
+            }
+        }
+    });
 }
 
 /// Attach decoded vote/bitlist/size metadata after receipt without delaying the

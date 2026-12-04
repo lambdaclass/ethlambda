@@ -705,10 +705,12 @@ pub fn start(params: StartParams<'_>) -> Result<(), String> {
         );
     }
     let data = context_data(&params, &settings.node_id);
-    let cl_data = params.families.cl.then(|| {
-        cl::configure(params.genesis_time, params.slot_duration);
-        cl::context_data(&params, &settings.node_id)
-    });
+    // The chain timeline both families' observation windows read.
+    cl::configure(params.genesis_time, params.slot_duration);
+    let cl_data = params
+        .families
+        .cl
+        .then(|| cl::context_data(&params, &settings.node_id));
     let mut config = Config::from_settings(settings, default_service.clone(), data)?;
     if let Some(cl_data) = cl_data {
         config = config.with_cl_context(format!("{default_service}-cl"), cl_data)?;

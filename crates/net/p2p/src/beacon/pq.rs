@@ -307,12 +307,15 @@ fn pool_aggregate(
     store
         .pq_signature_pool()
         .note_broadcast(&aggregate.data, committee_index, attesting_indices);
-    Some(store.pq_aggregate_pool().insert_outcome(PooledPqAggregate {
+    let pooled = PooledPqAggregate {
         attestation: aggregate.clone(),
         committee_index,
         attesting_indices: attesting_indices.to_vec(),
         proof: signed.message.proof.clone(),
-    }))
+    };
+    // Only the `pq` family reads why an aggregate was not kept.
+    let classify = ethlambda_telemetry::pq_events::is_enabled();
+    Some(store.pq_aggregate_pool().insert_outcome(pooled, classify))
 }
 
 fn map_pq_outcome(outcome: Outcome) -> (&'static str, &'static str) {
@@ -398,9 +401,10 @@ pub(crate) fn triage(
         && ethlambda_telemetry::pq_events::is_enabled())
     .then(|| message_id.map(|id| format!("0x{}", hex::encode(&id.0))))
     .flatten();
+    // The receipt was recorded before decompression by the gossip handler;
+    // only the decompressed size is new here.
     if let Some(ref gid) = pq_agg_id {
-        ethlambda_telemetry::pq_events::gossip::received(
-            topic,
+        ethlambda_telemetry::pq_events::gossip::sizes(
             gid,
             Some(payload.len()),
             Some(compressed_len),
@@ -565,6 +569,13 @@ pub(crate) fn publish_pq_gossip(
             slot,
             "No held fork digest covers this PQ message's slot; not publishing"
         );
+        if let PqGossipObject::Aggregate { aggregate, .. } = &object {
+            ethlambda_telemetry::pq_events::duty::publication_failed_locally(
+                slot,
+                Some(aggregate.message.aggregator_index),
+                "other",
+            );
+        }
         return;
     };
     let (topic, bytes, is_aggregate) = match &object {
@@ -625,14 +636,14 @@ pub(crate) fn publish_pq_gossip(
             Some(agg.message.aggregator_index),
             &agg.message.proof,
         );
-        let topic_hash = IdentTopic::new(topic.clone()).hash();
-        let message_id = crate::published_message_id(&topic_hash, &bytes);
         Some(Box::new(crate::swarm_adapter::PqPublishHook::Aggregate {
             slot,
             aggregator_index: agg.message.aggregator_index,
             metadata,
             extra,
-            message_id: format!("0x{}", hex::encode(&message_id.0)),
+            // Moved, not copied: the message ID is computed from it only
+            // when `publish` does not return one.
+            uncompressed: bytes,
         }))
     } else {
         None

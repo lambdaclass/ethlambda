@@ -371,6 +371,62 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     duty::missed_deadline(&no_inputs_key, 1_799_988_139_800_000_000);
     duty::missed_deadline(&c_key, 1_799_988_127_200_000_000);
 
+    // A committee whose attesters split over two votes proves an aggregate
+    // for each: its one duty stays open until both settle, a publication
+    // closing it at once, and a failure outranking a suppression.
+    let split = |committee_index: u64, validator: u64| {
+        let key = duty::committee_key(13, committee_index, 0);
+        duty::schedule(
+            key.clone(),
+            json!({
+                "kind": "committee",
+                "slot": 13,
+                "collection_unix_ns": "1799988149400000000",
+                "scheduled_publish_unix_ns": "1799988151800000000",
+                "aggregator_position": 0,
+                "committee_index": committee_index,
+                "committee_members": 8,
+                "committees_per_slot": 16,
+            }),
+            Some(validator),
+        )
+        .expect("committee duty scheduled");
+        key
+    };
+    let (proof_a1, proof_a2) = (vec![0xa1u8; 300], vec![0xa2u8; 300]);
+    let a_key = split(0, 50);
+    duty::await_broadcast(&a_key, &proof_a1);
+    duty::await_broadcast(&a_key, &proof_a2);
+    duty::broadcast_suppressed(&proof_a1);
+    let split_pub = gossip::published(
+        topic,
+        Some("0xdddddddddddddddddddddddddddddddddddddddd"),
+        &req_pt,
+        &ret_pt,
+        "accepted",
+        "none",
+        gossip::AggregateMetadata::unavailable(Some(1), Some(1)),
+        json!({}),
+    )
+    .expect("publication reference");
+    duty::published(
+        13,
+        Some(50),
+        &split_pub,
+        &req_pt,
+        &ret_pt,
+        duty::Published::Accepted,
+    );
+    duty::broadcast_suppressed(&proof_a2);
+    let (proof_b1, proof_b2) = (vec![0xb1u8; 300], vec![0xb2u8; 300]);
+    let b_key = split(1, 51);
+    duty::await_broadcast(&b_key, &proof_b1);
+    duty::await_broadcast(&b_key, &proof_b2);
+    duty::broadcast_suppressed(&proof_b1);
+    // Asked again: nothing more is recorded.
+    duty::broadcast_suppressed(&proof_b1);
+    duty::broadcast_refused(duty::proof_key(&proof_b2).unwrap(), "invalid");
+
     // 6. Wait slightly past 1s so at least one 1s `pq.aggregate_traffic` window closes.
     tokio::time::sleep(Duration::from_millis(1_050)).await;
     traffic_collector.shutdown();
@@ -403,7 +459,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     // Wire 0.5's duty fields: every schedule names its nominal publication
     // target, and a cutoff is on abandoned duties and no others.
     let scheduled: Vec<_> = named(&recs, "pq.duty_scheduled");
-    assert_eq!(scheduled.len(), 4);
+    assert_eq!(scheduled.len(), 6);
     for data in &scheduled {
         assert!(data["scheduled_publish_unix_ns"].is_string());
         for removed in ["broadcast_unix_ns", "proposal_unix_ns"] {
@@ -417,8 +473,16 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         .collect();
     assert_eq!(
         outcomes,
-        ["published", "published", "missed_deadline", "no_inputs"]
+        [
+            "published",
+            "published",
+            "missed_deadline",
+            "no_inputs",
+            "published",
+            "failed"
+        ]
     );
+    assert_eq!(completed[5]["reason"], "invalid");
     for data in &completed {
         assert!(
             data.get("late").is_none(),

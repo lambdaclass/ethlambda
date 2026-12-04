@@ -65,21 +65,31 @@ impl Completion {
         }
         self.operation.take()
     }
-}
 
-impl Drop for Completion {
-    fn drop(&mut self) {
+    /// The result will never be installed, for a known reason: its consumer
+    /// gave it up (`cancelled`).
+    pub fn discard(mut self, outcome: &'static str, reason: &'static str) {
+        self.close_unready(outcome, reason);
+    }
+
+    fn close_unready(&mut self, outcome: &'static str, reason: &'static str) {
         let Some(recorder) = global() else { return };
         if let Some(mut record) = self.record.take() {
             let point = recorder.point();
             record["terminal"] = json!(point);
-            record["outcome"] = json!("discarded_late");
-            record["reason"] = json!("deadline");
+            record["outcome"] = json!(outcome);
+            record["reason"] = json!(reason);
             if record["workload"]["kind"] == "merge" {
                 record["plan_ready"] = json!({ "missing": "not_reached" });
             }
             recorder.emit("pq.operation_completed", &point, self.mode, record);
         }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        self.close_unready("discarded_late", "deadline");
     }
 }
 
