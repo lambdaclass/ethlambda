@@ -2366,13 +2366,19 @@ impl Handler<PublishPqGossip> for P2PServer {
 
 impl Handler<PublishBeaconBlock> for P2PServer {
     async fn handle(&mut self, msg: PublishBeaconBlock, _ctx: &Context<Self>) {
-        publish_beacon_block(self, msg.block, msg.sidecars).await;
+        publish_beacon_block(self, msg.block, msg.sidecars, msg.publication).await;
     }
 }
 
 impl Handler<PublishExecutionPayloadEnvelope> for P2PServer {
     async fn handle(&mut self, msg: PublishExecutionPayloadEnvelope, _ctx: &Context<Self>) {
-        gossipsub::publish_execution_payload_envelope(self, *msg.envelope, msg.sidecars).await;
+        gossipsub::publish_execution_payload_envelope(
+            self,
+            *msg.envelope,
+            msg.sidecars,
+            msg.publication,
+        )
+        .await;
     }
 }
 

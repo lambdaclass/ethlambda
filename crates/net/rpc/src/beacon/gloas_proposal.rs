@@ -1234,8 +1234,13 @@ async fn post_envelope_emitting(
         block_hash: signed.message.payload.block_hash,
         block_root,
     };
+    let publication = envelope_publication(
+        &signed.message.payload,
+        block_root,
+        signed.message.builder_index,
+    );
     if p2p
-        .publish_execution_payload_envelope(Box::new(signed.into()), sidecars)
+        .publish_execution_payload_envelope(Box::new(signed.into()), sidecars, publication)
         .is_err()
     {
         return ApiError::Internal("the network actor is not running").into_response();
@@ -1251,6 +1256,29 @@ async fn post_envelope_emitting(
 /// them are checked against the bid and gossiped with the envelope, as
 /// gloas's `Eth-Blob-Data-Included: false` path does: without verifying their
 /// cell proofs again, which this node's execution client computed.
+/// The `cl` measurement family's record of an envelope's publication, opened
+/// at its handoff to the p2p actor, before that actor's mailbox, from the
+/// envelope's own fields; `None` when the family is off.
+fn envelope_publication(
+    payload: &ethlambda_types::beacon::containers::gloas::ExecutionPayload,
+    beacon_block_root: ethlambda_types::beacon::primitives::Root,
+    builder_index: u64,
+) -> Option<Box<ethlambda_telemetry::pq_events::cl::Publication>> {
+    use ethlambda_telemetry::pq_events::cl;
+    if !cl::is_enabled() {
+        return None;
+    }
+    let object = cl::Object::Envelope {
+        slot: payload.slot_number,
+        beacon_block_root: beacon_block_root.0,
+        builder_index,
+        execution_block_hash: payload.block_hash.0,
+        // Nothing on the publish path computes the signed envelope's root.
+        signed_envelope_root: None,
+    };
+    cl::Publication::new(object, cl::Role::ApiSubmission).map(Box::new)
+}
+
 async fn post_pq_envelope(
     store: &Store,
     p2p: &RpcToP2PRef,
@@ -1350,8 +1378,13 @@ async fn post_pq_envelope(
         block_hash: signed.message.payload.block_hash,
         block_root,
     };
+    let publication = envelope_publication(
+        &signed.message.payload,
+        block_root,
+        signed.message.builder_index,
+    );
     if p2p
-        .publish_execution_payload_envelope(Box::new(signed.into()), sidecars)
+        .publish_execution_payload_envelope(Box::new(signed.into()), sidecars, publication)
         .is_err()
     {
         return ApiError::Internal("the network actor is not running").into_response();

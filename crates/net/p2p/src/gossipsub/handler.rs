@@ -78,11 +78,12 @@ pub async fn handle_gossip_message(
     // A beacon topic needs a verdict: gossipsub holds the message until
     // `verdict::report` answers for it. `None` for a lean topic, which the
     // lean wire forwards without asking.
-    let beacon_id = beacon_topics::metric_kind(kind).map(|metric_kind| GossipId {
+    let mut beacon_id = beacon_topics::metric_kind(kind).map(|metric_kind| GossipId {
         message_id,
         propagation_source,
         received_at: wire_at,
         kind: metric_kind,
+        cl_tracked: false,
     });
     trace!(
         kind,
@@ -90,18 +91,18 @@ pub async fn handle_gossip_message(
         "P2P message received"
     );
     // The `cl` family's receipt of a block or envelope: here, before
-    // decompression, decode or any check, and its decode (decompression, then
-    // SSZ) starting right after it.
-    let cl_tracked = beacon_id.as_ref().is_some_and(|id| {
-        let Some(object_kind) =
+    // decompression, decode or any check.
+    if let Some(id) = beacon_id.as_mut()
+        && let Some(object_kind) =
             crate::beacon::cl_telemetry::tracked_kind(server, message.topic.as_str(), kind)
-        else {
-            return false;
-        };
+    {
         cl::received(object_kind, message.topic.as_str(), &id.message_id.0);
-        cl::decode_started(&id.message_id.0);
-        true
-    });
+        id.cl_tracked = true;
+    }
+    let cl_id = beacon_id
+        .as_ref()
+        .filter(|id| id.cl_tracked)
+        .map(|id| id.message_id.0.clone());
 
     let compressed_len = message.data.len();
     // The `pq` family's receipt of a PQ aggregate, at the same point: before
@@ -123,9 +124,13 @@ pub async fn handle_gossip_message(
             Some(compressed_len),
         );
     }
+    // Its decode (decompression, then SSZ) starts here.
+    if let Some(cl_id) = &cl_id {
+        cl::decode_started(cl_id);
+    }
     let Some(payload) = decompress(&message.data, kind) else {
-        if cl_tracked && let Some(ref id) = beacon_id {
-            cl::decoded(&id.message_id.0, None);
+        if let Some(cl_id) = &cl_id {
+            cl::decoded(cl_id, None, None);
         }
         if let Some(ref gid) = pq_aggregate_id {
             ethlambda_telemetry::pq_events::gossip::decode_failed(gid);
@@ -305,14 +310,16 @@ fn handle_beacon_gossip(
                 payload,
                 compressed_len,
                 Some(&id.message_id),
+                id.cl_tracked,
                 id.received_at,
             )
         })
         .flatten();
+    let cl_id = id.cl_tracked.then_some(id.message_id.0.as_slice());
     let dispatch = if let Some(dispatch) = pq_dispatch {
         dispatch
     } else if kind == beacon_topics::BEACON_BLOCK {
-        triage_block(server, wire, payload, &id.message_id.0)
+        triage_block(server, wire, payload, cl_id)
     } else if let Some(subnet_id) = beacon_topics::data_column_subnet(kind) {
         triage_data_column(server, topic_fork, payload, subnet_id)
     } else if kind == beacon_topics::BEACON_AGGREGATE_AND_PROOF {
@@ -320,7 +327,7 @@ fn handle_beacon_gossip(
     } else if let Some(subnet_id) = beacon_topics::attestation_subnet(kind) {
         triage_attestation(server, topic_fork, payload, subnet_id)
     } else if kind == beacon_topics::EXECUTION_PAYLOAD {
-        triage_envelope(server, payload, &id.message_id.0)
+        triage_envelope(server, payload, cl_id)
     } else if kind == beacon_topics::PAYLOAD_ATTESTATION_MESSAGE {
         triage_payload_attestation(server, payload)
     } else if kind == beacon_topics::EXECUTION_PAYLOAD_BID {
@@ -356,24 +363,33 @@ fn handle_beacon_gossip(
 
 /// Decode a beacon block and run its cheap gossip checks: a verdict already,
 /// or the object for [`verdict::spawn_stateful_checks`] to take further.
+/// `cl_id` is the message's ID when the `cl` family tracks it.
 fn triage_block(
     server: &P2PServer,
     wire: &BeaconWire,
     payload: &[u8],
-    gossip_id: &[u8],
+    cl_id: Option<&[u8]>,
 ) -> Dispatch {
     const KIND: &str = beacon_topics::BEACON_BLOCK;
-    let block = match beacon_decode::decode_block(&wire.config, payload) {
+    let decoded = beacon_decode::decode_block(&wire.config, payload);
+    // The decode's return, before the block root below, which is gossip
+    // validation's work.
+    let decode_returned = cl_id.and_then(|_| cl::now());
+    let block = match decoded {
         Ok(block) => block,
         // A block at a fork this build has no rules for, as on the aggregate
         // topic: an honest peer must not be scored as a bad decoder.
         Err(beacon_decode::DecodeError::UnsupportedFork) => {
-            cl::decoded(gossip_id, None);
+            if let Some(cl_id) = cl_id {
+                cl::decoded(cl_id, decode_returned, None);
+            }
             metrics::inc_beacon_gossip(KIND, "unsupported_fork");
             return Dispatch::Report(Outcome::Ignore(IgnoreReason::UnsupportedFork));
         }
         Err(err) => {
-            cl::decoded(gossip_id, None);
+            if let Some(cl_id) = cl_id {
+                cl::decoded(cl_id, decode_returned, None);
+            }
             metrics::inc_beacon_gossip(KIND, "decode_failed");
             debug!(kind = KIND, %err, bytes = payload.len(), "Beacon gossip decode failed");
             return Dispatch::Report(Outcome::Reject(RejectReason::Decode));
@@ -383,13 +399,16 @@ fn triage_block(
     // Computed here for the gossip rules and the chain actor whether or not
     // the `cl` family is on, so its identity costs no extra hashing.
     let block_root = block.message_hash_tree_root();
-    cl::decoded(
-        gossip_id,
-        Some(crate::beacon::cl_telemetry::block_object(
-            &block,
-            Some(block_root),
-        )),
-    );
+    if let Some(cl_id) = cl_id {
+        cl::decoded(
+            cl_id,
+            decode_returned,
+            Some(crate::beacon::cl_telemetry::block_object(
+                &block,
+                Some(block_root),
+            )),
+        );
+    }
     info!(
         slot = block.slot(),
         proposer = block.proposer_index(),
@@ -399,7 +418,9 @@ fn triage_block(
         "Beacon block decoded"
     );
     let now_ms = unix_now_ms();
-    cl::validation_started(gossip_id);
+    if let Some(cl_id) = cl_id {
+        cl::validation_started(cl_id);
+    }
     if let Err(outcome) =
         gossip::block::cheap_checks(&server.seen_blocks, &server.store, &block, now_ms)
     {
@@ -588,26 +609,31 @@ fn triage_attestation(
 
 /// Decode a gloas execution payload envelope and run its cheap gossip checks.
 /// Same shape as [`triage_block`].
-fn triage_envelope(server: &P2PServer, payload: &[u8], gossip_id: &[u8]) -> Dispatch {
+fn triage_envelope(server: &P2PServer, payload: &[u8], cl_id: Option<&[u8]>) -> Dispatch {
     const KIND: &str = beacon_topics::EXECUTION_PAYLOAD;
     let envelope = match beacon_decode::decode_execution_payload_envelope(payload) {
         Ok(envelope) => envelope,
         Err(err) => {
-            cl::decoded(gossip_id, None);
+            if let Some(cl_id) = cl_id {
+                cl::decoded(cl_id, None, None);
+            }
             metrics::inc_beacon_gossip(KIND, "decode_failed");
             debug!(kind = KIND, %err, bytes = payload.len(), "Beacon gossip decode failed");
             return Dispatch::Report(Outcome::Reject(RejectReason::Decode));
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
-    cl::decoded(
-        gossip_id,
-        Some(crate::beacon::cl_telemetry::envelope_object(
-            &envelope.message.payload,
-            envelope.message.beacon_block_root,
-            envelope.message.builder_index,
-        )),
-    );
+    if let Some(cl_id) = cl_id {
+        cl::decoded(
+            cl_id,
+            None,
+            Some(crate::beacon::cl_telemetry::envelope_object(
+                &envelope.message.payload,
+                envelope.message.beacon_block_root,
+                envelope.message.builder_index,
+            )),
+        );
+    }
     debug!(
         slot = envelope.message.payload.slot_number,
         builder_index = envelope.message.builder_index,
@@ -615,7 +641,9 @@ fn triage_envelope(server: &P2PServer, payload: &[u8], gossip_id: &[u8]) -> Disp
         bytes = payload.len(),
         "Beacon execution payload envelope decoded"
     );
-    cl::validation_started(gossip_id);
+    if let Some(cl_id) = cl_id {
+        cl::validation_started(cl_id);
+    }
     if let Err(outcome) =
         gossip::envelope::cheap_checks(&server.seen_envelopes, &server.store, &envelope)
     {
@@ -1021,26 +1049,17 @@ pub async fn publish_beacon_aggregate(
 /// custody columns first and the block second: its mailbox is FIFO, so the
 /// block finds its columns already stored and never waits in
 /// `blocks_awaiting_columns`.
+///
+/// `cl_publication` is the `cl` family's record of this publication, opened
+/// by the Beacon API at its handoff.
 pub async fn publish_beacon_block(
     server: &mut P2PServer,
     block: SignedBeaconBlock,
     sidecars: Vec<DataColumnSidecar>,
+    cl_publication: Option<Box<cl::Publication>>,
 ) {
     let slot = block.slot();
-    // Computed for the log line below whether or not the `cl` family is on,
-    // so the publication's identity costs no extra hashing.
-    let block_root = block.message_hash_tree_root();
-    // The `cl` family's handoff: the complete signed block reaches the
-    // publication path, before SSZ encoding, compression and the swarm's
-    // command queue.
-    let cl_publication = (cl::is_enabled() && block.fork_name().has_payload_envelopes())
-        .then(|| {
-            cl::Publication::new(
-                crate::beacon::cl_telemetry::block_object(&block, Some(block_root)),
-                cl::Role::ApiSubmission,
-            )
-        })
-        .flatten();
+    let cl_publication = cl_publication.and_then(cl::Publication::at_opportunity);
     let Some(beacon) = server.wire.beacon() else {
         error!(slot, "A beacon block reached a lean node; dropping it");
         return;
@@ -1060,7 +1079,7 @@ pub async fn publish_beacon_block(
         beacon_topics::BEACON_BLOCK,
     ));
     let cl_publication =
-        cl_publication.map(|publication| Box::new(publication.on_topic(topic.hash().as_str())));
+        cl_publication.map(|publication| publication.on_topic(topic.hash().as_str()));
     let pq_hook = if matches!(block, SignedBeaconBlock::Pq(_))
         && ethlambda_telemetry::pq_events::is_enabled()
     {
@@ -1079,7 +1098,7 @@ pub async fn publish_beacon_block(
     info!(
         slot,
         proposer = block.proposer_index(),
-        block_root = %ShortRoot(&block_root.0),
+        block_root = %ShortRoot(&block.message_hash_tree_root().0),
         "Published block to gossipsub"
     );
     // Under the block's own digest, like the block: the columns are for its
@@ -1154,28 +1173,18 @@ pub async fn publish_beacon_block(
 /// topics are published to whether or not this node custodies the subnet:
 /// gossipsub sends to a topic it is not subscribed to through its fanout
 /// peers.
+///
+/// `cl_publication` as for [`publish_beacon_block`].
 pub async fn publish_execution_payload_envelope(
     server: &mut P2PServer,
     envelope: ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope,
     sidecars: Vec<DataColumnSidecar>,
+    cl_publication: Option<Box<cl::Publication>>,
 ) {
     use ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope as Envelope;
     let slot = envelope.payload().slot_number;
     let block_root = envelope.beacon_block_root();
-    // The `cl` family's handoff of the complete signed envelope, before SSZ
-    // encoding, compression and the swarm's command queue.
-    let cl_publication = cl::is_enabled()
-        .then(|| {
-            cl::Publication::new(
-                crate::beacon::cl_telemetry::envelope_object(
-                    envelope.payload(),
-                    block_root,
-                    envelope.builder_index(),
-                ),
-                cl::Role::ApiSubmission,
-            )
-        })
-        .flatten();
+    let cl_publication = cl_publication.and_then(cl::Publication::at_opportunity);
     // Gossip never echoes a node's own message, so its own envelope is a
     // known payload for bid validation only because it is recorded here.
     match &envelope {
@@ -1209,7 +1218,7 @@ pub async fn publish_execution_payload_envelope(
         beacon_topics::EXECUTION_PAYLOAD,
     ));
     let cl_publication =
-        cl_publication.map(|publication| Box::new(publication.on_topic(topic.hash().as_str())));
+        cl_publication.map(|publication| publication.on_topic(topic.hash().as_str()));
     server.swarm_handle.publish_with_hooks(
         topic,
         compress_message(&envelope.to_ssz()),
@@ -1583,7 +1592,7 @@ mod tests {
             .expect("a beacon server has a beacon wire");
 
         assert!(matches!(
-            triage_block(&server, wire, &[0xff; 3], &[]),
+            triage_block(&server, wire, &[0xff; 3], None),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -1610,7 +1619,7 @@ mod tests {
             .wire
             .beacon()
             .expect("a beacon server has a beacon wire");
-        triage_block(&server, wire, payload, &[])
+        triage_block(&server, wire, payload, None)
     }
 
     #[tokio::test]
@@ -1973,7 +1982,7 @@ mod tests {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
 
         assert!(matches!(
-            triage_envelope(&server, &[0xff; 3], &[]),
+            triage_envelope(&server, &[0xff; 3], None),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
         assert!(matches!(
@@ -1991,7 +2000,7 @@ mod tests {
         let payload = envelope.to_ssz();
 
         assert!(matches!(
-            triage_envelope(&server, &payload, &[]),
+            triage_envelope(&server, &payload, None),
             Dispatch::Validate(Validated::Envelope(decoded)) if *decoded == envelope
         ));
 
@@ -2000,7 +2009,7 @@ mod tests {
             envelope.message.builder_index,
         );
         assert!(matches!(
-            triage_envelope(&server, &payload, &[]),
+            triage_envelope(&server, &payload, None),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::AlreadySeen))
         ));
     }

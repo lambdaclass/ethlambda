@@ -10,7 +10,7 @@ use ethlambda_metrics::{
     IntCounter, IntCounterVec, register_int_counter, register_int_counter_vec,
 };
 
-use super::EVENT_NAMES;
+use super::{CL_CONTEXT_INDEX, EVENT_NAMES};
 
 /// Bounded drop reason vocabulary per `EXPORTER_HEALTH.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +75,63 @@ static UNCONFIRMED: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("pq_measurement_export_unconfirmed_total metric registration")
 });
 
+/// Why an observation was lost before any record could be built from it
+/// (`spec/exporter-health.md`, "Loss before a record exists").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LossReason {
+    /// The hook could not take the family's state without waiting.
+    Contention,
+    /// The bounded state was full.
+    Capacity,
+    /// The state the observation needed had already been retired.
+    Expired,
+    /// A first observation withheld after a tracking loss: a copy of an
+    /// object that may already have been observed (`spec/cl.md`, "Report
+    /// withheld coverage separately from tracking failure").
+    Withheld,
+    Other,
+}
+
+impl LossReason {
+    pub const ALL: [Self; 5] = [
+        Self::Contention,
+        Self::Capacity,
+        Self::Expired,
+        Self::Withheld,
+        Self::Other,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Contention => "contention",
+            Self::Capacity => "capacity",
+            Self::Expired => "expired",
+            Self::Withheld => "withheld",
+            Self::Other => "other",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|reason| *reason == self)
+            .expect("every reason is in ALL")
+    }
+}
+
+/// The events whose observations can be lost before a record exists: the
+/// `cl` family's, its context aside.
+const LOSS_EVENTS: std::ops::Range<usize> = CL_CONTEXT_INDEX + 1..EVENT_NAMES.len();
+
+static OBSERVATION_LOSSES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "pq_measurement_observation_losses_total",
+        "Observations lost before a record could be built (units: lost observations)",
+        &["event", "reason"]
+    )
+    .expect("pq_measurement_observation_losses_total metric registration")
+});
+
 static EVICTED: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!(
         "pq_measurement_summary_evictions_total",
@@ -117,6 +174,8 @@ struct Children {
     unconfirmed: Vec<IntCounter>,
     evicted: Vec<IntCounter>,
     rejected: Vec<IntCounter>,
+    /// Indexed by `index - LOSS_EVENTS.start`, then by [`LossReason`].
+    losses: Vec<Vec<IntCounter>>,
 }
 
 static CHILDREN: LazyLock<Children> = LazyLock::new(|| Children {
@@ -145,6 +204,15 @@ static CHILDREN: LazyLock<Children> = LazyLock::new(|| Children {
         .iter()
         .map(|name| EXPORT_REJECTED.with_label_values(&[name]))
         .collect(),
+    losses: EVENT_NAMES[LOSS_EVENTS]
+        .iter()
+        .map(|name| {
+            LossReason::ALL
+                .iter()
+                .map(|reason| OBSERVATION_LOSSES.with_label_values(&[name, reason.as_str()]))
+                .collect()
+        })
+        .collect(),
 });
 
 impl DropReason {
@@ -163,6 +231,7 @@ pub struct FamilyCounters {
     pub export_unconfirmed: u64,
     pub summary_evictions: u64,
     pub export_rejected: u64,
+    pub observation_losses: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +249,7 @@ pub(crate) struct FamilyAtomic {
     pub(crate) unconfirmed: AtomicU64,
     pub(crate) evicted: AtomicU64,
     pub(crate) rejected: AtomicU64,
+    pub(crate) losses: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -234,6 +304,19 @@ impl Health {
         if let (Some(f), Some(child)) = (self.families.get(index), CHILDREN.evicted.get(index)) {
             f.evicted.fetch_add(count, Ordering::Relaxed);
             child.inc_by(count);
+        }
+    }
+
+    pub(crate) fn observation_lost(&self, index: usize, reason: LossReason, count: u64) {
+        if count == 0 || !LOSS_EVENTS.contains(&index) {
+            return;
+        }
+        if let (Some(f), Some(children)) = (
+            self.families.get(index),
+            CHILDREN.losses.get(index - LOSS_EVENTS.start),
+        ) {
+            f.losses.fetch_add(count, Ordering::Relaxed);
+            children[reason.index()].inc_by(count);
         }
     }
 

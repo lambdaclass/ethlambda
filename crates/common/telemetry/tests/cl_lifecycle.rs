@@ -1,7 +1,8 @@
 //! The `cl` family end to end: gossip receipts and processing summaries,
-//! native stages with each kind of owner, publications, the two-slot expiry
-//! and the shutdown interruption, exported over OTLP/HTTP to a stand-in
-//! collector and read back. Set `CL_EVENTS_DUMP=<file>` to write the records
+//! native stages with each kind of owner, publications (resolved, dropped
+//! unresolved, expired at an opportunity), the two-slot expiry (at a hook and
+//! at shutdown) and the shutdown interruption, exported over OTLP/HTTP to a
+//! stand-in collector and read back. Set `CL_EVENTS_DUMP=<file>` to write the records
 //! as normalized JSON, the form the measurement spec's `tools/cl.py` and
 //! `tools/readiness.py` check.
 
@@ -48,7 +49,9 @@ fn envelope(slot: u64, signed_root: Option<[u8; 32]>) -> Object {
     }
 }
 
-/// A gossip delivery through decode and the checks, concluded as `outcome`.
+/// A gossip delivery through decode and the checks, concluded as `outcome`,
+/// the object going on to the chain actor when accepted or deferred, as the
+/// gossip path forwards it.
 fn deliver(
     kind: ObjectKind,
     id: u8,
@@ -63,11 +66,12 @@ fn deliver(
     cl::received(kind, topic, &gossip_id);
     cl::decode_started(&gossip_id);
     let decoded = object.is_some();
-    cl::decoded(&gossip_id, object);
+    cl::decoded(&gossip_id, None, object);
     if decoded {
         cl::validation_started(&gossip_id);
     }
-    cl::concluded(&gossip_id, outcome)
+    let forwarded = matches!(outcome, Disposition::Accepted | Disposition::Deferred);
+    cl::concluded(&gossip_id, outcome, forwarded)
 }
 
 fn data<'a>(records: &'a [Record], event: &str) -> Vec<&'a Value> {
@@ -139,7 +143,8 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
     assert!(cl::is_enabled());
 
     // Gossip: accepted, deferred, a decode error, a capacity drop and a
-    // duplicate, each a receipt and a closed summary.
+    // duplicate, each a receipt and a closed summary. Only the objects that
+    // go on to the chain actor get a stage correlation.
     let accepted = deliver(
         ObjectKind::BeaconBlock,
         1,
@@ -152,7 +157,7 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
         Some(block(11)),
         Disposition::Deferred,
     );
-    assert!(deliver(ObjectKind::BeaconBlock, 3, None, Disposition::DecodeError).is_some());
+    assert!(deliver(ObjectKind::BeaconBlock, 3, None, Disposition::DecodeError).is_none());
     assert!(
         deliver(
             ObjectKind::BeaconBlock,
@@ -160,7 +165,7 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
             Some(block(12)),
             Disposition::Dropped
         )
-        .is_some()
+        .is_none()
     );
     assert!(
         deliver(
@@ -169,13 +174,24 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
             Some(block(13)),
             Disposition::Duplicate
         )
-        .is_some()
+        .is_none()
     );
     let gossip_envelope = deliver(
         ObjectKind::ExecutionPayloadEnvelope,
         6,
         Some(envelope(10, None)),
         Disposition::Accepted,
+    );
+    // An envelope that fails its SSZ decode under a fork this build does not
+    // follow: gossip ignores it, the attempt is still a decode error.
+    assert!(
+        deliver(
+            ObjectKind::ExecutionPayloadEnvelope,
+            9,
+            None,
+            Disposition::Ignored
+        )
+        .is_none()
     );
 
     // Native stages: the gossip block's import names its attempt, the
@@ -209,11 +225,13 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
     cl::stage(&block(10), &owner, Stage::Execution, StageOutcome::Valid);
 
     // This node's own block: published, then imported with no receipt.
-    let published = cl::Publication::new(block(15), Role::ApiSubmission)
-        .unwrap()
+    let published = Box::new(cl::Publication::new(block(15), Role::ApiSubmission).unwrap())
         .on_topic(BLOCK_TOPIC);
+    let invoked = cl::Publication::invoking();
+    let returned = cl::Publication::invoking();
     published.finish(
-        cl::Publication::invoking(),
+        invoked,
+        returned,
         PublishResult::Accepted,
         Some(&[0x15; 20]),
     );
@@ -223,17 +241,18 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
         Stage::Import,
         StageOutcome::Success,
     );
-    cl::Publication::new(envelope(15, None), Role::ApiSubmission)
-        .unwrap()
+    Box::new(cl::Publication::new(envelope(15, None), Role::ApiSubmission).unwrap())
         .on_topic(ENVELOPE_TOPIC)
         .finish(
             cl::Publication::invoking(),
+            None,
             PublishResult::Failed("no_peers"),
             None,
         );
-    cl::Publication::new(block(16), Role::ApiSubmission)
-        .unwrap()
+    Box::new(cl::Publication::new(block(16), Role::ApiSubmission).unwrap())
         .finish_without_topic(PublishResult::FailedLocally("other"));
+    // Dropped with no result, as a message the stopped p2p actor discards.
+    drop(cl::Publication::new(block(19), Role::ApiSubmission).unwrap());
     // A req/resp block carries no correlation.
     cl::stage(
         &block(17),
@@ -247,13 +266,21 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
     let stuck = [7u8; 20];
     cl::received(ObjectKind::BeaconBlock, BLOCK_TOPIC, &stuck);
     cl::decode_started(&stuck);
-    cl::decoded(&stuck, Some(block(18)));
+    cl::decoded(&stuck, None, Some(block(18)));
     cl::validation_started(&stuck);
     tokio::time::sleep(SLOT * 3).await;
     cl::received(ObjectKind::BeaconBlock, BLOCK_TOPIC, &[8u8; 20]);
-    assert_eq!(cl::concluded(&stuck, Disposition::Accepted), None);
+    assert_eq!(cl::concluded(&stuck, Disposition::Accepted, true), None);
 
-    // Shutdown interrupts what is still open (delivery 8).
+    // A publication whose horizon passes before `publish` closes as expired
+    // at its next opportunity. Shutdown closes delivery 8, open past its
+    // horizon with no hook since, as expired, and delivery 10, open for one
+    // slot, as interrupted.
+    let late = Box::new(cl::Publication::new(block(20), Role::ApiSubmission).unwrap());
+    tokio::time::sleep(SLOT * 3 / 2).await;
+    cl::received(ObjectKind::BeaconBlock, BLOCK_TOPIC, &[10u8; 20]);
+    tokio::time::sleep(SLOT).await;
+    assert!(late.at_opportunity().is_none());
     pq_events::shutdown(Duration::from_secs(2)).await;
 
     let (mut records, wire) = collected.lock().unwrap().clone();
@@ -292,7 +319,7 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
     }
 
     let received = data(&records, "eth.cl.object_received");
-    assert_eq!(received.len(), 8);
+    assert_eq!(received.len(), 10);
     assert!(received.iter().all(|d| d["source"] == "gossip"));
 
     let processed = data(&records, "eth.cl.object_processed");
@@ -315,13 +342,16 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
             ("dropped", "queue_full", "resolved"),
             ("ignored", "duplicate", "resolved"),
             ("accepted", "none", "resolved"),
+            ("decode_error", "decode_error", "resolved"),
             ("pending", "none", "expired"),
+            ("unknown", "none", "expired"),
             ("unknown", "none", "interrupted"),
         ]
     );
-    let decode_error = processed[2];
-    assert_eq!(decode_error["object"]["missing"], "not_decoded");
-    assert_eq!(decode_error["validation_started"]["missing"], "not_reached");
+    for decode_error in [processed[2], processed[6]] {
+        assert_eq!(decode_error["object"]["missing"], "not_decoded");
+        assert_eq!(decode_error["validation_started"]["missing"], "not_reached");
+    }
     for d in &processed {
         assert_eq!(d["submitted"]["missing"], "not_applicable");
         assert_eq!(d["admission"]["outcome"], "not_applicable");
@@ -339,12 +369,20 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
     assert_eq!(stages[8]["related_receipt"]["missing"], "not_exposed");
 
     let publications = data(&records, "eth.cl.object_publication");
-    assert_eq!(publications.len(), 3);
+    assert_eq!(publications.len(), 5);
     assert_eq!(publications[0]["result"]["outcome"], "accepted");
     assert_eq!(publications[0]["message"]["topic"], BLOCK_TOPIC);
     assert_eq!(publications[1]["result"]["reason"], "no_peers");
     assert_eq!(publications[2]["result"]["stage"], "local");
     assert_eq!(publications[2]["invoked"]["missing"], "not_reached");
+    for (publication, cause) in [
+        (publications[3], "interrupted"),
+        (publications[4], "expired"),
+    ] {
+        assert_eq!(publication["result"]["outcome"], "unknown");
+        assert_eq!(publication["invoked"]["missing"], "not_reached");
+        assert_eq!(publication["closed"]["cause"], cause);
+    }
 
     let counters = recorder.snapshot();
     for (name, family) in &counters.families {

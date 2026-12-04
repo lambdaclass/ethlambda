@@ -676,6 +676,7 @@ pub(crate) mod test_utils {
             &self,
             block: ethlambda_types::beacon::containers::SignedBeaconBlock,
             sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
+            _publication: Option<Box<ethlambda_telemetry::pq_events::cl::Publication>>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.blocks.lock().unwrap().push(block);
             self.sidecars.lock().unwrap().extend(sidecars);
@@ -686,6 +687,7 @@ pub(crate) mod test_utils {
             &self,
             envelope: Box<ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope>,
             sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
+            _publication: Option<Box<ethlambda_telemetry::pq_events::cl::Publication>>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             let envelope = envelope
                 .as_gloas()

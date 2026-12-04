@@ -57,6 +57,9 @@ pub(crate) struct GossipId {
     pub(crate) received_at: Instant,
     /// The topic kind, as a metric label. See [`crate::beacon::topics::metric_kind`].
     pub(crate) kind: &'static str,
+    /// The `cl` family tracks this delivery: its receipt opened a processing
+    /// attempt, which the verdict closes.
+    pub(crate) cl_tracked: bool,
 }
 
 /// An object whose stateful checks run on a blocking thread.
@@ -767,7 +770,7 @@ fn parkable_root(object: &Validated, outcome: Outcome) -> Option<Root> {
 fn conclude(server: &mut P2PServer, id: GossipId, outcome: Outcome, object: Validated) {
     let outcome = settle_message(server, &id.message_id, outcome, &object);
     let received_at = id.received_at;
-    let (forward, cl) = report_cl(server, id, outcome);
+    let (forward, cl) = report_cl(server, id, outcome, false);
     if forward {
         object.forward(server, received_at, outcome, cl);
     } else if let Validated::Pq(pq) = &object {
@@ -923,29 +926,34 @@ pub(crate) fn disposition(outcome: Outcome) -> (MessageAcceptance, bool) {
 /// Report `outcome` for `id` to gossipsub and the metrics. Returns whether
 /// the object goes on towards the chain actor.
 pub(crate) fn report(server: &P2PServer, id: GossipId, outcome: Outcome) -> bool {
-    report_cl(server, id, outcome).0
+    report_cl(server, id, outcome, false).0
 }
 
 /// [`report`], also closing the `cl` processing summary of a tracked block or
 /// envelope, whose disposition is fixed here: returns whether the object goes
-/// on, and the token its native stages carry when it does.
+/// on, and the token its native stages carry when it does. `forwarded_anyway`
+/// says the caller hands the object on whatever the verdict (a block whose
+/// checks found no permit).
 pub(crate) fn report_cl(
     server: &P2PServer,
     id: GossipId,
     outcome: Outcome,
+    forwarded_anyway: bool,
 ) -> (
     bool,
     Option<ethlambda_telemetry::pq_events::cl::Correlation>,
 ) {
-    let cl = crate::beacon::cl_telemetry::may_track(id.kind)
+    let (acceptance, forward) = disposition(outcome);
+    let cl = id
+        .cl_tracked
         .then(|| {
             ethlambda_telemetry::pq_events::cl::concluded(
                 &id.message_id.0,
                 crate::beacon::cl_telemetry::disposition(outcome),
+                forward || forwarded_anyway,
             )
         })
         .flatten();
-    let (acceptance, forward) = disposition(outcome);
     let (outcome_label, reason) = outcome.labels();
     metrics::observe_beacon_gossip_verdict(
         id.kind,
@@ -1035,7 +1043,9 @@ pub(crate) fn spawn_stateful_checks(
         metrics::inc_validation_permit_exhausted(pool);
         let received_at = id.received_at;
         let outcome = Outcome::Ignore(IgnoreReason::Overloaded);
-        let (_, cl) = report_cl(server, id, outcome);
+        // Of the objects the `cl` family tracks, only a block goes on here.
+        let block = matches!(object, Validated::Block { .. });
+        let (_, cl) = report_cl(server, id, outcome, block);
         object.forward(server, received_at, outcome, cl);
         return;
     };
@@ -2054,6 +2064,7 @@ mod tests {
             &mut server,
             signed.into(),
             Vec::new(),
+            None,
         )
         .await;
 
@@ -2099,6 +2110,7 @@ mod tests {
             propagation_source: PeerId::random(),
             received_at,
             kind,
+            cl_tracked: false,
         }
     }
 

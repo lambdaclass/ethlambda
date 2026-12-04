@@ -191,6 +191,7 @@ impl SwarmHandle {
             if let SwarmCommand::Publish { cl: Some(cl), .. } = command {
                 cl.finish(
                     None,
+                    None,
                     ethlambda_telemetry::pq_events::cl::PublishResult::FailedLocally("shutdown"),
                     None,
                 );
@@ -624,27 +625,25 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             pq_hook,
             cl,
         } => {
+            use ethlambda_telemetry::pq_events::cl::Publication;
             let topic_str = topic.hash().into_string();
-            let requested = pq_hook
-                .is_some()
-                .then(ethlambda_telemetry::pq_events::point)
-                .flatten();
-            let cl_invoked = cl
-                .as_ref()
-                .and_then(|_| ethlambda_telemetry::pq_events::cl::Publication::invoking());
+            // Taking the command off the channel is an observation
+            // opportunity: a publication past its horizon closes as expired.
+            let cl = cl.and_then(Publication::at_opportunity);
+            let observed = pq_hook.is_some() || cl.is_some();
+            // Both families read the call's two boundaries from the same
+            // points, taken before either builds a record.
+            let requested = observed.then(Publication::invoking).flatten();
             let res = swarm
                 .behaviour_mut()
                 .gossipsub
                 .publish(topic, data)
                 .inspect_err(|err| debug!(%err, "Swarm adapter: publish failed"));
+            let returned = observed.then(Publication::invoking).flatten();
             if let Some(cl) = cl {
                 let (result, id) = cl_publish_result(&res);
-                cl.finish(cl_invoked, result, id);
+                cl.finish(requested.clone(), returned.clone(), result, id);
             }
-            let returned = pq_hook
-                .is_some()
-                .then(ethlambda_telemetry::pq_events::point)
-                .flatten();
             if let (Some(hook), Some(requested), Some(returned)) = (pq_hook, requested, returned) {
                 match *hook {
                     PqPublishHook::Aggregate {
