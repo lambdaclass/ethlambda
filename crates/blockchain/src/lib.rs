@@ -8157,24 +8157,32 @@ mod tests {
             .expect("the beacon chain actor starts");
         let log = Log::default();
         // The first job emits at once, then keeps running; the second replaces
-        // it while the first's emit sits in the mailbox behind it (both starts
-        // are queued before the first runs), the case the session-id checks
-        // used to cover by hand.
-        let old = keyed_job(
-            &log,
-            "old",
-            Duration::ZERO,
-            Duration::from_millis(200),
-            false,
-        );
-        let new = keyed_job(
-            &log,
-            "new",
-            Duration::from_millis(50),
-            Duration::ZERO,
-            false,
-        );
-        tokio::join!(in_actor(&actor, old), in_actor(&actor, new));
+        // it while the first's emit sits in the mailbox, the case the
+        // session-id checks used to cover by hand. Both starts run in one
+        // turn, and the turn waits for the first emit before replacing the
+        // job, so that emit is queued and unhandled when the fence goes up.
+        // Two separate turns would race: an idle actor can run the first one,
+        // and handle its emit, before the second request is even sent.
+        let (emitted_tx, emitted_rx) = std::sync::mpsc::channel();
+        let (old_log, old_done_log) = (log.clone(), log.clone());
+        let new = keyed_job(&log, "new", Duration::ZERO, Duration::ZERO, false);
+        in_actor(&actor, move |server, ctx| {
+            ctx.pipe_blocking(
+                JobOptions::new().key(AGGREGATION_JOB),
+                move |job| {
+                    let _ = job.emit_blocking(Logged(old_log, "old: emit".to_string()));
+                    let _ = emitted_tx.send(());
+                    std::thread::sleep(Duration::from_millis(200));
+                },
+                move |_| Logged(old_done_log, "old: terminal".to_string()),
+            )
+            .expect("the job starts");
+            emitted_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the old job emits");
+            new(server, ctx);
+        })
+        .await;
         settle_for(500).await;
         let log = log.lock().unwrap().clone();
         assert!(!log.iter().any(|entry| entry.starts_with("old")), "{log:?}");
