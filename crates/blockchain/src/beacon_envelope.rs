@@ -185,11 +185,13 @@ impl HeldEnvelope {
         }
     }
 
-    /// The `cl` family's identity of this envelope, its signed root the one
-    /// computed above for deduplication.
-    fn cl_object(&self, slot: u64) -> cl::Object {
+    /// The `cl` family's identity of this envelope: its own claims, the slot
+    /// its payload names included, even when they contradict its block (a
+    /// rejected envelope keeps the identity it arrived with), and its signed
+    /// root the one computed above for deduplication.
+    fn cl_object(&self) -> cl::Object {
         cl::Object::Envelope {
-            slot,
+            slot: self.envelope.payload().slot_number,
             beacon_block_root: self.envelope.beacon_block_root().0,
             builder_index: self.envelope.builder_index(),
             execution_block_hash: self.envelope.payload().block_hash.0,
@@ -198,9 +200,9 @@ impl HeldEnvelope {
     }
 
     /// Report one native stage result of this envelope.
-    fn report_stage(&self, slot: u64, stage: cl::Stage, outcome: cl::StageOutcome) {
+    fn report_stage(&self, stage: cl::Stage, outcome: cl::StageOutcome) {
         if cl::is_enabled() {
-            cl::stage(&self.cl_object(slot), &cl::owner(self.cl), stage, outcome);
+            cl::stage(&self.cl_object(), &cl::owner(self.cl), stage, outcome);
         }
     }
 }
@@ -213,12 +215,9 @@ fn execution_stage_outcome(
     Some(match asked {
         Ok(raw) => match raw.status {
             PayloadStatusValue::Valid => cl::StageOutcome::Valid,
+            // Only the status itself says block hash: an `INVALID` with a
+            // null `latestValidHash` is still an invalid payload.
             PayloadStatusValue::InvalidBlockHash => cl::StageOutcome::InvalidBlockHash,
-            // A null `latestValidHash` is a hash mismatch, which some
-            // execution clients answer as plain `INVALID`.
-            PayloadStatusValue::Invalid if raw.latest_valid_hash.is_none() => {
-                cl::StageOutcome::InvalidBlockHash
-            }
             PayloadStatusValue::Invalid => cl::StageOutcome::Invalid,
             PayloadStatusValue::Syncing => cl::StageOutcome::Syncing,
             PayloadStatusValue::Accepted => cl::StageOutcome::Accepted,
@@ -485,7 +484,7 @@ impl BlockChainServer {
         // by `on_execution_payload_envelope` when it is applied: gossip
         // validation does not reach it for an envelope it queued.
         if !envelope_matches_bid(&held.envelope, bid, slot) {
-            held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::InvalidObject);
+            held.report_stage(cl::Stage::Import, cl::StageOutcome::InvalidObject);
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),
@@ -510,7 +509,7 @@ impl BlockChainServer {
         // passes here again.
         if !held.availability_reported {
             held.availability_reported = true;
-            held.report_stage(slot, cl::Stage::DataAvailability, cl::StageOutcome::Success);
+            held.report_stage(cl::Stage::DataAvailability, cl::StageOutcome::Success);
         }
 
         // Every sampled column is stored, and a stored column has passed the
@@ -533,7 +532,7 @@ impl BlockChainServer {
         ) {
             // p2p judged the envelope before it got here, so no peer is
             // penalized from this side.
-            held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::InvalidObject);
+            held.report_stage(cl::Stage::Import, cl::StageOutcome::InvalidObject);
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),
@@ -556,7 +555,7 @@ impl BlockChainServer {
                 // The execution client's own answer, before it is collapsed
                 // into a payload validity below.
                 if let Some(outcome) = execution_stage_outcome(&asked) {
-                    held.report_stage(slot, cl::Stage::Execution, outcome);
+                    held.report_stage(cl::Stage::Execution, outcome);
                 }
                 // The client answered, so the envelopes waiting on it can be
                 // asked about in this same pass.
@@ -608,7 +607,7 @@ impl BlockChainServer {
                         }
                     },
                     Err(EngineError::EnvelopeMismatch(reason)) => {
-                        held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::InvalidObject);
+                        held.report_stage(cl::Stage::Import, cl::StageOutcome::InvalidObject);
                         warn!(
                             %slot,
                             block_root = %ShortRoot(&root.0),
@@ -658,7 +657,7 @@ impl BlockChainServer {
             .insert_beacon_el_block_hash(root, slot, held.envelope.payload().block_hash);
         // Committed: fork choice and the store hold the payload, and no event
         // about it has gone out yet.
-        held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::Success);
+        held.report_stage(cl::Stage::Import, cl::StageOutcome::Success);
         self.envelopes.verified.push_back(root);
         self.events.publish_envelope_imported(
             slot,
@@ -741,7 +740,7 @@ impl BlockChainServer {
             return None;
         };
         if !envelope_matches_bid(&held.envelope, bid, slot) {
-            held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::InvalidObject);
+            held.report_stage(cl::Stage::Import, cl::StageOutcome::InvalidObject);
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),
@@ -841,7 +840,7 @@ impl BlockChainServer {
         // shut the honest envelope out. One BLS verification per root, against
         // the state of the block it names.
         if !self.envelope_signature_holds(root, &held.envelope) {
-            held.report_stage(slot, cl::Stage::Import, cl::StageOutcome::InvalidObject);
+            held.report_stage(cl::Stage::Import, cl::StageOutcome::InvalidObject);
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),

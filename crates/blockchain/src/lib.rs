@@ -2124,15 +2124,22 @@ impl BlockChainServer {
                         None => (None, None),
                     };
                 if let Err(err) = imported {
-                    // Every import error is a consensus rule the block broke:
-                    // storage failures panic rather than return.
+                    // An error before the import stored the block's
+                    // post-state is a rule the block broke (storage failures
+                    // panic rather than return); one after it, from the
+                    // unrealized-checkpoint computation that ends the import,
+                    // is this node's own failure, not the block's.
                     if let Some(object) = &cl_object {
-                        cl::stage(
-                            object,
-                            &cl::owner(timings.cl),
-                            cl::Stage::Import,
-                            cl::StageOutcome::InvalidObject,
-                        );
+                        let committed = self
+                            .store
+                            .has_state(&block_root)
+                            .expect("DB read should succeed");
+                        let outcome = if committed {
+                            cl::StageOutcome::Other
+                        } else {
+                            cl::StageOutcome::InvalidObject
+                        };
+                        cl::stage(object, &cl::owner(timings.cl), cl::Stage::Import, outcome);
                     }
                     return (timings, Err(err.into()));
                 }
@@ -3317,7 +3324,7 @@ impl BlockChainServer {
             info!(%slot, %parent_root, %block_root, "Block parent missing, storing as pending");
             timings.guards_end = Some(Instant::now());
             timings.parent_wait_start = timings.parent_wait_start.or(timings.guards_end);
-            self.held_timings.insert(block_root, timings);
+            self.hold_timings(block_root, timings);
 
             // Resolve the actual missing ancestor by walking the chain. A stale entry
             // can occur when a cached ancestor was itself received and became pending
@@ -3783,8 +3790,18 @@ impl BlockChainServer {
         }
 
         self.blocks_awaiting_columns.insert(block_root, slot);
-        self.held_timings.insert(block_root, timings);
+        self.hold_timings(block_root, timings);
         metrics::set_blocks_held_for_columns(self.blocks_awaiting_columns.len() as u64);
+    }
+
+    /// Keep `timings` for a held block. A later copy of the block replaces
+    /// an earlier one's timings, but not the `cl` correlation of a gossip
+    /// copy with a copy that carries none (a by-root or range answer).
+    fn hold_timings(&mut self, block_root: H256, mut timings: ImportTimings) {
+        if timings.cl.is_none() {
+            timings.cl = self.held_timings.get(&block_root).and_then(|held| held.cl);
+        }
+        self.held_timings.insert(block_root, timings);
     }
 
     /// Recursively discard a block and all its pending descendants.
