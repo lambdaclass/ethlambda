@@ -188,7 +188,7 @@ pub struct ValidatorConfig {
     pub event_stream: bool,
 
     /// Optional comma-separated telemetry event families (`--telemetry-events`,
-    /// `pq` in `eth.telemetry/0.5`).
+    /// `pq` in `eth.telemetry/0.6`).
     pub telemetry_events: Option<String>,
 
     /// Client git commit reported in `pq.context`.

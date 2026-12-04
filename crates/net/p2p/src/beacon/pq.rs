@@ -211,7 +211,7 @@ impl PqValidated {
                     );
                     ethlambda_telemetry::pq_events::duty::remember_message(
                         &signed.message.proof,
-                        serde_json::json!({ "topic": topic, "gossip_id": gid }),
+                        ethlambda_telemetry::pq_events::gossip::message(topic, gid),
                     );
                 }
             } else if outcome == Outcome::Ignore(IgnoreReason::Overloaded)
@@ -598,6 +598,7 @@ pub(crate) fn publish_pq_gossip(
         PqGossipObject::Aggregate {
             aggregate,
             attesting_indices,
+            ..
         } => {
             // Gossip never hands a node its own aggregate back.
             let _ = pool_aggregate(&server.store, aggregate, attesting_indices);
@@ -633,6 +634,10 @@ pub(crate) fn publish_pq_gossip(
     let pq_hook = if let Some(agg) = is_aggregate
         && ethlambda_telemetry::pq_events::is_enabled()
     {
+        let handoff = match &object {
+            PqGossipObject::Aggregate { handoff, .. } => handoff.clone().map(Box::new),
+            _ => None,
+        };
         let metadata = build_aggregate_metadata(agg, bytes.len(), Some(compressed.len()));
         let extra = ethlambda_telemetry::pq_events::duty::publication_metadata(
             slot,
@@ -644,6 +649,7 @@ pub(crate) fn publish_pq_gossip(
             aggregator_index: agg.message.aggregator_index,
             metadata,
             extra,
+            handoff,
             // Moved, not copied: the message ID is computed from it only
             // when `publish` does not return one.
             uncompressed: bytes,
@@ -665,6 +671,7 @@ pub(crate) fn publish_pq_gossip(
         PqGossipObject::Aggregate {
             aggregate,
             attesting_indices,
+            ..
         } => {
             let arrival = AggregateArrival {
                 decode_start: StdInstant::now(),

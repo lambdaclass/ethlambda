@@ -48,6 +48,9 @@ pub(crate) enum PqPublishHook {
         aggregator_index: u64,
         metadata: ethlambda_telemetry::pq_events::gossip::AggregateMetadata,
         extra: serde_json::Value,
+        /// Where the Beacon API gave the aggregate up for publication. Boxed
+        /// to keep the two variants near one size.
+        handoff: Option<Box<ethlambda_telemetry::pq_events::Point>>,
         /// The uncompressed payload the publish path already held, for the
         /// ID gossipsub gives the message: `publish` returns it only on
         /// success, and a duplicate or a failure still names it, computed
@@ -675,6 +678,7 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                         aggregator_index,
                         metadata,
                         extra,
+                        handoff,
                         uncompressed,
                         proof_key,
                     } => {
@@ -687,6 +691,7 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                         if let Some(pub_ref) = ethlambda_telemetry::pq_events::gossip::published(
                             &topic_str,
                             id_opt.as_deref(),
+                            handoff.as_deref(),
                             &requested,
                             &returned,
                             outcome,
@@ -1177,7 +1182,10 @@ mod tests {
             },
             "ethlambda-0",
         );
-        let publish_hook = ctx["hooks"]["publish"].as_str().unwrap();
+        let publish = &ctx["aggregate_transports"]["gossipsub"]["publish"];
+        // `Ok` needs one recipient's send queue to have taken the message.
+        assert_eq!(publish["acceptance"], "peer_queue");
+        let publish_hook = publish["code_location"].as_str().unwrap();
         for expected in [
             "accepted/none",
             "duplicate_suppressed/duplicate",
