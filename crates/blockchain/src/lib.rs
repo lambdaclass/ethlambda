@@ -40,9 +40,9 @@ use spawned_concurrency::error::ActorError;
 use spawned_concurrency::message::Message;
 use spawned_concurrency::protocol;
 use spawned_concurrency::send_handler;
-use spawned_concurrency::system::{ExecutionGroup, SystemError};
+use spawned_concurrency::system::ExecutionGroup;
 use spawned_concurrency::tasks::{
-    Actor, ActorRef, ActorStart, Context, Handler, JobKey, JobOptions, JobOutcome, send_after,
+    ActorRef, ActorStart, Context, Handler, JobKey, JobOptions, JobOutcome, StartError, send_after,
 };
 use tracing::{debug, error, info, trace, warn};
 
@@ -247,7 +247,7 @@ impl BlockChain {
         config: BlockChainConfig,
         events: EventBus,
         group: &ExecutionGroup,
-    ) -> Result<BlockChain, SystemError> {
+    ) -> Result<BlockChain, StartError> {
         assert_eq!(
             store.chain(),
             Chain::Lean,
@@ -355,7 +355,7 @@ impl BlockChain {
         engine: Option<EngineClient>,
         safe_slots_to_import_optimistically: u64,
         group: &ExecutionGroup,
-    ) -> Result<BlockChain, SystemError> {
+    ) -> Result<BlockChain, StartError> {
         assert_eq!(
             store.chain(),
             Chain::Beacon,
@@ -409,7 +409,7 @@ impl BlockChain {
         engine: Option<EngineClient>,
         safe_slots_to_import_optimistically: u64,
         group: &ExecutionGroup,
-    ) -> Result<BlockChain, SystemError> {
+    ) -> Result<BlockChain, StartError> {
         let genesis_time = store.config().genesis_time;
 
         // Payloads verified before a restart have no recorded verdict, since
@@ -451,7 +451,8 @@ impl BlockChain {
         }
         // Own thread: these handlers are long synchronous CPU that starves a
         // shared runtime. See this function's doc for what `group` must be.
-        .start_on(group)?;
+        .with_options(group)
+        .spawn()?;
         let time_until_genesis = (SystemTime::UNIX_EPOCH + Duration::from_secs(genesis_time))
             .duration_since(SystemTime::now())
             .unwrap_or_default();
@@ -6383,7 +6384,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_newer_keyed_job_fences_everything_the_older_one_has_queued() {
-        let actor = beacon_server(beacon_store_at_slot_10()).start();
+        let actor = beacon_server(beacon_store_at_slot_10())
+            .start()
+            .await
+            .expect("the beacon chain actor starts");
         let log = Log::default();
         // The first job emits at once, then keeps running; the second replaces
         // it while the first's emit sits in the mailbox behind it (both starts
@@ -6418,7 +6422,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_during_a_job_delivers_none_of_its_messages() {
-        let actor = beacon_server(beacon_store_at_slot_10()).start();
+        let actor = beacon_server(beacon_store_at_slot_10())
+            .start()
+            .await
+            .expect("the beacon chain actor starts");
         let log = Log::default();
         in_actor(
             &actor,
@@ -6440,7 +6447,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_panicking_job_ends_with_one_terminal_message() {
-        let actor = beacon_server(beacon_store_at_slot_10()).start();
+        let actor = beacon_server(beacon_store_at_slot_10())
+            .start()
+            .await
+            .expect("the beacon chain actor starts");
         let log = Log::default();
         in_actor(
             &actor,

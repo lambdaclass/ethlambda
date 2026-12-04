@@ -764,14 +764,14 @@ mod tests {
 
     /// A chain actor stand-in that takes every send and logs it.
     fn recording_chain(server: &mut P2PServer) -> MockRef {
-        let chain = Mock::new().allow_sends().start();
+        let chain = Mock::new().allow_sends().spawn();
         server.blockchain = Some(chain.to_p2p_to_block_chain_ref());
         chain
     }
 
     /// A chain actor stand-in that fails the test on any message at all.
     fn silent_chain(server: &mut P2PServer) -> MockRef {
-        let chain = Mock::new().start();
+        let chain = Mock::new().spawn();
         server.blockchain = Some(chain.to_p2p_to_block_chain_ref());
         chain
     }
@@ -1832,7 +1832,9 @@ mod tests {
         use spawned_concurrency::tasks::ActorStart as _;
         let server = unconnected_beacon_server(Config::mainnet(), 0)
             .await
-            .start();
+            .start()
+            .await
+            .expect("the p2p actor starts");
         in_actor(&server, move |_, ctx| {
             let job = ctx
                 .reserve_blocking_job(checks_options(deadline))

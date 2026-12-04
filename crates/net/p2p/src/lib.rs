@@ -85,9 +85,9 @@ use spawned_concurrency::error::ActorError;
 use spawned_concurrency::message::Message;
 use spawned_concurrency::protocol;
 use spawned_concurrency::send_handler;
-use spawned_concurrency::system::{ExecutionGroup, SystemError};
+use spawned_concurrency::system::ExecutionGroup;
 use spawned_concurrency::tasks::{
-    Actor, ActorRef, ActorStart, Context, Handler, send_after, spawn_listener,
+    ActorRef, ActorStart, Context, Handler, StartError, send_after, spawn_listener,
 };
 use tracing::{debug, info, trace, warn};
 
@@ -1190,7 +1190,7 @@ impl P2P {
         builder_market: SharedBuilderMarket,
         sync_committee_pool: SharedSyncCommitteePool,
         group: &ExecutionGroup,
-    ) -> Result<P2P, SystemError> {
+    ) -> Result<P2P, StartError> {
         let local_enr = match &discovery {
             Some(discovery) => Some(discovery.local_enr.clone()),
             None => {
@@ -1274,7 +1274,7 @@ impl P2P {
         };
         let scores_peers = server.peer_scoring.is_some();
         let discovery_enabled = server.discovery.is_some();
-        let handle = server.start_on(group)?;
+        let handle = server.with_options(group).spawn()?;
         // At once rather than a slot in: the swarm starts on placeholder
         // topic scores, and the head's are already known.
         if scores_peers {

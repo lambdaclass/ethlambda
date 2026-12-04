@@ -130,7 +130,7 @@ mod tests {
     #[tokio::test]
     async fn only_what_passes_is_forwarded_as_checked() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
-        let chain = Mock::new().allow_sends().start();
+        let chain = Mock::new().allow_sends().spawn();
         server.blockchain = Some(chain.to_p2p_to_block_chain_ref());
 
         // Nothing in the store is its parent.
@@ -161,7 +161,7 @@ mod tests {
     #[tokio::test]
     async fn a_gloas_sidecar_for_an_unknown_block_is_parked_and_a_future_one_dropped() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
-        let chain = Mock::new().allow_sends().start();
+        let chain = Mock::new().allow_sends().spawn();
         server.blockchain = Some(chain.to_p2p_to_block_chain_ref());
 
         let unknown_block = DataColumnSidecar::Gloas(gloas::DataColumnSidecar {

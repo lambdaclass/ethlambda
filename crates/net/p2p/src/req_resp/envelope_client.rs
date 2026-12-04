@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(done_rx.recv().await, Some(()));
 
         // An empty answer.
-        let chain = spawned_test::tasks::Mock::new().start();
+        let chain = spawned_test::tasks::Mock::new().spawn();
         server.blockchain = Some(chain.to_p2p_to_block_chain_ref());
         envelope_checks::check_and_forward_then(&server, Vec::new(), Some(callback(done_tx)));
         assert_eq!(done_rx.recv().await, Some(()));
@@ -699,7 +699,7 @@ mod tests {
         use crate::beacon::envelope_checks::tests::sent;
 
         let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
-        let chain = spawned_test::tasks::Mock::new().allow_sends().start();
+        let chain = spawned_test::tasks::Mock::new().allow_sends().spawn();
         server.blockchain = Some(chain.to_p2p_to_block_chain_ref());
         let root = H256::repeat_byte(3);
 

@@ -1733,7 +1733,7 @@ mod tests {
         use ethlambda_network_api::ToP2PToBlockChainRef as _;
         use ethlambda_network_api::p2p_to_block_chain::NewBeaconAggregate;
 
-        let chain = spawned_test::tasks::Mock::new().allow_sends().start();
+        let chain = spawned_test::tasks::Mock::new().allow_sends().spawn();
         server.blockchain = Some(chain.to_p2p_to_block_chain_ref());
         let aggregate = ethlambda_types::beacon::containers::SignedAggregateAndProof::Electra(
             electra_aggregate(5, 0),

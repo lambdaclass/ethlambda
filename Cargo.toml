@@ -94,9 +94,11 @@ base64 = "0.22"
 # Keep these direct dependencies on the same release to share actor types.
 # `metrics`: the actor runtime's own counters (mailbox depth, queue wait,
 # handler time, actor exits), appended to `/metrics` by ethlambda-rpc.
-spawned-concurrency = { version = "0.8.0", features = ["metrics"] }
-spawned-rt = { version = "0.8.0" }
-spawned-test = { version = "0.8.0" }
+# Pinned to a spawned git rev (the 0.9 unified start API) until 0.9.0 is on
+# crates.io; then move all three to `version = "0.9.0"`.
+spawned-concurrency = { git = "https://github.com/lambdaclass/spawned", rev = "8a9ace9d7bc5ed6098ab38a1d912f454193286ef", features = ["metrics"] }
+spawned-rt = { git = "https://github.com/lambdaclass/spawned", rev = "8a9ace9d7bc5ed6098ab38a1d912f454193286ef" }
+spawned-test = { git = "https://github.com/lambdaclass/spawned", rev = "8a9ace9d7bc5ed6098ab38a1d912f454193286ef" }
 tokio = "1.0"
 tokio-util = "0.7"
 

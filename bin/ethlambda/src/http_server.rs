@@ -22,7 +22,7 @@ use spawned_concurrency::send_handler;
 use spawned_concurrency::supervision::{
     Backoff, SupervisedChild, Supervisor, SupervisorConfig, SupervisorStrategy,
 };
-use spawned_concurrency::tasks::{Actor, Context, Handler};
+use spawned_concurrency::tasks::{Context, Handler};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 

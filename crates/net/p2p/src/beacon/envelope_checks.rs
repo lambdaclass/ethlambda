@@ -188,7 +188,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn envelopes_for_unknown_blocks_are_forwarded_in_order() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
-        let chain = Mock::new().allow_sends().start();
+        let chain = Mock::new().allow_sends().spawn();
         server.blockchain = Some(chain.to_p2p_to_block_chain_ref());
 
         check_and_forward(
