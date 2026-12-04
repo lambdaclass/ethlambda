@@ -147,24 +147,23 @@ async fn post_produce_pq_block(
         return ApiError::BadRequest("this endpoint serves PQ slots only").into_response();
     }
     if let Err(err) = refuse_future_slot(&config, slot) {
-        production_failed(slot);
         return err.into_response();
     }
     let Ok(randao_reveal) = pq::VrfProof::try_from(request.randao_reveal) else {
-        production_failed(slot);
         return ApiError::BadRequest("randao_reveal is VRF_TREE_DEPTH + 1 roots").into_response();
     };
     if sync_status.get() == SyncStatus::Syncing {
-        production_failed(slot);
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
     let Some(engine) = engine else {
-        production_failed(slot);
         return ApiError::ServiceUnavailable(
             "no execution client configured to build a payload with",
         )
         .into_response();
     };
+    // Set once the request is known to be the slot's proposer's (its
+    // randao_reveal verified): only then does its failure end the duty.
+    let mut proposer_request = false;
     match produce(
         &store,
         &engine,
@@ -177,6 +176,7 @@ async fn post_produce_pq_block(
         slot,
         randao_reveal,
         request.graffiti.unwrap_or(Bytes32::ZERO),
+        &mut proposer_request,
     )
     .await
     {
@@ -185,7 +185,9 @@ async fn post_produce_pq_block(
                 // Without the cache the envelope cannot carry its columns, so
                 // a block committing to blobs must not go out.
                 let Some(Extension(cache)) = blob_cache else {
-                    production_failed(slot);
+                    if proposer_request {
+                        production_failed(slot);
+                    }
                     return ApiError::Internal("no blob cache to publish the payload's blobs from")
                         .into_response();
                 };
@@ -194,16 +196,21 @@ async fn post_produce_pq_block(
             with_consensus_version(ssz_response(contents.to_ssz()), ForkName::Pq)
         }
         Err(err) => {
-            production_failed(slot);
+            if proposer_request {
+                production_failed(slot);
+            }
             err.into_response()
         }
     }
 }
 
-/// A production request for `slot` failed: this node's part in the slot's
-/// proposal duty ends here, since a validator client asks a node for one
-/// block per slot (asking again could only yield a second, slashable one).
+/// A production request for `slot`, verified as its proposer's, failed: this
+/// node's part in the slot's proposal duty ends here, since ethlambda's
+/// validator client asks a node for the slot's block once.
 fn production_failed(slot: Slot) {
+    if !ethlambda_telemetry::pq_events::is_enabled() {
+        return;
+    }
     ethlambda_telemetry::pq_events::duty::complete(
         &ethlambda_telemetry::pq_events::duty::proposal_key(slot),
         "failed",
@@ -224,6 +231,7 @@ async fn produce(
     slot: Slot,
     randao_reveal: pq::VrfProof,
     graffiti: Bytes32,
+    proposer_request: &mut bool,
 ) -> Result<(pq::BlockContents, PqPayloadBlobs), ApiError> {
     let config = store.config();
     let (head_root, head_state) = head(store)?;
@@ -247,6 +255,7 @@ async fn produce(
     if !is_valid_vrf_proof(&state, proposer, slot, &randao_reveal).unwrap_or(false) {
         return Err(ApiError::BadRequest("invalid randao_reveal"));
     }
+    *proposer_request = true;
     if ethlambda_telemetry::pq_events::is_enabled() {
         let proposal_ns = u128::from(config.genesis_time)
             .saturating_mul(1_000_000_000)

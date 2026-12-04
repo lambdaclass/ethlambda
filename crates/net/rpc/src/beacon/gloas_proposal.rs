@@ -1249,13 +1249,6 @@ async fn post_envelope_emitting(
     StatusCode::OK.into_response()
 }
 
-/// The PQ half of `publishExecutionPayloadEnvelope`: PQ's container, signed
-/// with leanXMSS at the slot's envelope leaf. The body carries no blobs: when
-/// the bid commits to some, they are the ones this node kept when it built
-/// the payload (`pq_proposal::PqBlobs`), and the data columns built from
-/// them are checked against the bid and gossiped with the envelope, as
-/// gloas's `Eth-Blob-Data-Included: false` path does: without verifying their
-/// cell proofs again, which this node's execution client computed.
 /// The `cl` measurement family's record of an envelope's publication, opened
 /// at its handoff to the p2p actor, before that actor's mailbox, from the
 /// envelope's own fields; `None` when the family is off.
@@ -1279,6 +1272,13 @@ fn envelope_publication(
     cl::Publication::new(object, cl::Role::ApiSubmission).map(Box::new)
 }
 
+/// The PQ half of `publishExecutionPayloadEnvelope`: PQ's container, signed
+/// with leanXMSS at the slot's envelope leaf. The body carries no blobs: when
+/// the bid commits to some, they are the ones this node kept when it built
+/// the payload (`pq_proposal::PqBlobs`), and the data columns built from
+/// them are checked against the bid and gossiped with the envelope, as
+/// gloas's `Eth-Blob-Data-Included: false` path does: without verifying their
+/// cell proofs again, which this node's execution client computed.
 async fn post_pq_envelope(
     store: &Store,
     p2p: &RpcToP2PRef,
