@@ -177,12 +177,43 @@ impl PqValidated {
         }
     }
 
+    /// Record when in its slot an accepted attestation or aggregate reached
+    /// this node, `received_at` being when it came off the wire.
+    ///
+    /// Only an accepted one is a sample. The offset is measured from the slot
+    /// the message itself names, so observing a message that merely decodes
+    /// would let any peer write the samples it likes: a slot long past reads
+    /// as the time since genesis, and such a message is ignored, which costs
+    /// its sender no score. An accepted vote is in the current or the
+    /// previous epoch, signed by its validator, and the first one for its
+    /// key, so a sample is a real vote's real arrival.
+    fn observe_vote_arrival(&self, store: &Store, received_at: StdInstant) {
+        let (kind, slot) = match self {
+            Self::Aggregate { signed, .. } => (
+                beacon_topics::BEACON_AGGREGATE_AND_PROOF,
+                signed.message.aggregate.data.slot,
+            ),
+            Self::Attestation { attestation, .. } => (
+                beacon_topics::BEACON_ATTESTATION_KIND,
+                attestation.data.slot,
+            ),
+            _ => return,
+        };
+        let since_arrival_ms = received_at.elapsed().as_millis() as u64;
+        let arrived_ms = unix_now_ms().saturating_sub(since_arrival_ms);
+        let offset = arrival_offset(&store.config().time_grid(), slot, arrived_ms);
+        metrics::observe_pq_gossip_arrival_offset(kind, offset);
+    }
+
     /// Hand the parts fork choice reads to the chain actor, given the gossip
     /// `outcome`: an aggregate's vote and a payload attestation only when
     /// accepted, an envelope also when queued (the actor holds one whose block
     /// it has not imported). Subnet attestations, slashings, bids and
     /// preferences stop at relay, as gloas's do.
     pub(crate) fn forward(self, server: &P2PServer, received_at: StdInstant, outcome: Outcome) {
+        if outcome == Outcome::Accept {
+            self.observe_vote_arrival(&server.store, received_at);
+        }
         if let Self::Aggregate {
             signed,
             attesting_indices,
@@ -419,18 +450,6 @@ pub(crate) fn triage(
     );
     let now_ms = unix_now_ms();
     let store = &server.store;
-    // When in its slot a vote reached this node, whatever the rules below
-    // make of it: gossipsub hands over each message once.
-    let vote_slot = match &decoded {
-        PqGossip::Aggregate(signed) => Some(signed.message.aggregate.data.slot),
-        PqGossip::Attestation(attestation) => Some(attestation.data.slot),
-        _ => None,
-    };
-    if let Some(slot) = vote_slot {
-        let arrived_ms = now_ms.saturating_sub(received_at.elapsed().as_millis() as u64);
-        let offset = arrival_offset(&store.config().time_grid(), slot, arrived_ms);
-        metrics::observe_pq_gossip_arrival_offset(metric_kind, offset);
-    }
     let cheap = match &decoded {
         PqGossip::Aggregate(signed) => {
             gossip::pq::aggregate_cheap_checks(&server.seen_aggregates, store, signed, now_ms)
@@ -711,21 +730,26 @@ mod tests {
         ));
     }
 
-    /// A vote that decodes is timed against its own slot under its topic
-    /// kind, an attestation's whatever subnet it came on, and whatever the
-    /// rules then make of it. A message that is not a vote is not.
+    /// A vote's arrival is a sample only once gossip validation accepted it,
+    /// under its topic kind. One that merely decodes names whatever slot its
+    /// sender chose, so neither decoding it nor any other verdict records
+    /// anything; nor does an accepted message that is not a vote.
     #[tokio::test]
-    async fn a_decoded_votes_arrival_is_recorded_under_its_topic_kind() {
+    async fn only_an_accepted_votes_arrival_is_recorded() {
         let server = unconnected_beacon_server(config(), 0).await;
-        let arrivals = |kind: &str| {
-            let series =
-                format!(r#"lean_beacon_pq_gossip_arrival_offset_seconds_count{{kind="{kind}"}}"#);
-            ethlambda_metrics::series_value(&series).unwrap_or(0.0)
+        let arrivals = || {
+            [
+                beacon_topics::BEACON_ATTESTATION_KIND,
+                beacon_topics::BEACON_AGGREGATE_AND_PROOF,
+            ]
+            .map(|kind| {
+                let series = format!(
+                    r#"lean_beacon_pq_gossip_arrival_offset_seconds_count{{kind="{kind}"}}"#
+                );
+                ethlambda_metrics::series_value(&series).unwrap_or(0.0)
+            })
         };
-        let (attestations, aggregates) = (
-            arrivals(beacon_topics::BEACON_ATTESTATION_KIND),
-            arrivals(beacon_topics::BEACON_AGGREGATE_AND_PROOF),
-        );
+        let before = arrivals();
 
         let attestation = pq::SingleAttestation {
             committee_index: 0,
@@ -733,8 +757,6 @@ mod tests {
             data: Default::default(),
             signature: Default::default(),
         };
-        let subnet_topic = format!("{}3", beacon_topics::BEACON_ATTESTATION_PREFIX);
-        assert!(triage_now(&server, &subnet_topic, &attestation.to_ssz()).is_some());
         let aggregate = pq::SignedAggregateAndProof {
             message: pq::AggregateAndProof {
                 aggregator_index: 0,
@@ -747,25 +769,42 @@ mod tests {
             },
             signature: Default::default(),
         };
+        let attestation_object = || PqValidated::Attestation {
+            attestation: Box::new(attestation.clone()),
+            subnet_id: 3,
+        };
+        let aggregate_object = || PqValidated::Aggregate {
+            signed: Box::new(aggregate.clone()),
+            attesting_indices: Vec::new(),
+            topic: String::new(),
+            pq_aggregate_id: None,
+        };
+
+        // Decoded off the wire, with the slot and signature a peer chose.
+        let subnet_topic = format!("{}3", beacon_topics::BEACON_ATTESTATION_PREFIX);
+        assert!(triage_now(&server, &subnet_topic, &attestation.to_ssz()).is_some());
         let aggregate_topic = beacon_topics::BEACON_AGGREGATE_AND_PROOF;
         assert!(triage_now(&server, aggregate_topic, &aggregate.to_ssz()).is_some());
-        // Not a vote, and not one that decodes.
-        let slashing = pq::ProposerSlashing::default();
-        triage_now(
+        // Every verdict but `Accept` that reaches `forward`.
+        for outcome in [
+            Outcome::Ignore(IgnoreReason::Overloaded),
+            Outcome::Queue(gossip::QueueReason::BlockUnknown),
+        ] {
+            attestation_object().forward(&server, Instant::now(), outcome);
+            aggregate_object().forward(&server, Instant::now(), outcome);
+        }
+        // Accepted, and not a vote.
+        PqValidated::ProposerSlashing(Box::default()).forward(
             &server,
-            beacon_topics::PROPOSER_SLASHING,
-            &slashing.to_ssz(),
+            Instant::now(),
+            Outcome::Accept,
         );
-        triage_now(&server, aggregate_topic, &[0xff; 9]);
+        assert_eq!(arrivals(), before);
 
-        assert_eq!(
-            arrivals(beacon_topics::BEACON_ATTESTATION_KIND) - attestations,
-            1.0
-        );
-        assert_eq!(
-            arrivals(beacon_topics::BEACON_AGGREGATE_AND_PROOF) - aggregates,
-            1.0
-        );
+        attestation_object().forward(&server, Instant::now(), Outcome::Accept);
+        assert_eq!(arrivals(), [before[0] + 1.0, before[1]]);
+        aggregate_object().forward(&server, Instant::now(), Outcome::Accept);
+        assert_eq!(arrivals(), [before[0] + 1.0, before[1] + 1.0]);
     }
 
     /// A block or a column takes the shared path under a PQ digest too.

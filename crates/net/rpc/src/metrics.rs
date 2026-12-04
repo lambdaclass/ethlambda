@@ -119,16 +119,21 @@ fn pq_proof_size_buckets() -> Vec<f64> {
     ]
 }
 
-/// Count `count` committees the aggregator seat at `position` was due to
-/// prove, by what became of them: `proved` before the seat's broadcast time,
-/// `late` (proved after it, and not used), `failed`, `already_proven` (an
-/// earlier seat of this node proved every vote collected) or `unproved` (the
-/// seat's time ran out first).
+/// Count `count` committee aggregates the aggregator seat at `position` was
+/// due to prove, by what became of them: `proved` before the seat's broadcast
+/// time, `late` (proved after it, and not used), `failed`, `already_proven`
+/// (an earlier seat of this node proved every signature collected) or
+/// `unproved` (the seat's time ran out first).
+///
+/// An aggregate is one committee's signatures on one vote, which is what a
+/// proof covers: a committee whose attesters disagree within the slot is due
+/// one per vote. A committee that collected no signature has none, and is
+/// counted once as `no_inputs`, so every committee of the seat leaves a trace.
 pub(crate) fn inc_pq_committee_proofs(position: u64, outcome: &str, count: u64) {
     static LEAN_BEACON_PQ_COMMITTEE_PROOFS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
         register_int_counter_vec!(
             "lean_beacon_pq_committee_proofs_total",
-            "Committees an aggregator seat of this node was due to prove, by seat and outcome",
+            "Committee aggregates an aggregator seat of this node was due to prove (one per vote a committee collected signatures for, and one for a committee that collected none), by seat and outcome",
             &["position", "outcome"]
         )
         .unwrap()

@@ -397,9 +397,9 @@ static LEAN_BEACON_GOSSIP_VALIDATION_SECONDS: LazyLock<HistogramVec> = LazyLock:
     .unwrap()
 });
 
-/// Record how far into its vote's slot a PQ attestation or aggregate reached
-/// this node, by topic kind (`beacon_attestation`,
-/// `beacon_aggregate_and_proof`: the `kind` values of
+/// Record how far into its vote's slot a PQ attestation or aggregate that
+/// gossip validation accepted reached this node, by topic kind
+/// (`beacon_attestation`, `beacon_aggregate_and_proof`: the `kind` values of
 /// `lean_beacon_gossip_validation_seconds`).
 ///
 /// The bounds follow a 12-second slot: attestations are due by 4.8 s, and the
@@ -409,7 +409,7 @@ pub fn observe_pq_gossip_arrival_offset(kind: &str, offset: std::time::Duration)
         || {
             register_histogram_vec!(
                 "lean_beacon_pq_gossip_arrival_offset_seconds",
-                "How far into its vote's slot a PQ attestation or aggregate arrived on gossip, by topic kind",
+                "How far into its vote's slot an accepted PQ attestation or aggregate arrived on gossip, by topic kind",
                 &["kind"],
                 vec![
                     0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 4.8, 6.0, 7.2, 7.5, 7.8, 8.1, 8.4,

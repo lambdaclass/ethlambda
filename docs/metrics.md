@@ -928,13 +928,13 @@ once the node has done the work they measure, and lean nodes never emit them.
 | `lean_beacon_pq_committee_proof_ready_offset_seconds` | Histogram | How far into its slot the proof was ready | Same | position=0..3 | 1, 2, 2.4, 3, 3.6, 4.2, 4.8, 5.1, 5.4, 5.7, 6, 6.3, 6.6, 6.9, 7.2, 7.8, 8.4, 9, 10, 12 |
 | `lean_beacon_pq_committee_proof_signatures` | Histogram | Signatures the proof proves | Same | | 1, 2, 4, … 4096 (powers of two) |
 | `lean_beacon_pq_committee_proof_size_bytes` | Histogram | Bytes size of the proof | Same | | 131072, 163840, 196608, 229376, 262144, 327680, 393216, 524288, 786432, 1048576 |
-| `lean_beacon_pq_committee_proofs_total` | Counter | Committees an aggregator seat of this node was due to prove, by what became of them | Once per seat, when its proving pass ends | position=0..3, outcome=proved,late,failed,already_proven,unproved | |
+| `lean_beacon_pq_committee_proofs_total` | Counter | Committee aggregates an aggregator seat of this node was due to prove, by what became of them | Once per seat, when its proving pass ends | position=0..3, outcome=proved,late,failed,already_proven,unproved,no_inputs | |
 | `lean_beacon_pq_merge_seconds` | Histogram | Time leanVM took to merge a block's attestation proofs into one | When a merge ends, in time or not | phase=ahead,production | 0.1, 0.2, 0.4, 0.6, 0.8, 1, 1.5, 2, 3, 4, 6, 8, 12 |
 | `lean_beacon_pq_merge_children` | Histogram | Child proofs the merge folded | Same | | 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64 |
 | `lean_beacon_pq_merged_proof_size_bytes` | Histogram | Bytes size of the merged proof | When a merge ends with a proof | | 131072, 163840, 196608, 229376, 262144, 327680, 393216, 524288, 786432, 1048576 |
 | `lean_beacon_pq_merges_total` | Counter | Packings with several proofs to merge, by what became of the merge | Once per such packing | phase=ahead,production, outcome=merged,failed,late,skipped | |
 | `lean_beacon_pq_proof_verification_seconds` | Histogram | Time to verify one attestation proof | On each aggregate that reached the proof check, and each block with attestations whose transition ran | kind=aggregate,block | 0.001, 0.0025, 0.005, 0.0075, 0.01, 0.015, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2 |
-| `lean_beacon_pq_gossip_arrival_offset_seconds` | Histogram | How far into its vote's slot an attestation or aggregate arrived on gossip | On each one decoded, before any rule judges it | kind=beacon_attestation,beacon_aggregate_and_proof | 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 4.8, 6, 7.2, 7.5, 7.8, 8.1, 8.4, 8.7, 9, 9.5, 10, 12, 24 |
+| `lean_beacon_pq_gossip_arrival_offset_seconds` | Histogram | How far into its vote's slot an attestation or aggregate arrived on gossip | On each one gossip validation accepted | kind=beacon_attestation,beacon_aggregate_and_proof | 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 4.8, 6, 7.2, 7.5, 7.8, 8.1, 8.4, 8.7, 9, 9.5, 10, 12, 24 |
 
 **Committee proofs.** `position` is the aggregator's seat in its committee's
 aggregation committee. Seat `p` stops collecting at 40% + `p` × 5% of the slot
@@ -946,13 +946,23 @@ histograms come from (cutoffs at 4.8, 5.4, 6.0 and 6.6 s, broadcasts at 7.2,
 any wait for a proof leanVM was already making, since it makes one at a time:
 a block-proof merge running at a seat's cutoff shows up here.
 
-`committee_proofs_total` is the ledger. `late` is a proof finished after its
-seat's broadcast time, which is discarded; `unproved` is a committee the seat
-ran out of time before starting; `already_proven` is one an earlier seat of
-this node proved in full, which is the staggered design working and not a
-miss. `late` or `unproved` climbing means the host's prover does not keep up
-with its committees: `ethlambda pq-prover-check` measures the same proof
-offline.
+`committee_proofs_total` is the ledger. Its unit is the aggregate: one
+committee's signatures on one vote, which is what one proof covers. A
+committee whose attesters all vote alike is due one; one whose attesters
+disagree within the slot (some saw the block, some did not) is due one per
+vote, each proved on its own, so the outcomes of a seat can add up to more than
+its committees. `proved` plus `late` is the sample count of
+`committee_proof_seconds`. `late` is a proof finished after its seat's
+broadcast time, which is discarded; `unproved` is an aggregate the seat ran out
+of time before starting; `already_proven` is one an earlier seat of this node
+proved in full, which is the staggered design working and not a miss;
+`no_inputs` is a committee that had collected no signature at the seat's
+cutoff, counted once, so there was nothing to prove. `late` or `unproved`
+climbing means the host's prover does not keep up with its committees:
+`ethlambda pq-prover-check` measures the same proof offline. `no_inputs`
+climbing means the committee's attestations are not reaching this node by the
+cutoff (the attestation subnet, or the attesters themselves), which no prover
+speed fixes.
 
 **Merges.** `phase` is `ahead` for the packing the chain actor starts a third
 of a slot before this node's proposal, and `production` for one block
@@ -972,10 +982,17 @@ node computes the state root of a block it produces. A block without
 attestations is not a sample.
 
 **Arrival.** Measured from the start of the vote's own slot, at the instant
-gossipsub delivered the message, so an aggregate that arrives a slot late
-reads over 12 s. It covers every attestation and aggregate that decodes,
-whatever validation then makes of it, and none of this node's own: gossip
-never hands a node its messages back. The time from arrival to verdict is
+gossipsub delivered the message (not the later one of its verdict), so an
+aggregate that arrives a slot late reads over 12 s. It covers the attestations
+and aggregates gossip validation accepted, and only those: the slot is the one
+the message names, so a message that was merely decoded could claim any slot
+and write any sample, at no cost to the peer sending it. An accepted vote is
+in the current or the previous epoch, signed by its validator and the first for
+its key. What is left out is therefore every vote ignored or rejected: a
+duplicate, an aggregate whose attesters an earlier one already covered, a vote
+whose block never imported, and all of them while the node is syncing. None of
+this node's own are samples either: gossip never hands a node its messages
+back. The time from arrival to verdict is
 `lean_beacon_gossip_validation_seconds`, under the same `kind` values.
 
 ---
