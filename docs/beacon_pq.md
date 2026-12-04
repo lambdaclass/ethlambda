@@ -76,7 +76,7 @@ changes.
 | Block production | `pq_block_production`, `rpc::beacon::pq_proposal` | self-build; attestations packed from validated aggregates, their proofs merged under a deadline; blobs, their columns gossiped with the envelope. Every block it built on the devnet was canonical on Lighthouse |
 | VRF tree | `ethlambda_crypto::vrf` | the specification's Keccak-256 tree over all `2^31` leaves, each `keccak256(vrf_seed \|\| le64(slot))`; known answers from ethereum-package's published state. Restorable from a compact state (root and leaf 0's branch), which the package publishes for its genesis validators and `ethlambda pq-keys` writes |
 | Validator client | `ethlambda_validator::pq` and the duty services | ERC-8517 account seeds (`m/5326/3600/<chain_id>/<role>/<account>`) loaded from ERC-8519 v5 `"leanxmss"` keystores, `--pq-mnemonic`, or `--pq-seeds-file`; attestations, aggregates, PTC votes, proposals and envelopes, each at its leaf; aggregators staggered by seat; run on devnets next to other clients' (see [Running a devnet](#running-a-devnet)) |
-| PQ telemetry | `ethlambda_telemetry::pq_events` | opt-in `--telemetry-events=pq` (`eth.telemetry/0.5` / registry `0.10.0` OTLP Logs over `grpc` and `http/protobuf` plus `pq_measurement_*` Prometheus exporter-health counters) on both `beacon` and `validator` |
+| Measurement telemetry | `ethlambda_telemetry::pq_events` | opt-in `--telemetry-events` (`eth.telemetry/0.5` / registry `0.10.0` OTLP Logs over `grpc` and `http/protobuf` plus `pq_measurement_*` Prometheus exporter-health counters): `pq` on `beacon` and `validator`, `cl` (blocks and payload envelopes) on `beacon` |
 | Aggregation | `rpc::beacon::pq_aggregation`, `pools::{PqSignaturePool, PqAggregatePool}` | the node collects its aggregators' committees' signatures and proves ahead with leanVM, seat by seat |
 | Beacon API | `rpc::beacon::{pool, pq_proposal, ptc, proposal}` | PQ attestations, aggregates (in and out), payload attestations, blocks, envelopes and `POST /eth/v1/validator/pq_blocks/{slot}`; the other endpoints refuse PQ's signed containers |
 
@@ -621,11 +621,38 @@ What the package does for ethlambda on a PQ network:
   beacon node's cutoff for a committee seat is the seat's broadcast time, where
   it stops proving and discards a proof finished later; the validator client's
   for a proposal is the slot's attestation time, where a block not yet handed
-  to the node is abandoned. To check the records against the spec's own schema
-  and tools, run
-  `PQ_EVENTS_DUMP=<file> cargo test -p ethlambda-telemetry --test pq_lifecycle`:
-  it writes every record that test exports as normalized JSON, the form
-  `schemas/pq.schema.json` validates.
+  to the node is abandoned, and stays unfinished there: the beacon node, the
+  one process that sees the libp2p publication, owns every duty, and the
+  validator client emits no duty events.
+- `ethlambda beacon` also accepts `cl` (`--telemetry-events=cl` or `pq,cl`):
+  the spec's consensus-object family, for signed beacon blocks and payload
+  envelopes under a gloas or PQ digest. `eth.cl.object_received` is a gossip
+  delivery's first observation, stamped before decompression;
+  `eth.cl.object_processed` one summary per delivery, from decode through the
+  gossip checks to the verdict reported to gossipsub (validation has no queue
+  in front of it, so `submitted`/`admission` are `not_applicable`), closed as
+  `expired` two slots on and `interrupted` at shutdown;
+  `eth.cl.object_publication` this node's Beacon API blocks and envelopes, from
+  the p2p handoff to gossipsub's `publish` result; `eth.cl.object_stage` the
+  block and envelope `import` at the commit, the envelope's
+  `data_availability` decision and its raw `engine_newPayloadV5` answer
+  (`execution`, only with `--execution-endpoint`). A stage names the gossip
+  attempt it belongs to through a token the object carries to the chain actor
+  (`BlockArrival`, `ImportTimings`, `HeldEnvelope`), never by matching a root;
+  req/resp deliveries are not receipts, and their stages name no owner.
+  `eth.cl.context` describes every hook and its boundaries.
+- The exporter is ethlambda's own (`prost` + `hyper`/`hyper-rustls` for gRPC
+  over HTTP/2, `reqwest` for `http/protobuf`; no OpenTelemetry SDK), scope
+  `ethlambda.eth.telemetry` version `0.10.0`. It reads every structured
+  `partial_success`, never retries one, retries a retryable failure twice,
+  and drains within the shutdown deadline, counting what it cuts off. Each
+  family announces its own context and its records wait for it.
+- To check the records against the spec's own schemas and tools, run
+  `PQ_EVENTS_DUMP=<file> cargo test -p ethlambda-telemetry --test pq_lifecycle`
+  and `CL_EVENTS_DUMP=<file> cargo test -p ethlambda-telemetry --test
+  cl_lifecycle`: each writes the records its test exports as normalized JSON,
+  the form `schemas/pq.schema.json`, `tools/cl.py` and `tools/readiness.py`
+  check.
 
 Before genesis, `docker run --rm --entrypoint ethlambda ethlambda:pq-local
 pq-prover-check` on a devnet host says whether its prover keeps up with a
