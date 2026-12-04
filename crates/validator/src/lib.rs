@@ -169,7 +169,7 @@ pub struct ValidatorConfig {
     pub init_slashing_protection: bool,
     /// Where precomputed VRF tree states are read from on a network that
     /// schedules PQ (an HTTP(S) URL or a file path), so a key's tree need
-    /// not be hashed in full. See [`pq::fetch_vrf_state`].
+    /// not be hashed in full (`load_vrf_states`, [`pq::adopt_vrf_state`]).
     pub vrf_state_url: Option<String>,
     /// Withhold every key's attestations and blocks until the beacon network
     /// has seen it stay silent for a full epoch, and stop if it does not. See
@@ -186,6 +186,66 @@ pub struct ValidatorConfig {
     /// votes when its payload does, rather than only at their deadlines. See
     /// [`head_monitor`].
     pub event_stream: bool,
+
+    /// Optional ERC-8517 mnemonic + account-range derivation for PQ validators
+    /// or builders (`--pq-mnemonic`).
+    pub pq_mnemonic: Option<PqMnemonicConfig>,
+
+    /// Optional file of ERC-8517 account seeds (`eth2-val-tools pq-seeds` JSON
+    /// lines / JSON list, or `0x`-hex lines) for PQ validators or builders
+    /// (`--pq-seeds-file`).
+    pub pq_seeds_file: Option<PathBuf>,
+
+    /// Optional comma-separated telemetry event families (`--telemetry-events`,
+    /// `pq` in `eth.telemetry/0.5`).
+    pub telemetry_events: Option<String>,
+
+    /// Client git commit reported in `pq.context`.
+    pub client_commit: String,
+}
+
+/// ERC-8517 mnemonic derivation parameters for `ethlambda validator`.
+#[derive(Clone)]
+pub struct PqMnemonicConfig {
+    pub mnemonic: zeroize::Zeroizing<String>,
+    pub passphrase: zeroize::Zeroizing<String>,
+    /// Explicit `chain_id`, or `None` to use the beacon node's
+    /// `DEPOSIT_CHAIN_ID`.
+    pub chain_id: Option<u64>,
+    pub role: ethlambda_crypto::pq_keys::PqRole,
+    pub account_min: u64,
+    pub account_max: u64,
+}
+
+impl PqMnemonicConfig {
+    pub fn new(
+        mnemonic: String,
+        passphrase: String,
+        chain_id: Option<u64>,
+        role: ethlambda_crypto::pq_keys::PqRole,
+        account_min: u64,
+        account_max: u64,
+    ) -> Self {
+        Self {
+            mnemonic: zeroize::Zeroizing::new(mnemonic),
+            passphrase: zeroize::Zeroizing::new(passphrase),
+            chain_id,
+            role,
+            account_min,
+            account_max,
+        }
+    }
+}
+
+impl std::fmt::Debug for PqMnemonicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqMnemonicConfig")
+            .field("chain_id", &self.chain_id)
+            .field("role", &self.role)
+            .field("account_min", &self.account_min)
+            .field("account_max", &self.account_max)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Builder proposals: register each validator with the beacon node's builder
@@ -279,7 +339,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         );
     }
     let store = ValidatorStore::from_definitions(&config.validators_dir, &definitions)?;
-    if store.is_empty() {
+    if store.is_empty() && config.pq_mnemonic.is_none() && config.pq_seeds_file.is_none() {
         warn!("No validators loaded; the client will idle");
     }
     metrics::set_validators_loaded(store.len() as u64);
@@ -340,6 +400,187 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
 
     let clock = SlotClock::from_config(genesis.genesis_time, &spec);
 
+    // A network scheduling the PQ fork: derive every PQ account's leanXMSS key
+    // from its ERC-8517 account seed (ERC-8519 v5 keystores, `--pq-mnemonic`,
+    // or `--pq-seeds-file`) before slashing protection, doppelganger and any
+    // duty run, so mnemonic- and seed-file-loaded accounts get their full
+    // 32-byte public keys and enter `ValidatorStore` ahead of those checks.
+    // BLS secret keys (`SigningMethod::LocalKeystore`) are never hashed into
+    // PQ seeds (`pq-devnet-2` / ERC-8517).
+    let pq_epoch = spec.fork_epoch(ethlambda_types::beacon::fork::ForkName::Pq);
+    if let Some(ref families) = config.telemetry_events {
+        ethlambda_telemetry::pq_events::event_families(families).map_err(Error::TelemetryConfig)?;
+        // Validate OTEL_* settings up front even if PQ is not scheduled, per spec.
+        ethlambda_telemetry::pq_events::ExportSettings::from_env("ethlambda-vc")
+            .map_err(Error::TelemetryConfig)?;
+        if pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
+            ethlambda_telemetry::pq_events::start(ethlambda_telemetry::pq_events::StartParams {
+                role: "vc",
+                network: spec.config_name.as_str(),
+                genesis_root: format!("0x{}", hex::encode(genesis.genesis_validators_root.0)),
+                genesis_time: genesis.genesis_time,
+                slot_duration: std::time::Duration::from_millis(spec.slot_duration_ms),
+                client_commit: &config.client_commit,
+                prover_revision: None,
+                prover_backend: None,
+                log_inverse_rate: None,
+                effective_prover_threads: None,
+            })
+            .map_err(Error::TelemetryConfig)?;
+        }
+    }
+    let mut vrf_startup: Option<Vec<BlsPubkey>> = None;
+    let current_slot = clock.now().unwrap_or(0);
+    if pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
+        let candidates = collect_pq_candidates(&store, &config, spec.deposit_chain_id).await?;
+        if !candidates.is_empty() {
+            let count = candidates.len();
+            let started = std::time::Instant::now();
+            pq::use_tree_store(&config.validators_dir);
+            let stored_by_param = pq::stored_tree_paths_by_param(&config.validators_dir);
+            let mut unstored: Vec<(usize, [u8; 32])> = Vec::new();
+            let mut stored_count = 0usize;
+            for (idx, candidate) in candidates.iter().enumerate() {
+                let has_stored = match candidate.existing_handle {
+                    Some(handle) => pq::has_stored_trees(&config.validators_dir, &handle),
+                    None => stored_by_param.contains_key(
+                        &ethlambda_crypto::pq_keys::xmss_public_param(&candidate.seed),
+                    ),
+                };
+                if has_stored {
+                    stored_count += 1;
+                } else {
+                    unstored.push((idx, *candidate.seed));
+                }
+            }
+            let cache = match &config.xmss_cache_url {
+                Some(source) if !unstored.is_empty() => {
+                    load_xmss_cache(beacon_node.as_ref(), &unstored, source.clone()).await
+                }
+                _ => HashMap::new(),
+            };
+            info!(
+                count,
+                pq_epoch,
+                stored_trees = stored_count,
+                cache_records = cache.len(),
+                "Deriving the validators' PQ keys (ERC-8517)"
+            );
+            let outcomes = tokio::task::spawn_blocking(move || {
+                use rayon::prelude::*;
+                candidates
+                    .into_par_iter()
+                    .enumerate()
+                    .map(|(idx, candidate)| {
+                        let stored_hint = candidate
+                            .existing_handle
+                            .is_none()
+                            .then(|| {
+                                let param =
+                                    ethlambda_crypto::pq_keys::xmss_public_param(&candidate.seed);
+                                stored_by_param.get(&param).map(PathBuf::as_path)
+                            })
+                            .flatten();
+                        let (handle, derived) = pq::derive_and_register_account(
+                            &candidate.seed,
+                            candidate.role,
+                            candidate.declared_pubkey,
+                            candidate.existing_handle,
+                            stored_hint,
+                            current_slot,
+                            cache.get(&idx),
+                        )
+                        .map_err(|reason| Error::Keystore {
+                            path: candidate.origin.clone(),
+                            reason,
+                        })?;
+                        if derived.source == pq::KeySource::CacheRefused {
+                            warn!(
+                                pubkey = %crate::beacon_node::dto::encode_hex(&handle.0),
+                                "The leanXMSS cache record is not this key's; built it instead"
+                            );
+                        }
+                        Ok((handle, candidate, derived))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await
+            .map_err(|err| Error::Io {
+                path: "PQ key derivation".into(),
+                source: std::io::Error::other(err.to_string()),
+            })??;
+
+            let mut validator_pubkeys = Vec::with_capacity(outcomes.len());
+            {
+                let mut store_guard = store.write().await;
+                for (handle, candidate, _) in &outcomes {
+                    if candidate.existing_handle.is_none() {
+                        store_guard.insert_pq_account(
+                            *handle,
+                            candidate.seed.clone(),
+                            candidate.declared_pubkey,
+                            candidate.path,
+                        );
+                    }
+                    if candidate.role == ethlambda_crypto::pq_keys::PqRole::Validator {
+                        validator_pubkeys.push(*handle);
+                    }
+                }
+                metrics::set_validators_loaded(store_guard.len() as u64);
+            }
+            let tally = |wanted| {
+                outcomes
+                    .iter()
+                    .filter(|(_, _, derived)| derived.source == wanted)
+                    .count()
+            };
+            let slowest = |time: fn(&pq::Derived) -> std::time::Duration| {
+                outcomes
+                    .iter()
+                    .map(|(_, _, derived)| time(derived))
+                    .max()
+                    .unwrap_or_default()
+                    .as_millis() as u64
+            };
+            info!(
+                count,
+                stored = tally(pq::KeySource::Stored),
+                cached = tally(pq::KeySource::Cached),
+                built = tally(pq::KeySource::Built) + tally(pq::KeySource::CacheRefused),
+                refused = tally(pq::KeySource::CacheRefused),
+                trees_built = outcomes
+                    .iter()
+                    .map(|(_, _, derived)| derived.trees_built)
+                    .sum::<usize>(),
+                slowest_key_ms = slowest(|derived| derived.key_time),
+                slowest_trees_ms = slowest(|derived| derived.tree_time),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Derived the validators' PQ keys"
+            );
+            let kept =
+                pq::open_leaf_record(&config.validators_dir, current_slot).map_err(|source| {
+                    Error::Io {
+                        path: config
+                            .validators_dir
+                            .join(pq::LEAF_RECORD_FILE)
+                            .display()
+                            .to_string(),
+                        source,
+                    }
+                })?;
+            info!(leaves = kept, "Opened the PQ leaf record");
+            vrf_startup = Some(validator_pubkeys);
+        } else if config.pq_mnemonic.is_some() || config.pq_seeds_file.is_some() {
+            warn!("PQ seed source yielded zero accounts; the client will idle");
+        }
+    } else if config.pq_mnemonic.is_some() || config.pq_seeds_file.is_some() {
+        return Err(Error::Keystore {
+            path: "--pq-mnemonic / --pq-seeds-file".to_string(),
+            reason: "post-quantum seed flags were given, but the beacon node's network does not schedule the PQ fork"
+                .to_string(),
+        });
+    }
+
     // After the beacon node names the chain, which the record must belong to,
     // and before any service that signs exists. Every loaded key must already
     // have a record, unless the operator said otherwise. That includes a key
@@ -392,127 +633,16 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     }
     let context = Arc::new(context);
 
-    // A network scheduling the PQ fork: derive every validator's leanXMSS key
-    // before any duty runs, since index lookup already needs the keys. Loaded
-    // from `xmss_cache_url` when it has the key, else built (about 2.4 s a
-    // key), the keys in parallel. Their VRF trees, which only proposals read
-    // and which take minutes each to hash, follow in the background.
-    let pq_epoch = context
-        .config
-        .fork_epoch(ethlambda_types::beacon::fork::ForkName::Pq);
-    if pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
-        let secrets: Vec<(BlsPubkey, [u8; 32])> = {
-            let store = store.read().await;
-            store
-                .pubkeys()
-                .into_iter()
-                .filter_map(|pubkey| match store.signer(&pubkey)? {
-                    keys::store::SigningMethod::LocalKeystore { secret_key } => {
-                        Some((pubkey, secret_key.to_bytes()))
-                    }
-                    // The PQ keys derive from the BLS secret, which a remote
-                    // signer never hands over: such a validator has no PQ key.
-                    keys::store::SigningMethod::Web3Signer { .. } => None,
-                })
-                .collect()
-        };
-        let count = secrets.len();
-        let pubkeys: Vec<BlsPubkey> = secrets.iter().map(|(pubkey, _)| *pubkey).collect();
-        let current_slot = clock.now().unwrap_or(0);
-        let started = std::time::Instant::now();
-        // The trees an earlier start built are read back first; only the keys
-        // with none stored need `xmss_cache_url`, and so the registry wait.
-        pq::use_tree_store(&config.validators_dir);
-        let (stored, unstored): (Vec<_>, Vec<_>) = secrets
-            .iter()
-            .partition(|(pubkey, _)| pq::has_stored_trees(&config.validators_dir, pubkey));
-        let unstored: Vec<(BlsPubkey, [u8; 32])> = unstored.into_iter().copied().collect();
-        let cache = match &config.xmss_cache_url {
-            Some(source) if !unstored.is_empty() => {
-                load_xmss_cache(beacon_node.as_ref(), &unstored, source.clone()).await
-            }
-            _ => HashMap::new(),
-        };
-        info!(
-            count,
-            pq_epoch,
-            stored_trees = stored.len(),
-            cache_records = cache.len(),
-            "Deriving the validators' PQ keys"
-        );
-        // leanVM derives a key on one thread, so the keys go across rayon's
-        // pool: one per core, not one OS thread per validator.
-        let derived = tokio::task::spawn_blocking(move || {
-            use rayon::prelude::*;
-            secrets
-                .par_iter()
-                .map(|(pubkey, secret)| {
-                    let derived =
-                        pq::derive_and_register(*pubkey, secret, current_slot, cache.get(pubkey));
-                    if derived.source == pq::KeySource::CacheRefused {
-                        warn!(
-                            pubkey = %crate::beacon_node::dto::encode_hex(&pubkey.0),
-                            "The leanXMSS cache record is not this key's; built it instead"
-                        );
-                    }
-                    derived
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|err| Error::Io {
-            path: "PQ key derivation".into(),
-            source: std::io::Error::other(err.to_string()),
-        })?;
-        let tally = |wanted| {
-            derived
-                .iter()
-                .filter(|derived| derived.source == wanted)
-                .count()
-        };
-        let slowest = |time: fn(&pq::Derived) -> std::time::Duration| {
-            derived
-                .iter()
-                .map(time)
-                .max()
-                .unwrap_or_default()
-                .as_millis() as u64
-        };
-        info!(
-            count,
-            stored = tally(pq::KeySource::Stored),
-            cached = tally(pq::KeySource::Cached),
-            built = tally(pq::KeySource::Built) + tally(pq::KeySource::CacheRefused),
-            refused = tally(pq::KeySource::CacheRefused),
-            trees_built = derived
-                .iter()
-                .map(|derived| derived.trees_built)
-                .sum::<usize>(),
-            slowest_key_ms = slowest(|derived| derived.key_time),
-            slowest_trees_ms = slowest(|derived| derived.tree_time),
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "Derived the validators' PQ keys"
-        );
-        // Before any duty signs: the leaves a previous run signed stay spent.
-        let kept =
-            pq::open_leaf_record(&config.validators_dir, current_slot).map_err(|source| {
-                Error::Io {
-                    path: config
-                        .validators_dir
-                        .join(pq::LEAF_RECORD_FILE)
-                        .display()
-                        .to_string(),
-                    source,
-                }
-            })?;
-        info!(leaves = kept, "Opened the PQ leaf record");
+    if let Some(validator_pubkeys) = vrf_startup {
         prepare_bottom_trees(clock.clone(), current_slot);
-        prepare_vrf_trees(
-            pubkeys,
-            config.validators_dir.clone(),
-            config.vrf_state_url.clone(),
-            beacon_node.clone(),
-        );
+        if !validator_pubkeys.is_empty() {
+            prepare_vrf_trees(
+                validator_pubkeys,
+                config.validators_dir.clone(),
+                config.vrf_state_url.clone(),
+                beacon_node.clone(),
+            );
+        }
     }
 
     // Every node's stream, read until `run` returns and `_monitor` with it.
@@ -704,6 +834,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                         registrable,
                         resolved: refreshed_entries,
                     }) => {
+                        duties.schedule_pq_telemetry(epoch, &clock);
                         last_epoch = Some(epoch);
                         resubscribe = moved;
                         to_register = Some(registrable);
@@ -927,6 +1058,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         check.abort();
     }
     schedule_task.abort();
+    ethlambda_telemetry::pq_events::shutdown(std::time::Duration::from_secs(2)).await;
     stopped
 }
 
@@ -1484,6 +1616,18 @@ async fn propose<B: BeaconNodeApi + 'static>(
                 "Block proposal ran past the point attesters stop waiting and was abandoned"
             );
             metrics::inc_block_proposal_failures();
+            // The cutoff the budget above runs to, in UTC: the slot's
+            // attestation time, not a fresh reading. Recorded only for a PQ
+            // duty not yet handed to the node: one that was may already be
+            // published.
+            let cutoff_ns = clock
+                .attestation_time(slot)
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos() as u64);
+            ethlambda_telemetry::pq_events::duty::missed_deadline(
+                &ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+                cutoff_ns,
+            );
         }
         Err(err) => {
             error!(%slot, validator = duty.validator_index, %err, "Failed to propose this slot's block");
@@ -1791,41 +1935,46 @@ fn prepare_vrf_trees<B: BeaconNodeApi + 'static>(
             let stored = count - pending.len();
             let mut loaded = 0usize;
             if let Some(source) = vrf_state_url.filter(|_| !pending.is_empty()) {
-                let indices = runtime.block_on(resolve_indices(beacon_node.as_ref(), &pending));
-                let states =
-                    pq::RecordFile::new(reqwest::Client::new(), source, ethlambda_crypto::vrf::STATE_RECORD_SIZE);
-                let mut fetched = runtime.block_on(fetch_vrf_states(&states, &pending, &indices));
-                pending.retain(|pubkey| {
-                    let encoded = crate::beacon_node::dto::encode_hex(&pubkey.0);
-                    let Some(&index) = indices.get(pubkey) else {
-                        warn!(pubkey = %encoded, "No validator index for this key; hashing its VRF tree");
-                        return true;
-                    };
-                    let record = match fetched.remove(pubkey) {
-                        Some(Ok(Some(record))) => record,
-                        Some(Ok(None)) => {
-                            warn!(pubkey = %encoded, index, "The VRF state file has no record for this validator; hashing its tree");
-                            return true;
+                let states = pq::RecordFile::new(
+                    reqwest::Client::new(),
+                    source,
+                    ethlambda_crypto::vrf::STATE_RECORD_SIZE,
+                );
+                let mut adopted = std::collections::HashSet::new();
+                let mut refused = 0usize;
+                let mut first_refusal = None;
+                let mut misses = runtime.block_on(load_vrf_states(
+                    beacon_node.as_ref(),
+                    &states,
+                    &pending,
+                    |pubkey, index, record| {
+                        if adopt_vrf_record(
+                            &pubkey,
+                            index,
+                            &record,
+                            &validators_dir,
+                            &mut refused,
+                            &mut first_refusal,
+                        ) {
+                            adopted.insert(pubkey);
                         }
-                        Some(Err(err)) => {
-                            warn!(pubkey = %encoded, index, %err, "Could not fetch this validator's VRF state; hashing its tree");
-                            return true;
-                        }
-                        // Not fetched: the source failed its first record,
-                        // which `fetch_vrf_states` reported.
-                        None => return true,
-                    };
-                    match pq::adopt_vrf_state(pubkey, &record, &validators_dir) {
-                        Ok(()) => {
-                            loaded += 1;
-                            false
-                        }
-                        Err(err) => {
-                            warn!(pubkey = %encoded, index, %err, "Refused this validator's VRF state; hashing its tree");
-                            true
-                        }
-                    }
-                });
+                    },
+                ));
+                misses.refused = refused;
+                loaded = adopted.len();
+                pending.retain(|pubkey| !adopted.contains(pubkey));
+                if !pending.is_empty() {
+                    warn!(
+                        source = states.source(),
+                        loaded,
+                        no_index = misses.no_index,
+                        no_record = misses.no_record,
+                        unreadable = misses.unreadable,
+                        refused = misses.refused,
+                        first_refusal = first_refusal.as_deref().unwrap_or("-"),
+                        "Some keys' VRF states were not in the state file; hashing their trees instead"
+                    );
+                }
             }
             if !pending.is_empty() {
                 info!(
@@ -1966,7 +2115,9 @@ fn prepare_bottom_trees(clock: SlotClock, current_slot: Slot) {
 
 /// How long [`load_xmss_cache`] waits for the beacon node's registry before
 /// building every key instead: [`REGISTRY_ATTEMPTS`] tries this far apart,
-/// about two minutes. [`resolve_indices`] retries as often.
+/// about two minutes. [`resolve_indices`] retries at the same interval, with
+/// no cap while the node is unreachable or syncing and this cap once a synced
+/// node still knows none of the keys.
 ///
 /// Short, because nothing waits on the node more than this: no key signs
 /// until the cache is read, and no proposal is made until the VRF trees
@@ -1990,11 +2141,260 @@ const RECORD_FETCHES: usize = 16;
 /// source that fails leaves those keys out, and [`pq::derive_and_register`]
 /// builds them. A record is only offered here; it is checked against the
 /// seed and the registered key when loaded.
-async fn load_xmss_cache<B: BeaconNodeApi>(
+struct PqSeedCandidate {
+    origin: String,
+    seed: zeroize::Zeroizing<[u8; 32]>,
+    role: ethlambda_crypto::pq_keys::PqRole,
+    path: Option<ethlambda_crypto::pq_keys::PqAccountPath>,
+    declared_pubkey: Option<[u8; 32]>,
+    existing_handle: Option<BlsPubkey>,
+}
+
+/// Gather and validate every ERC-8517 account seed from ERC-8519 keystores,
+/// `--pq-mnemonic`, and `--pq-seeds-file`, refusing any seed, `chain_id`,
+/// role or account index outside ERC-8517's bounds or belonging to a
+/// different network (`deposit_chain_id`).
+async fn collect_pq_candidates(
+    store: &RwLock<ValidatorStore>,
+    config: &ValidatorConfig,
+    deposit_chain_id: u64,
+) -> Result<Vec<PqSeedCandidate>> {
+    use ethlambda_crypto::pq_keys::{
+        HARDENED_OFFSET, PqAccountPath, account_seed, bip39_seed_with_passphrase,
+    };
+
+    let mut candidates = Vec::new();
+    let mut bls_only_count = 0usize;
+    {
+        let store = store.read().await;
+        for pubkey in store.pubkeys() {
+            match store.signer(&pubkey) {
+                Some(keys::store::SigningMethod::PqAccount {
+                    account_seed,
+                    declared_pubkey,
+                    path,
+                }) => {
+                    if let Some(parsed) = path
+                        && parsed.chain_id != deposit_chain_id
+                    {
+                        return Err(Error::Keystore {
+                            path: crate::beacon_node::dto::encode_hex(&pubkey.0),
+                            reason: format!(
+                                "ERC-8519 keystore path is for chain_id {}, but the beacon node's DEPOSIT_CHAIN_ID is {deposit_chain_id}",
+                                parsed.chain_id
+                            ),
+                        });
+                    }
+                    candidates.push(PqSeedCandidate {
+                        origin: crate::beacon_node::dto::encode_hex(&pubkey.0),
+                        seed: (*account_seed).clone(),
+                        role: keys::keystore::Keystore::pq_role(path),
+                        path,
+                        declared_pubkey,
+                        existing_handle: Some(pubkey),
+                    });
+                }
+                Some(keys::store::SigningMethod::LocalKeystore { .. }) => {
+                    bls_only_count += 1;
+                }
+                Some(keys::store::SigningMethod::Web3Signer { .. }) | None => {}
+            }
+        }
+    }
+    if bls_only_count > 0 {
+        warn!(
+            bls_keystores = bls_only_count,
+            "Loaded EIP-2335 (v4) BLS keystores on a network scheduling the PQ fork: \
+             PQ keys derive from ERC-8517 account seeds (ERC-8519 v5 keystores, --pq-mnemonic, \
+             or --pq-seeds-file), never from BLS secret keys"
+        );
+    }
+
+    if let Some(mnemonic_cfg) = &config.pq_mnemonic {
+        let chain_id = mnemonic_cfg.chain_id.unwrap_or(deposit_chain_id);
+        if !(1..HARDENED_OFFSET).contains(&chain_id) {
+            return Err(Error::Keystore {
+                path: "--pq-chain-id".to_string(),
+                reason: format!("chain_id {chain_id} is outside [1, {HARDENED_OFFSET})"),
+            });
+        }
+        if chain_id != deposit_chain_id {
+            return Err(Error::Keystore {
+                path: "--pq-chain-id".to_string(),
+                reason: format!(
+                    "configured PQ chain_id {chain_id} disagrees with the beacon node's DEPOSIT_CHAIN_ID ({deposit_chain_id})"
+                ),
+            });
+        }
+        if mnemonic_cfg.account_min > mnemonic_cfg.account_max {
+            return Err(Error::Keystore {
+                path: "--pq-account-min / --pq-account-max".to_string(),
+                reason: format!(
+                    "account_min ({}) exceeds account_max ({})",
+                    mnemonic_cfg.account_min, mnemonic_cfg.account_max
+                ),
+            });
+        }
+        if mnemonic_cfg.account_max > HARDENED_OFFSET {
+            return Err(Error::Keystore {
+                path: "--pq-account-max".to_string(),
+                reason: format!(
+                    "account_max ({}) exceeds ERC-8517's limit ({HARDENED_OFFSET})",
+                    mnemonic_cfg.account_max
+                ),
+            });
+        }
+        let root_seed = zeroize::Zeroizing::new(bip39_seed_with_passphrase(
+            &mnemonic_cfg.mnemonic,
+            &mnemonic_cfg.passphrase,
+        ));
+        for account in mnemonic_cfg.account_min..mnemonic_cfg.account_max {
+            let path = PqAccountPath::new(chain_id, mnemonic_cfg.role, account).map_err(|err| {
+                Error::Keystore {
+                    path: "--pq-mnemonic".to_string(),
+                    reason: err.to_string(),
+                }
+            })?;
+            let derived =
+                account_seed(&*root_seed, chain_id, mnemonic_cfg.role, account).map_err(|err| {
+                    Error::Keystore {
+                        path: path.to_string(),
+                        reason: err.to_string(),
+                    }
+                })?;
+            candidates.push(PqSeedCandidate {
+                origin: path.to_string(),
+                seed: zeroize::Zeroizing::new(derived),
+                role: mnemonic_cfg.role,
+                path: Some(path),
+                declared_pubkey: None,
+                existing_handle: None,
+            });
+        }
+    }
+
+    if let Some(seeds_path) = &config.pq_seeds_file {
+        let parsed = parse_pq_seeds_file(seeds_path, deposit_chain_id)?;
+        candidates.extend(parsed);
+    }
+
+    Ok(candidates)
+}
+
+#[derive(serde::Deserialize)]
+struct RawSeedEntry {
+    #[serde(default)]
+    path: Option<String>,
+    account_seed: String,
+}
+
+fn parse_pq_seeds_file(
+    path: &std::path::Path,
+    deposit_chain_id: u64,
+) -> Result<Vec<PqSeedCandidate>> {
+    use ethlambda_crypto::pq_keys::{PqAccountPath, PqRole};
+
+    let display = path.display().to_string();
+    let contents =
+        zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|source| Error::Io {
+            path: display.clone(),
+            source,
+        })?);
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let decode_seed = |hex_str: &str, entry_origin: &str| -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        let bytes = hex::decode(hex_str.trim().trim_start_matches("0x")).map_err(|err| {
+            Error::Keystore {
+                path: entry_origin.to_string(),
+                reason: format!("account_seed is not valid hex: {err}"),
+            }
+        })?;
+        let array: [u8; 32] = bytes.try_into().map_err(|got: Vec<u8>| Error::Keystore {
+            path: entry_origin.to_string(),
+            reason: format!("account_seed must be 32 bytes, got {} bytes", got.len()),
+        })?;
+        Ok(zeroize::Zeroizing::new(array))
+    };
+    let build_candidate = |raw_path: Option<String>,
+                           raw_seed: &str,
+                           index: usize|
+     -> Result<PqSeedCandidate> {
+        let origin = format!("{display}#{index}");
+        let parsed_path = match raw_path.as_deref() {
+            None | Some("") => None,
+            Some(text) => {
+                let parsed = PqAccountPath::parse(text).map_err(|err| Error::Keystore {
+                    path: origin.clone(),
+                    reason: err.to_string(),
+                })?;
+                if parsed.chain_id != deposit_chain_id {
+                    return Err(Error::Keystore {
+                        path: origin,
+                        reason: format!(
+                            "seed path {parsed} is for chain_id {}, expected DEPOSIT_CHAIN_ID {deposit_chain_id}",
+                            parsed.chain_id
+                        ),
+                    });
+                }
+                Some(parsed)
+            }
+        };
+        let role = parsed_path.map_or(PqRole::Validator, |p| p.role);
+        let seed = decode_seed(raw_seed, &origin)?;
+        Ok(PqSeedCandidate {
+            origin,
+            seed,
+            role,
+            path: parsed_path,
+            declared_pubkey: None,
+            existing_handle: None,
+        })
+    };
+
+    if trimmed.starts_with('[') {
+        let entries: Vec<RawSeedEntry> =
+            serde_json::from_str(trimmed).map_err(|err| Error::Keystore {
+                path: display.clone(),
+                reason: format!("invalid pq-seeds JSON list: {err}"),
+            })?;
+        return entries
+            .into_iter()
+            .enumerate()
+            .map(|(idx, entry)| build_candidate(entry.path, &entry.account_seed, idx))
+            .collect();
+    }
+
+    let mut out = Vec::new();
+    for (line_no, line) in contents.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('{') {
+            let entry: RawSeedEntry =
+                serde_json::from_str(line).map_err(|err| Error::Keystore {
+                    path: format!("{display}:{}", line_no + 1),
+                    reason: format!("invalid pq-seeds JSON line: {err}"),
+                })?;
+            out.push(build_candidate(
+                entry.path,
+                &entry.account_seed,
+                line_no + 1,
+            )?);
+        } else {
+            out.push(build_candidate(None, line, line_no + 1)?);
+        }
+    }
+    Ok(out)
+}
+
+async fn load_xmss_cache<B: BeaconNodeApi, K: Copy + Eq + std::hash::Hash + Send>(
     beacon_node: &B,
-    keys: &[(BlsPubkey, [u8; 32])],
+    keys: &[(K, [u8; 32])],
     source: String,
-) -> HashMap<BlsPubkey, pq::XmssCacheRecord> {
+) -> HashMap<K, pq::XmssCacheRecord> {
     use futures_util::StreamExt as _;
 
     let mut registry = None;
@@ -2026,9 +2426,9 @@ async fn load_xmss_cache<B: BeaconNodeApi>(
         );
     }
     let file = pq::RecordFile::new(reqwest::Client::new(), source, pq::XMSS_CACHE_RECORD_SIZE);
-    let fetch = |(pubkey, (index, registered)): (BlsPubkey, (u64, [u8; 32]))| {
+    let fetch = |(handle, (index, registered)): (K, (u64, [u8; 32]))| {
         let file = &file;
-        async move { (pubkey, index, registered, file.fetch(index).await) }
+        async move { (handle, index, registered, file.fetch(index).await) }
     };
     let mut wanted = indices.into_iter();
     // One record first, alone: a server that ignores the range sends the
@@ -2079,31 +2479,111 @@ async fn load_xmss_cache<B: BeaconNodeApi>(
     records
 }
 
-/// Each of `pubkeys`' validator index, from the beacon node, retried as
-/// [`load_xmss_cache`] retries the registry while the node is not answering
-/// (a validator client may start before its node). Keys the node does not
-/// know are left out.
+/// Each of `pubkeys`' validator index, from the beacon node. Keys the node
+/// does not know are left out.
+///
+/// While the node is unreachable or still syncing/optimistic, this retries
+/// every [`REGISTRY_RETRY`] with no limit, unlike [`load_xmss_cache`]'s
+/// bounded wait: giving up there costs seconds of building per key, whereas
+/// giving up here costs minutes of hashing per key (hours for a few hundred),
+/// and a validator client whose node cannot serve duties has no proposal to
+/// make meanwhile.
+///
+/// Once a healthy, synced node answers `Ok([])` [`REGISTRY_ATTEMPTS`] times in
+/// a row (~2 minutes), the keys are treated as not yet registered on-chain
+/// (for instance, keys loaded ahead of deposit inclusion), and an empty map is
+/// returned so [`prepare_vrf_trees`] can precompute their VRF trees before
+/// activation instead of waiting forever.
 async fn resolve_indices<B: BeaconNodeApi>(
     beacon_node: &B,
     pubkeys: &[BlsPubkey],
-) -> std::collections::HashMap<BlsPubkey, u64> {
-    for attempt in 1..=REGISTRY_ATTEMPTS {
+) -> HashMap<BlsPubkey, u64> {
+    if pubkeys.is_empty() {
+        return HashMap::new();
+    }
+    let mut attempt = 0u32;
+    let mut synced_empty_attempts = 0u32;
+    loop {
+        attempt += 1;
         match beacon_node.validator_indices(pubkeys).await {
-            Ok(entries) => {
+            Ok(entries) if !entries.is_empty() => {
                 return entries
                     .into_iter()
                     .map(|entry| (entry.pubkey, entry.index))
                     .collect();
             }
+            Ok(_) => match beacon_node.is_optimistic_or_syncing().await {
+                Ok(false) => {
+                    synced_empty_attempts += 1;
+                    if synced_empty_attempts >= REGISTRY_ATTEMPTS {
+                        warn!(
+                            attempts = synced_empty_attempts,
+                            keys = pubkeys.len(),
+                            "Synced beacon node knows none of these keys; hashing their VRF trees instead of waiting further"
+                        );
+                        return HashMap::new();
+                    }
+                    if worth_a_warning(attempt) {
+                        warn!(
+                            attempt,
+                            keys = pubkeys.len(),
+                            "The beacon node knows none of these keys yet; asking again before looking up their VRF states"
+                        );
+                    }
+                }
+                Ok(true) => {
+                    synced_empty_attempts = 0;
+                    if worth_a_warning(attempt) {
+                        warn!(
+                            attempt,
+                            keys = pubkeys.len(),
+                            "Beacon node is still syncing or optimistic and knows none of these keys yet; retrying"
+                        );
+                    }
+                }
+                Err(err) => {
+                    synced_empty_attempts = 0;
+                    if worth_a_warning(attempt) {
+                        warn!(
+                            attempt,
+                            %err,
+                            "Could not check beacon node sync status while resolving validator indices; retrying"
+                        );
+                    }
+                }
+            },
             Err(err) => {
+                synced_empty_attempts = 0;
                 if worth_a_warning(attempt) {
                     warn!(attempt, %err, "Could not resolve validator indices for the VRF states; retrying");
                 }
-                tokio::time::sleep(REGISTRY_RETRY).await;
             }
         }
+        tokio::time::sleep(REGISTRY_RETRY).await;
     }
-    std::collections::HashMap::new()
+}
+
+/// Checks `record` (fetched at validator `index`) against `pubkey`'s VRF seed,
+/// storing and adopting the tree when accepted, or counting the refusal in
+/// `refused` and recording the first error in `first_refusal`.
+fn adopt_vrf_record(
+    pubkey: &BlsPubkey,
+    index: u64,
+    record: &[u8],
+    validators_dir: &std::path::Path,
+    refused: &mut usize,
+    first_refusal: &mut Option<String>,
+) -> bool {
+    match pq::adopt_vrf_state(pubkey, record, validators_dir) {
+        Ok(()) => true,
+        Err(err) => {
+            let encoded = crate::beacon_node::dto::encode_hex(&pubkey.0);
+            debug!(pubkey = %encoded, index, %err, "Refused this validator's VRF state");
+            *refused += 1;
+            first_refusal.get_or_insert_with(|| err.to_string());
+            false
+        }
+    }
 }
 
 /// Whether a startup retry's `attempt` is logged: the first and every fifth,
@@ -2113,40 +2593,173 @@ fn worth_a_warning(attempt: u32) -> bool {
     attempt == 1 || attempt.is_multiple_of(5)
 }
 
-/// Each of `pubkeys`' VRF state record from `states`, at the validator index
-/// `indices` gives it (a key with none is left out), [`RECORD_FETCHES`] at a
-/// time: sixteen fetched one after another took longer than a slot.
+/// How many times one VRF state record is read before its key is hashed
+/// instead, [`REGISTRY_RETRY`] apart and doubling: about half a minute in all.
+/// A read that fails is a server or disk that failed for now, and one key's
+/// hashing costs minutes.
+const STATE_READ_ATTEMPTS: u32 = 5;
+
+/// Per-attempt HTTP timeout once the initial probe ([`pq::WHOLE_FILE_TIMEOUT`])
+/// has succeeded: either a whole-file `200 OK` response is already cached in
+/// memory, or the server honors `Range` and each request transfers a single
+/// 1,028-byte record.
+const STATE_RECORD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How many keys got no VRF state from the state file, by reason. The
+/// reasons point at different fixes, so they are reported apart.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct VrfStateMisses {
+    /// The beacon node does not know the key: not a validator on this chain.
+    no_index: usize,
+    /// The file has no record at the key's index: it covers fewer validators.
+    no_record: usize,
+    /// The record could not be read, or the state source was abandoned after
+    /// an earlier record failed [`STATE_READ_ATTEMPTS`] tries.
+    unreadable: usize,
+    /// The record is not the key's: another key set, or another VRF rule.
+    /// Counted by the caller, which checks each record against its seed.
+    refused: usize,
+}
+
+/// Streams each of `pubkeys`' VRF state record from `states` into `on_record`
+/// as it arrives, at the validator index the beacon node gives it
+/// ([`resolve_indices`]), [`RECORD_FETCHES`] at a time: sixteen fetched one
+/// after another took longer than a slot, and adopting on arrival lets earlier
+/// keys propose even if later reads stall.
 ///
 /// The first record is fetched alone, as [`load_xmss_cache`] does: a server
 /// that ignores the range sends the whole file, which `states` then keeps
-/// rather than being sent it once per key. A source that fails it is
-/// reported here, once, and nothing else is fetched.
-async fn fetch_vrf_states(
+/// rather than being sent it once per key. Once any record (the first or a
+/// later one) still fails after [`STATE_READ_ATTEMPTS`], the source is
+/// reported once, in-flight reads are dropped, and the remaining keys are
+/// counted `unreadable` so their VRF trees start hashing without incurring
+/// per-key retry rounds across thousands of validators.
+async fn load_vrf_states<B: BeaconNodeApi>(
+    beacon_node: &B,
     states: &pq::RecordFile,
     pubkeys: &[BlsPubkey],
-    indices: &HashMap<BlsPubkey, u64>,
-) -> HashMap<BlsPubkey, std::result::Result<Option<Vec<u8>>, String>> {
+    on_record: impl FnMut(BlsPubkey, u64, Vec<u8>),
+) -> VrfStateMisses {
+    load_vrf_states_with_timing(
+        beacon_node,
+        states,
+        pubkeys,
+        REGISTRY_RETRY,
+        pq::WHOLE_FILE_TIMEOUT,
+        STATE_RECORD_TIMEOUT,
+        on_record,
+    )
+    .await
+}
+
+async fn load_vrf_states_with_timing<B: BeaconNodeApi>(
+    beacon_node: &B,
+    states: &pq::RecordFile,
+    pubkeys: &[BlsPubkey],
+    retry_delay: std::time::Duration,
+    first_timeout: std::time::Duration,
+    record_timeout: std::time::Duration,
+    mut on_record: impl FnMut(BlsPubkey, u64, Vec<u8>),
+) -> VrfStateMisses {
     use futures_util::StreamExt as _;
 
-    let fetch =
-        |(pubkey, index): (BlsPubkey, u64)| async move { (pubkey, states.fetch(index).await) };
-    let mut wanted = pubkeys
-        .iter()
-        .filter_map(|pubkey| Some((*pubkey, *indices.get(pubkey)?)));
-    let Some(first) = wanted.next() else {
-        return HashMap::new();
-    };
-    let (pubkey, first) = fetch(first).await;
-    if let Err(err) = &first {
-        warn!(source = states.source(), %err, "Could not read the VRF states; hashing every tree");
-        return HashMap::new();
+    let indices = resolve_indices(beacon_node, pubkeys).await;
+    let mut misses = VrfStateMisses::default();
+    let mut wanted = Vec::with_capacity(indices.len());
+    for pubkey in pubkeys {
+        match indices.get(pubkey) {
+            Some(&index) => wanted.push((*pubkey, index)),
+            None => {
+                let encoded = crate::beacon_node::dto::encode_hex(&pubkey.0);
+                debug!(pubkey = %encoded, "The beacon node does not know this key; no VRF state to look up");
+                misses.no_index += 1;
+            }
+        }
     }
-    let rest: Vec<_> = futures_util::stream::iter(wanted)
-        .map(fetch)
-        .buffer_unordered(RECORD_FETCHES)
-        .collect()
-        .await;
-    std::iter::once((pubkey, first)).chain(rest).collect()
+    let total_wanted = wanted.len();
+    let mut wanted = wanted.into_iter();
+    let Some((first_pubkey, first_index)) = wanted.next() else {
+        return misses;
+    };
+    match read_vrf_state(states, first_index, retry_delay, first_timeout).await {
+        Ok(Some(record)) => on_record(first_pubkey, first_index, record),
+        Ok(None) => {
+            debug!(
+                index = first_index,
+                "The VRF state file has no record for this validator"
+            );
+            misses.no_record += 1;
+        }
+        Err(err) => {
+            warn!(
+                source = states.source(),
+                index = first_index,
+                %err,
+                "Could not read the VRF states; hashing every tree"
+            );
+            misses.unreadable += total_wanted;
+            return misses;
+        }
+    }
+    let mut completed = 1usize;
+    let mut rest = futures_util::stream::iter(wanted)
+        .map(|(pubkey, index)| async move {
+            (
+                pubkey,
+                index,
+                read_vrf_state(states, index, retry_delay, record_timeout).await,
+            )
+        })
+        .buffer_unordered(RECORD_FETCHES);
+    while let Some((pubkey, index, fetched)) = rest.next().await {
+        match fetched {
+            Ok(Some(record)) => {
+                completed += 1;
+                on_record(pubkey, index, record);
+            }
+            Ok(None) => {
+                completed += 1;
+                debug!(index, "The VRF state file has no record for this validator");
+                misses.no_record += 1;
+            }
+            Err(err) => {
+                let remaining = total_wanted - completed;
+                warn!(
+                    source = states.source(),
+                    index,
+                    remaining,
+                    %err,
+                    "Could not read the VRF states; hashing the remaining trees"
+                );
+                misses.unreadable += remaining;
+                break;
+            }
+        }
+    }
+    misses
+}
+
+/// One VRF state record, read up to [`STATE_READ_ATTEMPTS`] times. A record
+/// the file does not have is an answer, not a failure, and is not asked
+/// again.
+async fn read_vrf_state(
+    states: &pq::RecordFile,
+    index: u64,
+    initial_delay: std::time::Duration,
+    timeout: std::time::Duration,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    let mut delay = initial_delay;
+    for attempt in 1..STATE_READ_ATTEMPTS {
+        match states.fetch_with_timeout(index, timeout).await {
+            Ok(record) => return Ok(record),
+            Err(err) => {
+                debug!(index, attempt, %err, "Could not read a VRF state record; retrying");
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+        }
+    }
+    states.fetch_with_timeout(index, timeout).await
 }
 
 /// Whether a validator whose Beacon API `status` is this one is sent a builder
@@ -2415,6 +3028,435 @@ mod tests {
         let records = load_xmss_cache(&node, &keys, "/nonexistent".to_string()).await;
         assert!(records.is_empty());
         assert_eq!(started.elapsed(), REGISTRY_RETRY * (REGISTRY_ATTEMPTS - 1));
+    }
+
+    #[derive(Debug, Default)]
+    struct VrfStates {
+        records: HashMap<BlsPubkey, (u64, Vec<u8>)>,
+        misses: VrfStateMisses,
+    }
+
+    async fn collect_vrf_states<B: BeaconNodeApi>(
+        beacon_node: &B,
+        states: &pq::RecordFile,
+        pubkeys: &[BlsPubkey],
+    ) -> VrfStates {
+        let mut records = HashMap::new();
+        let misses = load_vrf_states(beacon_node, states, pubkeys, |pubkey, index, record| {
+            records.insert(pubkey, (index, record));
+        })
+        .await;
+        VrfStates { records, misses }
+    }
+
+    /// A state file of `count` records, each filled with its index.
+    fn state_file(directory: &tempfile::TempDir, count: u8) -> String {
+        let path = directory.path().join("states.vrf");
+        let file: Vec<u8> = (0..count)
+            .flat_map(|index| [index; ethlambda_crypto::vrf::STATE_RECORD_SIZE])
+            .collect();
+        std::fs::write(&path, file).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    fn states(source: String) -> pq::RecordFile {
+        pq::RecordFile::new(
+            reqwest::Client::new(),
+            source,
+            ethlambda_crypto::vrf::STATE_RECORD_SIZE,
+        )
+    }
+
+    /// Each known key gets the record at its own index; a key the node does
+    /// not know and a key past the file's end are counted apart.
+    #[tokio::test]
+    async fn each_known_key_gets_the_state_record_at_its_index() {
+        let mut node = node();
+        node.validators[1].index = 5;
+        let directory = tempfile::tempdir().unwrap();
+        let states = states(state_file(&directory, 3));
+        let keys = [pubkey(1), pubkey(2), pubkey(3)];
+
+        let found = collect_vrf_states(&node, &states, &keys).await;
+        // pubkey(1) is index 11, past the three records; pubkey(2) is 5, too.
+        assert!(found.records.is_empty());
+        assert_eq!(
+            found.misses,
+            VrfStateMisses {
+                no_index: 1,
+                no_record: 2,
+                ..VrfStateMisses::default()
+            }
+        );
+
+        node.validators[0].index = 2;
+        let found = collect_vrf_states(&node, &states, &keys).await;
+        let (index, record) = &found.records[&pubkey(1)];
+        assert_eq!(*index, 2);
+        assert_eq!(*record, vec![2; ethlambda_crypto::vrf::STATE_RECORD_SIZE]);
+        assert_eq!(found.misses.no_record, 1);
+    }
+
+    /// A node that does not answer for longer than the leanXMSS cache waits
+    /// does not cost every key its state: the lookup waits for it, and the
+    /// records are read once it answers.
+    #[tokio::test(start_paused = true)]
+    async fn the_vrf_state_lookup_waits_for_the_beacon_node() {
+        let mut node = node();
+        node.validators[0].index = 0;
+        let node = Arc::new(node.failing_call("validator_indices", "down"));
+        let late = REGISTRY_RETRY * (REGISTRY_ATTEMPTS * 3);
+        let answering = node.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(late).await;
+            answering.stop_failing("validator_indices");
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let states = states(state_file(&directory, 1));
+
+        let started = tokio::time::Instant::now();
+        let found = collect_vrf_states(node.as_ref(), &states, &[pubkey(1)]).await;
+        assert!(started.elapsed() >= late);
+        assert!(found.records.contains_key(&pubkey(1)));
+        assert_eq!(found.misses, VrfStateMisses::default());
+    }
+
+    /// A synced node that answers with no known keys is asked again briefly,
+    /// then given up after `REGISTRY_ATTEMPTS` so not-yet-deposited keys still
+    /// get their VRF trees precomputed instead of waiting forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_knows_none_of_the_keys_is_asked_again_then_bounded() {
+        let mut node = node();
+        node.validators.clear();
+        let node = Arc::new(node);
+        let asked = node.clone();
+        let indices =
+            tokio::spawn(async move { resolve_indices(asked.as_ref(), &[pubkey(1)]).await });
+        tokio::time::sleep(REGISTRY_RETRY * 10).await;
+        assert!(!indices.is_finished());
+        assert!(node.validator_indices_call_count() > 1);
+
+        let resolved = indices.await.unwrap();
+        assert!(resolved.is_empty());
+        assert_eq!(
+            node.validator_indices_call_count(),
+            REGISTRY_ATTEMPTS as usize
+        );
+    }
+
+    /// While the beacon node reports itself as syncing, empty `validator_indices`
+    /// answers do not burn the synced fallback cap: the lookup waits past
+    /// `REGISTRY_ATTEMPTS` and resolves the key once a synced node answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_syncing_node_with_no_keys_waits_past_the_synced_cap() {
+        let mut syncing = node();
+        syncing.syncing = true;
+        syncing.validators.clear();
+
+        let mut synced = node();
+        synced.validators[0].index = 0;
+        let synced = synced
+            .failing_call("validator_indices", "down")
+            .failing_call("is_syncing", "down");
+        let fallback = Arc::new(FallbackBeaconNode::new(vec![syncing, synced]));
+        let late = REGISTRY_RETRY * (REGISTRY_ATTEMPTS * 3);
+        let ready = fallback.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(late).await;
+            ready.nodes()[1].stop_failing("is_syncing");
+            ready.nodes()[1].stop_failing("validator_indices");
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let states = states(state_file(&directory, 1));
+
+        let started = tokio::time::Instant::now();
+        let found = collect_vrf_states(fallback.as_ref(), &states, &[pubkey(1)]).await;
+        assert!(started.elapsed() >= late);
+        assert!(found.records.contains_key(&pubkey(1)));
+    }
+
+    /// A record at the right index that fails `adopt_vrf_state` is not adopted,
+    /// increments `refused`, and captures the first refusal reason.
+    #[test]
+    fn refused_vrf_states_are_counted_with_the_first_reason() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut refused = 0usize;
+        let mut first_refusal = None;
+        let bad_a = vec![0xaa; ethlambda_crypto::vrf::STATE_RECORD_SIZE];
+        let bad_b = vec![0xbb; ethlambda_crypto::vrf::STATE_RECORD_SIZE];
+        assert!(!adopt_vrf_record(
+            &pubkey(91),
+            0,
+            &bad_a,
+            directory.path(),
+            &mut refused,
+            &mut first_refusal,
+        ));
+        assert!(!adopt_vrf_record(
+            &pubkey(92),
+            1,
+            &bad_b,
+            directory.path(),
+            &mut refused,
+            &mut first_refusal,
+        ));
+        assert_eq!(refused, 2);
+        assert!(first_refusal.is_some());
+    }
+
+    /// A state file that cannot be read is retried a bounded number of
+    /// times, then every key is counted unreadable and left to be hashed.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_state_file_is_retried_then_given_up() {
+        let mut node = node();
+        node.validators[0].index = 0;
+        let directory = tempfile::tempdir().unwrap();
+        let gone = directory
+            .path()
+            .join("missing")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let started = tokio::time::Instant::now();
+        let found = collect_vrf_states(&node, &states(gone), &[pubkey(1), pubkey(2)]).await;
+        assert!(found.records.is_empty());
+        assert_eq!(found.misses.unreadable, 2);
+        // 2 + 4 + 8 + 16 seconds between the five reads.
+        assert_eq!(started.elapsed(), REGISTRY_RETRY * 15);
+    }
+
+    /// Parses `bytes=<start>-<end>` into the record index (`start / STATE_RECORD_SIZE`).
+    fn requested_record_index(headers: &axum::http::HeaderMap) -> u64 {
+        let range = headers
+            .get(axum::http::header::RANGE)
+            .and_then(|value| value.to_str().ok())
+            .expect("Range header");
+        let start: u64 = range
+            .strip_prefix("bytes=")
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|num| num.parse().ok())
+            .expect("byte range start");
+        start / ethlambda_crypto::vrf::STATE_RECORD_SIZE as u64
+    }
+
+    /// A remote state source that serves early records and then starts failing
+    /// (503) or hanging delivers the early records on arrival and cuts off
+    /// after one retry cycle instead of retrying every remaining batch of
+    /// `RECORD_FETCHES` keys independently.
+    #[tokio::test]
+    async fn a_state_source_that_fails_or_hangs_after_the_first_record_cuts_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let key_count = (RECORD_FETCHES * 3 + 2) as u8; // 50 keys (> 3 batches)
+        let keys: Vec<BlsPubkey> = (1..=key_count).map(pubkey).collect();
+        let mut mock = node();
+        mock.validators = keys
+            .iter()
+            .enumerate()
+            .map(|(idx, &pk)| ValidatorEntry {
+                index: idx as u64,
+                pubkey: pk,
+                status: "active_ongoing".to_string(),
+            })
+            .collect();
+
+        // Case 1: indices 0 and 1 succeed (206), indices >= 2 return 503.
+        let failing_hits = Arc::new(AtomicUsize::new(0));
+        let app_503 = {
+            let failing_hits = failing_hits.clone();
+            axum::Router::new().route(
+                "/states.vrf",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let failing_hits = failing_hits.clone();
+                    async move {
+                        let idx = requested_record_index(&headers);
+                        if idx < 2 {
+                            (
+                                axum::http::StatusCode::PARTIAL_CONTENT,
+                                vec![idx as u8; ethlambda_crypto::vrf::STATE_RECORD_SIZE],
+                            )
+                        } else {
+                            failing_hits.fetch_add(1, Ordering::SeqCst);
+                            (axum::http::StatusCode::SERVICE_UNAVAILABLE, Vec::new())
+                        }
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app_503).await.unwrap() });
+
+        let mut received_503 = HashMap::new();
+        let first_seen_before_retries_ended = Arc::new(AtomicUsize::new(usize::MAX));
+        let misses = load_vrf_states_with_timing(
+            &mock,
+            &states(format!("http://{address}/states.vrf")),
+            &keys,
+            std::time::Duration::from_millis(2),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+            |pk, idx, record| {
+                if idx == 0 {
+                    first_seen_before_retries_ended
+                        .store(failing_hits.load(Ordering::SeqCst), Ordering::SeqCst);
+                }
+                received_503.insert(pk, (idx, record));
+            },
+        )
+        .await;
+
+        assert_eq!(
+            first_seen_before_retries_ended.load(Ordering::SeqCst),
+            0,
+            "record 0 must be delivered before later records even start failing"
+        );
+        assert!(received_503.contains_key(&pubkey(1)));
+        assert_eq!(
+            received_503.len() + misses.unreadable,
+            keys.len(),
+            "every key is either delivered or counted unreadable"
+        );
+        let hits = failing_hits.load(Ordering::SeqCst);
+        let max_cutoff_hits = (RECORD_FETCHES + 1) * STATE_READ_ATTEMPTS as usize;
+        assert!(
+            hits <= max_cutoff_hits,
+            "expected source-wide cutoff (<= {max_cutoff_hits} failing requests), got {hits}"
+        );
+
+        // Case 2: indices 0 and 1 succeed (206), indices >= 2 hang forever.
+        let hanging_hits = Arc::new(AtomicUsize::new(0));
+        let app_hang = {
+            let hanging_hits = hanging_hits.clone();
+            axum::Router::new().route(
+                "/states.vrf",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let hanging_hits = hanging_hits.clone();
+                    async move {
+                        let idx = requested_record_index(&headers);
+                        if idx < 2 {
+                            (
+                                axum::http::StatusCode::PARTIAL_CONTENT,
+                                vec![idx as u8; ethlambda_crypto::vrf::STATE_RECORD_SIZE],
+                            )
+                        } else {
+                            hanging_hits.fetch_add(1, Ordering::SeqCst);
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        }
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app_hang).await.unwrap() });
+
+        let mut received_hang = HashMap::new();
+        let started = std::time::Instant::now();
+        let misses = load_vrf_states_with_timing(
+            &mock,
+            &states(format!("http://{address}/states.vrf")),
+            &keys,
+            std::time::Duration::from_millis(2),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(40),
+            |pk, idx, record| {
+                received_hang.insert(pk, (idx, record));
+            },
+        )
+        .await;
+
+        // Both index 0 (probed first) and index 1 (answered immediately while
+        // indices 2..=16 hung for 5 * 40ms) are delivered before the cutoff.
+        assert_eq!(received_hang.len(), 2);
+        assert!(received_hang.contains_key(&pubkey(1)));
+        assert!(received_hang.contains_key(&pubkey(2)));
+        assert_eq!(misses.unreadable, keys.len() - 2);
+        assert!(
+            hanging_hits.load(Ordering::SeqCst) <= max_cutoff_hits,
+            "hanging source must cut off after the first batch instead of trying all 48 keys"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "50 keys on a hanging source must cut off in one retry window, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The initial probe keeps `pq::WHOLE_FILE_TIMEOUT` (120s) so a server that
+    /// ignores `Range` and streams the full `.vrf` file slower than
+    /// `STATE_RECORD_TIMEOUT` still succeeds on the probe and serves every
+    /// remaining key from memory.
+    #[tokio::test]
+    async fn a_slow_whole_file_state_source_succeeds_under_the_probe_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert_eq!(pq::WHOLE_FILE_TIMEOUT, std::time::Duration::from_secs(120));
+
+        let keys = [pubkey(1), pubkey(2), pubkey(3)];
+        let mut mock = node();
+        mock.validators = vec![
+            ValidatorEntry {
+                index: 0,
+                pubkey: pubkey(1),
+                status: "active_ongoing".to_string(),
+            },
+            ValidatorEntry {
+                index: 1,
+                pubkey: pubkey(2),
+                status: "active_ongoing".to_string(),
+            },
+            ValidatorEntry {
+                index: 2,
+                pubkey: pubkey(3),
+                status: "active_ongoing".to_string(),
+            },
+        ];
+
+        let whole: Vec<u8> = (0..3u8)
+            .flat_map(|idx| [idx; ethlambda_crypto::vrf::STATE_RECORD_SIZE])
+            .collect();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let hits = hits.clone();
+            axum::Router::new().route(
+                "/states.vrf",
+                axum::routing::get(move || {
+                    let hits = hits.clone();
+                    let whole = whole.clone();
+                    async move {
+                        let hit = hits.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(hit, 0, "whole-file response must be cached on first probe");
+                        // Slower than `record_timeout` (10ms), well within `first_timeout` (500ms).
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        (axum::http::StatusCode::OK, whole)
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut received = HashMap::new();
+        let misses = load_vrf_states_with_timing(
+            &mock,
+            &states(format!("http://{address}/states.vrf")),
+            &keys,
+            std::time::Duration::from_millis(2),
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(10),
+            |pk, idx, record| {
+                received.insert(pk, (idx, record));
+            },
+        )
+        .await;
+
+        assert_eq!(misses, VrfStateMisses::default());
+        assert_eq!(received.len(), 3);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     fn pubkey(byte: u8) -> BlsPubkey {
@@ -3619,5 +4661,79 @@ mod tests {
             "got {stopped:?}"
         );
         assert_eq!(before.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn collect_pq_candidates_derives_erc8517_and_refuses_bls_or_wrong_network() {
+        use ethlambda_crypto::pq_keys::PqRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seeds_path = dir.path().join("seeds.jsonl");
+        std::fs::write(
+            &seeds_path,
+            r#"{"path":"m/5326/3600/3151908/1/0","account_seed":"0x1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        )
+        .unwrap();
+
+        let mut store = ValidatorStore::new();
+        // A BLS v4 key in the store must never be hashed into a PQ seed.
+        store
+            .insert_secret("bls-test", &[1u8; 32])
+            .expect("valid bls scalar");
+        let store = RwLock::new(store);
+
+        let mnemonic = "giant issue aisle success illegal bike spike question tent bar rely \
+                        arctic volcano long crawl hungry vocal artwork sniff fantasy very lucky \
+                        have athlete";
+        let config = ValidatorConfig {
+            beacon_nodes: vec!["http://localhost:5052".into()],
+            validators_dir: dir.path().to_path_buf(),
+            secrets_dir: dir.path().join("secrets"),
+            metrics: "127.0.0.1:0".parse().unwrap(),
+            graffiti: Bytes32::ZERO,
+            suggested_fee_recipient: None,
+            keymanager: None,
+            web3signer_url: None,
+            gas_limit: None,
+            builder: None,
+            builder_min_bid: 0,
+            init_slashing_protection: false,
+            vrf_state_url: None,
+            doppelganger_protection: false,
+            xmss_cache_url: None,
+            event_stream: false,
+            pq_mnemonic: Some(PqMnemonicConfig::new(
+                mnemonic.into(),
+                String::new(),
+                None,
+                PqRole::Validator,
+                0,
+                2,
+            )),
+            pq_seeds_file: Some(seeds_path),
+            telemetry_events: None,
+            client_commit: String::new(),
+        };
+
+        let candidates = collect_pq_candidates(&store, &config, 3_151_908)
+            .await
+            .expect("valid ERC-8517 candidates");
+        assert_eq!(
+            candidates.len(),
+            3,
+            "2 mnemonic validators + 1 builder seed"
+        );
+        assert_eq!(
+            hex::encode(*candidates[0].seed),
+            "55fbb215782cdb01ef92bcbdea7b437a5515b505513175c63c89155c75204f8e"
+        );
+        assert_eq!(
+            hex::encode(*candidates[1].seed),
+            "fd3783c0cad0af04cbca453c255fae510bb581569e125798d321be01fb45de13"
+        );
+        assert_eq!(candidates[2].role, PqRole::Builder);
+
+        // Wrong network chain_id is refused rather than reused across networks.
+        assert!(collect_pq_candidates(&store, &config, 1).await.is_err());
     }
 }

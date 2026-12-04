@@ -162,16 +162,29 @@ struct ConfigRow {
 }
 
 /// Every [`ConfigRow`], in no particular order.
-const CONFIG_ROWS: &[ConfigRow] = &[ConfigRow {
-    name: "GAS_LIMIT_SCHEDULE",
-    key: b"config_gas_limit_schedule",
-    encode: |config| config.gas_limit_schedule.to_row_ssz(),
-    decode: |bytes, config| {
-        config.gas_limit_schedule = GasLimitSchedule::from_row_ssz(bytes)?;
-        Ok(())
+const CONFIG_ROWS: &[ConfigRow] = &[
+    ConfigRow {
+        name: "GAS_LIMIT_SCHEDULE",
+        key: b"config_gas_limit_schedule",
+        encode: |config| config.gas_limit_schedule.to_row_ssz(),
+        decode: |bytes, config| {
+            config.gas_limit_schedule = GasLimitSchedule::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.gas_limit_schedule = from.gas_limit_schedule.clone(),
     },
-    copy: |from, into| into.gas_limit_schedule = from.gas_limit_schedule.clone(),
-}];
+    ConfigRow {
+        name: "X_COMMITTEE_COUNTS",
+        key: b"config_x_committee_counts",
+        encode: |config| config.x_committee_counts.to_row_ssz(),
+        decode: |bytes, config| {
+            config.x_committee_counts =
+                ethlambda_types::beacon::config::CommitteeCounts::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.x_committee_counts = from.x_committee_counts.clone(),
+    },
+];
 
 /// The `Metadata` entries that store `config`: [`KEY_CONFIG`] and every
 /// [`CONFIG_ROWS`] row. Written together, so the rows can never describe two
@@ -9395,6 +9408,9 @@ mod tests {
             gas_limit: 200_000_000,
         }]
         .into();
+        config.x_committee_counts =
+            ethlambda_types::beacon::config::CommitteeCounts::try_new(vec![16, 8, 4, 2, 1])
+                .unwrap();
         config
     }
 
@@ -9450,8 +9466,9 @@ mod tests {
 
         let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
         assert!(store.config().gas_limit_schedule.is_empty());
+        assert!(store.config().x_committee_counts.is_empty());
         let (filled, missing) = store.fill_missing_config_keys(&scheduled);
-        assert_eq!(missing, ["GAS_LIMIT_SCHEDULE"]);
+        assert_eq!(missing, ["GAS_LIMIT_SCHEDULE", "X_COMMITTEE_COUNTS"]);
         assert_eq!(filled, scheduled);
 
         // What a resume does next: the file's config, rows included.
@@ -9460,6 +9477,10 @@ mod tests {
         assert_eq!(
             reopened.config().gas_limit_schedule,
             scheduled.gas_limit_schedule
+        );
+        assert_eq!(
+            reopened.config().x_committee_counts,
+            scheduled.x_committee_counts
         );
         assert!(
             reopened

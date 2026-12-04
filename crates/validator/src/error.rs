@@ -12,8 +12,11 @@
 
 use ethlambda_types::beacon::primitives::{BlsPubkey, ValidatorIndex};
 
-/// The EIP-2335 keystore schema version this client understands.
+/// The EIP-2335 BLS keystore schema version this client understands.
 pub const EIP2335_KEYSTORE_VERSION: u64 = 4;
+
+/// The ERC-8519 post-quantum (`"leanxmss"`) keystore schema version.
+pub const ERC8519_KEYSTORE_VERSION: u64 = 5;
 
 /// Why a beacon node request failed, classified at construction.
 ///
@@ -142,10 +145,14 @@ pub enum Error {
     /// values here, or a different one from what this process already runs.
     #[error("cannot run the beacon node's preset: {0}")]
     Preset(String),
+    #[error("telemetry configuration error: {0}")]
+    TelemetryConfig(String),
 
     #[error("keystore {path}: {reason}")]
     Keystore { path: String, reason: String },
-    #[error("unsupported keystore version {0}, expected {EIP2335_KEYSTORE_VERSION}")]
+    #[error(
+        "unsupported keystore version {0}, expected {EIP2335_KEYSTORE_VERSION} or {ERC8519_KEYSTORE_VERSION}"
+    )]
     KeystoreVersion(u64),
     #[error("keystore password did not match the checksum")]
     KeystoreBadPassword,
@@ -285,6 +292,7 @@ impl Error {
             | Self::SlashingProtection { .. }
             | Self::SlashingProtectionUnusable { .. }
             | Self::Io { .. }
+            | Self::TelemetryConfig(_)
             | Self::Unflushed { .. } => false,
         }
     }

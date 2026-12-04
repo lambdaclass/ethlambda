@@ -323,9 +323,56 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
         Err(Error::AllBeaconNodesFailed(detail))
     }
 
+    /// Unlike `/eth/v1/validator/*` endpoints, `/eth/v1/beacon/states/head/validators`
+    /// answers 200 against whatever `head` state a syncing node holds rather
+    /// than 503. When an earlier node returns an empty list for a non-empty
+    /// `pubkeys` slice and another node is configured behind it, walk past that
+    /// node unless it reports itself synced and non-optimistic, so a syncing
+    /// primary cannot hide a healthy fallback that already knows the keys.
     async fn validator_indices(&self, pubkeys: &[BlsPubkey]) -> Result<Vec<ValidatorEntry>> {
-        self.try_each("validator_indices", |node| node.validator_indices(pubkeys))
-            .await
+        if pubkeys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut last = None;
+        let mut saw_empty = false;
+        let total = self.nodes.len();
+        for (position, node) in self.nodes.iter().enumerate() {
+            let is_last = position + 1 == total;
+            match node.validator_indices(pubkeys).await {
+                Ok(entries) if !entries.is_empty() || is_last => return Ok(entries),
+                Ok(_) => {
+                    saw_empty = true;
+                    if matches!(node.is_optimistic_or_syncing().await, Ok(false)) {
+                        return Ok(Vec::new());
+                    }
+                    debug!(
+                        what = "validator_indices",
+                        position,
+                        "Beacon node returned no validator indices while syncing or unreachable; trying the next"
+                    );
+                }
+                Err(err) => {
+                    debug!(
+                        what = "validator_indices",
+                        position,
+                        %err,
+                        "Beacon node request failed; trying the next"
+                    );
+                    last = Some(err);
+                }
+            }
+        }
+        if saw_empty {
+            return Ok(Vec::new());
+        }
+        let detail = last
+            .map(|err| err.to_string())
+            .unwrap_or_else(|| "no nodes configured".to_string());
+        warn!(
+            what = "validator_indices",
+            %detail, "All configured beacon nodes failed; duty likely missed"
+        );
+        Err(Error::AllBeaconNodesFailed(detail))
     }
 
     async fn registry(&self) -> Result<Vec<(ValidatorIndex, [u8; 48])>> {
@@ -1090,6 +1137,30 @@ mod tests {
             !fallback.is_optimistic_or_syncing().await.expect("answers"),
             "a healthy node behind a syncing one must be found"
         );
+    }
+
+    #[tokio::test]
+    async fn validator_indices_skips_a_syncing_node_with_no_keys_for_a_healthy_one() {
+        let syncing = MockBeaconNode {
+            syncing: true,
+            ..MockBeaconNode::new()
+        };
+        let wanted = BlsPubkey([7u8; 48]);
+        let mut healthy = healthy();
+        healthy.validators.push(ValidatorEntry {
+            index: 42,
+            pubkey: wanted,
+            status: "active_ongoing".to_string(),
+        });
+        let fallback = FallbackBeaconNode::new(vec![syncing, healthy]);
+
+        let resolved = fallback
+            .validator_indices(&[wanted])
+            .await
+            .expect("answers");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].index, 42);
+        assert_eq!(resolved[0].pubkey, wanted);
     }
 
     /// Liveness is answered by a node that has the chain: a syncing one

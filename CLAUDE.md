@@ -43,7 +43,7 @@ crates/
     ├─ crypto/              # XMSS sign/verify + aggregation (leanVM wrapper)
     ├─ ssz-tree/            # Persistent Merkle tree (List/Vector) behind the beacon registry and balances
     ├─ metrics/             # Prometheus re-exports, TimingGuard, gather utilities
-    ├─ telemetry/           # ClickHouse block_events rows (opt-in)
+    ├─ telemetry/           # ClickHouse block_events rows + OTLP pq.* telemetry events (opt-in)
     └─ test-fixtures/       # Spec-fixture loading (prod dep of rpc's Hive test driver)
   net/
     ├─ api/                 # Actor protocol traits wiring BlockChain ↔ P2P, plus the shared sync-gate thresholds (`sync.rs`)
@@ -303,8 +303,8 @@ actual_slot = finalized_slot + 1 + relative_index
   consensus-specs' and leanVM's known answers), and proves many signatures at
   once through `ethlambda_crypto::stark`: the specification's reference (the
   signatures concatenated), or real leanVM proofs made in process
-  (`stark::leanvm`, leanVM `351f7ae4`, bindings v0.19.0, the one release
-  pq-devnet-1 runs for signer, prover and verifier; `lean_vm` with its
+  (`stark::leanvm`, leanVM `17cb5cc6`, bindings v0.19.2, the release
+  pq-devnet-2 runs for signer, prover and verifier; `lean_vm` with its
   experimental prover). `run_node` installs leanVM as soon
   as `--network` resolves to a network that schedules PQ, on
   `--pq-prover-threads` threads (0: one per core, never more than the
@@ -321,8 +321,9 @@ actual_slot = finalized_slot + 1 + relative_index
   seat's 2.4 s proving window. v0.17.0 removed pq-devnet-0's
   `leanvm-sidecar`, so the image builds none, and `ethlambda-pq`
   (`bin/ethlambda/pq/`) is now a shim that execs `ethlambda`, kept for
-  launchers that still call it. A proof from another leanVM revision does not
-  verify, and nothing on the wire says why; the root `leanvm-revision` file
+  launchers that still call it. A proof from a leanVM revision with another
+  `PROTOCOL_VERSION` does not verify (v0.19.0 through v0.19.2 share theirs),
+  and nothing on the wire says why; the root `leanvm-revision` file
   names the pin (a test holds it equal to the manifest's `rev`s, and the
   Dockerfile reads it). The two encodings do not verify each other's proofs.
   Never pass one scheme's key to the other

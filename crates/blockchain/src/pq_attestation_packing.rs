@@ -64,6 +64,7 @@ use ethlambda_types::primitives::H256;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tracing::{debug, info, warn};
 
+use crate::metrics;
 use crate::payload_attributes::advance_for_proposal;
 
 /// What a PQ block packs: its attestations and the proof of all of them.
@@ -137,6 +138,16 @@ pub enum PermitWait<'a> {
     Wait { abandoned: &'a AtomicBool },
 }
 
+impl PermitWait<'_> {
+    /// The `phase` label the merge metrics record this packing under.
+    fn phase(self) -> &'static str {
+        match self {
+            Self::TryOnce => "production",
+            Self::Wait { .. } => "ahead",
+        }
+    }
+}
+
 /// The pool's candidates for a block at `slot`: aggregates from
 /// `slot - MIN_ATTESTATION_INCLUSION_DELAY_PQ` and earlier.
 fn candidates_for(store: &Store, slot: Slot) -> Vec<Arc<PooledPqAggregate>> {
@@ -186,7 +197,10 @@ pub async fn pack_attestations(
         return unmerged(slot, packed, true, candidates);
     }
     let children = packed.children.len();
-    let fall_back = |reason: &str| {
+    let phase = permit_wait.phase();
+    // `outcome` is the merge's, as `metrics::inc_pq_merges` counts it.
+    let fall_back = |outcome: &str, reason: &str| {
+        metrics::inc_pq_merges(phase, outcome);
         warn!(%slot, children, reason, "Packing one PQ attestation instead of merging every proof");
         match fallback.clone() {
             Some(single) => unmerged(slot, single, false, candidates.clone()),
@@ -194,7 +208,7 @@ pub async fn pack_attestations(
         }
     };
     let Some(remaining) = merge_budget(config, slot) else {
-        return fall_back("no time left to merge");
+        return fall_back("skipped", "no time left to merge");
     };
     let permit = match merge_permit(permit_wait, remaining).await {
         Ok(permit) => permit,
@@ -203,40 +217,123 @@ pub async fn pack_attestations(
             debug!(%slot, "A PQ attestation packing was abandoned before its merge");
             return PackedAttestations::new(Vec::new(), Vec::new(), false, candidates);
         }
-        Err(NoPermit::Refused(reason)) => return fall_back(reason),
+        Err(NoPermit::Refused(reason)) => return fall_back("skipped", reason),
     };
     // The wait for the permit came out of the budget.
     let Some(remaining) = merge_budget(config, slot) else {
-        return fall_back("no time left to merge");
+        return fall_back("skipped", "no time left to merge");
     };
     let budget_ms = remaining.as_millis() as u64;
+    let state_for_plan = state.clone();
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let duty_key = ethlambda_telemetry::pq_events::duty::proposal_key(slot);
+        let duty_ref = ethlambda_telemetry::pq_events::duty::get(&duty_key);
+        let plan = if ethlambda_telemetry::pq_events::is_enabled() {
+            let recorder = ethlambda_telemetry::pq_events::global();
+            let seq = ethlambda_telemetry::pq_events::duty::sequence(&duty_key)
+                .or_else(|| recorder.map(|r| r.reference()));
+            let mut vote_slots: Vec<u64> =
+                packed.attestations.iter().map(|a| a.data.slot).collect();
+            vote_slots.sort_unstable();
+            vote_slots.dedup();
+            let mut workload = if duty_ref.is_some() {
+                serde_json::json!({
+                    "kind": "merge",
+                    "purpose": "proposal_preparation",
+                    "proposal_slot": slot,
+                    "vote_slots": vote_slots,
+                })
+            } else {
+                serde_json::json!({
+                    "kind": "merge",
+                    "purpose": "reusable_preparation",
+                    "vote_slots": vote_slots,
+                })
+            };
+            if let Some(seq) = seq {
+                workload["sequence"] = serde_json::json!(seq);
+            }
+            let plan = ethlambda_telemetry::pq_events::proof::Plan::new(
+                ethlambda_telemetry::pq_events::Mode::Production,
+                workload,
+                duty_ref.clone(),
+            );
+            if let Some(ref p) = plan {
+                use ethlambda_state_transition::beacon::helpers::accessors::get_domain;
+                use ethlambda_types::{
+                    beacon::{constants::DOMAIN_BEACON_ATTESTER, signing::compute_signing_root},
+                    primitives::HashTreeRoot as _,
+                };
+                let msg_slots = packed.attestations.iter().map(|att| {
+                    let domain = get_domain(
+                        &state_for_plan,
+                        DOMAIN_BEACON_ATTESTER,
+                        Some(att.data.target.epoch),
+                    );
+                    let root = compute_signing_root(att.data.hash_tree_root(), domain);
+                    (root.0, att.data.slot)
+                });
+                p.messages(msg_slots);
+            }
+            plan
+        } else {
+            None
+        };
         let started = Instant::now();
         let proof = packed.merge().map_err(|err| err.to_string());
-        // Logged when it ends, deadline or not: what a merge costs here, how
-        // big it was and how much of the budget it used.
+        let took = started.elapsed();
+        // Recorded and logged when it ends, deadline or not: what a merge
+        // costs here, how big it was and how much of the budget it used.
+        metrics::observe_pq_merge(phase, took, children, proof.as_ref().ok().map(Vec::len));
         let signatures: usize = packed
             .children
             .iter()
             .flat_map(|(statements, _)| statements)
             .map(|statement| statement.pubkeys.len())
             .sum();
+        if let (Some(p), Ok(_)) = (&plan, &proof) {
+            let mut unique_claims: Vec<([u8; 32], [u8; 32])> = packed
+                .children
+                .iter()
+                .flat_map(|(statements, _)| statements)
+                .flat_map(|s| s.pubkeys.iter().map(move |pk| (*pk, s.message)))
+                .collect();
+            let input_sum = unique_claims.len();
+            unique_claims.sort_unstable();
+            unique_claims.dedup();
+            let unique_len = unique_claims.len();
+            p.set_claims(serde_json::json!({
+                "input_sum": input_sum,
+                "input_unique": unique_len,
+                "baseline_unique": 0,
+                "output_unique": unique_len,
+                "added_unique": unique_len,
+            }));
+        }
+        let completion = plan.as_ref().and_then(|p| p.take_completion());
+        let has_duty = duty_ref.is_some();
         info!(
             %slot,
             attestations = packed.attestations.len(),
             children,
             signatures,
             proof_bytes = proof.as_ref().map_or(0, Vec::len),
-            took_ms = started.elapsed().as_millis() as u64,
+            took_ms = took.as_millis() as u64,
             budget_ms,
             ok = proof.is_ok(),
             "Merged PQ attestation proofs"
         );
-        proof.map(|proof| (packed, proof))
+        proof.map(|proof| (packed, proof, completion, has_duty))
     });
     match tokio::time::timeout(remaining, job).await {
-        Ok(Ok(Ok((packed, proof)))) => {
+        Ok(Ok(Ok((packed, proof, completion, has_duty)))) => {
+            metrics::inc_pq_merges(phase, "merged");
+            if let Some(completion) = completion
+                && let Some(op) = completion.ready(if has_duty { "proposal" } else { "reusable" })
+            {
+                ethlambda_telemetry::pq_events::duty::remember_result(&proof, op);
+            }
             info!(
                 %slot,
                 attestations = packed.attestations.len(),
@@ -246,12 +343,12 @@ pub async fn pack_attestations(
             );
             PackedAttestations::new(packed.attestations, proof, true, candidates)
         }
-        Ok(Ok(Err(err))) => fall_back(&format!("the merge failed: {err}")),
-        Ok(Err(err)) => fall_back(&format!("the merge task failed: {err}")),
-        Err(_) => fall_back(&format!(
-            "the merge missed its {} ms budget",
-            remaining.as_millis()
-        )),
+        Ok(Ok(Err(err))) => fall_back("failed", &format!("the merge failed: {err}")),
+        Ok(Err(err)) => fall_back("failed", &format!("the merge task failed: {err}")),
+        Err(_) => fall_back(
+            "late",
+            &format!("the merge missed its {} ms budget", remaining.as_millis()),
+        ),
     }
 }
 
@@ -715,6 +812,103 @@ mod tests {
     }
 
     /// An abandoned packing gives the merge permit up without taking it.
+    /// A network aggregate of every member of `committee` at `data`'s slot.
+    fn full_aggregate(
+        state: &BeaconState,
+        store: &Store,
+        data: AttestationData,
+        committee: u64,
+    ) -> PooledPqAggregate {
+        use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt as _;
+        let members = store
+            .committee_cache()
+            .committees(state, data.target.epoch)
+            .committee(data.slot, committee)
+            .unwrap()
+            .to_vec();
+        let mut aggregation_bits = AggregationBits::with_length(members.len());
+        for position in 0..members.len() {
+            aggregation_bits.set(position, true).unwrap();
+        }
+        let mut committee_bits = pq::CommitteeBits::new();
+        committee_bits.set(committee as usize, true).unwrap();
+        let mut attesting_indices = members;
+        attesting_indices.sort_unstable();
+        PooledPqAggregate {
+            attestation: Attestation {
+                aggregation_bits,
+                data,
+                committee_bits,
+            },
+            committee_index: committee,
+            attesting_indices,
+            proof: vec![committee as u8; 4].try_into().unwrap(),
+        }
+    }
+
+    /// A packing with two proofs to merge and no time left for it packs
+    /// without them, and `/metrics` counts the merge as skipped under the
+    /// packing's phase: ahead of the slot, or at production.
+    #[tokio::test]
+    async fn a_merge_with_no_time_left_is_counted_as_skipped_by_phase() {
+        use ethlambda_metrics::series_value;
+        use ethlambda_state_transition::beacon::helpers::accessors::{
+            get_block_root, get_block_root_at_slot,
+        };
+        use ethlambda_state_transition::beacon::helpers::test_state::with_validators_at;
+        use ethlambda_types::beacon::containers::shared::Checkpoint;
+        use ethlambda_types::beacon::fork::ForkName;
+        use ethlambda_types::beacon::preset;
+
+        // Two committees per slot under either preset.
+        let validators = 2 * preset::slots_per_epoch() * preset::target_committee_size();
+        let state = with_validators_at(ForkName::Pq, validators as usize);
+        let store = empty_pool_store();
+        let data_slot = state.slot() - MIN_ATTESTATION_INCLUSION_DELAY_PQ;
+        let epoch = compute_epoch_at_slot(data_slot);
+        let data = AttestationData {
+            slot: data_slot,
+            index: 0,
+            beacon_block_root: get_block_root_at_slot(&state, data_slot).unwrap(),
+            source: state.current_justified_checkpoint(),
+            target: Checkpoint {
+                epoch,
+                root: get_block_root(&state, epoch).unwrap(),
+            },
+        };
+        for committee in 0..2 {
+            let aggregate = full_aggregate(&state, &store, data, committee);
+            store.pq_aggregate_pool().insert(aggregate);
+        }
+        // Genesis at the UNIX epoch: the state's slot ended long ago.
+        let mut config = Config::mainnet();
+        config.genesis_time = 0;
+        assert!(merge_budget(&config, state.slot()).is_none());
+
+        let skipped = |phase: &str| {
+            let series =
+                format!(r#"lean_beacon_pq_merges_total{{outcome="skipped",phase="{phase}"}}"#);
+            series_value(&series).unwrap_or(0.0)
+        };
+        let abandoned = AtomicBool::new(false);
+        let waits = [
+            ("production", PermitWait::TryOnce),
+            (
+                "ahead",
+                PermitWait::Wait {
+                    abandoned: &abandoned,
+                },
+            ),
+        ];
+        for (phase, wait) in waits {
+            let before = skipped(phase);
+            let packed = pack_attestations(&store, &state, &config, wait).await;
+            assert!(!packed.complete, "{phase}");
+            assert!(packed.proof.is_empty(), "{phase}");
+            assert_eq!(skipped(phase) - before, 1.0, "{phase}");
+        }
+    }
+
     #[tokio::test]
     async fn an_abandoned_packing_does_not_take_the_merge_permit() {
         let abandoned = AtomicBool::new(true);

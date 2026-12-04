@@ -50,6 +50,22 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
     process_aggregation_committee_window(state)?;
     // [New in PQ:EIP8205]
     process_preregistration_expiry(state)?;
+    if ethlambda_types::beacon::config::x_committee_counts_enabled() {
+        let current = get_current_epoch(state);
+        let now_active =
+            crate::beacon::helpers::accessors::get_active_validator_indices(state, current).len();
+        let next_active =
+            crate::beacon::helpers::accessors::get_active_validator_indices(state, current + 1)
+                .len();
+        if now_active != next_active {
+            tracing::warn!(
+                next_epoch = current + 1,
+                previous_active_validators = now_active,
+                active_validators = next_active,
+                "PQ rotating geometry active validator set changed; configured schedule stays unchanged, measurements are outside the fixed-size experiment"
+            );
+        }
+    }
     Ok(())
 }
 

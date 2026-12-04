@@ -187,6 +187,13 @@ impl SlotClock {
         self.start_of(slot) + Duration::from_millis(offset_ms)
     }
 
+    pub fn pq_aggregation_cutoff_time(&self, slot: Slot, position: u64) -> SystemTime {
+        let component = |bps: u64| bps.saturating_mul(self.slot_duration_ms) / BASIS_POINTS;
+        let offset_ms = component(self.config.aggregation_cutoff_bps)
+            .saturating_add(position.saturating_mul(component(self.config.aggregator_delay_bps)));
+        self.start_of(slot) + Duration::from_millis(offset_ms)
+    }
+
     /// When the sync committee message for `slot` is signed.
     ///
     /// The fork of `slot` picks the offset, as it does for attestations:

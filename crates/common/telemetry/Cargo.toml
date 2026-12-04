@@ -6,16 +6,31 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes = "1"
 ethlambda-metrics.workspace = true
+flate2 = "1"
 hex.workspace = true
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "webpki-tokio", "http2", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http2", "tokio"] }
+prost = "0.14"
 reqwest.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
 
 [dev-dependencies]
-# A stand-in ClickHouse HTTP endpoint for the writer tests. Already in the
-# lockfile through ethlambda-rpc, so this adds no new crate.
-axum = "0.8.1"
+# Stand-in HTTP/1.1 + HTTP/2 endpoints for ClickHouse and OTLP writer tests.
+# Already in the lockfile through ethlambda-rpc, so this adds no new crate.
+axum = { version = "0.8.1", features = ["http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http2", "server-auto", "tokio"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }

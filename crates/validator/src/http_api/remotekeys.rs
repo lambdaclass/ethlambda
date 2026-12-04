@@ -784,7 +784,8 @@ mod tests {
                 let pubkey = parse_pubkey(&pubkey_hex(byte)).expect("pubkey");
                 match store.signer(&pubkey).expect("held") {
                     crate::keys::SigningMethod::Web3Signer { signer } => signer,
-                    crate::keys::SigningMethod::LocalKeystore { .. } => panic!("a remote key"),
+                    crate::keys::SigningMethod::LocalKeystore { .. }
+                    | crate::keys::SigningMethod::PqAccount { .. } => panic!("a remote key"),
                 }
             })
             .collect();

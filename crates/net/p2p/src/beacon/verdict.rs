@@ -760,6 +760,8 @@ fn conclude(server: &mut P2PServer, id: GossipId, outcome: Outcome, object: Vali
     let received_at = id.received_at;
     if report(server, id, outcome) {
         object.forward(server, received_at, outcome);
+    } else if let Validated::Pq(pq) = &object {
+        pq.on_not_forwarded(outcome);
     }
 }
 
@@ -987,7 +989,17 @@ pub(crate) fn spawn_stateful_checks(
     object: Validated,
 ) {
     let pool = pool_of(&object);
+    let pq_agg_id = match &object {
+        Validated::Pq(pq) => pq.pq_aggregate_id(),
+        _ => None,
+    };
+    if let Some(gid) = pq_agg_id {
+        ethlambda_telemetry::pq_events::gossip::submitted(gid);
+    }
     let Ok(permit) = permits_for(server, &object).clone().try_acquire_owned() else {
+        if let Some(gid) = pq_agg_id {
+            ethlambda_telemetry::pq_events::gossip::queue_dropped(gid);
+        }
         metrics::inc_validation_permit_exhausted(pool);
         let received_at = id.received_at;
         let outcome = Outcome::Ignore(IgnoreReason::Overloaded);
@@ -995,6 +1007,9 @@ pub(crate) fn spawn_stateful_checks(
         object.forward(server, received_at, outcome);
         return;
     };
+    if let Some(gid) = pq_agg_id {
+        ethlambda_telemetry::pq_events::gossip::admitted(gid);
+    }
     let store = server.store.clone();
     let actor = ctx.actor_ref();
     let in_use = metrics::PoolInUse::new(pool);

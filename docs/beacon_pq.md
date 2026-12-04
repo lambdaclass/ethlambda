@@ -54,7 +54,7 @@ changes.
 | Layer | Where | Status |
 | --- | --- | --- |
 | leanXMSS sign/verify | `ethlambda_crypto::lean_xmss` | KAT-pinned against consensus-specs and leanVM |
-| Attestation proofs | `ethlambda_crypto::stark` | the specification's reference concatenation by default; leanVM proofs made in process (bindings v0.19.0) on a network that schedules PQ (see [Proofs](#proofs)) |
+| Attestation proofs | `ethlambda_crypto::stark` | the specification's reference concatenation by default; leanVM proofs made in process (bindings v0.19.2) on a network that schedules PQ (see [Proofs](#proofs)) |
 | Containers | `ethlambda_types::beacon::containers::{eip8483, pq}` | SSZ round trips, gaps per the spec; the maximal aggregate, attester slashing and bid encode to `pq.yaml`'s size bounds |
 | Fork upgrades | `upgrade::{upgrade_to_eip8483, upgrade_to_pq}` | unit-tested |
 | Block processing | `stf::{eip8483, pq}` | unit-tested with real XMSS keys |
@@ -68,7 +68,8 @@ changes.
 | EIP-8483 gossip | `gossip`, `ethlambda_p2p::beacon::decode` | attestations, aggregates and attester slashings decode and validate as gloas's; blocks, envelopes and columns are ignored |
 | Block production | `pq_block_production`, `rpc::beacon::pq_proposal` | self-build; attestations packed from validated aggregates, their proofs merged under a deadline; blobs, their columns gossiped with the envelope. Every block it built on the devnet was canonical on Lighthouse |
 | VRF tree | `ethlambda_crypto::vrf` | the specification's Keccak-256 tree over all `2^31` leaves, each `keccak256(vrf_seed \|\| le64(slot))`; known answers from ethereum-package's published state. Restorable from a compact state (root and leaf 0's branch), which the package publishes for its genesis validators and `ethlambda pq-keys` writes |
-| Validator client | `ethlambda_validator::pq` and the duty services | seeds derived from each BLS key as ethereum-package's generator and Lighthouse derive them; attestations, aggregates, PTC votes, proposals and envelopes, each at its leaf; aggregators staggered by seat; run on devnets next to other clients' (see [Running a devnet](#running-a-devnet)) |
+| Validator client | `ethlambda_validator::pq` and the duty services | ERC-8517 account seeds (`m/5326/3600/<chain_id>/<role>/<account>`) loaded from ERC-8519 v5 `"leanxmss"` keystores, `--pq-mnemonic`, or `--pq-seeds-file`; attestations, aggregates, PTC votes, proposals and envelopes, each at its leaf; aggregators staggered by seat; run on devnets next to other clients' (see [Running a devnet](#running-a-devnet)) |
+| PQ telemetry | `ethlambda_telemetry::pq_events` | opt-in `--telemetry-events=pq` (`eth.telemetry/0.5` / registry `0.10.0` OTLP Logs over `grpc` and `http/protobuf` plus `pq_measurement_*` Prometheus exporter-health counters) on both `beacon` and `validator` |
 | Aggregation | `rpc::beacon::pq_aggregation`, `pools::{PqSignaturePool, PqAggregatePool}` | the node collects its aggregators' committees' signatures and proves ahead with leanVM, seat by seat |
 | Beacon API | `rpc::beacon::{pool, pq_proposal, ptc, proposal}` | PQ attestations, aggregates (in and out), payload attestations, blocks, envelopes and `POST /eth/v1/validator/pq_blocks/{slot}`; the other endpoints refuse PQ's signed containers |
 
@@ -149,9 +150,11 @@ proofs through one of two backends, chosen once per process:
   about 436 signatures per block. The specification's fixtures use it, and so
   does any process that never installs leanVM.
 - **leanVM** (`stark::install_leanvm`, `stark::leanvm`): real leanVM proofs,
-  made and checked in this process by `lean_vm` at `351f7ae4` (bindings
-  v0.19.0, `leanvm::LEANVM_REV`), the one release pq-devnet-1 runs for its
-  signer, prover and verifier. A statement list maps to leanVM claims as
+  made and checked in this process by `lean_vm` at `17cb5cc6` (bindings
+  v0.19.2, `leanvm::LEANVM_REV`), the release pq-devnet-2 runs for its
+  signer, prover and verifier. It proves the same guest as pq-devnet-1's
+  v0.19.0 (`PROTOCOL_VERSION` 1 in both), so each verifies the other's
+  proofs and signatures. A statement list maps to leanVM claims as
   Lighthouse maps it: the sorted, deduplicated `(public key, message)` pairs,
   the empty proof for no claims, and merges folded sixteen children
   (`MAX_RECURSIONS`) at a time. The node installs it itself, as soon as
@@ -188,6 +191,10 @@ proofs through one of two backends, chosen once per process:
   12-second slot. On 14 cores of an Apple M4 Max, a `release-fast` build
   proves 128 signatures in about 0.28 s and 512 in about 0.86 s; verifying
   takes about 6 ms either way, and the proofs are 160 to 200 KB.
+- **What it costs on a running node.** The node's `/metrics` times every
+  committee proof, block-proof merge and proof verification, and when in the
+  slot attestations and aggregates arrive: see
+  [metrics.md](./metrics.md#pq-aggregation-timing).
 
 pq-devnet-0 ran the prover as a separate `leanvm-sidecar` (bindings v0.15.0),
 which the image built and its `ethlambda-pq` supervisor started and
@@ -195,8 +202,9 @@ restarted; while it restarted, gossip aggregates were IGNOREd
 (`prover_unreachable`). v0.17.0 removed the sidecar and its client API, so
 the image builds none, nothing can be unreachable, and `ethlambda-pq` is a
 shim that execs `ethlambda` (`LEANVM_THREADS` becomes `--pq-prover-threads`)
-for launchers that still call it. A proof from another leanVM revision does
-not verify, and nothing on the wire says why: the root `leanvm-revision`
+for launchers that still call it. A proof from a leanVM revision with
+another `PROTOCOL_VERSION` does not verify (v0.19.0 through v0.19.2 share
+theirs), and nothing on the wire says why: the root `leanvm-revision`
 file names the pin, and the image records it at
 `/usr/local/share/ethlambda/leanvm-revision`.
 
@@ -268,23 +276,22 @@ fork too, and those are not applied to any fork yet, the PQ forks included. See
 ## Committees
 
 The PQ fork caps a slot's committees at `X_MAX_COMMITTEE_COUNT_PER_SLOT` (16
-on mainnet, 4 on minimal), for every epoch a PQ state is asked about,
-including a previous epoch that ran before the fork. The key is a temporary,
-testing-only config value (`af898d07`): a devnet lowers it to put its
-validators into fewer, larger committees. It may not exceed the preset's
-`MAX_COMMITTEES_PER_SLOT_PQ`, the length of `CommitteeBits`. The state
-transition counts committees from a state alone, so the node selects the cap
-once per process from the network's `config.yaml`, beside the preset
-(`network::select_committee_cap`). A file that omits the key runs on its
-preset's `MAX_COMMITTEES_PER_SLOT_PQ`, which the specification's own
-configs set it to, not on the mainnet 16 an absent key otherwise parses as:
-a minimal network whose file predates the key keeps its four committees. A
-value above the preset's is refused at startup, as the specification
-forbids it; a zero is one committee, as `get_committee_count_per_slot` has
-it. A process that selects no cap (the spec tests) runs on the preset's
-value, and a resume refuses a changed cap. The committee cache's `ShufflingKey`
-carries the cap, since a state either side of the fork names the same epoch and
-deciding block but a different shuffling.
+on mainnet, 4 on minimal), unless the network's `config.yaml` defines
+`X_COMMITTEE_COUNTS` (`ethereum/consensus-specs#5879`, pq-devnet-2): a non-empty
+list of positive committee-count caps, each at most `MAX_COMMITTEES_PER_SLOT_PQ`,
+cycled across 8-epoch stages (`X_COMMITTEE_COUNTS[(epoch // 8) % len]`) so a
+single devnet exercises multiple committee geometries (`[16, 8, 4, 2, 1]`).
+When `X_COMMITTEE_COUNTS` is empty or omitted, the node falls back to
+`X_MAX_COMMITTEE_COUNT_PER_SLOT` (`network::select_committee_cap`). For a
+PQ-from-genesis network (`PQ_FORK_EPOCH == 0`), startup verifies that active
+validators at genesis can sustain every configured cap
+(`active_validators // SLOTS_PER_EPOCH // TARGET_COMMITTEE_SIZE >= max_cap`)
+and that `genesis.ssz`'s `aggregation_committee_window` matches epoch 0..=2's
+committee counts; resuming a data directory refuses any change to either
+`X_MAX_COMMITTEE_COUNT_PER_SLOT` or `X_COMMITTEE_COUNTS`. Gossipsub peer scoring
+updates expected aggregators per epoch from the active stage's committee count,
+and `GET /eth/v1/config/spec` serializes `X_COMMITTEE_COUNTS` as decimal strings
+when non-empty.
 
 Aggregators are no longer self-selected: each beacon committee has an
 aggregation committee of up to `AGGREGATORS_PER_COMMITTEE` validators sampled
@@ -330,28 +337,38 @@ PQ, and take the delay from the state's fork
 
 ## Validator duties
 
-The validator client keeps its BLS keystores and derives each validator's PQ
-seeds from the BLS signing key at startup, the way ethereum-package's genesis
-generator and Lighthouse's PQ branch do: the leanXMSS key grows from
-`sha256("leanxmss-seed" || sk)` and the VRF tree from the VRF seed
-`sha256("vrf-seed" || sk)` (`ethlambda_crypto::pq_keys`). The specification
-asks only that both seeds be secret; deriving them from the signing key is
-the devnet's convention. The registry names a validator by its XMSS key,
-which the Beacon API carries as its 32 bytes (a node from before that switch
-sends the 48-byte request form instead; the client reads either). The client
-looks its validators up by that key and maps it back to the BLS key it holds,
-so a validator whose derived key is not the registered one resolves to no
-index and gets no duties. It asks in two requests, the 48-byte ids (BLS keys
-and request forms) and the 32-byte ones, since a node may refuse a whole
-request holding the width it does not read: Lighthouse's PQ node refuses any
-48-byte id. Key generation builds two bottom
-trees per key, which takes under a minute for 16 validators.
+From `pq-devnet-2` on, PQ keys no longer derive from BLS signing keys. Instead,
+each account's 32-byte PQ seed derives via **ERC-8517** (`ethlambda_crypto::pq_keys`)
+from a BIP-39 seed at the all-hardened path
+`m/5326/3600/<chain_id>/<role>/<account>` (`HMAC-SHA512("Ethereum PQ seed", seed)`,
+hardened child steps, then `HKDF-Expand-SHA256` with info `"leanXMSS key"` and,
+for validator role `0`, `"VRF key"`; builder role `1` derives no VRF seed).
+Out-of-range inputs (`seed` outside `16..=64` bytes, `chain_id` outside
+`[1, 2^31)`, unsupported `role`, or `account >= 2^31`) are refused rather than
+wrapped.
+
+`ethlambda validator` loads PQ validator seeds from three sources, refusing any
+entry whose `chain_id` disagrees with the beacon node's `DEPOSIT_CHAIN_ID`:
+
+1. **ERC-8519 v5 `"leanxmss"` keystores** (`version: 5`, `scheme: "leanxmss"`,
+   32-byte `secret` = ERC-8517 account seed, 64-byte `pubkey` = 32-byte
+   `XMSSPubkey` || 32-byte `vrf_root` or zeros) discovered in `--validators-dir`
+   or imported via `POST /eth/v1/keystores` (reported with their 48-byte
+   zero-padded request pubkey).
+2. **`--pq-mnemonic` + `--pq-account-min`..`--pq-account-max`** (with optional
+   `--pq-passphrase`, `--pq-chain-id`, and `--pq-role`).
+3. **`--pq-seeds-file`**, reading `eth2-val-tools pq-seeds` JSON / JSON-lines
+   entries or `0x`-prefixed 32-byte hex seeds.
+
+The registry names a validator by its XMSS key, which the Beacon API carries as
+its 32 bytes (or 48-byte request form; the client reads either). Key generation
+builds two bottom trees per key, which takes under a minute for 16 validators.
 
 A key's leanXMSS trees come from the first source that has them, and no duty
 starts until every key has the bottom trees its current duties sign in:
 
 1. The trees a previous start stored in
-   `<validators-dir>/pq_xmss_trees/0x<bls pubkey>.bin`: a format header,
+   `<validators-dir>/pq_xmss_trees/0x<xmss pubkey>.bin`: a format header,
    the key's public key, leanVM's `cache_to_bytes` (the top tree's cached
    level and those of the bottom trees it last used, at most four; about
    25 KB), and an HMAC-SHA256 tag under a key derived from the XMSS seed, so
@@ -392,7 +409,18 @@ it:
    record must fold the key's own leaf 0 to its root, so a record of another
    validator's, or of another VRF rule's, falls through to the next source.
    A proof then hashes only the leaves below the slot's highest bit, a few
-   milliseconds on a young chain.
+   milliseconds on a young chain. The validator index comes from the beacon
+   node, which is asked with no time limit while it is unreachable or syncing
+   (a client that gave up after two minutes, as it still does for the
+   leanXMSS cache, hashed every key's tree instead when it started before its
+   node), and for up to two minutes once a synced node still knows none of
+   the keys so keys loaded ahead of deposit inclusion still precompute their
+   trees. Each fetched record is adopted as it arrives; a record that cannot
+   be read is tried five times over about half a minute, and once a record
+   still fails the remaining fetches stop so earlier keys keep their states
+   and the rest start hashing. One warning names how many
+   keys fell through and why (`no_index`, `no_record`, `unreadable`,
+   `refused`, with the first refusal's error).
 3. The whole tree, hashed. It keeps the `2^15` nodes 16 levels above the
    leaves (1 MiB, commitments only, so no secret), and a proof rebuilds one
    `2^16`-leaf subtree, about 30 ms. The hashing runs in a rayon pool of its
@@ -494,12 +522,15 @@ asks for again.
 ## Running a devnet
 
 ethpandaops/ethereum-package's `pq` branch runs PQ-at-genesis devnets with
-ethlambda as beacon node, validator client or both. This branch targets
-pq-devnet-1 (`notes.ethereum.org/@ethpandaops/pq-devnet-1`): consensus-specs
-`pq` at `4c296784` and leanVM bindings v0.19.0, which every client must run,
-since proofs from another revision do not verify. The example below names
-pq-devnet-0's images for the other clients; swap in their pq-devnet-1 images
-once published (the notes list them as TBD). Build the image from the
+ethlambda as beacon node, validator client or both. This branch follows
+consensus-specs `pq` at `4c296784`, pq-devnet-1's spec
+(`notes.ethereum.org/@ethpandaops/pq-devnet-1`), and runs leanVM bindings
+v0.19.2, the release pq-devnet-2 names. The other clients need not run that
+release, only one with the same leanVM `PROTOCOL_VERSION`: v0.19.0,
+pq-devnet-1's, makes and verifies the same proofs (see [Proofs](#proofs)).
+The example below names pq-devnet-0's images for the other clients; swap in
+their pq-devnet-1 images once published (the notes list them as TBD). Build
+the image from the
 repository root (`docker build -t ethlambda:pq-local .`: the node proves in
 process, so there is no sidecar to ship), then `kurtosis run
 --enclave pq <ethereum-package at pq> --args-file params.yaml` with, for
@@ -560,15 +591,35 @@ What the package does for ethlambda on a PQ network:
   `--vrf-state-url`). The client refuses a flag given twice, so
   `vc_extra_params` must not repeat them.
 - Its genesis generator gives each validator the leanXMSS key and VRF seed
-  the validator client derives from the BLS key. pq-devnet-1's VRF rule is
-  `b5d422b2`'s (leaves commit to revealed secrets), and its legacy keys are
-  keccak256 (`4c296784`): tree states and keys published for pq-devnet-0's
-  rule fail their check against the seed, and the validator client then
-  hashes the tree itself (minutes a key) rather than use them. For another mnemonic, or
-  past the published 10000, `ethlambda pq-keys --mnemonic ... --count N
-  --output-dir keys` writes the key file the generator reads
-  (`xmss_pubkey_url`) and the VRF states (`vrf_state_url`); every root
+  derived via ERC-8517 (`m/5326/3600/<chain_id>/0/<account>`). For another
+  mnemonic, or past the published 10000, `ethlambda pq-keys --mnemonic ...
+  --chain-id <DEPOSIT_CHAIN_ID> --count N --write-xmss-cache --output-dir keys`
+  writes the key file the generator reads (`xmss_pubkey_url`), the VRF states
+  (`vrf_state_url`), and the leanXMSS tree caches (`xmss_cache_url`); every root
   hashes a whole tree, minutes a validator, and the run is resumable.
+- Both `ethlambda beacon` and `ethlambda validator` accept
+  `--telemetry-events=pq` to export `eth.telemetry/0.5` structured PQ
+  measurement events (`pq.context`, `pq.aggregate_received`,
+  `pq.aggregate_processed`, `pq.aggregate_publication`, `pq.operation_admitted`,
+  `pq.operation_completed`, `pq.duty_scheduled`, `pq.duty_completed`,
+  `pq.aggregate_traffic`) over OTLP Logs (`grpc` or `http/protobuf`) configured
+  via standard `OTEL_*` environment variables (`OTEL_EXPORTER_OTLP_LOGS_*`,
+  `OTEL_RESOURCE_ATTRIBUTES` with `eth.node.id`, `OTEL_SERVICE_NAME`), alongside
+  the `pq_measurement_*` Prometheus exporter-health counters.
+  The contract is [ethDreamer/pq-measurement-spec](https://github.com/ethDreamer/pq-measurement-spec)
+  at wire 0.5 (registry 0.10.0): a duty's schedule names its nominal
+  publication target (`scheduled_publish_unix_ns`), a completion carries no
+  `late` flag, a duty abandoned at its cutoff (`missed_deadline`) carries
+  that cutoff as `deadline_unix_ns`, and aggregate processing and publication
+  use the 0.5 `admission`, `decision_stage`, `result` and `closed` shapes. The
+  beacon node's cutoff for a committee seat is the seat's broadcast time, where
+  it stops proving and discards a proof finished later; the validator client's
+  for a proposal is the slot's attestation time, where a block not yet handed
+  to the node is abandoned. To check the records against the spec's own schema
+  and tools, run
+  `PQ_EVENTS_DUMP=<file> cargo test -p ethlambda-telemetry --test pq_lifecycle`:
+  it writes every record that test exports as normalized JSON, the form
+  `schemas/pq.schema.json` validates.
 
 Before genesis, `docker run --rm --entrypoint ethlambda ethlambda:pq-local
 pq-prover-check` on a devnet host says whether its prover keeps up with a

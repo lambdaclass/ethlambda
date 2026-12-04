@@ -5,19 +5,20 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use blst::min_pk::SecretKey;
-use ethlambda_types::beacon::primitives::{BLS_PUBKEY_SIZE, BlsPubkey};
+use ethlambda_crypto::pq_keys::PqAccountPath;
+use ethlambda_types::beacon::primitives::{BLS_PUBKEY_SIZE, BlsPubkey, XmssPubkey};
 use tracing::info;
 use zeroize::Zeroizing;
 
 use crate::beacon_node::dto::{encode_hex, parse_pubkey};
 use crate::error::{Error, Result};
 use crate::keys::definitions::{DEFINITIONS_FILE, SigningDefinition, ValidatorDefinitions};
-use crate::keys::keystore::Keystore;
+use crate::keys::keystore::{DecryptedKeystore, Keystore};
 use crate::keys::web3signer::Web3Signer;
 
 /// How one validator produces a signature.
 ///
-/// Cheap to clone: both arms are an `Arc`, so a signing path can take a copy
+/// Cheap to clone: every arm is an `Arc`, so a signing path can take a copy
 /// out of the store under a short read guard and sign after releasing it,
 /// which matters for the remote arm, whose signature is an HTTP round trip.
 ///
@@ -29,8 +30,19 @@ use crate::keys::web3signer::Web3Signer;
 /// controls the key's lifetime in memory, not whether it can be printed.
 #[derive(Clone)]
 pub enum SigningMethod {
-    /// The secret key is held in this process, decrypted from a local keystore.
+    /// An EIP-2335 (v4) BLS secret key held in this process.
     LocalKeystore { secret_key: Arc<SecretKey> },
+    /// An ERC-8517 / ERC-8519 post-quantum account seed held in this process.
+    PqAccount {
+        account_seed: Arc<Zeroizing<[u8; 32]>>,
+        /// Declared 32-byte leanXMSS public key when decrypted from an
+        /// ERC-8519 keystore (verified in full when the leanXMSS key is loaded
+        /// or built), or `None` when derived directly from a mnemonic or
+        /// account-seed input.
+        declared_pubkey: Option<[u8; 32]>,
+        /// ERC-8517 path when known (`m/5326/3600/<chain_id>/<role>/<account>`).
+        path: Option<PqAccountPath>,
+    },
     /// The key is held by a Web3Signer, which signs on this client's behalf.
     Web3Signer { signer: Arc<Web3Signer> },
 }
@@ -204,13 +216,47 @@ impl ValidatorStore {
         //
         // `decrypt` yields a `Zeroizing<[u8; 32]>`, scrubbed on drop. Deref
         // it at the call below rather than copying it out.
-        let secret = keystore
-            .decrypt(password.trim_end_matches(['\n', '\r']))
+        let decrypted = keystore
+            .decrypt_any(password.trim_end_matches(['\n', '\r']))
             .map_err(|err| Error::Keystore {
                 path: keystore_path.display().to_string(),
                 reason: err.to_string(),
             })?;
-        self.insert_secret(&keystore_path.display().to_string(), &secret)
+        match decrypted {
+            DecryptedKeystore::Bls(secret) => {
+                self.insert_secret(&keystore_path.display().to_string(), &secret)
+            }
+            DecryptedKeystore::PqAccount {
+                account_seed,
+                pubkey,
+                path,
+            } => Ok(self.insert_pq_account(
+                BlsPubkey(XmssPubkey(pubkey).to_request_key().0),
+                account_seed,
+                Some(pubkey),
+                path,
+            )),
+        }
+    }
+
+    /// Add one ERC-8517 / ERC-8519 post-quantum account seed under its
+    /// 48-byte request-key handle (`[0u8; 16] ++ xmss_pubkey_32`).
+    pub fn insert_pq_account(
+        &mut self,
+        pubkey: BlsPubkey,
+        account_seed: Zeroizing<[u8; 32]>,
+        declared_pubkey: Option<[u8; 32]>,
+        path: Option<PqAccountPath>,
+    ) -> BlsPubkey {
+        self.validators.insert(
+            pubkey,
+            SigningMethod::PqAccount {
+                account_seed: Arc::new(account_seed),
+                declared_pubkey,
+                path,
+            },
+        );
+        pubkey
     }
 
     /// Add one secret key, deriving its public key.
@@ -319,7 +365,7 @@ impl ValidatorStore {
     pub fn remote_url(&self, pubkey: &BlsPubkey) -> Option<String> {
         match self.validators.get(pubkey)? {
             SigningMethod::Web3Signer { signer } => Some(signer.url().to_string()),
-            SigningMethod::LocalKeystore { .. } => None,
+            SigningMethod::LocalKeystore { .. } | SigningMethod::PqAccount { .. } => None,
         }
     }
 
@@ -342,7 +388,7 @@ impl ValidatorStore {
             .iter()
             .filter_map(|(pubkey, method)| match method {
                 SigningMethod::Web3Signer { signer } => Some((*pubkey, signer.url().to_string())),
-                SigningMethod::LocalKeystore { .. } => None,
+                SigningMethod::LocalKeystore { .. } | SigningMethod::PqAccount { .. } => None,
             })
             .collect()
     }

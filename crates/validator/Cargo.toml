@@ -12,6 +12,7 @@ version.workspace = true
 [dependencies]
 ethlambda-types.workspace = true
 ethlambda-metrics.workspace = true
+ethlambda-telemetry.workspace = true
 # leanXMSS signing and VRF proofs for the PQ fork (`pq`).
 ethlambda-crypto.workspace = true
 # A pool of the VRF trees' own, so hashing one does not hold up the leanXMSS

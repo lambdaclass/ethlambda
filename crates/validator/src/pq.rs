@@ -1,11 +1,10 @@
 //! The validator client on the PQ fork (`specs/_features/pq/validator.md`).
 //!
-//! At PQ a validator signs with leanXMSS and reveals RANDAO with a VRF proof,
-//! both derived from its BLS signing key the way the PQ devnet's genesis
-//! tooling registered them (`ethlambda_crypto::pq_keys`), so a keystore is
-//! still all a validator needs. This module holds that material per key,
-//! translates between a validator's BLS key and the form the PQ registry names
-//! it by, and signs at the leaf each message is assigned.
+//! At PQ (`pq-devnet-2` and later) a validator signs with leanXMSS and reveals
+//! RANDAO with a VRF proof, both expanded from an ERC-8517 account seed
+//! (`ethlambda_crypto::pq_keys`) loaded from an ERC-8519 (v5) keystore, a
+//! mnemonic + chain ID + account range, or an account-seed file — never from a
+//! BLS secret key. Builders derive at role `1` and hold no VRF seed.
 //!
 //! **The VRF tree.** The specification's tree has a leaf for each of `2^31`
 //! slots, and every one must be hashed to reach the root a validator
@@ -122,6 +121,44 @@ pub fn use_tree_store(validators_dir: &Path) {
 /// usable is only known when [`derive_and_register`] loads it.
 pub fn has_stored_trees(validators_dir: &Path, pubkey: &BlsPubkey) -> bool {
     xmss_tree_path(validators_dir, pubkey).is_file()
+}
+
+/// Index every stored tree file under `validators_dir` by the last 16 bytes
+/// of the 48-byte hex pubkey in its filename (`0x<96-hex>.bin`), which equals
+/// the key's `xmss_public_param` for request-form keys (`[0u8; 16] ++ pubkey`).
+/// Lets mnemonic- and seed-derived accounts find their stored trees before
+/// their top-tree root is known.
+pub fn stored_tree_paths_by_param(validators_dir: &Path) -> HashMap<[u8; 16], PathBuf> {
+    let Ok(entries) = std::fs::read_dir(validators_dir.join(XMSS_TREE_DIRECTORY)) else {
+        return HashMap::new();
+    };
+    let mut by_param = HashMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(stem) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("0x"))
+            .and_then(|name| name.strip_suffix(".bin"))
+        else {
+            continue;
+        };
+        if stem.len() != 96 {
+            continue;
+        }
+        let Ok(bytes) = hex::decode(stem) else {
+            continue;
+        };
+        if bytes[..16] == [0u8; 16]
+            && let Ok(param) = <[u8; 16]>::try_from(&bytes[32..48])
+        {
+            by_param.insert(param, path);
+        }
+    }
+    by_param
 }
 
 fn xmss_tree_path(validators_dir: &Path, pubkey: &BlsPubkey) -> PathBuf {
@@ -249,11 +286,12 @@ fn store_trees_at(path: &Path, key: &PqKey) {
     }
 }
 
-/// A validator's PQ key material.
+/// A validator's or builder's PQ key material.
 pub struct PqKey {
     /// leanVM's key: it caches the last few bottom trees it signed in.
     xmss: LeanXmssExpandedSecretKey,
-    vrf_seed: vrf::Node,
+    /// `Some` for a validator (`PqRole::Validator`), `None` for a builder.
+    vrf_seed: Option<vrf::Node>,
     /// Empty until [`prepare_vrf_tree`] has read or hashed the tree.
     vrf: OnceLock<vrf::VrfTree>,
     /// The 48-byte form the PQ registry names the validator by.
@@ -465,52 +503,93 @@ pub struct Derived {
     pub tree_time: Duration,
 }
 
-/// Derives and registers the PQ key of the validator whose BLS key is
-/// `pubkey` and secret key `secret` (32 bytes, big-endian, as a keystore
-/// holds it).
-///
-/// With trees an earlier start stored ([`use_tree_store`]), or a `cached`
-/// record that is this key's, the key loads in milliseconds; stored trees
-/// come first, since they hold the bottom trees the key built since genesis.
-/// Otherwise it is built: slow, and on the calling thread alone, leanVM's key
-/// generation (about 2.4 s). Either way the bottom trees its next attestation
-/// and per-slot signatures fall in are then built if the key lacks them
-/// (about 2.5 s each), and the key's trees are stored when anything was
-/// loaded from elsewhere or built. Run it off the async runtime, and spread
-/// many keys across cores.
-///
-/// The key signs from here on. Its VRF tree, which only a proposal reads, is
-/// [`prepare_vrf_tree`]'s to supply.
+/// Derives and registers a validator's PQ key from its 32-byte ERC-8517
+/// `account_seed` under handle `pubkey`.
 pub fn derive_and_register(
     pubkey: BlsPubkey,
-    secret: &[u8; 32],
+    account_seed: &[u8; 32],
     current_slot: Slot,
     cached: Option<&XmssCacheRecord>,
 ) -> Derived {
+    derive_and_register_account(
+        account_seed,
+        pq_keys::PqRole::Validator,
+        None,
+        Some(pubkey),
+        None,
+        current_slot,
+        cached,
+    )
+    .expect("unchecked declared_pubkey cannot fail")
+    .1
+}
+
+/// Derives and registers an ERC-8517 account's PQ key, verifying
+/// `declared_pubkey` (when supplied by an ERC-8519 keystore) against all 32
+/// bytes of the derived leanXMSS public key, and returning `(handle, Derived)`
+/// where `handle` is `pubkey_override` or `BlsPubkey([0u8; 16] ++ xmss_pubkey)`.
+pub fn derive_and_register_account(
+    account_seed: &[u8; 32],
+    role: pq_keys::PqRole,
+    declared_pubkey: Option<[u8; 32]>,
+    pubkey_override: Option<BlsPubkey>,
+    stored_path_hint: Option<&Path>,
+    current_slot: Slot,
+    cached: Option<&XmssCacheRecord>,
+) -> Result<(BlsPubkey, Derived), String> {
     let started = Instant::now();
+    let expected_pubkey = declared_pubkey
+        .as_ref()
+        .or_else(|| cached.map(|record| &record.registered));
     let stored = tree_store().and_then(|validators_dir| {
-        let registered = cached.map(|record| &record.registered);
-        stored_key(&xmss_tree_path(validators_dir, &pubkey), secret, registered)
+        if let Some(pubkey) = pubkey_override {
+            stored_key(
+                &xmss_tree_path(validators_dir, &pubkey),
+                account_seed,
+                expected_pubkey,
+            )
+        } else if let Some(path) = stored_path_hint {
+            stored_key(path, account_seed, expected_pubkey)
+        } else {
+            None
+        }
     });
+    let usable_cache = cached
+        .filter(|record| declared_pubkey.is_none_or(|declared| declared == record.registered));
+    let cache_rejected_by_declaration = cached.is_some() && usable_cache.is_none();
     let (xmss, source) = match stored {
         Some(xmss) => (xmss, KeySource::Stored),
         None => {
-            let loaded = cached.map(|record| {
+            let loaded = usable_cache.map(|record| {
                 let registered =
                     leanvm_lean_xmss::LeanXmssPublicKey::from_bytes(&record.registered);
-                let seed = pq_keys::xmss_seed(secret);
+                let seed = pq_keys::xmss_seed(account_seed);
                 LeanXmssExpandedSecretKey::from_cache_bytes(&seed, &registered, &record.bytes)
             });
             match loaded {
                 Some(Some(xmss)) => (xmss, KeySource::Cached),
-                Some(None) => (pq_keys::xmss_key(secret), KeySource::CacheRefused),
-                None => (pq_keys::xmss_key(secret), KeySource::Built),
+                Some(None) => (pq_keys::xmss_key(account_seed), KeySource::CacheRefused),
+                None if cache_rejected_by_declaration => {
+                    (pq_keys::xmss_key(account_seed), KeySource::CacheRefused)
+                }
+                None => (pq_keys::xmss_key(account_seed), KeySource::Built),
             }
         }
     };
+    let actual_pubkey = xmss.public_key().to_bytes();
+    if let Some(declared) = declared_pubkey
+        && actual_pubkey != declared
+    {
+        return Err(format!(
+            "keystore declares leanXMSS pubkey 0x{} but its decrypted account seed derives 0x{}",
+            hex::encode(declared),
+            hex::encode(actual_pubkey)
+        ));
+    }
     let key_time = started.elapsed();
     let mut request_key = [0u8; 48];
-    request_key[16..].copy_from_slice(&xmss.public_key().to_bytes());
+    request_key[16..].copy_from_slice(&actual_pubkey);
+    let pubkey = pubkey_override.unwrap_or(BlsPubkey(request_key));
     // Warm the two bottom trees duties sign in, so the first signature of each
     // kind does not pay for one at its deadline. Later ones are
     // `prepare_bottom_tree`'s.
@@ -535,17 +614,19 @@ pub fn derive_and_register(
     debug!(
         pubkey = %encode_pubkey(&pubkey),
         ?source,
+        role = %role,
         key_ms = key_time.as_millis() as u64,
         trees_built,
         tree_ms = tree_time.as_millis() as u64,
         "Derived a validator's PQ key"
     );
+    let (_, vrf_seed) = pq_keys::seeds_for_role(account_seed, role);
     let key = Arc::new(PqKey {
         xmss,
-        vrf_seed: pq_keys::vrf_seed(secret),
+        vrf_seed,
         vrf: OnceLock::new(),
         request_key,
-        storing: Mutex::new(tree_mac_key(secret)),
+        storing: Mutex::new(tree_mac_key(account_seed)),
     });
     if source != KeySource::Stored || trees_built > 0 {
         store_trees(&pubkey, &key);
@@ -553,12 +634,15 @@ pub fn derive_and_register(
     let mut registry = registry().write().expect("PQ key registry poisoned");
     registry.by_request.insert(request_key, pubkey);
     registry.by_bls.insert(pubkey, key);
-    Derived {
-        source,
-        key_time,
-        trees_built,
-        tree_time,
-    }
+    Ok((
+        pubkey,
+        Derived {
+            source,
+            key_time,
+            trees_built,
+            tree_time,
+        },
+    ))
 }
 
 /// The longest [`prepare_tree`] can take and still have found the tree in
@@ -585,22 +669,22 @@ fn encode_pubkey(pubkey: &BlsPubkey) -> String {
 /// public parameter (its request form's last 16 bytes) is the one the key's
 /// seed gives. What the leanXMSS cache is looked up by, before any key is
 /// built. A key with no such entry is left out.
-pub fn indices_by_public_param(
-    keys: &[(BlsPubkey, [u8; 32])],
+pub fn indices_by_public_param<K: Copy + Eq + std::hash::Hash>(
+    keys: &[(K, [u8; 32])],
     registry: &[(u64, [u8; 48])],
-) -> HashMap<BlsPubkey, (u64, [u8; leanvm_lean_xmss::PUB_KEY_SIZE])> {
-    let wanted: HashMap<[u8; 16], BlsPubkey> = keys
+) -> HashMap<K, (u64, [u8; leanvm_lean_xmss::PUB_KEY_SIZE])> {
+    let wanted: HashMap<[u8; 16], K> = keys
         .iter()
-        .map(|(pubkey, secret)| (pq_keys::xmss_public_param(secret), *pubkey))
+        .map(|(handle, account_seed)| (pq_keys::xmss_public_param(account_seed), *handle))
         .collect();
     registry
         .iter()
         .filter(|(_, request)| request[..16] == [0; 16])
         .filter_map(|(index, request)| {
             let param: [u8; 16] = request[32..].try_into().expect("16 bytes");
-            let pubkey = wanted.get(&param)?;
+            let handle = wanted.get(&param)?;
             let registered = request[16..].try_into().expect("32 bytes");
-            Some((*pubkey, (*index, registered)))
+            Some((*handle, (*index, registered)))
         })
         .collect()
 }
@@ -807,10 +891,11 @@ fn store_vrf_tree(path: &Path, tree: &vrf::VrfTree) {
 /// Blocking: checking a stored tree hashes one `2^16`-leaf subtree.
 pub fn restore_vrf_tree(pubkey: &BlsPubkey, validators_dir: &Path) -> Option<VrfTreeSource> {
     let key = key(pubkey)?;
+    let vrf_seed = key.vrf_seed?;
     if key.vrf.get().is_some() {
         return Some(VrfTreeSource::Held);
     }
-    let tree = stored_vrf_tree(&vrf_tree_path(validators_dir, pubkey), key.vrf_seed)?;
+    let tree = stored_vrf_tree(&vrf_tree_path(validators_dir, pubkey), vrf_seed)?;
     let _ = key.vrf.set(tree);
     Some(VrfTreeSource::Stored)
 }
@@ -827,8 +912,8 @@ pub fn adopt_vrf_state(
     validators_dir: &Path,
 ) -> Result<(), VrfStateError> {
     let key = key(pubkey).ok_or(VrfStateError::UnknownValidator)?;
-    let tree =
-        vrf::VrfTree::from_state_record(key.vrf_seed, record).map_err(VrfStateError::Invalid)?;
+    let vrf_seed = key.vrf_seed.ok_or(VrfStateError::UnknownValidator)?;
+    let tree = vrf::VrfTree::from_state_record(vrf_seed, record).map_err(VrfStateError::Invalid)?;
     store_vrf_tree(&vrf_tree_path(validators_dir, pubkey), &tree);
     let _ = key.vrf.set(tree);
     Ok(())
@@ -849,6 +934,11 @@ pub struct RecordFile {
     record_size: usize,
     whole: tokio::sync::Mutex<Option<Arc<Vec<u8>>>>,
 }
+
+/// Default HTTP request timeout for [`RecordFile::fetch`], sized so a server
+/// that ignores `Range` and sends the whole file (~64 MiB of VRF records for
+/// 65,536 validators) can finish transferring it over a slower link.
+pub const WHOLE_FILE_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl RecordFile {
     pub fn new(client: reqwest::Client, source: String, record_size: usize) -> Self {
@@ -873,6 +963,16 @@ impl RecordFile {
 
     /// Record `index`. `None` when the file does not reach it.
     pub async fn fetch(&self, index: u64) -> Result<Option<Vec<u8>>, String> {
+        self.fetch_with_timeout(index, WHOLE_FILE_TIMEOUT).await
+    }
+
+    /// Record `index`, waiting at most `timeout` for a remote HTTP response.
+    /// `None` when the file does not reach it.
+    pub async fn fetch_with_timeout(
+        &self,
+        index: u64,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Vec<u8>>, String> {
         if let Some(whole) = self.whole.lock().await.clone() {
             return Ok(self.slice(&whole, index));
         }
@@ -897,7 +997,7 @@ impl RecordFile {
                 reqwest::header::RANGE,
                 format!("bytes={first}-{}", first + size - 1),
             )
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(timeout)
             .send()
             .await
             .map_err(|err| err.to_string())?;
@@ -932,7 +1032,8 @@ pub fn prepare_vrf_tree(pubkey: &BlsPubkey, validators_dir: &Path) -> Option<Vrf
         return Some(source);
     }
     let key = key(pubkey)?;
-    let tree = vrf::VrfTree::build(key.vrf_seed);
+    let vrf_seed = key.vrf_seed?;
+    let tree = vrf::VrfTree::build(vrf_seed);
     store_vrf_tree(&vrf_tree_path(validators_dir, pubkey), &tree);
     // A concurrent call for the same key hashed the same tree: either copy
     // serves.
@@ -1353,7 +1454,7 @@ mod tests {
         let public = xmss.public_key().to_bytes();
         let key = PqKey {
             xmss,
-            vrf_seed: pq_keys::vrf_seed(&secret),
+            vrf_seed: Some(pq_keys::vrf_seed(&secret)),
             vrf: OnceLock::new(),
             request_key: [0; 48],
             storing: Mutex::new(tree_mac_key(&secret)),

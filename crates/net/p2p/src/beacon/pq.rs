@@ -11,7 +11,7 @@
 //! (queued ones too, as for gloas). Blocks and data column sidecars take the
 //! shared path.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use std::time::Instant as StdInstant;
 
@@ -21,7 +21,8 @@ use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome};
 use ethlambda_state_transition::beacon::helpers::pq::get_committee_indices;
 use ethlambda_storage::{Store, pools::PooledPqAggregate};
 use ethlambda_types::beacon::containers::{SignedExecutionPayloadEnvelope, pq};
-use ethlambda_types::beacon::primitives::ValidatorIndex;
+use ethlambda_types::beacon::primitives::{Slot, ValidatorIndex};
+use ethlambda_types::chain_config::ChainConfig;
 use ethlambda_types::time::unix_now_ms;
 use tracing::{debug, trace, warn};
 
@@ -38,6 +39,8 @@ pub(crate) enum PqValidated {
         signed: Box<pq::SignedAggregateAndProof>,
         /// Filled in by [`Self::stateful_checks`] on `Accept`.
         attesting_indices: Vec<ValidatorIndex>,
+        topic: String,
+        pq_aggregate_id: Option<String>,
     },
     Attestation {
         attestation: Box<pq::SingleAttestation>,
@@ -56,18 +59,53 @@ pub(crate) enum PqValidated {
 }
 
 impl PqValidated {
+    pub(crate) fn pq_aggregate_id(&self) -> Option<&str> {
+        match self {
+            Self::Aggregate {
+                pq_aggregate_id, ..
+            } => pq_aggregate_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn on_not_forwarded(&self, outcome: Outcome) {
+        if let Self::Aggregate {
+            pq_aggregate_id: Some(gid),
+            ..
+        } = self
+        {
+            let (validation_outcome, reason) = map_pq_outcome(outcome);
+            ethlambda_telemetry::pq_events::gossip::validation_failed(
+                gid,
+                validation_outcome,
+                reason,
+            );
+        }
+    }
+
     pub(crate) fn stateful_checks(&mut self, store: &Store) -> Outcome {
         match self {
             Self::Aggregate {
                 signed,
                 attesting_indices,
-            } => match gossip::pq::aggregate_stateful_checks(store, signed) {
-                Ok(indices) => {
-                    *attesting_indices = indices;
-                    Outcome::Accept
+                pq_aggregate_id,
+                ..
+            } => {
+                let _scope = pq_aggregate_id
+                    .as_deref()
+                    .and_then(ethlambda_telemetry::pq_events::gossip::started);
+                let result = gossip::pq::aggregate_stateful_checks(store, signed);
+                if let Some(gid) = pq_aggregate_id.as_deref() {
+                    ethlambda_telemetry::pq_events::gossip::finished(gid);
                 }
-                Err(outcome) => outcome,
-            },
+                match result {
+                    Ok(indices) => {
+                        *attesting_indices = indices;
+                        Outcome::Accept
+                    }
+                    Err(outcome) => outcome,
+                }
+            }
             Self::Attestation {
                 attestation,
                 subnet_id,
@@ -139,19 +177,67 @@ impl PqValidated {
         }
     }
 
+    /// Record when in its slot an accepted attestation or aggregate reached
+    /// this node, `received_at` being when it came off the wire.
+    ///
+    /// Only an accepted one is a sample. The offset is measured from the slot
+    /// the message itself names, so observing a message that merely decodes
+    /// would let any peer write the samples it likes: a slot long past reads
+    /// as the time since genesis, and such a message is ignored, which costs
+    /// its sender no score. An accepted vote is in the current or the
+    /// previous epoch, signed by its validator, and the first one for its
+    /// key, so a sample is a real vote's real arrival.
+    fn observe_vote_arrival(&self, store: &Store, received_at: StdInstant) {
+        let (kind, slot) = match self {
+            Self::Aggregate { signed, .. } => (
+                beacon_topics::BEACON_AGGREGATE_AND_PROOF,
+                signed.message.aggregate.data.slot,
+            ),
+            Self::Attestation { attestation, .. } => (
+                beacon_topics::BEACON_ATTESTATION_KIND,
+                attestation.data.slot,
+            ),
+            _ => return,
+        };
+        let since_arrival_ms = received_at.elapsed().as_millis() as u64;
+        let arrived_ms = unix_now_ms().saturating_sub(since_arrival_ms);
+        let offset = arrival_offset(&store.config().time_grid(), slot, arrived_ms);
+        metrics::observe_pq_gossip_arrival_offset(kind, offset);
+    }
+
     /// Hand the parts fork choice reads to the chain actor, given the gossip
     /// `outcome`: an aggregate's vote and a payload attestation only when
     /// accepted, an envelope also when queued (the actor holds one whose block
     /// it has not imported). Subnet attestations, slashings, bids and
     /// preferences stop at relay, as gloas's do.
     pub(crate) fn forward(self, server: &P2PServer, received_at: StdInstant, outcome: Outcome) {
+        if outcome == Outcome::Accept {
+            self.observe_vote_arrival(&server.store, received_at);
+        }
         if let Self::Aggregate {
             signed,
             attesting_indices,
+            topic,
+            pq_aggregate_id,
         } = &self
-            && outcome == Outcome::Accept
         {
-            pool_aggregate(&server.store, signed, attesting_indices);
+            if outcome == Outcome::Accept {
+                let inserted = pool_aggregate(&server.store, signed, attesting_indices);
+                if let Some(gid) = pq_aggregate_id {
+                    ethlambda_telemetry::pq_events::duty::remember_message(
+                        &signed.message.proof,
+                        serde_json::json!({ "topic": topic, "gossip_id": gid }),
+                    );
+                    ethlambda_telemetry::pq_events::gossip::pool_result(
+                        gid,
+                        if inserted { "inserted" } else { "covered" },
+                    );
+                }
+            } else if outcome == Outcome::Ignore(IgnoreReason::Overloaded)
+                && let Some(gid) = pq_aggregate_id
+            {
+                ethlambda_telemetry::pq_events::gossip::queue_dropped(gid);
+            }
         }
         if let Self::Attestation { attestation, .. } = &self
             && outcome == Outcome::Accept
@@ -167,6 +253,7 @@ impl PqValidated {
             Self::Aggregate {
                 signed,
                 attesting_indices,
+                ..
             } if outcome == Outcome::Accept => {
                 let arrival = AggregateArrival {
                     decode_start: received_at,
@@ -227,12 +314,12 @@ fn pool_aggregate(
     store: &Store,
     signed: &pq::SignedAggregateAndProof,
     attesting_indices: &[ValidatorIndex],
-) {
+) -> bool {
     let aggregate = &signed.message.aggregate;
     let committees = get_committee_indices(&aggregate.committee_bits);
     // Gossip validation accepts single-committee aggregates only.
     let [committee_index] = committees[..] else {
-        return;
+        return false;
     };
     store
         .pq_signature_pool()
@@ -242,7 +329,64 @@ fn pool_aggregate(
         committee_index,
         attesting_indices: attesting_indices.to_vec(),
         proof: signed.message.proof.clone(),
-    });
+    })
+}
+
+fn map_pq_outcome(outcome: Outcome) -> (&'static str, &'static str) {
+    match outcome {
+        Outcome::Accept => ("accepted", "none"),
+        Outcome::Reject(_) => ("rejected", "invalid"),
+        Outcome::Queue(_) => ("deferred", "missing_state"),
+        Outcome::Ignore(IgnoreReason::AlreadySeen | IgnoreReason::AlreadyStored) => {
+            ("ignored", "duplicate")
+        }
+        Outcome::Ignore(IgnoreReason::CoveredBits) => ("ignored", "already_covered"),
+        Outcome::Ignore(
+            IgnoreReason::UnknownBlock
+            | IgnoreReason::StateUnavailable
+            | IgnoreReason::PayloadEnvelopeUnseen
+            | IgnoreReason::PayloadOptimistic
+            | IgnoreReason::AncestryUnknown,
+        ) => ("ignored", "missing_state"),
+        Outcome::Ignore(IgnoreReason::Overloaded) => ("dropped", "queue_full"),
+        Outcome::Ignore(IgnoreReason::Internal) => ("error", "other"),
+        Outcome::Ignore(IgnoreReason::OutsideEpochWindow | IgnoreReason::Finalized) => {
+            ("ignored", "deadline")
+        }
+        Outcome::Ignore(_) => ("ignored", "early_gate"),
+    }
+}
+
+fn build_aggregate_metadata(
+    signed: &pq::SignedAggregateAndProof,
+    ssz_bytes: usize,
+    compressed_bytes: Option<usize>,
+) -> ethlambda_telemetry::pq_events::gossip::AggregateMetadata {
+    use ethlambda_types::primitives::HashTreeRoot as _;
+    use libssz::SszEncode as _;
+
+    let agg = &signed.message.aggregate;
+    let committees = get_committee_indices(&agg.committee_bits);
+    let committee_index = (committees.len() == 1).then(|| committees[0]);
+    let data_root = format!("0x{}", hex::encode(agg.data.hash_tree_root().0));
+    let bit_length = agg.aggregation_bits.len();
+    let signers = (0..bit_length)
+        .filter(|&i| agg.aggregation_bits.get(i).unwrap_or(false))
+        .count();
+    let bitlist_ssz = (bit_length
+        <= ethlambda_telemetry::pq_events::gossip::MAX_RECORDED_AGGREGATION_BITS)
+        .then(|| agg.aggregation_bits.to_ssz());
+    ethlambda_telemetry::pq_events::gossip::AggregateMetadata::decoded(
+        agg.data.slot,
+        committee_index,
+        data_root,
+        signers,
+        bit_length,
+        bitlist_ssz.as_deref(),
+        ssz_bytes,
+        compressed_bytes,
+        signed.message.proof.len(),
+    )
 }
 
 /// Decode a message from a PQ digest's topic `kind` and run its cheap rules,
@@ -255,17 +399,35 @@ fn pool_aggregate(
 /// scored down for this build's gap.
 pub(crate) fn triage(
     server: &P2PServer,
+    topic: &str,
     kind: &str,
     payload: &[u8],
+    compressed_len: usize,
+    message_id: Option<&libp2p::gossipsub::MessageId>,
     received_at: Instant,
 ) -> Option<Dispatch> {
     if !beacon_decode::is_pq_reshaped(kind) {
         return None;
     }
+    let pq_agg_id = (kind == beacon_topics::BEACON_AGGREGATE_AND_PROOF
+        && ethlambda_telemetry::pq_events::is_enabled())
+    .then(|| message_id.map(|id| format!("0x{}", hex::encode(&id.0))))
+    .flatten();
+    if let Some(ref gid) = pq_agg_id {
+        ethlambda_telemetry::pq_events::gossip::received(
+            topic,
+            gid,
+            Some(payload.len()),
+            Some(compressed_len),
+        );
+    }
     let metric_kind = beacon_topics::metric_kind(kind).unwrap_or(kind);
     let decoded = match beacon_decode::decode_pq_gossip(kind, payload) {
         Ok(decoded) => decoded,
         Err(err) => {
+            if let Some(ref gid) = pq_agg_id {
+                ethlambda_telemetry::pq_events::gossip::decode_failed(gid);
+            }
             metrics::inc_beacon_gossip(metric_kind, "unsupported_fork");
             debug!(kind, %err, bytes = payload.len(), "PQ gossip decode failed");
             return Some(Dispatch::Report(Outcome::Ignore(
@@ -273,6 +435,12 @@ pub(crate) fn triage(
             )));
         }
     };
+    if let (Some(gid), PqGossip::Aggregate(signed)) = (&pq_agg_id, &decoded) {
+        ethlambda_telemetry::pq_events::gossip::annotate(
+            gid,
+            build_aggregate_metadata(signed, payload.len(), Some(compressed_len)),
+        );
+    }
     metrics::inc_beacon_gossip(metric_kind, "decoded");
     trace!(
         kind,
@@ -321,12 +489,22 @@ pub(crate) fn triage(
         }
     };
     if let Err(outcome) = cheap {
+        if let Some(ref gid) = pq_agg_id {
+            let (validation_outcome, reason) = map_pq_outcome(outcome);
+            ethlambda_telemetry::pq_events::gossip::precheck_finished(
+                gid,
+                validation_outcome,
+                reason,
+            );
+        }
         return Some(Dispatch::Report(outcome));
     }
     let object = match decoded {
         PqGossip::Aggregate(signed) => PqValidated::Aggregate {
             signed,
             attesting_indices: Vec::new(),
+            topic: topic.to_owned(),
+            pq_aggregate_id: pq_agg_id,
         },
         PqGossip::Attestation(attestation) => {
             let subnet_id = beacon_topics::attestation_subnet(kind)
@@ -347,6 +525,15 @@ pub(crate) fn triage(
         PqGossip::Envelope(envelope) => PqValidated::Envelope(envelope),
     };
     Some(Dispatch::Validate(Validated::Pq(Box::new(object))))
+}
+
+/// How far into `slot` the wall clock read `arrived_ms`. Zero for a message
+/// that arrived ahead of its slot, which gossip allows by the clock disparity.
+fn arrival_offset(grid: &ChainConfig, slot: Slot, arrived_ms: u64) -> Duration {
+    let slot_start_ms = grid
+        .genesis_time_ms()
+        .saturating_add(slot.saturating_mul(grid.milliseconds_per_slot));
+    Duration::from_millis(arrived_ms.saturating_sub(slot_start_ms))
 }
 
 /// Gossip one of a validator client's PQ messages, which the Beacon API
@@ -379,7 +566,7 @@ pub(crate) fn publish_pq_gossip(
         );
         return;
     };
-    let (topic, bytes) = match &object {
+    let (topic, bytes, is_aggregate) = match &object {
         PqGossipObject::Attestation {
             subnet_id,
             attestation,
@@ -390,6 +577,7 @@ pub(crate) fn publish_pq_gossip(
             (
                 beacon_topics::attestation_topic_name(digest, *subnet_id),
                 attestation.to_ssz(),
+                None,
             )
         }
         PqGossipObject::Aggregate {
@@ -397,7 +585,7 @@ pub(crate) fn publish_pq_gossip(
             attesting_indices,
         } => {
             // Gossip never hands a node its own aggregate back.
-            pool_aggregate(&server.store, aggregate, attesting_indices);
+            let _ = pool_aggregate(&server.store, aggregate, attesting_indices);
             if let Some(key) = gossip::pq::aggregate_key(aggregate) {
                 let bits = gossip::pq::aggregation_bits(aggregate);
                 server.seen_aggregates.record_parts(&key, &bits);
@@ -405,6 +593,7 @@ pub(crate) fn publish_pq_gossip(
             (
                 beacon_topics::topic_name(digest, beacon_topics::BEACON_AGGREGATE_AND_PROOF),
                 aggregate.to_ssz(),
+                Some(&**aggregate),
             )
         }
         PqGossipObject::PayloadAttestation(message) => {
@@ -414,6 +603,7 @@ pub(crate) fn publish_pq_gossip(
             (
                 beacon_topics::topic_name(digest, beacon_topics::PAYLOAD_ATTESTATION_MESSAGE),
                 message.to_ssz(),
+                None,
             )
         }
         // The Beacon API recorded it in the PQ builder market it shares with
@@ -421,12 +611,31 @@ pub(crate) fn publish_pq_gossip(
         PqGossipObject::ProposerPreferences(preferences) => (
             beacon_topics::topic_name(digest, beacon_topics::PROPOSER_PREFERENCES),
             preferences.to_ssz(),
+            None,
         ),
     };
-    server.swarm_handle.publish(
-        IdentTopic::new(topic),
-        crate::gossipsub::compress_message(&bytes),
-    );
+    let compressed = crate::gossipsub::compress_message(&bytes);
+    let pq_hook = if let Some(agg) = is_aggregate
+        && ethlambda_telemetry::pq_events::is_enabled()
+    {
+        let metadata = build_aggregate_metadata(agg, bytes.len(), Some(compressed.len()));
+        let extra = ethlambda_telemetry::pq_events::duty::publication_metadata(
+            slot,
+            Some(agg.message.aggregator_index),
+            &agg.message.proof,
+        );
+        Some(Box::new(crate::swarm_adapter::PqPublishHook::Aggregate {
+            slot,
+            aggregator_index: agg.message.aggregator_index,
+            metadata,
+            extra,
+        }))
+    } else {
+        None
+    };
+    server
+        .swarm_handle
+        .publish_with_pq(IdentTopic::new(topic), compressed, pq_hook);
     debug!(slot, "Published a validator client's PQ message");
 
     let Some(blockchain) = server.blockchain.clone() else {
@@ -477,7 +686,29 @@ mod tests {
     }
 
     fn triage_now(server: &P2PServer, kind: &str, payload: &[u8]) -> Option<Dispatch> {
-        triage(server, kind, payload, Instant::now())
+        let topic = format!("/eth2/00000000/{kind}/ssz_snappy");
+        triage(
+            server,
+            &topic,
+            kind,
+            payload,
+            payload.len(),
+            None,
+            Instant::now(),
+        )
+    }
+
+    /// A vote's arrival is measured from the start of its own slot, not the
+    /// wall clock's: an aggregate of slot 2 that arrives in slot 3 is 13 s in.
+    #[test]
+    fn a_votes_arrival_is_measured_from_its_own_slot() {
+        let grid = ChainConfig::new(100, 12_000);
+        let slot_2_ms = 100_000 + 2 * 12_000;
+        let offset = |arrived_ms| arrival_offset(&grid, 2, arrived_ms);
+        assert_eq!(offset(slot_2_ms + 7_300), Duration::from_millis(7_300));
+        assert_eq!(offset(slot_2_ms + 13_000), Duration::from_secs(13));
+        // Ahead of its slot, within the clock disparity gossip allows.
+        assert_eq!(offset(slot_2_ms - 200), Duration::ZERO);
     }
 
     /// A message this build cannot decode under a PQ digest is this build's
@@ -497,6 +728,83 @@ mod tests {
                 IgnoreReason::UnsupportedFork
             )))
         ));
+    }
+
+    /// A vote's arrival is a sample only once gossip validation accepted it,
+    /// under its topic kind. One that merely decodes names whatever slot its
+    /// sender chose, so neither decoding it nor any other verdict records
+    /// anything; nor does an accepted message that is not a vote.
+    #[tokio::test]
+    async fn only_an_accepted_votes_arrival_is_recorded() {
+        let server = unconnected_beacon_server(config(), 0).await;
+        let arrivals = || {
+            [
+                beacon_topics::BEACON_ATTESTATION_KIND,
+                beacon_topics::BEACON_AGGREGATE_AND_PROOF,
+            ]
+            .map(|kind| {
+                let series = format!(
+                    r#"lean_beacon_pq_gossip_arrival_offset_seconds_count{{kind="{kind}"}}"#
+                );
+                ethlambda_metrics::series_value(&series).unwrap_or(0.0)
+            })
+        };
+        let before = arrivals();
+
+        let attestation = pq::SingleAttestation {
+            committee_index: 0,
+            attester_index: 0,
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        let aggregate = pq::SignedAggregateAndProof {
+            message: pq::AggregateAndProof {
+                aggregator_index: 0,
+                aggregate: pq::Attestation {
+                    aggregation_bits: Default::default(),
+                    data: Default::default(),
+                    committee_bits: Default::default(),
+                },
+                proof: Default::default(),
+            },
+            signature: Default::default(),
+        };
+        let attestation_object = || PqValidated::Attestation {
+            attestation: Box::new(attestation.clone()),
+            subnet_id: 3,
+        };
+        let aggregate_object = || PqValidated::Aggregate {
+            signed: Box::new(aggregate.clone()),
+            attesting_indices: Vec::new(),
+            topic: String::new(),
+            pq_aggregate_id: None,
+        };
+
+        // Decoded off the wire, with the slot and signature a peer chose.
+        let subnet_topic = format!("{}3", beacon_topics::BEACON_ATTESTATION_PREFIX);
+        assert!(triage_now(&server, &subnet_topic, &attestation.to_ssz()).is_some());
+        let aggregate_topic = beacon_topics::BEACON_AGGREGATE_AND_PROOF;
+        assert!(triage_now(&server, aggregate_topic, &aggregate.to_ssz()).is_some());
+        // Every verdict but `Accept` that reaches `forward`.
+        for outcome in [
+            Outcome::Ignore(IgnoreReason::Overloaded),
+            Outcome::Queue(gossip::QueueReason::BlockUnknown),
+        ] {
+            attestation_object().forward(&server, Instant::now(), outcome);
+            aggregate_object().forward(&server, Instant::now(), outcome);
+        }
+        // Accepted, and not a vote.
+        PqValidated::ProposerSlashing(Box::default()).forward(
+            &server,
+            Instant::now(),
+            Outcome::Accept,
+        );
+        assert_eq!(arrivals(), before);
+
+        attestation_object().forward(&server, Instant::now(), Outcome::Accept);
+        assert_eq!(arrivals(), [before[0] + 1.0, before[1]]);
+        aggregate_object().forward(&server, Instant::now(), Outcome::Accept);
+        assert_eq!(arrivals(), [before[0] + 1.0, before[1] + 1.0]);
     }
 
     /// A block or a column takes the shared path under a PQ digest too.

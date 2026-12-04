@@ -539,6 +539,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_spec_reports_x_committee_counts_as_ordered_quoted_strings() {
+        use ethlambda_types::beacon::config::CommitteeCounts;
+
+        let default_data = spec(&Config::mainnet());
+        assert_eq!(default_data["X_COMMITTEE_COUNTS"], serde_json::json!([]));
+
+        let mut config = Config::mainnet();
+        config.x_committee_counts = CommitteeCounts::try_new(vec![16, 8, 4, 2, 1]).unwrap();
+        let data = spec(&config);
+        assert_eq!(
+            data["X_COMMITTEE_COUNTS"],
+            serde_json::json!(["16", "8", "4", "2", "1"])
+        );
+    }
+
     #[tokio::test]
     async fn the_fork_schedule_lists_scheduled_forks_with_quoted_epochs() {
         let fixture = beacon_fixture(64);
