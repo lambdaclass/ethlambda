@@ -337,7 +337,8 @@ pub struct SeatResult {
     pub failed: bool,
     /// A group was abandoned at this cutoff, unproved or proved too late.
     pub missed_deadline_unix_ns: Option<u64>,
-    /// A group was already proved in full by an earlier seat.
+    /// A group was already proved by an earlier seat, in full or in as large
+    /// a part as this seat's time holds.
     pub suppressed: bool,
 }
 

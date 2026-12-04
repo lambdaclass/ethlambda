@@ -927,7 +927,10 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   (`ethlambda_crypto::pq_keys`) and attests (each vote published as soon as
   it is signed, `pq::sign_each`, not once the batch is), aggregates (staggered by its seat
   in the aggregation committee, each seat on its own; the node skips a seat's
-  proof when an earlier seat of its own already proved every vote collected),
+  proof when an earlier seat of its own already proved every vote collected, and
+  proves only as many of a committee's signatures as fit the time left before
+  the seat's broadcast, at the rate its earlier proofs ran at, since a late
+  proof is discarded: `signatures_that_fit` in `rpc/src/beacon/pq_aggregation.rs`),
   casts PTC votes and proposes, each signature at its leaf. The VRF tree (`ethlambda_crypto::vrf`, Keccak-256 over all
   `2^31` leaves, each committing to its slot's secret) takes about 100 s of
   every core per key, so a background thread hashes it after startup (in a
