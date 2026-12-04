@@ -59,15 +59,15 @@ fn missing(reason: &str) -> Value {
 /// How many trackers that validated nothing may end with a record.
 ///
 /// A tracker opens at the first message a peer sends about an aggregate,
-/// before anything of it is checked, so its ID is that peer's word alone: a
-/// peer that names another aggregate of a slot and aggregator in every
-/// message opens one tracker and ends another each time. A record for each
-/// would let one peer fill the exporter's queue, at the cost of real
-/// records. So those ends draw on a budget, and one past it is counted as a
-/// summary eviction of the event, as this family counts every loss before a
-/// record, and not recorded. A tracker that held a header or
-/// retained a chunk cost its peers a signed header of an aggregator of the
-/// slot, and always ends with its record.
+/// before anything of it is checked, so its ID is that peer's word alone. A
+/// peer is held to one aggregate per slot and aggregator, but it can name a
+/// made-up one for every aggregator of every tracked slot, and again under
+/// another identity. A record for each would let such peers fill the
+/// exporter's queue, at the cost of real records. So those ends draw on a
+/// budget, and one past it is counted as a summary eviction of the event, as
+/// this family counts every loss before a record, and not recorded. A
+/// tracker that held a header or retained a chunk cost its peers a signed
+/// header of an aggregator of the slot, and always ends with its record.
 mod unvalidated {
     use std::sync::atomic::{AtomicU64, Ordering};
 
