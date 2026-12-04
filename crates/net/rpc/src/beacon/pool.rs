@@ -617,7 +617,9 @@ fn post_pq_aggregate_and_proofs(
         let published = match checked {
             Err(message) => {
                 if let Some(proof) = proof {
-                    ethlambda_telemetry::pq_events::duty::broadcast_refused(proof, "invalid");
+                    ethlambda_telemetry::pq_events::duty::broadcast_refused(
+                        proof, aggregator, "invalid",
+                    );
                 }
                 Err(message)
             }
@@ -628,7 +630,9 @@ fn post_pq_aggregate_and_proofs(
                 })
                 .map_err(|_| {
                     if let Some(proof) = proof {
-                        ethlambda_telemetry::pq_events::duty::broadcast_refused(proof, "shutdown");
+                        ethlambda_telemetry::pq_events::duty::broadcast_refused(
+                            proof, aggregator, "shutdown",
+                        );
                     }
                     "the network actor is not running".to_string()
                 }),
@@ -772,6 +776,7 @@ async fn get_pq_aggregate(store: &Store, query: &AggregateQuery, headers: &Heade
         ethlambda_telemetry::pq_events::duty::broadcast_suppressed(&aggregate.proof);
         return ApiError::NotFound(PQ_AGGREGATE_ALREADY_COVERED).into_response();
     }
+    ethlambda_telemetry::pq_events::duty::handed_out(&aggregate.proof);
     let answer = pq::ProvenAggregate {
         aggregate: aggregate.attestation.clone(),
         proof: aggregate.proof.clone(),

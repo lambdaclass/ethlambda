@@ -204,10 +204,13 @@ impl SwarmHandle {
                 }
                 match pq_hook.map(|hook| *hook) {
                     Some(PqPublishHook::Aggregate {
+                        aggregator_index,
                         proof_key: Some(proof_key),
                         ..
                     }) => ethlambda_telemetry::pq_events::duty::broadcast_refused(
-                        proof_key, "shutdown",
+                        proof_key,
+                        aggregator_index,
+                        "shutdown",
                     ),
                     Some(PqPublishHook::Proposal { slot }) => {
                         ethlambda_telemetry::pq_events::duty::proposal_failed_locally(

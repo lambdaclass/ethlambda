@@ -3,7 +3,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde_json::{Value, json};
@@ -35,6 +38,9 @@ struct Duty {
     /// A step of the duty's bookkeeping was lost (a registration refused or
     /// evicted): only a publication can close it, never a guess.
     incomplete: bool,
+    /// The recorder's monotonic time the duty was scheduled at: a registry
+    /// step lost since may be one of its own (see [`STEP_LOST_AT`]).
+    opened_mono: u64,
     /// The worst way the duty's vote groups ended without a publication so
     /// far: its outcome once nothing is left to settle.
     unpublished: Option<Unpublished>,
@@ -60,13 +66,17 @@ impl Unpublished {
     }
 }
 
-/// A proved aggregate awaiting broadcast: its duty, and the signer counts of
-/// its own vote group.
+/// A proved aggregate awaiting broadcast: its duty (and the revision that
+/// registered it), and the signer counts of its own vote group.
 #[derive(Clone)]
 struct Broadcast {
     key: String,
+    revision: u64,
     available: usize,
     selected: usize,
+    /// The Beacon API has handed it out for broadcast: from then on only
+    /// its own aggregator's answer settles it.
+    handed_out: bool,
 }
 
 #[derive(Default)]
@@ -81,16 +91,37 @@ struct Registry {
 
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
+/// The recorder's monotonic time of the latest registry step the lock
+/// refused. A duty open then may be missing that step (a publication, a
+/// settlement), so it closes on no outcome but a publication. Zero: none.
+static STEP_LOST_AT: AtomicU64 = AtomicU64::new(0);
+
+/// How many times a step tries the registry before it counts the step lost:
+/// a short, bounded retry that never waits on the holder.
+const LOCK_ATTEMPTS: usize = 4;
+
 fn lock() -> Option<std::sync::MutexGuard<'static, Registry>> {
-    match REGISTRY.get_or_init(Mutex::default).try_lock() {
-        Ok(guard) => Some(guard),
-        Err(_) => {
-            if let Some(recorder) = global() {
-                recorder.record_summary_eviction("pq.duty_completed");
+    let registry = REGISTRY.get_or_init(Mutex::default);
+    for attempt in 0..LOCK_ATTEMPTS {
+        match registry.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if attempt + 1 < LOCK_ATTEMPTS => {
+                std::thread::yield_now();
             }
-            None
+            Err(std::sync::TryLockError::WouldBlock) => {}
         }
     }
+    if let Some(recorder) = global() {
+        recorder.record_summary_eviction("pq.duty_completed");
+        let at = mono(&recorder.point()).max(1);
+        STEP_LOST_AT.fetch_max(at, Ordering::Relaxed);
+    }
+    None
+}
+
+fn mono(point: &Point) -> u64 {
+    point.mono_ns.parse().unwrap_or_default()
 }
 
 pub fn committee_key(slot: u64, committee_index: u64, position: u64) -> String {
@@ -154,6 +185,7 @@ pub fn schedule(key: String, schedule: Value, validator: Option<u64>) -> Option<
             registered: 0,
             sealed: false,
             incomplete: false,
+            opened_mono: mono(&point),
             unpublished: None,
         },
     );
@@ -248,6 +280,7 @@ pub fn await_broadcast(key: &str, proof: &[u8], available: usize, selected: usiz
     }
     duty.awaiting = duty.awaiting.saturating_add(1);
     duty.registered = duty.registered.saturating_add(1);
+    let revision = duty.revision;
     if registry.broadcasts.len() >= LIMIT
         && !registry.broadcasts.contains_key(&digest)
         && let Some((_, evicted)) = registry.broadcasts.pop_first()
@@ -262,10 +295,27 @@ pub fn await_broadcast(key: &str, proof: &[u8], available: usize, selected: usiz
         digest,
         Broadcast {
             key: key.to_owned(),
+            revision,
             available,
             selected,
+            handed_out: false,
         },
     );
+}
+
+/// The Beacon API handed the proved aggregate `proof` out for broadcast. A
+/// later covered answer for the same aggregate, which can be another seat's
+/// request (the API is not told which seat asks), no longer settles it.
+pub fn handed_out(proof: &[u8]) {
+    if global().is_none() {
+        return;
+    }
+    let digest = fingerprint(proof);
+    if let Some(mut registry) = lock()
+        && let Some(broadcast) = registry.broadcasts.get_mut(&digest)
+    {
+        broadcast.handed_out = true;
+    }
 }
 
 /// What a committee's vote groups came to at its seat, once the seat is done.
@@ -341,11 +391,13 @@ pub fn seal(key: &str, result: SeatResult) {
 
 /// The proved aggregate `proof` is not handed out for broadcast: one already
 /// broadcast for its committee covers every attester of it (PQ
-/// `validator.md`'s `should_broadcast_aggregate`). Asked again, it records
+/// `validator.md`'s `should_broadcast_aggregate`), which stays true for it.
+/// It settles the aggregate only while no request was handed it: one
+/// handed out is its aggregator's to publish or not. Asked again, it records
 /// nothing more.
 pub fn broadcast_suppressed(proof: &[u8]) {
     if global().is_some() {
-        settle_digest(fingerprint(proof), "suppressed", "already_covered");
+        settle_digest(fingerprint(proof), None, "suppressed", "already_covered");
     }
 }
 
@@ -359,18 +411,41 @@ pub fn proof_key(proof: &[u8]) -> Option<ProofKey> {
     global().map(|_| ProofKey(fingerprint(proof)))
 }
 
-/// The proved aggregate keyed `key` was handed back for broadcast and failed
-/// before `publish` was invoked (it failed validation, the network actor is
-/// gone, no fork digest covers its slot, or the swarm's command channel is
-/// closed).
-pub fn broadcast_refused(key: ProofKey, reason: &'static str) {
-    settle_digest(key.0, "failed", reason);
+/// The proved aggregate keyed `key` was handed back for broadcast by
+/// `aggregator_index` and failed before `publish` was invoked (it failed
+/// validation, the network actor is gone, no fork digest covers its slot, or
+/// the swarm's command channel is closed). It settles the aggregate only for
+/// the aggregator whose duty proved it.
+pub fn broadcast_refused(key: ProofKey, aggregator_index: u64, reason: &'static str) {
+    settle_digest(key.0, Some(aggregator_index), "failed", reason);
 }
 
-fn settle_digest(digest: [u8; 32], outcome: &'static str, reason: &'static str) {
+/// Settle the aggregate `digest` names, once. `aggregator` is the
+/// aggregator the answer came from: it must be the duty's own. Without one
+/// (a covered answer, whose asker is unknown), only an aggregate no request
+/// was handed settles.
+fn settle_digest(
+    digest: [u8; 32],
+    aggregator: Option<u64>,
+    outcome: &'static str,
+    reason: &'static str,
+) {
     let Some(recorder) = global() else { return };
-    if let Some(mut registry) = lock()
-        && let Some(broadcast) = registry.broadcasts.remove(&digest)
+    let Some(mut registry) = lock() else { return };
+    let owned = registry.broadcasts.get(&digest).is_some_and(|broadcast| {
+        let duty = registry
+            .duties
+            .get(&broadcast.key)
+            .filter(|duty| duty.revision == broadcast.revision);
+        match aggregator {
+            Some(index) => duty.is_some_and(|duty| duty.validator == Some(index)),
+            None => duty.is_some() && !broadcast.handed_out,
+        }
+    });
+    if !owned {
+        return;
+    }
+    if let Some(broadcast) = registry.broadcasts.remove(&digest)
         && let Some(duty) = registry.duties.get_mut(&broadcast.key)
     {
         settle(
@@ -410,6 +485,11 @@ fn worsen(duty: &mut Duty, fate: Unpublished) {
 /// of its bookkeeping was lost.
 fn maybe_close(duty: &mut Duty, point: &Point) {
     if duty.terminal || !duty.sealed || duty.incomplete || duty.awaiting > 0 {
+        return;
+    }
+    // A step lost while the duty was open may have been its publication.
+    if STEP_LOST_AT.load(Ordering::Relaxed) >= duty.opened_mono {
+        duty.incomplete = true;
         return;
     }
     if let Some(fate) = duty.unpublished {
@@ -620,10 +700,9 @@ pub fn published(
     // seat's aggregator handing back the same proof settles nothing of it.
     let owned = proof.filter(|proof| {
         registry.broadcasts.get(&proof.0).is_some_and(|broadcast| {
-            registry
-                .duties
-                .get(&broadcast.key)
-                .is_some_and(|duty| duty.validator == Some(aggregator_index))
+            registry.duties.get(&broadcast.key).is_some_and(|duty| {
+                duty.validator == Some(aggregator_index) && duty.revision == broadcast.revision
+            })
         })
     });
     let broadcast = owned.and_then(|proof| registry.broadcasts.remove(&proof.0));
@@ -637,6 +716,12 @@ pub fn published(
     let Some(duty) = duty else { return };
     match result {
         Published::Accepted => {
+            // The published group's counts; an aggregate this duty did not
+            // register (another seat's proof) has none known here.
+            if let Some(details) = duty.details.as_object_mut() {
+                details.remove("available_signers");
+                details.remove("selected_signers");
+            }
             if let Some(broadcast) = &broadcast {
                 duty.details["available_signers"] = json!(broadcast.available);
                 duty.details["selected_signers"] = json!(broadcast.selected);
