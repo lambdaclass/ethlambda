@@ -1277,6 +1277,14 @@ behavior.
   imported; 4 was `PRESET_BASE`/`CONFIG_NAME` at the front of `Config`; 3 was
   the runtime keys a `config.yaml` supplies.) `Store::from_db_state` refuses
   any other version outright; there is no migration.
+- `PQ_STATE_REVISION` (`Metadata["pq_state_revision"]`, written by
+  `init_beacon`) is the version of what a stored PQ state *means*, for a spec
+  change that keeps its layout: 1 is preregistrations holding `expiry_epoch`
+  where the same `uint64` was `expiry_slot`. A beacon resume refuses a
+  directory whose chain has reached `PQ_FORK_EPOCH` and does not record it
+  (`Store::verify_pq_state_revision`, before any fallback to checkpoint sync),
+  and records it on one that has not. Bump it, not `DB_VERSION`, for the next
+  such change: only directories holding PQ states pay.
 
 ### State Root Computation
 - Always computed via `hash_tree_root()` after full state transition

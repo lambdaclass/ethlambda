@@ -529,9 +529,12 @@ ethlambda as beacon node, validator client or both. This branch targets
 pq-devnet-2: consensus-specs `pq` at `66f143ec` and leanVM bindings v0.19.2
 (v0.19.0, pq-devnet-1's, makes and verifies the same proofs; see
 [Proofs](#proofs)). The example below names pq-devnet-0's images for the
-other clients; swap in their pq-devnet-2 images. Build the image from the
-repository root (`docker build -t ethlambda:pq-local .`: the node proves in
-process, so there is no sidecar to ship), then `kurtosis run
+other clients; swap in their pq-devnet-2 images. A data directory in which a
+build from before this pin left PQ states is refused at startup, since its
+preregistration deadlines are slots (`pq_state_revision`, see
+[data_storage.md](./data_storage.md#format-and-shape-tags)): wipe it. Build
+the image from the repository root (`docker build -t ethlambda:pq-local .`:
+the node proves in process, so there is no sidecar to ship), then `kurtosis run
 --enclave pq <ethereum-package at pq> --args-file params.yaml` with, for
 example, ethlambda next to Teku and Lodestar, and Silver's beacon node behind
 ethlambda's validator client (Silver has no client of its own):
