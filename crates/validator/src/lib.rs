@@ -32,6 +32,7 @@ pub mod doppelganger;
 pub mod duties;
 pub mod error;
 pub mod exit;
+mod gas_limit_schedule;
 pub mod head_monitor;
 pub mod http_api;
 pub(crate) mod in_flight;
@@ -149,8 +150,10 @@ pub struct ValidatorConfig {
     /// The gas limit every validator targets unless the keymanager API gives
     /// it its own: its builder registrations' before gloas, and its proposer
     /// preferences' from gloas, which is what the node's own payload is built
-    /// toward.
-    pub gas_limit: u64,
+    /// toward. `None` when `--gas-limit` was not given: the network's
+    /// `GAS_LIMIT_SCHEDULE` then names it per epoch, and
+    /// [`proposer_settings::DEFAULT_GAS_LIMIT`] where it names none.
+    pub gas_limit: Option<u64>,
     /// Builder proposals, or `None` when `--builder-proposals` is off.
     pub builder: Option<BuilderProposals>,
     /// The smallest p2p bid, in gwei, a gloas block may be built on
@@ -183,6 +186,13 @@ pub struct ValidatorConfig {
     /// votes when its payload does, rather than only at their deadlines. See
     /// [`head_monitor`].
     pub event_stream: bool,
+
+    /// Optional comma-separated telemetry event families (`--telemetry-events`,
+    /// `pq` in `eth.telemetry/0.5`).
+    pub telemetry_events: Option<String>,
+
+    /// Client git commit reported in `pq.context`.
+    pub client_commit: String,
 }
 
 /// Builder proposals: register each validator with the beacon node's builder
@@ -313,6 +323,16 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     let spec = beacon_node.spec().await?;
     require_unread_preset()?;
     adopt_preset(&spec)?;
+    // The gas limit schedule is asked of every node, not only the one that
+    // answered above: the first that serves one names the default gas limit,
+    // and a background task asks again every epoch (see `gas_limit_schedule`).
+    let gloas_scheduled =
+        spec.gloas_fork_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
+    let mut schedule_follower = gas_limit_schedule::ScheduleFollower::new(
+        settings.clone(),
+        gloas_scheduled && config.gas_limit.is_none(),
+    );
+    schedule_follower.apply(gas_limit_schedule::read(beacon_node.nodes()).await);
     info!(
         preset = spec.preset_base.as_str(),
         genesis_time = genesis.genesis_time,
@@ -320,11 +340,41 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         attestation_due_bps = spec.attestation_due_bps,
         aggregate_due_bps = spec.aggregate_due_bps,
         validators = store.read().await.len(),
-        gas_limit = config.gas_limit,
+        gas_limit = ?config.gas_limit,
+        gas_limit_schedule = %proposer_settings::gas_limit_schedule_text(schedule_follower.held()),
         "Validator client starting"
     );
 
     let clock = SlotClock::from_config(genesis.genesis_time, &spec);
+
+    if let Some(ref families) = config.telemetry_events {
+        ethlambda_telemetry::pq_events::event_families(families).map_err(Error::TelemetryConfig)?;
+        // Validate OTEL_* settings up front even if PQ is not scheduled, per spec.
+        ethlambda_telemetry::pq_events::ExportSettings::from_env("ethlambda-vc")
+            .map_err(Error::TelemetryConfig)?;
+        if spec.fork_epoch(ethlambda_types::beacon::fork::ForkName::Pq)
+            != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH
+        {
+            ethlambda_telemetry::pq_events::start(ethlambda_telemetry::pq_events::StartParams {
+                role: "vc",
+                families: ethlambda_telemetry::pq_events::Families {
+                    pq: true,
+                    cl: false,
+                },
+                execution_engine: false,
+                network: spec.config_name.as_str(),
+                genesis_root: format!("0x{}", hex::encode(genesis.genesis_validators_root.0)),
+                genesis_time: genesis.genesis_time,
+                slot_duration: std::time::Duration::from_millis(spec.slot_duration_ms),
+                client_commit: &config.client_commit,
+                prover_revision: None,
+                prover_backend: None,
+                log_inverse_rate: None,
+                effective_prover_threads: None,
+            })
+            .map_err(Error::TelemetryConfig)?;
+        }
+    }
 
     // After the beacon node names the chain, which the record must belong to,
     // and before any service that signs exists. Every loaded key must already
@@ -599,6 +649,14 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     // slow duty never delays it and a slow liveness query never delays a
     // duty. Its handle is kept: the duties race it below, and it is aborted
     // once the client stops.
+    // The gas limit schedule, read off every node once an epoch on its own
+    // task, so a node that hangs never delays a duty. Aborted once the client
+    // stops, like the doppelganger check.
+    let schedule_task = tokio::spawn(gas_limit_schedule::run(
+        beacon_node.clone(),
+        clock.clone(),
+        schedule_follower,
+    ));
     let mut check = doppelganger.as_ref().map(|doppelganger| {
         tokio::spawn(doppelganger::run(
             doppelganger.clone(),
@@ -904,6 +962,8 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     if let Some(check) = check {
         check.abort();
     }
+    schedule_task.abort();
+    ethlambda_telemetry::pq_events::shutdown(std::time::Duration::from_secs(2)).await;
     stopped
 }
 
@@ -1377,7 +1437,7 @@ async fn aggregate<B: BeaconNodeApi>(
     // PQ aggregators are the aggregation committee and publish what the node
     // proved; see `AggregationService::aggregate_pq`.
     let outcome = if data.target.epoch >= aggregation.pq_fork_epoch() {
-        tokio::time::timeout(budget, aggregation.aggregate_pq(slot, data, duties)).await
+        tokio::time::timeout(budget, aggregation.aggregate_pq(clock, slot, data, duties)).await
     } else {
         tokio::time::timeout(budget, aggregation.aggregate(slot, data, duties, store)).await
     };
@@ -3533,6 +3593,7 @@ mod tests {
             validator_committee_index: 0,
             slot: 3200,
             is_aggregator: None,
+            aggregator_position: None,
         }
     }
 

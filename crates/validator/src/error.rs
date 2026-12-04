@@ -142,6 +142,8 @@ pub enum Error {
     /// values here, or a different one from what this process already runs.
     #[error("cannot run the beacon node's preset: {0}")]
     Preset(String),
+    #[error("telemetry configuration error: {0}")]
+    TelemetryConfig(String),
 
     #[error("keystore {path}: {reason}")]
     Keystore { path: String, reason: String },
@@ -285,6 +287,7 @@ impl Error {
             | Self::SlashingProtection { .. }
             | Self::SlashingProtectionUnusable { .. }
             | Self::Io { .. }
+            | Self::TelemetryConfig(_)
             | Self::Unflushed { .. } => false,
         }
     }

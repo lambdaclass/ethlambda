@@ -28,7 +28,7 @@
 //! two of the endpoints used here, but no implementation exercises it: see the
 //! design document's "Wire format" section for the evidence.
 
-use ethlambda_types::beacon::config::Config;
+use ethlambda_types::beacon::config::{Config, GasLimitSchedule};
 use ethlambda_types::beacon::containers::electra::{
     AggregationBits, Attestation, CommitteeBits, SignedAggregateAndProof,
 };
@@ -41,6 +41,8 @@ use ethlambda_types::beacon::primitives::{
 };
 use libssz::SszDecode as _;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tracing::{debug, warn};
 
 use crate::error::{Error, Result};
 
@@ -56,6 +58,20 @@ pub mod quoted_u64 {
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
         let text = String::deserialize(deserializer)?;
         text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// An optional quoted 64-bit integer: absent (or `null`) is `None`. Used with
+/// `#[serde(default)]` so a field older nodes do not send is simply missing.
+pub mod quoted_u64_option {
+    use serde::{Deserialize as _, Deserializer};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|text| text.parse().map_err(serde::de::Error::custom))
+            .transpose()
     }
 }
 
@@ -218,6 +234,12 @@ pub struct AttesterDutyDto {
     /// before PQ, where aggregators select themselves with a BLS proof.
     #[serde(default)]
     pub is_aggregator: Option<bool>,
+    /// A PQ aggregator's index in its aggregation committee, which staggers
+    /// its broadcast (`get_aggregate_due_ms(position)`, PQ `validator.md`).
+    /// Absent from a node that does not send it, which is read as the first
+    /// seat: the earliest time, and the one gloas-style nodes assume.
+    #[serde(default, with = "quoted_u64_option")]
+    pub aggregator_position: Option<u64>,
 }
 
 /// One proposer duty, from `GET /eth/v1/validator/duties/proposer/{epoch}`.
@@ -550,7 +572,10 @@ fn spec_u64(value: &serde_json::Value, key: &str) -> Result<Option<u64>> {
 /// separately, by [`crate::adopt_preset`].
 ///
 /// Only the keys read below are overridden: the slot length, the duty
-/// offsets, `SHARD_COMMITTEE_PERIOD` and the fork schedule. Every other
+/// offsets, `SHARD_COMMITTEE_PERIOD`, the fork schedule and
+/// `GAS_LIMIT_SCHEDULE`. An absent or unusable `GAS_LIMIT_SCHEDULE` is an
+/// empty schedule, which leaves the default gas limit to `DEFAULT_GAS_LIMIT`,
+/// rather than an error (see [`gas_limit_schedule_of`]). Every other
 /// `Config` field is mainnet's whatever the node reports, so code in this
 /// crate that starts reading one has to read its key here first.
 ///
@@ -653,6 +678,11 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
             "PAYLOAD_ATTESTATION_DUE_BPS",
             &mut config.payload_attestation_due_bps,
         ),
+        // PQ's staggered aggregators. Absent keeps the specification's
+        // defaults (4000, 6000, 500).
+        ("AGGREGATION_CUTOFF_BPS", &mut config.aggregation_cutoff_bps),
+        ("AGGREGATE_DUE_BPS_PQ", &mut config.aggregate_due_bps_pq),
+        ("AGGREGATOR_DELAY_BPS", &mut config.aggregator_delay_bps),
     ] {
         if let Some(bps) = spec_u64(value, key)? {
             *field = bps;
@@ -664,6 +694,11 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
     // there if this stayed at the default.
     if let Some(epochs) = spec_u64(value, "SHARD_COMMITTEE_PERIOD")? {
         config.shard_committee_period = epochs;
+    }
+    if let Some(name) = value.get("CONFIG_NAME").and_then(serde_json::Value::as_str)
+        && let Ok(parsed) = ethlambda_types::beacon::config::ConfigName::try_from(name)
+    {
+        config.config_name = parsed;
     }
     if let Some(version) = spec_version(value, "GENESIS_FORK_VERSION")? {
         config = config.with_fork_version(ForkName::Phase0, version);
@@ -681,8 +716,51 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
             config = config.with_fork_version(fork, version);
         }
     }
+    // After the loop: the schedule's rules read the gloas epoch.
+    config.gas_limit_schedule = gas_limit_schedule_of(value, config.gloas_fork_epoch);
 
     Ok(config)
+}
+
+/// `GAS_LIMIT_SCHEDULE`: the default gas limit, per epoch, when `--gas-limit`
+/// names none.
+///
+/// Empty when the node does not serve it, or serves `null` (how Go's JSON
+/// encoder writes a nil slice), which falls back to `DEFAULT_GAS_LIMIT`. Also
+/// empty, with a warning, when the node serves one this client cannot decode
+/// or that breaks [`GasLimitSchedule::check_rules`]: the schedule only names
+/// a default and identifies no chain, so it is no reason to stop using the
+/// node.
+///
+/// The warning is given once per process; any later one is at `debug`.
+fn gas_limit_schedule_of(value: &serde_json::Value, gloas_fork_epoch: Epoch) -> GasLimitSchedule {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let Some(field) = value
+        .get("GAS_LIMIT_SCHEDULE")
+        .filter(|field| !field.is_null())
+    else {
+        return GasLimitSchedule::default();
+    };
+    // serde's message can quote the node's own text, so it is written out
+    // and bounded like every other JSON decode error from a node.
+    let schedule = serde_json::from_value::<GasLimitSchedule>(field.clone())
+        .map_err(|err| super::http::decode_text(&err))
+        .and_then(|schedule| {
+            let checked = schedule.check_rules(gloas_fork_epoch);
+            checked.map(|()| schedule).map_err(|err| err.to_string())
+        });
+    schedule.unwrap_or_else(|detail| {
+        if WARNED.swap(true, Ordering::Relaxed) {
+            debug!(%detail, "Ignoring a GAS_LIMIT_SCHEDULE a beacon node serves");
+        } else {
+            warn!(
+                %detail,
+                "A beacon node serves a GAS_LIMIT_SCHEDULE this client cannot use; ignoring it, \
+                 so the default gas limit comes from another node or DEFAULT_GAS_LIMIT"
+            );
+        }
+        GasLimitSchedule::default()
+    })
 }
 
 impl TryFrom<&AttestationDto> for Attestation {
@@ -1140,6 +1218,44 @@ mod tests {
         assert_eq!(config.payload_attestation_due_bps, 7_500);
     }
 
+    #[test]
+    fn the_pq_aggregation_offsets_are_read_and_default_to_the_specification() {
+        let response = serde_json::json!({
+            "AGGREGATION_CUTOFF_BPS": "3000",
+            "AGGREGATE_DUE_BPS_PQ": "5500",
+            "AGGREGATOR_DELAY_BPS": "400",
+        });
+        let config = config_from_spec_response(&response).expect("builds");
+        assert_eq!(config.aggregation_cutoff_bps, 3_000);
+        assert_eq!(config.aggregate_due_bps_pq, 5_500);
+        assert_eq!(config.aggregator_delay_bps, 400);
+
+        let config = config_from_spec_response(&serde_json::json!({})).expect("builds");
+        assert_eq!(config.aggregation_cutoff_bps, 4_000);
+        assert_eq!(config.aggregate_due_bps_pq, 6_000);
+        assert_eq!(config.aggregator_delay_bps, 500);
+    }
+
+    #[test]
+    fn an_attester_dutys_aggregator_position_is_optional() {
+        let duty = |extra: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "pubkey": "0x00", "validator_index": "1", "committee_index": "2",
+                "committee_length": "3", "committees_at_slot": "4",
+                "validator_committee_index": "0", "slot": "5",
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<AttesterDutyDto>(value).unwrap()
+        };
+        assert_eq!(duty(serde_json::json!({})).aggregator_position, None);
+        let seated = duty(serde_json::json!({"is_aggregator": true, "aggregator_position": "2"}));
+        assert_eq!(seated.is_aggregator, Some(true));
+        assert_eq!(seated.aggregator_position, Some(2));
+    }
+
     /// A node that has not moved to the basis-point form keeps the defaults,
     /// which are the right answer for every network that predates it.
     #[test]
@@ -1231,6 +1347,91 @@ mod tests {
         let response = serde_json::json!({ "SHARD_COMMITTEE_PERIOD": "soon" });
         let err = config_from_spec_response(&response).expect_err("must reject");
         assert!(matches!(err, Error::Decode(_)), "got {err:?}");
+    }
+
+    /// A spec response holding only `keys`, as quoted strings: on this
+    /// branch an absent key keeps its default.
+    fn spec_with(keys: &[(&str, &str)]) -> serde_json::Value {
+        let mut spec = serde_json::json!({});
+        for (key, value) in keys {
+            spec[*key] = serde_json::Value::String((*value).to_string());
+        }
+        spec
+    }
+
+    /// The schedule in the shape a beacon node serves it (this one's and
+    /// lighthouse's), looked up at the proposal's epoch; a node that does not
+    /// serve the key, or serves it empty, schedules nothing.
+    #[test]
+    fn the_gas_limit_schedule_is_read_and_defaults_to_empty() {
+        // A complete response with `GAS_LIMIT_SCHEDULE` set to `schedule`,
+        // gloas at Sepolia's epoch so the entries are not before it.
+        let serving = |schedule: serde_json::Value| {
+            let mut response = spec_with(&[
+                ("GLOAS_FORK_EPOCH", "353024"),
+                ("GLOAS_FORK_VERSION", "0x90000075"),
+            ]);
+            response["GAS_LIMIT_SCHEDULE"] = schedule;
+            response
+        };
+
+        let response = serving(serde_json::json!([
+            {"EPOCH": "353024", "GAS_LIMIT": "200000000"},
+            {"EPOCH": "400000", "GAS_LIMIT": "300000000"},
+        ]));
+        let config = config_from_spec_response(&response).expect("builds");
+        let schedule = &config.gas_limit_schedule;
+        assert_eq!(schedule.entries().len(), 2);
+        assert_eq!(schedule.gas_limit_at(353_023), None);
+        assert_eq!(schedule.gas_limit_at(353_024), Some(200_000_000));
+        assert_eq!(schedule.gas_limit_at(400_000), Some(300_000_000));
+
+        let config = config_from_spec_response(&spec_with(&[])).expect("builds");
+        assert!(config.gas_limit_schedule.is_empty());
+        let response = serving(serde_json::json!([]));
+        let config = config_from_spec_response(&response).expect("builds");
+        assert!(config.gas_limit_schedule.is_empty());
+        // Go's encoder writes a nil slice as `null`.
+        let response = serving(serde_json::Value::Null);
+        let config = config_from_spec_response(&response).expect("builds");
+        assert!(config.gas_limit_schedule.is_empty());
+    }
+
+    /// A schedule the client cannot use is ignored, not an error: it only
+    /// names a default gas limit, so it must not cost the client the node.
+    /// That covers one that does not decode and one that breaks the rules a
+    /// beacon node holds its own to (gloas at epoch 100 here).
+    #[test]
+    fn an_unusable_gas_limit_schedule_is_ignored() {
+        let serving = |schedule: serde_json::Value| {
+            let mut response = spec_with(&[]);
+            response["GLOAS_FORK_EPOCH"] = serde_json::json!("100");
+            response["GLOAS_FORK_VERSION"] = serde_json::json!("0x07000000");
+            response["GAS_LIMIT_SCHEDULE"] = schedule;
+            response
+        };
+        let unusable = [
+            serde_json::json!("200000000"),
+            serde_json::json!([{"EPOCH": "100", "LIMIT": "200000000"}]),
+            serde_json::json!([
+                {"EPOCH": "100", "GAS_LIMIT": "100000000"},
+                {"EPOCH": "100", "GAS_LIMIT": "200000000"},
+            ]),
+            serde_json::json!([{"EPOCH": "99", "GAS_LIMIT": "200000000"}]),
+            serde_json::json!([{"EPOCH": "100", "GAS_LIMIT": "0"}]),
+        ];
+        for schedule in unusable {
+            let config = config_from_spec_response(&serving(schedule.clone()))
+                .unwrap_or_else(|err| panic!("{schedule}: {err:?}"));
+            assert!(config.gas_limit_schedule.is_empty(), "{schedule}");
+        }
+
+        let usable = serving(serde_json::json!([{"EPOCH": "100", "GAS_LIMIT": "200000000"}]));
+        let config = config_from_spec_response(&usable).expect("builds");
+        assert_eq!(
+            config.gas_limit_schedule.gas_limit_at(100),
+            Some(200_000_000)
+        );
     }
 
     #[test]

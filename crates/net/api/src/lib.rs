@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
+use ethlambda_telemetry::pq_events::cl::Publication;
 use ethlambda_types::{
     attestation::{SignedAggregatedAttestation, SignedAttestation},
     beacon::containers::{
@@ -210,6 +211,11 @@ pub struct BlockArrival {
     /// held block's end-to-end timing still start where it really started,
     /// rather than at the re-delivery.
     pub deferred_from: Option<DeferredFrom>,
+    /// The `cl` measurement family's link from this delivery to the chain
+    /// actor's native stages (import, data availability, execution): the
+    /// gossip attempt it came from, or this node's own publication. `None`
+    /// when the family is off or the delivery is untracked (req/resp).
+    pub cl: Option<ethlambda_telemetry::pq_events::cl::Correlation>,
 }
 
 /// Where a re-delivered block was before it was re-delivered.
@@ -251,6 +257,7 @@ impl BlockArrival {
             decode_start: None,
             handed_off: Instant::now(),
             deferred_from: None,
+            cl: None,
         }
     }
 }
@@ -522,11 +529,14 @@ pub trait RpcToP2P: Send + Sync {
     /// never delivers a node its own messages, so without the second half
     /// this node would not follow its own proposal. Checked by the caller as
     /// above, the sidecars included. `sidecars` is empty for a block without
-    /// blobs.
+    /// blobs. `publication` is the `cl` measurement family's record of this
+    /// publication, opened at the caller's handoff, before this message waits
+    /// in the actor's mailbox; `None` when the family is off.
     fn publish_beacon_block(
         &self,
         block: SignedBeaconBlock,
         sidecars: Vec<DataColumnSidecar>,
+        publication: Option<Box<Publication>>,
     ) -> Result<(), ActorError>;
     /// Gossip a gloas execution payload envelope a validator client signed on
     /// `execution_payload`, and its blobs' data column sidecars on their
@@ -534,11 +544,13 @@ pub trait RpcToP2P: Send + Sync {
     /// delivers a node its own messages. Checked by the caller as above.
     ///
     /// Boxed for the reason [`P2PToBlockChain::new_execution_payload_envelope`]
-    /// is: the envelope carries a whole execution payload.
+    /// is: the envelope carries a whole execution payload. `publication` as
+    /// for [`Self::publish_beacon_block`].
     fn publish_execution_payload_envelope(
         &self,
         envelope: Box<SignedExecutionPayloadEnvelope>,
         sidecars: Vec<DataColumnSidecar>,
+        publication: Option<Box<Publication>>,
     ) -> Result<(), ActorError>;
     /// Gossip a signed execution payload bid on `execution_payload_bid`. The
     /// caller ran the gossip rules and recorded it in the shared

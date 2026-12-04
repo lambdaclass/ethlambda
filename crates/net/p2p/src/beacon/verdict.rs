@@ -57,6 +57,9 @@ pub(crate) struct GossipId {
     pub(crate) received_at: Instant,
     /// The topic kind, as a metric label. See [`crate::beacon::topics::metric_kind`].
     pub(crate) kind: &'static str,
+    /// The `cl` family tracks this delivery: its receipt opened a processing
+    /// attempt, which the verdict closes.
+    pub(crate) cl_tracked: bool,
 }
 
 /// An object whose stateful checks run on a blocking thread.
@@ -281,11 +284,17 @@ impl Validated {
     /// Every accepted aggregate or subnet attestation also marks the
     /// validators it names as live for its target epoch; see
     /// [`record_liveness`].
-    fn forward(self, server: &P2PServer, received_at: Instant, outcome: Outcome) {
+    fn forward(
+        self,
+        server: &P2PServer,
+        received_at: Instant,
+        outcome: Outcome,
+        cl: Option<ethlambda_telemetry::pq_events::cl::Correlation>,
+    ) {
         // Relayed on `Accept` by gossipsub itself; the chain actor takes what
         // fork choice reads (see `PqValidated::forward`).
         if let Self::Pq(object) = self {
-            object.forward(server, received_at, outcome);
+            object.forward(server, received_at, outcome, cl);
             return;
         }
         if outcome == Outcome::Accept {
@@ -358,6 +367,7 @@ impl Validated {
                     decode_start: Some(received_at),
                     handed_off: Instant::now(),
                     deferred_from: None,
+                    cl,
                 };
                 // Only a block that passed validation is announced: one
                 // forwarded on `Queue` or `Ignore(Overloaded)` still imports,
@@ -410,6 +420,7 @@ impl Validated {
                     decode_start: Some(received_at),
                     handed_off: Instant::now(),
                     deferred_from: None,
+                    cl,
                 };
                 let envelope = Box::new(
                     ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope::Gloas(
@@ -425,6 +436,7 @@ impl Validated {
                     decode_start: Some(received_at),
                     handed_off: Instant::now(),
                     deferred_from: None,
+                    cl: None,
                 };
                 let _ = blockchain
                     .new_payload_attestation_message(message, arrival)
@@ -758,8 +770,11 @@ fn parkable_root(object: &Validated, outcome: Outcome) -> Option<Root> {
 fn conclude(server: &mut P2PServer, id: GossipId, outcome: Outcome, object: Validated) {
     let outcome = settle_message(server, &id.message_id, outcome, &object);
     let received_at = id.received_at;
-    if report(server, id, outcome) {
-        object.forward(server, received_at, outcome);
+    let (forward, cl) = report_cl(server, id, outcome, false);
+    if forward {
+        object.forward(server, received_at, outcome, cl);
+    } else if let Validated::Pq(pq) = &object {
+        pq.on_not_forwarded(outcome);
     }
 }
 
@@ -911,7 +926,34 @@ pub(crate) fn disposition(outcome: Outcome) -> (MessageAcceptance, bool) {
 /// Report `outcome` for `id` to gossipsub and the metrics. Returns whether
 /// the object goes on towards the chain actor.
 pub(crate) fn report(server: &P2PServer, id: GossipId, outcome: Outcome) -> bool {
+    report_cl(server, id, outcome, false).0
+}
+
+/// [`report`], also closing the `cl` processing summary of a tracked block or
+/// envelope, whose disposition is fixed here: returns whether the object goes
+/// on, and the token its native stages carry when it does. `forwarded_anyway`
+/// says the caller hands the object on whatever the verdict (a block whose
+/// checks found no permit).
+pub(crate) fn report_cl(
+    server: &P2PServer,
+    id: GossipId,
+    outcome: Outcome,
+    forwarded_anyway: bool,
+) -> (
+    bool,
+    Option<ethlambda_telemetry::pq_events::cl::Correlation>,
+) {
     let (acceptance, forward) = disposition(outcome);
+    let cl = id
+        .cl_tracked
+        .then(|| {
+            ethlambda_telemetry::pq_events::cl::concluded(
+                &id.message_id.0,
+                crate::beacon::cl_telemetry::disposition(outcome),
+                forward || forwarded_anyway,
+            )
+        })
+        .flatten();
     let (outcome_label, reason) = outcome.labels();
     metrics::observe_beacon_gossip_verdict(
         id.kind,
@@ -925,7 +967,7 @@ pub(crate) fn report(server: &P2PServer, id: GossipId, outcome: Outcome) -> bool
         acceptance,
         id.kind,
     );
-    forward
+    (forward, cl)
 }
 
 /// The permit pool `object`'s stateful checks draw from: blocks, columns and
@@ -987,14 +1029,29 @@ pub(crate) fn spawn_stateful_checks(
     object: Validated,
 ) {
     let pool = pool_of(&object);
+    let pq_agg_id = match &object {
+        Validated::Pq(pq) => pq.pq_aggregate_id(),
+        _ => None,
+    };
+    if let Some(gid) = pq_agg_id {
+        ethlambda_telemetry::pq_events::gossip::submitted(gid);
+    }
     let Ok(permit) = permits_for(server, &object).clone().try_acquire_owned() else {
+        if let Some(gid) = pq_agg_id {
+            ethlambda_telemetry::pq_events::gossip::queue_dropped(gid);
+        }
         metrics::inc_validation_permit_exhausted(pool);
         let received_at = id.received_at;
         let outcome = Outcome::Ignore(IgnoreReason::Overloaded);
-        report(server, id, outcome);
-        object.forward(server, received_at, outcome);
+        // Of the objects the `cl` family tracks, only a block goes on here.
+        let block = matches!(object, Validated::Block { .. });
+        let (_, cl) = report_cl(server, id, outcome, block);
+        object.forward(server, received_at, outcome, cl);
         return;
     };
+    if let Some(gid) = pq_agg_id {
+        ethlambda_telemetry::pq_events::gossip::admitted(gid);
+    }
     let store = server.store.clone();
     let actor = ctx.actor_ref();
     let in_use = metrics::PoolInUse::new(pool);
@@ -1284,16 +1341,18 @@ mod tests {
             block_root: Root::repeat_byte(1),
         };
 
-        block().forward(&server, Instant::now(), Outcome::Accept);
+        block().forward(&server, Instant::now(), Outcome::Accept, None);
         block().forward(
             &server,
             Instant::now(),
             Outcome::Queue(QueueReason::ParentUnknown),
+            None,
         );
         block().forward(
             &server,
             Instant::now(),
             Outcome::Ignore(IgnoreReason::Overloaded),
+            None,
         );
 
         assert_eq!(
@@ -1320,6 +1379,7 @@ mod tests {
             &server,
             Instant::now(),
             Outcome::Ignore(IgnoreReason::Overloaded),
+            None,
         );
 
         assert!(chain.aggregates.lock().unwrap().is_empty());
@@ -1336,7 +1396,7 @@ mod tests {
                 aggregate: Box::new(aggregate),
                 attesting_indices: Vec::new(),
             }
-            .forward(&server, Instant::now(), Outcome::Accept)
+            .forward(&server, Instant::now(), Outcome::Accept, None)
         };
 
         forward_accepted(phase0_aggregate(5, 1));
@@ -1379,7 +1439,7 @@ mod tests {
             aggregate: Box::new(SignedAggregateAndProof::Gloas(gloas_signed)),
             attesting_indices: Vec::new(),
         }
-        .forward(&server, Instant::now(), Outcome::Accept);
+        .forward(&server, Instant::now(), Outcome::Accept, None);
         assert_eq!(
             server.store.attestation_pool().block_candidates(),
             vec![expected]
@@ -1396,7 +1456,7 @@ mod tests {
             aggregate: Box::new(electra_aggregate(slot, 7)),
             attesting_indices: vec![11, 12],
         }
-        .forward(&server, Instant::now(), Outcome::Accept);
+        .forward(&server, Instant::now(), Outcome::Accept, None);
 
         let observed = server.store.observed_liveness();
         let epoch = slot / 32;
@@ -1413,7 +1473,7 @@ mod tests {
             attestation: Box::new(electra_attestation(40, 5)),
             subnet_id: 0,
         }
-        .forward(&server, Instant::now(), Outcome::Accept);
+        .forward(&server, Instant::now(), Outcome::Accept, None);
         assert!(server.store.observed_liveness().is_live(40 / 32, 5));
     }
 
@@ -1430,6 +1490,7 @@ mod tests {
             &server,
             Instant::now(),
             Outcome::Ignore(IgnoreReason::Overloaded),
+            None,
         );
         let observed = server.store.observed_liveness();
         assert!(!observed.is_live(1, 7));
@@ -1450,6 +1511,7 @@ mod tests {
             &server,
             Instant::now(),
             Outcome::Ignore(IgnoreReason::Overloaded),
+            None,
         );
         assert!(
             server
@@ -1472,7 +1534,7 @@ mod tests {
             subnet_id: 0,
         };
 
-        object.forward(&server, Instant::now(), Outcome::Accept);
+        object.forward(&server, Instant::now(), Outcome::Accept, None);
 
         assert!(chain.aggregates.lock().unwrap().is_empty());
     }
@@ -1504,7 +1566,7 @@ mod tests {
                 attestation: Box::new(electra_attestation(5, 1)),
                 subnet_id: 0,
             }
-            .forward(server, Instant::now(), outcome)
+            .forward(server, Instant::now(), outcome, None)
         };
 
         // No subscriber: the `has_subscribers` guard keeps even an accepted
@@ -1680,7 +1742,12 @@ mod tests {
         server.blockchain = Some(Arc::new(GloasRecorder(sender)));
 
         let forward = |outcome| {
-            Validated::Envelope(Box::new(envelope(1, 3))).forward(&server, Instant::now(), outcome)
+            Validated::Envelope(Box::new(envelope(1, 3))).forward(
+                &server,
+                Instant::now(),
+                outcome,
+                None,
+            )
         };
         forward(Outcome::Accept);
         assert_eq!(received.try_recv(), Ok(Sent::Envelope));
@@ -1703,6 +1770,7 @@ mod tests {
                 &server,
                 Instant::now(),
                 outcome,
+                None,
             )
         };
         forward(Outcome::Ignore(IgnoreReason::UnknownBlock));
@@ -1724,6 +1792,7 @@ mod tests {
                 &server,
                 Instant::now(),
                 outcome,
+                None,
             )
         };
         forward(Outcome::Ignore(IgnoreReason::Overloaded));
@@ -1892,7 +1961,7 @@ mod tests {
             Outcome::Queue(QueueReason::BlockUnknown),
             Outcome::Ignore(IgnoreReason::Overloaded),
         ] {
-            bid_object(&server, bid(5, 3, 10)).forward(&server, Instant::now(), outcome);
+            bid_object(&server, bid(5, 3, 10)).forward(&server, Instant::now(), outcome, None);
         }
         assert!(received.try_recv().is_err());
 
@@ -1905,6 +1974,7 @@ mod tests {
                 &server,
                 Instant::now(),
                 outcome,
+                None,
             );
         }
         assert!(received.try_recv().is_err());
@@ -1912,6 +1982,7 @@ mod tests {
             &server,
             Instant::now(),
             Outcome::Accept,
+            None,
         );
         assert_eq!(received.try_recv(), Ok(Sent::ProposerPreferences(40)));
     }
@@ -1993,6 +2064,7 @@ mod tests {
             &mut server,
             signed.into(),
             Vec::new(),
+            None,
         )
         .await;
 
@@ -2038,6 +2110,7 @@ mod tests {
             propagation_source: PeerId::random(),
             received_at,
             kind,
+            cl_tracked: false,
         }
     }
 
@@ -2385,7 +2458,12 @@ mod tests {
                 .contribution(5, root, 1)
         };
         let forward = |outcome| {
-            sync_message_object(5, 11, 1, vec![(1, 3)]).forward(&server, Instant::now(), outcome)
+            sync_message_object(5, 11, 1, vec![(1, 3)]).forward(
+                &server,
+                Instant::now(),
+                outcome,
+                None,
+            )
         };
         forward(Outcome::Ignore(IgnoreReason::Overloaded));
         forward(Outcome::Reject(RejectReason::BadSignature));
@@ -2413,6 +2491,7 @@ mod tests {
                 &server,
                 Instant::now(),
                 outcome,
+                None,
             )
         };
         forward(Outcome::Ignore(IgnoreReason::Overloaded));
@@ -2438,11 +2517,17 @@ mod tests {
             Outcome::Ignore(IgnoreReason::Overloaded),
             Outcome::Reject(RejectReason::BadSignature),
         ] {
-            sync_message_object(5, 11, 1, vec![(1, 3)]).forward(&server, Instant::now(), outcome);
+            sync_message_object(5, 11, 1, vec![(1, 3)]).forward(
+                &server,
+                Instant::now(),
+                outcome,
+                None,
+            );
             Validated::SyncContribution(Box::new(sync_contribution(5, 3, 2))).forward(
                 &server,
                 Instant::now(),
                 outcome,
+                None,
             );
         }
         assert!(received.try_recv().is_err());

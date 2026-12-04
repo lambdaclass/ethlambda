@@ -8,5 +8,5 @@ mod pq_signature;
 
 pub use attestation::{AttestationPool, single_committee};
 pub use operation::OperationPool;
-pub use pq_aggregate::{PooledPqAggregate, PqAggregatePool};
+pub use pq_aggregate::{PooledPqAggregate, PqAggregatePool, PqPoolInsert};
 pub use pq_signature::{CommitteeSignatures, PqSignaturePool};

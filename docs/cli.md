@@ -165,7 +165,8 @@ something specific here.
 |---|---|---|
 | `--network` | `mainnet` | A built-in network name (`mainnet`, `sepolia`, `hoodi` or `plataberget`), or a path to a directory of published network files. A value containing a slash is always a path, so `mainnet` is the built-in and `./mainnet` is a directory. The directory must hold `config.yaml` and `genesis.ssz`, and may hold `bootstrap_nodes.yaml` or `bootstrap_nodes.txt` |
 | `--bootnodes` | none: the network's own list alone | Extra bootnodes: ENRs and multiaddrs, comma-separated, and the flag may be repeated. Added to the resolved network's own list, never replacing it. A bad entry is a startup error, and a file path is no longer accepted. See [Bootnodes on `beacon`](#bootnodes-on-beacon) |
-| `--pq-prover-socket` | none | The Unix socket of a running `leanvm-sidecar`, which makes and checks the PQ fork's attestation proofs as leanVM STARKs, the encoding the PQ devnet's clients use. The node refuses a sidecar whose protocol version or verifier tag differs from its client's (leanVM `c5ee9d239`, bindings v0.15.0). Without it the node uses the specification's reference encoding (the signatures concatenated), which only another node on the reference accepts. Read only on a network scheduling PQ. The image's `ethlambda-pq` supervisor (`bin/ethlambda/pq/`, as Lighthouse's `lighthouse-pq-bn`) starts a sidecar and passes this flag: `ethlambda-pq beacon <flags>`, with `LEANVM_THREADS` for its proving threads (0, the default: one per core) and `LEANVM_SIDECAR` for another executable than the image's `leanvm-sidecar` |
+| `--pq-prover-threads` | `0` | How many threads leanVM's in-process prover runs on, 0 for one per core; more than the machine's cores are lowered to them with a warning. Read only on a network that schedules PQ, where the node makes and checks the fork's attestation proofs with leanVM bindings v0.19.0 (`351f7ae4`, the release pq-devnet-1 runs, and the only one it takes). The node proves and verifies one signature at startup and refuses to start if that fails. The image's `ethlambda-pq` script, pq-devnet-0's sidecar supervisor, is now a shim that execs `ethlambda` and maps `LEANVM_THREADS` to this flag |
+| `--telemetry-events` | off | Comma-separated measurement event families to export over OTLP Logs (`eth.telemetry/0.5`, registry `0.10.0`): `pq`, `cl`, or `pq,cl`. `pq` runs on a network that schedules PQ, `cl` (blocks and payload envelopes) on one that schedules gloas or PQ; `bandwidth` and any other selector are refused. Configured via standard `OTEL_EXPORTER_OTLP_LOGS_*` / `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES` (requiring `eth.node.id`), and `OTEL_SERVICE_NAME` environment variables. See [PQ telemetry](beacon_pq.md#running-a-devnet) |
 
 `genesis_validators_root` and `genesis_time`, which the fork digest that keys
 every gossip topic, the ENR `eth2` entry and discv5 admission is computed from,
@@ -379,7 +380,7 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 | `--metrics-port` | `5064` | Prometheus metrics port |
 | `--keymanager-port` | `5062` | Keymanager API port. Only bound with `--enable-keymanager` |
 | `--suggested-fee-recipient` | none | Execution address to receive block rewards, `0x`-prefixed, for every validator the keymanager API gives no address of its own. Optional, and startup warns when it is absent: without it the beacon node picks an address, and it will not be yours. The addresses reach each beacon node as one `prepare_beacon_proposer` request every slot, listing each validator that has an index on chain and an address, as Lighthouse's validator client sends it. The zero address is accepted, as every other client accepts it, but reported at error at startup: it burns the rewards, and builder registrations and proposer preferences sign it for the builder to pay |
-| `--gas-limit` | `60000000` | The gas limit every validator targets, unless the keymanager API gives it its own. Before gloas it goes into builder registrations (with `--builder-proposals`). From gloas it goes into the proposer preferences, which are published for every proposal, and the beacon node builds this client's own payloads toward it as well, so a network whose gas limit is not 60M needs it set, or every proposal pulls the limit toward 60M. **Sepolia and Platåberget schedule `200000000`** (their `config.yaml`'s `GAS_LIMIT_SCHEDULE`, which this client does not read yet, [#795](https://github.com/lambdaclass/ethlambda/issues/795)), so on either pass `--gas-limit 200000000`. Must be positive |
+| `--gas-limit` | the network's schedule, else `60000000` | The gas limit every validator targets, unless the keymanager API gives it its own. Before gloas it goes into builder registrations (with `--builder-proposals`). From gloas it goes into the proposer preferences, which are published for every proposal, and the beacon node builds this client's own payloads toward it as well. Without it, each validator targets the gas limit the network's `GAS_LIMIT_SCHEDULE` (served on the beacon nodes' `/eth/v1/config/spec`; every node is asked at startup and again every epoch, and the first in `--beacon-nodes` order that serves a non-empty schedule is followed, with a warning while none does and gloas is scheduled) names for the proposal's epoch, and `60000000` for an epoch the schedule names none or a node that does not serve it, as Lighthouse does; Sepolia's, Platåberget's and pq-devnet-1's schedules name `200000000`, so none needs the flag. Must be positive |
 | `--graffiti` | empty | Text for the graffiti field of proposed blocks, for every validator the keymanager API gives no graffiti of its own. At most 32 bytes as UTF-8, right-padded with zeros. Refused rather than truncated if longer. An ethlambda beacon node appends both clients' versions to it (see [`rpc.md`](rpc.md#validator-endpoints)) |
 | `--enable-keymanager` | off | Serve the keymanager API: keystores, remote keys, plus each validator's own fee recipient, graffiti and gas limit. Off by default because it mutates key material |
 | `--web3signer-url` | none | Base URL of a Web3Signer (`https://signer:9000`): the signer a remote key imported through `POST /eth/v1/remotekeys` without a `url` of its own is assigned to. Checked for shape at startup. Keys whose definitions entry names a signer need no default |
@@ -390,6 +391,7 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 | `--init-slashing-protection` | off | Register every loaded key with no slashing-protection record as never having signed, instead of refusing to start. Dangerous: only for keys that have signed nothing anywhere for at least two epochs, and even then it rules out a double vote only, not a surround of an older vote; a key with a history should bring it instead. Never lowers an existing record; remove it once the keys are registered, and startup warns while it is set for nothing |
 | `--enable-doppelganger-protection` | off | Sign no attestation or block for a validator until the beacon node has seen it stay silent for a full epoch, and stop if it sees one act meanwhile. Applies at every start and to every key the keymanager API imports, and costs two to three epochs of attestations each time. See [Doppelganger protection](#doppelganger-protection) |
 | `--disable-event-stream` | off | Read no beacon node's event stream, so every attestation, sync committee message and payload timeliness committee vote waits for its offset into the slot. One flag for what Lighthouse splits between `--disable-beacon-head-monitor` and `--disable-payload-available-monitor`; Prysm's nearest is `--disable-attest-timely`. For a node whose stream is broken, or a proxy in front of it that holds events back. See [Duties start on the block](#duties-start-on-the-block) |
+| `--telemetry-events` | off | `pq` only (`eth.telemetry/0.5`, registry `0.10.0`), configured via standard `OTEL_*` environment variables. The validator client announces `pq.context` and its exporter-health counters and emits no duty events: the beacon node it submits to owns every duty. `cl` is refused, the validator client having no gossip stack |
 
 ### What it does today
 
@@ -825,7 +827,7 @@ give one validator its own value in place of the command line's default:
 |---|---|---|
 | `feerecipient` | `--suggested-fee-recipient` | Once the duties of the slot it is set in are done, when the fee recipients are sent to the beacon node again, as they are after every slot's duties (the next slot's while a slow beacon node still holds the last send). A validator imported since the last epoch boundary, or with no index on chain yet, is first sent once an epoch boundary resolves its index. A block proposed before then pays the address the node was last given, and the check before signing reports the mismatch. With `--builder-proposals`, the next builder registration carries it too, usually at the next slot (later while the epoch's full registration send is still running) and again every slot until a node accepts it or the epoch's full send carries it, and an ethlambda beacon node takes it from there. A `DELETE` that leaves a validator with no address at all (no `--suggested-fee-recipient` either) sends no fee recipient and no registration, so the beacon node and the builder keep paying the address they were last given. From gloas, the proposer preferences carry it, from the next dependent root on |
 | `graffiti` | `--graffiti` | The next proposal |
-| `gas_limit` | `--gas-limit` | Before gloas, the next builder registration with `--builder-proposals` (usually at the next slot, later while the epoch's full registration send is still running, and again every slot until a node accepts it or the epoch's full send carries it), and stored and served only without it. From gloas, the proposer preferences' target gas limit, from the next dependent root on, flag or not |
+| `gas_limit` | `--gas-limit`, else the network's schedule | Before gloas, the next builder registration with `--builder-proposals` (usually at the next slot, later while the epoch's full registration send is still running, and again every slot until a node accepts it or the epoch's full send carries it), and stored and served only without it. From gloas, the proposer preferences' target gas limit, from the next dependent root on, flag or not |
 
 **These persist.** Each is written onto the validator's entry in
 `validator_definitions.yml` (`suggested_fee_recipient`, `graffiti`, `gas_limit`,
@@ -969,6 +971,23 @@ falls in. From deneb on that is `CAPELLA_FORK_VERSION` whatever epoch the exit
 names (EIP-7044), an epoch from before deneb included, so a pre-signed exit
 stays valid across every fork to come. The command signs that way, and the
 [keymanager API](#the-keymanager-api)'s `voluntary_exit` route does too.
+
+## `pq-prover-check`
+
+Proves and verifies one PQ-fork aggregate with leanVM on the machine it runs
+on, and reports what it took against an aggregator seat's proving window
+(2.4 s of a 12-second slot). No network and no data directory: it answers
+whether a host keeps up before a devnet's genesis.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--signatures` | `128` | How many signatures the aggregate proves, 1 to 4096: one committee's attesters |
+| `--threads` | `0` | leanVM prover threads, 0 for one per core: the node's `--pq-prover-threads` |
+| `--rounds` | `3` | How many times to prove; the first round pays for whatever the prover sets up on first use |
+
+Each round logs `prove_ms`, `verify_ms` and `proof_bytes`, and the last line
+says whether the slowest round fits the window (a warning when it does not).
+See [`beacon_pq.md`](beacon_pq.md#proofs) for what the prover is built with.
 
 ## `slashing-protection`
 

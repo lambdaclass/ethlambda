@@ -16,9 +16,8 @@
 //!   schedule) stay out for the same reason `GLOAS_*` used to: a fork version
 //!   stored here would give [`Config::fork_at_epoch`] a fork
 //!   [`crate::beacon::fork::ForkName`] has no variant for, so each is
-//!   reported as an unknown key instead. `GAS_LIMIT_SCHEDULE` (gloas-era)
-//!   stays out too, since it is a list rather than a scalar. The rest are
-//!   heze-era data keys, not gloas's, with no reader in this build at all:
+//!   reported as an unknown key instead. The rest are heze-era data keys, not
+//!   gloas's, with no reader in this build at all:
 //!   `INCLUSION_LIST_DUE_BPS`, `MAX_REQUEST_INCLUSION_LIST`,
 //!   `MIN_SLOTS_FOR_INCLUSION_LISTS_REQUESTS`, and
 //!   `MAX_TRANSACTIONS_BYTES_PER_INCLUSION_LIST` (EIP-7805's fork-choice-enforced
@@ -30,6 +29,11 @@
 //! now, as bounded [`ConfigName`]s, so that `/eth/v1/config/spec` reads every
 //! value it reports from the one `Config` the store holds, rather than having
 //! the name threaded to it separately from startup.
+//!
+//! `GAS_LIMIT_SCHEDULE` (gloas, EIP-8261) is a field for the same reason, but
+//! one stored in a `Metadata` row of its own rather than in this struct's
+//! encoding: see [`GasLimitSchedule`]. It is advisory, a validator client's
+//! default gas limit, so nothing a node checks depends on it.
 //!
 //! Networking values and the deposit contract identity used to be left out too,
 //! on the grounds that the state transition never reads them. They are here now
@@ -52,7 +56,7 @@ use libssz_types::SszList;
 use crate::beacon::constants;
 use crate::beacon::fork::ForkName;
 use crate::beacon::lean_fork_unreachable;
-use crate::beacon::preset::Preset;
+use crate::beacon::preset::{self, Preset};
 use crate::beacon::primitives::{Epoch, ExecutionBlockHash, Gwei, U256, Uint256, Version};
 use crate::chain_config::ChainConfig;
 use crate::constants::INTERVALS_PER_SLOT;
@@ -83,6 +87,235 @@ pub struct BlobScheduleEntry {
 /// changes the on-disk encoding, which is why the database carries a format
 /// version.
 pub const MAX_BLOB_SCHEDULE_ENTRIES: usize = 32;
+
+/// How many gas-limit-schedule entries a [`GasLimitSchedule`] can carry.
+///
+/// A storage bound, not a consensus one, like [`MAX_BLOB_SCHEDULE_ENTRIES`]:
+/// the schedule's own row is a bounded SSZ list. A beacon node refuses a
+/// config file naming more ([`GasLimitSchedule::check`]); a validator client,
+/// which stores nothing, takes any length.
+pub const MAX_GAS_LIMIT_SCHEDULE_ENTRIES: usize = 32;
+
+/// One entry in gloas's gas limit schedule (EIP-8261): from `epoch` onward,
+/// until a later entry takes over, `gas_limit` is the network's default and
+/// recommended maximum gas limit.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub struct GasLimitScheduleEntry {
+    /// The first epoch this entry applies to.
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub epoch: Epoch,
+    /// The gas limit from `epoch` onward.
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub gas_limit: u64,
+}
+
+/// `GAS_LIMIT_SCHEDULE`: the gas limit a validator targets by default, per
+/// epoch (EIP-8261). Possibly empty.
+///
+/// Advisory: the specification says it introduces no validity rules, so no
+/// block, bid or preference is judged against it. Its reader is a validator
+/// client, which targets [`Self::gas_limit_at`] its proposal's epoch when its
+/// operator named no gas limit.
+///
+/// Held ascending by epoch, whatever order the file lists it in: the
+/// specification recommends that order, and `/eth/v1/config/spec` reports it
+/// in it.
+///
+/// A beacon node holds at most [`MAX_GAS_LIMIT_SCHEDULE_ENTRIES`] entries,
+/// since [`Self::check`] refuses more, so its schedule always fits the stored
+/// row. Deserializing takes any length: a validator client reading a node's
+/// schedule stores nothing.
+///
+/// # Stored in a row of its own
+///
+/// [`Config`] is persisted SSZ-encoded under `Metadata["config"]`, a positional
+/// container: a new field there would leave every row written before it
+/// undecodable, which is a `DB_VERSION` bump with no migration. So this field
+/// takes zero bytes in that encoding (this type's `SszEncode`/`SszDecode` write
+/// and read nothing, keeping the row byte for byte what it was), and the
+/// storage crate keeps the schedule in a `Metadata` row of its own instead,
+/// encoded by [`Self::to_row_ssz`]. A directory written before that row existed
+/// simply has none: a beacon resume reports the key as missing and adds the
+/// config file's, rather than failing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(
+    from = "Vec<GasLimitScheduleEntry>",
+    into = "Vec<GasLimitScheduleEntry>"
+)]
+pub struct GasLimitSchedule(Vec<GasLimitScheduleEntry>);
+
+/// The schedule's stored row: an SSZ list, ascending by epoch.
+type GasLimitScheduleRow = SszList<GasLimitScheduleEntry, MAX_GAS_LIMIT_SCHEDULE_ENTRIES>;
+
+impl GasLimitSchedule {
+    /// The entries, ascending by epoch.
+    pub fn entries(&self) -> &[GasLimitScheduleEntry] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The gas limit scheduled for `epoch`: that of the latest entry at or
+    /// before it, or `None` when every entry is later (or there is none).
+    ///
+    /// This is gloas's `get_scheduled_gas_limit`.
+    pub fn gas_limit_at(&self, epoch: Epoch) -> Option<u64> {
+        self.0
+            .iter()
+            .rev()
+            .find(|entry| entry.epoch <= epoch)
+            .map(|entry| entry.gas_limit)
+    }
+
+    /// Whether a beacon node can run on this schedule: it holds at most
+    /// [`MAX_GAS_LIMIT_SCHEDULE_ENTRIES`] entries, which is what its stored
+    /// row can hold, and it keeps [`Self::check_rules`].
+    pub fn check(&self, gloas_fork_epoch: Epoch) -> Result<(), GasLimitScheduleError> {
+        if self.0.len() > MAX_GAS_LIMIT_SCHEDULE_ENTRIES {
+            return Err(GasLimitScheduleError::TooManyEntries {
+                entries: self.0.len(),
+            });
+        }
+        self.check_rules(gloas_fork_epoch)
+    }
+
+    /// Whether the schedule keeps the specification's two rules (no two
+    /// entries share an epoch, and none is before `gloas_fork_epoch`), and
+    /// names no zero gas limit, which no validator could target (`--gas-limit`
+    /// and the keymanager refuse one too).
+    ///
+    /// Without [`Self::check`]'s bound on the entries: a validator client
+    /// reading a node's schedule stores none of it, and checks it with this.
+    pub fn check_rules(&self, gloas_fork_epoch: Epoch) -> Result<(), GasLimitScheduleError> {
+        if let Some(entry) = self.0.iter().find(|entry| entry.epoch < gloas_fork_epoch) {
+            return Err(GasLimitScheduleError::BeforeGloas {
+                epoch: entry.epoch,
+                gloas_fork_epoch,
+            });
+        }
+        if let Some(pair) = self
+            .0
+            .windows(2)
+            .find(|pair| pair[0].epoch == pair[1].epoch)
+        {
+            return Err(GasLimitScheduleError::DuplicateEpoch {
+                epoch: pair[0].epoch,
+            });
+        }
+        if let Some(entry) = self.0.iter().find(|entry| entry.gas_limit == 0) {
+            return Err(GasLimitScheduleError::ZeroGasLimit { epoch: entry.epoch });
+        }
+        Ok(())
+    }
+
+    /// The schedule as its own `Metadata` row stores it: an SSZ
+    /// `List[GasLimitScheduleEntry, MAX_GAS_LIMIT_SCHEDULE_ENTRIES]`.
+    ///
+    /// # Panics
+    ///
+    /// If the schedule holds more than [`MAX_GAS_LIMIT_SCHEDULE_ENTRIES`]
+    /// entries. A beacon node's config file is refused before that
+    /// ([`Self::check`]), so only a schedule built in code can.
+    pub fn to_row_ssz(&self) -> Vec<u8> {
+        let row = GasLimitScheduleRow::try_from(self.0.clone()).unwrap_or_else(|_| {
+            panic!(
+                "a gas limit schedule of {} entries is over the {MAX_GAS_LIMIT_SCHEDULE_ENTRIES} \
+                 its row can hold",
+                self.0.len()
+            )
+        });
+        libssz::SszEncode::to_ssz(&row)
+    }
+
+    /// Decode the schedule's own `Metadata` row ([`Self::to_row_ssz`]).
+    pub fn from_row_ssz(bytes: &[u8]) -> Result<Self, libssz::DecodeError> {
+        let row = <GasLimitScheduleRow as libssz::SszDecode>::from_ssz_bytes(bytes)?;
+        Ok(Self::from(row.to_vec()))
+    }
+}
+
+/// Sorted on the way in, stably, so entries the file lists out of order are
+/// held in epoch order and two sharing an epoch keep the file's order.
+impl From<Vec<GasLimitScheduleEntry>> for GasLimitSchedule {
+    fn from(mut entries: Vec<GasLimitScheduleEntry>) -> Self {
+        entries.sort_by_key(|entry| entry.epoch);
+        Self(entries)
+    }
+}
+
+impl From<GasLimitSchedule> for Vec<GasLimitScheduleEntry> {
+    fn from(schedule: GasLimitSchedule) -> Self {
+        schedule.0
+    }
+}
+
+/// A `GAS_LIMIT_SCHEDULE` a beacon node refuses: one too long for it to store,
+/// or one that breaks the specification's rules.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GasLimitScheduleError {
+    #[error(
+        "{entries} entries, more than the {MAX_GAS_LIMIT_SCHEDULE_ENTRIES} this node can store"
+    )]
+    TooManyEntries { entries: usize },
+    #[error(
+        "an entry at epoch {epoch} is before GLOAS_FORK_EPOCH ({gloas_fork_epoch}), \
+         which the schedule must not start before"
+    )]
+    BeforeGloas {
+        epoch: Epoch,
+        gloas_fork_epoch: Epoch,
+    },
+    #[error("two entries share epoch {epoch}")]
+    DuplicateEpoch { epoch: Epoch },
+    #[error("the entry at epoch {epoch} names a gas limit of zero")]
+    ZeroGasLimit { epoch: Epoch },
+}
+
+/// Zero bytes inside [`Config`]'s encoding: see "Stored in a row of its own"
+/// on [`GasLimitSchedule`]. The row itself is [`GasLimitSchedule::to_row_ssz`].
+impl libssz::SszEncode for GasLimitSchedule {
+    fn is_fixed_size() -> bool {
+        true
+    }
+
+    fn fixed_size() -> usize {
+        0
+    }
+
+    fn encoded_len(&self) -> usize {
+        0
+    }
+
+    fn ssz_append(&self, _buf: &mut Vec<u8>) {}
+}
+
+/// Zero bytes inside [`Config`]'s encoding, decoded as the empty schedule,
+/// which the storage crate then fills from the schedule's own row: see
+/// "Stored in a row of its own" on [`GasLimitSchedule`].
+impl libssz::SszDecode for GasLimitSchedule {
+    fn is_fixed_size() -> bool {
+        true
+    }
+
+    fn fixed_size() -> usize {
+        0
+    }
+
+    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, libssz::DecodeError> {
+        if !bytes.is_empty() {
+            return Err(libssz::DecodeError::InvalidFixedLength {
+                expected: 0,
+                got: bytes.len(),
+            });
+        }
+        Ok(Self::default())
+    }
+}
 
 /// How many bytes a [`ConfigName`] can hold.
 ///
@@ -434,6 +667,25 @@ pub struct Config {
     /// `compute_validators`).
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub unregistered_validator_withdrawability_delay: Epoch,
+    /// PQ: basis points of [`Self::slot_duration_ms`] by which the first
+    /// aggregator of an aggregation committee stops collecting attestations
+    /// and starts proving its aggregate; each later one stops
+    /// [`Self::aggregator_delay_bps`] after the one before it
+    /// (`get_aggregation_cutoff_ms`).
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub aggregation_cutoff_bps: u64,
+    /// PQ: [`Self::aggregate_due_bps_gloas`]'s replacement, the basis points
+    /// by which the first aggregator of an aggregation committee broadcasts
+    /// its aggregate; later than gloas's, to leave time to prove one
+    /// (`get_aggregate_due_ms` modified in PQ).
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub aggregate_due_bps_pq: u64,
+    /// PQ: basis points of [`Self::slot_duration_ms`] between the cutoffs,
+    /// and between the broadcasts, of two aggregators next to each other in
+    /// an aggregation committee. Staggering them lets a later aggregator
+    /// skip an aggregate an earlier one already covered.
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub aggregator_delay_bps: u64,
 
     // -- Validator cycle -----------------------------------------------------
     /// Score points added to a validator's inactivity score for each epoch it
@@ -489,6 +741,20 @@ pub struct Config {
     /// builder-registry value; see [`Self::churn_limit_quotient_gloas`].
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub max_per_epoch_activation_churn_limit_gloas: Gwei,
+    /// PQ (consensus-specs pq `af898d07`): the most committees a PQ slot has,
+    /// `MAX_COMMITTEES_PER_SLOT_PQ` replaced in `get_committee_count_per_slot`.
+    /// Temporary and testing-only: a devnet lowers it to put its validators
+    /// into fewer, larger committees. It may not exceed the preset's
+    /// `MAX_COMMITTEES_PER_SLOT_PQ`, the length of `CommitteeBits`; the
+    /// state transition reads it through
+    /// [`x_max_committee_count_per_slot`], which the node sets from this.
+    ///
+    /// Like every key, absent from a file it parses as mainnet's value. For
+    /// this one that is wrong on a minimal network, so the node replaces an
+    /// absent key with its preset's `MAX_COMMITTEES_PER_SLOT_PQ` once the
+    /// preset is selected (`network::select_committee_cap` in the binary).
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub x_max_committee_count_per_slot: u64,
 
     // -- Fork choice ---------------------------------------------------------
     /// Percentage boost, relative to a single committee's weight, given to a
@@ -650,6 +916,72 @@ pub struct Config {
     pub max_request_data_column_sidecars: u64,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub min_epochs_for_block_requests: u64,
+
+    // -- Stored in rows of their own ----------------------------------------
+    // Every key added after `DB_VERSION` 10 goes here: it takes zero bytes in
+    // `Metadata["config"]`, and the storage crate keeps it in a `Metadata` row
+    // of its own, so a directory that predates the key loads, and a resume
+    // adds the config file's value instead of failing.
+    /// Gloas (EIP-8261): the gas limit schedule, a validator client's default
+    /// gas limit per epoch. Empty when the file omits it, as mainnet's does.
+    /// See [`GasLimitSchedule`].
+    pub gas_limit_schedule: GasLimitSchedule,
+}
+
+/// The PQ committee cap this process runs on, `0` until
+/// [`select_x_max_committee_count_per_slot`] sets one.
+static X_MAX_COMMITTEE_COUNT_PER_SLOT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// An `X_MAX_COMMITTEE_COUNT_PER_SLOT` above the preset's
+/// `MAX_COMMITTEES_PER_SLOT_PQ`, which the specification says it must not
+/// exceed: `CommitteeBits` has that many bits, so a slot with more committees
+/// could not name them all in an attestation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "X_MAX_COMMITTEE_COUNT_PER_SLOT is {declared}, above MAX_COMMITTEES_PER_SLOT_PQ ({max}), \
+     the most committees an attestation's committee bits can name"
+)]
+pub struct CommitteeCapTooLarge {
+    pub declared: u64,
+    pub max: u64,
+}
+
+/// Makes `config`'s `X_MAX_COMMITTEE_COUNT_PER_SLOT` the cap every PQ
+/// committee count of this process uses, and returns it.
+///
+/// One per process, like the preset (see `beacon::preset`), and selected
+/// after it: the state transition counts committees from a state alone, which
+/// carries no config. Refuses a value above the active preset's
+/// `MAX_COMMITTEES_PER_SLOT_PQ` and stores nothing then.
+pub fn select_x_max_committee_count_per_slot(config: &Config) -> Result<u64, CommitteeCapTooLarge> {
+    let cap = committee_cap(
+        config.x_max_committee_count_per_slot,
+        preset::max_committees_per_slot_pq() as u64,
+    )?;
+    X_MAX_COMMITTEE_COUNT_PER_SLOT.store(cap, std::sync::atomic::Ordering::Relaxed);
+    Ok(cap)
+}
+
+/// The cap a `declared` `X_MAX_COMMITTEE_COUNT_PER_SLOT` gives under a preset
+/// of `max` committees per slot. A zero is one: `get_committee_count_per_slot`
+/// never goes below one committee, whatever the cap.
+fn committee_cap(declared: u64, max: u64) -> Result<u64, CommitteeCapTooLarge> {
+    if declared > max {
+        return Err(CommitteeCapTooLarge { declared, max });
+    }
+    Ok(declared.max(1))
+}
+
+/// `X_MAX_COMMITTEE_COUNT_PER_SLOT` as selected for this process, or the
+/// preset's `MAX_COMMITTEES_PER_SLOT_PQ` when none was: the specification's
+/// own configs set the two equal, so a process that never selects one (a
+/// spec test, a lean node) runs on the specification's value.
+pub fn x_max_committee_count_per_slot() -> u64 {
+    match X_MAX_COMMITTEE_COUNT_PER_SLOT.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => preset::max_committees_per_slot_pq() as u64,
+        cap => cap,
+    }
 }
 
 /// Mainnet's values, which is what an absent key in a `config.yaml` falls back
@@ -774,6 +1106,9 @@ impl Config {
             payload_attestation_due_bps: 7_500,
             min_builder_withdrawability_delay: 64,
             unregistered_validator_withdrawability_delay: 16_384,
+            aggregation_cutoff_bps: 4_000,
+            aggregate_due_bps_pq: 6_000,
+            aggregator_delay_bps: 500,
 
             inactivity_score_bias: 4,
             inactivity_score_recovery_rate: 16,
@@ -785,6 +1120,7 @@ impl Config {
             max_per_epoch_activation_exit_churn_limit: 256_000_000_000,
             churn_limit_quotient_gloas: 32_768,
             max_per_epoch_activation_churn_limit_gloas: 256_000_000_000,
+            x_max_committee_count_per_slot: 16,
 
             proposer_score_boost: 40,
             reorg_head_weight_threshold: 20,
@@ -853,6 +1189,8 @@ impl Config {
             max_request_blob_sidecars_electra: 1_152,
             max_request_data_column_sidecars: 16_384,
             min_epochs_for_block_requests: 33_024,
+
+            gas_limit_schedule: GasLimitSchedule::default(),
         }
     }
 
@@ -914,6 +1252,9 @@ impl Config {
             payload_attestation_due_bps: 7_500,
             min_builder_withdrawability_delay: 2,
             unregistered_validator_withdrawability_delay: 16_384,
+            aggregation_cutoff_bps: 4_000,
+            aggregate_due_bps_pq: 6_000,
+            aggregator_delay_bps: 500,
 
             inactivity_score_bias: 4,
             inactivity_score_recovery_rate: 16,
@@ -925,6 +1266,7 @@ impl Config {
             max_per_epoch_activation_exit_churn_limit: 128_000_000_000,
             churn_limit_quotient_gloas: 16,
             max_per_epoch_activation_churn_limit_gloas: 128_000_000_000,
+            x_max_committee_count_per_slot: 4,
 
             proposer_score_boost: 40,
             reorg_head_weight_threshold: 20,
@@ -983,6 +1325,8 @@ impl Config {
             max_request_blob_sidecars_electra: 1_152,
             max_request_data_column_sidecars: 16_384,
             min_epochs_for_block_requests: 33_024,
+
+            gas_limit_schedule: GasLimitSchedule::default(),
         }
     }
 
@@ -1302,6 +1646,61 @@ mod tests {
         assert_eq!(config.fork_epoch(ForkName::Gloas), 12);
         assert_eq!(config.fork_at_epoch(12), ForkName::Gloas);
         assert_eq!(config.max_request_payloads, 128);
+    }
+
+    #[test]
+    fn the_pq_committee_cap_is_claimed_and_parses() {
+        assert_eq!(Config::mainnet().x_max_committee_count_per_slot, 16);
+        assert_eq!(Config::minimal().x_max_committee_count_per_slot, 4);
+        let config: Config =
+            serde_yaml_ng::from_str("X_MAX_COMMITTEE_COUNT_PER_SLOT: 1\n").unwrap();
+        assert_eq!(config.x_max_committee_count_per_slot, 1);
+        // Absent, it parses as mainnet's, like every other key a file omits;
+        // the node then replaces it with its preset's value.
+        let config: Config = serde_yaml_ng::from_str("CONFIG_NAME: x\n").unwrap();
+        assert_eq!(config.x_max_committee_count_per_slot, 16);
+    }
+
+    #[test]
+    fn the_pq_committee_cap_may_not_exceed_committee_bits() {
+        assert_eq!(committee_cap(1, 16), Ok(1));
+        assert_eq!(committee_cap(4, 16), Ok(4));
+        assert_eq!(committee_cap(16, 16), Ok(16));
+        // Mainnet's value on a minimal preset, and anything else above it.
+        let too_large = CommitteeCapTooLarge {
+            declared: 16,
+            max: 4,
+        };
+        assert_eq!(committee_cap(16, 4), Err(too_large));
+        assert!(too_large.to_string().contains("is 16, above"));
+        // `max(1, min(cap, ..))` in the specification: a zero cap is one
+        // committee, not none.
+        assert_eq!(committee_cap(0, 16), Ok(1));
+    }
+
+    #[test]
+    fn pq_timing_keys_are_claimed_and_parse() {
+        let yaml = "UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY: 8\n\
+                    AGGREGATION_CUTOFF_BPS: 3500\nAGGREGATE_DUE_BPS_PQ: 5500\n\
+                    AGGREGATOR_DELAY_BPS: 250\n";
+        let config: Config = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(config.unregistered_validator_withdrawability_delay, 8);
+        assert_eq!(config.aggregation_cutoff_bps, 3_500);
+        assert_eq!(config.aggregate_due_bps_pq, 5_500);
+        assert_eq!(config.aggregator_delay_bps, 250);
+    }
+
+    /// consensus-specs' `test_config_invariants` for PQ: an aggregator stops
+    /// collecting before it broadcasts, and the last aggregator of a full
+    /// aggregation committee still broadcasts within the slot.
+    #[test]
+    fn pq_aggregation_timing_fits_the_slot() {
+        for config in [Config::mainnet(), Config::minimal()] {
+            assert!(config.aggregation_cutoff_bps < config.aggregate_due_bps_pq);
+            let last_delay =
+                (constants::AGGREGATORS_PER_COMMITTEE - 1) * config.aggregator_delay_bps;
+            assert!(config.aggregate_due_bps_pq + last_delay <= constants::BASIS_POINTS);
+        }
     }
 
     #[test]
@@ -1676,6 +2075,214 @@ mod tests {
         // genesis_time is #[serde(skip)]: it is not a config.yaml key and
         // /eth/v1/beacon/genesis is where it is reported.
         assert!(json.get("GENESIS_TIME").is_none());
+    }
+
+    fn gas_limit_entry(epoch: Epoch, gas_limit: u64) -> GasLimitScheduleEntry {
+        GasLimitScheduleEntry { epoch, gas_limit }
+    }
+
+    #[test]
+    fn the_gas_limit_schedule_parses_and_is_looked_up_by_epoch() {
+        // Listed out of order and with bare and quoted integers, both of
+        // which a `config.yaml` may carry.
+        let yaml = concat!(
+            "GAS_LIMIT_SCHEDULE:\n",
+            "  - EPOCH: 200\n",
+            "    GAS_LIMIT: 150000000\n",
+            "  - EPOCH: '100'\n",
+            "    GAS_LIMIT: '100000000'\n",
+            "  - EPOCH: 300\n",
+            "    GAS_LIMIT: 200000000\n",
+        );
+        let config: Config = serde_yaml_ng::from_str(yaml).unwrap();
+        let schedule = &config.gas_limit_schedule;
+        assert_eq!(
+            schedule.entries(),
+            [
+                gas_limit_entry(100, 100_000_000),
+                gas_limit_entry(200, 150_000_000),
+                gas_limit_entry(300, 200_000_000),
+            ],
+            "held ascending by epoch"
+        );
+
+        // Before the first entry nothing is scheduled.
+        assert_eq!(schedule.gas_limit_at(0), None);
+        assert_eq!(schedule.gas_limit_at(99), None);
+        // Each entry from its own epoch until the next one's.
+        assert_eq!(schedule.gas_limit_at(100), Some(100_000_000));
+        assert_eq!(schedule.gas_limit_at(199), Some(100_000_000));
+        assert_eq!(schedule.gas_limit_at(200), Some(150_000_000));
+        assert_eq!(schedule.gas_limit_at(299), Some(150_000_000));
+        assert_eq!(schedule.gas_limit_at(300), Some(200_000_000));
+        assert_eq!(schedule.gas_limit_at(Epoch::MAX), Some(200_000_000));
+    }
+
+    #[test]
+    fn an_absent_or_empty_gas_limit_schedule_schedules_nothing() {
+        let absent: Config = serde_yaml_ng::from_str("SECONDS_PER_SLOT: 12").unwrap();
+        assert!(absent.gas_limit_schedule.is_empty());
+        assert_eq!(absent.gas_limit_schedule.gas_limit_at(Epoch::MAX), None);
+
+        let empty: Config = serde_yaml_ng::from_str("GAS_LIMIT_SCHEDULE: []").unwrap();
+        assert!(empty.gas_limit_schedule.is_empty());
+        assert!(Config::mainnet().gas_limit_schedule.is_empty());
+    }
+
+    #[test]
+    fn the_built_in_networks_schedules_parse_from_their_files() {
+        let sepolia: Config = serde_yaml_ng::from_str(include_str!(
+            "../../../../../bin/ethlambda/assets/sepolia/config.yaml"
+        ))
+        .unwrap();
+        assert_eq!(
+            sepolia.gas_limit_schedule.entries(),
+            [gas_limit_entry(353_024, 200_000_000)]
+        );
+        assert_eq!(sepolia.gas_limit_schedule.gas_limit_at(353_023), None);
+        assert_eq!(
+            sepolia.gas_limit_schedule.gas_limit_at(353_024),
+            Some(200_000_000)
+        );
+
+        let plataberget: Config = serde_yaml_ng::from_str(include_str!(
+            "../../../../../bin/ethlambda/assets/plataberget/config.yaml"
+        ))
+        .unwrap();
+        assert_eq!(
+            plataberget.gas_limit_schedule.entries(),
+            [gas_limit_entry(1_566, 200_000_000)]
+        );
+        // Platåberget's gloas starts at 1536, before its schedule does.
+        assert_eq!(plataberget.gas_limit_schedule.gas_limit_at(1_536), None);
+        assert_eq!(
+            plataberget.gas_limit_schedule.gas_limit_at(1_566),
+            Some(200_000_000)
+        );
+    }
+
+    #[test]
+    fn a_gas_limit_schedule_breaking_the_specifications_rules_is_named() {
+        let schedule = GasLimitSchedule::from(vec![gas_limit_entry(20, 1), gas_limit_entry(10, 2)]);
+        assert_eq!(schedule.check(10), Ok(()));
+        assert_eq!(
+            schedule.check(11),
+            Err(GasLimitScheduleError::BeforeGloas {
+                epoch: 10,
+                gloas_fork_epoch: 11
+            })
+        );
+
+        let duplicate = GasLimitSchedule::from(vec![
+            gas_limit_entry(10, 1),
+            gas_limit_entry(20, 2),
+            gas_limit_entry(10, 3),
+        ]);
+        assert_eq!(
+            duplicate.check(0),
+            Err(GasLimitScheduleError::DuplicateEpoch { epoch: 10 })
+        );
+
+        let zero = GasLimitSchedule::from(vec![gas_limit_entry(10, 1), gas_limit_entry(20, 0)]);
+        assert_eq!(
+            zero.check(0),
+            Err(GasLimitScheduleError::ZeroGasLimit { epoch: 20 })
+        );
+        assert_eq!(GasLimitSchedule::default().check(Epoch::MAX), Ok(()));
+    }
+
+    /// The schedule must leave `Metadata["config"]`'s encoding alone: rows
+    /// written before the field existed decode unchanged, and no `DB_VERSION`
+    /// bump is needed. Decoding that row gives an empty schedule; the storage
+    /// crate fills it from the schedule's own row.
+    #[test]
+    fn the_config_row_leaves_the_gas_limit_schedule_to_its_own_row() {
+        let mut scheduled = Config::mainnet();
+        scheduled.gas_limit_schedule = vec![gas_limit_entry(100, 200_000_000)].into();
+
+        let bytes = scheduled.to_ssz();
+        assert_eq!(bytes, Config::mainnet().to_ssz());
+        assert_eq!(scheduled.encoded_len(), Config::mainnet().encoded_len());
+
+        let decoded = Config::from_ssz_bytes(&bytes).expect("valid config");
+        assert!(decoded.gas_limit_schedule.is_empty());
+        assert_eq!(decoded, Config::mainnet());
+        // `PartialEq` still compares the field, so a resume that finds the
+        // stored schedule (its row's) differing from the file's rewrites it.
+        assert_ne!(decoded, scheduled);
+
+        assert_eq!(GasLimitSchedule::default().to_ssz(), Vec::<u8>::new());
+        assert!(GasLimitSchedule::from_ssz_bytes(&[0]).is_err());
+    }
+
+    #[test]
+    fn the_gas_limit_schedule_row_round_trips() {
+        let schedule = GasLimitSchedule::from(vec![
+            gas_limit_entry(1_566, 200_000_000),
+            gas_limit_entry(1_536, 60_000_000),
+        ]);
+        let decoded = GasLimitSchedule::from_row_ssz(&schedule.to_row_ssz()).expect("valid row");
+        assert_eq!(decoded, schedule);
+        assert_eq!(decoded.gas_limit_at(1_566), Some(200_000_000));
+
+        let empty = GasLimitSchedule::default();
+        assert_eq!(
+            GasLimitSchedule::from_row_ssz(&empty.to_row_ssz()),
+            Ok(empty)
+        );
+        // One byte is not a whole 16-byte entry.
+        assert!(GasLimitSchedule::from_row_ssz(&[0]).is_err());
+    }
+
+    /// The stored row holds at most `MAX_GAS_LIMIT_SCHEDULE_ENTRIES`, so
+    /// `check` (a beacon node's config file) refuses a longer schedule rather
+    /// than the write failing. Deserializing alone does not: a validator
+    /// client reads a node's schedule and stores nothing.
+    #[test]
+    fn a_gas_limit_schedule_longer_than_its_row_is_refused_by_check_only() {
+        let schedule = |count: usize| {
+            let entries = (0..count as u64).map(|epoch| gas_limit_entry(epoch, 60_000_000));
+            GasLimitSchedule::from(entries.collect::<Vec<_>>())
+        };
+        assert_eq!(schedule(MAX_GAS_LIMIT_SCHEDULE_ENTRIES).check(0), Ok(()));
+        assert_eq!(
+            schedule(MAX_GAS_LIMIT_SCHEDULE_ENTRIES + 1).check(0),
+            Err(GasLimitScheduleError::TooManyEntries {
+                entries: MAX_GAS_LIMIT_SCHEDULE_ENTRIES + 1
+            })
+        );
+
+        let entry = |epoch| format!("  - EPOCH: {epoch}\n    GAS_LIMIT: 60000000\n");
+        let over: String = (0..=MAX_GAS_LIMIT_SCHEDULE_ENTRIES).map(entry).collect();
+        let parsed: Config = serde_yaml_ng::from_str(&format!("GAS_LIMIT_SCHEDULE:\n{over}"))
+            .expect("deserializing takes any length");
+        assert_eq!(
+            parsed.gas_limit_schedule.entries().len(),
+            MAX_GAS_LIMIT_SCHEDULE_ENTRIES + 1
+        );
+    }
+
+    #[test]
+    fn the_gas_limit_schedule_serializes_as_a_list_of_quoted_entries() {
+        let mut config = Config::mainnet();
+        config.gas_limit_schedule = vec![
+            gas_limit_entry(100, 75_000_000),
+            gas_limit_entry(42, 60_000_000),
+        ]
+        .into();
+
+        let json = serde_json::to_value(&config).expect("serializes");
+        assert_eq!(
+            json["GAS_LIMIT_SCHEDULE"],
+            serde_json::json!([
+                {"EPOCH": "42", "GAS_LIMIT": "60000000"},
+                {"EPOCH": "100", "GAS_LIMIT": "75000000"},
+            ])
+        );
+
+        // An empty schedule is still reported, as the file may carry it.
+        let json = serde_json::to_value(Config::mainnet()).expect("serializes");
+        assert_eq!(json["GAS_LIMIT_SCHEDULE"], serde_json::json!([]));
     }
 
     #[test]

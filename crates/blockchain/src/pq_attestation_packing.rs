@@ -3,12 +3,14 @@
 //!
 //! # Why ahead of the slot
 //!
-//! The merge folds the selected aggregates' proofs into one on the proving
-//! sidecar: about 0.6 s for two children on pq-devnet-0. Block production used
-//! to run it when the validator client asked for the block, at the slot's
-//! start, so every block this node proposed waited for it. Its blocks reached
-//! the network at about 1.0 to 1.2 s, against 0.15 to 0.4 s for Prysm's,
-//! Teku's, Lighthouse's and Silver's, which carry the same merged proof.
+//! The merge folds the selected aggregates' proofs into one, a leanVM proof
+//! made in process: about 0.6 s for two children on pq-devnet-0's sidecar,
+//! and up to about 2 s in pq-devnet-1's first hours. Block production used to
+//! run it when the validator client asked for the block, at the slot's start,
+//! so every block this node proposed waited for it. On pq-devnet-0 its blocks
+//! reached the network at about 1.0 to 1.2 s, against 0.15 to 0.4 s for
+//! Prysm's, Teku's, Lighthouse's and Silver's, which carry the same merged
+//! proof; Prysm merges about 9.6 s into the slot before.
 //!
 //! Nothing the merge reads is new at the slot. A block at slot `S` packs
 //! aggregates from `S - MIN_ATTESTATION_INCLUSION_DELAY_PQ` (two slots) and
@@ -29,12 +31,20 @@
 //!
 //! # One merge at a time
 //!
-//! The sidecar proves one request after another, so the merges share one
-//! permit ([`MERGE_PERMIT`]). A packing replaced by another (the head moved)
-//! is abandoned and does not start its merge; one already merging finishes,
+//! leanVM proves one request after another, so the merges share one permit
+//! ([`MERGE_PERMIT`]). A packing replaced by another (the head moved) is
+//! abandoned and does not start its merge; one already merging finishes,
 //! unheard. A packing ahead of the slot waits for the permit, having seconds
 //! to spare; production tries it once and packs one committee's attestation
 //! when it is held, as it always has.
+//!
+//! The node's own aggregates prove on the same leanVM, at each aggregator
+//! seat's cutoff (`rpc`'s `pq_aggregation`), and the last seat's cutoff is
+//! before a third of a slot ahead. So the slot's aggregate proofs have
+//! normally all started when a packing asks for leanVM: on pq-devnet-1 each
+//! takes about 0.7 s, and the last ends about 8 s into the slot. One still
+//! waiting for leanVM then may be proved after the packing's merge, since
+//! nothing orders the two.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,6 +66,36 @@ use tracing::{debug, info, warn};
 
 use crate::payload_attributes::advance_for_proposal;
 
+/// A merge's measurement record, emitted as a success when its result is
+/// installed for its consumer ([`PackedAttestations::installed`], or the send
+/// to the prepared slot), as `cancelled` when its consumer gave it up, or as
+/// `discarded_late` when the last copy of an uninstalled result is dropped.
+/// The pending record and the `ready_kind` it closes as.
+type PendingRecord = (
+    ethlambda_telemetry::pq_events::proof::Completion,
+    &'static str,
+);
+
+#[derive(Clone, Default)]
+struct Installation(Option<Arc<std::sync::Mutex<Option<PendingRecord>>>>);
+
+impl Installation {
+    /// The pending record, taken once whichever copy asks first.
+    fn take(&self) -> Option<PendingRecord> {
+        self.0
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+impl std::fmt::Debug for Installation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Installation")
+    }
+}
+
 /// What a PQ block packs: its attestations and the proof of all of them.
 #[derive(Debug, Clone, Default)]
 pub struct PackedAttestations {
@@ -70,6 +110,8 @@ pub struct PackedAttestations {
     /// tell whether the pool changed since: by identity, and holding them
     /// keeps an address from being reused in between.
     candidates: Vec<Arc<PooledPqAggregate>>,
+    /// The merge's pending measurement record, if it merged.
+    installation: Installation,
 }
 
 impl PackedAttestations {
@@ -84,6 +126,18 @@ impl PackedAttestations {
             proof,
             complete,
             candidates,
+            installation: Installation::default(),
+        }
+    }
+
+    /// The result is installed for its consumer: block production about to
+    /// use it, or the prepared slot that production reads. Closes the merge's
+    /// measurement record as a success then, and not before.
+    pub fn installed(&self) {
+        if let Some((completion, kind)) = self.installation.take()
+            && let Some(operation) = completion.ready(kind)
+        {
+            ethlambda_telemetry::pq_events::duty::remember_result(&self.proof, operation);
         }
     }
 
@@ -110,7 +164,7 @@ fn same_aggregates(a: &[Arc<PooledPqAggregate>], b: &[Arc<PooledPqAggregate>]) -
     addresses(a) == addresses(b)
 }
 
-/// One merge at a time: the sidecar proves one request after another, so a
+/// One merge at a time: leanVM proves one request after another, so a
 /// second merge started while one runs would only push both past their
 /// deadlines. A merge that missed its deadline keeps the permit until it
 /// ends. Shared by the merge ahead of the slot and the one at production.
@@ -186,6 +240,9 @@ pub async fn pack_attestations(
     let Some(remaining) = merge_budget(config, slot) else {
         return fall_back("no time left to merge");
     };
+    // The merge's inputs are fixed here, and handed to its executor: the
+    // permit wait and the blocking pool come next.
+    let queued = ethlambda_telemetry::pq_events::point();
     let permit = match merge_permit(permit_wait, remaining).await {
         Ok(permit) => permit,
         // Nobody reads it: no fallback to pack, nothing to warn about.
@@ -200,8 +257,65 @@ pub async fn pack_attestations(
         return fall_back("no time left to merge");
     };
     let budget_ms = remaining.as_millis() as u64;
+    let state_for_plan = state.clone();
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let duty_key = ethlambda_telemetry::pq_events::duty::proposal_key(slot);
+        let duty_ref = ethlambda_telemetry::pq_events::duty::get(&duty_key);
+        let plan = if ethlambda_telemetry::pq_events::is_enabled() {
+            let recorder = ethlambda_telemetry::pq_events::global();
+            let seq = ethlambda_telemetry::pq_events::duty::sequence(&duty_key)
+                .or_else(|| recorder.map(|r| r.reference()));
+            let mut vote_slots: Vec<u64> =
+                packed.attestations.iter().map(|a| a.data.slot).collect();
+            vote_slots.sort_unstable();
+            vote_slots.dedup();
+            let mut workload = if duty_ref.is_some() {
+                serde_json::json!({
+                    "kind": "merge",
+                    "purpose": "proposal_preparation",
+                    "proposal_slot": slot,
+                    "vote_slots": vote_slots,
+                })
+            } else {
+                serde_json::json!({
+                    "kind": "merge",
+                    "purpose": "reusable_preparation",
+                    "vote_slots": vote_slots,
+                })
+            };
+            if let Some(seq) = seq {
+                workload["sequence"] = serde_json::json!(seq);
+            }
+            let plan = ethlambda_telemetry::pq_events::proof::Plan::new(
+                ethlambda_telemetry::pq_events::Mode::Production,
+                workload,
+                duty_ref.clone(),
+            );
+            if let Some(ref p) = plan {
+                if let Some(queued) = queued {
+                    p.queued_at(queued);
+                }
+                use ethlambda_state_transition::beacon::helpers::accessors::get_domain;
+                use ethlambda_types::{
+                    beacon::{constants::DOMAIN_BEACON_ATTESTER, signing::compute_signing_root},
+                    primitives::HashTreeRoot as _,
+                };
+                let msg_slots = packed.attestations.iter().map(|att| {
+                    let domain = get_domain(
+                        &state_for_plan,
+                        DOMAIN_BEACON_ATTESTER,
+                        Some(att.data.target.epoch),
+                    );
+                    let root = compute_signing_root(att.data.hash_tree_root(), domain);
+                    (root.0, att.data.slot)
+                });
+                p.messages(msg_slots);
+            }
+            plan
+        } else {
+            None
+        };
         let started = Instant::now();
         let proof = packed.merge().map_err(|err| err.to_string());
         // Logged when it ends, deadline or not: what a merge costs here, how
@@ -212,6 +326,10 @@ pub async fn pack_attestations(
             .flat_map(|(statements, _)| statements)
             .map(|statement| statement.pubkeys.len())
             .sum();
+        // No `claims`: they are optional, and counting unique claims would be
+        // work done for telemetry alone; the merge itself never counts them.
+        let completion = plan.as_ref().and_then(|p| p.take_completion());
+        let has_duty = duty_ref.is_some();
         info!(
             %slot,
             attestations = packed.attestations.len(),
@@ -223,10 +341,10 @@ pub async fn pack_attestations(
             ok = proof.is_ok(),
             "Merged PQ attestation proofs"
         );
-        proof.map(|proof| (packed, proof))
+        proof.map(|proof| (packed, proof, completion, has_duty))
     });
     match tokio::time::timeout(remaining, job).await {
-        Ok(Ok(Ok((packed, proof)))) => {
+        Ok(Ok(Ok((packed, proof, completion, has_duty)))) => {
             info!(
                 %slot,
                 attestations = packed.attestations.len(),
@@ -234,7 +352,13 @@ pub async fn pack_attestations(
                 proof_bytes = proof.len(),
                 "Packed PQ attestations"
             );
-            PackedAttestations::new(packed.attestations, proof, true, candidates)
+            let mut result = PackedAttestations::new(packed.attestations, proof, true, candidates);
+            let kind = if has_duty { "proposal" } else { "reusable" };
+            result.installation = Installation(
+                completion
+                    .map(|completion| Arc::new(std::sync::Mutex::new(Some((completion, kind))))),
+            );
+            result
         }
         Ok(Ok(Err(err))) => fall_back(&format!("the merge failed: {err}")),
         Ok(Err(err)) => fall_back(&format!("the merge task failed: {err}")),
@@ -389,6 +513,11 @@ impl PreparedPqAttestations {
             };
             let packed = pack_attestations(&store, &state, &config, wait).await;
             if claim.abandoned.load(Ordering::Acquire) {
+                // Never installed: the packing was given up for another head,
+                // a later slot, or a production that stopped waiting.
+                if let Some((completion, _)) = packed.installation.take() {
+                    completion.discard("cancelled", "other");
+                }
                 debug!(%slot, head_root = %ShortRoot(&head_root.0), "Abandoned the next PQ block's attestation packing");
                 return;
             }
@@ -400,7 +529,27 @@ impl PreparedPqAttestations {
                 took_ms = started.elapsed().as_millis() as u64,
                 "Packed the next PQ block's attestations ahead of its slot"
             );
-            let _ = claim.packed.send(Some(Arc::new(packed)));
+            // Installed by the send, if it reaches the prepared slot: the
+            // record closes on that. The proof is linked to its operation
+            // before the send, which can wake a production that reads the
+            // link at once, and keyed beforehand so the result goes out as
+            // the only copy.
+            let pending = packed.installation.take();
+            if let Some((completion, _)) = &pending
+                && let Some(operation) = completion.operation()
+                && let Some(proof_key) =
+                    ethlambda_telemetry::pq_events::duty::proof_key(&packed.proof)
+            {
+                ethlambda_telemetry::pq_events::duty::remember_result_key(proof_key, operation);
+            }
+            let sent = claim.packed.send(Some(Arc::new(packed)));
+            if let Some((completion, kind)) = pending {
+                if sent.is_err() {
+                    completion.discard("cancelled", "other");
+                } else {
+                    let _ = completion.ready(kind);
+                }
+            }
         });
     }
 

@@ -1586,6 +1586,37 @@ impl P2P {
         };
         let (swarm_stream, swarm_handle) =
             swarm_adapter::start_swarm_adapter(built.swarm, node_names.clone());
+        if let (Some(recorder), Some(beacon)) = (
+            ethlambda_telemetry::pq_events::global(),
+            built.wire.beacon(),
+        ) {
+            let pq_epoch = beacon
+                .config
+                .fork_epoch(ethlambda_types::beacon::fork::ForkName::Pq);
+            if pq_epoch != u64::MAX {
+                use ethlambda_telemetry::pq_events::traffic::{Collector, Limits, Scope, Topic};
+                let pq_digest = beacon.schedule.digest_at(pq_epoch);
+                let topic_name = beacon::topics::topic_name(
+                    pq_digest,
+                    beacon::topics::BEACON_AGGREGATE_AND_PROOF,
+                );
+                if let Ok(collector) = Collector::new(
+                    recorder.clone(),
+                    vec![Topic {
+                        name: topic_name,
+                        rx_scope: Scope::unavailable(
+                            "rust-libp2p gossipsub::Behaviour handles pre-dedup publish decoding internally",
+                        ),
+                        tx_scope: Scope::unavailable(
+                            "rust-libp2p gossipsub::Behaviour::send_message enqueues per-peer RPCs privately",
+                        ),
+                    }],
+                    Limits::default(),
+                ) {
+                    swarm_handle.set_traffic_collector(collector);
+                }
+            }
+        }
 
         // Seeded from the anchor the store was bootstrapped at, so the first
         // range request starts where the chain does rather than at slot 0.
@@ -2335,13 +2366,19 @@ impl Handler<PublishPqGossip> for P2PServer {
 
 impl Handler<PublishBeaconBlock> for P2PServer {
     async fn handle(&mut self, msg: PublishBeaconBlock, _ctx: &Context<Self>) {
-        publish_beacon_block(self, msg.block, msg.sidecars).await;
+        publish_beacon_block(self, msg.block, msg.sidecars, msg.publication).await;
     }
 }
 
 impl Handler<PublishExecutionPayloadEnvelope> for P2PServer {
     async fn handle(&mut self, msg: PublishExecutionPayloadEnvelope, _ctx: &Context<Self>) {
-        gossipsub::publish_execution_payload_envelope(self, *msg.envelope, msg.sidecars).await;
+        gossipsub::publish_execution_payload_envelope(
+            self,
+            *msg.envelope,
+            msg.sidecars,
+            msg.publication,
+        )
+        .await;
     }
 }
 
