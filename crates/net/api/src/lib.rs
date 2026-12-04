@@ -455,9 +455,14 @@ pub enum PqGossipObject {
     },
     /// For `beacon_aggregate_and_proof`, with the attesting indices
     /// validation resolved, which fork choice applies.
+    ///
+    /// `handoff` is the `pq` measurement family's reading of the moment the
+    /// caller gave the aggregate up for publication, before this message
+    /// waits in the actor's mailbox; `None` when the family is off.
     Aggregate {
         aggregate: Box<PqSignedAggregateAndProof>,
         attesting_indices: Vec<ValidatorIndex>,
+        handoff: Option<ethlambda_telemetry::pq_events::Point>,
     },
     /// For `payload_attestation_message`.
     PayloadAttestation(Box<PqPayloadAttestationMessage>),

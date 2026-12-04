@@ -1,4 +1,4 @@
-//! Measurement events (`eth.telemetry/0.5`): the `pq` family and the `cl`
+//! Measurement events (`eth.telemetry/0.6`): the `pq` family and the `cl`
 //! consensus-object family, plus operational Prometheus exporter-health
 //! accounting (`EXPORTER_HEALTH.md`).
 //!
@@ -34,7 +34,7 @@ use tokio::sync::{Notify, mpsc};
 use health::Health;
 use otlp::{Exporter, QueuedEntry, build_resource, now_unix_ns, to_log_record};
 
-pub const SCHEMA_VERSION: &str = "eth.telemetry/0.5";
+pub const SCHEMA_VERSION: &str = "eth.telemetry/0.6";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
 /// Every event this process can emit, in the order of the exporter-health
 /// series and of the exporter's per-event request groups. The first
@@ -723,6 +723,49 @@ pub fn start(params: StartParams<'_>) -> Result<(), String> {
         .map_err(|_| "PQ measurement recorder already initialized in this process".into())
 }
 
+/// The identity rule of an aggregate gossipsub carries: the stack's message
+/// ID, which is consensus-specs' altair `message-id`. The domain is
+/// `MESSAGE_DOMAIN_VALID_SNAPPY`, or `MESSAGE_DOMAIN_INVALID_SNAPPY` over the
+/// raw data of a payload that fails snappy decompression. Clients computing
+/// the same ID declare the same string, since records join on it.
+pub const GOSSIPSUB_IDENTITY_RULE: &str =
+    "ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20]";
+
+/// `pq.context`'s `aggregate_transports`: each transport this process's
+/// aggregate references name, with its identity rule and the hooks that
+/// capture its receipt and publication. A validator client references no
+/// aggregate, so its map is empty.
+fn aggregate_transports(bn: bool) -> Value {
+    if !bn {
+        return json!({});
+    }
+    json!({
+        "gossipsub": {
+            "identity_rule": GOSSIPSUB_IDENTITY_RULE,
+            "receipt": {
+                "code_location": "ethlambda_p2p::gossipsub::handle_gossip_message, at the first application delivery of the complete publish payload from the swarm adapter. Before it, rust-libp2p gossipsub computes the message ID (ethlambda_p2p::compute_message_id), which snappy-decompresses the payload, and drops a duplicate ID; after it, the handler decompresses the payload again, then SSZ decode and validation run",
+                // rust-libp2p gossipsub's message-ID function decompresses
+                // the payload, and drops duplicate IDs, before delivering it.
+                "decompression": "before",
+                "deduplication": "before",
+            },
+            "incomplete_receive": {
+                "coverage": "not_applicable",
+                "code_location": "Not applicable: gossipsub delivers a whole publish payload or nothing, so this path tracks nothing before delivery",
+            },
+            "publish": {
+                "code_location": "handoff: ethlambda_rpc::beacon::pool::post_pq_aggregate_and_proofs, after the aggregate passed PQ's gossip rules and right before it is sent to the network actor (RpcToP2P::publish_pq_gossip), so before that actor's mailbox, the snappy compression and the swarm command channel; invoked and result: ethlambda_p2p::swarm_adapter around gossipsub::Behaviour::publish (Ok -> network accepted/none, Duplicate -> duplicate_suppressed/duplicate, NoPeersSubscribedToTopic -> failed/no_peers, AllQueuesFull -> failed/queue_full, MessageTooLarge|SigningError|TransformFailed -> failed/encode_error, other PublishError -> failed/other); publish returns the message ID only on success, and duplicate_suppressed, no_peers and queue_full need it, so on those results alone the ID is the gossip message-id function applied to the uncompressed SSZ the publish path already holds: a hash of the whole aggregate, proof included, made only for telemetry on those paths; a failure between handoff and invocation (no fork digest for the slot, a closed swarm command channel, a stopped network actor) emits no record",
+                // `publish` returns `Ok` only when at least one recipient's
+                // send queue took the message: with no recipient it is
+                // `NoPeersSubscribedToTopic`, with every queue full
+                // `AllQueuesFull`.
+                "acceptance": "peer_queue",
+                "origin_dispatch": "Not timed: gossipsub::Behaviour::publish hands the message to each recipient's send queue inside the call, between invoked and result, and exposes no instant for the first queue that takes it. An accepted result establishes that at least one queue did (origin_dispatch missing not_exposed, bounded by invoked and result.at); every other result establishes that none did (missing not_reached)",
+            },
+        },
+    })
+}
+
 /// The `pq.context` payload a process of `params.role` announces: chain
 /// identity, prover parameters and ethlambda's hook declarations.
 pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
@@ -736,24 +779,13 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
         "hardware_ref": hardware::hardware_ref(),
         "metrics_node_ref": format!("deployment:{node_id}"),
         "schedule_ref": "pq.duty_scheduled: collection_unix_ns and scheduled_publish_unix_ns from the network config's PQ aggregation offsets (staggered by seat); a proposal's target is its slot start",
-        "gossip_id_algorithm": "ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20], domain MESSAGE_DOMAIN_VALID_SNAPPY; on a payload that fails snappy decompression, MESSAGE_DOMAIN_INVALID_SNAPPY over the raw data",
+        "aggregate_transports": aggregate_transports(bn),
         "instrumentation_revision": if bn {
-            "ethlambda-eth.telemetry/0.5; registry 0.10.0; decoded original vote/bitlist/proof sizes; actual ordered committee length at validation; compressed payload bytes on receipt and publish; traffic nominal UTC boundaries anchored to fixed observer-start paired reading; duty cutoff (deadline_unix_ns): a committee seat's broadcast time, at which the node stops proving the seat and discards a proof finished later; a committee duty is closed once over all the vote groups its committee collected: each aggregate proved on time is registered before the Beacon API can hand it out, the first accepted broadcast closes the duty as published (with that group's signer counts), and once the seat is done and every registered aggregate settled (withheld as already covered, refused when handed back, failed before or at publish), it closes as failed, missed_deadline or suppressed, in that order of precedence, with signer counts only when the committee had one group; a lost bookkeeping step (a registration refused or evicted, or any registry step the lock refused while the duty was open, which may have been its publication) leaves the duty unfinished but for a later accepted publication, rather than closing it on a guess; a PQ block production request whose randao_reveal verified and that then fails closes the slot's proposal duty as failed/other (ethlambda's validator client asks a node once per slot; a later request for that slot finds the duty closed); a publication that fails before publish is invoked (no fork digest, closed swarm channel) closes the proposal duty or settles the aggregate as failed but emits no pq.aggregate_publication (publication coverage is invocation-only before the call), while a signed block the Beacon API refuses on POST leaves the proposal duty unfinished; the Beacon API is not told which seat asks for an aggregate, so an answer withholding one as already covered settles it only while no request was handed it, a refused one settles only its own aggregator's duty, and a seat publishing another seat's aggregate closes its duty as published without signer counts; first receipts are kept for 64 slots, at least the beacon gossipsub seen_ttl (two epochs on the mainnet preset), with a loss horizon after an early eviction during which no first receipt is emitted; a message delivered again after that window, which gossipsub then delivers as new, gets a new first receipt; pq.operation_admitted is emitted when the backend call starts (a block merge's queued is read earlier, when its inputs were fixed, before its permit wait and blocking-pool dispatch), so a request abandoned before its call leaves no admission record; with telemetry on, every proving call serializes its proof for the output byte count, reused as the result's bytes except for the intermediate levels of a merge of more children than one call takes"
+            "ethlambda-eth.telemetry/0.6; registry 0.12.0; gossipsub identity rule: the stack's own message ID (consensus-specs altair message-id), whose domain4 is MESSAGE_DOMAIN_VALID_SNAPPY, or MESSAGE_DOMAIN_INVALID_SNAPPY over the raw data of a payload that fails snappy decompression, exported as its 20 bytes in lowercase hex; decoded original vote/bitlist/proof sizes; actual ordered committee length at validation; compressed payload bytes on receipt and publish; traffic nominal UTC boundaries anchored to fixed observer-start paired reading; duty cutoff (deadline_unix_ns): a committee seat's broadcast time, at which the node stops proving the seat and discards a proof finished later; a committee duty is closed once over all the vote groups its committee collected: each aggregate proved on time is registered before the Beacon API can hand it out, the first accepted broadcast closes the duty as published (with that group's signer counts), and once the seat is done and every registered aggregate settled (withheld as already covered, refused when handed back, failed before or at publish), it closes as failed, missed_deadline or suppressed, in that order of precedence, with signer counts only when the committee had one group; a lost bookkeeping step (a registration refused or evicted, or any registry step the lock refused while the duty was open, which may have been its publication) leaves the duty unfinished but for a later accepted publication, rather than closing it on a guess; a PQ block production request whose randao_reveal verified and that then fails closes the slot's proposal duty as failed/other (ethlambda's validator client asks a node once per slot; a later request for that slot finds the duty closed); a publication that fails before publish is invoked (no fork digest, closed swarm channel) closes the proposal duty or settles the aggregate as failed but emits no pq.aggregate_publication (a publication record needs the call: its handoff is read at the Beacon API, and a failure between the two is reported through the duty alone), while a signed block the Beacon API refuses on POST leaves the proposal duty unfinished; the Beacon API is not told which seat asks for an aggregate, so an answer withholding one as already covered settles it only while no request was handed it, a refused one settles only its own aggregator's duty, and a seat publishing another seat's aggregate closes its duty as published without signer counts; first receipts are kept for 64 slots, at least the beacon gossipsub seen_ttl (two epochs on the mainnet preset), with a loss horizon after an early eviction during which no first receipt is emitted; a message delivered again after that window, which gossipsub then delivers as new, gets a new first receipt; pq.operation_admitted is emitted when the backend call starts (a block merge's queued is read earlier, when its inputs were fixed, before its permit wait and blocking-pool dispatch), so a request abandoned before its call leaves no admission record; with telemetry on, every proving call serializes its proof for the output byte count, reused as the result's bytes except for the intermediate levels of a merge of more children than one call takes"
         } else {
-            "ethlambda-eth.telemetry/0.5; registry 0.10.0; the validator client emits no duty, gossip or proving events: the beacon node it submits to schedules every PQ duty, as the one process that sees the libp2p publication, and closes those whose end it observes; outcomes only the validator client observes are not reported (a proposal it abandons at its cutoff, the slot's attestation-due time, before handing the signed block over, or a signed block or aggregate it never hands back), so those duties stay unfinished at the beacon node"
+            "ethlambda-eth.telemetry/0.6; registry 0.12.0; the validator client emits no duty, gossip or proving events: the beacon node it submits to schedules every PQ duty, as the one process that sees the libp2p publication, and closes those whose end it observes; outcomes only the validator client observes are not reported (a proposal it abandons at its cutoff, the slot's attestation-due time, before handing the signed block over, or a signed block or aggregate it never hands back), so those duties stay unfinished at the beacon node"
         },
         "hooks": {
-            "receipt": {
-                "code_location": if bn {
-                    "ethlambda_p2p::gossipsub::handle_gossip_message, at the first application delivery from the swarm adapter. Before it, rust-libp2p gossipsub computes the message ID (ethlambda_p2p::compute_message_id), which snappy-decompresses the payload, and drops a duplicate ID; after it, the handler decompresses the payload again, then SSZ decode and validation run"
-                } else {
-                    "not_exposed: validator client has no gossip stack"
-                },
-                // rust-libp2p gossipsub's message-ID function decompresses
-                // the payload, and drops duplicate IDs, before delivering it.
-                "decompression": if bn { "before" } else { "unknown" },
-                "deduplication": if bn { "before" } else { "unknown" },
-            },
             "validation_start": if bn {
                 "ethlambda_p2p::beacon::pq::PqValidated::stateful_checks, on the blocking validation thread, before ethlambda_state_transition::beacon::gossip::pq::aggregate_stateful_checks (the vote state lookup, committee derivation, aggregator signature and proof verification); the cheap checks before it, inline on the p2p actor, are outside the interval"
             } else {
@@ -774,11 +806,6 @@ pub fn context_data(params: &StartParams<'_>, node_id: &str) -> Value {
                 "ethlambda_p2p::beacon::pq::PqValidated::forward, right after ethlambda_storage::pools::PqAggregatePool::insert_outcome kept the aggregate for block production"
             } else {
                 "not_exposed"
-            },
-            "publish": if bn {
-                "ethlambda_p2p::swarm_adapter around gossipsub::Behaviour::publish (Ok -> network accepted/none, Duplicate -> duplicate_suppressed/duplicate, NoPeersSubscribedToTopic -> failed/no_peers, AllQueuesFull -> failed/queue_full, MessageTooLarge|SigningError|TransformFailed -> failed/encode_error, other PublishError -> failed/other; API acceptance does not confirm peer receipt; publish returns the message ID only on success, and duplicate_suppressed, no_peers and queue_full need it, so on those results alone the ID is the gossip message-id function applied to the uncompressed SSZ the publish path already holds: a hash of the whole aggregate, proof included, made only for telemetry on those paths; a failure before publish is invoked emits no record (invocation-only coverage)"
-            } else {
-                "not_exposed: HTTP submission is not network gossipsub publication"
             },
             "backend_start": if bn {
                 "ethlambda_crypto::stark::leanvm::LeanVmBackend::aggregate, immediately before leanvm_prover::aggregate"
@@ -920,18 +947,30 @@ mod tests {
             "hardware_ref": "test-host",
             "metrics_node_ref": "node-a",
             "schedule_ref": "test",
-            "gossip_id_algorithm": "ethereum-altair",
+            "aggregate_transports": {
+                "gossipsub": {
+                    "identity_rule": "ethereum-altair",
+                    "receipt": {
+                        "code_location": "test",
+                        "decompression": "after",
+                        "deduplication": "after"
+                    },
+                    "incomplete_receive": {
+                        "coverage": "not_applicable",
+                        "code_location": "test"
+                    },
+                    "publish": {
+                        "code_location": "test",
+                        "acceptance": "peer_queue",
+                        "origin_dispatch": "test"
+                    }
+                }
+            },
             "instrumentation_revision": "test",
             "hooks": {
-                "receipt": {
-                    "code_location": "test",
-                    "decompression": "after",
-                    "deduplication": "after"
-                },
                 "validation_start": "test",
                 "validation_finish": "test",
                 "usable": "test",
-                "publish": "test",
                 "backend_start": "test",
                 "backend_finish": "test",
                 "backend_scope": "test",
@@ -942,6 +981,62 @@ mod tests {
             },
             "unavailable": ["prover_revision", "proof_parameters", "effective_prover_threads"]
         })
+    }
+
+    fn announced_context(role: &str) -> Value {
+        context_data(
+            &StartParams {
+                role,
+                families: Families {
+                    pq: true,
+                    cl: false,
+                },
+                execution_engine: false,
+                network: "pq-devnet-2",
+                genesis_root: format!("0x{}", "11".repeat(32)),
+                genesis_time: 1_799_988_000,
+                slot_duration: Duration::from_secs(12),
+                client_commit: "deadbeef",
+                prover_revision: None,
+                prover_backend: None,
+                log_inverse_rate: None,
+                effective_prover_threads: None,
+            },
+            "node-a",
+        )
+    }
+
+    /// Wire 0.6 moved the identity rule and the receipt and publication hooks
+    /// under the transport they describe. A beacon node declares gossipsub; a
+    /// validator client, which names no aggregate, declares none.
+    #[test]
+    fn the_context_declares_its_aggregate_transports() {
+        let bn = announced_context("bn");
+        let gossipsub = &bn["aggregate_transports"]["gossipsub"];
+        assert_eq!(gossipsub["identity_rule"], GOSSIPSUB_IDENTITY_RULE);
+        assert_eq!(gossipsub["receipt"]["deduplication"], "before");
+        assert_eq!(
+            gossipsub["incomplete_receive"]["coverage"],
+            "not_applicable"
+        );
+        assert_eq!(gossipsub["publish"]["acceptance"], "peer_queue");
+        assert!(gossipsub["publish"]["origin_dispatch"].is_string());
+        assert_eq!(bn["aggregate_transports"].as_object().unwrap().len(), 1);
+
+        let vc = announced_context("vc");
+        assert_eq!(vc["aggregate_transports"], json!({}));
+
+        for context in [&bn, &vc] {
+            assert!(context.get("gossip_id_algorithm").is_none());
+            assert!(context["hooks"].get("receipt").is_none());
+            assert!(context["hooks"].get("publish").is_none());
+            assert!(
+                context["instrumentation_revision"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("ethlambda-eth.telemetry/0.6; registry 0.12.0;")
+            );
+        }
     }
 
     #[test]
@@ -992,7 +1087,8 @@ mod tests {
             data: json!({
                 "message": {
                     "topic": "/eth2/12345678/beacon_aggregate_and_proof/ssz_snappy",
-                    "gossip_id": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    "transport": "gossipsub",
+                    "gossip_message_id": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                 },
                 "attempt": { "process_id": pid, "id": "1" },
                 "receipt_attempt": { "process_id": pid, "id": "1" },
@@ -1095,7 +1191,7 @@ mod tests {
         let recorder = Recorder::start(cfg).unwrap();
         let pt = recorder.point();
         let rx_payload = json!({
-            "message": { "topic": "/eth2/00000000/beacon_aggregate_and_proof/ssz_snappy", "gossip_id": "0xaa" },
+            "message": { "topic": "/eth2/00000000/beacon_aggregate_and_proof/ssz_snappy", "transport": "gossipsub", "gossip_message_id": "0xaa" },
             "attempt": recorder.reference(),
             "received": pt,
         });
@@ -1244,7 +1340,7 @@ mod tests {
             &pt,
             Mode::Production,
             json!({
-                "message": { "topic": "/eth2/00000000/beacon_aggregate_and_proof/ssz_snappy", "gossip_id": "0xbb" },
+                "message": { "topic": "/eth2/00000000/beacon_aggregate_and_proof/ssz_snappy", "transport": "gossipsub", "gossip_message_id": "0xbb" },
                 "attempt": recorder.reference(),
                 "received": pt,
             }),

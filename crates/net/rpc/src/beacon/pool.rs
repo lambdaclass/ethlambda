@@ -627,6 +627,9 @@ fn post_pq_aggregate_and_proofs(
                 .publish_pq_gossip(ethlambda_network_api::PqGossipObject::Aggregate {
                     aggregate: Box::new(signed),
                     attesting_indices,
+                    // The publication's handoff: the whole aggregate leaves
+                    // the application for the network actor here.
+                    handoff: ethlambda_telemetry::pq_events::point(),
                 })
                 .map_err(|_| {
                     if let Some(proof) = proof {
