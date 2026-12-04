@@ -234,9 +234,23 @@ fn close(
     duty.terminal_outcome = Some(outcome.to_owned());
 }
 
+/// A proof's correlation key: its length and its first and last 64 bytes,
+/// hashed. Telemetry links a proof to the operation that made it or the
+/// message that carried it by this key, and never hashes a whole proof (each
+/// is about 180 KiB). Distinct proofs with an equal length, head and tail are
+/// not a practical concern: a STARK proof's bytes differ throughout.
+fn fingerprint(proof: &[u8]) -> [u8; 32] {
+    const EDGE: usize = 64;
+    let mut hasher = Sha256::new();
+    hasher.update((proof.len() as u64).to_le_bytes());
+    hasher.update(&proof[..proof.len().min(EDGE)]);
+    hasher.update(&proof[proof.len().saturating_sub(EDGE)..]);
+    hasher.finalize().into()
+}
+
 pub fn remember_result(proof: &[u8], operation: Reference) {
     let Some(recorder) = global() else { return };
-    let digest: [u8; 32] = Sha256::digest(proof).into();
+    let digest = fingerprint(proof);
     if let Some(mut registry) = lock() {
         if registry.results.len() >= LIMIT && !registry.results.contains_key(&digest) {
             registry.results.pop_first();
@@ -248,13 +262,13 @@ pub fn remember_result(proof: &[u8], operation: Reference) {
 
 pub fn result(proof: &[u8]) -> Option<Reference> {
     global()?;
-    let digest: [u8; 32] = Sha256::digest(proof).into();
+    let digest = fingerprint(proof);
     lock()?.results.get(&digest).cloned()
 }
 
 pub fn remember_message(proof: &[u8], message: Value) {
     let Some(recorder) = global() else { return };
-    let digest: [u8; 32] = Sha256::digest(proof).into();
+    let digest = fingerprint(proof);
     if let Some(mut registry) = lock() {
         if registry.messages.len() >= LIMIT && !registry.messages.contains_key(&digest) {
             registry.messages.pop_first();
@@ -266,7 +280,7 @@ pub fn remember_message(proof: &[u8], message: Value) {
 
 pub fn message(proof: &[u8]) -> Option<Value> {
     global()?;
-    let digest: [u8; 32] = Sha256::digest(proof).into();
+    let digest = fingerprint(proof);
     lock()?.messages.get(&digest).cloned()
 }
 

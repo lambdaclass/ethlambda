@@ -286,15 +286,17 @@ impl LeanVmBackend {
                     })
             })
             .collect();
-        let proof = self.aggregate(&[], raw_signatures, &expected)?;
-        Ok(proof.to_bytes())
+        let (proof, bytes) = self.aggregate(&[], raw_signatures, &expected)?;
+        Ok(bytes.unwrap_or_else(|| proof.to_bytes()))
     }
 
     pub(super) fn merge<S: AsRef<[AggregateStatement]>, P: AsRef<[u8]>>(
         &self,
         children: &[(S, P)],
     ) -> Result<Vec<u8>, ProveError> {
-        let mut level: Vec<(AggregateClaims, AggregateProof)> = Vec::with_capacity(children.len());
+        // Each proof with its bytes when this pass already serialized it.
+        let mut level: Vec<(AggregateClaims, AggregateProof, Option<Vec<u8>>)> =
+            Vec::with_capacity(children.len());
         for (index, (statements, proof)) in children.iter().enumerate() {
             let claims = statements_to_claims(statements.as_ref());
             match (claims.lean_xmss.is_empty(), proof.as_ref().is_empty()) {
@@ -302,7 +304,7 @@ impl LeanVmBackend {
                 (false, false) => {
                     let proof = guarded("decode", || AggregateProof::from_bytes(proof.as_ref()))?
                         .ok_or(Error::UndecodableChild(index))?;
-                    level.push((claims, proof));
+                    level.push((claims, proof, None));
                 }
                 _ => return Err(Error::MalformedChild(index).into()),
             }
@@ -316,15 +318,19 @@ impl LeanVmBackend {
                     next.extend(chunk);
                     continue;
                 }
+                let chunk: Vec<(AggregateClaims, AggregateProof)> = chunk
+                    .into_iter()
+                    .map(|(claims, proof, _)| (claims, proof))
+                    .collect();
                 let expected = union(&chunk);
-                let proof = self.aggregate(&chunk, Vec::new(), &expected)?;
-                next.push((expected, proof));
+                let (proof, bytes) = self.aggregate(&chunk, Vec::new(), &expected)?;
+                next.push((expected, proof, bytes));
             }
             level = next;
         }
         Ok(level
             .pop()
-            .map(|(_, proof)| proof.to_bytes())
+            .map(|(_, proof, bytes)| bytes.unwrap_or_else(|| proof.to_bytes()))
             .unwrap_or_default())
     }
 
@@ -342,12 +348,16 @@ impl LeanVmBackend {
     }
 
     /// One aggregate. Checks leanVM proved exactly `expected`.
+    ///
+    /// With measurement events on, the proof is also returned serialized:
+    /// the operation's output size needs its bytes, and a caller that
+    /// serializes the proof anyway reuses them rather than serializing twice.
     fn aggregate(
         &self,
         children: &[(AggregateClaims, AggregateProof)],
         raw_signatures: Vec<(LeanXmssPublicKey, Message, LeanXmssSignature)>,
         expected: &AggregateClaims,
-    ) -> Result<AggregateProof, Error> {
+    ) -> Result<(AggregateProof, Option<Vec<u8>>), Error> {
         let signatures = raw_signatures.len();
         let mut call = if ethlambda_telemetry::pq_events::is_enabled() {
             let mut msgs: Vec<[u8; 32]> = expected.lean_xmss.iter().map(|(_, msg)| *msg).collect();
@@ -381,9 +391,11 @@ impl LeanVmBackend {
                 found: claims.num_signature_claims(),
             });
         }
-        if let Some(call) = call {
-            call.returned(proof.to_bytes().len());
-        }
+        let bytes = call.map(|call| {
+            let bytes = proof.to_bytes();
+            call.returned(bytes.len());
+            bytes
+        });
         tracing::debug!(
             children = children.len(),
             signatures,
@@ -391,7 +403,7 @@ impl LeanVmBackend {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "Proved an attestation aggregate"
         );
-        Ok(proof)
+        Ok((proof, bytes))
     }
 }
 
