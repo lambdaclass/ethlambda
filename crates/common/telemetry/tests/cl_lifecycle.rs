@@ -268,9 +268,23 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
     cl::decode_started(&stuck);
     cl::decoded(&stuck, None, Some(block(18)));
     cl::validation_started(&stuck);
+    let late_decode = [11u8; 20];
+    cl::received(
+        ObjectKind::ExecutionPayloadEnvelope,
+        ENVELOPE_TOPIC,
+        &late_decode,
+    );
+    cl::decode_started(&late_decode);
     tokio::time::sleep(SLOT * 3).await;
+    // A decode that fails past the horizon: the failure, known at this
+    // opportunity, closes the attempt, not the expiry.
+    cl::decoded(&late_decode, None, None);
     cl::received(ObjectKind::BeaconBlock, BLOCK_TOPIC, &[8u8; 20]);
     assert_eq!(cl::concluded(&stuck, Disposition::Accepted, true), None);
+    assert_eq!(
+        cl::concluded(&late_decode, Disposition::Ignored, false),
+        None
+    );
 
     // A publication whose horizon passes before `publish` closes as expired
     // at its next opportunity. Shutdown closes delivery 8, open past its
@@ -319,7 +333,7 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
     }
 
     let received = data(&records, "eth.cl.object_received");
-    assert_eq!(received.len(), 10);
+    assert_eq!(received.len(), 11);
     assert!(received.iter().all(|d| d["source"] == "gossip"));
 
     let processed = data(&records, "eth.cl.object_processed");
@@ -344,11 +358,12 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
             ("accepted", "none", "resolved"),
             ("decode_error", "decode_error", "resolved"),
             ("pending", "none", "expired"),
+            ("decode_error", "decode_error", "resolved"),
             ("unknown", "none", "expired"),
             ("unknown", "none", "interrupted"),
         ]
     );
-    for decode_error in [processed[2], processed[6]] {
+    for decode_error in [processed[2], processed[6], processed[8]] {
         assert_eq!(decode_error["object"]["missing"], "not_decoded");
         assert_eq!(decode_error["validation_started"]["missing"], "not_reached");
     }
