@@ -46,6 +46,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::beacon::validator::head;
+use crate::metrics::{self, PqCommitteeProof};
 
 /// Start proving PQ aggregates at every aggregator's cutoff, if the network
 /// schedules PQ. Stops with `shutdown`.
@@ -147,23 +148,9 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
     let deadline_ms = slot_start_ms(config, slot) + get_pq_aggregate_due_ms(position, config);
     // The same cutoff for telemetry: a duty abandoned below was abandoned at it.
     let deadline_ns = deadline_ms.saturating_mul(1_000_000);
-    let Some(budget) = deadline_ms.checked_sub(now_ms()).filter(|&left| left > 0) else {
-        warn!(%slot, position, "No time left to prove this seat's PQ aggregates");
-        if ethlambda_telemetry::pq_events::is_enabled()
-            && let Ok((_, state)) = head(store)
-        {
-            for (committee, validator) in committees_at_seat(store, &state, slot, position) {
-                let _ = schedule_committee_duty(
-                    config, &state, store, slot, committee, position, validator,
-                );
-                let key =
-                    ethlambda_telemetry::pq_events::duty::committee_key(slot, committee, position);
-                ethlambda_telemetry::pq_events::duty::missed_deadline(&key, deadline_ns);
-            }
-        }
-        return;
-    };
+    let budget = deadline_ms.saturating_sub(now_ms());
     let deadline = Instant::now() + Duration::from_millis(budget);
+    let slot_start = slot_start_ms(config, slot);
     let store = store.clone();
     let cfg = config.clone();
     let spawned = Instant::now();
@@ -208,23 +195,32 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
         let all_groups = store
             .pq_signature_pool()
             .collected(slot, &committee_indices);
+        // A committee seated here that collected no vote has no group, and
+        // so nothing to prove: it is counted on its own below, or a quiet
+        // committee would leave no trace of the duty at all.
+        let seen_committees: std::collections::HashSet<u64> =
+            all_groups.iter().map(|g| g.committee_index).collect();
+        let quiet: Vec<u64> = committee_indices
+            .iter()
+            .copied()
+            .filter(|committee| !seen_committees.contains(committee))
+            .collect();
         if ethlambda_telemetry::pq_events::is_enabled() {
-            let seen_committees: std::collections::HashSet<u64> =
-                all_groups.iter().map(|g| g.committee_index).collect();
-            for &(committee, _) in &seated {
-                if !seen_committees.contains(&committee) {
-                    let key = ethlambda_telemetry::pq_events::duty::committee_key(
-                        slot, committee, position,
-                    );
-                    ethlambda_telemetry::pq_events::duty::details(
-                        &key,
-                        serde_json::json!({ "available_signers": 0, "selected_signers": 0 }),
-                    );
-                    ethlambda_telemetry::pq_events::duty::complete(&key, "no_inputs", "no_inputs");
-                }
+            for &committee in &quiet {
+                let key =
+                    ethlambda_telemetry::pq_events::duty::committee_key(slot, committee, position);
+                ethlambda_telemetry::pq_events::duty::details(
+                    &key,
+                    serde_json::json!({ "available_signers": 0, "selected_signers": 0 }),
+                );
+                ethlambda_telemetry::pq_events::duty::complete(&key, "no_inputs", "no_inputs");
             }
         }
-        let committees = all_groups.len();
+        let no_inputs = quiet.len();
+        // One aggregate is due per vote a committee collected signatures
+        // for: its attesters can disagree within a slot, and each vote is
+        // proved on its own.
+        let aggregates = all_groups.len();
         let mut groups = Vec::with_capacity(all_groups.len());
         // What an earlier seat of this node already proved in full is not
         // proved again: see `PqSignaturePool::is_proven`.
@@ -250,7 +246,7 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                 groups.push(group);
             }
         }
-        let already_proven = committees - groups.len();
+        let already_proven = aggregates - groups.len();
         let signatures: usize = groups.iter().map(|group| group.signatures.len()).sum();
         // The larger groups first, in case not every one fits before the
         // deadline.
@@ -268,13 +264,21 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                 serde_json::json!({ "available_signers": collected }),
             );
             if Instant::now() >= deadline {
-                warn!(%slot, position, "The PQ aggregate deadline passed with committees left to prove");
+                if budget == 0 {
+                    warn!(%slot, position, "No time left to prove this seat's PQ aggregates");
+                } else {
+                    warn!(%slot, position, "The PQ aggregate deadline passed with committees left to prove");
+                }
                 ethlambda_telemetry::pq_events::duty::missed_deadline(&duty_key, deadline_ns);
                 for rem in group_iter {
                     let rem_key = ethlambda_telemetry::pq_events::duty::committee_key(
                         slot,
                         rem.committee_index,
                         position,
+                    );
+                    ethlambda_telemetry::pq_events::duty::details(
+                        &rem_key,
+                        serde_json::json!({ "available_signers": rem.signatures.len() }),
                     );
                     ethlambda_telemetry::pq_events::duty::missed_deadline(&rem_key, deadline_ns);
                 }
@@ -284,8 +288,21 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
             let committee_started = Instant::now();
             let result = prove_committee(&store, &state, group, duty_ref);
             let took_ms = committee_started.elapsed().as_millis() as u64;
+            let on_time = Instant::now() < deadline;
+            // Every proof made, late ones too: a late one is what the seat's
+            // window could not hold.
+            if let Ok((aggregate, proving, _)) = &result {
+                let proof = PqCommitteeProof {
+                    proving: *proving,
+                    ready_offset: Duration::from_millis(now_ms().saturating_sub(slot_start)),
+                    signatures: aggregate.attesting_indices.len(),
+                    proof_bytes: aggregate.proof.len(),
+                };
+                metrics::observe_pq_committee_proof(position, &proof);
+            }
             match result {
-                Ok((aggregate, prove_ms, plan)) if Instant::now() < deadline => {
+                Ok((aggregate, proving, plan)) if on_time => {
+                    let prove_ms = proving.as_millis() as u64;
                     proved += 1;
                     prove_ms_total += prove_ms;
                     info!(
@@ -312,7 +329,8 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                         ethlambda_telemetry::pq_events::duty::remember_result(&aggregate.proof, op);
                     }
                 }
-                Ok((aggregate, prove_ms, plan)) => {
+                Ok((aggregate, proving, plan)) => {
+                    let prove_ms = proving.as_millis() as u64;
                     late += 1;
                     prove_ms_total += prove_ms;
                     if let Some(plan) = plan {
@@ -333,6 +351,10 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                             slot,
                             rem.committee_index,
                             position,
+                        );
+                        ethlambda_telemetry::pq_events::duty::details(
+                            &rem_key,
+                            serde_json::json!({ "available_signers": rem.signatures.len() }),
                         );
                         ethlambda_telemetry::pq_events::duty::missed_deadline(
                             &rem_key,
@@ -360,18 +382,32 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                 }
             }
         }
+        let unproved = aggregates - already_proven - proved - failed - late;
+        let outcomes = [
+            ("proved", proved),
+            ("late", late),
+            ("failed", failed),
+            ("already_proven", already_proven),
+            ("unproved", unproved),
+            ("no_inputs", no_inputs),
+        ];
+        for (outcome, count) in outcomes {
+            metrics::inc_pq_committee_proofs(position, outcome, count as u64);
+        }
         // One line for the seat's whole proving pass: what leanVM was asked
         // for, what it cost, and what the budget left undone.
         info!(
             %slot,
             position,
-            committees,
+            committees = seated.len(),
+            aggregates,
             signatures,
             proved,
             already_proven,
             failed,
             late,
-            unproved = committees - already_proven - proved - failed - late,
+            unproved,
+            no_inputs,
             queued_ms,
             state_ms,
             prove_ms = prove_ms_total,
@@ -388,8 +424,8 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
 /// positions, signatures in committee order, which is the order
 /// `get_attestation_statements` lists their keys in.
 ///
-/// Also returns how long the proof itself took, in milliseconds: the rest
-/// of the call is reading the committee and assembling the statements.
+/// Also returns how long the proof itself took: the rest of the call is
+/// reading the committee and assembling the statements.
 fn prove_committee(
     store: &Store,
     state: &BeaconState,
@@ -398,7 +434,7 @@ fn prove_committee(
 ) -> Result<
     (
         Arc<PooledPqAggregate>,
-        u64,
+        Duration,
         Option<ethlambda_telemetry::pq_events::proof::Plan>,
     ),
     String,
@@ -461,7 +497,7 @@ fn prove_committee(
         &[signatures],
     )
     .map_err(|err| err.to_string())?;
-    let prove_ms = proving.elapsed().as_millis() as u64;
+    let proving = proving.elapsed();
     if let Some(ref p) = plan {
         p.set_claims(serde_json::json!({ "output_unique": sig_count }));
     }
@@ -474,7 +510,7 @@ fn prove_committee(
             .try_into()
             .map_err(|_| "the proof exceeds MAX_STARK_PROOF_SIZE".to_string())?,
     });
-    Ok((aggregate, prove_ms, plan))
+    Ok((aggregate, proving, plan))
 }
 
 fn now_ms() -> u64 {
@@ -508,7 +544,307 @@ fn next_slot_to_seal(config: &Config, now_ms: u64) -> Slot {
 
 #[cfg(test)]
 mod tests {
+    use ethlambda_metrics::series_value;
+    use ethlambda_state_transition::beacon::helpers::pq::initialize_aggregation_committee_window;
+    use ethlambda_state_transition::beacon::helpers::test_state::with_validators_at;
+    use ethlambda_types::beacon::containers::shared::{AttestationData, Checkpoint};
+    use ethlambda_types::beacon::primitives::Root;
+
     use super::*;
+    use crate::test_utils::beacon_store_at;
+
+    /// Held by every test that drives [`prove_seat`], so one proving pass
+    /// runs at a time. The metrics are the process's, and the proof size and
+    /// signature histograms carry no `position` label to tell two passes
+    /// apart: a test reading them while another's pass ran would count that
+    /// one's proofs as its own.
+    static PROVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A seat's proving pass leaves its work on `/metrics`: the proof's
+    /// proving time, readiness, signatures and size under the seat's
+    /// position, and each committee it was due to prove under its outcome.
+    /// The next seat, with nothing new to prove, counts the committee as
+    /// already proven and times nothing.
+    #[tokio::test]
+    async fn a_seats_proving_pass_is_timed_and_counted() {
+        let _proving = PROVING.lock().await;
+        let mut state = with_validators_at(ForkName::Pq, 256);
+        // The builder leaves the aggregation committees empty; the fork
+        // upgrade fills them like this.
+        let window = initialize_aggregation_committee_window(&state).unwrap();
+        let BeaconState::Pq(inner) = &mut state else {
+            unreachable!("built at PQ")
+        };
+        inner.aggregation_committee_window = window;
+        let slot = state.slot();
+        let epoch = compute_epoch_at_slot(slot);
+        let (store, _root) = beacon_store_at(state.clone());
+        // A wall clock between 5 and 6 s into `slot`: before seat 0's
+        // broadcast at 7.2 s and seat 1's at 7.8 s, so both have time left.
+        let mut config = Config::mainnet();
+        config.genesis_time = (now_ms() - 5_000 - slot * config.slot_duration_ms) / 1000;
+
+        let committee = 0;
+        let aggregators = get_aggregation_committee(&state, slot, committee).unwrap();
+        let members = store
+            .committee_cache()
+            .committees(&state, epoch)
+            .committee(slot, committee)
+            .unwrap()
+            .to_vec();
+        let data = AttestationData {
+            slot,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(1),
+            source: state.current_justified_checkpoint(),
+            target: Checkpoint {
+                epoch,
+                root: Root::repeat_byte(2),
+            },
+        };
+        {
+            let mut pool = store.pq_signature_pool();
+            for &aggregator in aggregators.iter().take(2) {
+                assert!(pool.subscribe(slot, slot, committee, aggregator));
+            }
+            for &attester_index in &members {
+                let attestation = pq::SingleAttestation {
+                    committee_index: committee,
+                    attester_index,
+                    data,
+                    signature: Default::default(),
+                };
+                assert!(pool.insert(slot, &attestation));
+            }
+        }
+
+        let count = |outcome: &str, position: u64| {
+            let series = format!(
+                r#"lean_beacon_pq_committee_proofs_total{{outcome="{outcome}",position="{position}"}}"#
+            );
+            series_value(&series).unwrap_or(0.0)
+        };
+        let timed = |position: u64| {
+            let series =
+                format!(r#"lean_beacon_pq_committee_proof_seconds_count{{position="{position}"}}"#);
+            series_value(&series).unwrap_or(0.0)
+        };
+        // Not labelled by position: read as what this pass adds.
+        let unlabelled = || {
+            [
+                "lean_beacon_pq_committee_proof_signatures_sum",
+                "lean_beacon_pq_committee_proof_size_bytes_count",
+            ]
+            .map(|series| series_value(series).unwrap_or(0.0))
+        };
+        let [signatures_before, sized_before] = unlabelled();
+
+        prove_seat(&store, &config, slot, 0).await;
+        assert_eq!(store.pq_aggregate_pool().candidates(slot).len(), 1);
+        assert_eq!(count("proved", 0), 1.0);
+        for outcome in ["late", "failed", "already_proven", "unproved", "no_inputs"] {
+            assert_eq!(count(outcome, 0), 0.0, "{outcome}");
+        }
+        assert_eq!(timed(0), 1.0);
+        let ready = series_value(
+            r#"lean_beacon_pq_committee_proof_ready_offset_seconds_sum{position="0"}"#,
+        )
+        .unwrap();
+        assert!((5.0..7.2).contains(&ready), "ready {ready} s into the slot");
+        let [signatures, sized] = unlabelled();
+        assert_eq!(signatures - signatures_before, members.len() as f64);
+        assert_eq!(sized - sized_before, 1.0);
+
+        prove_seat(&store, &config, slot, 1).await;
+        assert_eq!(count("already_proven", 1), 1.0);
+        assert_eq!(count("proved", 1), 0.0);
+        assert_eq!(timed(1), 0.0);
+        assert_eq!(unlabelled(), [signatures, sized]);
+    }
+
+    /// A seat reached after its broadcast deadline (for example after an
+    /// earlier seat's blocking proof overran) still accounts for every
+    /// committee it was due to prove on `/metrics`, separating committees an
+    /// earlier seat already proved from committees left `unproved`, without
+    /// starting leanVM.
+    #[tokio::test]
+    async fn a_seat_reached_after_its_deadline_counts_its_unproved_committees() {
+        use ethlambda_types::beacon::preset;
+
+        let _proving = PROVING.lock().await;
+        let validators = 2 * preset::slots_per_epoch() * preset::target_committee_size();
+        let mut state = with_validators_at(ForkName::Pq, validators as usize);
+        let window = initialize_aggregation_committee_window(&state).unwrap();
+        let BeaconState::Pq(inner) = &mut state else {
+            unreachable!("built at PQ")
+        };
+        inner.aggregation_committee_window = window;
+        let slot = state.slot();
+        let epoch = compute_epoch_at_slot(slot);
+        let (store, _root) = beacon_store_at(state.clone());
+
+        // 10 s into a 12 s slot: past seat 2's broadcast deadline (8.4 s).
+        let position = 2;
+        let mut config = Config::mainnet();
+        config.genesis_time = (now_ms() - 10_000 - slot * config.slot_duration_ms) / 1000;
+
+        let data = AttestationData {
+            slot,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(3),
+            source: state.current_justified_checkpoint(),
+            target: Checkpoint {
+                epoch,
+                root: Root::repeat_byte(4),
+            },
+        };
+        for committee in [0, 1] {
+            let aggregators = get_aggregation_committee(&state, slot, committee).unwrap();
+            let seat_aggregator = aggregators[position as usize];
+            let members = store
+                .committee_cache()
+                .committees(&state, epoch)
+                .committee(slot, committee)
+                .unwrap()
+                .to_vec();
+            let mut pool = store.pq_signature_pool();
+            assert!(pool.subscribe(slot, slot, committee, seat_aggregator));
+            for &attester_index in members.iter().take(4) {
+                let attestation = pq::SingleAttestation {
+                    committee_index: committee,
+                    attester_index,
+                    data,
+                    signature: Default::default(),
+                };
+                assert!(pool.insert(slot, &attestation));
+            }
+        }
+        // Mark committee 0 as already proven by an earlier seat, leaving
+        // committee 1 unproved.
+        let group_0 = store
+            .pq_signature_pool()
+            .collected(slot, &[0])
+            .into_iter()
+            .next()
+            .unwrap();
+        let (proved_0, _, _) = prove_committee(&store, &state, group_0, None).unwrap();
+        store.pq_signature_pool().insert_proven(proved_0);
+
+        let count = |outcome: &str| {
+            let series = format!(
+                r#"lean_beacon_pq_committee_proofs_total{{outcome="{outcome}",position="{position}"}}"#
+            );
+            series_value(&series).unwrap_or(0.0)
+        };
+        let timed = || {
+            let series =
+                format!(r#"lean_beacon_pq_committee_proof_seconds_count{{position="{position}"}}"#);
+            series_value(&series).unwrap_or(0.0)
+        };
+        let unproved_before = count("unproved");
+        let already_proven_before = count("already_proven");
+        let timed_before = timed();
+
+        prove_seat(&store, &config, slot, position).await;
+
+        assert_eq!(count("unproved") - unproved_before, 1.0);
+        assert_eq!(count("already_proven") - already_proven_before, 1.0);
+        for outcome in ["proved", "late", "failed", "no_inputs"] {
+            assert_eq!(count(outcome), 0.0, "{outcome}");
+        }
+        assert_eq!(timed() - timed_before, 0.0);
+        assert!(store.pq_aggregate_pool().candidates(slot).is_empty());
+    }
+
+    /// The counter's unit is the aggregate, one committee's signatures on
+    /// one vote: a committee whose attesters disagree is due one per vote,
+    /// and a committee that collected no signature, which has none to prove,
+    /// is still counted, once, as `no_inputs`.
+    #[tokio::test]
+    async fn a_split_committee_counts_per_vote_and_a_quiet_one_as_no_inputs() {
+        use ethlambda_types::beacon::preset;
+
+        let _proving = PROVING.lock().await;
+        let validators = 2 * preset::slots_per_epoch() * preset::target_committee_size();
+        let mut state = with_validators_at(ForkName::Pq, validators as usize);
+        let window = initialize_aggregation_committee_window(&state).unwrap();
+        let BeaconState::Pq(inner) = &mut state else {
+            unreachable!("built at PQ")
+        };
+        inner.aggregation_committee_window = window;
+        let slot = state.slot();
+        let epoch = compute_epoch_at_slot(slot);
+        let (store, _root) = beacon_store_at(state.clone());
+
+        // 5 s into a 12 s slot: seat 3 broadcasts at 9.0 s, so it has time.
+        let position = 3;
+        let mut config = Config::mainnet();
+        config.genesis_time = (now_ms() - 5_000 - slot * config.slot_duration_ms) / 1000;
+
+        // Both committees are this seat's. Committee 0's attesters split
+        // over two heads; committee 1's are not heard from.
+        let (split, quiet) = (0, 1);
+        for committee in [split, quiet] {
+            let aggregators = get_aggregation_committee(&state, slot, committee).unwrap();
+            let seat_aggregator = aggregators[position as usize];
+            let mut pool = store.pq_signature_pool();
+            assert!(pool.subscribe(slot, slot, committee, seat_aggregator));
+        }
+        let members = store
+            .committee_cache()
+            .committees(&state, epoch)
+            .committee(slot, split)
+            .unwrap()
+            .to_vec();
+        let (seeing, missing) = members.split_at(members.len() / 2);
+        for (head, attesters) in [(5, seeing), (6, missing)] {
+            let data = AttestationData {
+                slot,
+                index: 0,
+                beacon_block_root: Root::repeat_byte(head),
+                source: state.current_justified_checkpoint(),
+                target: Checkpoint {
+                    epoch,
+                    root: Root::repeat_byte(4),
+                },
+            };
+            for &attester_index in attesters {
+                let attestation = pq::SingleAttestation {
+                    committee_index: split,
+                    attester_index,
+                    data,
+                    signature: Default::default(),
+                };
+                assert!(store.pq_signature_pool().insert(slot, &attestation));
+            }
+        }
+
+        let outcomes = [
+            "proved",
+            "late",
+            "failed",
+            "already_proven",
+            "unproved",
+            "no_inputs",
+        ];
+        let counts = || {
+            outcomes.map(|outcome| {
+                let series = format!(
+                    r#"lean_beacon_pq_committee_proofs_total{{outcome="{outcome}",position="{position}"}}"#
+                );
+                series_value(&series).unwrap_or(0.0)
+            })
+        };
+        let before = counts();
+
+        prove_seat(&store, &config, slot, position).await;
+
+        let after = counts();
+        let added: Vec<f64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        // Two aggregates proved for the split committee, one quiet committee.
+        assert_eq!(added, [2.0, 0.0, 0.0, 0.0, 0.0, 1.0], "{outcomes:?}");
+        assert_eq!(store.pq_aggregate_pool().candidates(slot).len(), 2);
+    }
 
     #[test]
     fn each_seat_proves_between_its_cutoff_and_its_broadcast() {
