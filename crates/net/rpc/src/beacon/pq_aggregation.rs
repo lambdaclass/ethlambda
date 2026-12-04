@@ -35,6 +35,7 @@ use ethlambda_storage::{
     Store,
     pools::{CommitteeSignatures, PooledPqAggregate},
 };
+use ethlambda_telemetry::pq_events::duty::SeatResult;
 use ethlambda_types::beacon::{
     config::Config,
     constants::AGGREGATORS_PER_COMMITTEE,
@@ -225,25 +226,20 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
         // proved on its own.
         let aggregates = all_groups.len();
         let mut groups = Vec::with_capacity(all_groups.len());
-        // What became of each committee's vote groups: its duty closes once,
-        // on all of them (see `CommitteeFate`).
-        let mut fates: HashMap<u64, CommitteeFate> = HashMap::new();
+        // What became of each committee's vote groups: its duty is sealed
+        // once, on all of them (see `note_group`).
+        let mut fates: HashMap<u64, SeatResult> = HashMap::new();
         // What an earlier seat of this node already proved in full is not
         // proved again: see `PqSignaturePool::is_proven`.
         for group in all_groups {
             if store.pq_signature_pool().is_proven(&group) {
-                if ethlambda_telemetry::pq_events::is_enabled() {
-                    let key = ethlambda_telemetry::pq_events::duty::committee_key(
-                        slot,
-                        group.committee_index,
-                        position,
-                    );
-                    ethlambda_telemetry::pq_events::duty::details(
-                        &key,
-                        serde_json::json!({ "available_signers": group.signatures.len() }),
-                    );
-                    fates.entry(group.committee_index).or_default().suppressed = true;
-                }
+                note_group(
+                    &mut fates,
+                    group.committee_index,
+                    group.signatures.len(),
+                    None,
+                    |fate| fate.suppressed = true,
+                );
             } else {
                 groups.push(group);
             }
@@ -259,30 +255,23 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
         while let Some(group) = group_iter.next() {
             let committee = group.committee_index;
             let collected = group.signatures.len();
-            let duty_key =
-                ethlambda_telemetry::pq_events::duty::committee_key(slot, committee, position);
-            ethlambda_telemetry::pq_events::duty::details(
-                &duty_key,
-                serde_json::json!({ "available_signers": collected }),
-            );
             if Instant::now() >= deadline {
                 if budget == 0 {
                     warn!(%slot, position, "No time left to prove this seat's PQ aggregates");
                 } else {
                     warn!(%slot, position, "The PQ aggregate deadline passed with committees left to prove");
                 }
-                fates.entry(committee).or_default().missed = true;
+                let missed =
+                    |fate: &mut SeatResult| fate.missed_deadline_unix_ns = Some(deadline_ns);
+                note_group(&mut fates, committee, collected, None, missed);
                 for rem in group_iter {
-                    let rem_key = ethlambda_telemetry::pq_events::duty::committee_key(
-                        slot,
+                    note_group(
+                        &mut fates,
                         rem.committee_index,
-                        position,
+                        rem.signatures.len(),
+                        None,
+                        missed,
                     );
-                    ethlambda_telemetry::pq_events::duty::details(
-                        &rem_key,
-                        serde_json::json!({ "available_signers": rem.signatures.len() }),
-                    );
-                    fates.entry(rem.committee_index).or_default().missed = true;
                 }
                 break;
             }
@@ -317,21 +306,28 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                         took_ms,
                         "Proved a PQ aggregate"
                     );
+                    // The duty awaits this aggregate from before anyone can ask
+                    // for it, so no answer about it finds the duty unaware.
+                    let selected = aggregate.attesting_indices.len();
+                    if ethlambda_telemetry::pq_events::is_enabled() {
+                        ethlambda_telemetry::pq_events::duty::await_broadcast(
+                            &ethlambda_telemetry::pq_events::duty::committee_key(
+                                slot, committee, position,
+                            ),
+                            &aggregate.proof,
+                            collected,
+                            selected,
+                        );
+                    }
+                    note_group(&mut fates, committee, collected, Some(selected), |fate| {
+                        fate.proved += 1
+                    });
                     store.pq_aggregate_pool().insert((*aggregate).clone());
                     store.pq_signature_pool().insert_proven(aggregate.clone());
-                    ethlambda_telemetry::pq_events::duty::details(
-                        &duty_key,
-                        serde_json::json!({
-                            "selected_signers": aggregate.attesting_indices.len(),
-                        }),
-                    );
                     if let Some(plan) = plan
                         && let Some(op) = plan.ready("committee")
                     {
                         ethlambda_telemetry::pq_events::duty::remember_result(&aggregate.proof, op);
-                    }
-                    if ethlambda_telemetry::pq_events::is_enabled() {
-                        fates.entry(committee).or_default().proved.push(aggregate);
                     }
                 }
                 Ok((aggregate, proving, plan)) => {
@@ -341,7 +337,9 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                     if let Some(plan) = plan {
                         plan.discard("discarded_late", "deadline");
                     }
-                    fates.entry(committee).or_default().missed = true;
+                    let missed =
+                        |fate: &mut SeatResult| fate.missed_deadline_unix_ns = Some(deadline_ns);
+                    note_group(&mut fates, committee, collected, None, missed);
                     warn!(
                         %slot,
                         committee,
@@ -352,22 +350,21 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                         "A PQ aggregate was proved after its deadline"
                     );
                     for rem in group_iter {
-                        let rem_key = ethlambda_telemetry::pq_events::duty::committee_key(
-                            slot,
+                        note_group(
+                            &mut fates,
                             rem.committee_index,
-                            position,
+                            rem.signatures.len(),
+                            None,
+                            missed,
                         );
-                        ethlambda_telemetry::pq_events::duty::details(
-                            &rem_key,
-                            serde_json::json!({ "available_signers": rem.signatures.len() }),
-                        );
-                        fates.entry(rem.committee_index).or_default().missed = true;
                     }
                     break;
                 }
                 Err(err) => {
                     failed += 1;
-                    fates.entry(committee).or_default().failed = true;
+                    note_group(&mut fates, committee, collected, None, |fate| {
+                        fate.failed = true
+                    });
                     debug!(
                         %slot,
                         committee,
@@ -380,10 +377,10 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                 }
             }
         }
-        for (committee, fate) in fates {
-            fate.close(
+        for (committee, result) in fates {
+            ethlambda_telemetry::pq_events::duty::seal(
                 &ethlambda_telemetry::pq_events::duty::committee_key(slot, committee, position),
-                deadline_ns,
+                result,
             );
         }
         let unproved = aggregates - already_proven - proved - failed - late;
@@ -423,40 +420,23 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
     let _ = job.await;
 }
 
-/// What became of the vote groups one committee of a seat collected. A
-/// committee whose attesters disagreed has several, and its one duty must
-/// not be closed by the first group's fate while another is still to be
-/// broadcast.
-#[derive(Default)]
-struct CommitteeFate {
-    /// Proved on time: each awaits its broadcast.
-    proved: Vec<Arc<PooledPqAggregate>>,
-    /// Abandoned at the seat's deadline, unproved or proved too late.
-    missed: bool,
-    /// The prover failed.
-    failed: bool,
-    /// Already proved in full by an earlier seat.
-    suppressed: bool,
-}
-
-impl CommitteeFate {
-    /// Close the committee's duty on all of its groups: open until each
-    /// proved aggregate settles, else missed, failed or suppressed, in that
-    /// order.
-    fn close(self, key: &str, deadline_ns: u64) {
-        use ethlambda_telemetry::pq_events::duty;
-        if !self.proved.is_empty() {
-            for aggregate in &self.proved {
-                duty::await_broadcast(key, &aggregate.proof);
-            }
-        } else if self.missed {
-            duty::missed_deadline(key, deadline_ns);
-        } else if self.failed {
-            duty::complete(key, "failed", "backend_error");
-        } else if self.suppressed {
-            duty::complete(key, "suppressed", "already_covered");
-        }
+/// Count one vote group of `committee` toward its duty's seat result, when
+/// telemetry is on: `available` signers collected, `selected` of them proved
+/// on time, and `fate` the rest of what became of it.
+fn note_group(
+    fates: &mut HashMap<u64, SeatResult>,
+    committee: u64,
+    available: usize,
+    selected: Option<usize>,
+    fate: impl FnOnce(&mut SeatResult),
+) {
+    if !ethlambda_telemetry::pq_events::is_enabled() {
+        return;
     }
+    let result = fates.entry(committee).or_default();
+    result.groups += 1;
+    result.single = Some((available, selected));
+    fate(result);
 }
 
 /// The network aggregate of `group`'s committee and the proof of its

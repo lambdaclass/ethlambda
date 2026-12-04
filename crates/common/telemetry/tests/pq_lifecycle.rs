@@ -250,7 +250,8 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     .expect("publication reference");
     duty::published(
         10,
-        Some(42),
+        42,
+        duty::proof_key(proof_bytes),
         &pub_ref,
         &req_pt,
         &ret_pt,
@@ -372,8 +373,10 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     duty::missed_deadline(&c_key, 1_799_988_127_200_000_000);
 
     // A committee whose attesters split over two votes proves an aggregate
-    // for each: its one duty stays open until both settle, a publication
-    // closing it at once, and a failure outranking a suppression.
+    // for each. Its one duty stays open until the seat is sealed and every
+    // registered aggregate settled, each once; a publication closes it at
+    // once, and a failure outranks a missed deadline, which outranks a
+    // suppression.
     let split = |committee_index: u64, validator: u64| {
         let key = duty::committee_key(13, committee_index, 0);
         duty::schedule(
@@ -393,39 +396,90 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
         .expect("committee duty scheduled");
         key
     };
-    let (proof_a1, proof_a2) = (vec![0xa1u8; 300], vec![0xa2u8; 300]);
+    let key_of = |proof: &[u8]| duty::proof_key(proof).unwrap();
+    let publish = |validator: u64, proof: &[u8], result: duty::Published| {
+        let reference = gossip::published(
+            topic,
+            Some("0xdddddddddddddddddddddddddddddddddddddddd"),
+            &req_pt,
+            &ret_pt,
+            if result == duty::Published::Accepted {
+                "accepted"
+            } else {
+                "failed"
+            },
+            if result == duty::Published::Accepted {
+                "none"
+            } else {
+                "no_peers"
+            },
+            gossip::AggregateMetadata::unavailable(Some(1), Some(1)),
+            json!({}),
+        )
+        .expect("publication reference");
+        duty::published(
+            13,
+            validator,
+            Some(key_of(proof)),
+            &reference,
+            &req_pt,
+            &ret_pt,
+            result,
+        );
+    };
+    let two_groups = |proved| duty::SeatResult {
+        groups: 2,
+        proved,
+        ..Default::default()
+    };
+    // A: the first aggregate is withheld as covered while the seat still
+    // proves the second, which is then published.
+    let (a1, a2) = (vec![0xa1u8; 300], vec![0xa2u8; 300]);
     let a_key = split(0, 50);
-    duty::await_broadcast(&a_key, &proof_a1);
-    duty::await_broadcast(&a_key, &proof_a2);
-    duty::broadcast_suppressed(&proof_a1);
-    let split_pub = gossip::published(
-        topic,
-        Some("0xdddddddddddddddddddddddddddddddddddddddd"),
-        &req_pt,
-        &ret_pt,
-        "accepted",
-        "none",
-        gossip::AggregateMetadata::unavailable(Some(1), Some(1)),
-        json!({}),
-    )
-    .expect("publication reference");
-    duty::published(
-        13,
-        Some(50),
-        &split_pub,
-        &req_pt,
-        &ret_pt,
-        duty::Published::Accepted,
-    );
-    duty::broadcast_suppressed(&proof_a2);
-    let (proof_b1, proof_b2) = (vec![0xb1u8; 300], vec![0xb2u8; 300]);
+    duty::await_broadcast(&a_key, &a1, 10, 10);
+    duty::broadcast_suppressed(&a1);
+    duty::await_broadcast(&a_key, &a2, 3, 3);
+    duty::seal(&a_key, two_groups(2));
+    publish(50, &a2, duty::Published::Accepted);
+    duty::broadcast_suppressed(&a2);
+    // B: the first aggregate's publication fails before the second is
+    // registered, then its covered answer comes too late to count twice; the
+    // second is refused when handed back.
+    let (b1, b2) = (vec![0xb1u8; 300], vec![0xb2u8; 300]);
     let b_key = split(1, 51);
-    duty::await_broadcast(&b_key, &proof_b1);
-    duty::await_broadcast(&b_key, &proof_b2);
-    duty::broadcast_suppressed(&proof_b1);
-    // Asked again: nothing more is recorded.
-    duty::broadcast_suppressed(&proof_b1);
-    duty::broadcast_refused(duty::proof_key(&proof_b2).unwrap(), "invalid");
+    duty::await_broadcast(&b_key, &b1, 10, 10);
+    publish(51, &b1, duty::Published::Failed);
+    duty::await_broadcast(&b_key, &b2, 4, 4);
+    duty::broadcast_suppressed(&b1);
+    duty::seal(&b_key, two_groups(2));
+    duty::broadcast_refused(key_of(&b2), "invalid");
+    // C: one group, proved and withheld as covered: its counts are the
+    // duty's.
+    let c1 = vec![0xc1u8; 300];
+    let c_key = split(2, 52);
+    duty::await_broadcast(&c_key, &c1, 7, 5);
+    duty::seal(
+        &c_key,
+        duty::SeatResult {
+            groups: 1,
+            proved: 1,
+            single: Some((7, Some(5))),
+            ..Default::default()
+        },
+    );
+    duty::broadcast_suppressed(&c1);
+    // D: one group's proof failed in the seat, the other's was withheld.
+    let d1 = vec![0xd1u8; 300];
+    let d_key = split(3, 53);
+    duty::await_broadcast(&d_key, &d1, 6, 6);
+    duty::seal(
+        &d_key,
+        duty::SeatResult {
+            failed: true,
+            ..two_groups(1)
+        },
+    );
+    duty::broadcast_suppressed(&d1);
 
     // 6. Wait slightly past 1s so at least one 1s `pq.aggregate_traffic` window closes.
     tokio::time::sleep(Duration::from_millis(1_050)).await;
@@ -459,7 +513,7 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
     // Wire 0.5's duty fields: every schedule names its nominal publication
     // target, and a cutoff is on abandoned duties and no others.
     let scheduled: Vec<_> = named(&recs, "pq.duty_scheduled");
-    assert_eq!(scheduled.len(), 6);
+    assert_eq!(scheduled.len(), 8);
     for data in &scheduled {
         assert!(data["scheduled_publish_unix_ns"].is_string());
         for removed in ["broadcast_unix_ns", "proposal_unix_ns"] {
@@ -479,10 +533,32 @@ async fn full_pq_telemetry_lifecycle_delivers_all_active_event_families_and_heal
             "missed_deadline",
             "no_inputs",
             "published",
+            "failed",
+            "suppressed",
             "failed"
         ]
     );
-    assert_eq!(completed[5]["reason"], "invalid");
+    // A: the published group's counts.
+    assert_eq!(
+        (
+            &completed[4]["available_signers"],
+            &completed[4]["selected_signers"]
+        ),
+        (&json!(3), &json!(3))
+    );
+    // B: two groups, nothing published: no single group's counts.
+    assert_eq!(completed[5]["reason"], "other");
+    assert!(completed[5].get("available_signers").is_none());
+    // C: its one group's counts; D: the seat's failure outranks.
+    assert_eq!(completed[6]["reason"], "already_covered");
+    assert_eq!(
+        (
+            &completed[6]["available_signers"],
+            &completed[6]["selected_signers"]
+        ),
+        (&json!(7), &json!(5))
+    );
+    assert_eq!(completed[7]["reason"], "backend_error");
     for data in &completed {
         assert!(
             data.get("late").is_none(),

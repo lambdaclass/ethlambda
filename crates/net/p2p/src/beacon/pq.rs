@@ -610,12 +610,11 @@ pub(crate) fn publish_pq_gossip(
             slot,
             "No held fork digest covers this PQ message's slot; not publishing"
         );
-        if let PqGossipObject::Aggregate { aggregate, .. } = &object {
-            ethlambda_telemetry::pq_events::duty::publication_failed_locally(
-                slot,
-                Some(aggregate.message.aggregator_index),
-                "other",
-            );
+        if let PqGossipObject::Aggregate { aggregate, .. } = &object
+            && let Some(proof_key) =
+                ethlambda_telemetry::pq_events::duty::proof_key(&aggregate.message.proof)
+        {
+            ethlambda_telemetry::pq_events::duty::broadcast_refused(proof_key, "other");
         }
         return;
     };
@@ -685,6 +684,7 @@ pub(crate) fn publish_pq_gossip(
             // Moved, not copied: the message ID is computed from it only
             // when `publish` does not return one.
             uncompressed: bytes,
+            proof_key: ethlambda_telemetry::pq_events::duty::proof_key(&agg.message.proof),
         }))
     } else {
         None
