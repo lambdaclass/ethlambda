@@ -528,7 +528,13 @@ asks for again.
   once, a faster one by half; a proof of fewer than 64 signatures is not
   counted, unless the rate is what cut it that small and it ran faster than
   the rate, so that one proof that waited for the prover cannot shrink every
-  later one for good). With `X_COMMITTEE_COUNTS` at one committee per
+  later one for good). A proof of a few signatures takes longer than that
+  rate says, since a proof costs something whatever it holds, so the proofs
+  of fewer than 64 signatures also tell what a small proof takes (a faster
+  one believed at once, a slower one by half, at most 0.5 s), and no proof
+  is started with less usable time left than that: it would end late, seat
+  after seat. Each proof that figure stops lowers it by an eighth, so that
+  one slow proof cannot stop them for good. With `X_COMMITTEE_COUNTS` at one committee per
   slot, 2,048 validators on a 65,536-validator network, that is an aggregate
   of some 900 attesters in place of none. A later seat of the node proves a
   part of the same vote only if a larger one fits than the part it holds,

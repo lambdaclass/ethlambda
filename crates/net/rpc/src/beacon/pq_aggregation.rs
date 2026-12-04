@@ -26,6 +26,8 @@
 //! signatures as [`signatures_that_fit`] at the rate this host's earlier
 //! proofs ran at ([`proving_rate`]). An aggregate of some of a committee's
 //! attesters is a valid one, where a late proof of all of them is nothing.
+//! And no proof is started with less time left than the smallest ones take,
+//! since a proof costs something whatever it holds.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -64,6 +66,10 @@ use crate::metrics::{self, PqCommitteeProof};
 /// Process-wide, as the prover is. Proving time grows close to linearly with
 /// the signatures proved (about 2 ms each on 14 cores of an Apple M4 Max,
 /// from 128 signatures to 2,048), so one figure tells how many fit a window.
+///
+/// A proof of a few signatures does not follow that line: what it costs
+/// whatever its size outweighs its signatures. Those proofs tell a second
+/// figure instead, what a small proof takes, below which no proof is started.
 mod proving_rate {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -82,8 +88,18 @@ mod proving_rate {
     /// rate at which none fit would leave no proof to correct it.
     pub(super) const MAX_MICROS_PER_SIGNATURE: u64 = 100_000;
 
+    /// The longest a small proof is taken to cost, so that one that waited
+    /// seconds for the prover does not stop every proof a seat has not most
+    /// of its window for. More than a proof of 128 signatures took on the
+    /// host the rate was measured on (0.3 s).
+    pub(super) const MAX_SMALL_PROOF_MICROS: u64 = 500_000;
+
     /// Zero until a proof was timed.
     static MICROS_PER_SIGNATURE: AtomicU64 = AtomicU64::new(0);
+
+    /// What a proof below [`MIN_SAMPLE_SIGNATURES`] takes. Zero until one
+    /// was timed.
+    static SMALL_PROOF_MICROS: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn micros_per_signature() -> u64 {
         match MICROS_PER_SIGNATURE.load(Ordering::Relaxed) {
@@ -92,13 +108,62 @@ mod proving_rate {
         }
     }
 
-    /// Take a proof of `signatures` that took `proving` into the rate.
-    /// `cut_to_fit` says the rate left some of what was collected out of it.
+    /// Take a proof of `signatures` that took `proving` into the rate, and
+    /// a small one into what a small proof takes. `cut_to_fit` says the rate
+    /// left some of what was collected out of it.
     pub(super) fn observe(signatures: usize, proving: Duration, cut_to_fit: bool) {
         let current = MICROS_PER_SIGNATURE.load(Ordering::Relaxed);
         if let Some(rate) = updated(current, signatures, proving, cut_to_fit) {
             MICROS_PER_SIGNATURE.store(rate, Ordering::Relaxed);
         }
+        if (1..MIN_SAMPLE_SIGNATURES).contains(&signatures) {
+            let current = SMALL_PROOF_MICROS.load(Ordering::Relaxed);
+            let small_proof = small_proof_updated(current, proving);
+            SMALL_PROOF_MICROS.store(small_proof, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether `usable` is time enough for a proof, however few signatures
+    /// it holds: at least what a small proof takes.
+    ///
+    /// A refusal lowers that figure a little (see [`after_refusal`]), so
+    /// the answer is not the same forever.
+    pub(super) fn holds_a_proof(usable: Duration) -> bool {
+        let current = SMALL_PROOF_MICROS.load(Ordering::Relaxed);
+        if usable.as_micros() >= u128::from(current) {
+            return true;
+        }
+        SMALL_PROOF_MICROS.store(after_refusal(current), Ordering::Relaxed);
+        false
+    }
+
+    /// What a small proof takes after one that took `proving`, from
+    /// `current` (zero for none yet).
+    ///
+    /// The other way round from the rate. A faster proof is believed at
+    /// once: no proof is faster than what every proof costs, and one that
+    /// waited for the prover reads as slow. A slower one is believed by
+    /// half, so a host that is slow is learned in a few proofs.
+    pub(super) fn small_proof_updated(current: u64, proving: Duration) -> u64 {
+        let micros = u64::try_from(proving.as_micros()).unwrap_or(u64::MAX);
+        let observed = micros.clamp(1, MAX_SMALL_PROOF_MICROS);
+        match current {
+            0 => observed,
+            current if observed <= current => observed,
+            current => current.midpoint(observed),
+        }
+    }
+
+    /// What a small proof is taken to cost after that figure, `current`,
+    /// stopped a proof from being started: an eighth less, down to none.
+    ///
+    /// The figure is only corrected by proofs, and it stops the very proofs
+    /// that would correct it. Unless it gave way, one small proof that
+    /// waited for the prover would stop every later one a seat has little
+    /// time for. On a host where the figure is right, this lets one such
+    /// proof in every few be started, and end late.
+    pub(super) fn after_refusal(current: u64) -> u64 {
+        current.saturating_sub((current / 8).max(1))
     }
 
     /// The rate after a proof of `signatures` that took `proving`, from
@@ -145,12 +210,16 @@ mod proving_rate {
 /// before the proof starts.
 const PROVING_WINDOW_SHARE: (u32, u32) = (3, 4);
 
+/// The part of `remaining` a proof is sized for, see [`PROVING_WINDOW_SHARE`].
+fn usable(remaining: Duration) -> Duration {
+    let (share, of) = PROVING_WINDOW_SHARE;
+    remaining * share / of
+}
+
 /// How many signatures a proof can hold and still be ready in `remaining`, at
 /// `micros_per_signature`.
 fn signatures_that_fit(remaining: Duration, micros_per_signature: u64) -> usize {
-    let (share, of) = PROVING_WINDOW_SHARE;
-    let usable = remaining * share / of;
-    let fit = usable.as_micros() / u128::from(micros_per_signature.max(1));
+    let fit = usable(remaining).as_micros() / u128::from(micros_per_signature.max(1));
     usize::try_from(fit).unwrap_or(usize::MAX)
 }
 
@@ -165,7 +234,7 @@ enum Portion {
     /// The pools keep the aggregate with the most attesters, so another part
     /// no larger is of no use to anyone.
     NoMoreThanHeld,
-    /// None: no time is left.
+    /// None: no time is left, or less than a proof takes.
     NoTime,
 }
 
@@ -395,7 +464,12 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
             // as many signatures as the time left holds are proved then.
             let remaining = deadline.saturating_duration_since(Instant::now());
             let rate = proving_rate::micros_per_signature();
-            let fits = signatures_that_fit(remaining, rate);
+            let at_rate = signatures_that_fit(remaining, rate);
+            // The rate is of proofs large enough to follow it. A proof of a
+            // few signatures takes longer than the rate says, and one started
+            // with less time left than that would only end late.
+            let too_short = at_rate > 0 && !proving_rate::holds_a_proof(usable(remaining));
+            let fits = if too_short { 0 } else { at_rate };
             // What an earlier seat of this node proved of this vote, which
             // matters only when not everything fits.
             let held = if fits < collected {
@@ -440,6 +514,15 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
                 Portion::NoTime => {
                     if budget == 0 {
                         warn!(%slot, position, "No time left to prove this seat's PQ aggregates");
+                    } else if too_short {
+                        // Not a warning: with several votes to prove, the
+                        // last of a seat are often left with a moment.
+                        debug!(
+                            %slot,
+                            position,
+                            remaining_ms = remaining.as_millis() as u64,
+                            "Less time is left than a PQ aggregate takes to prove, with committees left to prove"
+                        );
                     } else {
                         warn!(%slot, position, "The PQ aggregate deadline is here with committees left to prove");
                     }
@@ -837,6 +920,57 @@ mod tests {
         // 2 ms a signature), and leaves a first proof a part worth making.
         let first = signatures_that_fit(window, DEFAULT_MICROS_PER_SIGNATURE);
         assert_eq!(first, 600);
+    }
+
+    /// A proof of a few signatures takes what any proof takes, whatever the
+    /// rate says they cost: the first of them is believed, a faster one at
+    /// once and a slower one by half, and no proof is started in less.
+    #[test]
+    fn what_a_small_proof_takes_follows_the_small_proofs_made() {
+        use proving_rate::{MAX_SMALL_PROOF_MICROS, after_refusal, small_proof_updated};
+        let ms = Duration::from_millis;
+
+        assert_eq!(small_proof_updated(0, ms(150)), 150_000);
+        // No proof is faster than what every proof costs.
+        assert_eq!(small_proof_updated(150_000, ms(70)), 70_000);
+        // A slower one may have waited for the prover.
+        assert_eq!(small_proof_updated(70_000, ms(150)), 110_000);
+        // An instant proof (the reference backend's) still leaves a figure.
+        assert_eq!(small_proof_updated(0, Duration::ZERO), 1);
+        // However long one waited, a seat's whole window still holds a proof.
+        let stuck = small_proof_updated(0, Duration::from_secs(3_600));
+        assert_eq!(stuck, MAX_SMALL_PROOF_MICROS);
+        let window = Duration::from_millis(2_400);
+        assert!(usable(window).as_micros() >= u128::from(stuck));
+
+        // A vote a seat is left 150 ms for, of which it sizes a proof for
+        // 112: 30 signatures fit at 2 ms each, and the proof takes 150 ms,
+        // which is late. Seat after seat the rate says the same. What that
+        // proof took says no to the next.
+        let left = usable(ms(150));
+        assert_eq!(signatures_that_fit(ms(150), 2_000), 56);
+        let mut small_proof = 0;
+        let mut late = 0;
+        while left.as_micros() >= u128::from(small_proof) {
+            small_proof = small_proof_updated(small_proof, ms(150));
+            late += 1;
+        }
+        assert_eq!(late, 1, "{small_proof}");
+
+        // A figure that stops a proof gives way, so one a slow proof left
+        // too high does not stop them for good: here within a dozen seats,
+        // from as high as it gets, and the proof then made corrects it.
+        let mut refusals = 0;
+        let mut small_proof = MAX_SMALL_PROOF_MICROS;
+        while left.as_micros() < u128::from(small_proof) {
+            small_proof = after_refusal(small_proof);
+            refusals += 1;
+        }
+        assert_eq!(refusals, 12);
+        assert_eq!(small_proof_updated(small_proof, ms(70)), 70_000);
+        // And it always gets there.
+        assert_eq!(after_refusal(1), 0);
+        assert_eq!(after_refusal(0), 0);
     }
 
     /// One proof that waited for the prover reads as a host too slow for a
