@@ -553,6 +553,13 @@ mod tests {
     use super::*;
     use crate::test_utils::beacon_store_at;
 
+    /// Held by every test that drives [`prove_seat`], so one proving pass
+    /// runs at a time. The metrics are the process's, and the proof size and
+    /// signature histograms carry no `position` label to tell two passes
+    /// apart: a test reading them while another's pass ran would count that
+    /// one's proofs as its own.
+    static PROVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A seat's proving pass leaves its work on `/metrics`: the proof's
     /// proving time, readiness, signatures and size under the seat's
     /// position, and each committee it was due to prove under its outcome.
@@ -560,6 +567,7 @@ mod tests {
     /// already proven and times nothing.
     #[tokio::test]
     async fn a_seats_proving_pass_is_timed_and_counted() {
+        let _proving = PROVING.lock().await;
         let mut state = with_validators_at(ForkName::Pq, 256);
         // The builder leaves the aggregation committees empty; the fork
         // upgrade fills them like this.
@@ -621,8 +629,15 @@ mod tests {
                 format!(r#"lean_beacon_pq_committee_proof_seconds_count{{position="{position}"}}"#);
             series_value(&series).unwrap_or(0.0)
         };
-        let signatures_before =
-            series_value("lean_beacon_pq_committee_proof_signatures_sum").unwrap_or(0.0);
+        // Not labelled by position: read as what this pass adds.
+        let unlabelled = || {
+            [
+                "lean_beacon_pq_committee_proof_signatures_sum",
+                "lean_beacon_pq_committee_proof_size_bytes_count",
+            ]
+            .map(|series| series_value(series).unwrap_or(0.0))
+        };
+        let [signatures_before, sized_before] = unlabelled();
 
         prove_seat(&store, &config, slot, 0).await;
         assert_eq!(store.pq_aggregate_pool().candidates(slot).len(), 1);
@@ -636,18 +651,15 @@ mod tests {
         )
         .unwrap();
         assert!((5.0..7.2).contains(&ready), "ready {ready} s into the slot");
-        let signatures =
-            series_value("lean_beacon_pq_committee_proof_signatures_sum").unwrap_or(0.0);
+        let [signatures, sized] = unlabelled();
         assert_eq!(signatures - signatures_before, members.len() as f64);
-        assert_eq!(
-            series_value("lean_beacon_pq_committee_proof_size_bytes_count"),
-            Some(1.0)
-        );
+        assert_eq!(sized - sized_before, 1.0);
 
         prove_seat(&store, &config, slot, 1).await;
         assert_eq!(count("already_proven", 1), 1.0);
         assert_eq!(count("proved", 1), 0.0);
         assert_eq!(timed(1), 0.0);
+        assert_eq!(unlabelled(), [signatures, sized]);
     }
 
     /// A seat reached after its broadcast deadline (for example after an
@@ -659,6 +671,7 @@ mod tests {
     async fn a_seat_reached_after_its_deadline_counts_its_unproved_committees() {
         use ethlambda_types::beacon::preset;
 
+        let _proving = PROVING.lock().await;
         let validators = 2 * preset::slots_per_epoch() * preset::target_committee_size();
         let mut state = with_validators_at(ForkName::Pq, validators as usize);
         let window = initialize_aggregation_committee_window(&state).unwrap();
@@ -751,6 +764,7 @@ mod tests {
     async fn a_split_committee_counts_per_vote_and_a_quiet_one_as_no_inputs() {
         use ethlambda_types::beacon::preset;
 
+        let _proving = PROVING.lock().await;
         let validators = 2 * preset::slots_per_epoch() * preset::target_committee_size();
         let mut state = with_validators_at(ForkName::Pq, validators as usize);
         let window = initialize_aggregation_committee_window(&state).unwrap();
