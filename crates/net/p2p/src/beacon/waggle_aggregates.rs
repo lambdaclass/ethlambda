@@ -396,7 +396,7 @@ const PUSH_PEERS: usize = 2;
 
 /// How long after the first chunk of an aggregate arrived we push its chunks on. Later ones are
 /// only announced, and peers request them. An aggregate we publish is pushed whenever.
-const PUSH_PHASE: Duration = Duration::from_millis(250);
+const PUSH_PHASE: Duration = Duration::ZERO;
 
 /// How many times its share of our pushes of an aggregate a peer may get at most, where its share
 /// is what it would get if the pushes were spread evenly over our peers, see
@@ -409,7 +409,7 @@ const MAX_PUSH_SHARE: usize = 2;
 /// How long to wait after we start tracking an aggregate before requesting the chunks we lack.
 /// Chunks are still being pushed to us in the meantime, and requesting them would waste the
 /// bandwidth of our peers.
-const REQUEST_DELAY: Duration = Duration::from_millis(100);
+const REQUEST_DELAY: Duration = Duration::ZERO;
 
 /// The settings above that decide between pushing and pulling, as telemetry's context states
 /// them: a build that pushes for a while and one that only announces differ in nothing else.
