@@ -77,6 +77,11 @@ mod proving_rate {
     /// what a proof costs whatever its size outweighs the signatures'.
     pub(super) const MIN_SAMPLE_SIGNATURES: usize = 64;
 
+    /// The slowest rate kept. A seat's window still holds a few signatures
+    /// at it, so a proof is still made, and can show the host is faster. A
+    /// rate at which none fit would leave no proof to correct it.
+    pub(super) const MAX_MICROS_PER_SIGNATURE: u64 = 100_000;
+
     /// Zero until a proof was timed.
     static MICROS_PER_SIGNATURE: AtomicU64 = AtomicU64::new(0);
 
@@ -88,24 +93,43 @@ mod proving_rate {
     }
 
     /// Take a proof of `signatures` that took `proving` into the rate.
-    pub(super) fn observe(signatures: usize, proving: Duration) {
+    /// `cut_to_fit` says the rate left some of what was collected out of it.
+    pub(super) fn observe(signatures: usize, proving: Duration, cut_to_fit: bool) {
         let current = MICROS_PER_SIGNATURE.load(Ordering::Relaxed);
-        if let Some(rate) = updated(current, signatures, proving) {
+        if let Some(rate) = updated(current, signatures, proving, cut_to_fit) {
             MICROS_PER_SIGNATURE.store(rate, Ordering::Relaxed);
         }
     }
 
     /// The rate after a proof of `signatures` that took `proving`, from
-    /// `current` (zero for none yet), or `None` if the proof is too small to
-    /// tell. A slower proof is believed at once and a faster one by half: a
-    /// proof that waited for the prover, which makes one at a time, reads as
-    /// a slow one, and the cost of thinking the host fast is a late proof.
-    pub(super) fn updated(current: u64, signatures: usize, proving: Duration) -> Option<u64> {
-        if signatures < MIN_SAMPLE_SIGNATURES {
+    /// `current` (zero for none yet), or `None` if the proof does not tell.
+    ///
+    /// A slower proof is believed at once and a faster one by half: a proof
+    /// that waited for the prover, which makes one at a time, reads as a
+    /// slow one, and the cost of thinking the host fast is a late proof.
+    ///
+    /// A proof below [`MIN_SAMPLE_SIGNATURES`] tells nothing, with one
+    /// exception. A rate slow enough cuts every proof below that size, and
+    /// would then never be corrected: one proof that waited seconds for the
+    /// prover would shrink the node's aggregates until it restarts. So a
+    /// small proof the rate cut (`cut_to_fit`) counts when it ran faster
+    /// than the rate, by half like any faster proof. Its figure includes
+    /// what a proof costs whatever its size, so it errs on the slow side.
+    pub(super) fn updated(
+        current: u64,
+        signatures: usize,
+        proving: Duration,
+        cut_to_fit: bool,
+    ) -> Option<u64> {
+        if signatures == 0 {
             return None;
         }
         let micros = u64::try_from(proving.as_micros()).unwrap_or(u64::MAX);
-        let observed = (micros / signatures as u64).max(1);
+        let observed = (micros / signatures as u64).clamp(1, MAX_MICROS_PER_SIGNATURE);
+        if signatures < MIN_SAMPLE_SIGNATURES {
+            let corrects = cut_to_fit && current != 0 && observed < current;
+            return corrects.then(|| current.midpoint(observed));
+        }
         Some(match current {
             0 => observed,
             current if observed >= current => observed,
@@ -442,7 +466,8 @@ async fn prove_seat(store: &Store, config: &Config, slot: Slot, position: u64) {
             // Every proof made, late ones too: a late one is what the seat's
             // window could not hold.
             if let Ok((aggregate, proving, _)) = &result {
-                proving_rate::observe(aggregate.attesting_indices.len(), *proving);
+                let cut_to_fit = limit < collected;
+                proving_rate::observe(aggregate.attesting_indices.len(), *proving, cut_to_fit);
                 let proof = PqCommitteeProof {
                     proving: *proving,
                     ready_offset: Duration::from_millis(now_ms().saturating_sub(slot_start)),
@@ -781,26 +806,79 @@ mod tests {
     /// at once, a faster one by half, and one too small to tell not at all.
     #[test]
     fn the_proving_rate_follows_the_proofs_made() {
-        use proving_rate::{DEFAULT_MICROS_PER_SIGNATURE, MIN_SAMPLE_SIGNATURES, updated};
+        use proving_rate::{
+            DEFAULT_MICROS_PER_SIGNATURE, MAX_MICROS_PER_SIGNATURE, MIN_SAMPLE_SIGNATURES, updated,
+        };
+        let second = Duration::from_secs(1);
 
         // The first timed proof replaces the assumption, either way.
-        assert_eq!(updated(0, 1_000, Duration::from_secs(2)), Some(2_000));
-        assert_eq!(updated(0, 1_000, Duration::from_secs(5)), Some(5_000));
+        assert_eq!(updated(0, 1_000, 2 * second, false), Some(2_000));
+        assert_eq!(updated(0, 1_000, 5 * second, false), Some(5_000));
         // Slower than thought: believed at once.
-        assert_eq!(updated(2_000, 1_000, Duration::from_secs(3)), Some(3_000));
+        assert_eq!(updated(2_000, 1_000, 3 * second, false), Some(3_000));
         // Faster than thought: half way.
-        assert_eq!(updated(3_000, 1_000, Duration::from_secs(2)), Some(2_500));
+        assert_eq!(updated(3_000, 1_000, 2 * second, false), Some(2_500));
         // A handful of signatures cost what any proof costs.
         let few = MIN_SAMPLE_SIGNATURES - 1;
-        assert_eq!(updated(2_000, few, Duration::from_millis(60)), None);
-        assert!(updated(2_000, MIN_SAMPLE_SIGNATURES, Duration::from_millis(60)).is_some());
+        let sixty_ms = Duration::from_millis(60);
+        assert_eq!(updated(2_000, few, sixty_ms, false), None);
+        assert!(updated(2_000, MIN_SAMPLE_SIGNATURES, sixty_ms, false).is_some());
+        assert_eq!(updated(2_000, 0, sixty_ms, true), None);
         // An instant proof (the reference backend's) still leaves a rate.
-        assert_eq!(updated(0, 1_000, Duration::ZERO), Some(1));
+        assert_eq!(updated(0, 1_000, Duration::ZERO, false), Some(1));
+        // However long a proof took, the rate leaves a window a proof to
+        // make.
+        let stuck = updated(0, MIN_SAMPLE_SIGNATURES, 3_600 * second, false);
+        assert_eq!(stuck, Some(MAX_MICROS_PER_SIGNATURE));
+        let window = Duration::from_millis(2_400);
+        assert!(signatures_that_fit(window, MAX_MICROS_PER_SIGNATURE) > 0);
 
         // The assumption is on the slow side of what was measured (about
         // 2 ms a signature), and leaves a first proof a part worth making.
-        let first = signatures_that_fit(Duration::from_millis(2_400), DEFAULT_MICROS_PER_SIGNATURE);
+        let first = signatures_that_fit(window, DEFAULT_MICROS_PER_SIGNATURE);
         assert_eq!(first, 600);
+    }
+
+    /// One proof that waited for the prover reads as a host too slow for a
+    /// proof of [`proving_rate::MIN_SAMPLE_SIGNATURES`], after which no proof
+    /// would be large enough to count. The small proofs that rate allows
+    /// bring it back.
+    #[test]
+    fn a_rate_too_slow_for_a_sample_recovers() {
+        use proving_rate::{MIN_SAMPLE_SIGNATURES, updated};
+        let window = Duration::from_millis(2_400);
+        // What the host really proves at.
+        let real = Duration::from_millis(2);
+
+        // 64 signatures that took 3.2 s: 50 ms each, and 36 fit a window.
+        let waited = Duration::from_millis(3_200);
+        let slow = updated(2_000, MIN_SAMPLE_SIGNATURES, waited, false).unwrap();
+        assert_eq!(slow, 50_000);
+        let fits = signatures_that_fit(window, slow);
+        assert_eq!(fits, 36);
+        assert!(fits < MIN_SAMPLE_SIGNATURES);
+
+        // A small proof the rate did not cut tells nothing, and neither does
+        // one that ran no faster than the rate.
+        assert_eq!(updated(slow, fits, real * 36, false), None);
+        assert_eq!(updated(slow, fits, 2 * waited, true), None);
+        // Nor does one before any proof was timed.
+        assert_eq!(updated(0, fits, real * 36, true), None);
+
+        // The part the rate allowed ran at the real rate: believed by half,
+        // which already makes the next part large enough to count.
+        let mut rate = updated(slow, fits, real * 36, true).unwrap();
+        assert_eq!(rate, 26_000);
+        assert!(signatures_that_fit(window, rate) >= MIN_SAMPLE_SIGNATURES);
+
+        // A few more windows, each proving the part that fits, and the rate
+        // is the host's again.
+        for _ in 0..10 {
+            let part = signatures_that_fit(window, rate);
+            rate = updated(rate, part, real * part as u32, true).unwrap();
+        }
+        assert!(rate <= 2_050, "{rate}");
+        assert!(signatures_that_fit(window, rate) >= 850);
     }
 
     /// A committee proved in part is the first of its attesters in committee

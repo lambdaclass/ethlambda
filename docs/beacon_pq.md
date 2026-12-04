@@ -525,7 +525,10 @@ asks for again.
   the first of its attesters in committee order, as many as fit three
   quarters of the time left at the rate this host's earlier committee proofs
   ran at (3 ms a signature until one was timed; a slower proof is believed at
-  once, a faster one by half). With `X_COMMITTEE_COUNTS` at one committee per
+  once, a faster one by half; a proof of fewer than 64 signatures is not
+  counted, unless the rate is what cut it that small and it ran faster than
+  the rate, so that one proof that waited for the prover cannot shrink every
+  later one for good). With `X_COMMITTEE_COUNTS` at one committee per
   slot, 2,048 validators on a 65,536-validator network, that is an aggregate
   of some 900 attesters in place of none. A later seat of the node proves a
   part of the same vote only if a larger one fits than the part it holds,

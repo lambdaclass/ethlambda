@@ -122,7 +122,8 @@ fn pq_proof_size_buckets() -> Vec<f64> {
 /// Count `count` committee aggregates the aggregator seat at `position` was
 /// due to prove, by what became of them: `proved` before the seat's broadcast
 /// time, `late` (proved after it, and not used), `failed`, `already_proven`
-/// (an earlier seat of this node proved every signature collected) or
+/// (an earlier seat of this node proved every signature collected, or as
+/// many as this seat's time holds) or
 /// `unproved` (the seat's time ran out first).
 ///
 /// An aggregate is one committee's signatures on one vote, which is what a

@@ -957,7 +957,8 @@ its committees. `proved` plus `late` is the sample count of
 `committee_proof_seconds`. `late` is a proof finished after its seat's
 broadcast time, which is discarded; `unproved` is an aggregate the seat ran out
 of time before starting; `already_proven` is one an earlier seat of this node
-proved in full, which is the staggered design working and not a miss;
+proved in full, or as much of as this seat's time holds, which is the
+staggered design working and not a miss;
 `no_inputs` is a committee that had collected no signature at the seat's
 cutoff, counted once, so there was nothing to prove. `late` or `unproved`
 climbing means the host's prover does not keep up with its committees:
