@@ -840,16 +840,15 @@ impl TransportClient {
                     _ => return Err(ExportError::Failed),
                 }
                 let initial_headers = response.headers().clone();
-                let collected = response
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|_| ExportError::Unavailable)?;
+                // Read under the bound, so an oversized answer is refused as
+                // it arrives rather than after it is held whole.
+                let collected =
+                    http_body_util::Limited::new(response.into_body(), MAX_RESPONSE_BYTES + 5)
+                        .collect()
+                        .await
+                        .map_err(|_| ExportError::Failed)?;
                 let trailers = collected.trailers().cloned();
                 let bytes = collected.to_bytes();
-                if bytes.len() > MAX_RESPONSE_BYTES + 5 {
-                    return Err(ExportError::Failed);
-                }
                 decode_grpc_response(&initial_headers, trailers.as_ref(), &bytes)
             }
             Self::Http {
@@ -968,17 +967,72 @@ pub(crate) fn now_unix_ns() -> u64 {
         .unwrap_or_default()
 }
 
+/// Retries of a call that failed retryably (`ExportError::Unavailable`: no
+/// connection, a timeout, gRPC `CANCELLED`/`DEADLINE_EXCEEDED`/
+/// `RESOURCE_EXHAUSTED`/`UNAVAILABLE`, HTTP 429/502/503/504), each after
+/// [`RETRY_BACKOFF`] doubled per retry. A valid partial response is never
+/// retried.
+const RETRIES: u32 = 2;
+const RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+/// One request's fate.
+enum Sent {
+    Done(Result<Outcome, ExportError>),
+    /// The shutdown drain's deadline passed first.
+    Deadline,
+}
+
+/// Export `records`, retrying a retryable failure within [`RETRIES`] and,
+/// while shutting down, within the drain's `deadline`. Every failed call but
+/// the last is counted here; the caller counts the last.
+async fn send(
+    exporter: &mut Exporter,
+    records: &[LogRecord],
+    health: &Health,
+    deadline: Option<tokio::time::Instant>,
+) -> Sent {
+    let mut attempt = 0;
+    loop {
+        let result = match deadline {
+            Some(deadline) => {
+                match tokio::time::timeout_at(deadline, exporter.export(records)).await {
+                    Ok(result) => result,
+                    Err(_) => return Sent::Deadline,
+                }
+            }
+            None => exporter.export(records).await,
+        };
+        match result {
+            Err(ExportError::Unavailable) if attempt < RETRIES => {
+                health.export_error();
+                let pause = RETRY_BACKOFF * 2u32.pow(attempt);
+                if deadline.is_some_and(|deadline| tokio::time::Instant::now() + pause >= deadline)
+                {
+                    return Sent::Deadline;
+                }
+                tokio::time::sleep(pause).await;
+                attempt += 1;
+            }
+            result => return Sent::Done(result),
+        }
+    }
+}
+
+/// Export the contexts still due and `batch`'s records, grouped by event.
+/// Returns `false` when the shutdown drain's `deadline` passed, every record
+/// not yet exported then counted as a shutdown drop.
 async fn flush(
     exporter: &mut Exporter,
     contexts: &mut [ContextExport],
     batch: &mut Vec<QueuedEntry>,
     health: &Health,
-) {
+    deadline: Option<tokio::time::Instant>,
+) -> bool {
     let initial = contexts
         .iter()
         .any(|context| matches!(context.attempt, ContextAttempt::Initial));
     if batch.is_empty() && !initial {
-        return;
+        return true;
     }
 
     let mut groups: [Vec<LogRecord>; EVENT_NAMES.len()] = std::array::from_fn(|_| Vec::new());
@@ -994,6 +1048,7 @@ async fn flush(
     // request on a partial response, so it is neither re-sent nor allowed to
     // hold its family's records back.
     let mut transport_down = false;
+    let mut out_of_time = false;
     let mut available = [true; EVENT_NAMES.len()];
     for context in contexts.iter_mut() {
         let has_data = groups
@@ -1008,10 +1063,15 @@ async fn flush(
         if !due {
             continue;
         }
-        let family_available = if transport_down {
+        let family_available = if transport_down || out_of_time {
             false
         } else {
-            match exporter.export(std::slice::from_ref(&context.log)).await {
+            let sent = send(exporter, std::slice::from_ref(&context.log), health, deadline).await;
+            let Sent::Done(result) = sent else {
+                out_of_time = true;
+                continue;
+            };
+            match result {
                 Ok(outcome @ (Outcome::Full | Outcome::Warning)) => {
                     if matches!(outcome, Outcome::Warning) {
                         health.export_warning();
@@ -1057,11 +1117,20 @@ async fn flush(
         .filter(|(_, group)| !group.is_empty())
     {
         let count = group.len() as u64;
+        if out_of_time {
+            health.dropped(index, DropReason::Shutdown, count);
+            continue;
+        }
         if transport_down || !available[index] {
             health.dropped(index, DropReason::ExportFailed, count);
             continue;
         }
-        match exporter.export(group).await {
+        let Sent::Done(result) = send(exporter, group, health, deadline).await else {
+            out_of_time = true;
+            health.dropped(index, DropReason::Shutdown, count);
+            continue;
+        };
+        match result {
             Ok(Outcome::Full) => health.unconfirmed(index, count),
             Ok(Outcome::Warning) => {
                 health.export_warning();
@@ -1087,6 +1156,7 @@ async fn flush(
             }
         }
     }
+    !out_of_time
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1099,6 +1169,7 @@ pub(crate) async fn run(
     stop: Arc<Notify>,
     finished: Arc<Notify>,
     done: Arc<AtomicBool>,
+    drain_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
 ) {
     let mut batch = Vec::with_capacity(config.batch_size);
     let mut contexts: Vec<ContextExport> = contexts
@@ -1118,27 +1189,43 @@ pub(crate) async fn run(
                 Some(entry) => {
                     batch.push(entry);
                     if batch.len() >= config.batch_size {
-                        flush(&mut exporter, &mut contexts, &mut batch, &health).await;
+                        flush(&mut exporter, &mut contexts, &mut batch, &health, None).await;
                     }
                 }
                 None => break,
             },
             _ = interval.tick() => {
-                flush(&mut exporter, &mut contexts, &mut batch, &health).await;
+                flush(&mut exporter, &mut contexts, &mut batch, &health, None).await;
             }
         }
     }
 
+    // The drain: everything the producers queued before stopping, within the
+    // deadline `Recorder::shutdown` set. What the deadline cuts off is
+    // counted as a shutdown drop, never left uncounted.
+    let deadline = drain_deadline
+        .lock()
+        .map_or(None, |deadline| *deadline);
+    let mut in_time = true;
     while let Some(entry) = receiver.recv().await {
+        if !in_time {
+            health.dropped(entry.family_index, DropReason::Shutdown, 1);
+            continue;
+        }
         batch.push(entry);
         if batch.len() >= config.batch_size {
-            flush(&mut exporter, &mut contexts, &mut batch, &health).await;
+            in_time = flush(&mut exporter, &mut contexts, &mut batch, &health, deadline).await;
         }
     }
-
-    // Attempt final flush (including the contexts if shutdown happened
-    // before the first tick).
-    flush(&mut exporter, &mut contexts, &mut batch, &health).await;
+    // The final flush, the contexts included if shutdown came before the
+    // first tick.
+    if in_time {
+        flush(&mut exporter, &mut contexts, &mut batch, &health, deadline).await;
+    } else {
+        for entry in batch.drain(..) {
+            health.dropped(entry.family_index, DropReason::Shutdown, 1);
+        }
+    }
     for context in &contexts {
         if !context.acknowledged && !context.rejected {
             health.dropped(context.index, DropReason::Shutdown, 1);
