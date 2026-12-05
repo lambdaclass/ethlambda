@@ -1008,7 +1008,9 @@ Finality prunes both records, so at and below it the flag is read differently:
   child on its FULL branch reads). A restart seeds that verdict with the
   unfinalized window's, and a `VALID` answer for a head that builds on it
   validates it, since the walk a `VALID` answer starts stops at the finalized
-  block;
+  block. That covers a head with no FULL payload from the finalized block up,
+  whose head hash is this payload itself: no block the walk reaches carries
+  it, so it is validated by its hash;
 - a **block the finalized one descends from**, gloas or not, answers with the
   finalized block's flag. Its own verdict is gone, and nothing below finality
   is validated apart from the finalized block. Before gloas this differs from
