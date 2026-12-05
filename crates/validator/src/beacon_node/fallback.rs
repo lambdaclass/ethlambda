@@ -50,9 +50,10 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
         Self { nodes }
     }
 
-    /// The nodes, in order, for a test outside this module that drives a
+    /// The nodes, in `--beacon-nodes` order: for a caller that must hear
+    /// every node rather than the first that answers (the gas limit schedule,
+    /// see [`crate::gas_limit_schedule`]), and for a test that drives a
     /// service through the fallback and then inspects each mock.
-    #[cfg(test)]
     pub(crate) fn nodes(&self) -> &[B] {
         &self.nodes
     }
@@ -635,14 +636,15 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
         .await
     }
 
-    /// A 404 is a node that proved nothing for this committee: no votes for it
-    /// reached the node, or its proof missed the deadline. Another node may
-    /// still hold votes, so the walk goes on past it, but when every node
-    /// answered 404 that is the committee's answer, which comes back as the
-    /// last node's [`Error::BeaconNodeStatus`] for the caller to report with
-    /// the node's reason, rather than as every node failing. Any other failure
-    /// among them still warns here, since the node that failed may have held
-    /// the votes.
+    /// A 404 is a node with nothing to publish for this committee: it holds
+    /// no votes for it, or (the aggregators' later seats, every slot with two
+    /// of them) an aggregate already broadcast covers every attester this one
+    /// would. Another node may still hold votes, so the walk goes on past it,
+    /// but when every node answered 404 that is the committee's answer, which
+    /// comes back as the last node's [`Error::BeaconNodeStatus`] without the
+    /// missed-duty warning: the specification has the aggregator publish
+    /// nothing then. Any other failure among them still warns, since the node
+    /// that failed may have held the votes.
     async fn pq_aggregate(
         &self,
         slot: Slot,
@@ -971,9 +973,10 @@ mod tests {
         assert_eq!(genesis.genesis_time, 1_606_824_023);
     }
 
-    /// Every node having no PQ aggregate is the committee's answer, so it comes
-    /// back as the 404 itself; a node that failed outright among them may have
-    /// held the votes, which is a failure.
+    /// Every node having no PQ aggregate is the committee's answer (a later
+    /// aggregator seat whose committee is already covered), so it comes back
+    /// as the 404 itself; a node that failed outright among them may have held
+    /// the votes, which is a failure.
     #[tokio::test]
     async fn a_pq_aggregate_no_node_holds_is_the_404_not_a_failure() {
         let fallback = FallbackBeaconNode::new(vec![MockBeaconNode::new(), MockBeaconNode::new()]);

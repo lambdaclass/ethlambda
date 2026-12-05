@@ -11,6 +11,9 @@ use ethlambda_engine::types::ClientVersionV1;
 /// survived a change of hash function unchanged and so cannot stand in for it.
 pub const LEANVM_REV: &str = env!("ETHLAMBDA_LEANVM_REV");
 
+/// Full git commit hash baked at build time by `build.rs`.
+pub const GIT_COMMIT: &str = env!("ETHLAMBDA_GIT_COMMIT");
+
 /// Environment variable that overrides the release channel baked at build time.
 ///
 /// Promoting a release candidate stamps `ETHLAMBDA_CHANNEL=stable` onto the

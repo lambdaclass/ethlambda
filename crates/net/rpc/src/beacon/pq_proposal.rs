@@ -19,14 +19,14 @@
 //! that ahead of the slot, alongside the payload build, for the slots this
 //! node's proposers hold, and production collects it when it was for the head
 //! it builds on (`ethlambda_blockchain::pq_attestation_packing`); otherwise
-//! it merges here while the execution client builds the payload. A merge runs
-//! on the proving sidecar and costs about 0.6 s with two children, so it is
-//! bounded by a deadline three quarters of the way to the slot's attestation
-//! deadline (Lighthouse's PQ branch uses the same one). A merge that misses
-//! it or fails is dropped for the most valuable single-committee attestation
-//! alone, whose proof needs no merging; a block `process_stark` refuses is
-//! built again without attestations, so the block goes out rather than not
-//! at all.
+//! it merges here while the execution client builds the payload. A merge is a
+//! leanVM proof, in process, and costs from under a second to seconds when
+//! there is more than one child, so it is bounded by a deadline three quarters
+//! of the way to the slot's attestation deadline (Lighthouse's PQ branch uses
+//! the same one). A merge that misses it or fails is dropped for the most
+//! valuable single-committee attestation alone, whose proof needs no merging;
+//! a block `process_stark` refuses is built again without attestations, so the
+//! block goes out rather than not at all.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,7 @@ use ethlambda_blockchain::{
 };
 use ethlambda_engine::{EngineClient, types::ClientVersionV1};
 use ethlambda_state_transition::beacon::{
+    builder_market::SharedPqBuilderMarket,
     helpers::pq::is_valid_vrf_proof,
     pq_block_production::{PqBlockInputs, assemble_pq_block, parse_pq_execution_requests},
 };
@@ -116,7 +117,8 @@ impl PqBlobs {
 
 #[derive(Debug, Deserialize)]
 struct ProducePqBlock {
-    /// The proposer's VRF proof for the slot: the leaf, then its branch.
+    /// The proposer's VRF proof for the slot: the secret, then its leaf's
+    /// branch.
     randao_reveal: Vec<Root>,
     #[serde(default)]
     graffiti: Option<Bytes32>,
@@ -131,6 +133,7 @@ async fn post_produce_pq_block(
     Extension(custody): Extension<NodeCustodyColumns>,
     Extension(OwnVersion(own_version)): Extension<OwnVersion>,
     Extension(sync_status): Extension<SyncStatusController>,
+    Extension(pq_market): Extension<SharedPqBuilderMarket>,
     blob_cache: Option<Extension<PqBlobs>>,
     ahead: Option<Extension<PreparedPayloads>>,
     ahead_attestations: Option<Extension<PreparedPqAttestations>>,
@@ -158,10 +161,14 @@ async fn post_produce_pq_block(
         )
         .into_response();
     };
+    // Set once the request is known to be the slot's proposer's (its
+    // randao_reveal verified): only then does its failure end the duty.
+    let mut proposer_request = false;
     match produce(
         &store,
         &engine,
         &fee_recipients,
+        &pq_market,
         &custody,
         ahead.as_ref().map(|Extension(ahead)| ahead),
         ahead_attestations.as_ref().map(|Extension(ahead)| ahead),
@@ -169,6 +176,7 @@ async fn post_produce_pq_block(
         slot,
         randao_reveal,
         request.graffiti.unwrap_or(Bytes32::ZERO),
+        &mut proposer_request,
     )
     .await
     {
@@ -177,6 +185,9 @@ async fn post_produce_pq_block(
                 // Without the cache the envelope cannot carry its columns, so
                 // a block committing to blobs must not go out.
                 let Some(Extension(cache)) = blob_cache else {
+                    if proposer_request {
+                        production_failed(slot);
+                    }
                     return ApiError::Internal("no blob cache to publish the payload's blobs from")
                         .into_response();
                 };
@@ -184,8 +195,27 @@ async fn post_produce_pq_block(
             }
             with_consensus_version(ssz_response(contents.to_ssz()), ForkName::Pq)
         }
-        Err(err) => err.into_response(),
+        Err(err) => {
+            if proposer_request {
+                production_failed(slot);
+            }
+            err.into_response()
+        }
     }
+}
+
+/// A production request for `slot`, verified as its proposer's, failed: this
+/// node's part in the slot's proposal duty ends here, since ethlambda's
+/// validator client asks a node for the slot's block once.
+fn production_failed(slot: Slot) {
+    if !ethlambda_telemetry::pq_events::is_enabled() {
+        return;
+    }
+    ethlambda_telemetry::pq_events::duty::complete(
+        &ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+        "failed",
+        "other",
+    );
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -193,6 +223,7 @@ async fn produce(
     store: &Store,
     engine: &EngineClient,
     fee_recipients: &FeeRecipients,
+    pq_market: &SharedPqBuilderMarket,
     custody: &NodeCustodyColumns,
     ahead: Option<&PreparedPayloads>,
     ahead_attestations: Option<&PreparedPqAttestations>,
@@ -200,6 +231,7 @@ async fn produce(
     slot: Slot,
     randao_reveal: pq::VrfProof,
     graffiti: Bytes32,
+    proposer_request: &mut bool,
 ) -> Result<(pq::BlockContents, PqPayloadBlobs), ApiError> {
     let config = store.config();
     let (head_root, head_state) = head(store)?;
@@ -211,21 +243,40 @@ async fn produce(
         proposer,
         build_on_full,
         parent_requests,
-    } = prepare_pq_proposal(store, head_root, &head_state, slot).map_err(|err| match err {
-        ProposalError::NotAfterHead => ApiError::BadRequest("slot is not after the head block"),
-        ProposalError::ParentEnvelopeMissing => {
-            ApiError::ServiceUnavailable("the parent's payload envelope is not held to build on")
-        }
-        ProposalError::Internal(message) => ApiError::Internal(message),
-    })?;
+    } = prepare_pq_proposal(store, pq_market, head_root, &head_state, slot).map_err(
+        |err| match err {
+            ProposalError::NotAfterHead => ApiError::BadRequest("slot is not after the head block"),
+            ProposalError::ParentEnvelopeMissing => ApiError::ServiceUnavailable(
+                "the parent's payload envelope is not held to build on",
+            ),
+            ProposalError::Internal(message) => ApiError::Internal(message),
+        },
+    )?;
     if !is_valid_vrf_proof(&state, proposer, slot, &randao_reveal).unwrap_or(false) {
         return Err(ApiError::BadRequest("invalid randao_reveal"));
+    }
+    *proposer_request = true;
+    if ethlambda_telemetry::pq_events::is_enabled() {
+        let proposal_ns = u128::from(config.genesis_time)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(
+                u128::from(slot).saturating_mul(u128::from(config.slot_duration_ms) * 1_000_000),
+            );
+        let _ = ethlambda_telemetry::pq_events::duty::schedule(
+            ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+            serde_json::json!({
+                "kind": "proposal",
+                "slot": slot,
+                "scheduled_publish_unix_ns": proposal_ns.to_string(),
+            }),
+            Some(proposer),
+        );
     }
     let fee_recipient =
         prepared_fee_recipient(fee_recipients, proposer).unwrap_or(ExecutionAddress::ZERO);
     // The execution client's version, for the graffiti, is asked alongside
     // the build, as gloas's production does.
-    let (built, (attestations, proof), el_version) = tokio::join!(
+    let (built, (attestations, proof, selection), el_version) = tokio::join!(
         build_payload(store, engine, fee_recipient, custody, &inputs, ahead),
         attestations_for_block(store, &state, &config, head_root, ahead_attestations),
         graffiti::execution_client_version(engine, own_version),
@@ -269,17 +320,25 @@ async fn produce(
         ..inputs.clone()
     });
     let produced = match assemble_pq_block(&state, inputs, &config, Default::default()) {
-        Ok(produced) => produced,
+        Ok(produced) => {
+            // The block carries what was selected.
+            record_proposal_selection(slot, selection);
+            produced
+        }
         Err(err) => {
             let Some(fallback) = fallback else {
                 warn!(%slot, %err, "The PQ block failed to build");
                 return Err(ApiError::Internal("the block failed to build"));
             };
             warn!(%slot, %err, "The PQ block failed to build with its attestations; building it without");
-            assemble_pq_block(&state, fallback, &config, Default::default()).map_err(|err| {
-                warn!(%slot, %err, "The PQ block failed to build");
-                ApiError::Internal("the block failed to build")
-            })?
+            let produced = assemble_pq_block(&state, fallback, &config, Default::default())
+                .map_err(|err| {
+                    warn!(%slot, %err, "The PQ block failed to build");
+                    ApiError::Internal("the block failed to build")
+                })?;
+            // The block carries none of the selection.
+            record_proposal_selection(slot, proposal_selection(head_root, &[], &[]));
+            produced
         }
     };
     let attestations = produced.block.body.attestations.len();
@@ -302,7 +361,7 @@ async fn attestations_for_block(
     config: &Config,
     head_root: Root,
     prepared: Option<&PreparedPqAttestations>,
-) -> (Vec<pq::Attestation>, Vec<u8>) {
+) -> (Vec<pq::Attestation>, Vec<u8>, Option<serde_json::Value>) {
     let slot = state.slot();
     if let Some(prepared) = prepared {
         // The whole merge budget: a packing under way for this slot and head
@@ -318,9 +377,63 @@ async fn attestations_for_block(
                 proof_bytes = packed.proof.len(),
                 "Collected the PQ attestations packed ahead of the slot"
             );
-            return (packed.attestations, packed.proof);
+            let selection = proposal_selection(head_root, &packed.attestations, &packed.proof);
+            return (packed.attestations, packed.proof, selection);
         }
     }
     let packed = pack_attestations(store, state, config, PermitWait::TryOnce).await;
-    (packed.attestations, packed.proof)
+    // Installed for this proposal: its merge's record closes now.
+    packed.installed();
+    let selection = proposal_selection(head_root, &packed.attestations, &packed.proof);
+    (packed.attestations, packed.proof, selection)
+}
+
+/// Record on the proposal duty what its block actually carries: called once
+/// assembly settled whether the selection went in.
+fn record_proposal_selection(slot: Slot, selection: Option<serde_json::Value>) {
+    if let Some(selection) = selection {
+        ethlambda_telemetry::pq_events::duty::details(
+            &ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+            selection,
+        );
+    }
+}
+
+/// The proposal duty's selection details for `attestations` and their
+/// `proof`, read at the selection. `None` with measurement events off.
+fn proposal_selection(
+    parent_root: Root,
+    attestations: &[pq::Attestation],
+    proof: &[u8],
+) -> Option<serde_json::Value> {
+    let selection_time = ethlambda_telemetry::pq_events::point()?;
+    let mut selected_ops = Vec::new();
+    let mut reused_msgs = Vec::new();
+    if !proof.is_empty() {
+        if let Some(op) = ethlambda_telemetry::pq_events::duty::result(proof) {
+            selected_ops.push(op);
+        } else if let Some(msg) = ethlambda_telemetry::pq_events::duty::message(proof) {
+            reused_msgs.push(msg);
+        }
+    }
+    let mut by_slot = std::collections::BTreeMap::<u64, usize>::new();
+    for att in attestations {
+        let len = att.aggregation_bits.len();
+        let signers = (0..len)
+            .filter(|&i| att.aggregation_bits.get(i).unwrap_or(false))
+            .count();
+        *by_slot.entry(att.data.slot).or_default() += signers;
+    }
+    let claims_by_slot: Vec<_> = by_slot
+        .into_iter()
+        .map(|(s, claims)| serde_json::json!({ "slot": s, "claims": claims }))
+        .collect();
+    Some(serde_json::json!({
+        "selection_time": selection_time,
+        "parent_root": format!("0x{}", hex::encode(parent_root.0)),
+        "selected_operations": selected_ops,
+        "reused_messages": reused_msgs,
+        "attestation_records": attestations.len(),
+        "claims_by_slot": claims_by_slot,
+    }))
 }

@@ -295,11 +295,11 @@ fn liveness(store: &Store, epoch: &str, indices: &[String]) -> Result<serde_json
     Ok(serde_json::json!({ "data": data }))
 }
 
-/// One entry of `beacon_committee_subscriptions`. Parsed so a malformed body
-/// is refused, though `validator_index` is never read.
+/// One entry of `beacon_committee_subscriptions`. `validator_index` is read
+/// only at a PQ slot, where it names the aggregator whose seat in the
+/// aggregation committee decides when its aggregate is proved.
 #[derive(Debug, Deserialize)]
 struct CommitteeSubscription {
-    #[allow(dead_code)]
     #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
     validator_index: ValidatorIndex,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
@@ -349,9 +349,12 @@ async fn post_committee_subscriptions(
         .iter()
         .filter(|entry| entry.is_aggregator && is_pq_slot(entry.slot))
         .filter(|entry| {
-            store
-                .pq_signature_pool()
-                .subscribe(now, entry.slot, entry.committee_index)
+            store.pq_signature_pool().subscribe(
+                now,
+                entry.slot,
+                entry.committee_index,
+                entry.validator_index,
+            )
         })
         .map(|entry| {
             let subnet_id = pq_compute_subnet_for_attestation(
@@ -363,6 +366,33 @@ async fn post_committee_subscriptions(
             (subnet_id, entry.slot)
         })
         .collect();
+    if ethlambda_telemetry::pq_events::is_enabled()
+        && let Ok((_, state)) = head(&store)
+    {
+        for entry in subscriptions
+            .iter()
+            .filter(|entry| entry.is_aggregator && is_pq_slot(entry.slot))
+        {
+            if let Ok(members) =
+                ethlambda_state_transition::beacon::helpers::pq::get_aggregation_committee(
+                    &state,
+                    entry.slot,
+                    entry.committee_index,
+                )
+                && let Some(pos) = members.iter().position(|&v| v == entry.validator_index)
+            {
+                let _ = crate::beacon::pq_aggregation::schedule_committee_duty(
+                    &config,
+                    &state,
+                    &store,
+                    entry.slot,
+                    entry.committee_index,
+                    pos as u64,
+                    entry.validator_index,
+                );
+            }
+        }
+    }
     if !subnets.is_empty() && p2p.subscribe_attestation_subnets(subnets).is_err() {
         return ApiError::Internal("the network actor is not running").into_response();
     }
@@ -385,12 +415,47 @@ struct ProposerPreparation {
 /// `POST /eth/v1/validator/prepare_beacon_proposer`: record where each
 /// validator's block rewards should be paid.
 async fn post_prepare_beacon_proposer(
+    State(store): State<Store>,
     Extension(fee_recipients): Extension<FeeRecipients>,
     Json(preparations): Json<Vec<ProposerPreparation>>,
 ) -> Response {
-    let mut map = fee_recipients.lock().expect("fee recipient lock poisoned");
-    for preparation in preparations {
-        map.insert(preparation.validator_index, preparation.fee_recipient);
+    {
+        let mut map = fee_recipients.lock().expect("fee recipient lock poisoned");
+        for preparation in &preparations {
+            map.insert(preparation.validator_index, preparation.fee_recipient);
+        }
+    }
+    if ethlambda_telemetry::pq_events::is_enabled()
+        && let Ok((_, state)) = head(&store)
+        && let BeaconState::Pq(inner) = state.as_ref()
+    {
+        let config = store.config();
+        let start_slot = compute_start_slot_at_epoch(compute_epoch_at_slot(state.slot()));
+        // A proposal whose slot has passed is not scheduled: nothing would
+        // ever close it.
+        let now_slot = crate::beacon::node::wall_slot(&store);
+        let prepared: std::collections::HashSet<ValidatorIndex> =
+            preparations.iter().map(|p| p.validator_index).collect();
+        for (offset, &proposer) in inner.proposer_lookahead.iter().enumerate() {
+            let slot = start_slot + offset as u64;
+            if slot > 0 && slot >= now_slot && prepared.contains(&proposer) {
+                let proposal_ns = u128::from(config.genesis_time)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(
+                        u128::from(slot)
+                            .saturating_mul(u128::from(config.slot_duration_ms) * 1_000_000),
+                    );
+                let _ = ethlambda_telemetry::pq_events::duty::schedule(
+                    ethlambda_telemetry::pq_events::duty::proposal_key(slot),
+                    serde_json::json!({
+                        "kind": "proposal",
+                        "slot": slot,
+                        "scheduled_publish_unix_ns": proposal_ns.to_string(),
+                    }),
+                    Some(proposer),
+                );
+            }
+        }
     }
     axum::http::StatusCode::OK.into_response()
 }
@@ -683,6 +748,24 @@ struct AttesterDuty {
     /// aggregators select themselves. Lighthouse's PQ branch's field.
     #[serde(skip_serializing_if = "Option::is_none")]
     is_aggregator: Option<bool>,
+    /// A PQ aggregator's index in its aggregation committee, which staggers
+    /// it: the `position` of `get_aggregation_cutoff_ms` and
+    /// `get_aggregate_due_ms` (PQ `validator.md`, "Construct aggregate").
+    /// Absent for a validator that is not one.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "quoted_position"
+    )]
+    aggregator_position: Option<u64>,
+}
+
+/// An aggregator's position as the Beacon API writes an integer: a decimal
+/// string. Only called for `Some`, since `None` is skipped.
+fn quoted_position<S: serde::Serializer>(
+    position: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&position.unwrap_or_default())
 }
 
 /// `POST /eth/v1/validator/duties/attester/{epoch}`, with the validator
@@ -765,10 +848,14 @@ fn attester_duties(
                     .map_err(|_| ApiError::Internal("committee names an unknown validator"))?;
                 // A state not yet at PQ (the fork's first epoch, asked
                 // early) names no aggregation committee: not an aggregator.
-                let is_aggregator = is_pq.then(|| {
+                let aggregator_position = if is_pq {
                     get_aggregation_committee(&state, slot, committee_index)
-                        .is_ok_and(|members| members.contains(&validator_index))
-                });
+                        .ok()
+                        .and_then(|members| members.iter().position(|&m| m == validator_index))
+                        .map(|seat| seat as u64)
+                } else {
+                    None
+                };
                 duties.push(AttesterDuty {
                     pubkey: ApiPubkey::of(&state, validator.pubkey),
                     validator_index,
@@ -777,7 +864,8 @@ fn attester_duties(
                     committees_at_slot,
                     validator_committee_index: position as u64,
                     slot,
-                    is_aggregator,
+                    is_aggregator: is_pq.then_some(aggregator_position.is_some()),
+                    aggregator_position,
                 });
             }
         }

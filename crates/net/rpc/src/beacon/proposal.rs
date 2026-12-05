@@ -281,10 +281,32 @@ async fn post_block(
         .into_iter()
         .map(containers::DataColumnSidecar::Fulu)
         .collect();
-    if p2p.publish_beacon_block(block, sidecars).is_err() {
+    // A fulu block is outside the `cl` family's split-envelope profile.
+    if p2p.publish_beacon_block(block, sidecars, None).is_err() {
         return ApiError::Internal("the network actor is not running").into_response();
     }
     StatusCode::OK.into_response()
+}
+
+/// The `cl` measurement family's record of a block's publication, opened at
+/// its handoff to the p2p actor, before that actor's mailbox, with the root
+/// the publish path already computed; `None` when the family is off or the
+/// block's fork reveals no payload envelopes, the profile the family
+/// describes.
+pub(crate) fn block_publication(
+    block: &containers::SignedBeaconBlock,
+    root: ethlambda_types::beacon::primitives::Root,
+) -> Option<Box<ethlambda_telemetry::pq_events::cl::Publication>> {
+    use ethlambda_telemetry::pq_events::cl;
+    if !cl::is_enabled() || !block.fork_name().has_payload_envelopes() {
+        return None;
+    }
+    let object = cl::Object::Block {
+        slot: block.slot(),
+        root: Some(root.0),
+        proposer_index: block.proposer_index(),
+    };
+    cl::Publication::new(object, cl::Role::ApiSubmission).map(Box::new)
 }
 
 /// The gloas half of `publishBlockV2`: a bare `SignedBeaconBlock`, since a
@@ -387,7 +409,11 @@ async fn post_gloas_block(
     // A gloas block carries no blobs of its own: its data columns travel with
     // the execution payload envelope, published separately, so there are no
     // sidecars to gossip with the block.
-    if p2p.publish_beacon_block(block, Vec::new()).is_err() {
+    let publication = block_publication(&block, root);
+    if p2p
+        .publish_beacon_block(block, Vec::new(), publication)
+        .is_err()
+    {
         return ApiError::Internal("the network actor is not running").into_response();
     }
     StatusCode::OK.into_response()

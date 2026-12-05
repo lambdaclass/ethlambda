@@ -460,9 +460,7 @@ The two topics add reasons the others do not, all `reason` label values on
 `lean_beacon_gossip_validation_total`: `outside_epoch_window`, `covered_bits`
 (aggregate only), `unknown_block`, `state_unavailable`,
 `finalized_not_ancestor`, `ancestry_unknown`, `payload_envelope_unseen` and
-`payload_optimistic` (gloas only), and `prover_unreachable` (PQ aggregate
-only: the prover sidecar did not answer, so the proof was not judged) on the
-ignore side;
+`payload_optimistic` (gloas only) on the ignore side;
 `epoch_mismatch`, `no_participants` (aggregate only), `non_zero_data_index`,
 `committee_bits` (aggregate only), `committee_index`, `bits_length` (aggregate
 only), `not_aggregator` (aggregate only), `not_in_committee`,
@@ -900,6 +898,21 @@ Observability into how many validators/subnets are covered by the attestations t
 | `lean_attestation_aggregate_coverage_validators` | Gauge | Validator coverage in attestation aggregate reports | Per round, per section (see note above) | section=timely,late,block,combined,agg_start_new,proposal_combined<br>subnet=combined,subnet_0,subnet_1,…,subnet_N-1 |
 | `lean_attestation_aggregate_coverage_subnets` | Gauge | Number of covered subnets in attestation aggregate reports | Per round, per section (see note above) | section=timely,late,block,combined,agg_start_new,proposal_combined |
 | `lean_attestation_aggregate_coverage_diff_validators` | Gauge | Validators in the symmetric difference between block-included aggregates and locally-aggregated timely aggregates for the same slot | On block import, when the head carries the round's votes (see note above) | direction=block_only,timely_only |
+
+### Measurement Exporter Health (`--telemetry-events`)
+
+When `ethlambda beacon` or `ethlambda validator` is started with `--telemetry-events`, `ethlambda_telemetry::pq_events` registers and zero-initializes the `EXPORTER_HEALTH.md` operational counters on that process's Prometheus `/metrics` endpoint for every event either family can emit, whichever families are on (a fixed superset): the ten `pq.*` events (`pq.context`, `pq.aggregate_received`, `pq.aggregate_processed`, `pq.aggregate_publication`, `pq.validation_batch`, `pq.operation_admitted`, `pq.operation_completed`, `pq.duty_scheduled`, `pq.duty_completed`, `pq.aggregate_traffic`) and the five `eth.cl.*` events (`eth.cl.context`, `eth.cl.object_publication`, `eth.cl.object_received`, `eth.cl.object_processed`, `eth.cl.object_stage`). The `pq_measurement_` names are kept for both families, as the spec allows. A failed call is one export request at the exporter's own boundary; a retryable failure (no connection, a timeout, a transport error, gRPC `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` or `DATA_LOSS`, HTTP 429/502/503/504) is retried twice (250 ms, then 500 ms) and each failed attempt counts once. The shutdown deadline cuts off the drain and any export already in flight: a call it cuts off counts as a failed call, and every record it cuts off is a `shutdown` drop.
+
+| Name | Type | Usage | Labels |
+|------|------|-------|--------|
+| `pq_measurement_generated_total` | Counter | Logical PQ telemetry records generated, excluding OTLP transport retries | `event` |
+| `pq_measurement_dropped_total` | Counter | Logical PQ telemetry records terminally discarded locally or rejected by the collector | `event`, `reason=queue_full,record_invalid,record_too_large,export_rejected,export_failed,shutdown,other` |
+| `pq_measurement_export_errors_total` | Counter | OTLP Logs export requests failing or exceeding their timeout | |
+| `pq_measurement_export_unconfirmed_total` | Counter | PQ telemetry records acknowledged by the OTLP endpoint without rejection (durable collector storage unconfirmed) | `event` |
+| `pq_measurement_summary_evictions_total` | Counter | Correlation or traffic-summary observations lost before record generation due to bounded state eviction or non-blocking lock contention | `event` |
+| `pq_measurement_observation_losses_total` | Counter | `cl` observations lost before a record could be built (units: lost observations): `contention`: a receipt, publication or stage correlation the family's state could not take without waiting, and, conservatively, every processing attempt open when any update to the state was refused, each discarded rather than emitted with part of its observations (so one refused update can count several attempts); a receipt, attempt or publication the full budget refused (`capacity`), a stage whose owning attempt's correlation was retired past the 64-slot window (`expired`), a first observation withheld after a tracking loss (`withheld`), or a forwarded object whose attempt was not open at its verdict (`other`). Counted apart from `summary_evictions`; the two are not to be added | `event=eth.cl.object_received,eth.cl.object_processed,eth.cl.object_publication,eth.cl.object_stage`, `reason=contention,capacity,expired,withheld,other` |
+| `pq_measurement_export_rejected_total` | Counter | Record submissions rejected in valid OTLP `partial_success` responses | `event` |
+| `pq_measurement_export_warnings_total` | Counter | OTLP export requests acknowledged with a `partial_success` warning message and zero rejected records | |
 
 ---
 

@@ -6,9 +6,7 @@
 use std::path::PathBuf;
 
 use ethlambda_types::beacon::primitives::{Bytes32, ExecutionAddress, H160};
-use ethlambda_validator::proposer_settings::{
-    DEFAULT_GAS_LIMIT, GRAFFITI_BYTES, graffiti_from_text,
-};
+use ethlambda_validator::proposer_settings::{GRAFFITI_BYTES, graffiti_from_text};
 use ethlambda_validator::{BuilderProposals, ValidatorConfig};
 use eyre::WrapErr as _;
 
@@ -81,17 +79,14 @@ pub(crate) struct ValidatorOptions {
     /// Before gloas it goes into builder registrations (with
     /// `--builder-proposals`). From gloas it goes into the proposer
     /// preferences, published for every proposal, and the beacon node builds
-    /// this client's own payloads toward it too, so on a network whose gas
-    /// limit is not the default, set it or every proposal pulls the limit
-    /// toward 60M. Sepolia and Platåberget schedule 200000000: pass
-    /// `--gas-limit 200000000` there. The network config's
-    /// `GAS_LIMIT_SCHEDULE` is not read yet (#795).
-    #[arg(
-        long,
-        default_value_t = DEFAULT_GAS_LIMIT,
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    pub(crate) gas_limit: u64,
+    /// this client's own payloads toward it too.
+    ///
+    /// Without it, the gas limit is the one the network's `GAS_LIMIT_SCHEDULE`
+    /// (read off the beacon node's `/eth/v1/config/spec`) names for the
+    /// proposal's epoch, and 60000000 for an epoch it names none, or when the
+    /// node does not serve the key.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub(crate) gas_limit: Option<u64>,
 
     /// Serve the keymanager API: keystores, remote keys, plus each validator's
     /// own fee recipient, graffiti and gas limit.
@@ -216,6 +211,13 @@ pub(crate) struct ValidatorOptions {
     /// broken, or a proxy in front of it that holds events back.
     #[arg(long, default_value = "false")]
     pub(crate) disable_event_stream: bool,
+
+    /// Comma-separated telemetry event families to export over OTLP Logs
+    /// (`pq` in `eth.telemetry/0.6`). Configured via standard `OTEL_*`
+    /// environment variables (`OTEL_EXPORTER_OTLP_LOGS_*`,
+    /// `OTEL_RESOURCE_ATTRIBUTES` with `eth.node.id`, `OTEL_SERVICE_NAME`).
+    #[arg(long, value_parser = ethlambda_telemetry::pq_events::event_families)]
+    pub(crate) telemetry_events: Option<String>,
 }
 
 impl ValidatorOptions {
@@ -337,6 +339,8 @@ pub(crate) async fn run(options: ValidatorOptions) -> eyre::Result<()> {
         vrf_state_url: options.vrf_state_url,
         xmss_cache_url: options.xmss_cache_url,
         event_stream: !options.disable_event_stream,
+        telemetry_events: options.telemetry_events,
+        client_commit: crate::version::GIT_COMMIT.to_string(),
     };
     ethlambda_validator::run(config, stop)
         .await
@@ -357,7 +361,7 @@ mod tests {
             metrics_port: 5064,
             graffiti: graffiti.to_string(),
             suggested_fee_recipient: None,
-            gas_limit: DEFAULT_GAS_LIMIT,
+            gas_limit: None,
             enable_keymanager: false,
             web3signer_url: None,
             builder_proposals: false,
@@ -369,6 +373,7 @@ mod tests {
             vrf_state_url: None,
             xmss_cache_url: None,
             disable_event_stream: false,
+            telemetry_events: None,
         }
     }
 
@@ -394,11 +399,12 @@ mod tests {
         Cli::try_parse_from(base.iter().chain(extra)).map(|cli| cli.options)
     }
 
+    /// Unset unless given, so the network's schedule can supply the default.
     #[test]
-    fn the_gas_limit_defaults_to_60m_and_takes_any_positive_value() {
-        assert_eq!(parse(&[]).expect("parses").gas_limit, DEFAULT_GAS_LIMIT);
+    fn the_gas_limit_is_unset_by_default_and_takes_any_positive_value() {
+        assert_eq!(parse(&[]).expect("parses").gas_limit, None);
         let options = parse(&["--gas-limit", "200000000"]).expect("parses");
-        assert_eq!(options.gas_limit, 200_000_000);
+        assert_eq!(options.gas_limit, Some(200_000_000));
         parse(&["--gas-limit", "0"]).expect_err("a zero gas limit is a mistake");
     }
 
@@ -607,5 +613,15 @@ mod tests {
             err.to_string().contains("34 bytes"),
             "the message must count bytes, not characters, got {err}"
         );
+    }
+
+    #[test]
+    fn telemetry_events_accepts_pq_once_and_rejects_unknown_or_duplicate_flags() {
+        let ok = parse(&["--telemetry-events=pq"]).expect("pq is valid");
+        assert_eq!(ok.telemetry_events.as_deref(), Some("pq"));
+        assert!(parse(&["--telemetry-events=pq,pq"]).is_ok());
+        assert!(parse(&["--telemetry-events=unknown"]).is_err());
+        assert!(parse(&["--telemetry-events="]).is_err());
+        assert!(parse(&["--telemetry-events=pq", "--telemetry-events=pq"]).is_err());
     }
 }

@@ -9,6 +9,7 @@ mod fd_limit;
 mod keygen;
 mod network;
 mod pq_keys;
+mod pq_prover_check;
 mod shutdown;
 mod slashing_protection;
 mod validator;
@@ -137,6 +138,11 @@ fn main() -> eyre::Result<()> {
         Command::PqKeys(options) => {
             init_info_stderr_logging()?;
             pq_keys::run(options)
+        }
+        // Seconds of every core, for a report on stderr: as keygen.
+        Command::PqProverCheck(options) => {
+            init_info_stderr_logging()?;
+            pq_prover_check::run(options)
         }
     }
 }
@@ -399,17 +405,6 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         );
         ethlambda_crypto::init_leanvm(lean.prover_arena);
     }
-    // The PQ fork's attestation proofs: leanVM proofs from a sidecar this node
-    // starts, or one already listening, the specification's reference
-    // encoding otherwise. Before anything can verify a proof, since the first
-    // one used stays installed.
-    if let Network::Mainnet { mainnet, .. } = &network {
-        use ethlambda_crypto::stark::{self, sidecar::SidecarConfig};
-        if let Some(socket) = &mainnet.pq_prover_socket {
-            stark::install_sidecar(SidecarConfig::new(socket.clone()))
-                .wrap_err("cannot use the leanVM prover sidecar")?;
-        }
-    }
 
     // Initialize metrics
     ethlambda_blockchain::metrics::init();
@@ -479,6 +474,26 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             let spec = network::NetworkSpec::parse(&mainnet.network)?;
             let source = network::NetworkSource::resolve(&spec)?;
             let bootnodes = beacon_bootnodes(&mainnet.bootnodes, source.bootnodes(), discovery_ip)?;
+            // The PQ fork's attestation proofs: leanVM proofs, made and
+            // checked in this process, on a network that schedules PQ (the
+            // specification's reference encoding otherwise, which nothing
+            // there uses). Here, once the network says whether it does, and
+            // before anything can verify a proof, since the first backend
+            // used stays installed.
+            let pq_epoch = source.config().pq_fork_epoch;
+            if pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
+                use ethlambda_crypto::stark::{self, leanvm::LeanVmConfig};
+                let config = LeanVmConfig {
+                    threads: mainnet.pq_prover_threads,
+                    ..LeanVmConfig::default()
+                };
+                info!(
+                    pq_epoch,
+                    threads = config.threads,
+                    "Starting leanVM's prover for the PQ fork"
+                );
+                stark::install_leanvm(config).wrap_err("cannot start leanVM's prover")?;
+            }
             (Some(source), bootnodes)
         }
     };
@@ -780,6 +795,61 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                 }
             };
 
+            if let Some(ref selectors) = mainnet.telemetry_events {
+                let requested =
+                    ethlambda_telemetry::pq_events::Families::parse(selectors, &["pq", "cl"])
+                        .map_err(|e| eyre::eyre!(e))?;
+                ethlambda_telemetry::pq_events::ExportSettings::from_env("ethlambda-bn")
+                    .map_err(|e| eyre::eyre!(e))?;
+                let cfg = store.config();
+                let far_future = ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
+                // Each family runs only where it has objects to measure: `pq`
+                // on a network that schedules PQ, `cl` (blocks and their
+                // separate payload envelopes) on one that schedules gloas or
+                // PQ.
+                let families = ethlambda_telemetry::pq_events::Families {
+                    pq: requested.pq && cfg.pq_fork_epoch != far_future,
+                    cl: requested.cl
+                        && (cfg.gloas_fork_epoch != far_future || cfg.pq_fork_epoch != far_future),
+                };
+                if families.pq || families.cl {
+                    use ethlambda_crypto::stark::{
+                        self,
+                        leanvm::{LEANVM_REV, LeanVmConfig},
+                    };
+                    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+                    let effective_threads = if mainnet.pq_prover_threads == 0 {
+                        cores
+                    } else {
+                        mainnet.pq_prover_threads.min(cores)
+                    };
+                    ethlambda_telemetry::pq_events::start(
+                        ethlambda_telemetry::pq_events::StartParams {
+                            role: "bn",
+                            families,
+                            execution_engine: engine.is_some(),
+                            network: cfg.config_name.as_str(),
+                            genesis_root: format!(
+                                "0x{}",
+                                hex::encode(params.wire.genesis_validators_root.0)
+                            ),
+                            genesis_time: params.wire.genesis_time,
+                            slot_duration: std::time::Duration::from_millis(cfg.slot_duration_ms),
+                            client_commit: version::GIT_COMMIT,
+                            prover_revision: Some(LEANVM_REV),
+                            prover_backend: Some(stark::backend_name()),
+                            log_inverse_rate: Some(u64::from(LeanVmConfig::default().log_inv_rate)),
+                            effective_prover_threads: Some(effective_threads),
+                        },
+                    )
+                    .map_err(|e| eyre::eyre!(e))?;
+                    info!(
+                        families = families.as_str(),
+                        "Exporting eth.telemetry/0.6 measurement events over OTLP Logs"
+                    );
+                }
+            }
+
             ChainSetup {
                 wire: WireConfig::Beacon(Box::new(params.wire)),
                 discovery: DiscoveryWireEntries {
@@ -928,6 +998,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     let rpc_sync_status = sync_status.clone();
     let rpc_events = events.clone();
     let rpc_builder_market = builder_market.clone();
+    let rpc_pq_builder_market = pq_builder_market.clone();
     let rpc_fee_recipients = fee_recipients.clone();
     // The payload builds the chain actor starts ahead of their slots, which
     // block production collects.
@@ -978,7 +1049,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     p2p: rpc_p2p,
                     payload_attestation_pool: payload_attestation_pool.clone(),
                     builder_market: rpc_builder_market,
-                    pq_builder_market: pq_builder_market.clone(),
+                    pq_builder_market: rpc_pq_builder_market,
                     sync_committee_pool: sync_committee_pool.clone(),
                     fee_recipients: rpc_fee_recipients,
                     prepared_payloads: rpc_prepared_payloads,
@@ -1036,6 +1107,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                 ethlambda_blockchain::PayloadPreparation {
                     fee_recipients,
                     builder_market,
+                    pq_builder_market,
                     always_prepare: always_prepare_payload,
                     prepared_payloads,
                     prepared_pq_attestations,
@@ -1227,6 +1299,7 @@ async fn wait_for_shutdown(node: RunningNode) {
     let _ = node.http.await;
     // After the actors, which are the only emitters, have stopped.
     ethlambda_telemetry::shutdown(TELEMETRY_FLUSH_TIMEOUT).await;
+    ethlambda_telemetry::pq_events::shutdown(TELEMETRY_FLUSH_TIMEOUT).await;
 
     info!("Shutdown complete");
 }
@@ -2088,6 +2161,11 @@ fn first_config_difference(
         // Compared below: when an unregistered validator becomes withdrawable
         // at the PQ fork is a state-transition rule.
         unregistered_validator_withdrawability_delay: _,
+        // PQ's aggregation timing: when an aggregator proves and broadcasts,
+        // which changes no block's validity.
+        aggregation_cutoff_bps: _,
+        aggregate_due_bps_pq: _,
+        aggregator_delay_bps: _,
 
         // Validator cycle: compared below. Churn and inactivity-leak
         // parameters change which exits, activations and inactivity scores a
@@ -2102,6 +2180,9 @@ fn first_config_difference(
         max_per_epoch_activation_exit_churn_limit: _,
         churn_limit_quotient_gloas: _,
         max_per_epoch_activation_churn_limit_gloas: _,
+        // Compared below: PQ's committee cap decides every PQ committee, so
+        // which attestations and aggregates a block may carry.
+        x_max_committee_count_per_slot: _,
 
         // Fork choice: weighting/timing knobs a node applies to its own view
         // of the chain. They change which head a node *prefers*, not which
@@ -2179,6 +2260,13 @@ fn first_config_difference(
         max_request_blob_sidecars_electra: _,
         max_request_data_column_sidecars: _,
         min_epochs_for_block_requests: _,
+
+        // Advisory, a validator client's default gas limit: the specification
+        // says it adds no validity rule, so the file's always wins, through
+        // the caller's `replace_config`. In a directory that predates its
+        // row, `persisted` already holds the file's
+        // (`Store::fill_missing_config_keys`).
+        gas_limit_schedule: _,
     } = persisted;
 
     compare!(preset_base);
@@ -2253,6 +2341,7 @@ fn first_config_difference(
         max_per_epoch_activation_exit_churn_limit,
         churn_limit_quotient_gloas,
         max_per_epoch_activation_churn_limit_gloas,
+        x_max_committee_count_per_slot,
         consolidation_churn_limit_quotient,
         max_blobs_per_block_deneb,
         max_blobs_per_block_electra,
@@ -2372,12 +2461,22 @@ async fn fetch_initial_beacon_state(
                 .max(state.slot());
             let processed_through = compute_epoch_at_slot(processed_slot);
 
-            let persisted = store.config();
+            // A config key this directory predates has no stored value to
+            // compare, so it is added from the config file rather than
+            // refused; `replace_config` below writes it.
+            let (persisted, added) = store.fill_missing_config_keys(&config);
             if let Some(difference) =
                 first_config_difference(&persisted, &config, processed_through)
             {
                 error!(%difference, "Persisted config disagrees with the network config");
                 return Err(checkpoint_sync::CheckpointSyncError::ConfigChanged { difference });
+            }
+            // Only once the resume is accepted: a refused one adds nothing.
+            for key in &added {
+                info!(
+                    key,
+                    "Config key this data directory predates; adding the config file's"
+                );
             }
             // Not a chain value, so not refused (see `first_config_difference`).
             if persisted.config_name != config.config_name {
@@ -2406,11 +2505,9 @@ async fn fetch_initial_beacon_state(
             // Whatever differs now is a value this directory does not
             // contradict, so the config file wins: the node runs on the
             // persisted config, and keeping the stored one would leave it on
-            // the old fork schedule. `replace_config` needs the only handle
-            // to the cached config, hence the `drop`.
-            let config_changed = *persisted != config;
-            drop(persisted);
-            if config_changed {
+            // the old fork schedule. A key added above has no row yet, which
+            // `replace_config` writes too.
+            if persisted != config || !added.is_empty() {
                 store.replace_config(config.clone());
             }
 
@@ -3653,6 +3750,127 @@ validators:
             reopened.config().fulu_fork_epoch,
             fulu_fork_epoch,
             "the new schedule must be persisted, not only served"
+        );
+    }
+
+    /// `GAS_LIMIT_SCHEDULE` is stored in a `Metadata` row of its own:
+    /// - a fresh directory writes it, so a reopened one carries the schedule
+    ///   with no config file involved;
+    /// - a directory that predates the row (written by an older build;
+    ///   simulated here by deleting the row) still resumes, with the key added
+    ///   from the config file and written, and the `config` row unchanged;
+    /// - a changed schedule in the file is followed and stored.
+    #[tokio::test]
+    async fn the_gas_limit_schedule_is_stored_and_added_to_a_directory_that_predates_it() {
+        use ethlambda_storage::Table;
+        use ethlambda_types::beacon::config::GasLimitScheduleEntry;
+
+        // The schedule's row, as `ethlambda_storage`'s `CONFIG_ROWS` names it.
+        const SCHEDULE_ROW: &[u8] = b"config_gas_limit_schedule";
+        let row = |backend: &Arc<dyn StorageBackend>, key: &[u8]| {
+            backend
+                .begin_read()
+                .unwrap()
+                .get(Table::Metadata, key)
+                .unwrap()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/networks/devnet/config.yaml"),
+            dir.path().join("config.yaml"),
+        )
+        .unwrap();
+        let state = beacon::mainnet_genesis_state().unwrap();
+        std::fs::write(dir.path().join("genesis.ssz"), state.to_ssz()).unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+
+        // The devnet's file carries an empty schedule; give the loaded config
+        // one, as a file that schedules a gas limit would.
+        let first = GasLimitScheduleEntry {
+            epoch: 100,
+            gas_limit: 200_000_000,
+        };
+        let load = |entries: Vec<GasLimitScheduleEntry>| {
+            let mut loaded = network::dir::NetworkDir::load(dir.path()).unwrap();
+            loaded.config.gas_limit_schedule = entries.into();
+            network::NetworkSource::Loaded(Box::new(loaded))
+        };
+
+        let Ok(fresh) = fetch_initial_beacon_state(&[], backend.clone(), &load(vec![first])).await
+        else {
+            panic!("first run anchors");
+        };
+        assert_eq!(fresh.config().gas_limit_schedule.entries(), [first]);
+        drop(fresh);
+
+        let stored = Store::from_db_state(backend.clone())
+            .expect("reopen")
+            .expect("populated directory");
+        assert_eq!(
+            stored.config().gas_limit_schedule.entries(),
+            [first],
+            "the schedule is read back from its row"
+        );
+        drop(stored);
+
+        // A directory written before the row existed.
+        assert!(
+            row(&backend, SCHEDULE_ROW).is_some(),
+            "the fresh run wrote it"
+        );
+        let config_row = row(&backend, b"config").expect("config row");
+        let mut batch = backend.begin_write().unwrap();
+        batch
+            .delete_batch(Table::Metadata, vec![SCHEDULE_ROW.to_vec()])
+            .unwrap();
+        batch.commit().unwrap();
+        let predating = Store::from_db_state(backend.clone())
+            .expect("a directory without the row loads")
+            .expect("populated directory");
+        assert!(predating.config().gas_limit_schedule.is_empty());
+        drop(predating);
+
+        let Ok(resumed) =
+            fetch_initial_beacon_state(&[], backend.clone(), &load(vec![first])).await
+        else {
+            panic!("a directory that predates the key resumes");
+        };
+        assert_eq!(resumed.config().gas_limit_schedule.entries(), [first]);
+        drop(resumed);
+        assert!(
+            row(&backend, SCHEDULE_ROW).is_some(),
+            "the resume writes the key it added"
+        );
+        assert_eq!(
+            row(&backend, b"config").expect("config row"),
+            config_row,
+            "the config row is left as it was"
+        );
+
+        // The file schedules another entry.
+        let second = GasLimitScheduleEntry {
+            epoch: 200,
+            gas_limit: 300_000_000,
+        };
+        let Ok(followed) =
+            fetch_initial_beacon_state(&[], backend.clone(), &load(vec![first, second])).await
+        else {
+            panic!("a changed schedule resumes");
+        };
+        assert_eq!(
+            followed.config().gas_limit_schedule.entries(),
+            [first, second]
+        );
+        drop(followed);
+        let reopened = Store::from_db_state(backend)
+            .expect("reopen")
+            .expect("populated directory");
+        assert_eq!(
+            reopened.config().gas_limit_schedule.entries(),
+            [first, second],
+            "the changed schedule is stored"
         );
     }
 
