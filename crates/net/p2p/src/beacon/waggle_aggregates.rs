@@ -1211,8 +1211,12 @@ impl<H: Host> AggregateDisseminationService<H> {
                     .is_some_and(|peer| peer.connection_id > connection_id)
                 {
                     // Sent on a previous connection of the peer, and delivered late. The peer
-                    // starts over on its new connection, so this is no longer of use.
+                    // starts over on its new connection, so this is no longer of use, except
+                    // for the aggregate it names, which the peer is held to on every connection.
                     debug!(%peer_id, "Ignoring waggle message of a previous connection");
+                    if let Ok(message) = Message::try_from(pieces) {
+                        self.note_id_of_previous_connection(peer_id, &message.id);
+                    }
                     return Ok(());
                 }
                 let message = match Message::try_from(pieces) {
@@ -1295,14 +1299,30 @@ impl<H: Host> AggregateDisseminationService<H> {
     /// sender penalized, the EIP's _[REJECT]_ of a second `AggregateID`. This also bounds what
     /// we remember about aggregates whose header we don't hold, of which a peer could otherwise
     /// name one per message.
+    ///
+    /// If we hold the header of another aggregate of the slot and aggregator, the peer is sent
+    /// nothing more about that one, as `on_header_held` does for the peers that sent theirs
+    /// before we held it.
     fn note_received_id(&mut self, peer_id: PeerId, id: &AggregateId) -> bool {
+        let slot_and_aggregator = (id.slot, id.aggregator_index);
         let first = *self
             .received_ids
-            .entry((id.slot, id.aggregator_index))
+            .entry(slot_and_aggregator)
             .or_default()
             .entry(peer_id)
             .or_insert(id.header_root);
         if first == id.header_root {
+            if let Some(held_root) = self.held.get(&slot_and_aggregator)
+                && *held_root != id.header_root
+            {
+                let held_id = AggregateId {
+                    header_root: *held_root,
+                    ..*id
+                };
+                if let Some(held) = self.aggregates.get_mut(&held_id) {
+                    held.peers.entry(peer_id).or_default().banned = true;
+                }
+            }
             return true;
         }
         debug!(
@@ -1319,6 +1339,16 @@ impl<H: Host> AggregateDisseminationService<H> {
             "waggle_second_aggregate_id",
         );
         false
+    }
+
+    /// Holds `peer_id` to the aggregate `id`, which a message of a previous connection of it
+    /// names. The message is otherwise ignored, but its ID is received like any other if it
+    /// passes its checks: a peer whose message is delivered after it connected again could
+    /// else name another aggregate of the slot and aggregator on its new connection.
+    fn note_id_of_previous_connection(&mut self, peer_id: PeerId, id: &AggregateId) {
+        if self.aggregates.contains_key(id) || self.check_aggregate_id(id) != IdCheck::Ignore {
+            self.note_received_id(peer_id, id);
+        }
     }
 
     /// Starts telemetry's record of our tracking the aggregate `id`, which a peer sent the
@@ -1874,7 +1904,8 @@ impl<H: Host> AggregateDisseminationService<H> {
     /// penalizes a second aggregate of a slot and aggregator from us as we do from it, see
     /// `note_received_id`. They have no use for this one: a peer sends messages about an
     /// aggregate it holds the header of, or to the peers that announced it, which we did not.
-    /// So this is to be called before anything of the aggregate is pushed or announced.
+    /// So this is to be called before anything of the aggregate is pushed or announced. A peer
+    /// that sends us another one later is sent nothing from then on, see `note_received_id`.
     fn on_header_held(&mut self, id: AggregateId) {
         let slot_and_aggregator = (id.slot, id.aggregator_index);
         self.held.insert(slot_and_aggregator, id.header_root);
@@ -4380,6 +4411,8 @@ mod tests {
         a_peer_sends_one_aggregate_per_slot_and_aggregator(rig());
         a_peer_is_sent_one_aggregate_per_slot_and_aggregator(rig());
         a_published_aggregate_is_not_sent_to_a_peer_that_named_another(rig());
+        a_held_aggregate_is_not_sent_to_a_peer_that_names_another_later(rig());
+        a_message_of_a_previous_connection_holds_its_sender_to_its_aggregate(rig());
         untracked_aggregates_are_only_tracked_if_their_id_passes(rig());
         a_published_aggregate_is_pushed_and_announced(rig());
         a_peer_that_comes_back_is_not_sent_its_chunks_again(rig());
@@ -4917,6 +4950,84 @@ mod tests {
         rig.service.flush_announcements();
         assert!(sent(&receiver).is_empty());
         assert!(!sent(&other_receiver).is_empty());
+    }
+
+    fn a_held_aggregate_is_not_sent_to_a_peer_that_names_another_later(mut rig: Rig) {
+        // We hold the header of an aggregate. A peer then sends its first message of the slot
+        // and aggregator, about another one.
+        let held = test_aggregate(rig.aggregator, &[0], 0);
+        let other = test_aggregate(rig.aggregator, &[0], 1);
+        rig.hold(&held, &[3]);
+        let (peer_id, receiver) = rig.add_peer();
+        let (other_peer, other_receiver) = rig.add_peer();
+        rig.receive(&other, peer_id, Some(metadata(&[1], &[])), None);
+        assert!(!rig.tracks(&other));
+        assert!(rig.reports().is_empty());
+
+        // The peer is sent nothing about the one we hold from then on, as if it had named the
+        // other one before we held this one.
+        assert!(rig.aggregate(&held).peers[&peer_id].banned);
+        rig.service.try_inform_new_peer(peer_id);
+        rig.service.try_inform_new_peer(other_peer);
+        // As once the announcement interval has passed.
+        rig.aggregate(&held).last_announced = None;
+        rig.aggregate(&held).announcement_pending = true;
+        rig.service.flush_announcements();
+        assert!(sent(&receiver).is_empty());
+        assert!(!sent(&other_receiver).is_empty());
+
+        // A peer that names the one we hold is not affected.
+        rig.receive(&held, other_peer, Some(metadata(&[1], &[])), None);
+        assert!(!rig.aggregate(&held).peers[&other_peer].banned);
+    }
+
+    fn a_message_of_a_previous_connection_holds_its_sender_to_its_aggregate(mut rig: Rig) {
+        // A faulty aggregator signed two headers for the slot.
+        let first = test_aggregate(rig.aggregator, &[0], 0);
+        let second = test_aggregate(rig.aggregator, &[0], 1);
+        let ineligible = test_aggregate(rig.no_aggregator, &[0], 0);
+        let (peer_id, _receiver) = rig.add_peer();
+        let announcement = |test: &TestAggregate, connection_id| TopicEvent::Pieces {
+            peer_id,
+            connection_id,
+            pieces: ObjectPieces {
+                object_id: Bytes::from(test.id.to_ssz()),
+                metadata: Some(wire_metadata(&metadata(&[1], &[])).to_ssz().into()),
+                pieces: None,
+            },
+        };
+
+        // The peer connected again, and what it sent on its previous connection is delivered
+        // after we heard of the new one. That is ignored, but for the aggregate it names.
+        peer_on_connection(&mut rig.service.peers, peer_id, connection(1)).unwrap();
+        for test in [&first, &ineligible] {
+            let event = announcement(test, connection(0));
+            rig.service.handle_waggle_event(event).unwrap();
+        }
+        assert!(rig.service.aggregates.is_empty());
+        assert!(rig.reports().is_empty());
+        assert_eq!(
+            rig.service.received_ids[&(SLOT, rig.aggregator)][&peer_id],
+            first.id.header_root
+        );
+        // One whose ID does not pass its checks is not received, as on the newest connection.
+        let ineligible_key = (SLOT, rig.no_aggregator);
+        assert!(!rig.service.received_ids.contains_key(&ineligible_key));
+
+        // So the peer can't name another one of the slot and aggregator on its new connection.
+        let event = announcement(&second, connection(1));
+        rig.service.handle_waggle_event(event).unwrap();
+        assert!(!rig.tracks(&second));
+        assert_eq!(rig.reports(), vec![(peer_id, "waggle_second_aggregate_id")]);
+        let event = announcement(&first, connection(1));
+        rig.service.handle_waggle_event(event).unwrap();
+        assert!(rig.tracks(&first));
+        assert!(rig.reports().is_empty());
+
+        // Nor does a second one of its previous connection go unnoticed.
+        let event = announcement(&second, connection(0));
+        rig.service.handle_waggle_event(event).unwrap();
+        assert_eq!(rig.reports(), vec![(peer_id, "waggle_second_aggregate_id")]);
     }
 
     fn untracked_aggregates_are_only_tracked_if_their_id_passes(mut rig: Rig) {
