@@ -5,10 +5,13 @@
 use ethlambda_storage::CacheKey;
 use tracing::warn;
 
+use super::execution_payload_bid::cached_checkpoint_state;
+use super::pq::MAX_VOTE_STATE_ADVANCE_EPOCHS;
 use super::{
     IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlocks, execution_requests_within_limits,
     finalized_ancestry, finalized_start_slot, is_future_slot,
 };
+use crate::beacon::config::Config;
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
 use crate::beacon::fork_choice::{self, Store};
 use crate::beacon::helpers::misc::compute_epoch_at_slot;
@@ -179,6 +182,13 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
     if let Err(err) = precheck_block(block, block_root, Reference::Parent(&parent_state), &config) {
         return Outcome::Reject(err.into());
     }
+    // [REJECT] The proposer signature is valid.
+    // A PQ block on a pre-fork parent is checked here, against the upgraded state.
+    if let Err(outcome) =
+        check_pq_signature_across_fork(store, block, block_root, &parent_state, &config)
+    {
+        return outcome;
+    }
     // The parent's fullness is read once: it decodes the parent block, which
     // the bounded validation pool should not do twice.
     let parent_full = if bid.is_some() {
@@ -262,6 +272,58 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
         return Outcome::Queue(QueueReason::ShufflingUnavailable);
     }
     Outcome::Accept
+}
+
+/// Checks the proposer signature of a PQ block whose parent state predates the PQ fork.
+///
+/// # Why this check exists
+///
+/// - The pre-fork parent state only holds the proposer's BLS key.
+/// - The XMSS key appears only once that state is advanced through the PQ upgrade.
+/// - Without the check, a forged first-slot block is forwarded and recorded as seen.
+/// - The honest block for that slot is then ignored.
+///
+/// # Fallback
+///
+/// - If the advanced state cannot be built, the block is queued.
+/// - A queued block is neither forwarded nor marked as seen.
+/// - Its import checks the signature.
+///
+/// # Cost
+///
+/// The advance processes every slot in between, so it reuses the vote-state epoch bound.
+fn check_pq_signature_across_fork(
+    store: &Store,
+    block: &SignedBeaconBlock,
+    block_root: Root,
+    parent_state: &BeaconState,
+    config: &Config,
+) -> Result<(), Outcome> {
+    // Only a PQ block on a pre-PQ parent is left unchecked by the parent-state rules.
+    if !matches!(block, SignedBeaconBlock::Pq(_)) || matches!(parent_state, BeaconState::Pq(_)) {
+        return Ok(());
+    }
+    let unavailable = Outcome::Queue(QueueReason::ForkStateUnavailable);
+
+    // Refuse to advance far: a peer chooses the gap, and every slot in it is processed.
+    let block_epoch = compute_epoch_at_slot(block.slot());
+    let parent_epoch = compute_epoch_at_slot(parent_state.slot());
+    if block_epoch.saturating_sub(parent_epoch) > MAX_VOTE_STATE_ADVANCE_EPOCHS {
+        return Err(unavailable);
+    }
+
+    // The parent state advanced to the block's epoch start runs the PQ upgrade.
+    //
+    //     parent state (BLS keys) --advance--> epoch start (XMSS keys)
+    let Some(state) = cached_checkpoint_state(store, block_epoch, block.parent_root())
+        .filter(|state| matches!(**state, BeaconState::Pq(_)))
+    else {
+        return Err(unavailable);
+    };
+
+    // The advanced state holds every validator of the parent, so only the signature is judged.
+    precheck_block(block, block_root, Reference::Recent(&state), config)
+        .map_err(|err| Outcome::Reject(err.into()))
 }
 
 /// The execution payload bid of a block of gloas or a feature fork built on
@@ -361,7 +423,8 @@ mod tests {
         DEPOSIT_CONTRACT_TREE_DEPTH, DOMAIN_BEACON_PROPOSER,
         MAXIMUM_GOSSIP_CLOCK_DISPARITY as DISPARITY,
     };
-    use crate::beacon::containers::{BeaconState, electra};
+    use crate::beacon::containers::{BeaconState, electra, pq};
+    use crate::beacon::fork::ForkName;
     use crate::beacon::fork_choice;
     use crate::beacon::gossip::test_support::{
         PastAFork, fulu_parent, seen_blocks, slot_start_ms, store, store_finalized_past_a_fork,
@@ -371,7 +434,7 @@ mod tests {
     use crate::beacon::helpers::misc::{
         compute_domain, compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
     };
-    use crate::beacon::helpers::test_state::{secret_key_for, sign_for};
+    use crate::beacon::helpers::test_state::{secret_key_for, sign_for, with_validators_at};
     use crate::beacon::preset;
     use crate::beacon::primitives::{BlsSignature, KzgCommitment, Root, Slot, ValidatorIndex};
 
@@ -700,6 +763,57 @@ mod tests {
         assert_eq!(
             stateful_checks(&store, &block, block.message_hash_tree_root()),
             Outcome::Reject(RejectReason::NotAfterParent)
+        );
+    }
+
+    #[test]
+    fn a_forged_first_pq_block_on_a_pre_fork_parent_is_rejected() {
+        // Invariant: gossip judges a PQ block's XMSS signature even when its parent is pre-fork.
+        //
+        // Fixture state:
+        //
+        //     parent: gloas state in epoch 1, 64 validators, BLS keys
+        //     fork  : EIP-8483 and PQ both at epoch 2
+        //     block : PQ block at the first slot of epoch 2, all-zero signature
+        //
+        // Expected: the parent state advanced through the upgrade rejects the signature.
+        let parent = with_validators_at(ForkName::Gloas, 64);
+        let fork_epoch = compute_epoch_at_slot(parent.slot()) + 1;
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_fork_epoch(ForkName::Eip8483, fork_epoch)
+            .with_fork_epoch(ForkName::Pq, fork_epoch);
+        let mut store = store_with_config(0, config);
+
+        // Store the parent block and cache its post-state, as an imported parent would be.
+        let parent_root = Root::repeat_byte(0x55);
+        store
+            .insert_pending_block(parent_root, fulu_block(parent.slot(), 0, 0))
+            .expect("insert pending parent");
+        store.cache_state(CacheKey::BlockState(parent_root), Arc::new(parent.clone()));
+
+        // The expected proposer of the fork's first slot, so only the signature is wrong.
+        let slot = compute_start_slot_at_epoch(fork_epoch);
+        let proposer =
+            precheck::fixed_proposer(&parent, slot).expect("inside the parent's lookahead");
+        // The bid names the real parent, so the block passes every rule but the signature.
+        let mut body = pq::BeaconBlockBody::empty();
+        body.signed_execution_payload_bid.message.parent_block_root = parent_root;
+        let block = SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
+            message: pq::BeaconBlock {
+                slot,
+                proposer_index: proposer,
+                parent_root,
+                state_root: Root::ZERO,
+                body,
+            },
+            signature: Default::default(),
+        }));
+
+        // A forged block is rejected rather than accepted and recorded as seen.
+        assert_eq!(
+            stateful_checks(&store, &block, block.message_hash_tree_root()),
+            Outcome::Reject(RejectReason::BadSignature)
         );
     }
 
