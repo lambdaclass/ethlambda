@@ -3959,8 +3959,11 @@ impl BlockChainServer {
         // that follows the import cascade runs.
         self.store
             .prune_beacon_optimistic_roots(finalized_slot, finalized.root);
+        // The gloas verdicts share the horizon and keep two entries: the
+        // finalized block's own, and the one of the payload it builds on,
+        // which every finalized block's flag is read from.
         self.store
-            .prune_beacon_block_payload_statuses(finalized_slot);
+            .prune_beacon_block_payload_statuses(finalized_slot, finalized.root);
 
         // Same horizon again: the states of finalized snapshot intervals. Beacon
         // only, since lean prunes them inside `Store::prune_old_data`, and doing
