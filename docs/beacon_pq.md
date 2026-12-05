@@ -160,14 +160,17 @@ Validation is split as the EIP splits it:
   chunk of it matched its signed header. One whose vote block is not imported
   yet is checked again, up to five times 500 ms apart.
 
-A peer sends one aggregate per slot and aggregator, the EIP's _[REJECT]_ of a
+A peer sends one aggregate per slot and aggregator, the EIP's `[REJECT]` of a
 second `AggregateID`: the service remembers the first one each peer sent a
 message about (by peer, not by connection, for as long as the slot is
 tracked), drops every message of that peer about another one, and penalizes
-the peer for each (`waggle_second_aggregate_id`). The node keeps to the rule
-itself: once it holds the header of an aggregate, it sends nothing about
-that aggregate to the peers that sent it another one of the slot and
-aggregator, since it may have asked them for chunks of theirs. The one
+the peer for each (`waggle_second_aggregate_id`). A message of a peer's
+previous connection that is delivered after the peer connected again is
+ignored but for that: the aggregate it names is remembered too. The node
+keeps to the rule itself: once it holds the header of an aggregate, it sends
+nothing about that aggregate to the peers that sent it another one of the
+slot and aggregator, before or after it came to hold the header, since it
+may have asked them for chunks of theirs. The one
 deliberate departure from the EIP's penalties is an aggregate whose
 aggregator is not eligible, which is dropped without one (peers on another
 fork see other aggregators).
