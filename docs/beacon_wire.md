@@ -178,11 +178,11 @@ validated by fulu's gossip rules, or (operations aside) gloas's modified ones
 from the fork on (`ethlambda_state_transition::beacon::gossip`, one module per
 topic family): the checks that need no state run inline in the p2p actor, the
 rest on a bounded `spawn_blocking` task whose verdict comes back to the actor
-(`crate::beacon::verdict`). Two permit pools bound how many of these run at
+(`crate::beacon::verdict`). Permit pools bound how many of these run at
 once, so a burst on one family cannot starve another:
 `gossip_validation_permits` for blocks and columns,
-`attestation_validation_permits` for aggregates, subnet attestations and the
-operation topics. A
+`attestation_validation_permits` for aggregates and subnet attestations, and
+`operation_validation_permits` for the operation topics. A
 mainnet slot carries up to `MAX_COMMITTEES_PER_SLOT *
 TARGET_AGGREGATORS_PER_COMMITTEE` aggregates alone, arriving every slot rather
 than only during a range sync, which is why that traffic needs a pool of its
