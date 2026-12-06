@@ -695,8 +695,33 @@ mod tests {
         assert_eq!(min_attestation_inclusion_delay(&gloas), 1);
     }
 
+    /// Installs the PQ committee configuration for the whole process.
+    /// The other PQ tests of this binary read it from other threads.
+    /// So the test runs alone, in a child process of this test binary.
     #[test]
     fn rotating_committee_geometry_rotates_every_eight_epochs_and_validates_genesis() {
+        // Set to this test's name in the child only.
+        const CHILD: &str = "ETHLAMBDA_ROTATION_TEST_CHILD";
+        // The test's path in this binary, without the crate's name.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!(
+            "{module}::rotating_committee_geometry_rotates_every_eight_epochs_and_validates_genesis"
+        );
+        if std::env::var(CHILD).ok().as_deref() != Some(name.as_str()) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact"])
+                .env(CHILD, &name)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "the child run failed or ran nothing:\n{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         use crate::beacon::helpers::accessors::{
             build_epoch_committees, get_beacon_committee, get_committee_count_per_slot,
         };
