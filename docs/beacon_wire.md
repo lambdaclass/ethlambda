@@ -291,17 +291,21 @@ than its bound is REJECTed (`oversized`) before it is decompressed
 answer is held to the same column bound, after its chunk is read and before it
 is decoded; a chunk over it ends the stream.
 
-Three deliberate departures from the gloas gossip rules, each for want of state
-this node does not keep. Where the specification rejects a message whose block
-failed validation, this node (having no bad-block cache) cannot tell that from
-a block it has not finished importing, so it queues or ignores instead; the
-matching `reject_block_failed_validation` vectors are in `SKIPPED`. An
-`execution_payload` whose block state is not in the cache p2p reads (a parent
-imported moments ago, say) is queued and forwarded to the chain actor, which
-verifies every envelope itself, without being propagated. And a
-`payload_attestation_message` is applied to fork choice after p2p verified its
-signature, with the actor re-checking only the store-state conditions (known
-block, current slot, committee seat).
+A message whose block, or whose block's parent, failed validation is REJECTed
+(`failed_block`) from the bad-block cache (`Store::bad_blocks`): the roots of
+blocks whose import failed on their own contents, or that an execution client's
+`INVALID` verdict removed, bounded at 1024 entries and pruned at finality. A
+block whose parent failed after an execution verdict is IGNOREd
+(`failed_parent`), bellatrix's rule, kept at gloas. A block seen without a
+post-state and not recorded as failed is still importing, and is queued.
+
+Two deliberate departures from the gloas gossip rules remain, each for want of
+state this node does not keep. An `execution_payload` whose block state is not
+in the cache p2p reads (a parent imported moments ago, say) is queued and
+forwarded to the chain actor, which verifies every envelope itself, without
+being propagated. And a `payload_attestation_message` is applied to fork choice
+after p2p verified its signature, with the actor re-checking only the
+store-state conditions (known block, current slot, committee seat).
 
 A gloas `data_column_sidecar` whose block has not been seen, or has no
 post-state yet, is queued like any other, but its gossip verdict is held rather

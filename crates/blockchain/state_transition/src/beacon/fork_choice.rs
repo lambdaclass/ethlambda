@@ -165,7 +165,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ethlambda_storage::{
-    CacheKey, ForkCheckpoints, ProtoArrayError, StorageBackend, TargetBalances, WeightRules,
+    BadBlock, CacheKey, ForkCheckpoints, ProtoArrayError, StorageBackend, TargetBalances,
+    WeightRules,
 };
 use ethlambda_types::ShortRoot;
 use tracing::{debug, error, warn};
@@ -891,10 +892,19 @@ pub fn invalidate_subtree(store: &mut Store, invalid_root: Root) -> usize {
         return 0;
     }
 
-    for (_slot, root) in &doomed {
+    for &(slot, root) in &doomed {
         // No longer merely unvalidated: it is refused. `optimistic_roots` holds
         // only blocks still awaiting an answer.
-        store.remove_beacon_optimistic_root(*root);
+        store.remove_beacon_optimistic_root(root);
+        // Remember every condemned root so gossip and by-root fetches stop
+        // treating it as still importing (its `States` row stays on disk).
+        store.bad_blocks().record(
+            root,
+            BadBlock {
+                slot,
+                execution_verified: true,
+            },
+        );
     }
     store.delete_live_chain_entries(&doomed);
     doomed.len()
@@ -5691,6 +5701,9 @@ pub fn speculate_transition(
 ) -> Option<SpeculativeTransition> {
     let block_root = signed_block.message_hash_tree_root();
     let parent_root = signed_block.parent_root();
+    if store.bad_blocks().contains(&block_root) || store.bad_blocks().contains(&parent_root) {
+        return None;
+    }
     if !matches!(store.has_state(&block_root), Ok(false)) {
         return None;
     }
@@ -5769,6 +5782,92 @@ fn speculated_target_totals(
     compute_target_balances(post_state).ok()
 }
 
+/// Refuse a block whose own root or parent root is already recorded in
+/// [`Store::bad_blocks`]. Read-only: never records an arriving child, because
+/// its proposer signature has not been verified yet.
+fn reject_if_failed_block(store: &Store, block_root: Root, parent_root: Root) -> Result<()> {
+    if store.bad_blocks().contains(&block_root) {
+        return Err(Error::SpecAssert("block previously failed validation"));
+    }
+    if store.bad_blocks().contains(&parent_root) {
+        return Err(Error::SpecAssert(
+            "block.parent_root previously failed validation",
+        ));
+    }
+    Ok(())
+}
+
+/// Record a failed block import in [`Store::bad_blocks`] when `err` condemns
+/// the unsigned block root itself (see [`stf::condemns_block_root`]).
+fn record_failed_block(
+    store: &Store,
+    root: Root,
+    slot: Slot,
+    err: &Error,
+    validity: &PayloadValidity,
+) {
+    if !stf::condemns_block_root(err) {
+        return;
+    }
+    let execution_verified = matches!(
+        validity,
+        PayloadValidity::Validated | PayloadValidity::Invalidated { .. }
+    );
+    store.bad_blocks().record(
+        root,
+        BadBlock {
+            slot,
+            execution_verified,
+        },
+    );
+}
+
+/// Finalize a block's state transition against its execution verdict: on
+/// `Invalidated`, invalidate the condemned branch and record `block_root`;
+/// otherwise record any root-condemning transition error and return the
+/// post-state.
+fn finish_block_transition(
+    store: &mut Store,
+    block_root: Root,
+    parent_root: Root,
+    slot: Slot,
+    payload_validity: &PayloadValidity,
+    transition: Result<BeaconState>,
+) -> Result<BeaconState> {
+    if let PayloadValidity::Invalidated { latest_valid_hash } = payload_validity {
+        if transition
+            .as_ref()
+            .is_err_and(stf::is_execution_payload_invalid)
+        {
+            let index = store.block_index();
+            // `block_root` is not in `index`: this block never imported, which is
+            // why `resolve_invalid_block` takes `parent_root` separately and starts
+            // the walk there. Gated on `is_execution_payload_invalid`: only a block
+            // that passed expected-proposer, signature, header, and
+            // `payload.parent_hash` verification up to
+            // `verify_and_notify_new_payload` may use `latest_valid_hash` to
+            // condemn canonical ancestors.
+            let condemned =
+                resolve_invalid_block(store, &index, block_root, parent_root, *latest_valid_hash);
+            let removed = invalidate_subtree(store, condemned);
+            warn!(
+                block_root = %ShortRoot(&block_root.0),
+                condemned = %ShortRoot(&condemned.0),
+                removed,
+                "Execution layer rejected a payload; invalidated its branch"
+            );
+        }
+        let err = transition.err().unwrap_or(Error::SpecAssert(
+            "the execution layer rejected this block's payload",
+        ));
+        record_failed_block(store, block_root, slot, &err, payload_validity);
+        return Err(err);
+    }
+
+    transition
+        .inspect_err(|err| record_failed_block(store, block_root, slot, err, payload_validity))
+}
+
 /// [`on_block`] with an optional transition computed ahead of time.
 ///
 /// Every check `on_block` makes runs unchanged and in the same order. The only
@@ -5793,6 +5892,13 @@ pub fn on_block_speculative(
 ) -> Result<()> {
     let block_root = signed_block.message_hash_tree_root();
     let parent_root = signed_block.parent_root();
+
+    // Checked before `has_state`: a block removed by `invalidate_subtree` keeps
+    // its row in `Table::States`, so `has_state` alone would answer `Ok(())` on
+    // a re-delivery or accept a child whose parent was already invalidated.
+    // Read-only: an arriving child has not been proposer-verified yet, so it is
+    // refused without recording its own root in `bad_blocks`.
+    reject_if_failed_block(store, block_root, parent_root)?;
 
     // Return early if the block already has a post-state: a re-delivery must
     // not re-run `set_block_timeliness`/`update_proposer_boost_root` below
@@ -5992,29 +6098,14 @@ pub fn on_block_speculative(
     // `sync/optimistic` fixture's last step carries `valid: false` for the
     // rejected block while still requiring its whole branch to disappear, so it
     // cannot be deferred to a success path that never runs.
-    if let PayloadValidity::Invalidated { latest_valid_hash } = payload_validity {
-        let index = store.block_index();
-        // `block_root` is not in `index`: this block never imported, which is
-        // why `resolve_invalid_block` takes `parent_root` separately and starts
-        // the walk there. The `None` and unfindable cases answer `block_root`,
-        // and invalidating an unindexed root removes nothing, which is exactly
-        // "only the block in question dies" for a block that never joined the
-        // tree.
-        let condemned =
-            resolve_invalid_block(store, &index, block_root, parent_root, *latest_valid_hash);
-        let removed = invalidate_subtree(store, condemned);
-        warn!(
-            block_root = %ShortRoot(&block_root.0),
-            condemned = %ShortRoot(&condemned.0),
-            removed,
-            "Execution layer rejected a payload; invalidated its branch"
-        );
-        return Err(transition.err().unwrap_or(Error::SpecAssert(
-            "the execution layer rejected this block's payload",
-        )));
-    }
-
-    let mut state = transition?;
+    let mut state = finish_block_transition(
+        store,
+        block_root,
+        parent_root,
+        signed_block.slot(),
+        payload_validity,
+        transition,
+    )?;
 
     // The block's target balances: the speculation's, or, when its parent's
     // are cached for this epoch and the block slashes no one, those extended.
@@ -8342,6 +8433,372 @@ mod tests {
         );
     }
 
+    #[test]
+    fn on_block_records_root_condemning_failures_and_skips_wrapper_errors() {
+        let committees = CommitteeCache::default();
+
+        // 1. Corrupted outer signature: must NOT poison bad_blocks.
+        {
+            let (config, mut store, mut signed_block) = store_with_valid_child();
+            let block_root = signed_block.message_hash_tree_root();
+            let SignedBeaconBlock::Phase0(inner) = &mut signed_block else {
+                unreachable!("phase0");
+            };
+            inner.signature.0[0] ^= 0xff;
+            assert!(
+                on_block(
+                    &mut store,
+                    signed_block,
+                    &config,
+                    &DataAvailability::NotRequired,
+                    &PayloadValidity::Optimistic,
+                    &committees,
+                )
+                .is_err()
+            );
+            assert!(
+                !store.bad_blocks().contains(&block_root),
+                "bad outer signature must not condemn the unsigned block root"
+            );
+        }
+
+        // 2. Wrong fork wrapper (BLOCK_FORK): must NOT poison bad_blocks.
+        {
+            let (config, mut store, valid_child) = store_with_valid_child();
+            let wrong_fork =
+                SignedBeaconBlock::Altair(crate::beacon::containers::altair::SignedBeaconBlock {
+                    message: crate::beacon::containers::altair::BeaconBlock {
+                        slot: valid_child.slot(),
+                        proposer_index: valid_child.proposer_index(),
+                        parent_root: valid_child.parent_root(),
+                        state_root: Root::ZERO,
+                        body: Default::default(),
+                    },
+                    signature: Default::default(),
+                });
+            let wrong_root = wrong_fork.message_hash_tree_root();
+            assert!(
+                on_block(
+                    &mut store,
+                    wrong_fork,
+                    &config,
+                    &DataAvailability::NotRequired,
+                    &PayloadValidity::Optimistic,
+                    &committees,
+                )
+                .is_err()
+            );
+            assert!(
+                !store.bad_blocks().contains(&wrong_root),
+                "fork wrapper mismatch must not condemn the unsigned block root"
+            );
+        }
+
+        // 2b. Unsigned block with slot <= parent_state.slot() (fails in
+        //     process_slots before verify_block_signature): must NOT poison
+        //     or flush bad_blocks.
+        {
+            let (config, mut store, valid_child) = store_with_valid_child();
+            let valid_root = valid_child.message_hash_tree_root();
+            on_block(
+                &mut store,
+                valid_child.clone(),
+                &config,
+                &DataAvailability::NotRequired,
+                &PayloadValidity::Optimistic,
+                &committees,
+            )
+            .expect("parent imports");
+            let non_advancing = block(valid_child.slot(), valid_root);
+            let non_advancing_root = non_advancing.message_hash_tree_root();
+            assert!(
+                on_block(
+                    &mut store,
+                    non_advancing,
+                    &config,
+                    &DataAvailability::NotRequired,
+                    &PayloadValidity::Optimistic,
+                    &committees,
+                )
+                .is_err()
+            );
+            assert!(
+                !store.bad_blocks().contains(&non_advancing_root),
+                "pre-signature process_slots failure must not populate bad_blocks"
+            );
+        }
+
+        // 2c. Block validly signed by a non-proposer validator key: fails on
+        //     `BLOCK_PROPOSER` before `verify_block_signature` and must NOT
+        //     populate or flush `bad_blocks`.
+        {
+            let (config, mut store, mut wrong_proposer) = store_with_valid_child();
+            let slot = wrong_proposer.slot();
+            let other_proposer = if wrong_proposer.proposer_index() == 0 {
+                1
+            } else {
+                0
+            };
+            let parent_state = store
+                .get_state(&wrong_proposer.parent_root())
+                .expect("get")
+                .expect("parent state");
+            let mut probe_state = (*parent_state).clone();
+            stf::process_slots(&mut probe_state, slot, &config).expect("process_slots");
+            let domain =
+                accessors::get_domain(&probe_state, constants::DOMAIN_BEACON_PROPOSER, None);
+            let key = test_state::secret_key_for(other_proposer as usize);
+            let SignedBeaconBlock::Phase0(inner) = &mut wrong_proposer else {
+                unreachable!("phase0");
+            };
+            inner.message.proposer_index = other_proposer;
+            let block_root = wrong_proposer.message_hash_tree_root();
+            let signing_root = compute_signing_root(block_root, domain);
+            let SignedBeaconBlock::Phase0(inner) = &mut wrong_proposer else {
+                unreachable!("phase0");
+            };
+            inner.signature =
+                BlsSignature(key.sign(signing_root.as_slice(), bls::DST, &[]).to_bytes());
+
+            assert!(
+                on_block(
+                    &mut store,
+                    wrong_proposer,
+                    &config,
+                    &DataAvailability::NotRequired,
+                    &PayloadValidity::Optimistic,
+                    &committees,
+                )
+                .is_err()
+            );
+            assert!(
+                !store.bad_blocks().contains(&block_root),
+                "wrong-proposer block must not populate bad_blocks"
+            );
+        }
+
+        // 3. Valid proposer signature + wrong state root: records with
+        //    execution_verified matching PayloadValidity.
+        for (validity, expected_verified) in [
+            (PayloadValidity::Optimistic, false),
+            (PayloadValidity::Validated, true),
+        ] {
+            let (config, mut store, mut bad_body) = store_with_valid_child();
+            let slot = bad_body.slot();
+            let proposer_index = bad_body.proposer_index();
+            let parent_state = store
+                .get_state(&bad_body.parent_root())
+                .expect("get")
+                .expect("parent state");
+            let mut probe_state = (*parent_state).clone();
+            stf::process_slots(&mut probe_state, slot, &config).expect("process_slots");
+            let domain =
+                accessors::get_domain(&probe_state, constants::DOMAIN_BEACON_PROPOSER, None);
+            let key = test_state::secret_key_for(proposer_index as usize);
+            let SignedBeaconBlock::Phase0(inner) = &mut bad_body else {
+                unreachable!("phase0");
+            };
+            inner.message.state_root = Root::repeat_byte(0x99);
+            let block_root = bad_body.message_hash_tree_root();
+            let signing_root = compute_signing_root(block_root, domain);
+            let SignedBeaconBlock::Phase0(inner) = &mut bad_body else {
+                unreachable!("phase0");
+            };
+            inner.signature =
+                BlsSignature(key.sign(signing_root.as_slice(), bls::DST, &[]).to_bytes());
+
+            assert!(
+                on_block(
+                    &mut store,
+                    bad_body,
+                    &config,
+                    &DataAvailability::NotRequired,
+                    &validity,
+                    &committees,
+                )
+                .is_err()
+            );
+            assert_eq!(
+                store.bad_blocks().get(&block_root),
+                Some(BadBlock {
+                    slot,
+                    execution_verified: expected_verified,
+                })
+            );
+        }
+
+        // 4. PayloadValidity::Invalidated on a signed block records execution_verified: true.
+        {
+            let (config, mut store, signed_block) = store_with_valid_child();
+            let slot = signed_block.slot();
+            let block_root = signed_block.message_hash_tree_root();
+            assert!(
+                on_block(
+                    &mut store,
+                    signed_block,
+                    &config,
+                    &DataAvailability::NotRequired,
+                    &PayloadValidity::Invalidated {
+                        latest_valid_hash: None,
+                    },
+                    &committees,
+                )
+                .is_err()
+            );
+            assert_eq!(
+                store.bad_blocks().get(&block_root),
+                Some(BadBlock {
+                    slot,
+                    execution_verified: true,
+                })
+            );
+        }
+
+        // 5. Unauthenticated block carrying `PayloadValidity::Invalidated` with
+        //    an ancestor `latest_valid_hash` must NOT invalidate or record
+        //    canonical ancestors (nor record itself).
+        {
+            let (config, mut store, parent_block) = store_with_valid_child();
+            let anchor_root = parent_block.parent_root();
+            let parent_slot = parent_block.slot();
+            let parent_root = parent_block.message_hash_tree_root();
+            on_block(
+                &mut store,
+                parent_block,
+                &config,
+                &DataAvailability::NotRequired,
+                &PayloadValidity::Optimistic,
+                &committees,
+            )
+            .expect("parent imports");
+
+            let anchor_el = ExecutionBlockHash::repeat_byte(0xa1);
+            let parent_el = ExecutionBlockHash::repeat_byte(0xa2);
+            store.insert_beacon_el_block_hash(anchor_root, parent_slot - 1, anchor_el);
+            store.insert_beacon_el_block_hash(parent_root, parent_slot, parent_el);
+            store
+                .set_time_ms(seconds_to_milliseconds(
+                    config.seconds_per_slot * (parent_slot + 1),
+                ))
+                .expect("advance clock");
+
+            let forged_child = block(parent_slot + 1, parent_root);
+            let forged_root = forged_child.message_hash_tree_root();
+            assert!(
+                on_block(
+                    &mut store,
+                    forged_child,
+                    &config,
+                    &DataAvailability::NotRequired,
+                    &PayloadValidity::Invalidated {
+                        latest_valid_hash: Some(anchor_el),
+                    },
+                    &committees,
+                )
+                .is_err()
+            );
+            assert!(
+                store.block_index().contains_key(&parent_root),
+                "unauthenticated INVALID verdict must not remove canonical parent"
+            );
+            assert!(
+                !store.bad_blocks().contains(&parent_root),
+                "unauthenticated INVALID verdict must not record canonical parent in bad_blocks"
+            );
+            assert!(!store.bad_blocks().contains(&forged_root));
+        }
+    }
+
+    #[test]
+    fn on_block_refuses_redelivery_and_child_of_invalidated_block_without_recording_child() {
+        let (config, mut store, signed_block) = store_with_valid_child();
+        let slot = signed_block.slot();
+        let block_root = signed_block.message_hash_tree_root();
+        let committees = CommitteeCache::default();
+
+        on_block(
+            &mut store,
+            signed_block.clone(),
+            &config,
+            &DataAvailability::NotRequired,
+            &PayloadValidity::Optimistic,
+            &committees,
+        )
+        .expect("initial optimistic import succeeds");
+        assert!(store.has_state(&block_root).expect("get"));
+
+        // While the parent is still live in `LiveChain` and `States`, marking
+        // it bad stops `speculate_transition` on a timely child (proving the
+        // `bad_blocks` guard rather than `has_state` or `LiveChain` absence).
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                config.seconds_per_slot * (slot + 1),
+            ))
+            .expect("advance clock to child slot");
+        let child = block(slot + 1, block_root);
+        let child_root = child.message_hash_tree_root();
+        assert!(
+            speculate_transition(&store, &child, &config, &committees).is_some(),
+            "before bad_blocks is populated, speculation runs on the timely child"
+        );
+        store.bad_blocks().record(
+            block_root,
+            BadBlock {
+                slot,
+                execution_verified: false,
+            },
+        );
+        assert!(
+            speculate_transition(&store, &child, &config, &committees).is_none(),
+            "bad_blocks stops speculation even while the parent still sits in LiveChain"
+        );
+
+        assert_eq!(invalidate_subtree(&mut store, block_root), 1);
+        assert_eq!(
+            store.bad_blocks().get(&block_root),
+            Some(BadBlock {
+                slot,
+                execution_verified: true,
+            })
+        );
+        // `States` row still exists, yet re-import must fail specifically on
+        // the bad-block guard rather than returning `Ok(())` from `has_state`.
+        assert!(store.has_state(&block_root).expect("get"));
+        assert!(matches!(
+            on_block(
+                &mut store,
+                signed_block,
+                &config,
+                &DataAvailability::NotRequired,
+                &PayloadValidity::Optimistic,
+                &committees,
+            ),
+            Err(Error::SpecAssert("block previously failed validation"))
+        ));
+
+        // An unsigned timely child naming the invalidated root must fail
+        // specifically on the parent bad-block guard without writing itself
+        // into `bad_blocks`.
+        assert!(speculate_transition(&store, &child, &config, &committees).is_none());
+        assert!(matches!(
+            on_block(
+                &mut store,
+                child,
+                &config,
+                &DataAvailability::NotRequired,
+                &PayloadValidity::Optimistic,
+                &committees,
+            ),
+            Err(Error::SpecAssert(
+                "block.parent_root previously failed validation"
+            ))
+        ));
+        assert!(
+            !store.bad_blocks().contains(&child_root),
+            "unsigned children of a bad parent must not populate bad_blocks"
+        );
+    }
+
     /// Imports the valid child with `validity` and `speculation` and reports
     /// everything an import writes that a later reader could tell apart.
     fn import_valid_child(
@@ -8918,9 +9375,26 @@ mod tests {
         // block_0 and chain a survive.
         assert!(index.contains_key(&BLOCK_0));
         assert!(index.contains_key(&CHAIN_A0));
-        // And the invalidated roots are no longer merely optimistic.
+        // And the invalidated roots are no longer merely optimistic, and are
+        // recorded in `bad_blocks` while the surviving branch stays clear.
         assert!(!store.is_beacon_optimistic(CHAIN_B0));
         assert!(!store.is_beacon_optimistic(CHAIN_B1));
+        assert_eq!(
+            store.bad_blocks().get(&CHAIN_B0),
+            Some(BadBlock {
+                slot: 2,
+                execution_verified: true,
+            })
+        );
+        assert_eq!(
+            store.bad_blocks().get(&CHAIN_B1),
+            Some(BadBlock {
+                slot: 3,
+                execution_verified: true,
+            })
+        );
+        assert!(!store.bad_blocks().contains(&BLOCK_0));
+        assert!(!store.bad_blocks().contains(&CHAIN_A0));
     }
 
     #[test]
@@ -8965,6 +9439,10 @@ mod tests {
             removed, 0,
             "obeying this would delete every row from finality upward and \
              leave `get_head` nothing to compute a head from"
+        );
+        assert!(
+            !store.bad_blocks().contains(&CHAIN_B0),
+            "refused finality invalidation must not record the finalized root as bad"
         );
         let index = store.block_index();
         assert!(index.contains_key(&CHAIN_B0));

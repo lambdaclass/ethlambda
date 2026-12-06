@@ -2,6 +2,8 @@
 //! (`specs/fulu/p2p-interface.md`) and gloas's modified one
 //! (`specs/gloas/p2p-interface.md`), with the deviations the design spec lists.
 
+use std::sync::Arc;
+
 use ethlambda_storage::CacheKey;
 use tracing::warn;
 
@@ -143,24 +145,9 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
     let gloas_block = as_gloas(block, "block::stateful_checks");
     let config = store.config();
     let parent_root = block.parent_root();
-    let parent_known = store.has_block(&parent_root);
-    let parent_state = if parent_known {
-        store.cached_state(CacheKey::BlockState(parent_root))
-    } else {
-        None
-    };
-    // [IGNORE] The parent has been seen and passed validation (MAY queue).
-    // A parent without a post-state may have failed, which the specification
-    // rejects; without a bad-block cache this cannot tell failed from not yet
-    // imported, so it queues. See the design spec's deviations. Queues only
-    // a block whose signature verified, though: see `queue_if_signed`.
-    let Some(parent_state) = parent_state else {
-        let reason = if parent_known {
-            QueueReason::ParentNotReady
-        } else {
-            QueueReason::ParentUnknown
-        };
-        return queue_if_signed(store, block, block_root, reason);
+    let parent_state = match resolve_parent_state(store, block, block_root, parent_root) {
+        Ok(state) => state,
+        Err(outcome) => return outcome,
     };
     // [REJECT] After its parent, expected proposer (when the parent's
     // lookahead can answer), known proposer, valid signature.
@@ -255,6 +242,50 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
         return Outcome::Queue(QueueReason::ShufflingUnavailable);
     }
     Outcome::Accept
+}
+
+/// Check [`Store::bad_blocks`] and resolve the parent's cached post-state, or
+/// return the reject/ignore/queue outcome when the parent cannot be used.
+fn resolve_parent_state(
+    store: &Store,
+    block: &SignedBeaconBlock,
+    block_root: Root,
+    parent_root: Root,
+) -> Result<Arc<BeaconState>, Outcome> {
+    // [REJECT] The parent passes validation, except when an execution client
+    // judged the parent's payload (`VALID` or `INVALID`), where bellatrix's
+    // rule answers [IGNORE] instead. Checked before `has_block` and
+    // `cached_state`: a parent removed by `invalidate_subtree` keeps its
+    // `States` row, and one that failed import was never stored.
+    parent_passes_validation(store, parent_root)?;
+    let parent_known = store.has_block(&parent_root);
+    if parent_known && let Some(state) = store.cached_state(CacheKey::BlockState(parent_root)) {
+        return Ok(state);
+    }
+    // [IGNORE] The parent has been seen and passed validation (MAY queue).
+    // A parent not in `bad_blocks` and without a cached post-state is either
+    // not yet seen or still importing, so it is queued once its signature
+    // verifies (see `queue_if_signed`).
+    let reason = if parent_known {
+        QueueReason::ParentNotReady
+    } else {
+        QueueReason::ParentUnknown
+    };
+    Err(queue_if_signed(store, block, block_root, reason))
+}
+
+/// Check whether `parent_root` is recorded in [`Store::bad_blocks`].
+///
+/// Bellatrix's rule: a child whose parent failed after an execution client
+/// judged its payload (`VALID` or `INVALID`) is `IGNORE` rather than `REJECT`.
+fn parent_passes_validation(store: &Store, parent_root: Root) -> Result<(), Outcome> {
+    match store.bad_blocks().get(&parent_root) {
+        None => Ok(()),
+        Some(parent) if parent.execution_verified => {
+            Err(Outcome::Ignore(IgnoreReason::FailedParent))
+        }
+        Some(_) => Err(Outcome::Reject(RejectReason::FailedBlock)),
+    }
 }
 
 /// `state.latest_block_hash`, for a gloas state. `None` for an earlier fork,
@@ -765,10 +796,11 @@ mod tests {
 
     /// The late-invalidation case the IGNORE exists for, on a store where
     /// pruning has run too: the parent descends from the finalized block but
-    /// `invalidate_subtree` has since deleted its `LiveChain` row, above the
-    /// slot pruning reaches.
+    /// `invalidate_subtree` has since deleted its `LiveChain` row and recorded
+    /// it in `bad_blocks` as execution-verified, above the slot pruning
+    /// reaches.
     #[test]
-    fn a_child_of_a_parent_invalidated_above_the_finalized_block_is_queued() {
+    fn a_child_of_a_parent_invalidated_above_the_finalized_block_is_ignored() {
         let PastAFork {
             mut store,
             descendant,
@@ -788,7 +820,7 @@ mod tests {
         assert_eq!(fork_choice::invalidate_subtree(&mut store, descendant), 1);
         assert_eq!(
             stateful_checks(&store, &block, block_root),
-            Outcome::Queue(QueueReason::ParentNotReady)
+            Outcome::Ignore(IgnoreReason::FailedParent)
         );
     }
 

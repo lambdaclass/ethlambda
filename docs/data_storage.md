@@ -885,7 +885,7 @@ where a future pruner is meant to land
 
 ## In-Memory Only (Lost on Restart)
 
-Five `Store` fields never touch the backend directly, `beacon` with the
+Six `Store` fields never touch the backend directly, `beacon` with the
 exceptions its row below names. All are bounded buffers (or, for
 `beacon`, bounded in practice by the validator set and the unfinalized
 window) shared across `Store` clones:
@@ -896,6 +896,7 @@ window) shared across `Store` clones:
 | `known_payloads`    | 512 messages    | Fork-choice-active aggregated proofs                                                     |
 | `gossip_signatures` | 2048 signatures | Raw per-validator XMSS signatures awaiting aggregation (each ~3 KB, so ~6 MB worst case) |
 | `state_cache`       | 32 states       | LRU memoization of block *and* checkpoint post-states (either chain), each held behind an `Arc` so a hit is not a copy; one bound covers both kinds, keyed apart by a small enum, and a miss is just a reconstruction rather than an error |
+| `bad_blocks`        | 1024 roots      | Beacon block roots whose validation failed (import STF failure or execution-layer `INVALID` branch removal), storing `(slot, execution_verified)`, evicting oldest-inserted first (non-refreshing reads) and pruned below finality |
 | `beacon`            | unbounded       | Beacon fork-choice scratch: proposer boost root, block timeliness, equivocating validator indices, latest messages, PoW blocks, and unrealized justifications. Most of it is not persisted: proposer boost resets every slot, pre-gloas timeliness is read only by the same-slot reorg helpers, equivocators come back from replaying attester slashings on sync, latest messages from one epoch of attestations, and PoW blocks stand in for an execution-client call a restarted node would simply make again. The exceptions are a gloas block's timeliness and verified payload (see [ExecutionPayloadEnvelopes and BlockTimeliness](#executionpayloadenvelopes-and-blocktimeliness)) and unrealized justifications: this map is a write-through cache in front of `BeaconUnrealizedJustifications` (see [that table](#beaconunrealizedjustifications) above), so it is not lost, only refilled lazily on the next miss |
 
 The payload buffers evict FIFO when full, and redundant proofs (whose

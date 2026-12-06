@@ -444,7 +444,10 @@ its parent's FULL payload before the parent's envelope is verified
 (`parent_payload_unverified`): the chain actor holds that block until the
 envelope verifies. When the execution client has found that parent's payload
 invalid, nothing will verify it, and the block is ignored instead
-(`parent_payload_invalid`). The aggregate, attestation,
+(`parent_payload_invalid`). A message naming a block (or parent) recorded in
+`Store::bad_blocks` is rejected (`failed_block`), except a `beacon_block` whose
+parent failed after an execution verdict (`VALID` or `INVALID`), which is
+ignored instead (`failed_parent`). The aggregate, attestation,
 `payload_attestation_message`, `execution_payload_bid` and `proposer_preferences`
 topics never answer `queue`. An aggregate or a subnet attestation whose vote
 block is not stored yet, or has no cached post-state yet

@@ -10,10 +10,10 @@
 //!
 //! Deliberate departures from the specification:
 //!
-//! - A voted block seen without a post-state is `IGNORE` where the
-//!   specification rejects it, until a bad-block cache exists. An unseen block
-//!   is `IGNORE` as the specification says; nothing is queued, since the vote
-//!   is only valid within its own slot.
+//! - A voted block recorded in [`Store::bad_blocks`] is rejected
+//!   ([`RejectReason::FailedBlock`]). A seen block not recorded as failed
+//!   whose post-state is not yet stored is `IGNORE`, as is an unseen block;
+//!   nothing is queued, since the vote is only valid within its own slot.
 //! - The head state is read from the state cache, never rebuilt. A miss is
 //!   `IGNORE`, like the other topics' uncached states.
 
@@ -22,7 +22,7 @@ use std::num::NonZeroUsize;
 use ethlambda_storage::CacheKey;
 use lru::LruCache;
 
-use super::{IgnoreReason, Outcome, RejectReason, is_current_slot};
+use super::{IgnoreReason, Outcome, RejectReason, is_current_slot, passes_validation};
 use crate::beacon::bls;
 use crate::beacon::constants::DOMAIN_PTC_ATTESTER;
 use crate::beacon::containers::gloas;
@@ -84,24 +84,37 @@ pub fn cheap_checks(
     Ok(())
 }
 
+/// Verify that the voted block passed validation, has been seen with a
+/// post-state, and sits at `data.slot`.
+fn check_voted_block(store: &Store, data: &gloas::PayloadAttestationData) -> Result<(), Outcome> {
+    // [REJECT] The voted block passes validation. Checked before reading the
+    // block or state because an invalidated block keeps its state row and a
+    // failed import was never stored.
+    passes_validation(store, data.beacon_block_root)?;
+    // [IGNORE] The voted block has been seen.
+    let Some((block_slot, _)) = store.block_slot_and_state_root(&data.beacon_block_root) else {
+        return Err(Outcome::Ignore(IgnoreReason::UnknownBlock));
+    };
+    // A seen block not in `bad_blocks` without a post-state is still importing.
+    match store.has_state(&data.beacon_block_root) {
+        Ok(true) => {}
+        Ok(false) => return Err(Outcome::Ignore(IgnoreReason::StateUnavailable)),
+        Err(_) => return Err(Outcome::Ignore(IgnoreReason::Internal)),
+    }
+    // [IGNORE] The voted block is at the assigned slot.
+    if block_slot != data.slot {
+        return Err(Outcome::Ignore(IgnoreReason::BlockNotAtSlot));
+    }
+    Ok(())
+}
+
 /// The rules that need the voted block and the head state. Runs on a blocking
 /// thread.
 pub fn stateful_checks(store: &Store, message: &gloas::PayloadAttestationMessage) -> Outcome {
     let data = &message.data;
     let validator_index = message.validator_index;
-    // [IGNORE] The voted block has been seen.
-    let Some((block_slot, _)) = store.block_slot_and_state_root(&data.beacon_block_root) else {
-        return Outcome::Ignore(IgnoreReason::UnknownBlock);
-    };
-    // [REJECT] The voted block passes validation: see the module documentation.
-    match store.has_state(&data.beacon_block_root) {
-        Ok(true) => {}
-        Ok(false) => return Outcome::Ignore(IgnoreReason::StateUnavailable),
-        Err(_) => return Outcome::Ignore(IgnoreReason::Internal),
-    }
-    // [IGNORE] The voted block is at the assigned slot.
-    if block_slot != data.slot {
-        return Outcome::Ignore(IgnoreReason::BlockNotAtSlot);
+    if let Err(outcome) = check_voted_block(store, data) {
+        return outcome;
     }
 
     // The committee is read off the head state, as the specification says.

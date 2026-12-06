@@ -1705,13 +1705,7 @@ pub fn process_execution_payload(
         .map(super::deneb::kzg_commitment_to_versioned_hash)
         .collect();
 
-    verify(
-        engine.execution_valid,
-        "verify_and_notify_new_payload(NewPayloadRequest(execution_payload=payload, \
-         versioned_hashes=versioned_hashes, \
-         parent_beacon_block_root=state.latest_block_header.parent_root, \
-         execution_requests=body.execution_requests))",
-    )?;
+    verify(engine.execution_valid, super::NEW_PAYLOAD_ELECTRA)?;
 
     let header = deneb::ExecutionPayloadHeader {
         parent_hash: payload.parent_hash,

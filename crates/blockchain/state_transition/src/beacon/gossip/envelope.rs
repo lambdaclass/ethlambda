@@ -12,12 +12,11 @@
 //!
 //! Deliberate departures from the specification:
 //!
-//! - A block seen without a post-state is [`Outcome::Queue`] where the
-//!   specification rejects it, the same deviation every other topic makes until
-//!   a bad-block cache exists. A block never seen is `Queue` too (the
-//!   specification's "MAY be queued"), and so is a block whose post-state
-//!   exists but is not cached, since the chain actor verifies the signature
-//!   itself.
+//! - A block recorded in [`Store::bad_blocks`] is rejected
+//!   ([`RejectReason::FailedBlock`]). A block never seen is [`Outcome::Queue`]
+//!   (the specification's "MAY be queued"), and so is a block still importing
+//!   or whose post-state exists but is not cached, since the chain actor
+//!   verifies the signature itself.
 //! - The block-independent limits (withdrawal and request counts, and no
 //!   empty transaction) run in [`cheap_checks`], so a message that no block
 //!   could make valid is never queued.

@@ -2236,19 +2236,7 @@ impl P2PServer {
         msg: p2p_protocol::RetryBlockFetch,
         _ctx: &Context<Self>,
     ) {
-        let root = msg.root;
-        // Check if still pending (might have succeeded during backoff)
-        if !self.pending_root_requests.contains_key(&root) {
-            trace!(%root, "Block fetch completed during backoff, skipping retry");
-            return;
-        }
-
-        trace!(%root, "Retrying block fetch after backoff");
-
-        if !fetch_block_from_peer(self, root).await {
-            tracing::error!(%root, "Failed to retry block fetch, giving up");
-            self.pending_root_requests.remove(&root);
-        }
+        retry_block_fetch(self, msg.root).await;
     }
 
     /// A range answer's envelopes are checked and forwarded: ask for the
@@ -2272,18 +2260,7 @@ impl P2PServer {
         msg: p2p_protocol::RetryEnvelopeFetch,
         _ctx: &Context<Self>,
     ) {
-        let block_root = msg.block_root;
-        // Same "might have completed during backoff" guard as
-        // `handle_retry_block_fetch`.
-        if !self.pending_envelope_requests.contains_key(&block_root) {
-            trace!(%block_root, "Envelope fetch completed during backoff, skipping retry");
-            return;
-        }
-        trace!(%block_root, "Retrying envelope fetch after backoff");
-        if !fetch_envelope_from_peer(self, block_root).await {
-            tracing::error!(%block_root, "Failed to retry envelope fetch, giving up");
-            self.pending_envelope_requests.remove(&block_root);
-        }
+        retry_envelope_fetch(self, msg.block_root).await;
     }
 
     #[send_handler]
@@ -2631,6 +2608,10 @@ async fn fetch_missing(server: &mut P2PServer, request: FetchRequest) {
         needs_envelope,
         columns,
     } = request;
+    if server.store.bad_blocks().contains(&block_root) {
+        debug!(%block_root, "Not fetching for a block that failed validation");
+        return;
+    }
     if needs_envelope {
         fetch_missing_envelope(server, block_root).await;
     }
@@ -2652,6 +2633,28 @@ async fn fetch_missing_block(server: &mut P2PServer, root: H256) {
     fetch_block_from_peer(server, root).await;
 }
 
+/// Retry a pending by-root block fetch after backoff, retiring it if the block
+/// failed validation in the meantime.
+async fn retry_block_fetch(server: &mut P2PServer, root: H256) {
+    if server.store.bad_blocks().contains(&root) {
+        server.pending_root_requests.remove(&root);
+        debug!(%root, "Retiring block fetch retry for a block that failed validation");
+        return;
+    }
+    // Check if still pending (might have succeeded during backoff)
+    if !server.pending_root_requests.contains_key(&root) {
+        trace!(%root, "Block fetch completed during backoff, skipping retry");
+        return;
+    }
+
+    trace!(%root, "Retrying block fetch after backoff");
+
+    if !fetch_block_from_peer(server, root).await {
+        tracing::error!(%root, "Failed to retry block fetch, giving up");
+        server.pending_root_requests.remove(&root);
+    }
+}
+
 /// The by-root envelope half of a [`FetchRequest`].
 async fn fetch_missing_envelope(server: &mut P2PServer, block_root: H256) {
     // The chain actor re-asks once per slot for every parent still missing its
@@ -2661,6 +2664,29 @@ async fn fetch_missing_envelope(server: &mut P2PServer, block_root: H256) {
         return;
     }
     fetch_envelope_from_peer(server, block_root).await;
+}
+
+/// Retry a pending by-root envelope fetch after backoff, retiring it if the
+/// block failed validation in the meantime.
+async fn retry_envelope_fetch(server: &mut P2PServer, block_root: H256) {
+    if server.store.bad_blocks().contains(&block_root) {
+        server.pending_envelope_requests.remove(&block_root);
+        debug!(
+            %block_root,
+            "Retiring envelope fetch retry for a block that failed validation"
+        );
+        return;
+    }
+    // Same "might have completed during backoff" guard as `retry_block_fetch`.
+    if !server.pending_envelope_requests.contains_key(&block_root) {
+        trace!(%block_root, "Envelope fetch completed during backoff, skipping retry");
+        return;
+    }
+    trace!(%block_root, "Retrying envelope fetch after backoff");
+    if !fetch_envelope_from_peer(server, block_root).await {
+        tracing::error!(%block_root, "Failed to retry envelope fetch, giving up");
+        server.pending_envelope_requests.remove(&block_root);
+    }
 }
 
 /// The by-root column half of a [`FetchRequest`].
@@ -6482,5 +6508,69 @@ mod tests {
         // of this one's.
         assert_ne!(server.pending_column_requests[&root].lookup, stale);
         assert_eq!(server.outbound_requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fetch_missing_and_retries_skip_and_retire_bad_blocks() {
+        let (mut server, _, _) = column_server().await;
+        let bad_root = H256::repeat_byte(0x71);
+        server.store.bad_blocks().record(
+            bad_root,
+            ethlambda_storage::BadBlock {
+                slot: 4,
+                execution_verified: false,
+            },
+        );
+
+        fetch_missing(
+            &mut server,
+            FetchRequest {
+                block_root: bad_root,
+                needs_block: true,
+                needs_envelope: true,
+                columns: vec![1],
+            },
+        )
+        .await;
+        assert!(server.outbound_requests.is_empty());
+        assert!(server.pending_root_requests.is_empty());
+        assert!(server.pending_envelope_requests.is_empty());
+        assert!(server.pending_column_requests.is_empty());
+
+        // In-flight retries retire cleanly once their root is recorded as bad.
+        let retried_root = H256::repeat_byte(0x72);
+        fetch_missing_columns(&mut server, retried_root, vec![1]).await;
+        let lookup = server.pending_column_requests[&retried_root].lookup;
+        let requests_before = server.outbound_requests.len();
+        server.pending_root_requests.insert(
+            retried_root,
+            PendingRequest {
+                attempts: 1,
+                failed_peers: HashSet::new(),
+            },
+        );
+        server.pending_envelope_requests.insert(
+            retried_root,
+            PendingRequest {
+                attempts: 1,
+                failed_peers: HashSet::new(),
+            },
+        );
+        server.store.bad_blocks().record(
+            retried_root,
+            ethlambda_storage::BadBlock {
+                slot: 5,
+                execution_verified: true,
+            },
+        );
+
+        retry_block_fetch(&mut server, retried_root).await;
+        retry_envelope_fetch(&mut server, retried_root).await;
+        req_resp::handlers::retry_column_lookup(&mut server, retried_root, lookup).await;
+
+        assert!(!server.pending_root_requests.contains_key(&retried_root));
+        assert!(!server.pending_envelope_requests.contains_key(&retried_root));
+        assert!(!server.pending_column_requests.contains_key(&retried_root));
+        assert_eq!(server.outbound_requests.len(), requests_before);
     }
 }
