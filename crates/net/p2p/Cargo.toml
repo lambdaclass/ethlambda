@@ -73,19 +73,20 @@ rand = "0.8"
 # against with nothing in the manifest saying so.
 #
 # The commit is ethrex's `spawned-v0.9-full` branch (ethrex's Spawned 0.8
-# adoption ported to the 0.9 unified start, on the same spawned git rev as
-# this workspace), not a release tag: every ethrex tag so far is on an older
-# Spawned, and the discovery server and peer table this crate starts are
-# Spawned actors, so a tag would run a second, older actor runtime beside ours.
+# adoption ported to the 0.9 unified start, on the same crates.io spawned
+# 0.9.0 as this workspace), not a release tag: every ethrex tag so far is on
+# an older Spawned, and the discovery server and peer table this crate starts
+# are Spawned actors, so a tag would run a second, older actor runtime beside
+# ours.
 # Move back to a tag once ethrex releases on Spawned 0.9.
 #
 # Until then the commit is reachable only from that PR's branch. A squash merge
 # and branch deletion there would leave it unreachable, and a build without a
 # cached copy could no longer fetch it: re-pin to the merge commit on ethrex
 # `main` (or a tag) as soon as that PR merges.
-ethrex-p2p = { git = "https://github.com/lambdaclass/ethrex", rev = "dec5be06827bab9fccc3581382b81bb91d295cf2" }
-ethrex-rlp = { git = "https://github.com/lambdaclass/ethrex", rev = "dec5be06827bab9fccc3581382b81bb91d295cf2" }
-ethrex-common = { git = "https://github.com/lambdaclass/ethrex", rev = "dec5be06827bab9fccc3581382b81bb91d295cf2" }
+ethrex-p2p = { git = "https://github.com/lambdaclass/ethrex", rev = "2b305e7a6df4e07100ad5922103b5a0920697d1b" }
+ethrex-rlp = { git = "https://github.com/lambdaclass/ethrex", rev = "2b305e7a6df4e07100ad5922103b5a0920697d1b" }
+ethrex-common = { git = "https://github.com/lambdaclass/ethrex", rev = "2b305e7a6df4e07100ad5922103b5a0920697d1b" }
 
 # `rand` seeds the throwaway signing keys the ENR tests build records with.
 secp256k1.workspace = true

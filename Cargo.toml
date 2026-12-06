@@ -92,15 +92,14 @@ hex = "0.4"
 hmac = "0.12"
 base64 = "0.22"
 
-# Spawned 0.8.0: deferred replies, OTP lifecycle and deterministic runtime adapters.
+# Spawned 0.9.0: unified start, deferred replies, OTP lifecycle and
+# deterministic runtime adapters.
 # Keep these direct dependencies on the same release to share actor types.
 # `metrics`: the actor runtime's own counters (mailbox depth, queue wait,
 # handler time, actor exits), appended to `/metrics` by ethlambda-rpc.
-# Pinned to a spawned git rev (the 0.9 unified start API) until 0.9.0 is on
-# crates.io; then move all three to `version = "0.9.0"`.
-spawned-concurrency = { git = "https://github.com/lambdaclass/spawned", rev = "8a9ace9d7bc5ed6098ab38a1d912f454193286ef", features = ["metrics"] }
-spawned-rt = { git = "https://github.com/lambdaclass/spawned", rev = "8a9ace9d7bc5ed6098ab38a1d912f454193286ef" }
-spawned-test = { git = "https://github.com/lambdaclass/spawned", rev = "8a9ace9d7bc5ed6098ab38a1d912f454193286ef" }
+spawned-concurrency = { version = "0.9.0", features = ["metrics"] }
+spawned-rt = "0.9.0"
+spawned-test = "0.9.0"
 tokio = "1.0"
 tokio-util = "0.7"
 
