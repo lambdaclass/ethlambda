@@ -63,16 +63,15 @@ use axum::{
     routing::{get, post},
 };
 use ethlambda_blockchain::{
-    BuildAttributes, EventBus, FeeRecipients, PreparedPayloads, SyncStatusController, Topic,
+    BuildAttributes, EventBus, FeeRecipients, ForkchoiceUpdates, PreparedPayloads,
+    SyncStatusController, Topic,
     metrics::SyncStatus,
     payload_attributes::{
         FeeRecipientSource, GloasProposal, ProposalError, building_forkchoice_state,
         gloas_fee_recipient, payload_attributes_v4, prepare_gloas_proposal,
     },
 };
-use ethlambda_engine::{
-    CustodyColumns, EngineClient, building::BuiltGloasPayload, types::ClientVersionV1,
-};
+use ethlambda_engine::{EngineClient, building::BuiltGloasPayload, types::ClientVersionV1};
 use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     block_production::{
@@ -117,6 +116,7 @@ use ethlambda_types::{
             },
         },
         fork::ForkName,
+        fork_choice::PayloadStatus,
         primitives::{
             BlsSignature, Bytes32, ExecutionAddress, ExecutionBlockHash, HashTreeRoot as _,
             KzgProof, Slot,
@@ -139,16 +139,14 @@ use crate::beacon::{
     emit_accepted,
     graffiti::{self, OwnVersion},
     proposal::{
-        Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, operation_candidates, prepared_build,
-        randao_verification, refuse_future_slot, require_gloas_slot,
+        Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, map_build_refused,
+        operation_candidates, prepared_build, randao_verification, refuse_future_slot,
+        require_gloas_slot,
     },
     ptc::require_gloas_or_absent,
     validator::head,
 };
 use crate::shared::content::{Encoding, with_consensus_version};
-// The node's custody set as the Beacon API's handles carry it, renamed so it
-// cannot be confused with the engine's bitfield of the same name.
-use crate::CustodyColumns as NodeCustodyColumns;
 
 /// How long `publishExecutionPayloadEnvelope` waits for a block this node has
 /// not imported yet.
@@ -442,12 +440,12 @@ async fn post_produce_block(
     Extension(market): Extension<SharedBuilderMarket>,
     Extension(sync_pool): Extension<SharedSyncCommitteePool>,
     Extension(fee_recipients): Extension<FeeRecipients>,
-    Extension(custody): Extension<NodeCustodyColumns>,
     Extension(cache): Extension<PayloadCache>,
     Extension(OwnVersion(own_version)): Extension<OwnVersion>,
     Extension(sync_status): Extension<SyncStatusController>,
     ahead: Option<Extension<PreparedPayloads>>,
     admission: Option<Extension<RpcAdmission>>,
+    forkchoice: Option<Extension<ForkchoiceUpdates>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -524,12 +522,12 @@ async fn post_produce_block(
         &store,
         &RpcAdmission::of(admission),
         engine.as_ref(),
+        forkchoice.as_ref().map(|Extension(updates)| updates),
         &market,
         &builder_config,
         &ptc_pool,
         &sync_pool,
         &fee_recipients,
-        &custody,
         ahead.as_ref().map(|Extension(ahead)| ahead),
         &own_version,
         slot,
@@ -743,6 +741,7 @@ struct Prepared {
     proposer: u64,
     head_root: H256,
     head_slot: Slot,
+    head_payload_status: Option<PayloadStatus>,
     /// The parent envelope's requests when building on its full payload and
     /// the parent is gloas; empty otherwise.
     parent_requests: ExecutionRequests,
@@ -783,12 +782,12 @@ async fn produce(
     store: &Store,
     admission: &RpcAdmission,
     engine: Option<&EngineClient>,
+    forkchoice_updates: Option<&ForkchoiceUpdates>,
     market: &SharedBuilderMarket,
     builder_config: &BuilderConfig,
     ptc_pool: &SharedPayloadAttestationPool,
     sync_pool: &SharedSyncCommitteePool,
     fee_recipients: &FeeRecipients,
-    custody: &NodeCustodyColumns,
     ahead: Option<&PreparedPayloads>,
     own_version: &ClientVersionV1,
     slot: Slot,
@@ -824,8 +823,8 @@ async fn produce(
                     build_local(
                         store,
                         engine,
+                        forkchoice_updates,
                         fee_recipient,
-                        custody,
                         &prepared,
                         ahead,
                         slot,
@@ -1257,6 +1256,7 @@ fn prepare(
         proposer,
         head_root,
         head_slot,
+        head_payload_status,
         parent_requests,
         preferences,
         pubkey_indices,
@@ -1279,6 +1279,7 @@ fn prepare(
         proposer,
         head_root,
         head_slot,
+        head_payload_status,
         parent_requests,
         preferences,
         parent_payload_gas_limit,
@@ -1320,13 +1321,21 @@ fn verify_randao_reveal(
 async fn build_local(
     store: &Store,
     engine: &EngineClient,
+    forkchoice_updates: Option<&ForkchoiceUpdates>,
     fee_recipient: (ExecutionAddress, FeeRecipientSource),
-    custody: &NodeCustodyColumns,
     prepared: &Prepared,
     ahead: Option<&PreparedPayloads>,
     slot: Slot,
 ) -> Result<LocalBuild, ApiError> {
-    let built = build_payload(store, engine, fee_recipient, custody, prepared, ahead).await?;
+    let built = build_payload(
+        store,
+        engine,
+        forkchoice_updates,
+        fee_recipient,
+        prepared,
+        ahead,
+    )
+    .await?;
     let bundle = &built.blobs_bundle;
     if bundle.commitments.len() != bundle.blobs.len()
         || bundle.proofs.len()
@@ -1394,8 +1403,8 @@ fn fee_recipient_for(
 async fn build_payload(
     store: &Store,
     engine: &EngineClient,
+    forkchoice_updates: Option<&ForkchoiceUpdates>,
     fee_recipient: (ExecutionAddress, FeeRecipientSource),
-    custody: &NodeCustodyColumns,
     prepared: &Prepared,
     ahead: Option<&PreparedPayloads>,
 ) -> Result<BuiltGloasPayload, ApiError> {
@@ -1404,7 +1413,7 @@ async fn build_payload(
         building_forkchoice_state(store, prepared.head_root, prepared.inputs.head_block_hash);
     let attributes = payload_attributes_v4(&prepared.inputs, fee_recipient);
     let slot = prepared.inputs.slot_number;
-    let key = BuildAttributes::V4(attributes.clone());
+    let key = BuildAttributes::V4(attributes);
     if let Some(payload_id) = prepared_build(ahead, slot, forkchoice.head_block_hash, &key).await {
         match engine.get_payload_v6(payload_id).await {
             Ok(built) => {
@@ -1416,14 +1425,21 @@ async fn build_payload(
             }
         }
     }
-    let custody_columns = CustodyColumns::from_indices(custody.0.iter().copied());
-    let (status, payload_id) = engine
-        .forkchoice_updated_v4_with_attributes(&forkchoice, &attributes, custody_columns)
+    let Some(forkchoice_updates) = forkchoice_updates else {
+        warn!("No forkchoice sender configured to start a payload build");
+        return Err(ApiError::ServiceUnavailable(
+            "the execution client did not start building",
+        ));
+    };
+    let (status, payload_id) = forkchoice_updates
+        .start_build(
+            prepared.head_root,
+            prepared.head_payload_status,
+            forkchoice,
+            key,
+        )
         .await
-        .map_err(|err| {
-            warn!(%err, "forkchoiceUpdatedV4 with payload attributes failed");
-            ApiError::ServiceUnavailable("the execution client did not start building")
-        })?;
+        .map_err(|err| map_build_refused(slot, "forkchoiceUpdatedV4", err))?;
     let Some(payload_id) = payload_id else {
         warn!(status = ?status.status, "The execution client declined to build a payload");
         return Err(ApiError::ServiceUnavailable(
@@ -2279,25 +2295,39 @@ mod tests {
         engine: Option<EngineClient>,
         sync: SyncStatus,
     ) -> Router {
-        with_node_extensions(routes().with_state(store), engine, sync)
+        let app = routes().with_state(store.clone());
+        with_node_extensions(app, &store, engine, sync)
     }
 
     /// `app` with every extension `produceBlockV4` reads but the payload
-    /// cache, which `routes()` layers itself.
-    fn with_node_extensions(app: Router, engine: Option<EngineClient>, sync: SyncStatus) -> Router {
-        app.layer(Extension(engine))
+    /// cache, which `routes()` layers itself. With an engine, that includes a
+    /// standalone ordered `forkchoiceUpdated` sender to start builds through.
+    fn with_node_extensions(
+        app: Router,
+        store: &Store,
+        engine: Option<EngineClient>,
+        sync: SyncStatus,
+    ) -> Router {
+        let forkchoice = engine
+            .as_ref()
+            .map(|engine| ForkchoiceUpdates::standalone(engine.clone(), store.clone(), None));
+        let router = app
+            .layer(Extension(engine))
             .layer(Extension(SyncStatusController::new(sync)))
             .layer(Extension(SharedSyncCommitteePool::default()))
             .layer(Extension(SharedPayloadAttestationPool::default()))
             .layer(Extension(SharedBuilderMarket::default()))
             .layer(Extension(FeeRecipients::default()))
-            .layer(Extension(NodeCustodyColumns::default()))
             .layer(Extension(OwnVersion(Arc::new(ClientVersionV1 {
                 code: "LA".to_string(),
                 name: "ethlambda".to_string(),
                 version: "ethlambda/test".to_string(),
                 commit: "0x3c4d7e8f".to_string(),
-            }))))
+            }))));
+        match forkchoice {
+            Some(forkchoice) => router.layer(Extension(forkchoice)),
+            None => router,
+        }
     }
 
     fn produce_request(slot: Slot, query: &str, body: &str) -> Request<Body> {
@@ -2414,6 +2444,56 @@ mod tests {
         // the request gets as far as the engine check.
         let (status, _) = respond(produce_app(store, None), with_reveal(&infinity, "")).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// When a gloas head flips `Empty -> Full` before the ordered forkchoice
+    /// sender starts the build, `produceBlockV4` refuses the stale build with
+    /// 503.
+    #[tokio::test]
+    async fn produce_block_v4_returns_503_when_gloas_head_payload_status_flips() {
+        let state = state_to_build_on();
+        let (store, head_root) = beacon_store_with_config(state.clone(), config());
+        store.set_head_payload_status(head_root, PayloadStatus::Empty);
+
+        // Point the ordered sender at a separate store whose same head flipped
+        // to Full, deterministically triggering `BuildRefused::HeadMoved`.
+        let (moved_store, moved_head_root) = beacon_store_with_config(state.clone(), config());
+        assert_eq!(moved_head_root, head_root);
+        moved_store.set_head_payload_status(moved_head_root, PayloadStatus::Full);
+
+        let engine = super::super::validator_client_tests::fake_execution_client(0).await;
+        let forkchoice = ForkchoiceUpdates::standalone(engine.clone(), moved_store, None);
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(Some(engine)))
+            .layer(Extension(forkchoice))
+            .layer(Extension(SyncStatusController::new(SyncStatus::Synced)))
+            .layer(Extension(SharedSyncCommitteePool::default()))
+            .layer(Extension(SharedPayloadAttestationPool::default()))
+            .layer(Extension(SharedBuilderMarket::default()))
+            .layer(Extension(FeeRecipients::default()))
+            .layer(Extension(OwnVersion(Arc::new(ClientVersionV1 {
+                code: "LA".to_string(),
+                name: "ethlambda".to_string(),
+                version: "ethlambda/test".to_string(),
+                commit: "0x3c4d7e8f".to_string(),
+            }))));
+
+        let infinity = hex::encode(bls::G2_POINT_AT_INFINITY);
+        let request = Request::post(format!(
+            "/eth/v4/validator/blocks/{}?randao_reveal=0x{infinity}&include_payload=true&skip_randao_verification",
+            state.slot() + 1
+        ))
+        .header("eth-consensus-version", "gloas")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(EMPTY_CONFIG))
+        .unwrap();
+        let (status, json) = respond(app, request).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(
+            json["message"],
+            "the head moved while the payload build was being started"
+        );
     }
 
     #[tokio::test]
@@ -3100,8 +3180,8 @@ mod tests {
                 get(get_envelope),
             )
             .layer(Extension(cache.clone()))
-            .with_state(store);
-        let app = with_node_extensions(app, Some(engine), SyncStatus::Synced);
+            .with_state(store.clone());
+        let app = with_node_extensions(app, &store, Some(engine), SyncStatus::Synced);
         ProducingNode { app, cache, head }
     }
 
@@ -3827,6 +3907,7 @@ mod tests {
             proposer: get_beacon_proposer_index(state).unwrap(),
             head_root: H256::repeat_byte(5),
             head_slot: state.slot() - 1,
+            head_payload_status: None,
             parent_requests: requests.clone(),
             preferences: None,
             parent_payload_gas_limit: ParentPayloadGasLimit::Absent,
@@ -3989,6 +4070,7 @@ mod tests {
                 proposer: get_beacon_proposer_index(&state).unwrap(),
                 head_root: H256::repeat_byte(5),
                 head_slot: state.slot() - 1,
+                head_payload_status: None,
                 parent_requests,
                 preferences: None,
                 parent_payload_gas_limit: ParentPayloadGasLimit::Absent,

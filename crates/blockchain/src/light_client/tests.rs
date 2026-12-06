@@ -1164,7 +1164,7 @@ async fn the_chain_actor_publishes_without_and_for_subscribers() {
     };
 
     let head = chain.import_finalizing(anchor, start + 1, EVERYONE, (epoch, anchor));
-    server.recompute_beacon_head().await;
+    server.recompute_beacon_head(None);
     let latest = store.latest_light_client().load_full();
     assert_eq!(latest.optimistic.as_ref().unwrap().attested_root, anchor);
 
@@ -1172,7 +1172,7 @@ async fn the_chain_actor_publishes_without_and_for_subscribers() {
     let mut subscription = bus.subscribe_topics(&[OPTIMISTIC]);
     server.events = crate::events::ChainEvents::new(bus, &store);
     chain.import_finalizing(head, start + 2, EVERYONE, (epoch, anchor));
-    server.recompute_beacon_head().await;
+    server.recompute_beacon_head(None);
     let Some(crate::events::Received::Event(event)) = subscription.recv().await else {
         panic!("expected the optimistic update");
     };

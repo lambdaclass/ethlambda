@@ -1609,9 +1609,10 @@ impl ChainEvents {
     /// again when the payload status of an unchanged head went from empty to
     /// full or back.
     ///
-    /// Called at the end of `recompute_beacon_head`, where every beacon head
-    /// and finality move ends, and before its `forkchoiceUpdated` round trip
-    /// when the head's payload is already `VALID`. Only `head` and both
+    /// Called at the end of `recompute_beacon_head` when the head's payload is
+    /// already `VALID` or there is no `forkchoiceUpdated` answer to wait for,
+    /// and otherwise once that answer is applied (`on_forkchoice_answered`),
+    /// so every beacon head and finality move ends here. Only `head` and both
     /// `head_v2` emissions are gated, against [`HEAD_EVENT_RECENCY_SLOTS`] of
     /// `wall_clock_slot`; beacon has no justified-checkpoint topic.
     pub(crate) fn publish_beacon_changes(&mut self, store: &Store, wall_clock_slot: u64) {
