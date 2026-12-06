@@ -9,6 +9,7 @@ use lru::LruCache;
 
 use crate::active_balance_cache::ActiveBalanceCache;
 use crate::api::{StorageBackend, StorageReadView, StorageReadViewExt, StorageWriteBatch, Table};
+use crate::bad_blocks::BadBlocks;
 use crate::committee_cache::CommitteeCache;
 use crate::error::Error;
 use crate::liveness::ObservedLiveness;
@@ -1615,6 +1616,12 @@ pub struct Store {
     /// node's own API), which is why it lives on the `Store` all three share.
     /// See [`ObservedLiveness`]. Always empty on lean.
     observed_liveness: Arc<ObservedLiveness>,
+    /// Beacon blocks whose validation failed, bounded and pruned at finality.
+    /// Written by fork choice on import failure or execution-layer
+    /// invalidation, and read by P2P gossip, P2P fetches, and the chain actor
+    /// through their shared `Store` clones. See [`BadBlocks`]. Always empty on
+    /// lean.
+    bad_blocks: Arc<BadBlocks>,
     /// The highest head slot this node's peers report in `Status` that it has
     /// not already imported, as P2P last published it, or [`UNSET_SLOT`]
     /// while no connected peer reports one. Written by P2P, read by the chain
@@ -2295,6 +2302,7 @@ impl Store {
             state_rebuilds,
             committee_cache: Arc::new(CommitteeCache::default()),
             observed_liveness: Arc::new(ObservedLiveness::default()),
+            bad_blocks: Arc::new(BadBlocks::default()),
             network_head: Arc::new(AtomicU64::new(UNSET_SLOT)),
             judged_head_slot: Arc::new(AtomicU64::new(UNSET_SLOT)),
             active_balance_cache: Arc::new(ActiveBalanceCache::default()),
@@ -3853,6 +3861,12 @@ impl Store {
     /// `Store`. See [`ObservedLiveness`].
     pub fn observed_liveness(&self) -> &ObservedLiveness {
         &self.observed_liveness
+    }
+
+    /// The beacon blocks that failed validation, shared by every clone of this
+    /// `Store`. See [`BadBlocks`].
+    pub fn bad_blocks(&self) -> &BadBlocks {
+        &self.bad_blocks
     }
 
     /// The highest head slot this node's peers report that it has not already
@@ -8300,6 +8314,19 @@ mod tests {
         let clone = store.clone();
         clone.observed_liveness().record(3, 7);
         assert!(store.observed_liveness().is_live(3, 7));
+    }
+
+    #[test]
+    fn bad_blocks_is_shared_across_store_clones() {
+        let store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let clone = store.clone();
+        let root = H256::repeat_byte(0x42);
+        let entry = crate::BadBlock {
+            slot: 9,
+            execution_verified: true,
+        };
+        clone.bad_blocks().record(root, entry);
+        assert_eq!(store.bad_blocks().get(&root), Some(entry));
     }
 
     #[test]

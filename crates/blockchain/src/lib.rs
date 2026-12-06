@@ -790,6 +790,19 @@ impl Wait {
     }
 }
 
+/// Result of one read-only walk over stored-but-unimported ancestors in the DB.
+enum DbAncestorWalk {
+    /// The walk reached a root recorded in [`Store::bad_blocks`].
+    Failed {
+        failed_root: H256,
+        child_of_failed: H256,
+    },
+    /// `root` is stored in the DB and its parent already has a post-state.
+    Ready { root: H256, hops: Vec<(H256, H256)> },
+    /// `root` is missing from the DB and must be fetched from peers.
+    Missing { root: H256, hops: Vec<(H256, H256)> },
+}
+
 /// What [`BlockChainServer::process_block`] did with the block it was given.
 ///
 /// The distinction exists for [`BlockChainServer::process_or_pend_block`]:
@@ -3228,6 +3241,16 @@ impl BlockChainServer {
             return None;
         }
 
+        // Checked before `has_state`: a block removed by `invalidate_subtree`
+        // keeps its `States` row, so `has_state` alone would treat a
+        // re-delivery as imported and cascade its children. Read-only: an
+        // arriving child has not been proposer-verified yet, so it is dropped
+        // without recording its own root in `bad_blocks`.
+        if self.is_failed_block(&block_root) || self.is_failed_block(&parent_root) {
+            self.discard_pending_subtree(block_root);
+            return None;
+        }
+
         // Beacon: a block whose post-state is already here needs no work.
         // `fork_choice::on_block` also returns early on a root that already
         // has a post-state now (`Store::has_state`, the specification's own
@@ -3291,124 +3314,7 @@ impl BlockChainServer {
             .has_state(&parent_root)
             .expect("DB read should succeed")
         {
-            if self.store.chain() == Chain::Beacon
-                && let Err(err) =
-                    self.precheck_before_waiting(&signed_block, block_root, Wait::Parent)
-            {
-                warn!(
-                    %slot,
-                    proposer,
-                    block_root = %ShortRoot(&block_root.0),
-                    parent_root = %ShortRoot(&parent_root.0),
-                    %err,
-                    "Refusing a block before it waits for its parent"
-                );
-                // Only this copy is refused. A block's root does not commit
-                // to its signature, so anything parked on this root keeps
-                // waiting for a validly signed copy, as it does after a
-                // failed import; discarding it would let any peer that
-                // answers with a garbled signature drop a parked chain.
-                return None;
-            }
-            info!(%slot, %parent_root, %block_root, "Block parent missing, storing as pending");
-            timings.guards_end = Some(Instant::now());
-            timings.parent_wait_start = timings.parent_wait_start.or(timings.guards_end);
-            self.held_timings.insert(block_root, timings);
-
-            // Resolve the actual missing ancestor by walking the chain. A stale entry
-            // can occur when a cached ancestor was itself received and became pending
-            // with its own missing parent — the children still point to the old value.
-            //
-            // An entry also goes stale the other way: the recorded ancestor gets a
-            // post-state while a block between it and this one is still missing,
-            // e.g. one dropped for lack of an execution verdict after its parent
-            // imported. Following it would land on an imported block, which the
-            // DB walk below re-queues as a no-op, so the real gap would never be
-            // retried or requested. Stop there; the DB walk finds the gap.
-            let mut missing_root = parent_root;
-            while let Some(&ancestor) = self.pending_block_parents.get(&missing_root) {
-                if self
-                    .store
-                    .has_state(&ancestor)
-                    .expect("DB read should succeed")
-                {
-                    break;
-                }
-                missing_root = ancestor;
-            }
-
-            self.pending_block_parents.insert(block_root, missing_root);
-
-            // Persist block data to DB (no LiveChain entry — invisible to fork choice)
-            self.store
-                .insert_pending_block(block_root, signed_block)
-                .expect("DB insert should succeed");
-
-            // Store only the H256 reference in memory
-            self.pending_blocks
-                .entry(parent_root)
-                .or_default()
-                .insert(block_root);
-
-            // Walk up through DB: if missing_root is already stored from a previous
-            // session, the actual missing block is further up the chain.
-            // Note: this loop always terminates — blocks reference parents by hash,
-            // so a cycle would require a hash collision. `block_entry` reads just
-            // the two fields this walk needs and decodes per chain, unlike
-            // `get_block_header`, which is lean-only.
-            while let Some((_, ancestor_parent_root)) = self.store.block_entry(&missing_root) {
-                if self
-                    .store
-                    .has_state(&ancestor_parent_root)
-                    .expect("DB read should succeed")
-                {
-                    // Held for its custody columns: its parent has a state
-                    // because it already reached the availability gate, and
-                    // re-importing it would only hold it again. Its release
-                    // (`release_block_if_columns_complete`) is what imports it
-                    // and cascades to this block through `pending_blocks`.
-                    // Without this, every child of a held block re-ran its
-                    // import: on a mainnet follower's first range batch after
-                    // a checkpoint sync, the 68 blocks behind the first one
-                    // re-held it 68 times over 54 s while its columns were
-                    // already on their way.
-                    if self.blocks_awaiting_columns.contains_key(&missing_root)
-                        || self.envelopes.is_block_held(&missing_root)
-                    {
-                        return None;
-                    }
-                    // Parent state available — enqueue for processing, cascade
-                    // handles the rest via the outer loop.
-                    let fetched = self
-                        .store
-                        .get_signed_block(&missing_root)
-                        .expect("header and parent state exist, so the full signed block must too")
-                        .unwrap();
-                    // A block taken back out of storage has no arrival to
-                    // report, so its clock starts at the moment it was taken.
-                    let mut fetched_timings =
-                        self.held_timings.remove(&missing_root).unwrap_or_else(|| {
-                            let mut fresh = ImportTimings::starting_now();
-                            fresh.source = timings.source;
-                            fresh
-                        });
-                    fetched_timings.parent_wait_end = Some(Instant::now());
-                    queue.push_back((fetched, fetched_timings));
-                    return None;
-                }
-                // Block exists but parent doesn't have state — register as pending
-                // so the cascade works when the true ancestor arrives
-                self.pending_blocks
-                    .entry(ancestor_parent_root)
-                    .or_default()
-                    .insert(missing_root);
-                self.pending_block_parents
-                    .insert(missing_root, ancestor_parent_root);
-                missing_root = ancestor_parent_root;
-            }
-
-            // Request the actual missing block from network
-            self.request_missing_block(missing_root);
+            self.pend_block_for_missing_parent(signed_block, block_root, timings, queue);
             return None;
         }
 
@@ -3526,6 +3432,12 @@ impl BlockChainServer {
                     %err,
                     "Failed to process block"
                 );
+                // Only discard parked children when the failure condemned
+                // `block_root` itself (bad signature / fork-mismatch copies
+                // leave parked chains waiting for a valid copy).
+                if self.is_failed_block(&block_root) {
+                    self.discard_pending_subtree(block_root);
+                }
 
                 // Deliberately not `Held`: an import that failed on this
                 // block's own contents fails the same way every time it is
@@ -3534,6 +3446,211 @@ impl BlockChainServer {
                 None
             }
         }
+    }
+
+    /// Whether `root` is recorded in [`Store::bad_blocks`].
+    pub(crate) fn is_failed_block(&self, root: &H256) -> bool {
+        self.store.bad_blocks().contains(root)
+    }
+
+    /// Park a block whose parent has no post-state yet, unless its ancestor
+    /// chain already ends at a block recorded in [`Store::bad_blocks`].
+    fn pend_block_for_missing_parent(
+        &mut self,
+        signed_block: SignedBeaconBlock,
+        block_root: H256,
+        mut timings: ImportTimings,
+        queue: &mut VecDeque<(SignedBeaconBlock, ImportTimings)>,
+    ) {
+        let slot = signed_block.slot();
+        let proposer = signed_block.proposer_index();
+        let parent_root = signed_block.parent_root();
+        if self.store.chain() == Chain::Beacon
+            && let Err(err) = self.precheck_before_waiting(&signed_block, block_root, Wait::Parent)
+        {
+            warn!(
+                %slot,
+                proposer,
+                block_root = %ShortRoot(&block_root.0),
+                parent_root = %ShortRoot(&parent_root.0),
+                %err,
+                "Refusing a block before it waits for its parent"
+            );
+            // Only this copy is refused. A block's root does not commit
+            // to its signature, so anything parked on this root keeps
+            // waiting for a validly signed copy, as it does after a
+            // failed import; discarding it would let any peer that
+            // answers with a garbled signature drop a parked chain.
+            return;
+        }
+        let Some(missing_root) = self.resolve_missing_parent_in_memory(block_root, parent_root)
+        else {
+            return;
+        };
+        let walk = self.inspect_pending_db_chain(missing_root);
+        if let DbAncestorWalk::Failed {
+            failed_root,
+            child_of_failed,
+        } = walk
+        {
+            self.pending_block_parents.remove(&child_of_failed);
+            self.discard_pending_subtree(failed_root);
+            self.discard_pending_subtree(child_of_failed);
+            self.discard_pending_subtree(block_root);
+            return;
+        }
+
+        info!(%slot, %parent_root, %block_root, "Block parent missing, storing as pending");
+        let source = timings.source;
+        timings.guards_end = Some(Instant::now());
+        timings.parent_wait_start = timings.parent_wait_start.or(timings.guards_end);
+        self.held_timings.insert(block_root, timings);
+        self.pending_block_parents.insert(block_root, missing_root);
+
+        // Persist block data to DB (no LiveChain entry: invisible to fork choice)
+        self.store
+            .insert_pending_block(block_root, signed_block)
+            .expect("DB insert should succeed");
+
+        // Store only the H256 reference in memory
+        self.pending_blocks
+            .entry(parent_root)
+            .or_default()
+            .insert(block_root);
+
+        self.apply_pending_db_walk(walk, source, queue);
+    }
+
+    /// Walk `pending_block_parents` to find the earliest unimported ancestor.
+    /// Returns `None` after cleaning up if any ancestor is already recorded in
+    /// [`Store::bad_blocks`].
+    fn resolve_missing_parent_in_memory(
+        &mut self,
+        block_root: H256,
+        parent_root: H256,
+    ) -> Option<H256> {
+        // Resolve the actual missing ancestor by walking the chain. A stale entry
+        // can occur when a cached ancestor was itself received and became pending
+        // with its own missing parent: the children still point to the old value.
+        //
+        // An entry also goes stale the other way: the recorded ancestor gets a
+        // post-state while a block between it and this one is still missing,
+        // e.g. one dropped for lack of an execution verdict after its parent
+        // imported. Following it would land on an imported block, which the
+        // DB walk below re-queues as a no-op, so the real gap would never be
+        // retried or requested. Stop there; the DB walk finds the gap.
+        let mut missing_root = parent_root;
+        while let Some(&ancestor) = self.pending_block_parents.get(&missing_root) {
+            // Checked before `has_state`: an invalidated ancestor keeps its
+            // `States` row.
+            if self.is_failed_block(&ancestor) {
+                self.pending_block_parents.remove(&missing_root);
+                self.discard_pending_subtree(ancestor);
+                self.discard_pending_subtree(missing_root);
+                self.discard_pending_subtree(block_root);
+                return None;
+            }
+            if self
+                .store
+                .has_state(&ancestor)
+                .expect("DB read should succeed")
+            {
+                break;
+            }
+            missing_root = ancestor;
+        }
+        Some(missing_root)
+    }
+
+    /// Single read-only walk over stored-but-unimported ancestors in the DB.
+    ///
+    /// Running this before `insert_pending_block` avoids writing dead-branch
+    /// rows to disk and avoids decoding full signed beacon blocks twice.
+    fn inspect_pending_db_chain(&self, mut cursor: H256) -> DbAncestorWalk {
+        let mut hops = Vec::new();
+        // Note: this loop always terminates because blocks reference parents by
+        // hash, so a cycle would require a hash collision. `block_entry` reads
+        // just the two fields this walk needs and decodes per chain, unlike
+        // `get_block_header`, which is lean-only.
+        while let Some((_, ancestor_parent_root)) = self.store.block_entry(&cursor) {
+            // Checked before `has_state`: an invalidated ancestor keeps its
+            // `States` row.
+            if self.is_failed_block(&cursor) {
+                return DbAncestorWalk::Failed {
+                    failed_root: cursor,
+                    child_of_failed: cursor,
+                };
+            }
+            if self.is_failed_block(&ancestor_parent_root) {
+                return DbAncestorWalk::Failed {
+                    failed_root: ancestor_parent_root,
+                    child_of_failed: cursor,
+                };
+            }
+            if self
+                .store
+                .has_state(&ancestor_parent_root)
+                .expect("DB read should succeed")
+            {
+                return DbAncestorWalk::Ready { root: cursor, hops };
+            }
+            hops.push((cursor, ancestor_parent_root));
+            cursor = ancestor_parent_root;
+        }
+        DbAncestorWalk::Missing { root: cursor, hops }
+    }
+
+    /// Apply the registrations collected by [`Self::inspect_pending_db_chain`]
+    /// and either re-enqueue an unblocked stored ancestor or fetch the missing
+    /// root from the network.
+    fn apply_pending_db_walk(
+        &mut self,
+        walk: DbAncestorWalk,
+        source: Option<BlockSource>,
+        queue: &mut VecDeque<(SignedBeaconBlock, ImportTimings)>,
+    ) {
+        let (root, hops, ready) = match walk {
+            DbAncestorWalk::Failed { .. } => return,
+            DbAncestorWalk::Ready { root, hops } => (root, hops, true),
+            DbAncestorWalk::Missing { root, hops } => (root, hops, false),
+        };
+        // Register intermediate stored blocks as pending so the cascade works
+        // when the true ancestor arrives.
+        for (child, parent) in hops {
+            self.pending_blocks.entry(parent).or_default().insert(child);
+            self.pending_block_parents.insert(child, parent);
+        }
+        if !ready {
+            self.request_missing_block(root);
+            return;
+        }
+        // Held for its custody columns: its parent has a state because it
+        // already reached the availability gate, and re-importing it would
+        // only hold it again. Its release (`release_block_if_columns_complete`)
+        // is what imports it and cascades to this block through
+        // `pending_blocks`. Without this, every child of a held block re-ran
+        // its import: on a mainnet follower's first range batch after a
+        // checkpoint sync, the 68 blocks behind the first one re-held it 68
+        // times over 54 s while its columns were already on their way.
+        if self.blocks_awaiting_columns.contains_key(&root) || self.envelopes.is_block_held(&root) {
+            return;
+        }
+        // Parent state available: enqueue for processing, cascade handles the
+        // rest via the outer loop.
+        let fetched = self
+            .store
+            .get_signed_block(&root)
+            .expect("header and parent state exist, so the full signed block must too")
+            .unwrap();
+        // A block taken back out of storage has no arrival to report, so its
+        // clock starts at the moment it was taken.
+        let mut fetched_timings = self.held_timings.remove(&root).unwrap_or_else(|| {
+            let mut fresh = ImportTimings::starting_now();
+            fresh.source = source;
+            fresh
+        });
+        fetched_timings.parent_wait_end = Some(Instant::now());
+        queue.push_back((fetched, fetched_timings));
     }
 
     /// Run the post-import reaggregation pass and publish the resulting
@@ -3571,6 +3688,10 @@ impl BlockChainServer {
     /// grows a chain argument. Deduplication is the p2p layer's too, keyed on
     /// the root.
     fn request_missing_block(&mut self, block_root: H256) {
+        if self.is_failed_block(&block_root) {
+            self.discard_pending_subtree(block_root);
+            return;
+        }
         if let Some(ref p2p) = self.p2p {
             let _ = p2p
                 .fetch_block(FetchRequest {
@@ -3910,12 +4031,12 @@ impl BlockChainServer {
     /// [`Store::prune_finalized_states`]), which shares this horizon and these
     /// two call sites; lean does that in `Store::prune_old_data` instead.
     ///
-    /// Also bounds the three beacon scratch caches with the same horizon, the
-    /// execution-hash cache, the payload-link cache and the optimistic-root
-    /// set, which is why the finalized slot is read before the "nothing is
-    /// held" early return rather than after it: all four share a horizon and
-    /// these two call sites, but the caches fill on every beacon import
-    /// whether or not anything is being held for its columns.
+    /// Also bounds the beacon scratch caches with the same horizon: the
+    /// execution-hash cache, the payload-link cache, the optimistic-root set,
+    /// the payload-status map, and the bad-block cache. The finalized slot is
+    /// read before the "nothing is held" early return because all of them
+    /// share this horizon and these two call sites, while filling on beacon
+    /// activity whether or not anything is being held for its columns.
     ///
     /// The held-block half is a no-op whenever nothing is held, which is always
     /// true on lean; the cache halves are no-ops there too, since only a beacon
@@ -3961,6 +4082,7 @@ impl BlockChainServer {
             .prune_beacon_optimistic_roots(finalized_slot, finalized.root);
         self.store
             .prune_beacon_block_payload_statuses(finalized_slot);
+        self.store.bad_blocks().prune(finalized_slot);
 
         // Same horizon again: the states of finalized snapshot intervals. Beacon
         // only, since lean prunes them inside `Store::prune_old_data`, and doing
@@ -4060,6 +4182,15 @@ impl BlockChainServer {
     /// ever delivers this message there.
     async fn on_checked_data_columns(&mut self, sidecars: Vec<DataColumnSidecar>) {
         for sidecar in sidecars {
+            // A sidecar may have passed p2p's checks just before its parent
+            // (fulu) or block (gloas) failed import or was invalidated.
+            // Dropping it here avoids storing columns for a dead block and
+            // avoids firing the debug assertion below.
+            if self.is_failed_block(&beacon_columns::awaited_root(&sidecar))
+                || self.is_failed_block(&sidecar.block_root())
+            {
+                continue;
+            }
             #[cfg(debug_assertions)]
             {
                 use ethlambda_state_transition::beacon::gossip::{
@@ -4152,6 +4283,15 @@ impl BlockChainServer {
             .collect();
 
         for (block_root, slot) in held {
+            if self.is_failed_block(&block_root)
+                || self
+                    .store
+                    .block_entry(&block_root)
+                    .is_some_and(|(_, parent)| self.is_failed_block(&parent))
+            {
+                self.discard_pending_subtree(block_root);
+                continue;
+            }
             let present = self
                 .store
                 .data_column_indices_for(slot, &block_root)
@@ -6106,6 +6246,271 @@ mod tests {
         // ordering) — so this holds whether or not that attempt itself
         // succeeds, and it does not hang either way.
         assert!(!server.blocks_awaiting_columns.contains_key(&parent_root));
+    }
+
+    #[tokio::test]
+    async fn child_and_grandchild_of_failed_block_are_dropped_without_fetching() {
+        let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, keyed_bare_state())
+            .expect("insert");
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                GENESIS_TIME + 5 * Config::mainnet().seconds_per_slot,
+            ))
+            .unwrap();
+        let (mut server, p2p) = beacon_server_recording(store);
+        let config = server.store.config();
+
+        let bad_root = H256::repeat_byte(0xbb);
+        server.store.bad_blocks().record(
+            bad_root,
+            ethlambda_storage::BadBlock {
+                slot: 1,
+                execution_verified: false,
+            },
+        );
+
+        // Direct child of a failed block: dropped immediately, never parked,
+        // never fetched, and never recorded into `bad_blocks`.
+        let child = signed_by_proposer(fulu_block(bad_root, 2, 0), &config);
+        let child_root = child.message_hash_tree_root();
+        server
+            .on_block(child.clone(), ImportTimings::default())
+            .await;
+        assert!(server.pending_blocks.is_empty());
+        assert!(p2p.fetches.lock().unwrap().is_empty());
+        assert!(!server.store.bad_blocks().contains(&child_root));
+
+        // Grandchild whose parent was stored in DB before the bad ancestor was
+        // recorded: the DB walk discovers `bad_root` and drops the chain
+        // without issuing a fetch.
+        server
+            .store
+            .insert_pending_block(child_root, child)
+            .expect("insert pending child");
+        let grandchild = signed_by_proposer(fulu_block(child_root, 3, 0), &config);
+        let grandchild_root = grandchild.message_hash_tree_root();
+        server.on_block(grandchild, ImportTimings::default()).await;
+        assert!(server.pending_blocks.is_empty());
+        assert!(server.pending_block_parents.is_empty());
+        assert!(p2p.fetches.lock().unwrap().is_empty());
+        assert!(!server.store.has_block(&grandchild_root));
+        assert!(!server.store.bad_blocks().contains(&grandchild_root));
+
+        // Pending-chain memory walk (`pending_block_parents`) hitting a failed
+        // ancestor even when that ancestor still carries a stale `States` row
+        // (post-`invalidate_subtree`): discards the parked chain and never
+        // persists or fetches the arriving descendant.
+        let stale_bad = H256::repeat_byte(0xbc);
+        server
+            .store
+            .insert_state(stale_bad, keyed_bare_state())
+            .expect("insert stale state");
+        server.store.bad_blocks().record(
+            stale_bad,
+            ethlambda_storage::BadBlock {
+                slot: 1,
+                execution_verified: true,
+            },
+        );
+        let mid_root = H256::repeat_byte(0xbd);
+        server.pending_block_parents.insert(mid_root, stale_bad);
+        server
+            .pending_blocks
+            .entry(stale_bad)
+            .or_default()
+            .insert(mid_root);
+        let desc = signed_by_proposer(fulu_block(mid_root, 3, 0), &config);
+        let desc_root = desc.message_hash_tree_root();
+        server.on_block(desc, ImportTimings::default()).await;
+        assert!(server.pending_blocks.is_empty());
+        assert!(server.pending_block_parents.is_empty());
+        assert!(p2p.fetches.lock().unwrap().is_empty());
+        assert!(!server.store.has_block(&desc_root));
+    }
+
+    #[tokio::test]
+    async fn process_or_pend_err_arm_discards_children_only_when_block_is_marked_bad() {
+        let mut store = beacon_store(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, keyed_bare_state())
+            .expect("insert");
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                GENESIS_TIME + 5 * Config::mainnet().seconds_per_slot,
+            ))
+            .unwrap();
+        let mut server = beacon_server(store);
+        let config = server.store.config();
+
+        // Bad outer signature copy: fails import without entering `bad_blocks`,
+        // so parked children waiting on this root remain parked.
+        let unsigned = bare_block(2, H256::ZERO);
+        let unsigned_root = unsigned.message_hash_tree_root();
+        let parked_child = H256::repeat_byte(0xd1);
+        server
+            .pending_blocks
+            .entry(unsigned_root)
+            .or_default()
+            .insert(parked_child);
+        server
+            .pending_block_parents
+            .insert(parked_child, unsigned_root);
+        server.on_block(unsigned, ImportTimings::default()).await;
+        assert!(!server.store.bad_blocks().contains(&unsigned_root));
+        assert!(
+            server
+                .pending_blocks
+                .get(&unsigned_root)
+                .is_some_and(|kids| kids.contains(&parked_child)),
+            "a bad-signature copy must not discard parked children"
+        );
+
+        // Expected-proposer signed block on the matching fork that fails STF
+        // (recorded in `bad_blocks`): its `Err` arm discards parked children.
+        let mut bad_body = bare_block(2, H256::ZERO);
+        if let SignedBeaconBlock::Phase0(inner) = &mut bad_body {
+            inner.message.state_root = H256::repeat_byte(0x99);
+        }
+        let signed_bad = signed_by_proposer(bad_body, &config);
+        let signed_bad_root = signed_bad.message_hash_tree_root();
+        let doomed_child = H256::repeat_byte(0xd2);
+        server
+            .pending_blocks
+            .entry(signed_bad_root)
+            .or_default()
+            .insert(doomed_child);
+        server
+            .pending_block_parents
+            .insert(doomed_child, signed_bad_root);
+        server.on_block(signed_bad, ImportTimings::default()).await;
+        assert!(server.store.bad_blocks().contains(&signed_bad_root));
+        assert!(!server.pending_blocks.contains_key(&signed_bad_root));
+        assert!(!server.pending_block_parents.contains_key(&doomed_child));
+    }
+
+    #[tokio::test]
+    async fn redrive_held_blocks_discards_held_block_when_parent_fails() {
+        let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, keyed_bare_state())
+            .expect("insert");
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                GENESIS_TIME + 5 * Config::mainnet().seconds_per_slot,
+            ))
+            .unwrap();
+        let (mut server, p2p) = beacon_server_recording(store);
+        server.custody_columns = CUSTODY.to_vec();
+        let config = server.store.config();
+
+        let held = signed_by_proposer(fulu_block_with_commitments(&server.store, 2), &config);
+        let held_root = held.message_hash_tree_root();
+        let parent_root = held.parent_root();
+        server.on_block(held, ImportTimings::default()).await;
+        assert!(server.blocks_awaiting_columns.contains_key(&held_root));
+        p2p.fetches.lock().unwrap().clear();
+
+        server.store.bad_blocks().record(
+            parent_root,
+            ethlambda_storage::BadBlock {
+                slot: 0,
+                execution_verified: true,
+            },
+        );
+        server.redrive_held_blocks().await;
+
+        assert!(!server.blocks_awaiting_columns.contains_key(&held_root));
+        assert!(
+            p2p.fetches.lock().unwrap().is_empty(),
+            "a held block whose parent failed must not re-ask for columns"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_checked_data_columns_drops_sidecar_for_failed_parent_without_panicking() {
+        let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                GENESIS_TIME + 5 * Config::mainnet().seconds_per_slot,
+            ))
+            .unwrap();
+        let mut server = beacon_server(store);
+        let parent_root = H256::repeat_byte(0xaa);
+        let block = fulu_block(parent_root, 2, 1);
+        let block_root = block.message_hash_tree_root();
+        let sidecar = sidecar_for(&block, 0);
+
+        server.store.bad_blocks().record(
+            parent_root,
+            ethlambda_storage::BadBlock {
+                slot: 1,
+                execution_verified: true,
+            },
+        );
+
+        server
+            .on_checked_data_columns(vec![DataColumnSidecar::Fulu(sidecar)])
+            .await;
+        assert!(!server.store.has_data_column(2, &block_root, 0));
+
+        // Own block_root failed while parent is clean: dropped by both
+        // `on_checked_data_columns` and `park_data_columns` without storing
+        // or persisting into `PendingDataColumns`.
+        let valid_parent = H256::repeat_byte(0xab);
+        let failed_block = fulu_block(valid_parent, 2, 1);
+        let failed_sidecar = DataColumnSidecar::Fulu(sidecar_for(&failed_block, 1));
+        let failed_block_root = failed_sidecar.block_root();
+        server.store.bad_blocks().record(
+            failed_block_root,
+            ethlambda_storage::BadBlock {
+                slot: 2,
+                execution_verified: false,
+            },
+        );
+
+        let (mut park_server, p2p) = beacon_server_recording(server.store.clone());
+        park_server
+            .on_checked_data_columns(vec![failed_sidecar.clone()])
+            .await;
+        assert!(!park_server.store.has_data_column(2, &failed_block_root, 1));
+
+        park_server.park_data_columns(vec![failed_sidecar]);
+        assert!(p2p.checks.lock().unwrap().is_empty());
+        assert!(park_server.sidecars_awaiting_parent.is_empty());
+    }
+
+    #[test]
+    fn evict_held_blocks_at_or_below_finality_prunes_bad_blocks() {
+        let mut server = beacon_server(beacon_store(GENESIS_TIME, 32));
+        let below = H256::repeat_byte(1);
+        let at = H256::repeat_byte(2);
+        let above = H256::repeat_byte(3);
+        for (root, slot) in [(below, 31), (at, 32), (above, 33)] {
+            server.store.bad_blocks().record(
+                root,
+                ethlambda_storage::BadBlock {
+                    slot,
+                    execution_verified: false,
+                },
+            );
+        }
+
+        server.evict_held_blocks_at_or_below_finality();
+
+        assert!(!server.store.bad_blocks().contains(&below));
+        assert!(server.store.bad_blocks().contains(&at));
+        assert!(server.store.bad_blocks().contains(&above));
     }
 
     /// A beacon server scheduling gloas at `gloas_epoch` (never, for `None`),

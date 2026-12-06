@@ -331,10 +331,17 @@ impl BlockChainServer {
             .await;
     }
 
-    /// Verify `held` against its block, or put it back in the queue for what it
-    /// is waiting on. `true` when the envelope was verified and recorded.
-    async fn apply_or_hold_envelope(&mut self, held: HeldEnvelope) -> bool {
-        let root = held.envelope.message.beacon_block_root;
+    /// Whether `held` needs no further work because its block failed, its
+    /// payload is already decided (invalidated or verified), or this exact
+    /// envelope was already rejected or queued for the engine.
+    fn envelope_already_settled(&self, root: H256, envelope_root: H256) -> bool {
+        if self.is_failed_block(&root) {
+            trace!(
+                block_root = %ShortRoot(&root.0),
+                "Dropping an envelope whose block failed validation"
+            );
+            return true;
+        }
         if self
             .store
             .beacon_block_payload_status(root)
@@ -344,30 +351,35 @@ impl BlockChainServer {
                 block_root = %ShortRoot(&root.0),
                 "Dropping an envelope whose payload the execution client found invalid"
             );
-            return false;
+            return true;
         }
         if self.store.has_verified_payload(&root) {
             trace!(
                 block_root = %ShortRoot(&root.0),
                 "Dropping an envelope whose payload is already verified"
             );
-            return false;
+            return true;
         }
         // Before any work: a copy the execution client already refused costs
         // nothing.
-        if self.envelopes.is_rejected(&held.envelope_root) {
+        if self.envelopes.is_rejected(&envelope_root) {
             trace!(
                 block_root = %ShortRoot(&root.0),
                 "Dropping an envelope the execution client already rejected"
             );
-            return false;
+            return true;
         }
-        if self
-            .envelopes
+        self.envelopes
             .awaiting_engine
             .get(&root)
-            .is_some_and(|other| other.envelope_root == held.envelope_root)
-        {
+            .is_some_and(|other| other.envelope_root == envelope_root)
+    }
+
+    /// Verify `held` against its block, or put it back in the queue for what it
+    /// is waiting on. `true` when the envelope was verified and recorded.
+    async fn apply_or_hold_envelope(&mut self, held: HeldEnvelope) -> bool {
+        let root = held.envelope.message.beacon_block_root;
+        if self.envelope_already_settled(root, held.envelope_root) {
             return false;
         }
 
@@ -847,7 +859,8 @@ impl BlockChainServer {
     /// Whether `parent_root`'s envelope is neither held in any queue nor
     /// verified (nor its payload found invalid), so asking for it can help.
     fn parent_envelope_is_unaccounted_for(&self, parent_root: &H256) -> bool {
-        !self.envelopes.awaiting_block.contains_key(parent_root)
+        !self.is_failed_block(parent_root)
+            && !self.envelopes.awaiting_block.contains_key(parent_root)
             && !self.envelopes.awaiting_import.contains_key(parent_root)
             && !self.envelopes.awaiting_columns.contains_key(parent_root)
             && !self.envelopes.awaiting_engine.contains_key(parent_root)
@@ -867,7 +880,13 @@ impl BlockChainServer {
             .iter()
             .map(|(&root, held)| (root, held.slot))
             .collect();
+        let mut dropped = false;
         for (root, slot) in held {
+            if self.is_failed_block(&root) {
+                self.envelopes.awaiting_columns.remove(&root);
+                dropped = true;
+                continue;
+            }
             let present = self
                 .store
                 .data_column_indices_for(slot, &root)
@@ -883,6 +902,9 @@ impl BlockChainServer {
             } else {
                 self.request_missing_columns(root, missing);
             }
+        }
+        if dropped {
+            self.publish_envelope_queues();
         }
     }
 
@@ -2175,6 +2197,73 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_failed_parent_is_not_asked_for_its_envelope() {
+        let (mut server, p2p) =
+            crate::tests::beacon_server_recording(beacon_store(GENESIS_TIME, 0));
+        let parent = H256::repeat_byte(5);
+        server.envelopes.blocks_awaiting_parent_payload.insert(
+            parent,
+            HashMap::from([(H256::repeat_byte(6), held_child(3))]),
+        );
+        server.store.bad_blocks().record(
+            parent,
+            ethlambda_storage::BadBlock {
+                slot: 2,
+                execution_verified: true,
+            },
+        );
+
+        server.redrive_missing_envelopes();
+
+        assert!(p2p.fetches.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn envelopes_for_a_failed_block_are_dropped_on_arrival_and_column_redrive() {
+        let case = Case::new("get_head", TIEBREAK);
+        let mut server = case.server(12);
+        let p2p = std::sync::Arc::new(crate::tests::RecordingP2P::default());
+        server.p2p = Some(p2p.clone());
+        server.custody_columns = vec![0];
+        let parent_block = case.block(PARENT);
+        let root = parent_block.message_hash_tree_root();
+        let envelope = case.envelope(PARENT_ENVELOPE);
+        assert_eq!(envelope.message.beacon_block_root, root);
+
+        // Import and then invalidate `PARENT` so it retains a stale `States`
+        // row (the real post-`invalidate_subtree` shape) while being recorded
+        // in `bad_blocks`.
+        server
+            .on_block(parent_block, ImportTimings::default())
+            .await;
+        assert!(server.store.has_state(&root).unwrap());
+        assert_eq!(fork_choice::invalidate_subtree(&mut server.store, root), 1);
+        assert!(server.store.has_state(&root).unwrap());
+        assert!(server.store.bad_blocks().contains(&root));
+
+        assert!(
+            !server
+                .apply_or_hold_envelope(HeldEnvelope::new(envelope.clone(), 2, 0))
+                .await
+        );
+        assert!(!server.store.has_verified_payload(&root));
+        assert!(server.envelopes.awaiting_block.is_empty());
+        assert!(server.envelopes.awaiting_import.is_empty());
+
+        server
+            .envelopes
+            .awaiting_columns
+            .insert(root, HeldEnvelope::new(envelope, 2, 0));
+        server.redrive_envelopes_awaiting_columns();
+        assert!(!server.envelopes.awaiting_columns.contains_key(&root));
+        assert!(p2p.fetches.lock().unwrap().is_empty());
+    }
+
+    #[test]
     #[cfg_attr(
         not(feature = "beacon-spec-tests"),
         ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
@@ -3177,6 +3266,19 @@ pub(crate) mod tests {
         assert!(!index.contains_key(&full), "the FULL child goes");
         assert!(index.contains_key(&empty), "the EMPTY child stays");
         assert!(server.store.has_verified_payload(&q));
+        assert!(
+            server
+                .store
+                .bad_blocks()
+                .get(&full)
+                .is_some_and(|bad| bad.execution_verified),
+            "invalidated FULL child is recorded in bad_blocks"
+        );
+        assert!(
+            !server.store.bad_blocks().contains(&p),
+            "gloas parent stays out of bad_blocks so its EMPTY branch stays valid"
+        );
+        assert!(!server.store.bad_blocks().contains(&empty));
     }
 
     #[tokio::test]

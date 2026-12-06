@@ -18,10 +18,10 @@
 //! Both are shared with [`super::aggregate`], which explains them in more
 //! depth:
 //!
-//! - **"Block passes validation" becomes "post-state is cached"**: an
-//!   uncached vote-block state is [`IgnoreReason::StateUnavailable`], not
-//!   the specification's `REJECT`. The vector this cannot satisfy
-//!   (`reject_block_failed_validation`) is skipped, not forced to pass.
+//! - **Uncached post-state is `IGNORE`**: a vote block recorded in
+//!   [`Store::bad_blocks`] is rejected ([`RejectReason::FailedBlock`]); a seen
+//!   block not recorded as failed whose post-state is uncached (still
+//!   importing or evicted) is [`IgnoreReason::StateUnavailable`].
 //! - **The attester's signature is checked before any committee
 //!   derivation.** The specification checks committee membership first;
 //!   this checks the pubkey-only signature first instead, so a forged
@@ -45,7 +45,7 @@ use lru::LruCache;
 
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
-    is_gloas_slot, verify_attestation_payload_status,
+    is_gloas_slot, verify_attestation_payload_status, voted_block_state,
 };
 use crate::beacon::bls;
 use crate::beacon::config::Config;
@@ -59,6 +59,7 @@ use crate::beacon::helpers::misc::{
 };
 use crate::beacon::preset;
 use crate::beacon::primitives::{CommitteeIndex, Epoch, HashTreeRoot as _, Slot, ValidatorIndex};
+#[cfg(test)]
 use ethlambda_storage::CacheKey;
 
 /// Accepted subnet attestations by `(target_epoch, attester_index)`.
@@ -172,12 +173,11 @@ pub fn stateful_checks(store: &Store, attestation: &SingleAttestation, subnet_id
     let data = &attestation.data;
     let beacon_block_root = data.beacon_block_root;
 
-    // [IGNORE] The block being voted for has been seen.
-    if !store.has_block(&beacon_block_root) {
-        return Outcome::Ignore(IgnoreReason::UnknownBlock);
-    }
-    let Some(state) = store.cached_state(CacheKey::BlockState(beacon_block_root)) else {
-        return Outcome::Ignore(IgnoreReason::StateUnavailable);
+    // [REJECT] The block being voted for passes validation, and [IGNORE] it
+    // has been seen with a cached post-state.
+    let state = match voted_block_state(store, beacon_block_root) {
+        Ok(state) => state,
+        Err(outcome) => return outcome,
     };
 
     let target_epoch = data.target.epoch;

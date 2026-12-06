@@ -18,7 +18,7 @@ use tracing::debug;
 
 use super::{
     IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlockColumns, SeenColumns,
-    finalized_ancestry, finalized_start_slot, is_future_slot,
+    finalized_ancestry, finalized_start_slot, is_future_slot, passes_validation,
 };
 use crate::beacon::bls;
 use crate::beacon::config::Config;
@@ -93,6 +93,12 @@ pub fn cheap_checks(
 pub fn stateful_checks(store: &Store, sidecar: &DataColumnSidecar) -> Outcome {
     let signed_header = &sidecar.signed_block_header;
     let header = &signed_header.message;
+    // [REJECT] The sidecar's parent block passes validation. Checked before
+    // `has_block` and `cached_state` because an invalidated parent keeps its
+    // state row and a failed import was never stored.
+    if let Err(outcome) = passes_validation(store, header.parent_root) {
+        return outcome;
+    }
     let parent_known = store.has_block(&header.parent_root);
     let parent_state = if parent_known {
         store.cached_state(CacheKey::BlockState(header.parent_root))
@@ -428,6 +434,9 @@ fn judge_header(
     signed_header: &SignedBeaconBlockHeader,
 ) -> Result<Result<(), ChainVerdict>, ethlambda_storage::Error> {
     let header = &signed_header.message;
+    if let Err(outcome) = passes_validation(store, header.parent_root) {
+        return Ok(Err(ChainVerdict::Drop(outcome)));
+    }
     let Some(parent_state) = store.get_state(&header.parent_root)? else {
         // Parked rather than dropped: the specification's "MAY be queued"
         // for a sidecar whose parent has not been seen. The head-state
@@ -718,10 +727,10 @@ pub fn cheap_checks_gloas(
 /// The gloas rules that need the named block and its post-state, then the KZG
 /// batch. Runs on a blocking thread, beside fulu's [`stateful_checks`].
 ///
-/// A block the store has not seen is [`Outcome::Queue`], the specification's
-/// "MAY be queued until block is retrieved". A block seen without a post-state
-/// is queued too where the specification rejects it, the same deviation
-/// fulu's parent rule makes until a bad-block cache exists.
+/// A block recorded in [`Store::bad_blocks`] is [`Outcome::Reject`]. A block
+/// the store has not seen, or has seen without a post-state while it is still
+/// importing, is [`Outcome::Queue`] (the specification's "MAY be queued until
+/// block is retrieved").
 pub fn stateful_checks_gloas(store: &Store, sidecar: &gloas::DataColumnSidecar) -> Outcome {
     let block = gloas_block(store, &sidecar.beacon_block_root);
     let kzg_commitments = match gloas_before_kzg(sidecar, &block) {
@@ -809,13 +818,17 @@ fn gloas_before_kzg<'a>(
 /// (a post-state without the block, say) would bounce a sidecar between the two
 /// for ever, each side sure the other had what it needed.
 pub fn judgeable_block_gloas(store: &Store, root: &Root) -> Result<SignedBeaconBlock, Outcome> {
+    // [REJECT] The block for the sidecar passes validation. Checked before
+    // `has_block` and `has_state` because an invalidated block keeps its state
+    // row and a failed import was never stored.
+    passes_validation(store, *root)?;
     // [IGNORE] A block for the sidecar has been seen (MAY queue).
     if !store.has_block(root) {
         return Err(Outcome::Queue(QueueReason::BlockUnknown));
     }
-    // [REJECT] The block for the sidecar passes validation. A block seen
-    // without a post-state is queued rather than rejected, see above. Checked
-    // before the block is decoded, so one without a state costs no read of it.
+    // A block seen without a post-state and not recorded as failed is still
+    // importing, so it is queued. Checked before the block is decoded, so one
+    // without a state costs no read of it.
     match store.has_state(root) {
         Ok(true) => {}
         Ok(false) => return Err(Outcome::Queue(QueueReason::BlockNotReady)),
@@ -1445,6 +1458,32 @@ mod tests {
         assert_eq!(
             chain_checks(&store, &card, slot_start_ms(&store, parent_slot + 1)),
             ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal))
+        );
+    }
+
+    #[test]
+    fn chain_checks_reject_a_sidecar_whose_parent_is_in_bad_blocks_even_with_stale_state() {
+        let mut store = store(0);
+        let parent_slot = 4;
+        let card = sidecar(parent_slot + 1, 1, 0);
+        let parent_root = card.signed_block_header.message.parent_root;
+        store
+            .insert_pending_block(parent_root, parent_block(parent_slot))
+            .expect("insert parent");
+        store
+            .insert_state(parent_root, fulu_parent(1))
+            .expect("insert stale parent state");
+        store.bad_blocks().record(
+            parent_root,
+            ethlambda_storage::BadBlock {
+                slot: parent_slot,
+                execution_verified: true,
+            },
+        );
+
+        assert_eq!(
+            chain_checks(&store, &card, slot_start_ms(&store, parent_slot + 1)),
+            ChainVerdict::Drop(Outcome::Reject(RejectReason::FailedBlock))
         );
     }
 

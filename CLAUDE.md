@@ -392,9 +392,11 @@ actual_slot = finalized_slot + 1 + relative_index
     get it only by relay, if at all. Gloas has its own rules for `beacon_block`,
     `data_column_sidecar` (fork enum `DataColumnSidecar`, fork from the topic's digest),
     aggregates (`SignedAggregateAndProof::Gloas`, aggregation-bits length bounded before
-    expansion) and attestations (`verify_attestation_payload_status`). Deliberate
-    departures: with no bad-block cache a block seen without a post-state is queued or
-    ignored where the spec rejects; an envelope whose block state is not cached is queued and
+    expansion) and attestations (`verify_attestation_payload_status`). `Store::bad_blocks`
+    (bounded at 1024 entries, pruned at finality) lets gossip reject (`failed_block`) messages
+    whose block or parent failed validation, and ignore (`failed_parent`) a `beacon_block`
+    whose parent failed after an execution verdict. Remaining deliberate departures: an
+    envelope whose block state is not cached is queued and
     forwarded to the actor (which verifies every envelope) rather than dropped; payload votes
     are applied without a second signature check. `beacon_aggregate_and_proof` and
     `beacon_attestation_{subnet_id}` validate in p2p like blocks/columns, with their own
@@ -1168,9 +1170,8 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
 - Nothing is ignored for being unimplemented in the state transition or fork
   choice. Ignored cases are the `LightClient*` containers (a different layer,
   out of scope), `networking/gossip_*` cases outside what the node validates
-  (every fork's cases for topics it has no validator for, cases from forks a
-  validated topic's rules do not cover per `validated_forks`, and the vectors
-  in `SKIPPED`, which assume a bad-block cache), cases generated with BLS
+  (every fork's cases for topics it has no validator for, and cases from forks a
+  validated topic's rules do not cover per `validated_forks`), cases generated with BLS
   ignored (`bls_setting: 2`, every `fast_confirmation` case at
   v1.7.0-beta.5; see the signature-checks bullet above), and the `heze`
   fixture tree. `heze` does

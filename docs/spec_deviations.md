@@ -352,6 +352,30 @@ from the Beacon API, and no other way.
   consistent with the block. A proposer that wants the limit to move without
   preferences cannot say so through this node: it follows the previous block's.
 
+## Bad-block cache is bounded, runtime-only, and records only expected-proposer or authenticated execution failures
+
+- **The specification:** gossip rules assume a node remembers every block that
+  failed validation and distinguishes failed blocks from blocks still importing
+  or unseen. Under bellatrix, a child of a parent that failed after an
+  execution verdict (`VALID` or `INVALID`) is `IGNORE` rather than `REJECT`.
+- **ethlambda:** `Store::bad_blocks` holds at most 1024 failed roots in memory
+  (evicting oldest-inserted first, without reads perturbing order) and prunes
+  entries strictly below the finalized slot as finality advances. Only blocks
+  signed by the slot's expected proposer that fail a root-condemning state
+  transition (excluding `slot <= parent.slot`, fork-tag mismatch, wrong
+  proposer, and outer signature failure) or branches removed by
+  `invalidate_subtree` after an execution-layer `INVALID` verdict on a block
+  that reached `verify_and_notify_new_payload` (authenticated and
+  `payload.parent_hash`-consistent) are recorded. Unsigned arrivals,
+  non-proposer blocks, and pending descendants are dropped without recording.
+  Gloas blocks inherit the same `execution_verified` `IGNORE` rule as
+  bellatrix/fulu (`failed_parent`).
+- **Why:** bounding memory and restricting writes to expected-proposer and
+  authenticated execution-layer failures prevents unauthenticated sync or
+  gossip peers (or non-proposer validator keys) from flushing real failed roots
+  or poisoning canonical ancestors, while pruning at finality keeps the live
+  set small across long uptime.
+
 ## Bid and preference gossip never queues
 
 - **The specification:** several rules say the message "MAY be queued": an

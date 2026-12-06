@@ -2293,6 +2293,14 @@ fn retire_column_lookup(server: &mut P2PServer, block_root: H256, why: Retiremen
 
 /// The retry a column lookup scheduled for what its requests left out.
 pub(crate) async fn retry_column_lookup(server: &mut P2PServer, block_root: H256, lookup: u64) {
+    if server.store.bad_blocks().contains(&block_root) {
+        server.pending_column_requests.remove(&block_root);
+        debug!(
+            %block_root,
+            "Retiring data column retry for a block that failed validation"
+        );
+        return;
+    }
     let Some(pending) = server
         .pending_column_requests
         .get_mut(&block_root)

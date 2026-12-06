@@ -12,16 +12,12 @@
 //! [`stateful_checks`] for why this reads the aggregate's own vote block's
 //! post-state instead.
 //!
-//! **"Block passes validation" becomes "post-state is cached".** The
-//! specification's `block_root not in store.block_states` REJECT assumes a
-//! bad-block cache: a block that failed its own validation is known but has
-//! no post-state, and so is a block that is merely still importing or was
-//! queued. Telling those apart needs remembering which failed, which this
-//! node does not do (see `gossip::block`'s and `gossip::column`'s own copies
-//! of this same limitation). So a vote block with no cached post-state is
-//! [`IgnoreReason::StateUnavailable`] here rather than a REJECT; the spec
-//! vector that depends on that distinction
-//! (`reject_block_failed_validation`) is skipped, not made to pass.
+//! **"Block passes validation" via [`Store::bad_blocks`] and cached state.**
+//! A vote block recorded in [`Store::bad_blocks`] is rejected with
+//! [`RejectReason::FailedBlock`]. A vote block that has been seen without a
+//! cached post-state and is not recorded as failed (for instance, still
+//! importing or evicted from the state cache) is
+//! [`IgnoreReason::StateUnavailable`] rather than rebuilt on a gossip thread.
 //!
 //! **Signatures before committees.** The specification checks the committee
 //! index range, the committee itself, and the aggregator's membership before
@@ -57,7 +53,7 @@ use lru::LruCache;
 
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
-    verify_attestation_payload_status,
+    verify_attestation_payload_status, voted_block_state,
 };
 use crate::beacon::bls;
 use crate::beacon::constants::{
@@ -76,7 +72,6 @@ use crate::beacon::preset;
 use crate::beacon::primitives::{
     BlsSignature, CommitteeIndex, Epoch, HashTreeRoot as _, Root, ValidatorIndex,
 };
-use ethlambda_storage::CacheKey;
 
 /// The most aggregation bits a gloas aggregate may carry: electra's type
 /// bound (every committee of a slot at full size). Gloas's progressive bitlist
@@ -379,16 +374,10 @@ pub fn stateful_checks(
     let data = aggregate.data();
     let beacon_block_root = data.beacon_block_root;
 
-    // [IGNORE] The block being voted for has been seen.
-    if !store.has_block(&beacon_block_root) {
-        return Err(Outcome::Ignore(IgnoreReason::UnknownBlock));
-    }
-    // See this function's own documentation for why this state, and the
-    // module documentation for why an uncached state is `IGNORE` rather than
-    // the specification's `REJECT`.
-    let Some(state) = store.cached_state(CacheKey::BlockState(beacon_block_root)) else {
-        return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
-    };
+    // [REJECT] The block being voted for passes validation, and [IGNORE] it
+    // has been seen with a cached post-state. See this function's and module's
+    // docs for why an uncached post-state is `IGNORE`.
+    let state = voted_block_state(store, beacon_block_root)?;
 
     let target_epoch = data.target.epoch;
     let config = store.config();

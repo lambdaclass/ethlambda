@@ -29,7 +29,9 @@ pub use payload_attestation::SeenPayloadAttestations;
 pub use sync_committee::{SeenSyncCommitteeMessages, SeenSyncContributions};
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
+use ethlambda_storage::CacheKey;
 use lru::LruCache;
 
 use crate::beacon::config::Config;
@@ -197,6 +199,11 @@ pub enum IgnoreReason {
     /// not, so a peer that relayed it on an optimistic verdict is not
     /// penalized.
     ParentPayloadInvalid,
+    /// A block's parent failed validation after an execution client judged its
+    /// payload (`VALID` or `INVALID`). Bellatrix's rule: IGNORE rather than
+    /// REJECT, so a peer that relayed a child before learning the parent's
+    /// verdict is not penalized.
+    FailedParent,
     /// A gloas vote names the full payload (`data.index == 1`) of a block whose
     /// envelope has not been seen and verified (the specification lets it be
     /// queued until it is).
@@ -261,6 +268,7 @@ impl IgnoreReason {
             Self::ImpossibleDependentRoot => "impossible_dependent_root",
             Self::ParentPayloadUnverified => "parent_payload_unverified",
             Self::ParentPayloadInvalid => "parent_payload_invalid",
+            Self::FailedParent => "failed_parent",
             Self::PayloadEnvelopeUnseen => "payload_envelope_unseen",
             Self::PayloadOptimistic => "payload_optimistic",
             Self::NotCurrentSlot => "not_current_slot",
@@ -393,6 +401,9 @@ pub enum RejectReason {
     /// A sync committee contribution's subcommittee index is not below
     /// `SYNC_COMMITTEE_SUBNET_COUNT`.
     SubcommitteeIndex,
+    /// The message names, or builds on, a block recorded in
+    /// [`Store::bad_blocks`].
+    FailedBlock,
 }
 
 impl RejectReason {
@@ -455,8 +466,30 @@ impl RejectReason {
             Self::NotInPtc => "not_in_ptc",
             Self::InvalidOperation => "invalid_operation",
             Self::SubcommitteeIndex => "subcommittee_index",
+            Self::FailedBlock => "failed_block",
         }
     }
+}
+
+/// Reject a message whose referenced block is recorded in [`Store::bad_blocks`].
+pub(crate) fn passes_validation(store: &Store, root: Root) -> Result<(), Outcome> {
+    if store.bad_blocks().contains(&root) {
+        return Err(Outcome::Reject(RejectReason::FailedBlock));
+    }
+    Ok(())
+}
+
+/// Resolve the cached post-state of the block an attestation or aggregate
+/// votes for, enforcing `[REJECT]` on [`Store::bad_blocks`] before `[IGNORE]`
+/// on an unseen block or uncached post-state.
+pub(crate) fn voted_block_state(store: &Store, root: Root) -> Result<Arc<BeaconState>, Outcome> {
+    passes_validation(store, root)?;
+    if !store.has_block(&root) {
+        return Err(Outcome::Ignore(IgnoreReason::UnknownBlock));
+    }
+    store
+        .cached_state(CacheKey::BlockState(root))
+        .ok_or(Outcome::Ignore(IgnoreReason::StateUnavailable))
 }
 
 impl From<PrecheckError> for RejectReason {

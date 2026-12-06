@@ -32,7 +32,7 @@ use ethlambda_state_transition::beacon::gossip::{
 use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCache;
 use ethlambda_state_transition::beacon::primitives::Root;
 use ethlambda_state_transition::beacon::stf::ExecutionEngine;
-use ethlambda_storage::ForkCheckpoints;
+use ethlambda_storage::{BadBlock, ForkCheckpoints};
 use ethlambda_types::beacon::containers::{capella, shared};
 use ethlambda_types::beacon::operation::BeaconOperation;
 use libssz::SszDecode;
@@ -115,42 +115,6 @@ const OPERATION_TOPICS: &[&str] = &[
     "proposer_slashing",
     "attester_slashing",
     "bls_to_execution_change",
-];
-
-/// Vectors that disagree with a deliberate deviation, by case name.
-const SKIPPED: &[(&str, &str)] = &[
-    (
-        "gossip_beacon_block__reject_parent_consensus_failed_execution_not_verified",
-        "a parent seen without a post-state is queued, not rejected, until a bad-block cache exists",
-    ),
-    (
-        "gossip_beacon_block__reject_parent_failed_validation",
-        "a parent seen without a post-state is queued, not rejected, until a bad-block cache exists",
-    ),
-    (
-        "gossip_data_column_sidecar__reject_parent_failed_validation",
-        "a parent seen without a post-state is queued, not rejected, until a bad-block cache exists",
-    ),
-    (
-        "gossip_data_column_sidecar__reject_block_failed_validation",
-        "a block seen without a post-state is queued, not rejected, until a bad-block cache exists",
-    ),
-    (
-        "gossip_beacon_aggregate_and_proof__reject_block_failed_validation",
-        "a vote block seen without a post-state is ignored, not rejected, until a bad-block cache exists",
-    ),
-    (
-        "gossip_beacon_attestation__reject_block_failed_validation",
-        "a vote block seen without a post-state is ignored, not rejected, until a bad-block cache exists",
-    ),
-    (
-        "gossip_execution_payload_envelope__reject_block_failed_validation",
-        "a block seen without a post-state is queued, not rejected, until a bad-block cache exists",
-    ),
-    (
-        "gossip_payload_attestation_message__reject_block_failed_validation",
-        "a vote block seen without a post-state is ignored, not rejected, until a bad-block cache exists",
-    ),
 ];
 
 /// Capacity for a case's seen caches. A case sends a handful of messages.
@@ -384,6 +348,42 @@ fn rebase_stale_header(state: &mut BeaconState, anchor: &mut SignedBeaconBlock) 
     }
 }
 
+/// Store a fixture block that must remain without a post-state (failed,
+/// pending, or pre-gloas `INVALIDATED`), seeding [`Store::bad_blocks`] when
+/// failed or invalidated. Returns `Ok(None)` when handled here, or
+/// `Ok(Some(block))` when the caller should import it via `on_block`.
+fn seed_unimported_block(
+    store: &mut Store,
+    entry: &StoreBlock,
+    root: Root,
+    block: SignedBeaconBlock,
+    gloas: bool,
+) -> Result<Option<SignedBeaconBlock>, String> {
+    let invalidated = !gloas && entry.payload_status.as_deref() == Some("INVALIDATED");
+    if !(entry.failed || entry.pending || invalidated) {
+        return Ok(Some(block));
+    }
+    let block_slot = block.slot();
+    store
+        .insert_pending_block(root, block)
+        .map_err(|err| format!("storing {}: {err}", entry.block))?;
+    if entry.failed || invalidated {
+        let execution_verified = !gloas
+            && matches!(
+                entry.payload_status.as_deref(),
+                Some("VALID" | "INVALIDATED")
+            );
+        store.bad_blocks().record(
+            root,
+            BadBlock {
+                slot: block_slot,
+                execution_verified,
+            },
+        );
+    }
+    Ok(None)
+}
+
 /// The store the case describes: its anchor, then each listed block.
 fn build_store(
     case: &Case,
@@ -448,18 +448,9 @@ fn build_store(
         // on the block, which is imported regardless; it feeds the attestation
         // rules' `block_payload_statuses` instead.
         let gloas = case.fork == ForkName::Gloas;
-        // Seen without a post-state. A pre-gloas `INVALIDATED` payload lands
-        // here too: this store never keeps a post-state for one, since
-        // `on_block` fails it and invalidates the branch.
-        if entry.failed
-            || entry.pending
-            || (!gloas && entry.payload_status.as_deref() == Some("INVALIDATED"))
-        {
-            store
-                .insert_pending_block(root, block)
-                .map_err(|err| format!("storing {}: {err}", entry.block))?;
+        let Some(block) = seed_unimported_block(&mut store, entry, root, block, gloas)? else {
             continue;
-        }
+        };
         let validity = match entry.payload_status.as_deref() {
             _ if gloas => PayloadValidity::NotRequired,
             None => PayloadValidity::NotRequired,
@@ -893,9 +884,7 @@ pub fn trials() -> Vec<Trial> {
         for case in cases {
             // A fork the handler's rules do not cover is ignored rather than
             // run; see [`validated_forks`].
-            let ignored = !case.in_scope()
-                || !validated_forks(handler).contains(&case.fork)
-                || SKIPPED.iter().any(|(name, _)| *name == case.name);
+            let ignored = !case.in_scope() || !validated_forks(handler).contains(&case.fork);
             trials.push(super::case_trial("gossip", case, run_case).with_ignored_flag(ignored));
         }
     }

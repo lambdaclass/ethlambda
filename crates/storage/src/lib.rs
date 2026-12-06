@@ -1,6 +1,7 @@
 mod active_balance_cache;
 mod api;
 pub mod backend;
+mod bad_blocks;
 mod beacon_state_delta;
 mod committee_cache;
 mod error;
@@ -21,6 +22,7 @@ pub use api::{
     ALL_TABLES, Entry as StorageEntry, StorageBackend, StorageReadView, StorageReadViewExt,
     StorageWriteBatch, Table,
 };
+pub use bad_blocks::{BAD_BLOCKS_CAPACITY, BadBlock, BadBlocks};
 pub use committee_cache::{CommitteeCache, Lookup, ShufflingKey};
 /// Error type returned by the fallible [`Store`] operations, exported so
 /// callers can match on it (e.g. to distinguish [`Error::DbVersionMismatch`]).
