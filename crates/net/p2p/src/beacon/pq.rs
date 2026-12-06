@@ -6,7 +6,8 @@
 //!
 //! An accepted message is relayed and recorded in the seen caches the other
 //! forks' messages share (and its bid or preferences in the PQ builder
-//! market). The chain actor then takes what fork choice reads: an aggregate's
+//! market). An accepted slashing is held in the operation pool, as gloas's
+//! are. The chain actor then takes what fork choice reads: an aggregate's
 //! vote and attesting indices, a payload attestation message, and an envelope
 //! (queued ones too, as for gloas). Blocks and data column sidecars take the
 //! shared path.
@@ -208,8 +209,9 @@ impl PqValidated {
     /// Hand the parts fork choice reads to the chain actor, given the gossip
     /// `outcome`: an aggregate's vote and a payload attestation only when
     /// accepted, an envelope also when queued (the actor holds one whose block
-    /// it has not imported). Subnet attestations, slashings, bids and
-    /// preferences stop at relay, as gloas's do.
+    /// it has not imported). An accepted slashing is held in the operation
+    /// pool, as gloas's is. Subnet attestations, bids and preferences stop at
+    /// relay, as gloas's do.
     pub(crate) fn forward(
         self,
         server: &P2PServer,
@@ -217,15 +219,42 @@ impl PqValidated {
         outcome: Outcome,
         cl: Option<ethlambda_telemetry::pq_events::cl::Correlation>,
     ) {
+        // Only an accepted slashing is pooled, and nothing else takes one, as
+        // for gloas's.
+        let object = match self {
+            Self::ProposerSlashing(slashing) => {
+                if outcome == Outcome::Accept {
+                    let slashing = *slashing;
+                    let inserted = server
+                        .store
+                        .operation_pool()
+                        .insert_pq_proposer_slashing(slashing);
+                    debug!(inserted, "Pooled a PQ proposer slashing");
+                }
+                return;
+            }
+            Self::AttesterSlashing(slashing) => {
+                if outcome == Outcome::Accept {
+                    let slashing = *slashing;
+                    let inserted = server
+                        .store
+                        .operation_pool()
+                        .insert_pq_attester_slashing(slashing);
+                    debug!(inserted, "Pooled a PQ attester slashing");
+                }
+                return;
+            }
+            object => object,
+        };
         if outcome == Outcome::Accept {
-            self.observe_vote_arrival(&server.store, received_at);
+            object.observe_vote_arrival(&server.store, received_at);
         }
         if let Self::Aggregate {
             signed,
             attesting_indices,
             topic,
             pq_aggregate_id,
-        } = &self
+        } = &object
         {
             if outcome == Outcome::Accept {
                 let pooled = pool_aggregate(&server.store, signed, attesting_indices);
@@ -252,7 +281,7 @@ impl PqValidated {
                 ethlambda_telemetry::pq_events::gossip::queue_dropped(gid);
             }
         }
-        if let Self::Attestation { attestation, .. } = &self
+        if let Self::Attestation { attestation, .. } = &object
             && outcome == Outcome::Accept
             && let Some(wire) = server.wire.beacon()
         {
@@ -262,7 +291,7 @@ impl PqValidated {
         let Some(blockchain) = &server.blockchain else {
             return;
         };
-        match self {
+        match object {
             Self::Aggregate {
                 signed,
                 attesting_indices,
@@ -874,6 +903,78 @@ mod tests {
         assert_eq!(arrivals(), [before[0] + 1.0, before[1]]);
         aggregate_object().forward(&server, Instant::now(), Outcome::Accept, None);
         assert_eq!(arrivals(), [before[0] + 1.0, before[1] + 1.0]);
+    }
+
+    /// An accepted PQ slashing is pooled for block production; one with any
+    /// other verdict is not.
+    #[tokio::test]
+    async fn an_accepted_pq_slashing_is_pooled() {
+        let server = unconnected_beacon_server(config(), 0).await;
+        let indexed = |slot| {
+            let mut attestation = pq::IndexedAttestation {
+                attesting_indices: vec![1].into(),
+                data: Default::default(),
+                proof: Default::default(),
+            };
+            attestation.data.slot = slot;
+            attestation
+        };
+        let attester = |slot| pq::AttesterSlashing {
+            attestation_1: indexed(slot),
+            attestation_2: indexed(slot + 1),
+        };
+        let mut proposer = pq::ProposerSlashing::default();
+        proposer.signed_header_1.message.proposer_index = 4;
+
+        for outcome in [
+            Outcome::Reject(RejectReason::InvalidOperation),
+            Outcome::Ignore(IgnoreReason::Overloaded),
+        ] {
+            PqValidated::AttesterSlashing(Box::new(attester(1))).forward(
+                &server,
+                Instant::now(),
+                outcome,
+                None,
+            );
+            PqValidated::ProposerSlashing(Box::new(proposer.clone())).forward(
+                &server,
+                Instant::now(),
+                outcome,
+                None,
+            );
+        }
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .pq_attester_slashings()
+                .is_empty()
+        );
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .pq_proposer_slashings()
+                .is_empty()
+        );
+
+        PqValidated::AttesterSlashing(Box::new(attester(2))).forward(
+            &server,
+            Instant::now(),
+            Outcome::Accept,
+            None,
+        );
+        PqValidated::ProposerSlashing(Box::new(proposer.clone())).forward(
+            &server,
+            Instant::now(),
+            Outcome::Accept,
+            None,
+        );
+        let pool = server.store.operation_pool();
+        assert_eq!(pool.pq_attester_slashings(), vec![attester(2)]);
+        assert_eq!(pool.pq_proposer_slashings(), vec![proposer]);
+        assert!(pool.attester_slashings().is_empty());
+        assert!(pool.proposer_slashings().is_empty());
     }
 
     /// A block or a column takes the shared path under a PQ digest too.
