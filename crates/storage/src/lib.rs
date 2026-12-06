@@ -1,6 +1,7 @@
 mod active_balance_cache;
 mod api;
 pub mod backend;
+mod bad_blocks;
 pub mod beacon_api_index;
 mod beacon_state_delta;
 pub mod block_rewards;
@@ -25,6 +26,7 @@ pub use api::{
     ALL_TABLES, Entry as StorageEntry, KeyResult as StorageKeyResult, StorageBackend,
     StorageReadView, StorageReadViewExt, StorageWriteBatch, Table,
 };
+pub use bad_blocks::{BAD_BLOCKS_CAPACITY, BadBlock, BadBlocks};
 pub use committee_cache::{
     AttesterAssignment, AttesterDutyIndex, CommitteeCache, Lookup, ShufflingKey,
 };

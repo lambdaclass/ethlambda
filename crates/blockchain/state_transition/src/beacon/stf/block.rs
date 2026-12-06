@@ -17,6 +17,8 @@
 //! every driver, present and future, call the identical function regardless of
 //! what else that fork's body carries.
 
+use std::sync::OnceLock;
+
 use crate::beacon::bls::{IndexedPubkey, SignatureSet};
 use crate::beacon::config::Config;
 use crate::beacon::constants;
@@ -361,7 +363,7 @@ pub fn process_block_header(
 
 /// What `process_block` may leave unchecked, and what it collects on the side.
 /// The default checks everything the specification does and collects nothing.
-/// Block import checks everything too, and sets only `target_delta`.
+/// Block import checks everything too, and sets only the two collectors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BlockProcessingOptions<'a> {
     pub randao: RandaoVerification,
@@ -372,6 +374,13 @@ pub struct BlockProcessingOptions<'a> {
     /// parameter of its own because this is the one per-call value every fork's
     /// driver already receives.
     pub target_delta: Option<&'a TargetBalanceDelta>,
+    /// Set once the block is known to be signed by its slot's
+    /// expected proposer, and left alone when the transition fails before
+    /// that. Only a failure after it condemns the unsigned block root: fork
+    /// choice records no other in `Store::bad_blocks`, since anyone can send a
+    /// block that fails earlier, or a valid block in a broken wrapper (the
+    /// signature is outside the root, and electra and fulu share one body).
+    pub proposer_verified: Option<&'a OnceLock<()>>,
 }
 
 /// Whether `process_randao` verifies the proposer's reveal before mixing it in.

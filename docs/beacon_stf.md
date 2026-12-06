@@ -1102,8 +1102,8 @@ that is not ignored passes on both presets:
 
 | Preset | Fixture cases passed | Ignored |
 |--------|----------------------|---------|
-| mainnet | 7928 | 752 |
-| minimal | 54238 | 2046 |
+| mainnet | 7938 | 742 |
+| minimal | 54248 | 2036 |
 
 These are the counts at `v1.7.1`, each the spec binary's own run
 (`make test-beacon-mainnet` also runs the lib tests, which are not counted
@@ -1128,11 +1128,11 @@ choice: `HIGHEST_IMPLEMENTED_FORK` is gloas, and every gloas case that is not
 ignored runs. The ignored cases are deliberate exclusions:
 
 - `networking/gossip_*` cases outside what the node validates: every fork's
-  cases for topics it has no validator for (`IGNORED_HANDLERS`), cases from
+  cases for topics it has no validator for (`IGNORED_HANDLERS`), and cases from
   forks a validated topic's rules do not cover (`validated_forks`: fulu and
   gloas for every validated topic except the four gloas-only ones, and
   electra too for the four operation topics, whose rules take an electra
-  head), and the vectors in `SKIPPED`, which assume a bad-block cache.
+  head).
 - The `heze` fixture tree, one ignored entry. See "Accounting for every fork
   directory" below.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
