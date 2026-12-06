@@ -1097,6 +1097,7 @@ mod tests {
     /// takes one message.
     #[tokio::test]
     async fn a_pq_preference_is_signed_once_per_slot_at_its_leaf() {
+        crate::pq::open_test_leaf_record();
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         let slot = slot_in(GLOAS_EPOCH, 10);
@@ -1162,6 +1163,7 @@ mod tests {
     async fn a_pq_preference_carries_the_scheduled_gas_limit() {
         use ethlambda_types::beacon::config::GasLimitScheduleEntry;
 
+        crate::pq::open_test_leaf_record();
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         let slot = slot_in(GLOAS_EPOCH, 12);

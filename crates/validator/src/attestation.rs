@@ -884,6 +884,7 @@ mod tests {
     async fn pq_attestations_are_each_published_once_and_a_failure_costs_one_vote() {
         use ethlambda_types::beacon::fork::ForkName;
 
+        crate::pq::open_test_leaf_record();
         let mut keyless_secret = secret();
         keyless_secret[31] ^= 0x02;
         let mut store = ValidatorStore::new();

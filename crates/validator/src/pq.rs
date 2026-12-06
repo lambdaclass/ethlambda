@@ -35,6 +35,7 @@
 //! in [`LEAF_RECORD_FILE`] under the validators directory and flushed to disk
 //! before the signature exists, so a restart, however quick, cannot sign a
 //! second message at a leaf (see [`open_leaf_record`]).
+//! Until the record is open, no key signs.
 //!
 //! **Signing.** A duty signs its keys as one batch ([`sign_all`]): every
 //! leaf the batch spends is recorded with one flush, then the keys sign in
@@ -313,12 +314,10 @@ fn registry() -> &'static RwLock<Registry> {
 }
 
 /// Every leaf signed at, with its root, and the file that keeps them.
-#[derive(Default)]
 struct LeafRecord {
     roots: HashMap<(BlsPubkey, u64), Root>,
-    /// `None` until [`open_leaf_record`]: the record is then in memory only,
-    /// as in tests.
-    file: Option<std::fs::File>,
+    file: std::fs::File,
+    path: PathBuf,
 }
 
 impl LeafRecord {
@@ -348,16 +347,12 @@ impl LeafRecord {
         crate::secure_fs::write_private_durably(path, &kept).map_err(std::io::Error::other)?;
         let file = std::fs::OpenOptions::new().append(true).open(path)?;
         let count = roots.len();
-        Ok((
-            Self {
-                roots,
-                file: Some(file),
-            },
-            count,
-        ))
+        let path = path.to_path_buf();
+        Ok((Self { roots, file, path }, count))
     }
 
     /// Claims `leaf` of `pubkey` for `root`: [`Self::claim_all`] of one.
+    #[cfg(test)]
     fn claim(&mut self, pubkey: &BlsPubkey, leaf: u64, root: Root) -> Result<(), PqSignError> {
         let request = SignRequest {
             pubkey: *pubkey,
@@ -400,11 +395,12 @@ impl LeafRecord {
                 }
             });
         }
-        let written = match &mut self.file {
-            Some(file) if !record.is_empty() => {
-                file.write_all(&record).and_then(|()| file.sync_data())
-            }
-            _ => Ok(()),
+        let written = if record.is_empty() {
+            Ok(())
+        } else {
+            self.file
+                .write_all(&record)
+                .and_then(|()| self.file.sync_data())
         };
         if written.is_ok() {
             self.roots.extend(fresh);
@@ -437,28 +433,56 @@ fn leaf_slot(leaf: u64) -> Option<Slot> {
         .then(|| (leaf - XMSS_RESERVED_LEAVES) * ethlambda_types::beacon::preset::slots_per_epoch())
 }
 
-fn signed_leaves() -> &'static Mutex<LeafRecord> {
-    static SIGNED: OnceLock<Mutex<LeafRecord>> = OnceLock::new();
+/// This process's leaf record: `None` until [`open_leaf_record`], and no key
+/// signs until then.
+fn signed_leaves() -> &'static Mutex<Option<LeafRecord>> {
+    static SIGNED: OnceLock<Mutex<Option<LeafRecord>>> = OnceLock::new();
     SIGNED.get_or_init(Default::default)
+}
+
+/// Opens this process's leaf record in a directory kept for the whole test
+/// run, as startup does, for the tests that sign.
+/// The directory is never deleted: a static is never dropped.
+#[cfg(test)]
+pub(crate) fn open_test_leaf_record() {
+    static DIRECTORY: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let directory = DIRECTORY.get_or_init(|| tempfile::tempdir().expect("temp dir"));
+    open_leaf_record(directory.path(), 0).expect("opens the test leaf record");
 }
 
 /// Opens `validators_dir`'s leaf record and takes it as this process's: the
 /// leaves signed before a restart stay spent. Leaves of slots more than
 /// [`leaf_record_keep_slots`] before `current_slot` are dropped from it.
-/// Returns how many leaves it holds. Call it once, before any PQ signature.
+/// Returns how many leaves it holds.
+///
+/// Call it before a key can sign: at startup, and when a key is imported.
+/// Once open, a call for the same directory returns how many leaves the
+/// record holds and drops none.
+/// A call for another directory is an error: one process keeps one record.
 pub fn open_leaf_record(validators_dir: &Path, current_slot: Slot) -> std::io::Result<usize> {
-    let keep_from = current_slot.saturating_sub(leaf_record_keep_slots());
-    let (mut record, count) = LeafRecord::open(&validators_dir.join(LEAF_RECORD_FILE), keep_from)?;
     let mut global = signed_leaves().lock().expect("PQ leaf record poisoned");
-    // Anything this process signed before opening is kept, and written
-    // through so the next start sees it too.
-    for ((pubkey, leaf), root) in std::mem::take(&mut global.roots) {
-        record.claim(&pubkey, leaf, root).map_err(|err| match err {
-            PqSignError::Record(io) => io,
-            other => std::io::Error::other(other.to_string()),
-        })?;
+    open_in(&mut global, validators_dir, current_slot)
+}
+
+/// [`open_leaf_record`] on `slot` rather than this process's record.
+fn open_in(
+    slot: &mut Option<LeafRecord>,
+    validators_dir: &Path,
+    current_slot: Slot,
+) -> std::io::Result<usize> {
+    let path = validators_dir.join(LEAF_RECORD_FILE);
+    if let Some(record) = slot.as_ref() {
+        if record.path != path {
+            return Err(std::io::Error::other(format!(
+                "the PQ leaf record is already open at {}",
+                record.path.display()
+            )));
+        }
+        return Ok(record.roots.len());
     }
-    *global = record;
+    let keep_from = current_slot.saturating_sub(leaf_record_keep_slots());
+    let (record, count) = LeafRecord::open(&path, keep_from)?;
+    *slot = Some(record);
     Ok(count)
 }
 
@@ -818,6 +842,8 @@ pub enum PqSignError {
     SlotPastVrfTree(Slot),
     #[error("could not record the leaf before signing: {0}")]
     Record(std::io::Error),
+    #[error("no PQ leaf record is open")]
+    NoRecord,
     #[error("the signing task failed: {0}")]
     Task(String),
 }
@@ -1092,6 +1118,7 @@ pub fn sign_batch(requests: &[SignRequest]) -> Vec<Result<XmssSignature, PqSignE
 /// write and one flush for all of it. A request whose key is unknown, whose
 /// leaf is out of range or already spent on another root is an error at its
 /// position, and claims nothing.
+/// With no leaf record open, every request is an error and nothing is signed.
 fn claim_batch(requests: &[SignRequest]) -> Vec<Result<(Arc<PqKey>, u32), PqSignError>> {
     let mut checked: Vec<Result<(Arc<PqKey>, u32), PqSignError>> = requests
         .iter()
@@ -1109,10 +1136,13 @@ fn claim_batch(requests: &[SignRequest]) -> Vec<Result<(Arc<PqKey>, u32), PqSign
         .filter(|(_, checked)| checked.is_ok())
         .map(|(request, _)| *request)
         .collect();
-    let claims = signed_leaves()
-        .lock()
-        .expect("PQ leaf record poisoned")
-        .claim_all(&claimable);
+    let claims = claim_in(
+        signed_leaves()
+            .lock()
+            .expect("PQ leaf record poisoned")
+            .as_mut(),
+        &claimable,
+    );
     let signable = checked.iter_mut().filter(|checked| checked.is_ok());
     for (checked, claim) in signable.zip(claims) {
         if let Err(err) = claim {
@@ -1120,6 +1150,22 @@ fn claim_batch(requests: &[SignRequest]) -> Vec<Result<(Arc<PqKey>, u32), PqSign
         }
     }
     checked
+}
+
+/// [`LeafRecord::claim_all`] on `record`, or a refusal of every request when
+/// no record is open: a leaf that is not on disk could be signed again after
+/// a restart.
+fn claim_in(
+    record: Option<&mut LeafRecord>,
+    requests: &[SignRequest],
+) -> Vec<Result<(), PqSignError>> {
+    match record {
+        Some(record) => record.claim_all(requests),
+        None => requests
+            .iter()
+            .map(|_| Err(PqSignError::NoRecord))
+            .collect(),
+    }
 }
 
 /// [`sign_batch`] on tokio's blocking pool, so neither the flush nor the
@@ -1223,6 +1269,52 @@ pub fn vrf_proof(pubkey: &BlsPubkey, slot: Slot) -> Result<Vec<Root>, PqSignErro
 mod tests {
     use super::*;
 
+    /// With no leaf record open, every request is refused and nothing is
+    /// claimed: a leaf kept only in memory could sign again after a restart.
+    #[test]
+    fn no_leaf_is_claimed_without_a_record() {
+        let pubkey = BlsPubkey([18; 48]);
+        let requests = [1, 2, 3].map(|epoch| request(pubkey, attestation_leaf(epoch), 1));
+        let claims = claim_in(None, &requests);
+        assert_eq!(claims.len(), 3);
+        assert!(
+            claims
+                .iter()
+                .all(|claim| matches!(claim, Err(PqSignError::NoRecord)))
+        );
+    }
+
+    /// The record opens once per process: a second call for its directory
+    /// keeps it as it is, and a call for another directory is refused.
+    /// A record that cannot open leaves none open.
+    #[test]
+    fn the_leaf_record_opens_once_for_one_directory() {
+        let (first, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut slot = None;
+        std::fs::create_dir(other.path().join(LEAF_RECORD_FILE)).unwrap();
+        assert!(open_in(&mut slot, other.path(), 0).is_err());
+        assert!(slot.is_none());
+
+        assert_eq!(open_in(&mut slot, first.path(), 0).unwrap(), 0);
+        let pubkey = BlsPubkey([19; 48]);
+        let leaf = slot_leaf(100, LEAF_OFFSET_PTC_ATTESTER);
+        let record = slot.as_mut().unwrap();
+        record.claim(&pubkey, leaf, Root::from([1; 32])).unwrap();
+        // A slot past the leaf's window: a reopen would drop the leaf.
+        let later = 100 + leaf_record_keep_slots() + 1;
+        assert_eq!(open_in(&mut slot, first.path(), later).unwrap(), 1);
+        let err = open_in(&mut slot, other.path(), 0).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("the PQ leaf record is already open at")
+        );
+        let record = slot.as_mut().unwrap();
+        assert!(matches!(
+            record.claim(&pubkey, leaf, Root::from([2; 32])),
+            Err(PqSignError::LeafUsed(_))
+        ));
+    }
+
     /// One signature, on this thread.
     fn sign_now(pubkey: &BlsPubkey, leaf: u64, root: Root) -> Result<XmssSignature, PqSignError> {
         let request = SignRequest {
@@ -1260,6 +1352,7 @@ mod tests {
     /// error at its own position only.
     #[tokio::test]
     async fn each_signature_is_handed_over_once_at_its_position() {
+        open_test_leaf_record();
         let pubkey = BlsPubkey([41; 48]);
         derive_and_register(pubkey, &[41; 32], 0, None);
         let leaf = attestation_leaf(3);
@@ -1295,6 +1388,7 @@ mod tests {
 
     #[test]
     fn a_request_key_maps_back_and_a_leaf_signs_once() {
+        open_test_leaf_record();
         let secret = [7u8; 32];
         let pubkey = BlsPubkey([9; 48]);
         derive_and_register(pubkey, &secret, 0, None);
@@ -1324,6 +1418,7 @@ mod tests {
     /// itself, and a leaf is claimed only for a request that can sign.
     #[test]
     fn a_batch_signs_each_request_in_its_place() {
+        open_test_leaf_record();
         let pubkey = BlsPubkey([23; 48]);
         let unknown = BlsPubkey([24; 48]);
         derive_and_register(pubkey, &[23; 32], 0, None);
@@ -1357,6 +1452,7 @@ mod tests {
             ));
         }
         let record = signed_leaves().lock().unwrap();
+        let record = record.as_ref().unwrap();
         assert!(!record.roots.contains_key(&(unknown, free)));
         assert!(!record.roots.contains_key(&(pubkey, 1 << 32)));
         assert_eq!(
@@ -1422,10 +1518,10 @@ mod tests {
         std::fs::write(&path, []).unwrap();
         let pubkey = BlsPubkey([17; 48]);
         let held = slot_leaf(100, LEAF_OFFSET_PTC_ATTESTER);
-        let mut record = LeafRecord::default();
+        let (mut record, _) = LeafRecord::open(&path, 0).unwrap();
         record.claim(&pubkey, held, Root::from([1; 32])).unwrap();
         // Read-only: the write is refused.
-        record.file = Some(std::fs::File::open(&path).unwrap());
+        record.file = std::fs::File::open(&path).unwrap();
 
         let claims = record.claim_all(&[
             request(pubkey, slot_leaf(101, LEAF_OFFSET_PTC_ATTESTER), 1),
@@ -1508,6 +1604,7 @@ mod tests {
 
     #[test]
     fn a_key_is_found_by_its_public_parameter_and_loads_from_its_cache_record() {
+        open_test_leaf_record();
         let secret = [15u8; 32];
         let pubkey = BlsPubkey([15; 48]);
         let (public, bytes) = cache_record(&secret);
@@ -1630,6 +1727,7 @@ mod tests {
 
     #[test]
     fn a_key_signs_before_its_vrf_tree_and_proves_once_it_is_stored() {
+        open_test_leaf_record();
         let secret = [8u8; 32];
         let pubkey = BlsPubkey([10; 48]);
         derive_and_register(pubkey, &secret, 0, None);

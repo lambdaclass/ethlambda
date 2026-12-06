@@ -744,6 +744,12 @@ fn prepare_import(
                 )));
             }
             let current_slot = context.clock.now().unwrap_or(0);
+            // Opened before the key is registered, so the key never meets a
+            // closed record: a client started with no PQ key has none open
+            // yet, and with none open every leaf claim is refused.
+            crate::pq::open_leaf_record(&context.validators_dir, current_slot).map_err(|err| {
+                KeyStatus::error(format!("could not open the PQ leaf record: {err}"))
+            })?;
             let role = Keystore::pq_role(*path);
             let handle = BlsPubkey(
                 ethlambda_types::beacon::primitives::XmssPubkey(*pubkey)
@@ -1859,6 +1865,46 @@ mod tests {
         let (_, body) = send(app, import()).await;
         assert_eq!(body["data"][0]["status"], "imported", "got {body}");
         assert!(doppelganger.allows_signing(&keystore_pubkey()));
+    }
+
+    /// A PQ key is imported only once the leaf record is open.
+    /// When the record cannot open, the import fails and the key is neither
+    /// loaded nor registered to sign.
+    #[tokio::test]
+    async fn a_pq_import_whose_leaf_record_cannot_open_imports_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // A directory where the record goes: opening it fails, unless another
+        // test opened this process's record elsewhere, which fails as well.
+        std::fs::create_dir(dir.path().join(crate::pq::LEAF_RECORD_FILE)).expect("creates");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(
+            context_with_dirs(store.clone(), dir.path()),
+            TOKEN.to_string(),
+        );
+        let keystore = crate::keys::keystore::tests::ERC8519_PBKDF2;
+
+        let (status, body) = send(
+            app,
+            authed(
+                "POST",
+                "/eth/v1/keystores",
+                serde_json::json!({ "keystores": [keystore], "passwords": [PASSWORD] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "error", "got {body}");
+        let message = body["data"][0]["message"].as_str().expect("a message");
+        assert!(message.starts_with("could not open the PQ leaf record: "));
+        assert!(store.read().await.is_empty());
+        let pubkey: serde_json::Value = serde_json::from_str(keystore).expect("parses");
+        let pubkey = hex::decode(pubkey["pubkey"].as_str().expect("string")).expect("hex");
+        let pubkey =
+            ethlambda_types::beacon::primitives::XmssPubkey(pubkey.try_into().expect("32 bytes"));
+        assert_eq!(
+            crate::pq::bls_for_request_key(&pubkey.to_request_key().0),
+            None
+        );
     }
 
     /// Re-importing a key (a password rotation, or a retry) rebuilds its
