@@ -886,8 +886,14 @@ mod tests {
 
         let mut keyless_secret = secret();
         keyless_secret[31] ^= 0x02;
+        // Not `secret()`, whose key the keymanager tests delete.
+        // A delete unregisters the key's PQ key from the process-wide registry.
+        let mut first_secret = secret();
+        first_secret[31] ^= 0x04;
         let mut store = ValidatorStore::new();
-        let first = store.insert_secret("first", &secret()).expect("inserts");
+        let first = store
+            .insert_secret("first", &first_secret)
+            .expect("inserts");
         let second = store
             .insert_secret("second", &other_secret())
             .expect("inserts");
@@ -896,7 +902,7 @@ mod tests {
             .expect("inserts");
         // A PQ client derives a leanXMSS key for each local key at startup.
         // The third never got one, so its signature fails.
-        crate::pq::derive_and_register(first, &secret(), 0, None);
+        crate::pq::derive_and_register(first, &first_secret, 0, None);
         crate::pq::derive_and_register(second, &other_secret(), 0, None);
         let store = RwLock::new(store);
 

@@ -689,8 +689,21 @@ pub fn indices_by_public_param<K: Copy + Eq + std::hash::Hash>(
         .collect()
 }
 
-/// Whether any key is registered: the network schedules PQ and this client
-/// derived its keys.
+/// Removes `pubkey`'s PQ key from the registry, so no later request signs with it.
+/// Neither its handle nor its request key finds it any more.
+/// The leaves it signed at stay in the leaf record.
+/// So the key signs none of them again if it is registered later in this process.
+pub fn unregister(pubkey: &BlsPubkey) {
+    let mut registry = registry().write().expect("PQ key registry poisoned");
+    let Some(key) = registry.by_bls.remove(pubkey) else {
+        return;
+    };
+    if registry.by_request.get(&key.request_key) == Some(pubkey) {
+        registry.by_request.remove(&key.request_key);
+    }
+}
+
+/// Whether any PQ key is registered in this process now.
 pub fn enabled() -> bool {
     !registry()
         .read()
@@ -1220,11 +1233,15 @@ pub fn vrf_proof(pubkey: &BlsPubkey, slot: Slot) -> Result<Vec<Root>, PqSignErro
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// One signature, on this thread.
-    fn sign_now(pubkey: &BlsPubkey, leaf: u64, root: Root) -> Result<XmssSignature, PqSignError> {
+    pub(crate) fn sign_now(
+        pubkey: &BlsPubkey,
+        leaf: u64,
+        root: Root,
+    ) -> Result<XmssSignature, PqSignError> {
         let request = SignRequest {
             pubkey: *pubkey,
             leaf,
@@ -1317,6 +1334,33 @@ mod tests {
         assert!(matches!(
             sign_now(&pubkey, 1 << 32, Root::from([1; 32])),
             Err(PqSignError::LeafOutOfRange(_))
+        ));
+    }
+
+    /// An unregistered key signs nothing.
+    /// Registered again, it cannot sign at the leaves it spent.
+    #[test]
+    fn an_unregistered_key_signs_nothing_and_keeps_its_leaves() {
+        let pubkey = BlsPubkey([37; 48]);
+        derive_and_register(pubkey, &[37; 32], 0, None);
+        let request = request_key(&pubkey).unwrap();
+        let leaf = slot_leaf(0, LEAF_OFFSET_PTC_ATTESTER);
+        sign_now(&pubkey, leaf, Root::from([1; 32])).unwrap();
+
+        unregister(&pubkey);
+        assert_eq!(request_key(&pubkey), None);
+        assert_eq!(bls_for_request_key(&request), None);
+        assert!(matches!(
+            sign_now(&pubkey, leaf + 1, Root::from([1; 32])),
+            Err(PqSignError::UnknownValidator)
+        ));
+        // Unregistering twice is a no-op.
+        unregister(&pubkey);
+
+        derive_and_register(pubkey, &[37; 32], 0, None);
+        assert!(matches!(
+            sign_now(&pubkey, leaf, Root::from([2; 32])),
+            Err(PqSignError::LeafUsed(_))
         ));
     }
 
