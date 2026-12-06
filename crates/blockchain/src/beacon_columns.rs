@@ -113,6 +113,9 @@ impl BlockChainServer {
                 continue;
             }
             let awaited = awaited_root(&sidecar);
+            if self.is_failed_block(&awaited) || self.is_failed_block(&sidecar.block_root()) {
+                continue;
+            }
             if self.is_ready_to_judge(&sidecar) {
                 ready.push(sidecar);
                 continue;
