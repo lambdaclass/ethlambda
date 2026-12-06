@@ -62,9 +62,11 @@ pub const ENGINE_GET_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(1);
 /// Three, not the ten `ethlambda-p2p` uses for a peer fetch. Those are different
 /// numbers measuring different things: a peer ladder is bounded by a millisecond
 /// backoff and a per-request timeout of its own, while every attempt here can
-/// cost [`ENGINE_TIMEOUT`], and the import cascade awaits it inline. Three
-/// attempts bound one block's worst case at about twenty-five seconds of a
-/// stalled actor; ten would bound it at roughly twenty mainnet slots.
+/// cost [`ENGINE_TIMEOUT`], and `newPayload` is awaited inline on the import
+/// cascade (while `forkchoiceUpdated` runs its own ladder on a dedicated sender
+/// task). Three attempts bound one block's worst case at about twenty-five
+/// seconds of a stalled actor; ten would bound it at roughly twenty mainnet
+/// slots.
 ///
 /// An execution client that has not answered three calls at this timeout is not
 /// going to answer a fourth.
@@ -77,7 +79,20 @@ pub const ENGINE_MAX_ATTEMPTS: u32 = 3;
 /// and asking again a few milliseconds later only makes it busier.
 pub const ENGINE_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 
-pub(crate) const BACKOFF_MULTIPLIER: u32 = 2;
+pub const BACKOFF_MULTIPLIER: u32 = 2;
+
+/// The `engine_forkchoiceUpdated` method version and its optional payload
+/// attributes, for [`EngineClient::forkchoice_updated_once`].
+#[derive(Debug, Clone, Copy)]
+pub enum ForkchoiceCall<'a> {
+    /// `engine_forkchoiceUpdatedV3` with optional attributes (`None` sends `null`).
+    V3(Option<&'a crate::building::PayloadAttributesV3>),
+    /// `engine_forkchoiceUpdatedV4` with optional attributes and custody columns.
+    V4(
+        Option<&'a crate::building::PayloadAttributesV4>,
+        Option<CustodyColumns>,
+    ),
+}
 
 /// A connection to one execution client's Engine API.
 #[derive(Debug, Clone)]
@@ -134,6 +149,16 @@ impl EngineClient {
             transport: Transport::InProcess(std::sync::Arc::new(
                 crate::in_process::InProcessEngine::new(context, shutdown),
             )),
+        }
+    }
+
+    /// Whether an embedded execution client's shutdown has begun, in which case
+    /// further calls are refused immediately and retrying is pointless.
+    pub fn is_shutting_down(&self) -> bool {
+        match &self.transport {
+            Transport::Http(_) => false,
+            #[cfg(feature = "include-ethrex")]
+            Transport::InProcess(engine) => engine.is_shutting_down(),
         }
     }
 
@@ -219,6 +244,43 @@ impl EngineClient {
                         parent_beacon_block_root,
                         execution_requests,
                     )
+                    .await
+            }
+        }
+    }
+
+    /// One `engine_forkchoiceUpdatedV3` or `V4` attempt under
+    /// [`ENGINE_TIMEOUT`], with no internal retry ladder.
+    ///
+    /// Used by the ordered forkchoice sender task, which owns retries so it
+    /// can drop a superseded head update between attempts rather than letting
+    /// an inner retry ladder finish a stale call.
+    pub async fn forkchoice_updated_once(
+        &self,
+        state: &ForkchoiceStateV1,
+        call: ForkchoiceCall<'_>,
+    ) -> Result<ForkchoiceUpdatedResponse, EngineError> {
+        match (&self.transport, call) {
+            (Transport::Http(http), ForkchoiceCall::V3(attributes)) => {
+                let params = json!([state, attributes]);
+                http.call_once("engine_forkchoiceUpdatedV3", &params, ENGINE_TIMEOUT)
+                    .await
+            }
+            (Transport::Http(http), ForkchoiceCall::V4(attributes, custody_columns)) => {
+                let params = json!([state, attributes, custody_columns]);
+                http.call_once("engine_forkchoiceUpdatedV4", &params, ENGINE_TIMEOUT)
+                    .await
+            }
+            #[cfg(feature = "include-ethrex")]
+            (Transport::InProcess(engine), ForkchoiceCall::V3(attributes)) => {
+                engine
+                    .forkchoice_updated_with_attempts(state, attributes, 1)
+                    .await
+            }
+            #[cfg(feature = "include-ethrex")]
+            (Transport::InProcess(engine), ForkchoiceCall::V4(attributes, custody_columns)) => {
+                engine
+                    .forkchoice_updated_v4_with_attempts(state, attributes, custody_columns, 1)
                     .await
             }
         }

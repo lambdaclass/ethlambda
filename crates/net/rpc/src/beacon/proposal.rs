@@ -27,7 +27,7 @@ use axum::{
     routing::{get, post},
 };
 use ethlambda_blockchain::{
-    BuildAttributes, PreparedPayloads, SyncStatusController,
+    BuildAttributes, BuildRefused, ForkchoiceUpdates, PreparedPayloads, SyncStatusController,
     metrics::SyncStatus,
     payload_attributes::{
         FeeRecipientSource, advance_for_proposal, building_forkchoice_state, payload_attributes_v3,
@@ -535,6 +535,7 @@ async fn get_block(
     Extension(sync_status): Extension<SyncStatusController>,
     builder: Option<Extension<Arc<Builder>>>,
     prepared: Option<Extension<PreparedPayloads>>,
+    forkchoice: Option<Extension<ForkchoiceUpdates>>,
     headers: HeaderMap,
 ) -> Response {
     let Ok(slot) = slot.parse::<Slot>() else {
@@ -576,6 +577,7 @@ async fn get_block(
     let produced = produce(
         &store,
         &engine,
+        forkchoice.as_ref().map(|Extension(updates)| updates),
         &sync_pool,
         &fee_recipients,
         prepared.as_ref().map(|Extension(prepared)| prepared),
@@ -697,6 +699,7 @@ struct BuilderRequest<'a> {
 async fn produce(
     store: &Store,
     engine: &EngineClient,
+    forkchoice_updates: Option<&ForkchoiceUpdates>,
     sync_pool: &SharedSyncCommitteePool,
     fee_recipients: &FeeRecipients,
     prepared: Option<&PreparedPayloads>,
@@ -746,6 +749,7 @@ async fn produce(
     let local = build_payload(
         store,
         engine,
+        forkchoice_updates,
         fee_recipients,
         prepared,
         &state,
@@ -1273,9 +1277,11 @@ pub(crate) async fn prepared_build(
 /// execution client having filled it since, unless it started less than
 /// [`PAYLOAD_BUILD_WINDOW`] ago). Otherwise the build starts here and is
 /// collected after [`PAYLOAD_BUILD_WINDOW`].
+#[allow(clippy::too_many_arguments)]
 async fn build_payload(
     store: &Store,
     engine: &EngineClient,
+    forkchoice_updates: Option<&ForkchoiceUpdates>,
     fee_recipients: &FeeRecipients,
     prepared: Option<&PreparedPayloads>,
     state: &BeaconState,
@@ -1300,7 +1306,7 @@ async fn build_payload(
     let forkchoice = building_forkchoice_state(store, head_root, inputs.parent_hash);
     let attributes = payload_attributes_v3(&inputs, fee_recipient, head_root);
     let slot = state.slot();
-    let ahead = BuildAttributes::V3(attributes.clone());
+    let ahead = BuildAttributes::V3(attributes);
     if let Some(payload_id) = prepared_build(prepared, slot, inputs.parent_hash, &ahead).await {
         match engine.get_payload(payload_id).await {
             Ok(built) => {
@@ -1312,13 +1318,16 @@ async fn build_payload(
             }
         }
     }
-    let (status, payload_id) = engine
-        .forkchoice_updated_with_attributes(&forkchoice, &attributes)
+    let Some(forkchoice_updates) = forkchoice_updates else {
+        warn!("No forkchoice sender configured to start a payload build");
+        return Err(ApiError::ServiceUnavailable(
+            "the execution client did not start building",
+        ));
+    };
+    let (status, payload_id) = forkchoice_updates
+        .start_build(head_root, None, forkchoice, ahead)
         .await
-        .map_err(|err| {
-            warn!(%err, "forkchoiceUpdated with payload attributes failed");
-            ApiError::ServiceUnavailable("the execution client did not start building")
-        })?;
+        .map_err(|err| map_build_refused(slot, "forkchoiceUpdated", err))?;
     let Some(payload_id) = payload_id else {
         warn!(status = ?status.status, "The execution client declined to build a payload");
         return Err(ApiError::ServiceUnavailable(
@@ -1330,6 +1339,25 @@ async fn build_payload(
         warn!(%err, "getPayload failed");
         ApiError::ServiceUnavailable("the execution client did not return a payload")
     })
+}
+
+/// Maps a refusal from [`ForkchoiceUpdates::start_build`] to the HTTP 503
+/// response shared by `produceBlockV3` and `produceBlockV4`.
+pub(super) fn map_build_refused(slot: Slot, method: &str, err: BuildRefused) -> ApiError {
+    match err {
+        BuildRefused::HeadMoved => {
+            warn!(%slot, "The head moved before the payload build could be started");
+            ApiError::ServiceUnavailable("the head moved while the payload build was being started")
+        }
+        BuildRefused::Engine(err) => {
+            warn!(%err, "{method} with payload attributes failed");
+            ApiError::ServiceUnavailable("the execution client did not start building")
+        }
+        BuildRefused::Unavailable => {
+            warn!("The forkchoice sender task is unavailable");
+            ApiError::ServiceUnavailable("the execution client did not start building")
+        }
+    }
 }
 
 /// A wei amount as the decimal string the Beacon API's value fields carry.
@@ -1379,7 +1407,10 @@ mod tests {
         engine: Option<EngineClient>,
         sync_status: SyncStatusController,
     ) -> Router {
-        routes()
+        let forkchoice = engine
+            .as_ref()
+            .map(|engine| ForkchoiceUpdates::standalone(engine.clone(), store.clone(), None));
+        let router = routes()
             .with_state(store)
             .layer(Extension(engine))
             .layer(Extension(sync_status))
@@ -1392,7 +1423,11 @@ mod tests {
                     version: "ethlambda/test".to_string(),
                     commit: "0x3c4d7e8f".to_string(),
                 },
-            ))))
+            ))));
+        match forkchoice {
+            Some(forkchoice) => router.layer(Extension(forkchoice)),
+            None => router,
+        }
     }
 
     fn infinity_reveal() -> String {
@@ -2584,6 +2619,54 @@ mod tests {
             .unwrap();
         let (status, _) = respond(publish_app(&world), request).await;
         assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// When the canonical head moves before the ordered forkchoice sender can
+    /// start the build, `produceBlockV3` refuses the stale build with 503.
+    #[tokio::test]
+    async fn produce_block_returns_503_when_head_moves_before_build_starts() {
+        let (store, head_slot) = fulu_store();
+        let slot = head_slot + 1;
+        let engine = super::super::validator_client_tests::fake_execution_client(0).await;
+
+        // Point the ordered sender at a separate store whose head has already
+        // moved off `store`'s head, deterministically simulating a head change
+        // between `advance_for_proposal` and `ForkchoiceUpdates::start_build`.
+        let (mut moved_store, _) = fulu_store();
+        let moved_parent = moved_store.head().unwrap();
+        let moved_block =
+            containers::SignedBeaconBlock::Fulu(fulu_contents(slot, moved_parent, 0).signed_block);
+        let moved_root = moved_block.message_hash_tree_root();
+        moved_store
+            .insert_signed_block(moved_root, moved_block)
+            .unwrap();
+        moved_store
+            .update_checkpoints(ethlambda_storage::ForkCheckpoints::head_only(moved_root))
+            .unwrap();
+        let forkchoice = ForkchoiceUpdates::standalone(engine.clone(), moved_store, None);
+
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(Some(engine)))
+            .layer(Extension(forkchoice))
+            .layer(Extension(SyncStatusController::new(SyncStatus::Synced)))
+            .layer(Extension(SharedSyncCommitteePool::default()))
+            .layer(Extension(FeeRecipients::default()))
+            .layer(Extension(OwnVersion(Arc::new(
+                ethlambda_engine::types::ClientVersionV1 {
+                    code: "LA".to_string(),
+                    name: "ethlambda".to_string(),
+                    version: "ethlambda/test".to_string(),
+                    commit: "0x3c4d7e8f".to_string(),
+                },
+            ))));
+        let uri = produce_uri(slot, &infinity_reveal(), "&skip_randao_verification");
+        let (status, json) = respond(app, Request::get(uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(
+            json["message"],
+            "the head moved while the payload build was being started"
+        );
     }
 
     #[tokio::test]

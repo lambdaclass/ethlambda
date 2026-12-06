@@ -38,6 +38,7 @@ thiserror.workspace = true
 futures-util = "0.3"
 
 [dev-dependencies]
+ethlambda-blockchain = { workspace = true, features = ["test-utils"] }
 ethlambda-validator = { workspace = true, features = ["test-utils"] }
 spawned-concurrency.workspace = true
 ethlambda-state-transition = { workspace = true, features = ["test-utils"] }

@@ -357,16 +357,17 @@ impl BlockChainServer {
     ///
     /// `VALID` promotes every optimistic payload on the holder's ancestry;
     /// `INVALID` condemns from the first payload after `latestValidHash`.
-    /// `SYNCING` and `ACCEPTED` change nothing.
+    /// `SYNCING` and `ACCEPTED` change nothing. Returns whether anything left
+    /// fork choice and the head must be recomputed and re-announced.
     pub(crate) fn apply_gloas_forkchoice_verdict(
         &mut self,
         head_root: H256,
         head_hash: ExecutionBlockHash,
         status: &ethlambda_engine::PayloadStatusV1,
-    ) {
+    ) -> bool {
         let verdict = crate::beacon_engine::verdict(status);
         let (PayloadValidity::Validated | PayloadValidity::Invalidated { .. }) = verdict else {
-            return;
+            return false;
         };
         let Some(holder) = payload_holder(&self.store, head_root, head_hash) else {
             // Expected for a head whose parent payload is below the index (an
@@ -375,18 +376,27 @@ impl BlockChainServer {
                 head_root = %ShortRoot(&head_root.0),
                 "No block on the head's chain carries the payload forkchoiceUpdated named"
             );
-            return;
+            return false;
         };
+        let Some((holder_slot, _)) = self.store.block_entry(&holder) else {
+            return false;
+        };
+        if !self
+            .store
+            .block_index_at_slot(holder_slot)
+            .contains_key(&holder)
+        {
+            return false;
+        }
         match verdict {
-            PayloadValidity::Validated => mark_payloads_validated(&mut self.store, holder),
-            PayloadValidity::Invalidated { latest_valid_hash } => {
-                if self.condemn_payload_chain(holder, latest_valid_hash) {
-                    // Not `recompute_beacon_head`: this runs inside
-                    // `forkchoiceUpdated`'s own response handling.
-                    self.update_head_from_fork_choice();
-                }
+            PayloadValidity::Validated => {
+                mark_payloads_validated(&mut self.store, holder);
+                false
             }
-            PayloadValidity::Optimistic | PayloadValidity::NotRequired => {}
+            PayloadValidity::Invalidated { latest_valid_hash } => {
+                self.condemn_payload_chain(holder, latest_valid_hash)
+            }
+            PayloadValidity::Optimistic | PayloadValidity::NotRequired => false,
         }
     }
 
