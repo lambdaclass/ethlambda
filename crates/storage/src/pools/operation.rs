@@ -1,5 +1,6 @@
 //! Proposer slashings, attester slashings, voluntary exits and BLS changes
-//! this node has validated, held until a block packs them.
+//! this node has validated, held until a block packs them. The PQ fork's two
+//! slashings, which carry its own containers, have their own lists.
 //!
 //! Only operations that already passed gossip (or Beacon API pool) validation
 //! go in, so this is pure data: it never checks a signature. Each kind is
@@ -15,6 +16,7 @@ use ethlambda_types::{
             BeaconState,
             capella::SignedBLSToExecutionChange,
             electra::AttesterSlashing,
+            pq,
             shared::{ProposerSlashing, SignedVoluntaryExit, Validator},
         },
         operation::BeaconOperation,
@@ -35,6 +37,10 @@ pub struct OperationPool {
     voluntary_exits: BTreeMap<ValidatorIndex, SignedVoluntaryExit>,
     /// Keyed by the validator whose credentials change.
     bls_to_execution_changes: BTreeMap<ValidatorIndex, SignedBLSToExecutionChange>,
+    /// The PQ fork's proposer slashings, keyed by the slashed proposer.
+    pq_proposer_slashings: BTreeMap<ValidatorIndex, pq::ProposerSlashing>,
+    /// The PQ fork's attester slashings, keyed by `hash_tree_root`.
+    pq_attester_slashings: BTreeMap<Root, pq::AttesterSlashing>,
 }
 
 /// The specification's `is_slashable_validator`.
@@ -73,6 +79,20 @@ impl OperationPool {
         insert_first(&mut self.bls_to_execution_changes, key, change)
     }
 
+    /// Keeps the first PQ proposer slashing per proposer. Returns whether this
+    /// one was new. Callers insert only validated operations.
+    pub fn insert_pq_proposer_slashing(&mut self, slashing: pq::ProposerSlashing) -> bool {
+        let key = slashing.signed_header_1.message.proposer_index;
+        insert_first(&mut self.pq_proposer_slashings, key, slashing)
+    }
+
+    /// Keeps the first PQ attester slashing per `hash_tree_root`. Returns
+    /// whether this one was new. Callers insert only validated operations.
+    pub fn insert_pq_attester_slashing(&mut self, slashing: pq::AttesterSlashing) -> bool {
+        let key = slashing.hash_tree_root();
+        insert_first(&mut self.pq_attester_slashings, key, slashing)
+    }
+
     /// Insert `operation` into its list. `false` if its key was already held.
     pub fn insert(&mut self, operation: BeaconOperation) -> bool {
         match operation {
@@ -103,12 +123,23 @@ impl OperationPool {
         self.bls_to_execution_changes.values().cloned().collect()
     }
 
+    /// Every PQ proposer slashing held, in proposer order.
+    pub fn pq_proposer_slashings(&self) -> Vec<pq::ProposerSlashing> {
+        self.pq_proposer_slashings.values().cloned().collect()
+    }
+
+    /// Every PQ attester slashing held, in root order.
+    pub fn pq_attester_slashings(&self) -> Vec<pq::AttesterSlashing> {
+        self.pq_attester_slashings.values().cloned().collect()
+    }
+
     /// Drop what `state` (the head state) already makes pointless: exits of
     /// validators whose `exit_epoch != FAR_FUTURE_EPOCH`, proposer slashings
     /// whose proposer is no longer slashable, attester slashings whose
     /// attesting-index intersection holds no slashable validator, and BLS
     /// changes whose validator's credentials no longer start with
-    /// `BLS_WITHDRAWAL_PREFIX`. Slashable is the specification's
+    /// `BLS_WITHDRAWAL_PREFIX`. The PQ slashings follow the same rules as the
+    /// others. Slashable is the specification's
     /// `is_slashable_validator` at the state's current epoch. An index the
     /// state does not know is treated as pointless.
     pub fn prune(&mut self, state: &BeaconState) {
@@ -131,19 +162,34 @@ impl OperationPool {
         });
         self.proposer_slashings.retain(|&index, _| slashable(index));
         self.attester_slashings.retain(|_, slashing| {
-            let first: HashSet<ValidatorIndex> = slashing
-                .attestation_1
-                .attesting_indices
-                .iter()
-                .copied()
-                .collect();
-            slashing
-                .attestation_2
-                .attesting_indices
-                .iter()
-                .any(|index| first.contains(index) && slashable(*index))
+            slashes_any(
+                &slashing.attestation_1.attesting_indices,
+                &slashing.attestation_2.attesting_indices,
+                slashable,
+            )
+        });
+        self.pq_proposer_slashings
+            .retain(|&index, _| slashable(index));
+        self.pq_attester_slashings.retain(|_, slashing| {
+            slashes_any(
+                &slashing.attestation_1.attesting_indices,
+                &slashing.attestation_2.attesting_indices,
+                slashable,
+            )
         });
     }
+}
+
+/// Whether an index both attestations name is `slashable`.
+fn slashes_any<'a>(
+    first: impl IntoIterator<Item = &'a ValidatorIndex>,
+    second: impl IntoIterator<Item = &'a ValidatorIndex>,
+    slashable: impl Fn(ValidatorIndex) -> bool,
+) -> bool {
+    let first: HashSet<ValidatorIndex> = first.into_iter().copied().collect();
+    second
+        .into_iter()
+        .any(|index| first.contains(index) && slashable(*index))
 }
 
 /// Inserts `value` unless `key` is taken; returns whether it was inserted.
@@ -367,6 +413,73 @@ mod tests {
         pool.insert_attester_slashing(attester_slashing(&[0, 1, 2], &[1, 2], 1));
         pool.prune(&state);
         assert!(pool.attester_slashings().is_empty());
+    }
+
+    fn pq_proposer_slashing(proposer_index: ValidatorIndex, slot: u64) -> pq::ProposerSlashing {
+        let mut slashing = pq::ProposerSlashing::default();
+        slashing.signed_header_1.message = BeaconBlockHeader {
+            slot,
+            proposer_index,
+            ..Default::default()
+        };
+        slashing.signed_header_2.message = slashing.signed_header_1.message.clone();
+        slashing
+    }
+
+    fn pq_attester_slashing(first: &[u64], second: &[u64], slot: u64) -> pq::AttesterSlashing {
+        let attestation = |indices: &[u64]| {
+            let mut attestation = pq::IndexedAttestation {
+                attesting_indices: indices.to_vec().into(),
+                data: Default::default(),
+                proof: Default::default(),
+            };
+            attestation.data.slot = slot;
+            attestation
+        };
+        pq::AttesterSlashing {
+            attestation_1: attestation(first),
+            attestation_2: attestation(second),
+        }
+    }
+
+    #[test]
+    fn the_first_pq_slashing_per_key_is_kept() {
+        let mut pool = OperationPool::default();
+        assert!(pool.insert_pq_proposer_slashing(pq_proposer_slashing(3, 1)));
+        assert!(!pool.insert_pq_proposer_slashing(pq_proposer_slashing(3, 2)));
+        assert_eq!(
+            pool.pq_proposer_slashings(),
+            vec![pq_proposer_slashing(3, 1)]
+        );
+        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[1, 2], &[2], 1)));
+        assert!(!pool.insert_pq_attester_slashing(pq_attester_slashing(&[1, 2], &[2], 1)));
+        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[1, 2], &[2], 2)));
+        assert_eq!(pool.pq_attester_slashings().len(), 2);
+        assert!(pool.proposer_slashings().is_empty());
+        assert!(pool.attester_slashings().is_empty());
+    }
+
+    #[test]
+    fn prune_drops_pq_slashings_with_nobody_left_to_slash() {
+        let mut slashed = active_validator();
+        slashed.slashed = true;
+        let state = state_with(vec![active_validator(), slashed.clone(), slashed]);
+        let mut pool = OperationPool::default();
+        pool.insert_pq_proposer_slashing(pq_proposer_slashing(0, 1));
+        pool.insert_pq_proposer_slashing(pq_proposer_slashing(1, 1));
+        // Validator 0 is slashable but only in the first attestation.
+        pool.insert_pq_attester_slashing(pq_attester_slashing(&[0, 1, 2], &[1, 2], 1));
+        // Validator 0 is in both.
+        pool.insert_pq_attester_slashing(pq_attester_slashing(&[0, 1], &[0, 1], 2));
+        pool.prune(&state);
+        assert_eq!(
+            pool.pq_proposer_slashings(),
+            vec![pq_proposer_slashing(0, 1)]
+        );
+        assert_eq!(
+            pool.pq_attester_slashings(),
+            vec![pq_attester_slashing(&[0, 1], &[0, 1], 2)]
+        );
     }
 
     #[test]
