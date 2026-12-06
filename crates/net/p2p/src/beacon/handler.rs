@@ -9,6 +9,7 @@
 
 use ethlambda_network_api::AdvertisedMetaData;
 use ethlambda_storage::Store;
+use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::Root;
 use libp2p::PeerId;
 use libssz::SszEncode;
@@ -203,8 +204,14 @@ fn attnets(wire: &BeaconWire) -> AttnetsBits {
 
 /// The `syncnets` bitfield for the sync committee subnets currently joined.
 /// An id past the bitfield's width is dropped, as in [`attnets`].
+///
+/// Under a PQ digest it is all zeros: PQ removes sync committees, so the node
+/// serves no sync committee subnet (`pq/p2p-interface.md`).
 fn syncnets(wire: &BeaconWire) -> SyncnetsBits {
     let mut syncnets = SyncnetsBits::default();
+    if wire.fork == ForkName::Pq {
+        return syncnets;
+    }
     for &subnet_id in wire.sync_committee_subnets.keys() {
         let _ = syncnets.set(subnet_id as usize, true);
     }
@@ -502,6 +509,27 @@ mod tests {
         }
         // attnets is untouched.
         assert_eq!(v3.attnets, AttnetsBits::default());
+    }
+
+    /// Under a PQ digest `syncnets` stays all zeros, even after a validator
+    /// client asked to join sync committee subnets.
+    #[test]
+    fn syncnets_is_zero_under_pq() {
+        let mut wire = wire();
+        wire.fork = ForkName::Pq;
+        wire.sync_committee_subnets.insert(1, 10);
+        let Some(BeaconMetaData::V2(v2)) = build_metadata(&wire, protocols::METADATA_V2) else {
+            panic!("v2 requested");
+        };
+        let Some(BeaconMetaData::V3(v3)) = build_metadata(&wire, protocols::METADATA_V3) else {
+            panic!("v3 requested");
+        };
+        assert_eq!(v2.syncnets, SyncnetsBits::default());
+        assert_eq!(v3.syncnets, SyncnetsBits::default());
+        assert_eq!(
+            advertised_metadata(&wire).syncnets,
+            SyncnetsBits::default().to_ssz()
+        );
     }
 
     /// A subnet id the compiled bitfield has no room for is dropped rather than
