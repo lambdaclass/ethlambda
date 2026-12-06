@@ -47,7 +47,10 @@ use ethlambda_engine::{EngineClient, types::ClientVersionV1};
 use ethlambda_state_transition::beacon::{
     builder_market::SharedPqBuilderMarket,
     helpers::pq::is_valid_vrf_proof,
-    pq_block_production::{PqBlockInputs, assemble_pq_block, parse_pq_execution_requests},
+    pq_block_production::{
+        PqBlockInputs, PqSlashings, assemble_pq_block, pack_pq_slashings,
+        parse_pq_execution_requests,
+    },
 };
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::{
@@ -301,9 +304,18 @@ async fn produce(
     };
     let execution_requests = parse_pq_execution_requests(&built.execution_requests)
         .map_err(|_| ApiError::Internal("the execution client's request list is malformed"))?;
+    let candidates = {
+        let pool = store.operation_pool();
+        PqSlashings {
+            proposer_slashings: pool.pq_proposer_slashings(),
+            attester_slashings: pool.pq_attester_slashings(),
+        }
+    };
+    let slashings = pack_pq_slashings(&state, candidates, &config);
     let inputs = PqBlockInputs {
         randao_reveal,
         graffiti,
+        slashings,
         attestations,
         proof,
         parent_execution_requests: parent_requests,
@@ -313,10 +325,18 @@ async fn produce(
     };
     // `process_block` runs `process_stark` on the merged proof: one that does
     // not prove the packed attestations fails here, and the block is built
-    // again without them.
-    let fallback = (!inputs.attestations.is_empty()).then(|| PqBlockInputs {
+    // again without them. Should that fail too, it is built without its
+    // slashings as well: they were checked on the state before the block's
+    // own processing, so the block is the first place one can still fail.
+    let without_attestations = (!inputs.attestations.is_empty()).then(|| PqBlockInputs {
         attestations: Vec::new(),
         proof: Vec::new(),
+        ..inputs.clone()
+    });
+    let without_slashings = (inputs.slashings != PqSlashings::default()).then(|| PqBlockInputs {
+        attestations: Vec::new(),
+        proof: Vec::new(),
+        slashings: PqSlashings::default(),
         ..inputs.clone()
     });
     let produced = match assemble_pq_block(&state, inputs, &config, Default::default()) {
@@ -326,24 +346,47 @@ async fn produce(
             produced
         }
         Err(err) => {
-            let Some(fallback) = fallback else {
-                warn!(%slot, %err, "The PQ block failed to build");
+            let mut last = err;
+            let mut produced = None;
+            for (fallback, without) in [
+                (without_attestations, "its attestations"),
+                (without_slashings, "its attestations and slashings"),
+            ] {
+                let Some(fallback) = fallback else {
+                    continue;
+                };
+                warn!(%slot, err = %last, "The PQ block failed to build; building it without {without}");
+                match assemble_pq_block(&state, fallback, &config, Default::default()) {
+                    Ok(built) => {
+                        produced = Some(built);
+                        break;
+                    }
+                    Err(err) => last = err,
+                }
+            }
+            let Some(produced) = produced else {
+                warn!(%slot, err = %last, "The PQ block failed to build");
                 return Err(ApiError::Internal("the block failed to build"));
             };
-            warn!(%slot, %err, "The PQ block failed to build with its attestations; building it without");
-            let produced = assemble_pq_block(&state, fallback, &config, Default::default())
-                .map_err(|err| {
-                    warn!(%slot, %err, "The PQ block failed to build");
-                    ApiError::Internal("the block failed to build")
-                })?;
             // The block carries none of the selection.
             record_proposal_selection(slot, proposal_selection(head_root, &[], &[]));
             produced
         }
     };
     let attestations = produced.block.body.attestations.len();
+    let proposer_slashings = produced.block.body.proposer_slashings.len();
+    let attester_slashings = produced.block.body.attester_slashings.len();
     let graffiti = graffiti::display(&produced.block.body.graffiti);
-    info!(%slot, proposer, build_on_full, attestations, %graffiti, "Produced a PQ block");
+    info!(
+        %slot,
+        proposer,
+        build_on_full,
+        attestations,
+        proposer_slashings,
+        attester_slashings,
+        %graffiti,
+        "Produced a PQ block"
+    );
     let contents = pq::BlockContents {
         block: produced.block,
         execution_payload_envelope: produced.envelope,

@@ -30,6 +30,7 @@ use ethlambda_types::beacon::{
     preset,
     primitives::{
         BlsSignature, Bytes32, ExecutionBlockHash, HashTreeRoot as _, KzgCommitment, Root, Slot,
+        ValidatorIndex,
     },
     signing::compute_epoch_at_slot,
 };
@@ -415,7 +416,15 @@ pub fn pack_operations(state: &BeaconState, candidates: Operations, config: &Con
     let mut ranked: Vec<(usize, electra::AttesterSlashing)> = candidates
         .attester_slashings
         .into_iter()
-        .map(|slashing| (would_slash(&scratch, &slashing, epoch), slashing))
+        .map(|slashing| {
+            let count = would_slash(
+                &scratch,
+                &slashing.attestation_1.attesting_indices,
+                &slashing.attestation_2.attesting_indices,
+                epoch,
+            );
+            (count, slashing)
+        })
         .filter(|(count, _)| *count > 0)
         .collect();
     // Stable, so equally damaging slashings keep the order the pool offered.
@@ -470,10 +479,11 @@ pub fn pack_operations(state: &BeaconState, candidates: Operations, config: &Con
 /// loop, and its final `slashed_any` check fails only if nothing was written;
 /// electra's `process_voluntary_exit` checks before `initiate_validator_exit`;
 /// `process_bls_to_execution_change` writes last. A rejected candidate
-/// therefore leaves the state untouched. Even a half-applied one could only
-/// cost the caller's fallback, since `assemble_block` re-runs `process_block`
-/// on a fresh copy of the state and never emits an invalid block.
-fn pack_each<T>(
+/// therefore leaves the state untouched. PQ's two slashings check before
+/// they write the same way. Even a half-applied one could only cost the
+/// caller's fallback, since `assemble_block` re-runs `process_block` on a
+/// fresh copy of the state and never emits an invalid block.
+pub(crate) fn pack_each<T>(
     scratch: &mut BeaconState,
     candidates: Vec<T>,
     max: usize,
@@ -497,19 +507,18 @@ fn pack_each<T>(
     packed
 }
 
-/// How many validators `slashing` would slash on `state` at `epoch`: those
-/// attesting in both of its attestations that are still slashable.
-fn would_slash(state: &BeaconState, slashing: &electra::AttesterSlashing, epoch: u64) -> usize {
-    let second: std::collections::HashSet<_> = slashing
-        .attestation_2
-        .attesting_indices
-        .iter()
-        .copied()
-        .collect();
-    slashing
-        .attestation_1
-        .attesting_indices
-        .iter()
+/// How many validators an attester slashing would slash on `state` at
+/// `epoch`: those in both of its attestations' `first` and `second` attesting
+/// indices that are still slashable.
+pub(crate) fn would_slash<'a>(
+    state: &BeaconState,
+    first: impl IntoIterator<Item = &'a ValidatorIndex>,
+    second: impl IntoIterator<Item = &'a ValidatorIndex>,
+    epoch: u64,
+) -> usize {
+    let second: std::collections::HashSet<_> = second.into_iter().copied().collect();
+    first
+        .into_iter()
         .filter(|index| second.contains(*index))
         .filter(|&&index| {
             state
