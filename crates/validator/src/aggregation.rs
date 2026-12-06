@@ -208,7 +208,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
         }
         // Signed together, in parallel off this task.
         let requests = owed.iter().map(|(_, request)| *request).collect();
-        let signatures = crate::pq::sign_all(requests).await;
+        let signatures = crate::pq::sign_all(&self.context, requests).await;
         let mut signed = Vec::with_capacity(owed.len());
         for ((message, _), signature) in owed.into_iter().zip(signatures) {
             match signature {

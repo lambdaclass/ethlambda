@@ -44,7 +44,7 @@ use ethlambda_types::beacon::containers::gloas::{
 };
 use ethlambda_types::beacon::primitives::{Slot, ValidatorIndex};
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::beacon_node::BeaconNodeApi;
 use crate::beacon_node::dto::{PtcDutyDto, parse_pubkey};
@@ -236,6 +236,12 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
                     continue;
                 }
             };
+            // `crate::pq` refuses every signature of a key under the
+            // doppelganger check; skipped here, not reported as a failure.
+            if !self.context.doppelganger_allows(&pubkey) {
+                debug!(%slot, validator = duty.validator_index, "Not signing a PQ payload attestation: doppelganger protection has not cleared this validator yet");
+                continue;
+            }
             if !self.record(duty.validator_index, slot) {
                 continue;
             }
@@ -246,7 +252,7 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
         }
         // Signed together, in parallel off this task.
         let requests = owed.iter().map(|(_, request)| *request).collect();
-        let signatures = crate::pq::sign_all(requests).await;
+        let signatures = crate::pq::sign_all(&self.context, requests).await;
         let mut messages = Vec::with_capacity(owed.len());
         for ((validator_index, _), signature) in owed.into_iter().zip(signatures) {
             match signature {
@@ -411,6 +417,36 @@ mod tests {
             ),
             blst::BLST_ERROR::BLST_SUCCESS
         );
+    }
+
+    /// At PQ a member that doppelganger protection has not cleared signs no
+    /// vote, and its duty stays unrecorded. Once cleared, it is served.
+    #[tokio::test]
+    async fn a_pq_member_waits_for_doppelganger_protection_to_clear_it() {
+        let mut pq_secret = secret();
+        pq_secret[31] ^= 0x04;
+        let mut store = ValidatorStore::new();
+        let pubkey = store.insert_secret("pq", &pq_secret).expect("inserts");
+        crate::pq::derive_and_register(pubkey, &[44; 32], 0, None);
+        let store = RwLock::new(store);
+        let doppelganger = Arc::new(crate::doppelganger::Doppelganger::new());
+        doppelganger.register(pubkey, 100);
+        let config = Config::mainnet().with_fork_epoch(ForkName::Pq, 0);
+        let context = Arc::new(
+            SigningContext::new(config, Root::ZERO).with_doppelganger(doppelganger.clone()),
+        );
+        let node = Arc::new(MockBeaconNode::new().with_payload_attestation_data(data(4)));
+        let service = PayloadAttestationService::new(node, context);
+        let duties = [duty(&pubkey, 9, 4)];
+
+        let published = service.attest(4, &duties, &store).await.expect("skips");
+        assert_eq!(published, 0);
+        assert_eq!(service.pending(4, &duties).len(), 1, "not recorded");
+
+        // Registered at genesis: cleared at once.
+        doppelganger.register(pubkey, 0);
+        let published = service.attest(4, &duties, &store).await.expect("attests");
+        assert_eq!(published, 1);
     }
 
     /// A 204 is an ordinary answer: nothing is signed and nothing fails.

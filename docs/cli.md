@@ -389,7 +389,7 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 | `--prefer-builder-proposals` | off | Take the builder's block whenever there is a valid bid: this client sends `builder_boost_factor = u64::MAX`. The beacon node still keeps its local payload when its execution client sets `shouldOverrideBuilder`. Requires `--builder-proposals`; conflicts with `--builder-boost-factor` |
 | `--builder-min-bid` | `0` | The smallest builder bid, in gwei, a gloas block may be built on: sent as `produceBlockV4`'s `min_bid`, so the node takes no p2p bid whose value plus execution payment is below it, however the boost factor weighs it. Gloas only. Worth setting with `--prefer-builder-proposals`, which otherwise takes a 1-gwei bid over the local payload. `0` sets no floor. Taken with or without `--builder-proposals`: without it, it is the floor for the bid a node may build on when its own execution client fails at the slot |
 | `--init-slashing-protection` | off | Register every loaded key with no slashing-protection record as never having signed, instead of refusing to start. Dangerous: only for keys that have signed nothing anywhere for at least two epochs, and even then it rules out a double vote only, not a surround of an older vote; a key with a history should bring it instead. Never lowers an existing record; remove it once the keys are registered, and startup warns while it is set for nothing |
-| `--enable-doppelganger-protection` | off | Sign no attestation or block for a validator until the beacon node has seen it stay silent for a full epoch, and stop if it sees one act meanwhile. Applies at every start and to every key the keymanager API imports, and costs two to three epochs of attestations each time. See [Doppelganger protection](#doppelganger-protection) |
+| `--enable-doppelganger-protection` | off | Sign no attestation or block (at PQ, no message at all) for a validator until the beacon node has seen it stay silent for a full epoch, and stop if it sees one act meanwhile. Applies at every start and to every key the keymanager API imports, and costs two to three epochs of attestations each time. See [Doppelganger protection](#doppelganger-protection) |
 | `--disable-event-stream` | off | Read no beacon node's event stream, so every attestation, sync committee message and payload timeliness committee vote waits for its offset into the slot. One flag for what Lighthouse splits between `--disable-beacon-head-monitor` and `--disable-payload-available-monitor`; Prysm's nearest is `--disable-attest-timely`. For a node whose stream is broken, or a proxy in front of it that holds events back. See [Duties start on the block](#duties-start-on-the-block) |
 | `--vrf-state-url` | none | URL or path of precomputed 1028-byte VRF tree state records (`vrf_state_url`), indexed by validator index on a PQ network |
 | `--xmss-cache-url` | none | URL or path of precomputed 14696-byte leanXMSS tree cache records (`xmss_cache_url`), indexed by validator index on a PQ network |
@@ -586,8 +586,10 @@ cleared, and sync committee messages and contributions, payload timeliness
 votes, builder registrations, proposer preferences and voluntary exits are
 signed as usual, as Lighthouse's client signs them during its own check. None
 of them is slashable, and an ethlambda beacon node counts none of them as
-liveness: it counts attestations, aggregates and block proposers. A beacon node
-that did count one of them (a sync committee message, say) would report this
+liveness: it counts attestations, aggregates and block proposers. At PQ a key
+under the check signs nothing: every leanXMSS signature spends a one-time leaf,
+and a doppelganger keeps its own leaf record, so it could sign another message
+at the same leaf. A beacon node that did count one of them (a sync committee message, say) would report this
 client's own message back as a doppelganger and stop it; against such a node,
 leave the flag off.
 

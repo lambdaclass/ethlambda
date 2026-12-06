@@ -593,12 +593,13 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                     };
                     let root = self.context.proposer_preferences_signing_root(&message);
                     let leaf = crate::pq::slot_leaf(duty.slot, LEAF_OFFSET_PROPOSER_PREFERENCES);
-                    match crate::pq::sign(&pubkey, leaf, root).await {
+                    match crate::pq::sign(&self.context, &pubkey, leaf, root).await {
                         Ok(signature) => {
                             (pq::SignedProposerPreferences { message, signature }, true)
                         }
                         // Most often a reorg: the slot was signed for under
-                        // another dependent root, and its leaf takes one.
+                        // another dependent root, and its leaf takes one. Or
+                        // doppelganger protection has not cleared the key.
                         Err(err) => {
                             debug!(
                                 slot = duty.slot,

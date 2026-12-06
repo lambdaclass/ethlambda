@@ -36,6 +36,11 @@
 //! before the signature exists, so a restart, however quick, cannot sign a
 //! second message at a leaf (see [`open_leaf_record`]).
 //!
+//! **Doppelganger protection.** A key that the check has not cleared signs
+//! nothing here, whatever the message.
+//! Another client running the key keeps its own leaf record, so it can sign
+//! another message at the same leaf.
+//!
 //! **Signing.** A duty signs its keys as one batch ([`sign_all`]): every
 //! leaf the batch spends is recorded with one flush, then the keys sign in
 //! parallel on rayon's global pool, on tokio's blocking pool rather than the
@@ -54,6 +59,8 @@ use ethlambda_types::beacon::constants::{
 };
 use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot, XmssSignature};
 use tracing::{debug, warn};
+
+use crate::signing::SigningContext;
 
 pub use ethlambda_types::beacon::constants::{
     LEAF_OFFSET_AGGREGATE_AND_PROOF, LEAF_OFFSET_BEACON_PROPOSER,
@@ -820,6 +827,8 @@ pub enum PqSignError {
     Record(std::io::Error),
     #[error("the signing task failed: {0}")]
     Task(String),
+    #[error("doppelganger protection has not cleared {0:?} to sign")]
+    DoppelgangerProtected(BlsPubkey),
 }
 
 /// Where [`prepare_vrf_tree`] got a key's VRF tree.
@@ -1052,6 +1061,7 @@ pub struct SignRequest {
 /// Signs each request, answering in the same order. A leaf this process
 /// already signed a different root at is refused; the same root again is
 /// re-signed, which yields the same bytes (signing is deterministic).
+/// A key that `context`'s doppelganger protection has not cleared is refused.
 ///
 /// Every leaf the batch spends is recorded with one write and one flush
 /// before any of its signatures exists, then the keys sign in parallel on
@@ -1074,9 +1084,12 @@ pub struct SignRequest {
 ///
 /// Blocking, for the batch's slowest signature: [`sign_all`] runs it off
 /// the async runtime.
-pub fn sign_batch(requests: &[SignRequest]) -> Vec<Result<XmssSignature, PqSignError>> {
+fn sign_batch(
+    context: &SigningContext,
+    requests: &[SignRequest],
+) -> Vec<Result<XmssSignature, PqSignError>> {
     use rayon::prelude::*;
-    let checked = claim_batch(requests);
+    let checked = claim_batch(context, requests);
     requests
         .par_iter()
         .zip(checked)
@@ -1091,11 +1104,18 @@ pub fn sign_batch(requests: &[SignRequest]) -> Vec<Result<XmssSignature, PqSignE
 /// durable record: what happens before any signature of a batch exists, one
 /// write and one flush for all of it. A request whose key is unknown, whose
 /// leaf is out of range or already spent on another root is an error at its
-/// position, and claims nothing.
-fn claim_batch(requests: &[SignRequest]) -> Vec<Result<(Arc<PqKey>, u32), PqSignError>> {
+/// position, and claims nothing. So is a request whose key `context`'s
+/// doppelganger protection has not cleared.
+fn claim_batch(
+    context: &SigningContext,
+    requests: &[SignRequest],
+) -> Vec<Result<(Arc<PqKey>, u32), PqSignError>> {
     let mut checked: Vec<Result<(Arc<PqKey>, u32), PqSignError>> = requests
         .iter()
         .map(|request| {
+            if !context.doppelganger_allows(&request.pubkey) {
+                return Err(PqSignError::DoppelgangerProtected(request.pubkey));
+            }
             let key = key(&request.pubkey).ok_or(PqSignError::UnknownValidator)?;
             let leaf_index = u32::try_from(request.leaf)
                 .map_err(|_| PqSignError::LeafOutOfRange(request.leaf))?;
@@ -1122,14 +1142,19 @@ fn claim_batch(requests: &[SignRequest]) -> Vec<Result<(Arc<PqKey>, u32), PqSign
     checked
 }
 
-/// [`sign_batch`] on tokio's blocking pool, so neither the flush nor the
+/// `sign_batch` on tokio's blocking pool, so neither the flush nor the
 /// hashing holds the task that awaits it.
-pub async fn sign_all(requests: Vec<SignRequest>) -> Vec<Result<XmssSignature, PqSignError>> {
+/// A key that `context`'s doppelganger protection has not cleared is refused.
+pub async fn sign_all(
+    context: &Arc<SigningContext>,
+    requests: Vec<SignRequest>,
+) -> Vec<Result<XmssSignature, PqSignError>> {
     if requests.is_empty() {
         return Vec::new();
     }
     let count = requests.len();
-    tokio::task::spawn_blocking(move || sign_batch(&requests))
+    let context = Arc::clone(context);
+    tokio::task::spawn_blocking(move || sign_batch(&context, &requests))
         .await
         .unwrap_or_else(|err| {
             let reason = err.to_string();
@@ -1150,15 +1175,17 @@ pub async fn sign_all(requests: Vec<SignRequest>) -> Vec<Result<XmssSignature, P
 /// but one key that has to build a bottom tree first takes seconds, and
 /// returned together, every other key's signature would wait for it.
 pub fn sign_each(
+    context: &Arc<SigningContext>,
     requests: Vec<SignRequest>,
 ) -> tokio::sync::mpsc::UnboundedReceiver<(usize, Result<XmssSignature, PqSignError>)> {
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     if requests.is_empty() {
         return receiver;
     }
+    let context = Arc::clone(context);
     tokio::task::spawn_blocking(move || {
         use rayon::prelude::*;
-        let checked = claim_batch(&requests);
+        let checked = claim_batch(&context, &requests);
         requests
             .par_iter()
             .zip(checked)
@@ -1175,13 +1202,18 @@ pub fn sign_each(
 }
 
 /// One [`sign_all`] signature.
-pub async fn sign(pubkey: &BlsPubkey, leaf: u64, root: Root) -> Result<XmssSignature, PqSignError> {
+pub async fn sign(
+    context: &Arc<SigningContext>,
+    pubkey: &BlsPubkey,
+    leaf: u64,
+    root: Root,
+) -> Result<XmssSignature, PqSignError> {
     let request = SignRequest {
         pubkey: *pubkey,
         leaf,
         root,
     };
-    sign_all(vec![request])
+    sign_all(context, vec![request])
         .await
         .pop()
         .expect("one answer per request")
@@ -1230,7 +1262,15 @@ mod tests {
             leaf,
             root,
         };
-        sign_batch(&[request]).pop().unwrap()
+        sign_batch(&context(), &[request]).pop().unwrap()
+    }
+
+    /// A signing context with doppelganger protection off.
+    fn context() -> Arc<SigningContext> {
+        Arc::new(SigningContext::new(
+            ethlambda_types::beacon::config::Config::mainnet(),
+            Root::ZERO,
+        ))
     }
 
     fn request(pubkey: BlsPubkey, leaf: u64, root: u8) -> SignRequest {
@@ -1271,7 +1311,7 @@ mod tests {
             root,
         };
 
-        let mut signed = sign_each(vec![unknown, known]);
+        let mut signed = sign_each(&context(), vec![unknown, known]);
         let mut answers = Vec::new();
         while let Some(answer) = signed.recv().await {
             answers.push(answer);
@@ -1287,10 +1327,62 @@ mod tests {
             panic!("the known key signs at position 1");
         };
         // Signing is deterministic: the batch signer gives the same bytes.
-        let batch = sign_batch(&[known]);
+        let batch = sign_batch(&context(), &[known]);
         assert_eq!(batch[0].as_ref().expect("signs").0, signature.0);
         // No requests, no answers.
-        assert!(sign_each(Vec::new()).recv().await.is_none());
+        assert!(sign_each(&context(), Vec::new()).recv().await.is_none());
+    }
+
+    /// A key that doppelganger protection has not cleared signs nothing on
+    /// any signing path and spends no leaf. Once cleared, it signs.
+    #[tokio::test]
+    async fn a_key_under_the_doppelganger_check_signs_nothing() {
+        let (pubkey, cleared) = (BlsPubkey([43; 48]), BlsPubkey([45; 48]));
+        derive_and_register(pubkey, &[43; 32], 0, None);
+        derive_and_register(cleared, &[45; 32], 0, None);
+        let doppelganger = Arc::new(crate::doppelganger::Doppelganger::new());
+        doppelganger.register(pubkey, 100);
+        doppelganger.register(cleared, 0);
+        let context = Arc::new(
+            SigningContext::new(
+                ethlambda_types::beacon::config::Config::mainnet(),
+                Root::ZERO,
+            )
+            .with_doppelganger(doppelganger.clone()),
+        );
+        let leaf = slot_leaf(6, LEAF_OFFSET_PTC_ATTESTER);
+        let root = Root::from([4; 32]);
+        let request = SignRequest { pubkey, leaf, root };
+
+        assert!(matches!(
+            sign(&context, &pubkey, leaf, root).await,
+            Err(PqSignError::DoppelgangerProtected(key)) if key == pubkey
+        ));
+        // A cleared key in the same batch still signs.
+        let other = SignRequest {
+            pubkey: cleared,
+            ..request
+        };
+        assert!(matches!(
+            sign_all(&context, vec![request, other]).await[..],
+            [Err(PqSignError::DoppelgangerProtected(_)), Ok(_)]
+        ));
+        let answer = sign_each(&context, vec![request]).recv().await;
+        assert!(matches!(
+            answer,
+            Some((0, Err(PqSignError::DoppelgangerProtected(_))))
+        ));
+        let spent = {
+            let record = signed_leaves().lock().unwrap();
+            [pubkey, cleared].map(|key| record.roots.contains_key(&(key, leaf)))
+        };
+        assert_eq!(spent, [false, true]);
+
+        // Registered at genesis: cleared at once.
+        doppelganger.register(pubkey, 0);
+        sign(&context, &pubkey, leaf, root)
+            .await
+            .expect("a cleared key signs");
     }
 
     #[test]
@@ -1340,7 +1432,7 @@ mod tests {
             request(pubkey, other, 3),
             request(pubkey, 1 << 32, 1),
         ];
-        let signed = sign_batch(&requests);
+        let signed = sign_batch(&context(), &requests);
         assert_eq!(signed.len(), requests.len());
         assert!(matches!(signed[1], Err(PqSignError::LeafUsed(_))));
         assert!(matches!(signed[2], Err(PqSignError::UnknownValidator)));

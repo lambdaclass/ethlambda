@@ -171,9 +171,9 @@ pub struct ValidatorConfig {
     /// schedules PQ (an HTTP(S) URL or a file path), so a key's tree need
     /// not be hashed in full (`load_vrf_states`, [`pq::adopt_vrf_state`]).
     pub vrf_state_url: Option<String>,
-    /// Withhold every key's attestations and blocks until the beacon network
-    /// has seen it stay silent for a full epoch, and stop if it does not. See
-    /// [`doppelganger`].
+    /// Withhold every key's attestations and blocks, and at PQ all its
+    /// leanXMSS signatures, until the beacon network has seen it stay silent
+    /// for a full epoch, and stop if it does not. See [`doppelganger`].
     pub doppelganger_protection: bool,
     /// Where precomputed leanXMSS keys are read from on a network that
     /// schedules PQ (an HTTP(S) URL or a file path, ethereum-package's
@@ -951,9 +951,9 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             triggers.report_within(slot, first_duty).await;
 
             // Attesting and aggregating both start from these, so a key
-            // doppelganger protection still withholds does neither; its sync
-            // committee and payload committee duties go on (see
-            // `doppelganger`).
+            // doppelganger protection still withholds does neither. Before
+            // PQ its sync committee and payload committee duties go on; at PQ
+            // the payload attestation service skips it (see `doppelganger`).
             let slot_duties = withhold_uncleared(&context, slot, duties.at_slot(slot, epoch));
             let committee = duties.ptc_at_slot(slot, epoch);
             let sync_duties = duties.sync_at_slot(slot);

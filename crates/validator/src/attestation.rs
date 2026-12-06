@@ -414,7 +414,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
             .collect();
         // Observed when the last signature is in, as the batch's timing was.
         let mut timing = Some(crate::metrics::time_signing());
-        let mut signed = crate::pq::sign_each(requests);
+        let mut signed = crate::pq::sign_each(&self.context, requests);
         let mut requests_out = FuturesUnordered::new();
         let (mut answered, mut submitted, mut published) = (0usize, 0usize, 0usize);
         let mut failure = None;
