@@ -33,10 +33,11 @@ mod in_process;
 pub mod types;
 
 pub use auth::JwtSecret;
-pub use client::EngineClient;
+pub use client::{EngineClient, ForkchoiceCall};
 pub use error::EngineError;
 pub use types::{
-    BlobAndProofV2, CustodyColumns, ForkchoiceStateV1, PayloadStatusV1, PayloadStatusValue,
+    BlobAndProofV2, CustodyColumns, ForkchoiceStateV1, ForkchoiceUpdatedResponse, PayloadStatusV1,
+    PayloadStatusValue,
 };
 
 /// The methods this client will call, sent in the `engine_exchangeCapabilities`

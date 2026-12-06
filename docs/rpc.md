@@ -520,7 +520,8 @@ the chain actor writes, so no request waits on the actor.
   registration.
 - **`blocks/{slot}`** advances the head state to the slot and asks the node's
   own execution client to build on the head (`forkchoiceUpdatedV3` with
-  payload attributes, then `getPayloadV5`), with the proposer's fee recipient.
+  payload attributes sent through the ordered forkchoice sender task, then
+  `getPayloadV5`), with the proposer's fee recipient.
   The body packs the pool's best aggregates (committees voting alike merged
   into one EIP-7549 attestation, up to `MAX_ATTESTATIONS_ELECTRA`). A candidate
   is packed only if its target root is the advanced state's own block root for
@@ -536,7 +537,8 @@ the chain actor writes, so no request waits on the actor.
   fulu `BlockContents`: the block, the bundle's cell proofs and its blobs, with
   `Eth-Execution-Payload-Blinded: false`. It is a
   **`503`** while the node is syncing (checked before the head is read, as
-  for the duties endpoints), without a configured execution client, or when
+  for the duties endpoints), without a configured execution client, if the
+  canonical head moves before the payload build starts, or when
   the bundle is malformed (its commitments, proofs and blobs disagree in
   count). The head state is advanced to the slot on a blocking thread. A slot the
   schedule does not place at fulu (gloas included) is a `400`, checked before
@@ -697,12 +699,13 @@ entries are decoded and not consulted.
 | `200` JSON | `{version: "gloas", consensus_block_value, execution_payload_value, execution_payload_included, data}`, where `data` is the same container as the SSZ body |
 | Response headers | `Eth-Consensus-Version: gloas`, `Eth-Execution-Payload-Included` (`true` or `false`; always `false` for a bid-won block), `Eth-Execution-Payload-Value` (wei, decimal; a bid's value times `10^9` when it won), `Eth-Consensus-Block-Value` (always `0`: the comparison is of execution payload values only). No `Eth-Builder-Url`: that is for builder-API bids |
 | `400` | A slot the schedule does not place at gloas or that has not started yet (more than 500 ms ahead of this node's clock, as for `produceBlockV3`), a missing or malformed query, a wrong `Eth-Consensus-Version`, a bad body, a slot not after the head block, or a `randao_reveal` that does not verify against the slot's proposer. The slot check precedes the execution-client check, so it is a `400` on any node |
-| `503` | The node is syncing (checked before the head is read), no execution client and no viable pooled bid for the slot, the execution client did not start or return a build (and no bid took its place), the node is building on a FULL parent whose envelope it does not hold, or the winning bid failed to build and there is no local payload to fall back on |
+| `503` | The node is syncing (checked before the head is read), no execution client and no viable pooled bid for the slot, the head (or its gloas payload status) moved before the local payload build started (and no bid took its place), the execution client did not start or return a build (and no bid took its place), the node is building on a FULL parent whose envelope it does not hold, or the winning bid failed to build and there is no local payload to fall back on |
 
 The node advances the head state to the slot, and decides which parent payload
 to build on with `should_build_on_full` over the payload status fork choice
 recorded for the head. It then asks its execution client to build
-(`forkchoiceUpdatedV4` with `PayloadAttributesV4`, then `getPayloadV6`). The
+(`forkchoiceUpdatedV4` with `PayloadAttributesV4` serialized through the
+ordered forkchoice sender task, then `getPayloadV6`). The
 fee recipient and gas target of that build come from the proposer's signed
 `ProposerPreferences` for the slot when the market holds them under the slot's
 dependent root, else from `prepare_beacon_proposer` (fee recipient, or the zero
@@ -1211,6 +1214,12 @@ How head and finality events behave:
   heads' common ancestor (lighthouse's definition).
 - `execution_optimistic` is reported as it is, optimistic heads included
   (lighthouse suppresses those `head` events; Prysm sends them flagged).
+  Because `forkchoiceUpdated` runs off the chain actor on an ordered sender
+  task, `head` and `head_v2` are emitted when fork choice updates the head
+  (before the async `forkchoiceUpdated` verdict returns), so
+  `execution_optimistic` reflects verdicts received up to that point; a later
+  `VALID` verdict clears optimistic status in the store without re-emitting
+  `head` for an unchanged head.
 
 An aggregate this node's own validator client submits reaches the chain actor
 too: gossip never delivers a node its own messages, so
@@ -1248,20 +1257,19 @@ How `payload_attributes` behaves:
   `beacon --always-prepare-payload`, which an external builder reading this
   stream (ethereum-package's buildoor) needs.
 - **The build starts here too.** With an execution client, the same
-  computation sends `forkchoiceUpdated` with these attributes, as other
-  clients do at the same point, and again whenever a re-check finds new
-  inputs. `produceBlockV3` and `produceBlockV4` then collect that build with
-  `getPayload` when their own attributes match it (same slot, parent payload
-  and attributes): at once, the execution client having had seconds to fill
-  it, unless a late re-check restarted it less than half a second before, in
-  which case they wait for the rest of that half second. Otherwise they start
-  the build themselves and collect it half a second later: asked at once,
-  geth and ethrex answer with the payload they started from, with few or none
-  of the pending transactions (lambdaclass/ethlambda#894). The update carries
-  the same safe and finalized hashes as the head's own `forkchoiceUpdated`
-  (the finalized block as safe too when the head moved since the build's head
-  was read), and one the execution client has not answered by the proposal
-  slot's start, or by the time its inputs change, is abandoned.
+  computation holds the early build on the actor so it rides on the ordered
+  forkchoice sender task's next `forkchoiceUpdated` for that head, and again
+  whenever a re-check finds new inputs. `produceBlockV3` and `produceBlockV4`
+  then collect that build with `getPayload` when their own attributes match it
+  (same slot, parent payload and attributes): at once, the execution client
+  having had seconds to fill it, unless a late re-check restarted it less than
+  half a second before, in which case they wait for the rest of that half
+  second. Otherwise they ask the ordered sender task to start the build
+  themselves and collect it half a second later: asked at once, geth and ethrex
+  answer with the payload they started from, with few or none of the pending
+  transactions (lambdaclass/ethlambda#894). The early build rides with the
+  head announcement's own safe and finalized hashes, and is dropped without
+  starting if its proposal slot begins first or its inputs change.
 
 Event payloads are built only while at least one client is connected, whatever
 topics that client asked for; with none, the stream costs nothing. A proposal

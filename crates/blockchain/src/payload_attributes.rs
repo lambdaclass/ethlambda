@@ -22,20 +22,21 @@
 //!
 //! The same computation starts the payload build ahead of the slot, as every
 //! other consensus client does (lambdaclass/ethlambda#894): with an execution
-//! client configured, the actor sends `forkchoiceUpdated` with the attributes
-//! and keeps the payload id in [`PreparedPayloads`]. `produceBlockV3` and
-//! `produceBlockV4` collect that build when their own attributes match, at
+//! client configured, the actor holds the build to ride on the ordered
+//! forkchoice sender task's next `forkchoiceUpdated` for that head, and the
+//! sender task keeps the payload id in [`PreparedPayloads`]. `produceBlockV3`
+//! and `produceBlockV4` collect that build when their own attributes match, at
 //! once when it started at least `PAYLOAD_BUILD_WINDOW` before (the execution
-//! client has then had seconds to fill it), and otherwise start one
-//! themselves. This runs for the same proposers as the event, whether or not
-//! anyone is subscribed to it.
+//! client has then had seconds to fill it), and otherwise ask the sender task
+//! to start one themselves. This runs for the same proposers as the event,
+//! whether or not anyone is subscribed to it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use ethlambda_engine::ForkchoiceStateV1;
 use ethlambda_engine::building::{PayloadAttributesV3, PayloadAttributesV4, PayloadId};
-use ethlambda_engine::{CustodyColumns, EngineClient, ForkchoiceStateV1};
 use ethlambda_state_transition::beacon::block_production::{
     PayloadInputs, advance_to_slot, payload_inputs,
 };
@@ -64,8 +65,7 @@ use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use ethlambda_types::primitives::H256;
 use spawned_concurrency::message::Message;
 use spawned_concurrency::tasks::{Context, Handler, send_after};
-use tokio::task::AbortHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::BlockChainServer;
 use crate::beacon_payloads::{checkpoint_hash, get_safe_execution_block_hash};
@@ -73,6 +73,7 @@ use crate::events::{
     PayloadAttributesEvent, PayloadAttributesEventData, PayloadAttributesEventV3,
     PayloadAttributesEventV4,
 };
+use crate::forkchoice_updates::HeldBuild;
 
 // ---------------------------------------------------------------------------
 // Preparation, shared with block production
@@ -353,6 +354,10 @@ pub struct GloasProposal {
     pub proposer: ValidatorIndex,
     pub head_root: H256,
     pub head_slot: Slot,
+    /// The head's payload status at preparation time, read directly from the
+    /// store so the ordered forkchoice sender task can refuse a build if an
+    /// `Empty -> Full` transition happened while preparing.
+    pub head_payload_status: Option<PayloadStatus>,
     /// The parent envelope's requests when building on its full payload and
     /// the parent is gloas; empty otherwise.
     pub parent_requests: ExecutionRequests,
@@ -426,6 +431,15 @@ pub fn payload_attributes_v4(
     }
 }
 
+fn head_payload_status_for_proposal(store: &Store) -> Result<PayloadStatus, ProposalError> {
+    match store.head_payload_status() {
+        Some(status) => Ok(status),
+        None => Ok(get_head_node(store, &store.config())
+            .map_err(|_| ProposalError::Internal("fork choice could not name the head"))?
+            .payload_status),
+    }
+}
+
 /// Whether a gloas proposal at `slot` on `head_root` extends the head's
 /// payload rather than building on its empty branch: [`should_build_on_full`]
 /// for the head node, whose payload status is the one fork choice recorded,
@@ -435,14 +449,7 @@ pub fn parent_builds_on_full(
     head_root: H256,
     slot: Slot,
 ) -> Result<bool, ProposalError> {
-    let payload_status = match store.head_payload_status() {
-        Some(status) => status,
-        None => {
-            get_head_node(store, &store.config())
-                .map_err(|_| ProposalError::Internal("fork choice could not name the head"))?
-                .payload_status
-        }
-    };
+    let payload_status = head_payload_status_for_proposal(store)?;
     builds_on_full(store, head_root, payload_status, slot)
 }
 
@@ -479,8 +486,17 @@ pub fn prepare_gloas_proposal(
     if slot <= head_state.slot() {
         return Err(ProposalError::NotAfterHead);
     }
-    let build_on_full = parent_builds_on_full(store, head_root, slot)?;
-    prepare_gloas_proposal_on(store, market, head_root, head_state, slot, build_on_full)
+    let status = head_payload_status_for_proposal(store)?;
+    let build_on_full = builds_on_full(store, head_root, status, slot)?;
+    prepare_gloas_proposal_on(
+        store,
+        market,
+        head_root,
+        head_state,
+        slot,
+        build_on_full,
+        Some(status),
+    )
 }
 
 /// [`prepare_gloas_proposal`] with the parent payload branch already chosen,
@@ -492,6 +508,7 @@ fn prepare_gloas_proposal_on(
     head_state: &BeaconState,
     slot: Slot,
     build_on_full: bool,
+    head_payload_status: Option<PayloadStatus>,
 ) -> Result<GloasProposal, ProposalError> {
     let config = store.config();
     let head_slot = head_state.slot();
@@ -546,6 +563,7 @@ fn prepare_gloas_proposal_on(
         proposer,
         head_root,
         head_slot,
+        head_payload_status,
         parent_requests,
         preferences,
         pubkey_indices,
@@ -653,6 +671,7 @@ pub(crate) fn next_payload(
                 None => parent_builds_on_full(store, head_root, proposal_slot)
                     .map_err(|err| format!("choosing the parent payload failed: {err:?}"))?,
             };
+            let head_payload_status = store.head_payload_status();
             let proposal = prepare_gloas_proposal_on(
                 store,
                 &preparation.builder_market,
@@ -660,6 +679,7 @@ pub(crate) fn next_payload(
                 head_state,
                 proposal_slot,
                 build_on_full,
+                head_payload_status,
             )
             .map_err(|err| format!("preparing the proposal failed: {err:?}"))?;
             if !prepares_for(proposal.proposer) {
@@ -816,11 +836,16 @@ pub(crate) struct PayloadAttributesPublisher {
     in_flight: Option<AttributesKey>,
     /// The last key a worker failed on, and how many have.
     failed: Option<(AttributesKey, u8)>,
-    /// The task sending the last build's `forkchoiceUpdated`, with the key it
-    /// was started for. Aborted as soon as the current key differs (a new
-    /// head, for one), whether or not a newer build follows
-    /// ([`BlockChainServer::start_payload_build`]).
-    build_task: Option<(AttributesKey, AbortHandle)>,
+    /// The early payload build held to ride on the ordered sender task's next
+    /// `forkchoiceUpdated` for its key. Dropped as soon as the current key
+    /// differs or an `INVALID` verdict moves the head
+    /// ([`BlockChainServer::hold_payload_build`]).
+    held: Option<(AttributesKey, HeldBuild)>,
+    /// Monotonic id assigned to each [`HeldBuild`], so the sender task and
+    /// actor agree on whether a build has already been attempted.
+    next_build_id: u64,
+    /// The last [`HeldBuild`] id the sender task reported attempting.
+    attempted: Option<u64>,
 }
 
 impl PayloadAttributesPublisher {
@@ -829,6 +854,59 @@ impl PayloadAttributesPublisher {
             preparation: Some(preparation),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn prepared_payloads(&self) -> PreparedPayloads {
+        self.preparation
+            .as_ref()
+            .map(|preparation| preparation.prepared_payloads.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn next_build_id(&mut self) -> u64 {
+        self.next_build_id += 1;
+        self.next_build_id
+    }
+
+    pub(crate) fn record_build_attempted(&mut self, id: u64) {
+        self.attempted = Some(id);
+    }
+
+    /// Drops any held early build, resetting `published` when the build was
+    /// never attempted so returning to its key builds again.
+    pub(crate) fn clear_held_build(&mut self) {
+        if let Some((building, held)) = self.held.take()
+            && self.attempted != Some(held.id)
+            && self.published == Some(building)
+        {
+            self.published = None;
+        }
+    }
+
+    /// Returns a clone of the held early build if it still matches `head_root`,
+    /// `next_slot`, has not already been attempted by the sender task, and on
+    /// gloas still matches `builds_on_full` for the store's current head
+    /// payload status (so an `Empty` build never rides a newly `Full` head
+    /// while a valid `build_on_full == Some(false)` build stays eligible).
+    pub(crate) fn build_for(
+        &self,
+        store: &Store,
+        head_root: H256,
+        next_slot: Slot,
+    ) -> Option<HeldBuild> {
+        let (key, held) = self.held.as_ref()?;
+        if key.head_root != head_root
+            || key.proposal_slot != next_slot
+            || self.attempted == Some(held.id)
+        {
+            return None;
+        }
+        if let (Some(expected), Some(status)) = (key.build_on_full, store.head_payload_status())
+            && builds_on_full(store, head_root, status, next_slot).ok() != Some(expected)
+        {
+            return None;
+        }
+        Some(held.clone())
     }
 
     /// Whether to start a worker for `key`.
@@ -969,6 +1047,35 @@ impl BlockChainServer {
         Some((key, head_state))
     }
 
+    /// Withdraw a held early payload build whose key no longer matches `key`.
+    ///
+    /// Re-announces only when the watch channel still carries that exact build
+    /// id, preserving any arrival [`FcuTag`](crate::forkchoice_updates::FcuTag)
+    /// already attached to the watch entry.
+    pub(crate) fn withdraw_superseded_held_build(&mut self, key: AttributesKey) {
+        if self
+            .payload_attributes
+            .held
+            .as_ref()
+            .is_some_and(|(building, _)| *building != key)
+            && let Some((building, held)) = self.payload_attributes.held.take()
+            && self.payload_attributes.attempted != Some(held.id)
+        {
+            if self.payload_attributes.published == Some(building) {
+                self.payload_attributes.published = None;
+            }
+            let withdraw_arrival = self.forkchoice.as_ref().and_then(|tx| {
+                let current = tx.borrow();
+                let ann = current.as_ref()?;
+                let carries_held = ann.build.as_ref().is_some_and(|b| b.id == held.id);
+                carries_held.then_some(ann.arrival)
+            });
+            if let Some(arrival) = withdraw_arrival {
+                self.announce_forkchoice(arrival);
+            }
+        }
+    }
+
     /// Start a worker for the next slot's attributes on the current head, if
     /// the moment allows one, the publisher
     /// [`wants`](PayloadAttributesPublisher::wants) the current key, and the
@@ -990,12 +1097,13 @@ impl BlockChainServer {
             Duration::from_millis(ms_into_slot)
                 >= lookahead_start(self.store.config().slot_duration_ms)
         };
-        // With an execution client the worker also starts the payload build,
-        // so a proposal is prepared whether or not anyone listens. Only when
-        // this node prepares for some proposer, though: otherwise `wanted`
-        // below refuses every key, and a follower with no validator client
-        // would read the key on every payload attestation for nothing.
-        let builds = self.engine.is_some()
+        // With an ordered forkchoice sender the worker also prepares the early
+        // payload build, so a proposal is prepared whether or not anyone
+        // listens. Only when this node prepares for some proposer, though:
+        // otherwise `wanted` below refuses every key, and a follower with no
+        // validator client would read the key on every payload attestation for
+        // nothing.
+        let builds = self.forkchoice.is_some()
             && (preparation.always_prepare || preparation.fee_recipients.any_prepared());
         if !may_publish(
             self.events.has_subscribers() || builds,
@@ -1008,25 +1116,13 @@ impl BlockChainServer {
         else {
             return;
         };
-        // A build still sending its update for other inputs (an older head,
-        // for one) is superseded whether or not a build for this key follows:
-        // its retries must not reach the execution client after the head's
-        // own update. Its build may then never have started, so its key is no
+        // A held build for other inputs (an older head, a flipped gloas branch,
+        // or a new fee recipient) is superseded whether or not a newer build
+        // follows: withdraw it from the watch channel immediately so the sender
+        // task never attaches it. If it was never attempted, its key is no
         // longer counted as done: should the inputs return to it, it builds
         // again.
-        if self
-            .payload_attributes
-            .build_task
-            .as_ref()
-            .is_some_and(|(building, _)| *building != key)
-            && let Some((building, task)) = self.payload_attributes.build_task.take()
-            && !task.is_finished()
-        {
-            task.abort();
-            if self.payload_attributes.published == Some(building) {
-                self.payload_attributes.published = None;
-            }
-        }
+        self.withdraw_superseded_held_build(key);
         // A subscriber that arrived after this key's worker ran for the build
         // (nobody listening then) gets the event now, whether or not the
         // worker below runs.
@@ -1072,102 +1168,28 @@ impl BlockChainServer {
         });
     }
 
-    /// Ask the execution client to start building the next slot's payload,
-    /// and record the build for block production to collect. Off the actor:
-    /// it only waits on the execution client. A build that fails is not
-    /// started again, since production then starts its own.
+    /// Hold the next slot's payload build so it rides on the ordered
+    /// forkchoice sender task's next `forkchoiceUpdated` for this head, and
+    /// push an announcement now.
     ///
-    /// Bounded by the proposal slot's start, and cut short once the current
-    /// key differs from this build's (a new head, a newer build;
-    /// [`Self::maybe_prepare_payload_attributes`] checks after every import).
-    /// The engine client retries a failed attempt (up to three, at 8 s each),
-    /// and a retry of a superseded update could otherwise reach the execution
-    /// client after the head's own `forkchoiceUpdated` or a newer build's,
-    /// moving its head back to this one's. Production looks for the build at
-    /// the slot's start, so a later answer is of no use either.
-    fn start_payload_build(&mut self, key: AttributesKey, build: PayloadBuild) {
-        let (Some(engine), Some(preparation)) = (
-            self.engine.clone(),
-            self.payload_attributes.preparation.as_ref(),
-        ) else {
+    /// Bounded by the proposal slot's start (`deadline`), and dropped as soon
+    /// as the current key differs (`maybe_prepare_payload_attributes`) or an
+    /// `INVALID` verdict moves the head.
+    fn hold_payload_build(&mut self, key: AttributesKey, build: PayloadBuild) {
+        if self.forkchoice.is_none() || build.forkchoice.head_block_hash.is_zero() {
             return;
-        };
-        let prepared = preparation.prepared_payloads.clone();
-        let custody = CustodyColumns::from_indices(self.custody_columns.iter().copied());
+        }
         let until_slot = Duration::from_millis(self.ms_until_slot_start(key.proposal_slot));
-        if let Some((_, previous)) = self.payload_attributes.build_task.take() {
-            previous.abort();
-        }
-        let task = tokio::spawn(start_build(
-            engine, prepared, custody, key, build, until_slot,
-        ));
-        self.payload_attributes.build_task = Some((key, task.abort_handle()));
-    }
-}
-
-async fn start_build(
-    engine: EngineClient,
-    prepared: PreparedPayloads,
-    custody: Option<CustodyColumns>,
-    key: AttributesKey,
-    build: PayloadBuild,
-    until_slot: Duration,
-) {
-    let proposal_slot = key.proposal_slot;
-    let head_root = ShortRoot(&key.head_root.0);
-    let PayloadBuild {
-        forkchoice,
-        attributes,
-    } = build;
-    let request = async {
-        match &attributes {
-            BuildAttributes::V3(attributes) => {
-                engine
-                    .forkchoice_updated_with_attributes(&forkchoice, attributes)
-                    .await
-            }
-            BuildAttributes::V4(attributes) => {
-                engine
-                    .forkchoice_updated_v4_with_attributes(&forkchoice, attributes, custody)
-                    .await
-            }
-        }
-    };
-    let Ok(started) = tokio::time::timeout(until_slot, request).await else {
-        warn!(
-            proposal_slot,
-            %head_root,
-            "The execution client did not start the next slot's payload build before the slot"
-        );
-        return;
-    };
-    match started {
-        Ok((_, Some(payload_id))) => {
-            info!(
-                proposal_slot,
-                %head_root,
-                build_on_full = ?key.build_on_full,
-                "Started the next slot's payload build"
-            );
-            prepared.insert(
-                proposal_slot,
-                forkchoice.head_block_hash,
-                attributes,
-                payload_id,
-            );
-        }
-        Ok((status, None)) => warn!(
-            proposal_slot,
-            %head_root,
-            status = ?status.status,
-            "The execution client declined to start the next slot's payload build"
-        ),
-        Err(err) => warn!(
-            proposal_slot,
-            %head_root,
-            %err,
-            "Starting the next slot's payload build failed"
-        ),
+        let held = HeldBuild {
+            id: self.payload_attributes.next_build_id(),
+            proposal_slot: key.proposal_slot,
+            parent_hash: build.forkchoice.head_block_hash,
+            build_on_full: key.build_on_full,
+            attributes: build.attributes,
+            deadline: Instant::now() + until_slot,
+        };
+        self.payload_attributes.held = Some((key, held));
+        self.announce_forkchoice(None);
     }
 }
 
@@ -1194,12 +1216,11 @@ impl Handler<PayloadAttributesComputed> for BlockChainServer {
         let recheck = self.payload_attributes.finish(key, current, result.is_ok());
         match result {
             // Only while still current, so a stale worker's build never
-            // names an old head to the execution client; and
-            // the update is stopped at the slot's start or once the key
-            // changes (`start_payload_build`).
+            // names an old head to the execution client; the held build is
+            // dropped at the slot's start or once the key changes.
             Ok(Some(NextPayload { event, build })) if current => {
                 // With nobody subscribed the event is held for the first
-                // re-check that finds a subscriber; the build starts either
+                // re-check that finds a subscriber; the build is held either
                 // way.
                 let listening = self.events.has_subscribers();
                 if let Some(event) = self
@@ -1213,7 +1234,7 @@ impl Handler<PayloadAttributesComputed> for BlockChainServer {
                     );
                     self.events.publish_payload_attributes(event);
                 }
-                self.start_payload_build(key, build);
+                self.hold_payload_build(key, build);
             }
             Ok(_) => {}
             Err(err) => warn!(
@@ -1982,5 +2003,235 @@ mod tests {
     fn the_lookahead_starts_a_third_of_a_slot_before_the_next() {
         assert_eq!(lookahead_start(12_000), Duration::from_millis(8_000));
         assert_eq!(lookahead_start(6_000), Duration::from_millis(4_000));
+    }
+
+    /// On gloas, `build_for` drops a held `Empty` build once the head flips to
+    /// `Full` and `should_build_on_full` turns `true`, while preserving a valid
+    /// `build_on_full == Some(false)` build on a `Full` head when the PTC
+    /// voted the payload not timely.
+    #[test]
+    fn gloas_build_for_drops_stale_empty_build_on_full_head_and_preserves_valid_empty_branch() {
+        use ethlambda_types::beacon::containers::gloas;
+        use ethlambda_types::beacon::preset;
+
+        let block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+            message: gloas::BeaconBlock {
+                slot: 10,
+                parent_root: H256::ZERO,
+                body: gloas::BeaconBlockBody {
+                    signed_execution_payload_bid: gloas::SignedExecutionPayloadBid {
+                        message: gloas::ExecutionPayloadBid {
+                            parent_block_hash: H256::repeat_byte(0x10),
+                            block_hash: H256::repeat_byte(0x11),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            signature: Default::default(),
+        });
+        let head_root = block.message_hash_tree_root();
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::default()),
+            1_606_824_023,
+            Config::mainnet().with_fork_epoch(ForkName::Gloas, 0),
+            head_root,
+            Checkpoint {
+                root: head_root,
+                slot: 10,
+            },
+            10,
+        );
+        store.insert_signed_block(head_root, block).unwrap();
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(head_root))
+            .unwrap();
+        let payload = gloas::ExecutionPayload {
+            parent_hash: Default::default(),
+            fee_recipient: Default::default(),
+            state_root: Default::default(),
+            receipts_root: Default::default(),
+            logs_bloom: ethlambda_types::beacon::containers::bellatrix::LogsBloom::try_from(vec![
+                0u8;
+                preset::BYTES_PER_LOGS_BLOOM
+            ])
+            .expect("built at exactly BYTES_PER_LOGS_BLOOM"),
+            prev_randao: Default::default(),
+            block_number: 0,
+            gas_limit: 0,
+            gas_used: 0,
+            timestamp: 0,
+            extra_data: Default::default(),
+            base_fee_per_gas: Default::default(),
+            block_hash: H256::repeat_byte(0x11),
+            transactions: Default::default(),
+            withdrawals: Default::default(),
+            blob_gas_used: 0,
+            excess_blob_gas: 0,
+            block_access_list: Default::default(),
+            slot_number: 10,
+        };
+        let envelope = gloas::SignedExecutionPayloadEnvelope {
+            message: gloas::ExecutionPayloadEnvelope {
+                payload,
+                execution_requests: Default::default(),
+                builder_index: 0,
+                beacon_block_root: head_root,
+                parent_beacon_block_root: H256::ZERO,
+            },
+            signature: Default::default(),
+        };
+        store.insert_verified_payload(10, &envelope);
+        store.set_payload_timeliness_vote(head_root, Vec::new());
+        store.set_payload_data_availability_vote(head_root, Vec::new());
+        store.set_head_payload_status(head_root, PayloadStatus::Empty);
+
+        let mut publisher = PayloadAttributesPublisher::default();
+        let held_id = publisher.next_build_id();
+        let empty_key = AttributesKey {
+            proposal_slot: 11,
+            head_root,
+            proposer: Some(3),
+            fee_recipient: Some(ExecutionAddress::repeat_byte(1)),
+            build_on_full: Some(false),
+            preferences: None,
+        };
+        publisher.held = Some((
+            empty_key,
+            HeldBuild {
+                id: held_id,
+                proposal_slot: 11,
+                parent_hash: H256::repeat_byte(0x10),
+                build_on_full: Some(false),
+                attributes: attributes(11),
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        ));
+
+        // While head is Empty, `builds_on_full` is false: build matches.
+        assert!(publisher.build_for(&store, head_root, 11).is_some());
+
+        // Head flips Empty -> Full with no negative PTC votes: `builds_on_full`
+        // turns true, so the stale Empty build must not ride on this announcement.
+        store.set_head_payload_status(head_root, PayloadStatus::Full);
+        assert!(publisher.build_for(&store, head_root, 11).is_none());
+
+        // With > threshold negative PTC timeliness votes, `builds_on_full` is
+        // false even on a Full head: the `build_on_full == Some(false)` build
+        // remains valid and is preserved.
+        store.set_payload_timeliness_vote(
+            head_root,
+            vec![Some(false); preset::payload_timely_threshold() as usize + 1],
+        );
+        assert!(publisher.build_for(&store, head_root, 11).is_some());
+
+        // Once the sender reports attempting this build id, it is not re-attached.
+        publisher.record_build_attempted(held_id);
+        assert!(publisher.build_for(&store, head_root, 11).is_none());
+    }
+
+    /// Withdrawing a superseded `HeldBuild` skips re-announcing when a newer
+    /// head already replaced the watch entry (preserving its arrival `FcuTag`
+    /// without emitting a duplicate FCU), and preserves the arrival tag when
+    /// withdrawing a build still sitting on the watch channel.
+    #[test]
+    fn withdrawing_superseded_held_build_preserves_arrival_tag_without_duplicate_fcu() {
+        let mut store = crate::tests::beacon_store(0, 0);
+        store
+            .insert_pending_block(H256::ZERO, crate::tests::fulu_block(H256::ZERO, 0, 0))
+            .unwrap();
+        let block_1 = crate::tests::fulu_block(H256::ZERO, 1, 0);
+        let root_1 = block_1.message_hash_tree_root();
+        let block_2 = crate::tests::fulu_block(H256::ZERO, 2, 0);
+        let root_2 = block_2.message_hash_tree_root();
+        store.insert_pending_block(root_1, block_1).unwrap();
+        store.insert_pending_block(root_2, block_2).unwrap();
+        store.insert_beacon_el_block_hash(root_1, 1, H256::repeat_byte(0x11));
+        store.insert_beacon_el_block_hash(root_2, 2, H256::repeat_byte(0x22));
+        store
+            .update_checkpoints(ethlambda_storage::ForkCheckpoints::head_only(root_1))
+            .unwrap();
+
+        let (watch_tx, watch_rx) = tokio::sync::watch::channel(None);
+        let mut server = crate::tests::beacon_server(store);
+        server.forkchoice = Some(watch_tx);
+
+        let test_key = |proposal_slot, head_root, fee_recipient| AttributesKey {
+            proposal_slot,
+            head_root,
+            proposer: None,
+            fee_recipient,
+            build_on_full: None,
+            preferences: None,
+        };
+        let hold = |server: &mut BlockChainServer, key: AttributesKey, parent_hash: H256| {
+            let id = server.payload_attributes.next_build_id();
+            server.payload_attributes.held = Some((
+                key,
+                HeldBuild {
+                    id,
+                    proposal_slot: key.proposal_slot,
+                    parent_hash,
+                    build_on_full: None,
+                    attributes: attributes(key.proposal_slot),
+                    deadline: Instant::now() + Duration::from_secs(30),
+                },
+            ));
+        };
+
+        // Hold an unattempted build on `root_1` and announce it.
+        let next_slot = server.wall_clock_slot() + 1;
+        hold(
+            &mut server,
+            test_key(next_slot, root_1, None),
+            H256::repeat_byte(0x11),
+        );
+        server.announce_forkchoice(None);
+        assert!(watch_rx.borrow().as_ref().unwrap().build.is_some());
+
+        // Move head to `root_2` and announce with an arrival FcuTag (as `on_block` does).
+        let mut store_mut = server.store.clone();
+        store_mut
+            .update_checkpoints(ethlambda_storage::ForkCheckpoints::head_only(root_2))
+            .unwrap();
+        let tag = crate::forkchoice_updates::FcuTag {
+            source: "gossip",
+            row: Some((2, root_2)),
+        };
+        server.announce_forkchoice(Some(tag));
+        let ann_after_head_move = watch_rx.borrow().clone().unwrap();
+        assert_eq!(ann_after_head_move.head_root, root_2);
+        assert_eq!(ann_after_head_move.arrival, Some(tag));
+        assert!(ann_after_head_move.build.is_none());
+
+        // Withdrawing the superseded `root_1` build must not overwrite watch.
+        server.withdraw_superseded_held_build(test_key(next_slot + 1, root_2, None));
+        let ann_after_withdraw = watch_rx.borrow().clone().unwrap();
+        assert_eq!(ann_after_withdraw.seq, ann_after_head_move.seq);
+        assert_eq!(ann_after_withdraw.arrival, Some(tag));
+
+        // Hold a build on `root_2` and announce it WITH `tag`, then supersede
+        // its fee recipient on the same head: watch STILL carries that build
+        // id, so withdraw must re-announce without the build while keeping `tag`.
+        hold(
+            &mut server,
+            test_key(next_slot, root_2, Some(ExecutionAddress::repeat_byte(1))),
+            H256::repeat_byte(0x22),
+        );
+        server.announce_forkchoice(Some(tag));
+        let ann_with_build = watch_rx.borrow().clone().unwrap();
+        assert!(ann_with_build.build.is_some());
+        server.withdraw_superseded_held_build(test_key(
+            next_slot,
+            root_2,
+            Some(ExecutionAddress::repeat_byte(2)),
+        ));
+        let ann_withdrawn = watch_rx.borrow().clone().unwrap();
+        assert_eq!(ann_withdrawn.seq, ann_with_build.seq + 1);
+        assert!(ann_withdrawn.build.is_none());
+        assert_eq!(ann_withdrawn.arrival, Some(tag));
     }
 }

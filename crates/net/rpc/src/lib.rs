@@ -330,10 +330,11 @@ pub struct BeaconApiHandles {
     /// The payload builds the chain actor started ahead of their slots, which
     /// block production collects instead of starting its own.
     pub prepared_payloads: ethlambda_blockchain::PreparedPayloads,
+    /// Handle to the single ordered `forkchoiceUpdated` sender task, through
+    /// which block production requests on-demand payload builds.
+    pub forkchoice: ethlambda_blockchain::ForkchoiceUpdates,
     /// The columns this node custodies: what `payload_attestation_data` checks
-    /// a block's blob availability against, and what block production tells
-    /// the execution client it samples for when asking it to build a gloas
-    /// payload.
+    /// a block's blob availability against.
     pub custody_columns: CustodyColumns,
     /// The execution client block production builds payloads with. `None`
     /// makes block production, attestation data and aggregation answer 503:
@@ -388,6 +389,7 @@ pub async fn start_beacon_rpc_server(
         .layer(Extension(handles.fee_recipients))
         .layer(Extension(handles.attached_validators))
         .layer(Extension(handles.prepared_payloads))
+        .layer(Extension(handles.forkchoice))
         .layer(Extension(handles.engine))
         .layer(Extension(handles.events))
         .layer(Extension(handles.identity))

@@ -343,7 +343,14 @@ impl World {
 
     fn app(&self, engine: Option<&FakeEngine>) -> Router {
         let p2p: RpcToP2PRef = self.network.clone();
-        produce_routes()
+        let forkchoice = engine.map(|engine| {
+            ethlambda_blockchain::ForkchoiceUpdates::standalone(
+                engine.client.clone(),
+                self.store.clone(),
+                None,
+            )
+        });
+        let router = produce_routes()
             .merge(bids::routes())
             .merge(proposer_preferences::routes())
             .with_state(self.store.clone())
@@ -364,7 +371,11 @@ impl World {
             ))))
             .layer(Extension(self.market.clone()))
             .layer(Extension(self.fee_recipients.clone()))
-            .layer(Extension(CustodyColumns::default()))
+            .layer(Extension(CustodyColumns::default()));
+        match forkchoice {
+            Some(forkchoice) => router.layer(Extension(forkchoice)),
+            None => router,
+        }
     }
 
     fn advanced(&self) -> BeaconState {

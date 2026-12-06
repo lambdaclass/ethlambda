@@ -128,6 +128,10 @@ impl InProcessEngine {
         Self { context, shutdown }
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+
     /// Runs one handler under `timeout`, at most `attempts` times (see
     /// [`ask`]), and decodes its answer as `T`. `method` names the call in
     /// the log line a timeout writes, as the HTTP transport's does.
@@ -141,6 +145,7 @@ impl InProcessEngine {
         request: H,
         timeout: Duration,
         attempts: u32,
+        log_failures: bool,
     ) -> Result<T, EngineError>
     where
         H: RpcHandler + Send + Sync + 'static,
@@ -153,7 +158,7 @@ impl InProcessEngine {
         let call = || self.attempt(Arc::clone(&request));
         let ladder = self
             .shutdown
-            .run_until_cancelled(ask(method, timeout, attempts, call))
+            .run_until_cancelled(ask(method, timeout, attempts, log_failures, call))
             .await;
         match ladder {
             Some(Ok(answer)) => {
@@ -230,6 +235,7 @@ impl InProcessEngine {
             request,
             ENGINE_TIMEOUT,
             ENGINE_MAX_ATTEMPTS,
+            true,
         )
         .await
     }
@@ -271,6 +277,7 @@ impl InProcessEngine {
             request,
             ENGINE_NEW_PAYLOAD_V5_TIMEOUT,
             ENGINE_MAX_ATTEMPTS,
+            true,
         )
         .await
     }
@@ -280,6 +287,16 @@ impl InProcessEngine {
         state: &ForkchoiceStateV1,
         attributes: Option<&building::PayloadAttributesV3>,
     ) -> Result<ForkchoiceUpdatedResponse, EngineError> {
+        self.forkchoice_updated_with_attempts(state, attributes, ENGINE_MAX_ATTEMPTS)
+            .await
+    }
+
+    pub(crate) async fn forkchoice_updated_with_attempts(
+        &self,
+        state: &ForkchoiceStateV1,
+        attributes: Option<&building::PayloadAttributesV3>,
+        attempts: u32,
+    ) -> Result<ForkchoiceUpdatedResponse, EngineError> {
         let request = ForkChoiceUpdatedV3 {
             fork_choice_state: forkchoice_state(state),
             payload_attributes: attributes.map(payload_attributes_v3),
@@ -288,7 +305,8 @@ impl InProcessEngine {
             "engine_forkchoiceUpdatedV3",
             request,
             ENGINE_TIMEOUT,
-            ENGINE_MAX_ATTEMPTS,
+            attempts,
+            attempts > 1,
         )
         .await
     }
@@ -299,6 +317,22 @@ impl InProcessEngine {
         attributes: Option<&building::PayloadAttributesV4>,
         custody_columns: Option<CustodyColumns>,
     ) -> Result<ForkchoiceUpdatedResponse, EngineError> {
+        self.forkchoice_updated_v4_with_attempts(
+            state,
+            attributes,
+            custody_columns,
+            ENGINE_MAX_ATTEMPTS,
+        )
+        .await
+    }
+
+    pub(crate) async fn forkchoice_updated_v4_with_attempts(
+        &self,
+        state: &ForkchoiceStateV1,
+        attributes: Option<&building::PayloadAttributesV4>,
+        custody_columns: Option<CustodyColumns>,
+        attempts: u32,
+    ) -> Result<ForkchoiceUpdatedResponse, EngineError> {
         let request = ForkChoiceUpdatedV4 {
             fork_choice_state: forkchoice_state(state),
             payload_attributes: attributes.map(payload_attributes_v4),
@@ -308,7 +342,8 @@ impl InProcessEngine {
             "engine_forkchoiceUpdatedV4",
             request,
             ENGINE_TIMEOUT,
-            ENGINE_MAX_ATTEMPTS,
+            attempts,
+            attempts > 1,
         )
         .await
     }
@@ -329,6 +364,7 @@ impl InProcessEngine {
             request,
             ENGINE_GET_PAYLOAD_TIMEOUT,
             1,
+            true,
         )
         .await
     }
@@ -346,6 +382,7 @@ impl InProcessEngine {
             request,
             ENGINE_GET_PAYLOAD_TIMEOUT,
             1,
+            true,
         )
         .await
     }
@@ -361,8 +398,14 @@ impl InProcessEngine {
         let param = serde_json::value::to_raw_value(&hashes(versioned_hashes))
             .map_err(|err| EngineError::Decode(err.to_string()))?;
         let request = BlobsV2Request::parse(&Some(vec![param])).map_err(rpc_error)?;
-        self.run("engine_getBlobsV2", request, ENGINE_GET_BLOBS_TIMEOUT, 1)
-            .await
+        self.run(
+            "engine_getBlobsV2",
+            request,
+            ENGINE_GET_BLOBS_TIMEOUT,
+            1,
+            true,
+        )
+        .await
     }
 
     pub(crate) async fn exchange_capabilities(
@@ -376,6 +419,7 @@ impl InProcessEngine {
             request,
             ENGINE_TIMEOUT,
             ENGINE_MAX_ATTEMPTS,
+            true,
         )
         .await
     }
@@ -394,6 +438,7 @@ impl InProcessEngine {
             request,
             ENGINE_TIMEOUT,
             ENGINE_MAX_ATTEMPTS,
+            true,
         )
         .await
     }
@@ -407,6 +452,7 @@ async fn ask<F, Fut>(
     method: &str,
     timeout: Duration,
     attempts: u32,
+    log_failures: bool,
     mut call: F,
 ) -> Result<serde_json::Value, EngineError>
 where
@@ -419,7 +465,9 @@ where
             return answer.map_err(rpc_error);
         }
         let err = EngineError::Timeout(timeout);
-        warn!(method, attempt, %err, "Engine call failed");
+        if log_failures {
+            warn!(method, attempt, %err, "Engine call failed");
+        }
         if attempt < attempts {
             tokio::time::sleep(backoff).await;
             backoff *= BACKOFF_MULTIPLIER;
@@ -865,7 +913,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_timed_out_call_is_asked_again() {
         let calls = std::cell::Cell::new(0);
-        let answer = ask("engine_test", ATTEMPT_TIMEOUT, 3, || {
+        let answer = ask("engine_test", ATTEMPT_TIMEOUT, 3, true, || {
             calls.set(calls.get() + 1);
             let answers_now = calls.get() == 3;
             async move {
@@ -885,7 +933,7 @@ mod tests {
     async fn a_call_that_keeps_timing_out_spends_the_whole_ladder() {
         let calls = std::cell::Cell::new(0);
         let started = tokio::time::Instant::now();
-        let answer = ask("engine_test", ATTEMPT_TIMEOUT, 3, || {
+        let answer = ask("engine_test", ATTEMPT_TIMEOUT, 3, true, || {
             calls.set(calls.get() + 1);
             std::future::pending::<Result<serde_json::Value, RpcErr>>()
         })
@@ -908,7 +956,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_handler_error_is_not_asked_again() {
         let calls = std::cell::Cell::new(0);
-        let answer = ask("engine_test", ATTEMPT_TIMEOUT, 3, || {
+        let answer = ask("engine_test", ATTEMPT_TIMEOUT, 3, true, || {
             calls.set(calls.get() + 1);
             async { Err(RpcErr::UnsupportedFork("Amsterdam".into())) }
         })
@@ -924,7 +972,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_one_attempt_method_is_not_asked_again() {
         let calls = std::cell::Cell::new(0);
-        let answer = ask("engine_test", ATTEMPT_TIMEOUT, 1, || {
+        let answer = ask("engine_test", ATTEMPT_TIMEOUT, 1, false, || {
             calls.set(calls.get() + 1);
             std::future::pending::<Result<serde_json::Value, RpcErr>>()
         })
