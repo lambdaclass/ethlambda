@@ -36,12 +36,19 @@
 //! The history is this client's EIP-3076 minimal watermarks (see
 //! [`crate::slashing_protection`]), so an export lists, per validator, its
 //! highest slot and its highest source and target rather than every message.
+//!
+//! A PQ key's spent leaves travel with its history (proposed EIP-8310, section 7).
+//! Each leaf signs one message only, and the watermarks cover blocks and attestations alone.
+//! `POST` merges the leaves into the PQ leaf record right after the watermarks, before any key is saved.
+//! `DELETE` lists them for each exported key that has a PQ key or spent leaves.
+//! It lists the leaves the record still keeps: the record drops those of slots two epochs past.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::{Json, extract::State};
+use ethlambda_types::beacon::constants::XMSS_DEPOSIT_PREFIX;
 use ethlambda_types::beacon::primitives::BlsPubkey;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -209,7 +216,7 @@ pub async fn import(
         None => None,
         Some(interchange) => {
             let staged = tokio::task::spawn_blocking(move || {
-                crate::slashing_protection::SlashingProtection::stage(&interchange)
+                crate::slashing_protection::SlashingProtection::stage_with_leaves(&interchange)
             })
             .await
             .unwrap_or_else(|err| {
@@ -222,11 +229,17 @@ pub async fn import(
                 Ok(staged) => {
                     let staged = Arc::new(staged);
                     let absorbed = staged.clone();
-                    crate::slashing_protection::blocking(&context.protection, move |protection| {
-                        protection.absorb(Some(&absorbed), &[])
-                    })
-                    .await
-                    .map(|absorbed| (staged, absorbed))
+                    let written = crate::slashing_protection::blocking(
+                        &context.protection,
+                        move |protection| protection.absorb(Some(&absorbed), &[]),
+                    )
+                    .await;
+                    match written {
+                        Ok(absorbed) => merge_leaves(&context, &staged)
+                            .await
+                            .map(|()| (staged, absorbed)),
+                        Err(err) => Err(err),
+                    }
                 }
                 Err(err) => Err(err),
             };
@@ -501,6 +514,36 @@ pub async fn import(
     drop(_definitions_guard);
 
     Json(StatusResponse { data })
+}
+
+/// Merges the leaf histories an imported interchange carries into the PQ leaf record, durably.
+///
+/// It runs right after the interchange's watermarks are written, before any key of the request is saved.
+/// The reason is the same: no key may sign before the history it came with is in force.
+///
+/// # Errors
+///
+/// The leaf record could not be opened or written; the import is then refused whole.
+async fn merge_leaves(
+    context: &KeymanagerContext,
+    staged: &crate::slashing_protection::StagedHistory,
+) -> crate::Result<()> {
+    let leaves = staged.leaves().to_vec();
+    if leaves.is_empty() {
+        return Ok(());
+    }
+    let validators_dir = context.validators_dir.clone();
+    let current_slot = context.clock.now().unwrap_or(0);
+    let path = validators_dir.join(crate::pq::LEAF_RECORD_FILE);
+    tokio::task::spawn_blocking(move || {
+        crate::pq::merge_leaf_history(&validators_dir, current_slot, &leaves)
+    })
+    .await
+    .unwrap_or_else(|err| Err(std::io::Error::other(err.to_string())))
+    .map_err(|source| Error::Io {
+        path: path.display().to_string(),
+        source,
+    })
 }
 
 /// What [`undo_import`] could not undo, by the step that failed, since the
@@ -1071,9 +1114,19 @@ pub async fn delete(
             _ => None,
         })
         .collect();
+    // Read after the delete, like the watermarks below, so they cover every leaf signed with the keys.
+    // Read before taking the record's lock, so the two locks are never held together.
+    // Every XMSS key's request form lists its signed leaves, even when there are none.
+    // Its entry then names the 32-byte XMSS key, as an importer requires.
+    let leaves: HashMap<BlsPubkey, crate::pq::LeafHistory> = requested
+        .iter()
+        .flatten()
+        .filter(|pubkey| pubkey.0[..16] == XMSS_DEPOSIT_PREFIX)
+        .map(|pubkey| (*pubkey, crate::pq::leaf_history(pubkey)))
+        .collect();
     let exported = crate::slashing_protection::blocking(&context.protection, move |protection| {
         let pubkeys: Vec<BlsPubkey> = requested.iter().flatten().copied().collect();
-        let interchange = protection.export(&pubkeys)?;
+        let interchange = protection.export_with_leaves(&pubkeys, &leaves)?;
         let recorded: Vec<bool> = requested
             .iter()
             .map(|pubkey| pubkey.is_some_and(|pubkey| protection.contains(&pubkey)))
@@ -3057,6 +3110,14 @@ mod tests {
         history_for(KEYSTORE_PUBKEY, root, slot, source, target)
     }
 
+    /// [`history_for`] the XMSS key `xmss`, named by its 32-byte key, with no signed leaf.
+    fn pq_history_for(xmss: &str, root: &str, slot: u64, source: u64, target: u64) -> String {
+        let mut history: serde_json::Value =
+            serde_json::from_str(&history_for(xmss, root, slot, source, target)).expect("json");
+        history["data"][0]["xmss_signed_leaves"] = serde_json::json!([]);
+        history.to_string()
+    }
+
     fn history_for(pubkey: &str, root: &str, slot: u64, source: u64, target: u64) -> String {
         serde_json::json!({
             "metadata": { "interchange_format_version": "5", "genesis_validators_root": root },
@@ -3251,6 +3312,152 @@ mod tests {
                 .expect("json");
         assert_eq!(interchange["data"][0]["pubkey"], other);
         assert_eq!(interchange["data"][0]["signed_blocks"][0]["slot"], "100");
+    }
+
+    #[tokio::test]
+    async fn a_pq_keys_spent_leaves_move_with_it_through_delete_and_import() {
+        use ethlambda_types::beacon::primitives::Root;
+        // A key no other test signs with, at reserved leaves that the record never prunes.
+        // Its handle is the request form of the XMSS key `0xc7..c7`.
+        let xmss = format!("0x{}", "c7".repeat(32));
+        let key = format!("0x{}{}", "00".repeat(16), "c7".repeat(32));
+        let pubkey = parse_pubkey(&key).expect("pubkey");
+        let (first, second) = (11, 12);
+        let root = |byte: u8| Root::from([byte; 32]);
+
+        // Fixture state: this client holds a record for the key.
+        // The key signed root 1 at leaf 11 and root 2 at leaf 12.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (context, _) = context_with_record(dir.path());
+        let app = router(context, TOKEN.to_string());
+        let (_, body) = send(
+            app.clone(),
+            authed(
+                "POST",
+                "/eth/v1/keystores",
+                serde_json::json!({
+                    "keystores": [],
+                    "passwords": [],
+                    "slashing_protection": pq_history_for(&xmss, ZERO_ROOT, 100, 5, 10),
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(body["data"], serde_json::json!([]), "got {body}");
+        crate::pq::claim_leaf(&pubkey, first, root(1)).expect("fresh leaf");
+        crate::pq::claim_leaf(&pubkey, second, root(2)).expect("fresh leaf");
+
+        // The delete hands both leaves over with the watermarks.
+        let (_, body) = send(
+            app,
+            authed(
+                "DELETE",
+                "/eth/v1/keystores",
+                serde_json::json!({ "pubkeys": [key] }),
+            ),
+        )
+        .await;
+        assert_eq!(body["data"][0]["status"], "not_active", "got {body}");
+        let interchange = body["slashing_protection"].as_str().expect("a string");
+        let exported: serde_json::Value = serde_json::from_str(interchange).expect("json");
+        assert_eq!(
+            exported["data"][0]["xmss_signed_leaves"],
+            serde_json::json!([
+                { "leaf_index": "11", "signing_root": encode_hex(&root(1).0) },
+                { "leaf_index": "12", "signing_root": encode_hex(&root(2).0) },
+            ])
+        );
+        assert!(exported["data"][0].get("xmss_next_leaf_index").is_none());
+        // The entry names the 32-byte XMSS key, not its request form.
+        assert_eq!(exported["data"][0]["pubkey"], xmss);
+
+        // Mutation: a fresh client, which never held the key, imports it.
+        crate::pq::forget_leaves(&pubkey);
+        let fresh = tempfile::tempdir().expect("temp dir");
+        let (context, _) = context_with_record(fresh.path());
+        let (_, body) = send(
+            router(context, TOKEN.to_string()),
+            authed(
+                "POST",
+                "/eth/v1/keystores",
+                serde_json::json!({
+                    "keystores": [],
+                    "passwords": [],
+                    "slashing_protection": interchange,
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(body["data"], serde_json::json!([]), "got {body}");
+
+        // Each leaf now refuses any other root.
+        // The merge is on disk, in the fresh client's leaf record.
+        for (leaf, signed) in [(first, 1), (second, 2)] {
+            assert!(matches!(
+                crate::pq::claim_leaf(&pubkey, leaf, root(9)),
+                Err(crate::pq::PqSignError::LeafUsed(refused)) if refused == leaf
+            ));
+            crate::pq::claim_leaf(&pubkey, leaf, root(signed)).expect("the root it signed");
+        }
+        let on_disk = std::fs::read(fresh.path().join(crate::pq::LEAF_RECORD_FILE))
+            .expect("the import opened the leaf record");
+        let recorded: Vec<(u64, [u8; 32])> = on_disk
+            .chunks_exact(48 + 8 + 32)
+            .filter(|record| record[..48] == pubkey.0)
+            .map(|record| {
+                let leaf = u64::from_le_bytes(record[48..56].try_into().expect("8 bytes"));
+                (leaf, record[56..].try_into().expect("32 bytes"))
+            })
+            .collect();
+        assert!(recorded.contains(&(first, [1; 32])), "{recorded:?}");
+        assert!(recorded.contains(&(second, [2; 32])), "{recorded:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pq_key_with_no_spent_leaf_moves_as_an_xmss_entry() {
+        // A key no other test signs with.
+        let xmss = format!("0x{}", "c8".repeat(32));
+        let key = format!("0x{}{}", "00".repeat(16), "c8".repeat(32));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (context, _) = context_with_record(dir.path());
+        let app = router(context, TOKEN.to_string());
+        let import = |history: String| {
+            authed(
+                "POST",
+                "/eth/v1/keystores",
+                serde_json::json!({
+                    "keystores": [],
+                    "passwords": [],
+                    "slashing_protection": history,
+                }),
+            )
+        };
+
+        let (_, body) = send(
+            app.clone(),
+            import(pq_history_for(&xmss, ZERO_ROOT, 100, 5, 10)),
+        )
+        .await;
+        assert_eq!(body["data"], serde_json::json!([]), "got {body}");
+
+        // The delete names the 32-byte key and lists its leaves, as none.
+        let (_, body) = send(
+            app,
+            authed(
+                "DELETE",
+                "/eth/v1/keystores",
+                serde_json::json!({ "pubkeys": [key] }),
+            ),
+        )
+        .await;
+        assert_eq!(body["data"][0]["status"], "not_active", "got {body}");
+        let interchange = body["slashing_protection"].as_str().expect("a string");
+        let exported: serde_json::Value = serde_json::from_str(interchange).expect("json");
+        assert_eq!(exported["data"][0]["pubkey"], xmss);
+        assert_eq!(
+            exported["data"][0]["xmss_signed_leaves"],
+            serde_json::json!([])
+        );
     }
 
     /// A key listed twice in one delete is `deleted` once and `not_active`
