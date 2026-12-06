@@ -595,15 +595,16 @@ pub(crate) fn publish_pq_gossip(
     use libp2p::gossipsub::IdentTopic;
     use libssz::SszEncode as _;
 
+    let Some(beacon) = server.wire.beacon() else {
+        warn!("A PQ message reached a lean node; dropping it");
+        return;
+    };
     let slot = match &object {
         PqGossipObject::Attestation { attestation, .. } => attestation.data.slot,
         PqGossipObject::Aggregate { aggregate, .. } => aggregate.message.aggregate.data.slot,
         PqGossipObject::PayloadAttestation(message) => message.data.slot,
         PqGossipObject::ProposerPreferences(preferences) => preferences.message.proposal_slot,
-    };
-    let Some(beacon) = server.wire.beacon() else {
-        warn!(slot, "A PQ message reached a lean node; dropping it");
-        return;
+        PqGossipObject::AttesterSlashing(_) => crate::gossipsub::beacon_wall_slot(beacon),
     };
     let Some(digest) = beacon.publish_digest(slot) else {
         warn!(
@@ -670,6 +671,11 @@ pub(crate) fn publish_pq_gossip(
             preferences.to_ssz(),
             None,
         ),
+        PqGossipObject::AttesterSlashing(slashing) => (
+            beacon_topics::topic_name(digest, beacon_topics::ATTESTER_SLASHING),
+            slashing.to_ssz(),
+            None,
+        ),
     };
     let compressed = crate::gossipsub::compress_message(&bytes);
     let pq_hook = if let Some(agg) = is_aggregate
@@ -730,7 +736,7 @@ pub(crate) fn publish_pq_gossip(
                 );
         }
         // Read by bid validation and block production, never by fork choice.
-        PqGossipObject::ProposerPreferences(_) => {}
+        PqGossipObject::ProposerPreferences(_) | PqGossipObject::AttesterSlashing(_) => {}
     }
 }
 

@@ -12,6 +12,7 @@ use ethlambda_types::{
         electra::SingleAttestation,
         gloas::{PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences},
         pq::{
+            AttesterSlashing as PqAttesterSlashing,
             PayloadAttestationMessage as PqPayloadAttestationMessage,
             SignedAggregateAndProof as PqSignedAggregateAndProof,
             SignedProposerPreferences as PqSignedProposerPreferences,
@@ -469,6 +470,9 @@ pub enum PqGossipObject {
     /// For `proposer_preferences`, already recorded in the node's PQ builder
     /// market.
     ProposerPreferences(Box<PqSignedProposerPreferences>),
+    /// For `attester_slashing`, already pooled by the caller. It names no
+    /// slot, so it goes out under the digest of the wall clock's slot.
+    AttesterSlashing(Box<PqAttesterSlashing>),
 }
 
 #[protocol]
