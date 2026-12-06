@@ -31,7 +31,9 @@ use crate::beacon::helpers::attestation::get_attesting_indices;
 use crate::beacon::helpers::misc::{
     compute_activation_exit_epoch, compute_epoch_at_slot, compute_start_slot_at_epoch,
 };
-use crate::beacon::helpers::pq::{compute_legacy_vrf_root, compute_legacy_xmss_pubkey};
+use crate::beacon::helpers::pq::{
+    compute_legacy_vrf_root, compute_legacy_xmss_pubkey, is_legacy_pubkey,
+};
 use crate::beacon::lean_fork_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
@@ -1447,6 +1449,8 @@ fn compute_builders(pre: &eip8483::BeaconState, epoch: Epoch) -> pq::Builders {
 /// `compute_pending_deposits` (PQ `fork.md`): a pending deposit for an
 /// existing validator is renamed to that validator's XMSS key, so it still
 /// tops it up; one for a new validator keeps its BLS key, a legacy deposit.
+/// A deposit whose key starts with the 16 zero bytes of the XMSS prefix
+/// names no BLS key, so it is dropped.
 fn compute_pending_deposits(
     pre: &eip8483::BeaconState,
     validators: &pq::Validators,
@@ -1460,6 +1464,11 @@ fn compute_pending_deposits(
     let deposits: Vec<electra::PendingDeposit> = pre
         .pending_deposits
         .iter()
+        // A compressed BLS key never starts with 16 zero bytes.
+        // No signature verifies for such a key, so the pre-fork rules would drop the deposit.
+        // Kept, it would read as a deposit for the XMSS key in its last 32 bytes.
+        // That deposit would create a validator with no preregistration that is not exited.
+        .filter(|deposit| is_legacy_pubkey(&deposit.pubkey))
         .map(|deposit| {
             let mut deposit = deposit.clone();
             if let Some(&index) = index_of.get(&deposit.pubkey) {
@@ -2188,6 +2197,53 @@ mod tests {
         let decoded = BeaconState::from_ssz(ForkName::Pq, &post.to_ssz()).unwrap();
         assert_eq!(decoded, post);
         assert_eq!(decoded.hash_tree_root(), post.hash_tree_root());
+    }
+
+    #[test]
+    fn upgrade_to_pq_drops_a_pending_deposit_with_the_xmss_prefix() {
+        // Invariant: the fork keeps only pending deposits that name a BLS key.
+        // A key of 16 zero bytes followed by 32 bytes is no compressed BLS key.
+        //
+        // Fixture state: two pending deposits, a top-up of validator 2 and a new validator.
+        //
+        // Mutation: queue a deposit for 0^16 ++ K, then one for a new legacy validator.
+        //
+        //     pre : [top-up, legacy 0xee, 0^16 ++ K, legacy 0xef]
+        //     post: [renamed top-up, legacy 0xee, legacy 0xef]
+        let config = Config::active();
+        let mut pre = eip8483_with_registrations();
+        let BeaconState::Eip8483(inner) = &mut pre else {
+            unreachable!()
+        };
+        let mut legacy_key = [0u8; 48];
+        legacy_key[0] = 0x80;
+        legacy_key[1] = 0xef;
+        let xmss_key = XmssPubkey([0x55; 32]).to_request_key();
+        for pubkey in [xmss_key, BlsPubkey(legacy_key)] {
+            inner
+                .pending_deposits
+                .push(electra::PendingDeposit {
+                    pubkey,
+                    withdrawal_credentials: Bytes32::ZERO,
+                    amount: 1,
+                    signature: BlsSignature::default(),
+                    slot: 0,
+                })
+                .unwrap();
+        }
+
+        let post = upgrade_to_pq(&pre, &config).unwrap();
+        let BeaconState::Pq(post) = &post else {
+            unreachable!()
+        };
+
+        // The prefixed deposit is gone.
+        // The legacy one behind it keeps its place in the queue.
+        let keys: Vec<_> = post.pending_deposits.iter().map(|d| d.pubkey).collect();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], XmssPubkey([0x22; 32]).to_request_key());
+        assert_eq!(keys[1].0[1], 0xee);
+        assert_eq!(keys[2], BlsPubkey(legacy_key));
     }
 
     #[test]
