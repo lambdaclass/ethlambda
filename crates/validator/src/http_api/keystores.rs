@@ -1065,6 +1065,19 @@ pub async fn delete(
     // signer still signs with it.
     let results = delete_keys(&context, &request.pubkeys, Origin::Local, judge_delete).await;
 
+    // A PQ signature counted before its key left the store is made before this answers.
+    // Otherwise the operator is told the key is gone while this process still signs with it.
+    // Its leaf is in the leaf record already, claimed before the signature began.
+    let gone: Vec<BlsPubkey> = {
+        let store = context.store.read().await;
+        results
+            .iter()
+            .filter_map(|(pubkey, _)| *pubkey)
+            .filter(|pubkey| !store.contains(pubkey))
+            .collect()
+    };
+    crate::pq::finish_signatures(gone).await;
+
     // Exported only now, with the keys out of the store: a signature with one
     // of them was either asked for before the write lock above was granted,
     // and is in the record, or can no longer happen. That holds because the
@@ -1830,6 +1843,45 @@ mod tests {
             "the field is required even when empty"
         );
         assert!(store.read().await.is_empty());
+    }
+
+    /// A delete answers only once the PQ signature under way with its key exists.
+    #[tokio::test]
+    async fn a_delete_waits_for_the_pq_signature_under_way() {
+        // Not the keystore's key, which other tests import and delete.
+        let mut secret = [0x11; 32];
+        secret[31] = 0x43;
+        let mut store = ValidatorStore::new();
+        let pubkey = store.insert_secret("held", &secret).expect("inserts");
+        crate::pq::derive_and_register(pubkey, &secret, 0, None);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let app = router(
+            context_with_dirs(Arc::new(RwLock::new(store)), dir.path()),
+            TOKEN.to_string(),
+        );
+
+        let signing = crate::pq::hold_signature(&pubkey).expect("a registered key");
+        let mut delete = tokio::spawn(send(
+            app,
+            authed(
+                "DELETE",
+                "/eth/v1/keystores",
+                serde_json::json!({ "pubkeys": [encode_hex(&pubkey.0)] }),
+            ),
+        ));
+        let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut delete).await;
+        assert!(
+            early.is_err(),
+            "the delete answered with a signature under way"
+        );
+
+        drop(signing);
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(30), delete)
+            .await
+            .expect("the delete answers once the signature exists")
+            .expect("the delete task ends");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
     }
 
     /// With doppelganger protection on, an imported key is checked before it
