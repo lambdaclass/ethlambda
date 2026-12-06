@@ -9,8 +9,9 @@
 
 use std::sync::Arc;
 
+use ethlambda_engine::building::{PayloadAttributesV3, PayloadAttributesV4, PayloadId};
 use ethlambda_engine::types::{CustodyColumns, ForkchoiceStateV1, PayloadStatusValue};
-use ethlambda_engine::{EngineClient, EngineError, JwtSecret};
+use ethlambda_engine::{EngineClient, EngineError, ForkchoiceCall, JwtSecret};
 use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::{Bytes32, ExecutionBlockHash};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -358,4 +359,84 @@ async fn get_payload_gives_up_after_one_attempt_at_its_own_timeout() {
         assert!(elapsed < retry_floor, "v6 {v6}: {elapsed:?}");
         assert_eq!(connections.load(Ordering::SeqCst), 1, "v6 {v6}");
     }
+}
+
+#[tokio::test]
+async fn forkchoice_updated_once_sends_single_v3_and_v4_attempts_without_retrying() {
+    use ethlambda_types::beacon::primitives::ExecutionAddress;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let state = ForkchoiceStateV1 {
+        head_block_hash: ExecutionBlockHash::repeat_byte(1),
+        safe_block_hash: ExecutionBlockHash::repeat_byte(2),
+        finalized_block_hash: ExecutionBlockHash::repeat_byte(3),
+    };
+    let v3_attrs = PayloadAttributesV3 {
+        timestamp: 1200,
+        prev_randao: Bytes32::repeat_byte(4),
+        suggested_fee_recipient: ExecutionAddress::repeat_byte(5),
+        withdrawals: Vec::new(),
+        parent_beacon_block_root: Bytes32::repeat_byte(6),
+    };
+
+    // V3 with payload attributes parses both payloadStatus and payloadId.
+    let (endpoint, seen) = serve_once(
+        r#"{"jsonrpc":"2.0","id":1,"result":{"payloadStatus":{"status":"VALID","latestValidHash":"0x0101010101010101010101010101010101010101010101010101010101010101","validationError":null},"payloadId":"0x0102030405060708"}}"#,
+    )
+    .await;
+    let resp = client(endpoint)
+        .forkchoice_updated_once(&state, ForkchoiceCall::V3(Some(&v3_attrs)))
+        .await
+        .expect("v3 response");
+    assert_eq!(resp.payload_status.status, PayloadStatusValue::Valid);
+    assert_eq!(resp.payload_id, Some(PayloadId([1, 2, 3, 4, 5, 6, 7, 8])));
+    let req = seen.lock().await.clone().expect("v3 request");
+    assert!(req.contains("engine_forkchoiceUpdatedV3"));
+    assert!(req.contains("parentBeaconBlockRoot"));
+
+    // V4 with attributes and custody columns sends three params under V4.
+    let v4_attrs = PayloadAttributesV4 {
+        v3: v3_attrs,
+        slot_number: 42,
+        target_gas_limit: 30_000_000,
+    };
+    let columns = CustodyColumns::from_indices([0, 9]);
+    let (endpoint, seen) = serve_once(
+        r#"{"jsonrpc":"2.0","id":1,"result":{"payloadStatus":{"status":"VALID","latestValidHash":null,"validationError":null},"payloadId":"0x1112131415161718"}}"#,
+    )
+    .await;
+    let resp = client(endpoint)
+        .forkchoice_updated_once(&state, ForkchoiceCall::V4(Some(&v4_attrs), columns))
+        .await
+        .expect("v4 response");
+    assert_eq!(
+        resp.payload_id,
+        Some(PayloadId([0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]))
+    );
+    let req = seen.lock().await.clone().expect("v4 request");
+    assert!(req.contains("engine_forkchoiceUpdatedV4"));
+    assert!(req.contains("0x01020000000000000000000000000000"));
+    assert!(req.contains("slotNumber"));
+
+    // Transport error (HTTP 500) returns after exactly one attempt without retrying.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            hits_server.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    let err = client(format!("http://{addr}"))
+        .forkchoice_updated_once(&state, ForkchoiceCall::V3(None))
+        .await
+        .expect_err("500 is a transport error");
+    assert!(matches!(err, EngineError::Transport(_)), "{err:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

@@ -801,8 +801,6 @@ pub struct CascadeTimings {
     pub prune_end: Option<Instant>,
     pub head_start: Option<Instant>,
     pub head_end: Option<Instant>,
-    pub fcu_start: Option<Instant>,
-    pub fcu_end: Option<Instant>,
     /// The head computation succeeded. A failed one still spent the time, so
     /// its instants are kept, but no block became attestable at it.
     pub head_ok: bool,
@@ -836,8 +834,6 @@ pub struct HeadTimings {
     /// Whether fork choice failed to find a head, leaving the stored one
     /// where it was. The Fast Confirmation Rule is not run on a stale head.
     pub head_failed: bool,
-    pub fcu_start: Option<Instant>,
-    pub fcu_end: Option<Instant>,
     pub head_ok: bool,
 }
 
@@ -851,8 +847,6 @@ impl CascadeTimings {
     pub fn absorb_head(&mut self, head: HeadTimings) {
         self.head_start = head.head_start;
         self.head_end = head.head_end;
-        self.fcu_start = head.fcu_start;
-        self.fcu_end = head.fcu_end;
         self.head_ok = head.head_ok;
     }
 
@@ -877,22 +871,17 @@ impl CascadeTimings {
 
         // The whole time this arrival held the actor: from the cascade opening
         // to the last thing done on its behalf, which is the head recomputation
-        // when there is one and the prune otherwise.
-        let last = [
-            self.fcu_end,
-            self.head_end,
-            self.prune_end,
-            self.cascade_end,
-        ]
-        .into_iter()
-        .flatten()
-        .max();
+        // when there is one and the prune otherwise. `forkchoiceUpdated` runs
+        // off the actor on its own task and reports its `fcu` phase there.
+        let last = [self.head_end, self.prune_end, self.cascade_end]
+            .into_iter()
+            .flatten()
+            .max();
         for (phase, elapsed) in [
             ("arrival", span(self.cascade_start, last)),
             ("cascade", span(self.cascade_start, self.cascade_end)),
             ("prune", span(self.prune_start, self.prune_end)),
             ("get_head", span(self.head_start, self.head_end)),
-            ("fcu", span(self.fcu_start, self.fcu_end)),
         ] {
             if let Some(elapsed) = elapsed {
                 metrics::observe_block_import_phase(phase, source, elapsed);
@@ -909,8 +898,7 @@ impl CascadeTimings {
         let cascade = span(self.cascade_start, self.cascade_end);
         let prune = span(self.prune_start, self.prune_end);
         let head = span(self.head_start, self.head_end);
-        let fcu = span(self.fcu_start, self.fcu_end);
-        if blocks <= 1 && prune.is_none() && head.is_none() && fcu.is_none() {
+        if blocks <= 1 && prune.is_none() && head.is_none() {
             return;
         }
         let Some(cascade) = cascade else {
@@ -921,7 +909,6 @@ impl CascadeTimings {
             cascade_ms = format_args!("{:.2}", ms(cascade)),
             prune_ms = prune.map(|d| format!("{:.2}", ms(d))),
             get_head_ms = head.map(|d| format!("{:.2}", ms(d))),
-            fcu_ms = fcu.map(|d| format!("{:.2}", ms(d))),
             "Block arrival timing"
         );
     }
@@ -943,6 +930,23 @@ pub struct CascadeTelemetry {
 }
 
 impl CascadeTelemetry {
+    /// Arrival metadata to carry on the `forkchoiceUpdated` announcement
+    /// opened by this cascade, so the ordered sender task can emit the `fcu`
+    /// phase observation and `fcu_start`/`fcu_end` rows asynchronously once
+    /// the execution client answers.
+    pub(crate) fn fcu_tag(
+        &self,
+        cascade: &CascadeTimings,
+    ) -> Option<crate::forkchoice_updates::FcuTag> {
+        let source = cascade.source_label()?;
+        let row = self.arrival.filter(|&(_, root)| {
+            self.imported
+                .iter()
+                .any(|&(_, imported, _)| imported == root)
+        });
+        Some(crate::forkchoice_updates::FcuTag { source, row })
+    }
+
     /// The arrival-scope sections, filed under the arriving block when the
     /// arriving block was imported here, and the head recomputation again as
     /// `fc_head_start`..`fc_head_end` under every block imported here that the
@@ -968,8 +972,6 @@ impl CascadeTelemetry {
                 ("prune_end", cascade.prune_end),
                 ("get_head_start", cascade.head_start),
                 ("get_head_end", cascade.head_end),
-                ("fcu_start", cascade.fcu_start),
-                ("fcu_end", cascade.fcu_end),
             ];
             events.extend(
                 marks
@@ -989,6 +991,22 @@ impl CascadeTelemetry {
         }
         events
     }
+}
+
+/// ClickHouse `fcu_start`/`fcu_end` rows for an arrival-tagged
+/// `forkchoiceUpdated` completed on the ordered sender task.
+pub(crate) fn fcu_rows(
+    tag: crate::forkchoice_updates::FcuTag,
+    start: Instant,
+    end: Instant,
+) -> Vec<BlockEvent> {
+    let Some((slot, root)) = tag.row else {
+        return Vec::new();
+    };
+    vec![
+        row("fcu_start", start, slot, root, tag.source),
+        row("fcu_end", end, slot, root, tag.source),
+    ]
 }
 
 /// The `source` a block or arrival reports under, shared by both so the two
@@ -1760,8 +1778,6 @@ mod tests {
             cascade_end: at(base, 50),
             head_start: at(base, 50),
             head_end: at(base, 52),
-            fcu_start: at(base, 52),
-            fcu_end: at(base, 60),
             head_ok: true,
             ..CascadeTimings::default()
         }
@@ -1777,7 +1793,8 @@ mod tests {
             imported: vec![(7, arriving, "gossip"), (8, child, "sync")],
         };
 
-        let events = telemetry.events(&arrival_cascade(base), |_| true);
+        let cascade = arrival_cascade(base);
+        let events = telemetry.events(&cascade, |_| true);
         let rows: Vec<_> = events
             .iter()
             .map(|event| (event.stage, event.slot, event.block_root, event.source))
@@ -1789,8 +1806,6 @@ mod tests {
                 ("cascade_end", 7, [3; 32], "gossip"),
                 ("get_head_start", 7, [3; 32], "gossip"),
                 ("get_head_end", 7, [3; 32], "gossip"),
-                ("fcu_start", 7, [3; 32], "gossip"),
-                ("fcu_end", 7, [3; 32], "gossip"),
                 ("fc_head_start", 7, [3; 32], "gossip"),
                 ("fc_head_end", 7, [3; 32], "gossip"),
                 ("fc_head_start", 8, [4; 32], "sync"),
@@ -1803,6 +1818,30 @@ mod tests {
                 .iter()
                 .filter(|event| event.stage == "fc_head_end")
                 .all(|event| event.at == head_end)
+        );
+
+        let tag = telemetry.fcu_tag(&cascade).expect("gossip arrival tag");
+        let fcu_start = base + Duration::from_millis(52);
+        let fcu_end = base + Duration::from_millis(60);
+        let fcu_events = fcu_rows(tag, fcu_start, fcu_end);
+        let fcu_summary: Vec<_> = fcu_events
+            .iter()
+            .map(|event| {
+                (
+                    event.stage,
+                    event.slot,
+                    event.block_root,
+                    event.source,
+                    event.at,
+                )
+            })
+            .collect();
+        assert_eq!(
+            fcu_summary,
+            [
+                ("fcu_start", 7, [3; 32], "gossip", fcu_start),
+                ("fcu_end", 7, [3; 32], "gossip", fcu_end),
+            ]
         );
     }
 

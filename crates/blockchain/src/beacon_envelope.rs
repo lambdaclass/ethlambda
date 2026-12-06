@@ -953,7 +953,7 @@ impl BlockChainServer {
         }
         self.publish_envelope_queues();
         if changed {
-            self.recompute_beacon_head().await;
+            self.recompute_beacon_head(None);
         }
     }
 
@@ -2513,6 +2513,8 @@ pub(crate) mod tests {
         let (client, mock) =
             mock_engine(status_json("VALID", None), status_json("SYNCING", None)).await;
         let mut server = server_with_held_child(client).await;
+        let (fcu_tx, fcu_rx) = tokio::sync::watch::channel(None);
+        server.forkchoice = Some(fcu_tx);
         let envelope = valid_envelope_for_full_parent();
 
         server.receive_envelope(envelope.clone(), 0).await;
@@ -2536,9 +2538,15 @@ pub(crate) mod tests {
                 .count(),
             1
         );
-        // The head is gloas, so forkchoiceUpdated is V4.
-        assert!(methods.iter().any(|m| m == "engine_forkchoiceUpdatedV4"));
-        assert!(!methods.iter().any(|m| m == "engine_forkchoiceUpdatedV3"));
+        // The actor does not call `forkchoiceUpdated` inline; it publishes a
+        // gloas announcement for the ordered sender task (which sends V4).
+        assert!(
+            !methods
+                .iter()
+                .any(|m| m.starts_with("engine_forkchoiceUpdated"))
+        );
+        let announced = fcu_rx.borrow().clone().expect("an announcement");
+        assert!(announced.gloas);
     }
 
     #[tokio::test]
@@ -2766,13 +2774,21 @@ pub(crate) mod tests {
         assert_eq!(plan.state.head_block_hash, H256::repeat_byte(7));
     }
 
+    fn verdict_status(
+        status: ethlambda_engine::PayloadStatusValue,
+    ) -> ethlambda_engine::PayloadStatusV1 {
+        ethlambda_engine::PayloadStatusV1 {
+            status,
+            latest_valid_hash: None,
+            validation_error: None,
+        }
+    }
+
     /// A resumed pre-gloas store has lost its optimistic marker. The first
     /// honest `SYNCING` response after restart must restore that marker before
     /// validator-facing readers can treat the head as validated.
     #[tokio::test]
     async fn a_syncing_forkchoice_response_must_restore_a_missing_optimistic_marker() {
-        let (client, mock) =
-            mock_engine(status_json("SYNCING", None), status_json("SYNCING", None)).await;
         let mut store = beacon_store(GENESIS_TIME, 0);
         store
             .insert_signed_block(
@@ -2791,17 +2807,20 @@ pub(crate) mod tests {
             .expect("make the execution block the head");
 
         let mut server = beacon_server(store);
-        server.engine = Some(client);
         assert!(!server.store.is_beacon_optimistic(block_root));
 
-        server.notify_forkchoice_updated().await;
+        let answered =
+            server.on_forkchoice_answered(crate::forkchoice_updates::ForkchoiceAnswered {
+                head_root: block_root,
+                head_slot: 1,
+                head_hash: H256::repeat_byte(7),
+                status: Some(verdict_status(
+                    ethlambda_engine::PayloadStatusValue::Syncing,
+                )),
+                build_attempted: None,
+            });
 
-        assert!(
-            methods(&mock)
-                .iter()
-                .any(|method| method == "engine_forkchoiceUpdatedV3"),
-            "the honest execution client was asked about the resumed head"
-        );
+        assert!(!answered, "SYNCING never moves the head");
         assert!(
             server.store.is_beacon_optimistic(block_root),
             "SYNCING must restore the head's missing NOT_VALIDATED marker"
@@ -2813,8 +2832,6 @@ pub(crate) mod tests {
     /// execution client never takes a `VALID` back.
     #[tokio::test]
     async fn a_syncing_forkchoice_response_leaves_a_validated_head_validated() {
-        let (client, mock) =
-            mock_engine(status_json("SYNCING", None), status_json("SYNCING", None)).await;
         let mut store = beacon_store(GENESIS_TIME, 0);
         store
             .insert_signed_block(
@@ -2837,17 +2854,20 @@ pub(crate) mod tests {
             .expect("make the execution block the head");
 
         let mut server = beacon_server(store);
-        server.engine = Some(client);
         assert!(!server.store.is_beacon_optimistic(block_root));
 
-        server.notify_forkchoice_updated().await;
+        let answered =
+            server.on_forkchoice_answered(crate::forkchoice_updates::ForkchoiceAnswered {
+                head_root: block_root,
+                head_slot: 1,
+                head_hash: H256::repeat_byte(7),
+                status: Some(verdict_status(
+                    ethlambda_engine::PayloadStatusValue::Syncing,
+                )),
+                build_attempted: None,
+            });
 
-        assert!(
-            methods(&mock)
-                .iter()
-                .any(|method| method == "engine_forkchoiceUpdatedV3"),
-            "the honest execution client was asked about the resumed head"
-        );
+        assert!(!answered, "SYNCING never moves the head");
         assert!(!server.store.is_beacon_optimistic(block_root));
     }
 
@@ -2859,8 +2879,26 @@ pub(crate) mod tests {
     async fn a_gloas_head_sends_forkchoice_v4_with_the_custody_columns() {
         let (mut server, mock, hash) = full_head_server("VALID", "SYNCING").await;
         server.custody_columns = vec![0, 9];
+        let (fcu_tx, fcu_rx) = tokio::sync::watch::channel(None);
+        server.forkchoice = Some(fcu_tx);
 
-        server.notify_forkchoice_updated().await;
+        let engine = server.engine.clone().expect("engine");
+        let custody =
+            ethlambda_engine::CustodyColumns::from_indices(server.custody_columns.iter().copied());
+        let (_updates, inbox) = crate::forkchoice_updates::channel();
+        let mut handle = crate::forkchoice_updates::spawn_without_actor_for_test(
+            engine,
+            server.store.clone(),
+            custody,
+            fcu_rx,
+            inbox,
+        );
+
+        server.announce_forkchoice(None);
+        // Close both channels so the sender drains this announcement and exits.
+        server.forkchoice = None;
+        drop(_updates);
+        handle.shutdown(std::time::Duration::from_secs(5)).await;
 
         let last = mock
             .lock()
@@ -2881,21 +2919,39 @@ pub(crate) mod tests {
         ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
     )]
     async fn a_valid_forkchoice_response_promotes_optimistic_payloads() {
-        let (mut server, mock, _hash) = full_head_server("SYNCING", "SYNCING").await;
+        let (mut server, _mock, hash) = full_head_server("SYNCING", "SYNCING").await;
+        let head_slot = server.store.beacon_head().expect("head").0;
         assert_eq!(
             server.store.beacon_block_payload_status(root(FULL_PARENT)),
             PayloadStatusEnum::Syncing
         );
 
         // Still syncing: nothing changes.
-        server.notify_forkchoice_updated().await;
+        assert!(
+            !server.on_forkchoice_answered(crate::forkchoice_updates::ForkchoiceAnswered {
+                head_root: root(FULL_PARENT),
+                head_slot,
+                head_hash: hash,
+                status: Some(verdict_status(
+                    ethlambda_engine::PayloadStatusValue::Syncing
+                )),
+                build_attempted: None,
+            })
+        );
         assert_eq!(
             server.store.beacon_block_payload_status(root(FULL_PARENT)),
             PayloadStatusEnum::Syncing
         );
 
-        mock.lock().unwrap().forkchoice = status_json("VALID", None);
-        server.notify_forkchoice_updated().await;
+        assert!(
+            !server.on_forkchoice_answered(crate::forkchoice_updates::ForkchoiceAnswered {
+                head_root: root(FULL_PARENT),
+                head_slot,
+                head_hash: hash,
+                status: Some(verdict_status(ethlambda_engine::PayloadStatusValue::Valid)),
+                build_attempted: None,
+            })
+        );
 
         assert_eq!(
             server.store.beacon_block_payload_status(root(FULL_PARENT)),
@@ -2910,9 +2966,22 @@ pub(crate) mod tests {
         ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
     )]
     async fn an_invalid_forkchoice_response_unverifies_the_payload_and_keeps_the_block() {
-        let (mut server, _mock, _hash) = full_head_server("SYNCING", "INVALID").await;
+        let (mut server, _mock, hash) = full_head_server("SYNCING", "INVALID").await;
+        let (fcu_tx, fcu_rx) = tokio::sync::watch::channel(None);
+        server.forkchoice = Some(fcu_tx);
+        let head_slot = server.store.beacon_head().expect("head").0;
 
-        server.notify_forkchoice_updated().await;
+        assert!(
+            server.on_forkchoice_answered(crate::forkchoice_updates::ForkchoiceAnswered {
+                head_root: root(FULL_PARENT),
+                head_slot,
+                head_hash: hash,
+                status: Some(verdict_status(
+                    ethlambda_engine::PayloadStatusValue::Invalid
+                )),
+                build_attempted: None,
+            })
+        );
 
         assert!(!server.store.has_verified_payload(&root(FULL_PARENT)));
         assert_eq!(
@@ -2921,6 +2990,10 @@ pub(crate) mod tests {
         );
         assert!(server.store.block_index().contains_key(&root(FULL_PARENT)));
         assert_eq!(head(&server), (root(FULL_PARENT), PayloadStatus::Empty));
+        // The fallback EMPTY head is re-announced immediately.
+        let announced = fcu_rx.borrow().clone().expect("fallback announcement");
+        assert_eq!(announced.head_root, root(FULL_PARENT));
+        assert_ne!(announced.state.head_block_hash, hash);
     }
 
     #[tokio::test]
@@ -2930,6 +3003,7 @@ pub(crate) mod tests {
     )]
     async fn an_invalid_forkchoice_response_removes_a_child_built_on_the_full_payload() {
         let (mut server, _mock, hash) = full_head_server("SYNCING", "INVALID").await;
+        let head_slot = server.store.beacon_head().expect("head").0;
         // A child whose bid names the parent's payload as its own parent: the
         // fixture child, retargeted at the hash this test gave the payload.
         let case = Case::new("on_execution_payload_envelope", FULL_CHILD_CASE);
@@ -2961,7 +3035,17 @@ pub(crate) mod tests {
             .insert_live_chain_entry(child_slot, child_root, root(FULL_PARENT));
         assert!(server.store.block_index().contains_key(&child_root));
 
-        server.notify_forkchoice_updated().await;
+        assert!(
+            server.on_forkchoice_answered(crate::forkchoice_updates::ForkchoiceAnswered {
+                head_root: root(FULL_PARENT),
+                head_slot,
+                head_hash: hash,
+                status: Some(verdict_status(
+                    ethlambda_engine::PayloadStatusValue::Invalid
+                )),
+                build_attempted: None,
+            })
+        );
 
         assert!(!server.store.block_index().contains_key(&child_root));
     }

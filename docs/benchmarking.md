@@ -282,7 +282,7 @@ without passing for a gossip or sync arrival. The phases are the
 `preamble`, `parent_wait`, `cascade_wait`, `da_check`, `columns_wait`, `cl`,
 `el_wait`, `verify_struct`, `verify_crypto`, `stf`, `store`, `writer_wait`,
 `db_write`, `fc_head`, `block_atts`; plus the per-arrival sections that are not spans around the others, `prune`,
-`get_head` and `fcu`, since each `import_block` call is one arrival. `get_head`
+`get_head` and (on a live node with the ordered forkchoice sender task; absent in replay) `fcu`, since each `import_block` call is one arrival. `get_head`
 is where the head recomputation after every import is charged.
 
 A beacon block's state transition is two phases: `cl`, the transition,
