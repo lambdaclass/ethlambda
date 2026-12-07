@@ -864,6 +864,13 @@ fn persist_import(
     // which directory it names.
     let keystore_path = absolute(context.validators_dir.join(format!("{base}.json")))?;
     let password_path = absolute(context.secrets_dir.join(&base))?;
+    // `--secrets-dir` defaults to `<validators-dir>/secrets`, which nothing
+    // has created in a validators directory that started empty: the first
+    // import there used to fail on the password file.
+    secure_fs::create_private_dir_all(&context.secrets_dir).map_err(|source| Error::Io {
+        path: context.secrets_dir.display().to_string(),
+        source,
+    })?;
 
     // Re-importing an already-known key updates its entry in place instead
     // of appending a duplicate: `voting_public_key` is this file's natural
@@ -2079,6 +2086,40 @@ mod tests {
             hex::encode(reloaded.pubkeys()[0].0),
             "9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07"
         );
+    }
+
+    /// A client started on an empty validators directory has no secrets
+    /// directory yet: the first import creates it, privately, rather than
+    /// failing on the password file.
+    #[tokio::test]
+    async fn an_import_creates_a_missing_secrets_directory() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let secrets = dir.path().join("secrets");
+        let mut context =
+            context_with_dirs(Arc::new(RwLock::new(ValidatorStore::new())), dir.path());
+        context.secrets_dir = secrets.clone();
+        let app = router(context, TOKEN.to_string());
+
+        let body = serde_json::json!({
+            "keystores": [keystore_json()],
+            "passwords": [PASSWORD],
+        });
+        let (status, body) = send(app, authed("POST", "/eth/v1/keystores", body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "imported", "got {body}");
+
+        assert_eq!(std::fs::read_dir(&secrets).expect("created").count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&secrets)
+                .expect("stat")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let reloaded = ValidatorStore::load(dir.path()).expect("loads");
+        assert_eq!(reloaded.len(), 1);
     }
 
     /// The two routes must not replace each other's entries. A keystore for

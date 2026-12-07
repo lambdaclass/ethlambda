@@ -316,9 +316,14 @@ fn registry() -> &'static RwLock<Registry> {
 #[derive(Default)]
 struct LeafRecord {
     roots: HashMap<(BlsPubkey, u64), Root>,
-    /// `None` until [`open_leaf_record`]: the record is then in memory only,
-    /// as in tests.
+    /// `None` until [`open_leaf_record`].
     file: Option<std::fs::File>,
+    /// Whether a leaf may be claimed while there is no file. Only this
+    /// crate's unit tests say yes, which sign with no validators directory
+    /// ([`signed_leaves`]). Anywhere else a leaf claimed in memory alone is
+    /// forgotten by a restart, and the next start signs another message at
+    /// it.
+    memory_only: bool,
 }
 
 impl LeafRecord {
@@ -352,6 +357,7 @@ impl LeafRecord {
             Self {
                 roots,
                 file: Some(file),
+                memory_only: false,
             },
             count,
         ))
@@ -373,8 +379,9 @@ impl LeafRecord {
     /// same order: refused when the leaf already signed another root, before
     /// this call or earlier in `requests`, so a batch cannot spend one leaf
     /// on two roots either. The leaves claimed for the first time are
-    /// recorded together, one write and one flush; when that fails, every
-    /// one of them fails with it and none is kept.
+    /// recorded together, one write and one flush; when that fails, or the
+    /// record has no file to write to, every one of them fails with it and
+    /// none is kept.
     fn claim_all(&mut self, requests: &[SignRequest]) -> Vec<Result<(), PqSignError>> {
         let mut fresh: HashMap<(BlsPubkey, u64), Root> = HashMap::new();
         let mut record = Vec::new();
@@ -401,10 +408,10 @@ impl LeafRecord {
             });
         }
         let written = match &mut self.file {
-            Some(file) if !record.is_empty() => {
-                file.write_all(&record).and_then(|()| file.sync_data())
-            }
-            _ => Ok(()),
+            _ if record.is_empty() => Ok(()),
+            Some(file) => file.write_all(&record).and_then(|()| file.sync_data()),
+            None if self.memory_only => Ok(()),
+            None => Err(std::io::Error::other("the PQ leaf record is not open")),
         };
         if written.is_ok() {
             self.roots.extend(fresh);
@@ -439,13 +446,21 @@ fn leaf_slot(leaf: u64) -> Option<Slot> {
 
 fn signed_leaves() -> &'static Mutex<LeafRecord> {
     static SIGNED: OnceLock<Mutex<LeafRecord>> = OnceLock::new();
-    SIGNED.get_or_init(Default::default)
+    SIGNED.get_or_init(|| {
+        Mutex::new(LeafRecord {
+            memory_only: cfg!(test),
+            ..Default::default()
+        })
+    })
 }
 
 /// Opens `validators_dir`'s leaf record and takes it as this process's: the
 /// leaves signed before a restart stay spent. Leaves of slots more than
 /// [`leaf_record_keep_slots`] before `current_slot` are dropped from it.
-/// Returns how many leaves it holds. Call it once, before any PQ signature.
+/// Returns how many leaves it holds. Call it once, before any PQ key is
+/// registered, whether or not the directory holds a key yet: a key imported
+/// later through the keymanager API signs under the same record, and until
+/// the record is open no leaf can be claimed, so nothing is signed.
 pub fn open_leaf_record(validators_dir: &Path, current_slot: Slot) -> std::io::Result<usize> {
     let keep_from = current_slot.saturating_sub(leaf_record_keep_slots());
     let (mut record, count) = LeafRecord::open(&validators_dir.join(LEAF_RECORD_FILE), keep_from)?;
@@ -1413,6 +1428,33 @@ mod tests {
         );
     }
 
+    /// Outside this crate's tests a record that was never opened claims no
+    /// leaf, so nothing is signed that a restart would not remember; once
+    /// opened, it claims, and the claim is on disk.
+    #[test]
+    fn a_record_with_no_file_claims_no_leaf() {
+        let pubkey = BlsPubkey([18; 48]);
+        let leaf = slot_leaf(100, LEAF_OFFSET_PTC_ATTESTER);
+        let mut record = LeafRecord::default();
+        let claims = record.claim_all(&[request(pubkey, leaf, 1)]);
+        assert!(matches!(claims[0], Err(PqSignError::Record(_))));
+        assert!(record.roots.is_empty());
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(LEAF_RECORD_FILE);
+        let (mut record, count) = LeafRecord::open(&path, 0).unwrap();
+        assert_eq!(count, 0);
+        assert!(!record.memory_only);
+        assert!(matches!(
+            record.claim_all(&[request(pubkey, leaf, 1)])[0],
+            Ok(())
+        ));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            LEAF_RECORD_SIZE as u64
+        );
+    }
+
     /// When the batch's write fails, every leaf it claimed for the first
     /// time fails with it and none is kept, so none is signed.
     #[test]
@@ -1422,7 +1464,10 @@ mod tests {
         std::fs::write(&path, []).unwrap();
         let pubkey = BlsPubkey([17; 48]);
         let held = slot_leaf(100, LEAF_OFFSET_PTC_ATTESTER);
-        let mut record = LeafRecord::default();
+        let mut record = LeafRecord {
+            memory_only: true,
+            ..Default::default()
+        };
         record.claim(&pubkey, held, Root::from([1; 32])).unwrap();
         // Read-only: the write is refused.
         record.file = Some(std::fs::File::open(&path).unwrap());

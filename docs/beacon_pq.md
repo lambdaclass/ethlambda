@@ -445,6 +445,10 @@ attestation at its target epoch's, the others at the slot's own offset. The
 client refuses to sign two different roots at one leaf, and keeps the record
 in `<validators-dir>/pq_signed_leaves.bin`, each leaf written and synced
 before its signature exists, so a restart cannot sign a leaf twice either.
+The record is opened at startup on every network that schedules PQ, before
+any key is registered and whether or not the directory holds a key yet, so a
+key the keymanager API imports later signs under it too; a record that is
+not open claims no leaf, and nothing is signed.
 A duty's keys sign as one batch: its leaves are written with one sync, then
 the keys sign in parallel on rayon's global pool (leanVM signs on one
 thread; a signature recomputes a 256th of its bottom tree, roughly 10 ms on
