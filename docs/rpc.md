@@ -675,7 +675,15 @@ the chain actor writes, so no request waits on the actor.
   post-state as it is (consensus-specs v1.7.0-beta.1; no `process_*` and no
   state advance, and an attester slashing's range and slashability checks run
   before its BLS checks), pools the operation and gossips it on the topic. A
-  rejected operation is a `400`. `bls_to_execution_changes` takes an array: on
+  rejected operation is a `400`. While the wall clock is in a PQ epoch the two
+  slashing routes speak the PQ fork's containers on both verbs: `GET` lists the
+  pool's PQ slashings (`attester_slashings` under version `pq`), and `POST`
+  reads a PQ `ProposerSlashing` or `AttesterSlashing`, runs PQ's gossip rules
+  for it (its leanXMSS signatures or its two proofs are verified, off the
+  async threads), pools it for PQ block production and gossips it; an
+  attester slashing's validators stop counting in this node's fork choice.
+  Another fork's slashing does not parse there. `bls_to_execution_changes`
+  takes an array: on
   partial failure the response is a `400` listing the failures by index, and
   the valid entries are still pooled and published.
 

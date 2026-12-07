@@ -3,7 +3,8 @@
 //! the self-build bid carries the empty `XMSSSignature()`, attestations carry
 //! no signatures and the body one merged `proof` of theirs, the execution
 //! requests are PQ's, and the block has no sync aggregate, payload
-//! attestations, exits or credential changes.
+//! attestations, exits or credential changes. It packs the pooled slashings
+//! that still slash someone ([`pack_pq_slashings`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::helpers::pq::{
     AggregateStatement, get_attestation_statements, get_attesting_indices, get_committee_indices,
 };
+use crate::beacon::helpers::predicates::is_slashable_validator;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
     Bytes32, Epoch, HashTreeRoot as _, KzgCommitment, Root, ValidatorIndex,
@@ -135,6 +137,9 @@ pub struct PqBlockInputs {
     /// The proposer's VRF proof for the slot.
     pub randao_reveal: pq::VrfProof,
     pub graffiti: Bytes32,
+    /// What [`pack_pq_slashings`] chose.
+    pub proposer_slashings: Vec<pq::ProposerSlashing>,
+    pub attester_slashings: Vec<pq::AttesterSlashing>,
     pub attestations: Vec<pq::Attestation>,
     /// `stark.MergeProofs` of the attestations' aggregate proofs, in their
     /// order: empty with no attestations.
@@ -189,6 +194,8 @@ pub fn assemble_pq_block(
         randao_reveal: inputs.randao_reveal,
         eth1_data: state.eth1_data().clone(),
         graffiti: inputs.graffiti,
+        proposer_slashings: inputs.proposer_slashings.into(),
+        attester_slashings: inputs.attester_slashings.into(),
         attestations: inputs.attestations.into(),
         // Self-build: the empty `XMSSSignature()`, all zero bytes.
         signed_execution_payload_bid: pq::SignedExecutionPayloadBid {
@@ -222,6 +229,68 @@ pub fn assemble_pq_block(
     };
     check_envelope(&post, &block, &envelope, config)?;
     Ok(PqProduced { block, envelope })
+}
+
+/// The pooled slashings a PQ block at `state`'s slot packs: those
+/// `process_operations` would accept there, within the block's limits.
+///
+/// The pool holds what gossip validated against the head state, so the
+/// signatures and proofs are not checked again here; `process_block` in
+/// [`assemble_pq_block`] does. What changes between the pool and the block is
+/// who is still slashable: a slashing whose validators were all slashed since
+/// (a block packed it, or another slashing of theirs) fails
+/// `process_proposer_slashing`'s `is_slashable_validator` or
+/// `slash_validator`'s "at least one slashed", and would make the block
+/// invalid. So a proposer slashing is packed only for a slashable proposer,
+/// and an attester slashing only if it slashes a validator nothing earlier in
+/// this block does: the proposer slashings are processed first, then the
+/// attester slashings in order. Among the attester slashings, the ones
+/// slashing more validators come first.
+pub fn pack_pq_slashings(
+    state: &BeaconState,
+    proposer_slashings: Vec<pq::ProposerSlashing>,
+    attester_slashings: Vec<pq::AttesterSlashing>,
+) -> (Vec<pq::ProposerSlashing>, Vec<pq::AttesterSlashing>) {
+    let epoch = get_current_epoch(state);
+    let slashable = |index: ValidatorIndex| {
+        state
+            .validator(index)
+            .is_ok_and(|validator| is_slashable_validator(validator, epoch))
+    };
+    let proposer_slashings: Vec<pq::ProposerSlashing> = proposer_slashings
+        .into_iter()
+        .filter(|slashing| slashable(slashing.signed_header_1.message.proposer_index))
+        .take(preset::MAX_PROPOSER_SLASHINGS)
+        .collect();
+    let mut slashed: HashSet<ValidatorIndex> = proposer_slashings
+        .iter()
+        .map(|slashing| slashing.signed_header_1.message.proposer_index)
+        .collect();
+
+    let mut candidates: Vec<(Vec<ValidatorIndex>, pq::AttesterSlashing)> = attester_slashings
+        .into_iter()
+        .map(|slashing| {
+            let convicted = crate::beacon::gossip::pq::slashed_indices(&slashing)
+                .into_iter()
+                .filter(|index| slashable(*index))
+                .collect();
+            (convicted, slashing)
+        })
+        .collect();
+    // Stable, so equal counts keep the pool's order.
+    candidates.sort_by_key(|(convicted, _)| std::cmp::Reverse(convicted.len()));
+    let mut packed = Vec::new();
+    for (convicted, slashing) in candidates {
+        if packed.len() == preset::MAX_ATTESTER_SLASHINGS_ELECTRA {
+            break;
+        }
+        if convicted.iter().all(|index| slashed.contains(index)) {
+            continue;
+        }
+        slashed.extend(convicted);
+        packed.push(slashing);
+    }
+    (proposer_slashings, packed)
 }
 
 /// `verify_execution_payload_envelope`'s conditions but the signature and

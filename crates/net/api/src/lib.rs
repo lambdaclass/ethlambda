@@ -12,7 +12,9 @@ use ethlambda_types::{
         electra::SingleAttestation,
         gloas::{PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences},
         pq::{
+            AttesterSlashing as PqAttesterSlashing,
             PayloadAttestationMessage as PqPayloadAttestationMessage,
+            ProposerSlashing as PqProposerSlashing,
             SignedAggregateAndProof as PqSignedAggregateAndProof,
             SignedProposerPreferences as PqSignedProposerPreferences,
             SingleAttestation as PqSingleAttestation,
@@ -396,6 +398,13 @@ pub trait P2PToBlockChain: Send + Sync {
         message: Box<PqPayloadAttestationMessage>,
         arrival: BlockArrival,
     ) -> Result<(), ActorError>;
+    /// The validators an attester slashing convicts, both of its attestations
+    /// naming them, once the slashing passed gossip validation (a peer's, or
+    /// one the Beacon API's pool took): fork choice counts an equivocator's
+    /// vote for neither side from then on, as `on_attester_slashing` has it
+    /// for a slashing "received directly on the wire". Of any fork: the
+    /// indices are all fork choice reads.
+    fn new_attester_slashing(&self, slashed: Vec<ValidatorIndex>) -> Result<(), ActorError>;
 }
 
 /// When an aggregate reached this node, for the one metric that cannot be
@@ -469,6 +478,10 @@ pub enum PqGossipObject {
     /// For `proposer_preferences`, already recorded in the node's PQ builder
     /// market.
     ProposerPreferences(Box<PqSignedProposerPreferences>),
+    /// For `proposer_slashing`, already in the operation pool.
+    ProposerSlashing(Box<PqProposerSlashing>),
+    /// For `attester_slashing`, already in the operation pool.
+    AttesterSlashing(Box<PqAttesterSlashing>),
 }
 
 #[protocol]

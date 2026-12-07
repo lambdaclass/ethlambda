@@ -316,12 +316,28 @@ impl Validated {
             pool_aggregator_attestation(server, attestation);
         }
         if let Self::Operation(operation) = &self {
-            // Only an accepted operation is pooled; the chain actor consumes
-            // nothing on these topics, so nothing is forwarded to it.
+            // Only an accepted operation is pooled. The chain actor hears of
+            // one kind: an attester slashing's validators, whose votes fork
+            // choice stops counting on receipt (`on_attester_slashing`), not
+            // only once a block carries the slashing.
             if outcome == Outcome::Accept {
                 let kind = operation_kind(operation);
                 let inserted = server.store.operation_pool().insert((**operation).clone());
                 debug!(kind, inserted, "Pooled a gossip operation");
+                if let BeaconOperation::AttesterSlashing(slashing) = &**operation
+                    && let Some(blockchain) = &server.blockchain
+                {
+                    let first: std::collections::HashSet<_> =
+                        slashing.attestation_1.attesting_indices.iter().collect();
+                    let slashed = slashing
+                        .attestation_2
+                        .attesting_indices
+                        .iter()
+                        .filter(|index| first.contains(index))
+                        .copied()
+                        .collect();
+                    crate::beacon::pq::report_equivocators(blockchain, slashed);
+                }
             }
             return;
         }
@@ -1598,6 +1614,7 @@ mod tests {
         Envelope,
         PayloadAttestation,
         ProposerPreferences(u64),
+        AttesterSlashing(Vec<u64>),
     }
 
     /// A chain actor stand-in that reports only the gloas deliveries.
@@ -1656,6 +1673,13 @@ mod tests {
             _attesting_indices: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
             _arrival: AggregateArrival,
         ) -> Result<(), ActorError> {
+            Ok(())
+        }
+        fn new_attester_slashing(
+            &self,
+            slashed: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            let _ = self.0.send(Sent::AttesterSlashing(slashed));
             Ok(())
         }
         fn new_pq_payload_attestation_message(
@@ -2571,5 +2595,114 @@ mod tests {
             attestation_before
         );
         drop(held);
+    }
+
+    /// An accepted PQ slashing is held for block production, and an attester
+    /// slashing's validators (the ones both votes name) reach the chain
+    /// actor, whose fork choice stops counting their votes. One that was not
+    /// accepted does neither.
+    #[tokio::test]
+    async fn an_accepted_pq_slashing_is_pooled_and_its_validators_reach_fork_choice() {
+        use ethlambda_types::beacon::containers::pq;
+
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(GloasRecorder(sender)));
+        let indexed = |indices: Vec<u64>| pq::IndexedAttestation {
+            attesting_indices: indices.into(),
+            data: Default::default(),
+            proof: Default::default(),
+        };
+        let attester = || {
+            Validated::Pq(Box::new(PqValidated::AttesterSlashing(Box::new(
+                pq::AttesterSlashing {
+                    attestation_1: indexed(vec![3, 5, 9]),
+                    attestation_2: indexed(vec![5, 9, 12]),
+                },
+            ))))
+        };
+        let proposer = || Validated::Pq(Box::new(PqValidated::ProposerSlashing(Box::default())));
+
+        for outcome in [
+            Outcome::Ignore(IgnoreReason::Overloaded),
+            Outcome::Reject(RejectReason::InvalidOperation),
+        ] {
+            attester().forward(&server, Instant::now(), outcome, None);
+            proposer().forward(&server, Instant::now(), outcome, None);
+        }
+        assert!(received.try_recv().is_err());
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .pq_attester_slashings()
+                .is_empty()
+        );
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .pq_proposer_slashings()
+                .is_empty()
+        );
+
+        attester().forward(&server, Instant::now(), Outcome::Accept, None);
+        proposer().forward(&server, Instant::now(), Outcome::Accept, None);
+        assert_eq!(received.try_recv(), Ok(Sent::AttesterSlashing(vec![5, 9])));
+        assert!(
+            received.try_recv().is_err(),
+            "a proposer slashing has no fork-choice rule"
+        );
+        assert_eq!(
+            server.store.operation_pool().pq_attester_slashings().len(),
+            1
+        );
+        assert_eq!(
+            server.store.operation_pool().pq_proposer_slashings().len(),
+            1
+        );
+        // The BLS forks' lists are another pool.
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .attester_slashings()
+                .is_empty()
+        );
+    }
+
+    /// The BLS forks' attester slashings reach fork choice on gossip too, as
+    /// `on_attester_slashing` has it for one "received directly on the wire".
+    #[tokio::test]
+    async fn an_accepted_attester_slashing_reaches_fork_choice() {
+        use ethlambda_types::beacon::containers::electra;
+
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(GloasRecorder(sender)));
+        let indexed = |indices: Vec<u64>| electra::IndexedAttestation {
+            attesting_indices: indices.try_into().expect("far below the limit"),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        let slashing = || {
+            Validated::Operation(Box::new(BeaconOperation::AttesterSlashing(
+                electra::AttesterSlashing {
+                    attestation_1: indexed(vec![1, 2, 7]),
+                    attestation_2: indexed(vec![2, 7, 8]),
+                },
+            )))
+        };
+
+        slashing().forward(
+            &server,
+            Instant::now(),
+            Outcome::Ignore(IgnoreReason::AlreadySeen),
+            None,
+        );
+        assert!(received.try_recv().is_err());
+        slashing().forward(&server, Instant::now(), Outcome::Accept, None);
+        assert_eq!(received.try_recv(), Ok(Sent::AttesterSlashing(vec![2, 7])));
+        assert_eq!(server.store.operation_pool().attester_slashings().len(), 1);
     }
 }

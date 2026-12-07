@@ -1309,6 +1309,121 @@ mod tests {
         );
     }
 
+    /// Block production packs a pooled slashing while it still slashes
+    /// someone, and no longer: what [`pack_pq_slashings`] keeps is what the
+    /// state transition accepts, before the slashing is in a block and after.
+    #[test]
+    fn a_pooled_pq_slashing_is_packed_until_its_validators_are_slashed() {
+        use crate::beacon::helpers::accessors::ActiveBalanceCache;
+        use crate::beacon::pq_block_production::pack_pq_slashings;
+        use crate::beacon::stf;
+
+        let config = config();
+        let mut state = pq_state(&config);
+        let (proposer, attester) = (3, 5);
+        let epoch = compute_epoch_at_slot(state.slot());
+
+        let header_slot = state.slot() - 1;
+        let header_leaf =
+            compute_xmss_leaf_index(header_slot, LEAF_OFFSET_BEACON_PROPOSER).unwrap();
+        let proposer_key = key(proposer, header_leaf, header_leaf);
+        set_key(&mut state, proposer, &proposer_key);
+        let vote_leaf = compute_xmss_attestation_leaf_index(epoch).unwrap();
+        let attester_key = key(attester, vote_leaf, vote_leaf);
+        set_key(&mut state, attester, &attester_key);
+
+        let header_domain = get_domain(
+            &state,
+            DOMAIN_BEACON_PROPOSER,
+            Some(compute_epoch_at_slot(header_slot)),
+        );
+        let signed_header = |state_root: Root| {
+            let message = BeaconBlockHeader {
+                slot: header_slot,
+                proposer_index: proposer,
+                parent_root: Root::ZERO,
+                state_root,
+                body_root: Root::ZERO,
+            };
+            let root = compute_signing_root(message.hash_tree_root(), header_domain);
+            pq::SignedBeaconBlockHeader {
+                signature: sign(&proposer_key, root, header_leaf),
+                message,
+            }
+        };
+        let proposer_slashing = pq::ProposerSlashing {
+            signed_header_1: signed_header(Root::repeat_byte(1)),
+            signed_header_2: signed_header(Root::repeat_byte(2)),
+        };
+        let vote_domain = get_domain(&state, DOMAIN_BEACON_ATTESTER, Some(epoch));
+        let indexed = |root_byte: u8, indices: Vec<ValidatorIndex>, proven: bool| {
+            let mut data = data(&state);
+            data.beacon_block_root = Root::repeat_byte(root_byte);
+            let root = compute_signing_root(data.hash_tree_root(), vote_domain);
+            let proof = if proven {
+                sign(&attester_key, root, vote_leaf).0.to_vec()
+            } else {
+                Vec::new()
+            };
+            pq::IndexedAttestation {
+                attesting_indices: indices.into(),
+                data,
+                proof: proof.try_into().unwrap(),
+            }
+        };
+        let attester_slashing = pq::AttesterSlashing {
+            attestation_1: indexed(1, vec![attester], true),
+            attestation_2: indexed(2, vec![attester], true),
+        };
+        // Convicts the proposer alone, whom the proposer slashing of the
+        // same block slashes first: never packed beside it.
+        let of_the_proposer = pq::AttesterSlashing {
+            attestation_1: indexed(1, vec![proposer], false),
+            attestation_2: indexed(2, vec![proposer], false),
+        };
+
+        let pooled_proposer = vec![proposer_slashing.clone()];
+        let pooled_attester = vec![of_the_proposer.clone(), attester_slashing.clone()];
+        let (packed_proposer, packed_attester) =
+            pack_pq_slashings(&state, pooled_proposer.clone(), pooled_attester.clone());
+        assert_eq!(packed_proposer, pooled_proposer);
+        assert_eq!(packed_attester, vec![attester_slashing.clone()]);
+        // Alone, it is one to pack.
+        let (_, alone) = pack_pq_slashings(&state, Vec::new(), vec![of_the_proposer]);
+        assert_eq!(alone.len(), 1);
+
+        // What was packed is what `process_operations` accepts, in its order.
+        let balances = ActiveBalanceCache::default();
+        let mut post = state.clone();
+        for slashing in &packed_proposer {
+            stf::pq::process_proposer_slashing(&mut post, slashing, &config, &balances)
+                .expect("a packed proposer slashing is valid");
+        }
+        for slashing in &packed_attester {
+            stf::pq::process_attester_slashing(&mut post, slashing, &config, &balances)
+                .expect("a packed attester slashing is valid");
+        }
+        post.apply_pending_mutations();
+        assert!(post.validator(proposer).unwrap().slashed);
+        assert!(post.validator(attester).unwrap().slashed);
+
+        // Once a block carried them, a second one must not: it would be
+        // invalid, as the state transition shows.
+        assert!(
+            stf::pq::process_attester_slashing(
+                &mut post.clone(),
+                &attester_slashing,
+                &config,
+                &balances
+            )
+            .is_err()
+        );
+        let (packed_proposer, packed_attester) =
+            pack_pq_slashings(&post, pooled_proposer, pooled_attester);
+        assert!(packed_proposer.is_empty());
+        assert!(packed_attester.is_empty());
+    }
+
     #[test]
     fn a_pq_attester_slashing_proves_both_votes() {
         let config = config();

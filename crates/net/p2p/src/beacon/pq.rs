@@ -208,8 +208,10 @@ impl PqValidated {
     /// Hand the parts fork choice reads to the chain actor, given the gossip
     /// `outcome`: an aggregate's vote and a payload attestation only when
     /// accepted, an envelope also when queued (the actor holds one whose block
-    /// it has not imported). Subnet attestations, slashings, bids and
-    /// preferences stop at relay, as gloas's do.
+    /// it has not imported), an accepted attester slashing's validators.
+    /// Accepted slashings also go into the operation pool PQ block production
+    /// packs from. Subnet attestations, bids and preferences stop at relay,
+    /// as gloas's do.
     pub(crate) fn forward(
         self,
         server: &P2PServer,
@@ -259,10 +261,16 @@ impl PqValidated {
             let now = crate::gossipsub::beacon_wall_slot(wire);
             server.store.pq_signature_pool().insert(now, attestation);
         }
+        if outcome == Outcome::Accept {
+            self.pool_slashing(&server.store);
+        }
         let Some(blockchain) = &server.blockchain else {
             return;
         };
         match self {
+            Self::AttesterSlashing(slashing) if outcome == Outcome::Accept => {
+                report_equivocators(blockchain, gossip::pq::slashed_indices(&slashing));
+            }
             Self::Aggregate {
                 signed,
                 attesting_indices,
@@ -304,6 +312,27 @@ impl PqValidated {
         }
     }
 
+    /// Hold an accepted slashing for block production. Nothing for any other
+    /// message.
+    fn pool_slashing(&self, store: &Store) {
+        let (kind, inserted) = match self {
+            Self::ProposerSlashing(slashing) => (
+                beacon_topics::PROPOSER_SLASHING,
+                store
+                    .operation_pool()
+                    .insert_pq_proposer_slashing((**slashing).clone()),
+            ),
+            Self::AttesterSlashing(slashing) => (
+                beacon_topics::ATTESTER_SLASHING,
+                store
+                    .operation_pool()
+                    .insert_pq_attester_slashing((**slashing).clone()),
+            ),
+            _ => return,
+        };
+        debug!(kind, inserted, "Pooled a PQ gossip slashing");
+    }
+
     /// The permit pool its stateful checks draw from, as the matching gloas
     /// object's does.
     pub(crate) fn pool(&self) -> &'static str {
@@ -317,6 +346,21 @@ impl PqValidated {
             Self::ExecutionPayloadBid { .. } | Self::ProposerPreferences(_) => "builder",
         }
     }
+}
+
+/// Tell the chain actor which validators an accepted attester slashing
+/// convicts, so fork choice stops counting their votes
+/// (`on_attester_slashing`).
+pub(crate) fn report_equivocators(
+    blockchain: &ethlambda_network_api::P2PToBlockChainRef,
+    slashed: Vec<ValidatorIndex>,
+) {
+    if slashed.is_empty() {
+        return;
+    }
+    let _ = blockchain
+        .new_attester_slashing(slashed)
+        .inspect_err(|err| warn!(%err, "Failed to hand over an attester slashing's validators"));
 }
 
 /// Hold an accepted aggregate for block production, which merges the proofs
@@ -595,15 +639,20 @@ pub(crate) fn publish_pq_gossip(
     use libp2p::gossipsub::IdentTopic;
     use libssz::SszEncode as _;
 
+    let Some(beacon) = server.wire.beacon() else {
+        warn!("A PQ message reached a lean node; dropping it");
+        return;
+    };
     let slot = match &object {
         PqGossipObject::Attestation { attestation, .. } => attestation.data.slot,
         PqGossipObject::Aggregate { aggregate, .. } => aggregate.message.aggregate.data.slot,
         PqGossipObject::PayloadAttestation(message) => message.data.slot,
         PqGossipObject::ProposerPreferences(preferences) => preferences.message.proposal_slot,
-    };
-    let Some(beacon) = server.wire.beacon() else {
-        warn!(slot, "A PQ message reached a lean node; dropping it");
-        return;
+        // A slashing names old slots, and is news now: it goes out under
+        // the digest of the wall clock's slot.
+        PqGossipObject::ProposerSlashing(_) | PqGossipObject::AttesterSlashing(_) => {
+            crate::gossipsub::beacon_wall_slot(beacon)
+        }
     };
     let Some(digest) = beacon.publish_digest(slot) else {
         warn!(
@@ -670,6 +719,27 @@ pub(crate) fn publish_pq_gossip(
             preferences.to_ssz(),
             None,
         ),
+        // Seen, so a peer relaying either back is not validated again.
+        PqGossipObject::ProposerSlashing(slashing) => {
+            server
+                .seen_operations
+                .record_proposer_slashing(slashing.signed_header_1.message.proposer_index);
+            (
+                beacon_topics::topic_name(digest, beacon_topics::PROPOSER_SLASHING),
+                slashing.to_ssz(),
+                None,
+            )
+        }
+        PqGossipObject::AttesterSlashing(slashing) => {
+            server
+                .seen_operations
+                .record_attester_slashing(&gossip::pq::slashed_indices(slashing));
+            (
+                beacon_topics::topic_name(digest, beacon_topics::ATTESTER_SLASHING),
+                slashing.to_ssz(),
+                None,
+            )
+        }
     };
     let compressed = crate::gossipsub::compress_message(&bytes);
     let pq_hook = if let Some(agg) = is_aggregate
@@ -731,6 +801,11 @@ pub(crate) fn publish_pq_gossip(
         }
         // Read by bid validation and block production, never by fork choice.
         PqGossipObject::ProposerPreferences(_) => {}
+        // Fork choice has no rule for a proposer slashing.
+        PqGossipObject::ProposerSlashing(_) => {}
+        PqGossipObject::AttesterSlashing(slashing) => {
+            report_equivocators(&blockchain, gossip::pq::slashed_indices(&slashing));
+        }
     }
 }
 

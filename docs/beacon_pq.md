@@ -73,12 +73,12 @@ changes.
 | Engine | `beacon_engine::gloas_new_payload_request` | each fork's typed requests list to `engine_newPayloadV5`, `engine_forkchoiceUpdatedV4` for a PQ head |
 | Genesis | `genesis_anchor_block` | the body carries the state's bid from gloas on, as the specification's genesis helper and ethpandaops' generator build it |
 | EIP-8483 gossip | `gossip`, `ethlambda_p2p::beacon::decode` | attestations, aggregates and attester slashings decode and validate as gloas's; blocks, envelopes and columns are ignored |
-| Block production | `pq_block_production`, `rpc::beacon::pq_proposal` | self-build; attestations packed from validated aggregates, their proofs merged under a deadline; blobs, their columns gossiped with the envelope. Every block it built on the devnet was canonical on Lighthouse |
+| Block production | `pq_block_production`, `rpc::beacon::pq_proposal` | self-build; attestations packed from validated aggregates, their proofs merged under a deadline; pooled slashings packed (unit-tested, not yet seen in a devnet block); blobs, their columns gossiped with the envelope. Every block it built on the devnet was canonical on Lighthouse |
 | VRF tree | `ethlambda_crypto::vrf` | the specification's Keccak-256 tree over all `2^31` leaves, each `keccak256(vrf_seed \|\| le64(slot))`; known answers from ethereum-package's published state. Restorable from a compact state (root and leaf 0's branch), which the package publishes for its genesis validators and `ethlambda pq-keys` writes |
 | Validator client | `ethlambda_validator::pq` and the duty services | ERC-8517 account seeds (`m/5326/3600/<chain_id>/<role>/<account>`) loaded from ERC-8519 v5 `"leanxmss"` keystores, `--pq-mnemonic`, or `--pq-seeds-file`; attestations, aggregates, PTC votes, proposals and envelopes, each at its leaf; aggregators staggered by seat; run on devnets next to other clients' (see [Running a devnet](#running-a-devnet)) |
 | Measurement telemetry | `ethlambda_telemetry::pq_events` | opt-in `--telemetry-events` (`eth.telemetry/0.6` / registry `0.12.0` OTLP Logs over `grpc` and `http/protobuf` plus `pq_measurement_*` Prometheus exporter-health counters): `pq` on `beacon` and `validator`, `cl` (blocks and payload envelopes) on `beacon` |
 | Aggregation | `rpc::beacon::pq_aggregation`, `pools::{PqSignaturePool, PqAggregatePool}` | the node collects its aggregators' committees' signatures and proves ahead with leanVM, seat by seat |
-| Beacon API | `rpc::beacon::{pool, pq_proposal, ptc, proposal}` | PQ attestations, aggregates (in and out), payload attestations, blocks, envelopes and `POST /eth/v1/validator/pq_blocks/{slot}`; the other endpoints refuse PQ's signed containers |
+| Beacon API | `rpc::beacon::{pool, pq_proposal, ptc, proposal}` | PQ attestations, aggregates (in and out), payload attestations, proposer and attester slashings (`rpc::beacon::operations`), blocks, envelopes and `POST /eth/v1/validator/pq_blocks/{slot}`; the other endpoints refuse PQ's signed containers |
 
 ## Gossip
 
@@ -115,8 +115,13 @@ choice and to the pool PQ block production packs from
 this node's aggregators registered (`Store::pq_signature_pool`), a payload
 attestation or an envelope to the chain actor, and a bid or preferences to
 the PQ builder market, which PQ block production does not read yet (it
-self-builds). Slashings are relayed only, and no accepted PQ message raises an
-event. A message that does not decode as PQ's container is ignored, not
+self-builds). A slashing goes into the operation pool, held apart from the
+other forks' (`OperationPool::pq_proposer_slashings`, `pq_attester_slashings`,
+the second capped at `MAX_PQ_ATTESTER_SLASHINGS`), which PQ block production
+packs from; an attester slashing's validators are also reported to the chain
+actor (`new_attester_slashing`), which marks them equivocating in fork choice,
+as `on_attester_slashing` does for one a block carries. No accepted PQ message
+raises an event. A message that does not decode as PQ's container is ignored, not
 rejected, as on every topic of a fork the node does not follow.
 
 Blocks, data column sidecars and the topic set the node holds keep the shared
@@ -491,6 +496,14 @@ asks for again.
   pq-devnet-1's first hours (about four seconds on the local devnet's VM,
   for Lighthouse too), which is what packing ahead takes off every block's
   path.
+  The block also packs the pool's PQ slashings (`pack_pq_slashings`): every
+  proposer slashing whose proposer is still slashable, up to the block's
+  limit, and the attester slashing that convicts the most slashable
+  validators (a PQ block holds one). Each was validated when it was pooled,
+  and the block is run through `process_block` before it is returned; a
+  build that fails is retried without the slashings before it is retried
+  without the attestations, so a slashing the head state no longer accepts
+  costs the block nothing else.
   A payload with blobs keeps them on the node that built it, and the
   envelope's publication builds the data columns from them and gossips them
   with it (PQ keeps gloas's sidecar).
@@ -804,9 +817,7 @@ generated.
 
 - Generate and run the fixtures above, and add the PQ containers to the
   `ssz_static` runner.
-- The operation pool and the event stream for PQ gossip: slashings are
-  relayed but never packed into a block, and accepted PQ messages raise no
-  events. Attestations are pooled (see [Validator duties](#validator-duties)).
+- The event stream for PQ gossip: accepted PQ messages raise no events.
 - Following EIP-8483 (`ForkName::is_followed` is false for it): its block's
   cheap gossip rules, its `execution_payload` topic's decode and rules (its
   envelope is its own container), its fetched envelopes' checks, and its

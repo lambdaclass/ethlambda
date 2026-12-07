@@ -4,8 +4,8 @@
 //!
 //! | Route | GET | POST |
 //! |---|---|---|
-//! | `/eth/v1/beacon/pool/proposer_slashings` | pool list | one `ProposerSlashing` |
-//! | `/eth/v2/beacon/pool/attester_slashings` | pool list, with `version` and `Eth-Consensus-Version` | one electra `AttesterSlashing` |
+//! | `/eth/v1/beacon/pool/proposer_slashings` | pool list | one `ProposerSlashing` (PQ's, at a PQ epoch) |
+//! | `/eth/v2/beacon/pool/attester_slashings` | pool list, with `version` and `Eth-Consensus-Version` | one electra `AttesterSlashing` (PQ's, at a PQ epoch) |
 //! | `/eth/v1/beacon/pool/voluntary_exits` | pool list | one `SignedVoluntaryExit` |
 //! | `/eth/v1/beacon/pool/bls_to_execution_changes` | pool list | array of `SignedBLSToExecutionChange` |
 //!
@@ -19,6 +19,12 @@
 //! its own messages. An accepted operation is pooled, for block production,
 //! and published. Validating first is not optional: a peer that relays invalid
 //! operations has its gossipsub score cut.
+//!
+//! While the wall clock is in a PQ epoch the two slashing routes speak the PQ
+//! fork's containers instead (leanXMSS header signatures; a proof of each
+//! vote's signatures), on both verbs: the pool keeps the two families apart,
+//! and a PQ block packs only its own. A posted PQ slashing goes through PQ's
+//! gossip rules (`gossip::pq`), which verify its signatures or proofs.
 
 use axum::{
     Extension, Router,
@@ -28,14 +34,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use ethlambda_network_api::RpcToP2PRef;
+use ethlambda_network_api::{PqGossipObject, RpcToP2PRef};
 use ethlambda_state_transition::beacon::gossip::{
-    Outcome,
+    self, Outcome,
     operations::{SeenOperations, validate},
 };
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::{
-    containers::{capella::SignedBLSToExecutionChange, electra, shared},
+    containers::{capella::SignedBLSToExecutionChange, electra, pq, shared},
+    fork::ForkName,
     operation::BeaconOperation,
     signing::compute_epoch_at_slot,
 };
@@ -68,7 +75,19 @@ pub(crate) fn routes() -> Router<Store> {
         )
 }
 
+/// The fork of the wall clock's current epoch, the Beacon API's "active
+/// consensus version".
+fn active_fork(store: &Store) -> ForkName {
+    store
+        .config()
+        .fork_at_epoch(compute_epoch_at_slot(crate::beacon::node::wall_slot(store)))
+}
+
 async fn get_proposer_slashings(State(store): State<Store>) -> Response {
+    if active_fork(&store) == ForkName::Pq {
+        let data = store.operation_pool().pq_proposer_slashings();
+        return crate::json_response(serde_json::json!({ "data": data }));
+    }
     let data = store.operation_pool().proposer_slashings();
     crate::json_response(serde_json::json!({ "data": data }))
 }
@@ -81,14 +100,15 @@ async fn get_proposer_slashings(State(store): State<Store>) -> Response {
 ///
 /// The pool holds electra-shaped slashings. Their JSON is the same for every
 /// fork (the containers differ only in the SSZ list bound of the attesting
-/// indices), so no conversion is needed for the version to be honest.
+/// indices), so no conversion is needed for the version to be honest. The PQ
+/// fork's are another container, held apart, and listed at a PQ epoch.
 async fn get_attester_slashings(State(store): State<Store>) -> Response {
-    let fork = store
-        .config()
-        .fork_at_epoch(compute_epoch_at_slot(crate::beacon::node::wall_slot(
-            &store,
-        )));
-    let data = store.operation_pool().attester_slashings();
+    let fork = active_fork(&store);
+    let data = if fork == ForkName::Pq {
+        serde_json::json!(store.operation_pool().pq_attester_slashings())
+    } else {
+        serde_json::json!(store.operation_pool().attester_slashings())
+    };
     let response = crate::json_response(serde_json::json!({
         "version": fork.as_str(),
         "data": data,
@@ -111,6 +131,10 @@ async fn post_proposer_slashing(
     Extension(p2p): Extension<RpcToP2PRef>,
     body: Bytes,
 ) -> Response {
+    if active_fork(&store) == ForkName::Pq {
+        let wrap = |slashing| PqSlashing::Proposer(Box::new(slashing));
+        return submit_pq::<pq::ProposerSlashing>(&store, &p2p, &body, wrap).await;
+    }
     submit::<shared::ProposerSlashing>(&store, &p2p, &body, "proposer slashing", |op| {
         BeaconOperation::ProposerSlashing(op)
     })
@@ -122,6 +146,10 @@ async fn post_attester_slashing(
     Extension(p2p): Extension<RpcToP2PRef>,
     body: Bytes,
 ) -> Response {
+    if active_fork(&store) == ForkName::Pq {
+        let wrap = |slashing| PqSlashing::Attester(Box::new(slashing));
+        return submit_pq::<pq::AttesterSlashing>(&store, &p2p, &body, wrap).await;
+    }
     submit::<electra::AttesterSlashing>(&store, &p2p, &body, "attester slashing", |op| {
         BeaconOperation::AttesterSlashing(op)
     })
@@ -240,6 +268,112 @@ async fn accept(
     // messages, so without this a block this node proposes would miss it.
     store.operation_pool().insert(operation.clone());
     p2p.publish_beacon_operation(operation)
+        .map_err(|_| Rejection::Internal("the network actor is not running"))?;
+    debug!(kind, "Accepted operation for gossip");
+    Ok(())
+}
+
+/// A PQ slashing a caller submitted.
+#[derive(Clone)]
+enum PqSlashing {
+    Proposer(Box<pq::ProposerSlashing>),
+    Attester(Box<pq::AttesterSlashing>),
+}
+
+impl PqSlashing {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Proposer(_) => "PQ proposer slashing",
+            Self::Attester(_) => "PQ attester slashing",
+        }
+    }
+
+    /// PQ's gossip rules for it, against a fresh seen set (see the module
+    /// documentation). Verifies leanXMSS signatures or leanVM proofs.
+    fn validate(&self, store: &Store) -> Outcome {
+        let seen = SeenOperations::default();
+        match self {
+            Self::Proposer(slashing) => {
+                match gossip::pq::proposer_slashing_cheap_checks(&seen, slashing) {
+                    Ok(()) => gossip::pq::proposer_slashing_stateful_checks(store, slashing),
+                    Err(outcome) => outcome,
+                }
+            }
+            Self::Attester(slashing) => {
+                match gossip::pq::attester_slashing_cheap_checks(&seen, slashing) {
+                    Ok(()) => gossip::pq::attester_slashing_stateful_checks(store, slashing),
+                    Err(outcome) => outcome,
+                }
+            }
+        }
+    }
+}
+
+/// [`submit`] for one PQ slashing of type `T`.
+async fn submit_pq<T: DeserializeOwned>(
+    store: &Store,
+    p2p: &RpcToP2PRef,
+    body: &[u8],
+    wrap: fn(T) -> PqSlashing,
+) -> Response {
+    let Ok(slashing) = serde_json::from_slice::<T>(body) else {
+        return ApiError::BadRequest("invalid request body").into_response();
+    };
+    let slashing = wrap(slashing);
+    let kind = slashing.kind();
+    match accept_pq(store, p2p, slashing).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(Rejection::Refused(message)) => {
+            warn!(kind, reason = %message, "Refused a submitted operation");
+            bad_request(message)
+        }
+        Err(Rejection::Internal(message)) => ApiError::Internal(message).into_response(),
+    }
+}
+
+/// Validates `slashing` under PQ's gossip rules, then pools and publishes
+/// it. The p2p actor also tells fork choice of an attester slashing's
+/// validators, as it does for one a peer sent.
+async fn accept_pq(
+    store: &Store,
+    p2p: &RpcToP2PRef,
+    slashing: PqSlashing,
+) -> Result<(), Rejection> {
+    let kind = slashing.kind();
+    // The checks verify signatures or proofs, so they run off the async
+    // threads.
+    let outcome = {
+        let store = store.clone();
+        let slashing = slashing.clone();
+        tokio::task::spawn_blocking(move || slashing.validate(&store))
+            .await
+            .map_err(|err| {
+                error!(%err, kind, "Operation validation task failed");
+                Rejection::Internal("validation did not complete")
+            })?
+    };
+    if outcome != Outcome::Accept {
+        let (verdict, reason) = outcome.labels();
+        return Err(Rejection::Refused(format!(
+            "{kind} refused: {verdict}: {reason}"
+        )));
+    }
+    // Pooled as well as published, for the same reason as `accept`.
+    let object = match slashing {
+        PqSlashing::Proposer(slashing) => {
+            store
+                .operation_pool()
+                .insert_pq_proposer_slashing((*slashing).clone());
+            PqGossipObject::ProposerSlashing(slashing)
+        }
+        PqSlashing::Attester(slashing) => {
+            store
+                .operation_pool()
+                .insert_pq_attester_slashing((*slashing).clone());
+            PqGossipObject::AttesterSlashing(slashing)
+        }
+    };
+    p2p.publish_pq_gossip(object)
         .map_err(|_| Rejection::Internal("the network actor is not running"))?;
     debug!(kind, "Accepted operation for gossip");
     Ok(())
@@ -584,5 +718,159 @@ mod tests {
             *fixture.network.operations.lock().unwrap(),
             vec![BeaconOperation::BlsToExecutionChange(good)]
         );
+    }
+
+    const PROPOSER_SLASHINGS: &str = "/eth/v1/beacon/pool/proposer_slashings";
+    const ATTESTER_SLASHINGS: &str = "/eth/v2/beacon/pool/attester_slashings";
+
+    /// A network that has been at PQ since genesis, so the wall clock's
+    /// epoch is a PQ one.
+    fn pq_fixture() -> Fixture {
+        use ethlambda_state_transition::beacon::helpers::test_state::with_validators_at;
+        let config = ethlambda_types::beacon::config::Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Pq, 0);
+        let state = with_validators_at(ForkName::Pq, 64);
+        let (store, _root) = crate::test_utils::beacon_store_with_config(state.clone(), config);
+        Fixture {
+            store,
+            state,
+            network: Arc::new(RecordingNetwork::default()),
+        }
+    }
+
+    /// Two headers of `proposer_index` at one slot, differing in `body_root`
+    /// unless `same`. The signatures are empty.
+    fn pq_proposer_slashing(proposer_index: u64, same: bool) -> pq::ProposerSlashing {
+        let mut slashing = pq::ProposerSlashing::default();
+        slashing.signed_header_1.message.proposer_index = proposer_index;
+        slashing.signed_header_2.message.proposer_index = proposer_index;
+        if !same {
+            slashing.signed_header_2.message.body_root.0[0] = 1;
+        }
+        slashing
+    }
+
+    /// Two votes of `indices` for targets at `target_epochs`, with empty
+    /// proofs: a double vote when the two epochs are equal and the data
+    /// differs, which a differing `index` makes it do.
+    fn pq_attester_slashing(indices: &[u64], target_epochs: [u64; 2]) -> pq::AttesterSlashing {
+        let attestation = |target_epoch: u64, index: u64| {
+            let mut attestation = pq::IndexedAttestation {
+                attesting_indices: indices.to_vec().into(),
+                data: Default::default(),
+                proof: Default::default(),
+            };
+            attestation.data.target.epoch = target_epoch;
+            attestation.data.index = index;
+            attestation
+        };
+        pq::AttesterSlashing {
+            attestation_1: attestation(target_epochs[0], 0),
+            attestation_2: attestation(target_epochs[1], 1),
+        }
+    }
+
+    /// At a PQ epoch the two slashing routes list the PQ pool, which a PQ
+    /// block packs from, and none of the other forks' slashings.
+    #[tokio::test]
+    async fn at_a_pq_epoch_the_slashing_routes_list_the_pq_pool() {
+        let fixture = pq_fixture();
+        let proposer = pq_proposer_slashing(3, false);
+        let attester = pq_attester_slashing(&[4, 5], [2, 2]);
+        {
+            let mut pool = fixture.store.operation_pool();
+            assert!(pool.insert_pq_proposer_slashing(proposer.clone()));
+            assert!(pool.insert_pq_attester_slashing(attester.clone()));
+            assert!(pool.insert_proposer_slashing(Default::default()));
+        }
+
+        let (status, _, json) = get(&fixture, PROPOSER_SLASHINGS).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"], serde_json::to_value([&proposer]).unwrap());
+
+        let (status, headers, json) = get(&fixture, ATTESTER_SLASHINGS).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["eth-consensus-version"], "pq");
+        assert_eq!(json["version"], "pq");
+        assert_eq!(json["data"], serde_json::to_value([&attester]).unwrap());
+    }
+
+    /// A PQ slashing posted at a PQ epoch is read as the PQ container and
+    /// judged by PQ's gossip rules: one that is no slashing is refused by
+    /// name, and neither pooled nor published.
+    #[tokio::test]
+    async fn a_posted_pq_slashing_is_judged_by_the_pq_rules() {
+        let fixture = pq_fixture();
+
+        let same_headers = serde_json::to_vec(&pq_proposer_slashing(3, true)).unwrap();
+        let (status, json) = post(&fixture, PROPOSER_SLASHINGS, same_headers).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let message = json["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("PQ proposer slashing refused: reject"),
+            "{message}"
+        );
+
+        // Targets two epochs apart with equal sources: neither a double vote
+        // nor a surround vote.
+        let unrelated = serde_json::to_vec(&pq_attester_slashing(&[4, 5], [2, 4])).unwrap();
+        let (status, json) = post(&fixture, ATTESTER_SLASHINGS, unrelated).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let message = json["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("PQ attester slashing refused: reject"),
+            "{message}"
+        );
+
+        let pool = fixture.store.operation_pool();
+        assert!(pool.pq_proposer_slashings().is_empty());
+        assert!(pool.pq_attester_slashings().is_empty());
+    }
+
+    /// A double vote by slashable validators, with empty proofs: everything
+    /// but the proofs holds, and the route refuses it, so a slashing is
+    /// never pooled or published on its data alone.
+    #[tokio::test]
+    async fn a_posted_pq_slashing_with_no_valid_proof_is_refused() {
+        use ethlambda_state_transition::beacon::helpers::predicates::is_slashable_validator;
+        let fixture = pq_fixture();
+        let slashing = pq_attester_slashing(&[4, 5], [2, 2]);
+        let seen = SeenOperations::default();
+        assert!(gossip::pq::attester_slashing_cheap_checks(&seen, &slashing).is_ok());
+        let epoch = compute_epoch_at_slot(fixture.state.slot());
+        for index in [4, 5] {
+            let validator = fixture.state.validator(index).unwrap();
+            assert!(is_slashable_validator(validator, epoch));
+        }
+
+        let body = serde_json::to_vec(&slashing).unwrap();
+        let (status, json) = post(&fixture, ATTESTER_SLASHINGS, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(
+            json["message"],
+            "PQ attester slashing refused: reject: invalid_operation"
+        );
+        let pool = fixture.store.operation_pool();
+        assert!(pool.pq_attester_slashings().is_empty());
+    }
+
+    /// The other forks' slashing has a BLS signature where PQ's has a proof,
+    /// so at a PQ epoch it does not parse.
+    #[tokio::test]
+    async fn at_a_pq_epoch_an_electra_slashing_is_not_a_request_body() {
+        let fixture = pq_fixture();
+        let mut electra = serde_json::to_value(pq_attester_slashing(&[4, 5], [2, 2])).unwrap();
+        for attestation in ["attestation_1", "attestation_2"] {
+            let attestation = electra[attestation].as_object_mut().unwrap();
+            attestation.remove("proof").expect("PQ's proof");
+            let signature = format!("0x{}", "00".repeat(96));
+            attestation.insert("signature".into(), signature.into());
+        }
+        let body = serde_json::to_vec(&electra).unwrap();
+        let (status, json) = post(&fixture, ATTESTER_SLASHINGS, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["message"], "invalid request body");
     }
 }
