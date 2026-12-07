@@ -591,6 +591,19 @@ that did count one of them (a sync committee message, say) would report this
 client's own message back as a doppelganger and stop it; against such a node,
 leave the flag off.
 
+On the PQ fork a key under the check signs nothing at all: payload timeliness
+votes and proposer preferences are withheld too. A leanXMSS signature spends a
+leaf, and a leaf is a function of the slot or the target epoch, so two clients
+running one key sign at the same leaves. Whenever they disagree (two beacon
+nodes that saw a payload differently, two fee recipients), the key has signed
+two messages at one leaf, which exposes that leaf's one-time key: a loss that
+needs no slashing to count. The refusal is in the signer itself
+(`pq::withhold_until_cleared`), so it covers any leanXMSS signature, and the
+two services skip a withheld key before recording anything, so the vote or
+preference is made once the key is cleared if it is still due. A proposer
+preference first signed after the check may reach the builders late for the
+key's first proposals.
+
 A key with no validator index yet is not asked about and stays withheld; with
 no index it has no duties either. A key deleted through the keymanager API is
 no longer checked, so a copy the operator now runs elsewhere on purpose does

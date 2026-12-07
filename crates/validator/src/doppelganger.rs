@@ -52,6 +52,13 @@
 //! does not count any of them as liveness (it counts attestations, aggregates
 //! and block proposers).
 //!
+//! On the PQ fork that list is empty: a key under the check signs nothing.
+//! A leanXMSS signature spends a leaf, two clients running one key sign at
+//! the same leaves, and two different messages at one leaf expose its
+//! one-time key, slashable or not. So `crate::pq` refuses every signature of
+//! a key not cleared (`pq::withhold_until_cleared`), and the payload vote and
+//! proposer preference services skip such a key before recording anything.
+//!
 //! The duty loop drops a withheld key's attester and proposer duties before
 //! anything is recorded or asked of the beacon node, and
 //! [`crate::signing::SigningContext`] refuses those four signatures for it on

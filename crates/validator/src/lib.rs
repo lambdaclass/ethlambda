@@ -635,6 +635,9 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     let mut context = SigningContext::new(spec, genesis.genesis_validators_root);
     if let Some(doppelganger) = &doppelganger {
         context = context.with_doppelganger(doppelganger.clone());
+        // On the PQ fork every signature spends a leaf, so a key under the
+        // check signs none of them (see `pq::withhold_until_cleared`).
+        pq::withhold_until_cleared(doppelganger.clone());
     }
     let context = Arc::new(context);
 

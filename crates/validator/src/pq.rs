@@ -820,6 +820,8 @@ pub enum PqSignError {
     Record(std::io::Error),
     #[error("the signing task failed: {0}")]
     Task(String),
+    #[error("doppelganger protection has not cleared this validator yet")]
+    Withheld,
 }
 
 /// Where [`prepare_vrf_tree`] got a key's VRF tree.
@@ -1087,15 +1089,55 @@ pub fn sign_batch(requests: &[SignRequest]) -> Vec<Result<XmssSignature, PqSignE
         .collect()
 }
 
+/// The doppelganger check every leanXMSS signature of this process waits
+/// for, once [`withhold_until_cleared`] installs one.
+static DOPPELGANGER: OnceLock<Arc<crate::doppelganger::Doppelganger>> = OnceLock::new();
+
+/// Puts every leanXMSS signature of this process behind `doppelganger`: a key
+/// it has not cleared signs nothing, whatever the duty. Call it once, before
+/// any PQ signature, when doppelganger protection is on.
+///
+/// Every signature, where the BLS forks withhold only the slashable ones and
+/// what a node counts as liveness. A BLS key that signs a second, different
+/// payload vote or proposer preference has done nothing a chain punishes. A
+/// leanXMSS key that signs two different messages at one leaf has opened two
+/// codewords of that leaf's one-time key, from which anyone holding both
+/// signatures can work towards a third: the leaf is spent on a key exposure,
+/// not on a slashing. Two clients running one key sign at the same leaves by
+/// construction (a leaf is a function of the slot or the target epoch), and
+/// disagree whenever their beacon nodes or their settings do, so nothing a
+/// second client might also be signing is safe to sign during the check.
+pub fn withhold_until_cleared(doppelganger: Arc<crate::doppelganger::Doppelganger>) {
+    let _ = DOPPELGANGER.set(doppelganger);
+}
+
+/// Whether doppelganger protection still withholds `pubkey`'s signatures.
+fn withheld(pubkey: &BlsPubkey) -> bool {
+    DOPPELGANGER
+        .get()
+        .is_some_and(|doppelganger| !doppelganger.allows_signing(pubkey))
+}
+
 /// Each request's key and leaf, with the leaf claimed for its root in the
 /// durable record: what happens before any signature of a batch exists, one
-/// write and one flush for all of it. A request whose key is unknown, whose
-/// leaf is out of range or already spent on another root is an error at its
-/// position, and claims nothing.
+/// write and one flush for all of it. A request whose key is unknown or
+/// withheld by doppelganger protection, whose leaf is out of range or already
+/// spent on another root is an error at its position, and claims nothing.
 fn claim_batch(requests: &[SignRequest]) -> Vec<Result<(Arc<PqKey>, u32), PqSignError>> {
+    claim_batch_unless(requests, withheld)
+}
+
+/// [`claim_batch`], with `withheld` saying which keys sign nothing.
+fn claim_batch_unless(
+    requests: &[SignRequest],
+    withheld: impl Fn(&BlsPubkey) -> bool,
+) -> Vec<Result<(Arc<PqKey>, u32), PqSignError>> {
     let mut checked: Vec<Result<(Arc<PqKey>, u32), PqSignError>> = requests
         .iter()
         .map(|request| {
+            if withheld(&request.pubkey) {
+                return Err(PqSignError::Withheld);
+            }
             let key = key(&request.pubkey).ok_or(PqSignError::UnknownValidator)?;
             let leaf_index = u32::try_from(request.leaf)
                 .map_err(|_| PqSignError::LeafOutOfRange(request.leaf))?;
@@ -1291,6 +1333,28 @@ mod tests {
         assert_eq!(batch[0].as_ref().expect("signs").0, signature.0);
         // No requests, no answers.
         assert!(sign_each(Vec::new()).recv().await.is_none());
+    }
+
+    /// A key doppelganger protection withholds signs nothing and spends no
+    /// leaf: once it is cleared, the leaf takes whatever it is then given,
+    /// where a key that did sign has spent its own.
+    #[test]
+    fn a_withheld_key_signs_nothing_and_spends_no_leaf() {
+        let withheld = BlsPubkey([61; 48]);
+        let cleared = BlsPubkey([62; 48]);
+        derive_and_register(withheld, &[61; 32], 0, None);
+        derive_and_register(cleared, &[62; 32], 0, None);
+        let leaf = slot_leaf(7, LEAF_OFFSET_PTC_ATTESTER);
+        let requests = [request(withheld, leaf, 1), request(cleared, leaf, 1)];
+
+        let claims = claim_batch_unless(&requests, |pubkey| *pubkey == withheld);
+        assert!(matches!(claims[0], Err(PqSignError::Withheld)));
+        assert!(claims[1].is_ok());
+
+        let other_root = [request(withheld, leaf, 2), request(cleared, leaf, 2)];
+        let later = claim_batch_unless(&other_root, |_| false);
+        assert!(later[0].is_ok(), "the withheld key's leaf was never spent");
+        assert!(matches!(later[1], Err(PqSignError::LeafUsed(spent)) if spent == leaf));
     }
 
     #[test]

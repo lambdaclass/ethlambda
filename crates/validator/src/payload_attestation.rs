@@ -44,7 +44,7 @@ use ethlambda_types::beacon::containers::gloas::{
 };
 use ethlambda_types::beacon::primitives::{Slot, ValidatorIndex};
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::beacon_node::BeaconNodeApi;
 use crate::beacon_node::dto::{PtcDutyDto, parse_pubkey};
@@ -236,6 +236,19 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
                     continue;
                 }
             };
+            // Withheld before it is recorded, so the vote is not counted as
+            // served: on the PQ fork a payload vote spends a leaf, and a
+            // second client running this key would spend the same one,
+            // perhaps on the other answer (see `pq::withhold_until_cleared`).
+            if !self.context.doppelganger_allows(&pubkey) {
+                debug!(
+                    %slot,
+                    validator = duty.validator_index,
+                    "Not signing a PQ payload attestation: doppelganger protection has not \
+                     cleared this validator yet"
+                );
+                continue;
+            }
             if !self.record(duty.validator_index, slot) {
                 continue;
             }
@@ -411,6 +424,55 @@ mod tests {
             ),
             blst::BLST_ERROR::BLST_SUCCESS
         );
+    }
+
+    /// On the PQ fork a payload vote spends its slot's leaf, which a second
+    /// client running the key would spend too, perhaps on the other answer.
+    /// So a key doppelganger protection has not cleared casts none, and the
+    /// duty is not counted as served; a cleared key votes.
+    #[tokio::test]
+    async fn a_pq_vote_waits_for_doppelganger_protection() {
+        use crate::doppelganger::Doppelganger;
+
+        let (store, pubkey) = store();
+        // The secret `attestation`'s tests register this key with: the key
+        // registry is the process's.
+        crate::pq::derive_and_register(pubkey, &secret(), slot(), None);
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
+        let service = |registered_in| {
+            let doppelganger = Arc::new(Doppelganger::new());
+            doppelganger.register(pubkey, registered_in);
+            let context =
+                SigningContext::new(config.clone(), Root::ZERO).with_doppelganger(doppelganger);
+            let node = MockBeaconNode::new().with_payload_attestation_data(data(slot()));
+            PayloadAttestationService::new(Arc::new(node), Arc::new(context))
+        };
+        let duties = [duty(&pubkey, 9, slot())];
+
+        // Registered this epoch: still under the check.
+        let withheld = service(GLOAS_EPOCH);
+        let published = withheld
+            .attest(slot(), &duties, &store)
+            .await
+            .expect("nothing to publish is not an error");
+        assert_eq!(published, 0);
+        assert_eq!(
+            withheld.pending(slot(), &duties).len(),
+            1,
+            "a withheld vote is not recorded as cast"
+        );
+
+        // Registered at genesis: signs at once.
+        let cleared = service(0);
+        let published = cleared
+            .attest(slot(), &duties, &store)
+            .await
+            .expect("attests");
+        assert_eq!(published, 1);
+        assert!(cleared.pending(slot(), &duties).is_empty());
     }
 
     /// A 204 is an ordinary answer: nothing is signed and nothing fails.
