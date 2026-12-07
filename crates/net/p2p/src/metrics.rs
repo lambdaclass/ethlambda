@@ -927,16 +927,19 @@ pub fn inc_gossipsub_banned_ip_disconnects() {
     LEAN_GOSSIPSUB_BANNED_IP_DISCONNECTS_TOTAL.inc();
 }
 
-/// Count a peer charged against its IP for a Reject reported after it left.
-pub fn inc_gossipsub_departed_peer_rejects() {
-    static LEAN_GOSSIPSUB_DEPARTED_PEER_REJECTS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-        register_int_counter!(
-            "lean_gossipsub_departed_peer_rejects_total",
-            "Peers counted against their IP for a Reject reported after they disconnected"
-        )
-        .unwrap()
-    });
-    LEAN_GOSSIPSUB_DEPARTED_PEER_REJECTS_TOTAL.inc();
+/// Count a peer whose eviction was counted against its IP after it left:
+/// the Rejects that put it past the graylist were reported once it was gone.
+pub fn inc_gossipsub_departed_peer_evictions() {
+    static LEAN_GOSSIPSUB_DEPARTED_PEER_EVICTIONS_TOTAL: LazyLock<IntCounter> = LazyLock::new(
+        || {
+            register_int_counter!(
+                "lean_gossipsub_departed_peer_evictions_total",
+                "Peers whose eviction was counted against their IP after they disconnected, for Rejects reported once they had left"
+            )
+            .unwrap()
+        },
+    );
+    LEAN_GOSSIPSUB_DEPARTED_PEER_EVICTIONS_TOTAL.inc();
 }
 
 /// Count a peer disconnected for persistently failing to take gossipsub

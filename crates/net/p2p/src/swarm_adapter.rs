@@ -57,7 +57,7 @@ const IP_BAN_EVICTED_PEERS: usize = 3;
 const IP_BAN_DURATION: Duration = Duration::from_secs(10 * 60);
 
 /// How long a closed connection's IP stays tied to the peer that used it, so
-/// that a Reject reported after the peer left still counts against the
+/// that Rejects reported after the peer left still count against the
 /// address ([`after_reject`]). A verdict follows its message by the time the
 /// check takes plus the time it waited for a permit, which is longest exactly
 /// when a peer is spending this node's proof verifications.
@@ -707,15 +707,19 @@ fn disconnect_graylisted_peers(swarm: &mut libp2p::Swarm<Behaviour>, ip_bans: &m
 
 /// Act on a Reject just reported against `peer_id`, which gossipsub counts at
 /// once: disconnect the peer if that took its score below the graylist, or,
-/// when the peer left before its verdict, count the Reject against the IP it
-/// was connected from.
+/// when the peer left before its verdicts, count its eviction against the IP
+/// it was connected from once it has had as many Rejects as evict a peer
+/// that stays.
 ///
-/// The second half does not read the score. A peer that has left cannot be
-/// evicted, and gossipsub drops a departing peer's counters outright unless
-/// its score is zero or less, so a peer that leaves ahead of its verdicts
-/// would otherwise spend a peer id's whole budget of invalid messages and
-/// cost its IP nothing. An honest peer does not send what earns a Reject and
-/// leave before it lands, three times from one address under three ids.
+/// A peer that has left is past the graylist when its score says so, or when
+/// [`scoring::rejects_to_graylist`] Rejects were reported since it left. The
+/// second count is this node's own, for the peer gossipsub no longer scores:
+/// it drops a departing peer's counters outright unless its score is zero or
+/// less. Without it, a peer that leaves ahead of its verdicts could have any
+/// number of invalid messages checked and cost its IP nothing. Fewer Rejects
+/// than that cost a departed peer nothing, as they cost a connected one
+/// nothing: an honest peer can earn one (a slashing valid on its state and
+/// already applied in this node's).
 ///
 /// Does nothing on lean, which runs without scoring.
 pub(crate) fn after_reject(
@@ -733,11 +737,14 @@ pub(crate) fn after_reject(
         return;
     }
     let now = Instant::now();
-    if ip_bans.counted(&peer_id) || !ip_bans.left_recently(&peer_id, now) {
+    let Some(rejects) = ip_bans.rejected_after_leaving(&peer_id, now) else {
+        return;
+    };
+    if score >= scoring::GRAYLIST_THRESHOLD && rejects < scoring::rejects_to_graylist() {
         return;
     }
-    metrics::inc_gossipsub_departed_peer_rejects();
-    info!(%peer_id, score, "Counting a Reject against the IP of a peer that left before it");
+    metrics::inc_gossipsub_departed_peer_evictions();
+    info!(%peer_id, score, rejects, "Counting the eviction of a peer that left before its Rejects against its IP");
     let bans = ip_bans.evicted(peer_id, now);
     apply_ip_bans(swarm, bans);
 }
@@ -818,8 +825,8 @@ pub(crate) fn ip_of(address: &libp2p::Multiaddr) -> Option<IpAddr> {
 /// addresses are kept per connection: an eviction counts against every IP
 /// the peer has a connection from, and a ban closes the connections from
 /// that IP and no others. A closed connection's IP stays tied to its peer
-/// for [`DEPARTED_PEER_MEMORY`], which is what lets a Reject reported after
-/// the peer left still count ([`after_reject`]).
+/// for [`DEPARTED_PEER_MEMORY`], which is what lets the Rejects reported
+/// after the peer left still count ([`after_reject`]).
 ///
 /// By address, not by prefix: an IPv6 host with a routed prefix has an
 /// address per attempt, and is not held back by this.
@@ -847,6 +854,9 @@ struct PeerAddresses {
     /// opened. Several verdicts can be reported against a peer between its
     /// eviction and its last connection closing, and after it left.
     counted: bool,
+    /// How many Rejects were reported against the peer while it had no
+    /// connection, since its last one opened.
+    rejected_since_left: u32,
 }
 
 impl PeerAddresses {
@@ -879,6 +889,7 @@ impl IpBans {
         let addresses = self.peers.entry(peer_id).or_default();
         addresses.open.push((connection_id, ip));
         addresses.counted = false;
+        addresses.rejected_since_left = 0;
         ip.and_then(|ip| self.banned_until.get(&ip))
             .is_some_and(|until| now < *until)
     }
@@ -942,6 +953,19 @@ impl IpBans {
             .get(peer_id)
             .and_then(PeerAddresses::left_at)
             .is_some_and(|at| now.duration_since(at) < DEPARTED_PEER_MEMORY)
+    }
+
+    /// Counts a Reject reported against `peer_id` after it left, and says
+    /// how many that makes since it did. `None`, counting nothing, when the
+    /// peer has a connection, left longer ago than
+    /// [`DEPARTED_PEER_MEMORY`], or already had its eviction counted.
+    fn rejected_after_leaving(&mut self, peer_id: &PeerId, now: Instant) -> Option<u32> {
+        if self.counted(peer_id) || !self.left_recently(peer_id, now) {
+            return None;
+        }
+        let addresses = self.peers.get_mut(peer_id)?;
+        addresses.rejected_since_left += 1;
+        Some(addresses.rejected_since_left)
     }
 
     /// How many peer ids evicted from `ip` currently count against it.
@@ -1501,6 +1525,39 @@ mod tests {
         assert_eq!(bans.evicted_from(ip(2)), 0);
         bans.expire(late);
         assert!(bans.peers.is_empty());
+    }
+
+    /// Rejects reported against a peer that left are counted, for as long as
+    /// its address is remembered and until its eviction is: not while it has
+    /// a connection, and from nothing again once it comes back.
+    #[test]
+    fn rejects_after_a_peer_left_are_counted() {
+        let start = Instant::now();
+        let mut bans = IpBans::default();
+        let (peer, first) = peers_from(&mut bans, ip(1), 1, start)[0];
+        assert_eq!(bans.rejected_after_leaving(&peer, start), None);
+        assert_eq!(bans.rejected_after_leaving(&PeerId::random(), start), None);
+
+        bans.closed(&peer, first, start);
+        let in_time = start + DEPARTED_PEER_MEMORY - Duration::from_secs(1);
+        assert_eq!(bans.rejected_after_leaving(&peer, start), Some(1));
+        assert_eq!(bans.rejected_after_leaving(&peer, in_time), Some(2));
+        assert_eq!(
+            bans.rejected_after_leaving(&peer, start + DEPARTED_PEER_MEMORY),
+            None
+        );
+        assert_eq!(
+            bans.evicted_from(ip(1)),
+            0,
+            "counting Rejects evicts nobody"
+        );
+
+        let second = connection();
+        assert!(!bans.connected(peer, second, Some(ip(1)), start));
+        bans.closed(&peer, second, start);
+        assert_eq!(bans.rejected_after_leaving(&peer, start), Some(1));
+        assert_eq!(bans.evicted(peer, start), Vec::new());
+        assert_eq!(bans.rejected_after_leaving(&peer, start), None);
     }
 
     /// A peer that comes back is counted afresh: the eviction counted while

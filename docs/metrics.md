@@ -579,7 +579,7 @@ spec.
 | `lean_gossipsub_score_disconnects_total` | Counter | Peers disconnected for a gossipsub score below the graylist (-16000) | When a Reject takes a peer there, or the 10 s check finds one | | |
 | `lean_gossipsub_ip_bans_total` | Counter | IPs banned for ten minutes after three different peer ids were evicted from them, within ten minutes, for scores below the graylist | When the third eviction is counted | | |
 | `lean_gossipsub_banned_ip_disconnects_total` | Counter | Connections closed for being opened from a banned IP | When such a connection is established | | |
-| `lean_gossipsub_departed_peer_rejects_total` | Counter | Peers counted against their IP, as an eviction, for a Reject reported after their last connection closed | On the first such Reject after a peer leaves | | |
+| `lean_gossipsub_departed_peer_evictions_total` | Counter | Peers whose eviction was counted against their IP after their last connection closed, for Rejects reported once they had left | When a departed peer's score falls below the graylist, or the thirteenth Reject since it left is reported | | |
 | `lean_gossipsub_slow_peer_disconnects_total` | Counter | Peers disconnected for failing to take gossipsub messages in every 10 s check for a minute (a dead gossipsub stream pins its send queue in memory). A report counts only above `SLOW_PEER_REPORT_THRESHOLD` failures, and one check disconnects at most `MAX_SLOW_PEER_DISCONNECTS_PER_CHECK` peers | When the 10 s check disconnects one | | |
 | `lean_gossipsub_mesh_delivery_scoring` | Gauge | 1 while mesh message deliveries (P3) are scored, 0 while the head lags the wall clock or is warming up after catching up | Every slot, on the scoring refresh | | |
 

@@ -236,17 +236,33 @@ pub struct ScoreSettings {
     max_positive_score: f64,
 }
 
+/// The most a peer's topics can add to its score: what one invalid message
+/// costs, on any topic (`invalid_message_deliveries_weight`).
+fn max_positive_score() -> f64 {
+    let attestation_subnet_weight = 1.0 / ATTESTATION_SUBNET_COUNT as f64;
+    (MAX_IN_MESH_SCORE + MAX_FIRST_MESSAGE_DELIVERIES_SCORE)
+        * (BEACON_BLOCK_WEIGHT
+            + BEACON_AGGREGATE_PROOF_WEIGHT
+            + attestation_subnet_weight * ATTESTATION_SUBNET_COUNT as f64
+            + VOLUNTARY_EXIT_WEIGHT
+            + PROPOSER_SLASHING_WEIGHT
+            + ATTESTER_SLASHING_WEIGHT)
+}
+
+/// How many invalid messages on one topic take a peer from a score of zero
+/// to below the graylist. The penalty is their count squared times
+/// [`max_positive_score`], whatever the topic, and decays over fifty epochs,
+/// so within minutes this is the count.
+pub(crate) fn rejects_to_graylist() -> u32 {
+    let below_the_graylist = (-GRAYLIST_THRESHOLD / max_positive_score()).sqrt();
+    below_the_graylist.floor() as u32 + 1
+}
+
 impl ScoreSettings {
     pub fn new(config: &Config, mesh_n: usize) -> Self {
         let slot = Duration::from_millis(config.slot_duration_ms);
         let attestation_subnet_weight = 1.0 / ATTESTATION_SUBNET_COUNT as f64;
-        let max_positive_score = (MAX_IN_MESH_SCORE + MAX_FIRST_MESSAGE_DELIVERIES_SCORE)
-            * (BEACON_BLOCK_WEIGHT
-                + BEACON_AGGREGATE_PROOF_WEIGHT
-                + attestation_subnet_weight * ATTESTATION_SUBNET_COUNT as f64
-                + VOLUNTARY_EXIT_WEIGHT
-                + PROPOSER_SLASHING_WEIGHT
-                + ATTESTER_SLASHING_WEIGHT);
+        let max_positive_score = max_positive_score();
         Self {
             slot,
             epoch: slot * slots_per_epoch() as u32,
@@ -1670,7 +1686,8 @@ mod tests {
                 _ = tokio::time::sleep(Duration::from_millis(20)) => {}
             }
         };
-        assert!(graylisted_at > 1, "one Reject is not the whole budget");
+        assert_eq!(graylisted_at, u64::from(rejects_to_graylist()));
+        assert_eq!(graylisted_at, 13);
 
         // No periodic check runs here: the connection closes on the verdict's
         // own disconnect.
@@ -1694,13 +1711,13 @@ mod tests {
         assert_eq!(bans.evicted_from(peer_ip.expect("the peer connected")), 1);
     }
 
-    /// A peer that sends an invalid message and leaves before its verdict is
-    /// counted against its IP when the Reject is reported: there is no
-    /// connection left to close and one Reject is far from the graylist, but
-    /// leaving first is what would otherwise keep a peer id's whole budget of
-    /// invalid messages off its address.
+    /// A peer that leaves before its verdicts is held to the budget of one
+    /// that stays: its eviction is counted against its IP at the Reject that
+    /// would have graylisted it, though there is no connection left to close,
+    /// and not at one before. The count is this node's own, since gossipsub
+    /// scores only the Rejects of messages it still holds.
     #[tokio::test]
-    async fn a_reject_reported_after_the_peer_left_counts_against_its_ip() {
+    async fn a_peer_that_left_is_evicted_at_the_reject_that_would_graylist_it() {
         use crate::BehaviourEvent;
         use crate::swarm_adapter::{IpBans, after_reject, close_if_banned, ip_of};
         use libp2p::gossipsub::{Event, MessageAcceptance};
@@ -1753,6 +1770,9 @@ mod tests {
         let peer_ip = peer_ip.expect("the peer connected");
         assert_eq!(bans.evicted_from(peer_ip), 0);
 
+        // The one message gossipsub holds is rejected, which its score
+        // shows; the Rejects after it are of messages it no longer holds,
+        // and move no score.
         let (message_id, propagation_source) = awaiting_verdict.expect("a message arrived");
         assert_eq!(propagation_source, peer_id);
         let verdict = SwarmCommand::ReportValidation {
@@ -1762,12 +1782,16 @@ mod tests {
             kind: ATTESTER_SLASHING,
         };
         execute_command(&mut node.swarm, verdict);
-        after_reject(&mut node.swarm, &mut bans, propagation_source);
+        for reject in 1..rejects_to_graylist() {
+            after_reject(&mut node.swarm, &mut bans, propagation_source);
+            assert_eq!(bans.evicted_from(peer_ip), 0, "after {reject} Rejects");
+        }
         let score = node.swarm.behaviour().gossipsub.peer_score(&peer_id);
         assert!(score.is_some_and(|score| score > GRAYLIST_THRESHOLD));
+        after_reject(&mut node.swarm, &mut bans, propagation_source);
         assert_eq!(bans.evicted_from(peer_ip), 1);
 
-        // A second verdict against it counts nothing more.
+        // A verdict more against it counts nothing more.
         after_reject(&mut node.swarm, &mut bans, propagation_source);
         assert_eq!(bans.evicted_from(peer_ip), 1);
     }
