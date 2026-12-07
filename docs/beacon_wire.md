@@ -241,11 +241,12 @@ proposer, and the validators an attester slashing slashes) live in
 operation a block already included and a peer re-gossips is IGNOREd rather than
 REJECTed. An attester slashing's range and slashability checks run before its
 BLS checks. What Accepts goes into `Store::operation_pool`, which block
-production packs from (see [rpc.md](./rpc.md#validator-endpoints)). An
-accepted attester slashing's validators (the two votes' intersection) are
-also sent to the chain actor (`new_attester_slashing`), which marks them
-equivocating in fork choice, the specification's `on_attester_slashing`:
-their votes stop counting before any block includes the slashing. The rules
+production packs from (see [rpc.md](./rpc.md#validator-endpoints)). The pool
+is pruned against the finalized state, not the head's: an operation a head
+block carried is wanted again if that block is reorged out, and the seen
+record keeps peers from sending it twice. Fork choice hears of these forks'
+attester slashings only from blocks (PQ's reach it on gossip, see
+[beacon_pq.md](./beacon_pq.md)). The rules
 are electra's shapes against an electra or fulu head: under a gloas head every
 operation is IGNOREd (`state_unavailable`), and a gloas-shaped attester
 slashing is IGNOREd (`no_consumer`) at decode, like a phase0-shaped one.

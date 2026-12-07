@@ -3,8 +3,8 @@
 //! the self-build bid carries the empty `XMSSSignature()`, attestations carry
 //! no signatures and the body one merged `proof` of theirs, the execution
 //! requests are PQ's, and the block has no sync aggregate, payload
-//! attestations, exits or credential changes. It packs the pooled slashings
-//! that still slash someone ([`pack_pq_slashings`]).
+//! attestations, exits or credential changes. Its slashings are packed from
+//! the pool as electra's are.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use ethlambda_crypto::stark;
 use ethlambda_storage::pools::PooledPqAggregate;
 
+use crate::beacon::block_production::{pack_each, would_slash};
 use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::{BeaconState, gloas, pq};
@@ -26,7 +27,6 @@ use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::helpers::pq::{
     AggregateStatement, get_attestation_statements, get_attesting_indices, get_committee_indices,
 };
-use crate::beacon::helpers::predicates::is_slashable_validator;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
     Bytes32, Epoch, HashTreeRoot as _, KzgCommitment, Root, ValidatorIndex,
@@ -130,6 +130,75 @@ pub fn pq_payload_inputs(
     })
 }
 
+/// The two slashing lists a PQ block body carries. Both what the pool offers
+/// [`pack_pq_slashings`] and what it packs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PqSlashings {
+    pub proposer_slashings: Vec<pq::ProposerSlashing>,
+    pub attester_slashings: Vec<pq::AttesterSlashing>,
+}
+
+/// The slashings a PQ block for `state`'s slot can carry, chosen as
+/// [`crate::beacon::block_production::pack_operations`] chooses electra's.
+///
+/// Each candidate is kept only if PQ's `process_*` accepts it on a scratch
+/// copy of `state` with every slashing kept before it applied. That drops a
+/// slashing whose validators are all slashed already, by the state or by an
+/// earlier candidate.
+///
+/// Attester slashings are ranked by how many validators each would slash
+/// after the proposer slashings, most first. The lists are capped at
+/// `MAX_PROPOSER_SLASHINGS` and `MAX_ATTESTER_SLASHINGS_ELECTRA`, the limits
+/// PQ's `process_operations` asserts.
+pub fn pack_pq_slashings(
+    state: &BeaconState,
+    candidates: PqSlashings,
+    config: &Config,
+) -> PqSlashings {
+    let mut scratch = state.clone();
+    let active_balances = ActiveBalanceCache::default();
+    let proposer_slashings = pack_each(
+        &mut scratch,
+        candidates.proposer_slashings,
+        preset::MAX_PROPOSER_SLASHINGS,
+        config,
+        |state, slashing, config, _| {
+            stf::pq::process_proposer_slashing(state, slashing, config, &active_balances)
+        },
+    );
+
+    let epoch = get_current_epoch(&scratch);
+    let mut ranked: Vec<(usize, pq::AttesterSlashing)> = candidates
+        .attester_slashings
+        .into_iter()
+        .map(|slashing| {
+            let count = would_slash(
+                &scratch,
+                &slashing.attestation_1.attesting_indices,
+                &slashing.attestation_2.attesting_indices,
+                epoch,
+            );
+            (count, slashing)
+        })
+        .filter(|(count, _)| *count > 0)
+        .collect();
+    // Stable, so equally damaging slashings keep the order the pool offered.
+    ranked.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
+    let attester_slashings = pack_each(
+        &mut scratch,
+        ranked.into_iter().map(|(_, slashing)| slashing).collect(),
+        preset::MAX_ATTESTER_SLASHINGS_ELECTRA,
+        config,
+        |state, slashing, config, _| {
+            stf::pq::process_attester_slashing(state, slashing, config, &active_balances)
+        },
+    );
+    PqSlashings {
+        proposer_slashings,
+        attester_slashings,
+    }
+}
+
 /// What a PQ block body carries beyond what this module derives from the
 /// state.
 #[derive(Debug, Clone)]
@@ -137,9 +206,8 @@ pub struct PqBlockInputs {
     /// The proposer's VRF proof for the slot.
     pub randao_reveal: pq::VrfProof,
     pub graffiti: Bytes32,
-    /// What [`pack_pq_slashings`] chose.
-    pub proposer_slashings: Vec<pq::ProposerSlashing>,
-    pub attester_slashings: Vec<pq::AttesterSlashing>,
+    /// As [`pack_pq_slashings`] returns them.
+    pub slashings: PqSlashings,
     pub attestations: Vec<pq::Attestation>,
     /// `stark.MergeProofs` of the attestations' aggregate proofs, in their
     /// order: empty with no attestations.
@@ -194,8 +262,8 @@ pub fn assemble_pq_block(
         randao_reveal: inputs.randao_reveal,
         eth1_data: state.eth1_data().clone(),
         graffiti: inputs.graffiti,
-        proposer_slashings: inputs.proposer_slashings.into(),
-        attester_slashings: inputs.attester_slashings.into(),
+        proposer_slashings: inputs.slashings.proposer_slashings.into(),
+        attester_slashings: inputs.slashings.attester_slashings.into(),
         attestations: inputs.attestations.into(),
         // Self-build: the empty `XMSSSignature()`, all zero bytes.
         signed_execution_payload_bid: pq::SignedExecutionPayloadBid {
@@ -229,68 +297,6 @@ pub fn assemble_pq_block(
     };
     check_envelope(&post, &block, &envelope, config)?;
     Ok(PqProduced { block, envelope })
-}
-
-/// The pooled slashings a PQ block at `state`'s slot packs: those
-/// `process_operations` would accept there, within the block's limits.
-///
-/// The pool holds what gossip validated against the head state, so the
-/// signatures and proofs are not checked again here; `process_block` in
-/// [`assemble_pq_block`] does. What changes between the pool and the block is
-/// who is still slashable: a slashing whose validators were all slashed since
-/// (a block packed it, or another slashing of theirs) fails
-/// `process_proposer_slashing`'s `is_slashable_validator` or
-/// `slash_validator`'s "at least one slashed", and would make the block
-/// invalid. So a proposer slashing is packed only for a slashable proposer,
-/// and an attester slashing only if it slashes a validator nothing earlier in
-/// this block does: the proposer slashings are processed first, then the
-/// attester slashings in order. Among the attester slashings, the ones
-/// slashing more validators come first.
-pub fn pack_pq_slashings(
-    state: &BeaconState,
-    proposer_slashings: Vec<pq::ProposerSlashing>,
-    attester_slashings: Vec<pq::AttesterSlashing>,
-) -> (Vec<pq::ProposerSlashing>, Vec<pq::AttesterSlashing>) {
-    let epoch = get_current_epoch(state);
-    let slashable = |index: ValidatorIndex| {
-        state
-            .validator(index)
-            .is_ok_and(|validator| is_slashable_validator(validator, epoch))
-    };
-    let proposer_slashings: Vec<pq::ProposerSlashing> = proposer_slashings
-        .into_iter()
-        .filter(|slashing| slashable(slashing.signed_header_1.message.proposer_index))
-        .take(preset::MAX_PROPOSER_SLASHINGS)
-        .collect();
-    let mut slashed: HashSet<ValidatorIndex> = proposer_slashings
-        .iter()
-        .map(|slashing| slashing.signed_header_1.message.proposer_index)
-        .collect();
-
-    let mut candidates: Vec<(Vec<ValidatorIndex>, pq::AttesterSlashing)> = attester_slashings
-        .into_iter()
-        .map(|slashing| {
-            let convicted = crate::beacon::gossip::pq::slashed_indices(&slashing)
-                .into_iter()
-                .filter(|index| slashable(*index))
-                .collect();
-            (convicted, slashing)
-        })
-        .collect();
-    // Stable, so equal counts keep the pool's order.
-    candidates.sort_by_key(|(convicted, _)| std::cmp::Reverse(convicted.len()));
-    let mut packed = Vec::new();
-    for (convicted, slashing) in candidates {
-        if packed.len() == preset::MAX_ATTESTER_SLASHINGS_ELECTRA {
-            break;
-        }
-        if convicted.iter().all(|index| slashed.contains(index)) {
-            continue;
-        }
-        slashed.extend(convicted);
-        packed.push(slashing);
-    }
-    (proposer_slashings, packed)
 }
 
 /// `verify_execution_payload_envelope`'s conditions but the signature and
@@ -532,6 +538,7 @@ mod tests {
     use crate::beacon::helpers::accessors::{CommitteeCacheExt as _, get_block_root_at_slot};
     use crate::beacon::helpers::test_state::with_validators_at;
     use crate::beacon::primitives::Slot;
+    use ethlambda_crypto::lean_xmss;
 
     /// A network aggregate of `committee` at `data`'s slot whose attesters
     /// are the members at `positions`, with a stand-in proof of `marker`
@@ -730,5 +737,200 @@ mod tests {
         // Out of order is refused.
         let twice = [list.clone(), list].concat();
         assert!(parse_pq_execution_requests(&twice).is_err());
+    }
+
+    /// A leanXMSS signature over `root` at `leaf` by `secret`.
+    fn xmss_sign(
+        secret: &lean_xmss::SecretKey,
+        root: Root,
+        leaf: u64,
+    ) -> crate::beacon::primitives::XmssSignature {
+        let signature = secret
+            .sign(&root.0, leaf as u32)
+            .expect("a leaf of the range");
+        crate::beacon::primitives::XmssSignature(
+            signature
+                .to_bytes()
+                .try_into()
+                .expect("a leanXMSS signature is XMSS_SIGNATURE_SIZE bytes"),
+        )
+    }
+
+    /// Gives validator `index` a key real at `leaf` alone, for `seed`.
+    fn give_key(
+        state: &mut BeaconState,
+        index: ValidatorIndex,
+        seed: u8,
+        leaf: u64,
+    ) -> lean_xmss::SecretKey {
+        let secret = lean_xmss::range_key(&[seed; 32], leaf as u32, leaf as u32);
+        let BeaconState::Pq(inner) = state else {
+            panic!("a PQ test state")
+        };
+        inner
+            .validators
+            .get_mut(index as usize)
+            .expect("index is in the registry")
+            .record
+            .pubkey =
+            crate::beacon::primitives::XmssPubkey(secret.public_key().to_bytes()).to_request_key();
+        secret
+    }
+
+    /// Only slashings that still slash someone are packed, each at most once,
+    /// and an attester slashing whose proof fails is skipped.
+    #[test]
+    fn pq_slashings_are_packed_once_and_only_while_they_slash() {
+        use crate::beacon::constants::{DOMAIN_BEACON_PROPOSER, LEAF_OFFSET_BEACON_PROPOSER};
+        use crate::beacon::containers::shared::BeaconBlockHeader;
+        use crate::beacon::helpers::accessors::get_domain;
+        use crate::beacon::helpers::misc::compute_signing_root;
+        use crate::beacon::helpers::pq::{attestation_message, compute_xmss_leaf_index};
+
+        let config = Config::mainnet();
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let slot = state.slot();
+        let proposer_leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER).unwrap();
+        let vote = |root_byte: u8| AttestationData {
+            slot,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(root_byte),
+            source: Checkpoint::default(),
+            target: Checkpoint {
+                epoch: compute_epoch_at_slot(slot),
+                root: Root::ZERO,
+            },
+        };
+        let (_, attestation_leaf) = attestation_message(&state, &vote(1)).unwrap();
+
+        // 3, 4 and 10 to 26 equivocate as proposers, 5 to 9 as attesters; 4
+        // and 6 are slashed already.
+        let keys: BTreeMap<ValidatorIndex, lean_xmss::SecretKey> = [3, 4]
+            .into_iter()
+            .chain(10..27)
+            .map(|index| (index, proposer_leaf))
+            .chain((5..10).map(|index| (index, attestation_leaf)))
+            .map(|(index, leaf)| (index, give_key(&mut state, index, index as u8, leaf)))
+            .collect();
+        for index in [4, 6] {
+            state.validator_mut(index).unwrap().slashed = true;
+        }
+        state.apply_pending_mutations();
+
+        let proposer_domain = get_domain(
+            &state,
+            DOMAIN_BEACON_PROPOSER,
+            Some(compute_epoch_at_slot(slot)),
+        );
+        let proposer_slashing = |index: ValidatorIndex, first: u8, second: u8| {
+            let signed = |byte: u8| {
+                let message = BeaconBlockHeader {
+                    slot,
+                    proposer_index: index,
+                    parent_root: Root::ZERO,
+                    state_root: Root::repeat_byte(byte),
+                    body_root: Root::ZERO,
+                };
+                let root = compute_signing_root(message.hash_tree_root(), proposer_domain);
+                pq::SignedBeaconBlockHeader {
+                    signature: xmss_sign(&keys[&index], root, proposer_leaf),
+                    message,
+                }
+            };
+            pq::ProposerSlashing {
+                signed_header_1: signed(first),
+                signed_header_2: signed(second),
+            }
+        };
+        // The reference proof of several signatures is their concatenation,
+        // in the attesting indices' order.
+        let attester_slashing = |indices: &[ValidatorIndex], proven: bool| {
+            let indexed = |data: AttestationData| {
+                let (message, leaf) = attestation_message(&state, &data).unwrap();
+                let proof: Vec<u8> = if proven {
+                    indices
+                        .iter()
+                        .flat_map(|index| xmss_sign(&keys[index], message, leaf).0)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                pq::IndexedAttestation {
+                    attesting_indices: indices.to_vec().into(),
+                    data,
+                    proof: proof.try_into().unwrap(),
+                }
+            };
+            pq::AttesterSlashing {
+                attestation_1: indexed(vote(1)),
+                attestation_2: indexed(vote(2)),
+            }
+        };
+
+        let candidates = PqSlashings {
+            proposer_slashings: vec![
+                proposer_slashing(3, 1, 2),
+                // Its proposer is slashed already.
+                proposer_slashing(4, 1, 2),
+                // Its proposer is slashed by the first.
+                proposer_slashing(3, 3, 4),
+            ],
+            attester_slashings: vec![
+                // Its proof fails.
+                attester_slashing(&[7], false),
+                // Its attester is slashed already.
+                attester_slashing(&[6], true),
+                attester_slashing(&[5], true),
+            ],
+        };
+        let packed = pack_pq_slashings(&state, candidates, &config);
+        assert_eq!(
+            packed,
+            PqSlashings {
+                proposer_slashings: vec![proposer_slashing(3, 1, 2)],
+                attester_slashings: vec![attester_slashing(&[5], true)],
+            }
+        );
+
+        // Of more valid proposer slashings than fit, the first
+        // `MAX_PROPOSER_SLASHINGS` are packed. Of two valid attester
+        // slashings, the one that slashes more validators is.
+        let proposers = 10..27;
+        assert!(proposers.clone().count() > preset::MAX_PROPOSER_SLASHINGS);
+        let crowded = PqSlashings {
+            proposer_slashings: proposers
+                .clone()
+                .map(|index| proposer_slashing(index, 1, 2))
+                .collect(),
+            attester_slashings: vec![
+                attester_slashing(&[5], true),
+                attester_slashing(&[8, 9], true),
+            ],
+        };
+        assert_eq!(
+            pack_pq_slashings(&state, crowded, &config),
+            PqSlashings {
+                proposer_slashings: proposers
+                    .take(preset::MAX_PROPOSER_SLASHINGS)
+                    .map(|index| proposer_slashing(index, 1, 2))
+                    .collect(),
+                attester_slashings: vec![attester_slashing(&[8, 9], true)],
+            }
+        );
+
+        // Packed, they process on the state as a block's do.
+        let mut applied = state.clone();
+        let active_balances = ActiveBalanceCache::default();
+        for slashing in &packed.proposer_slashings {
+            stf::pq::process_proposer_slashing(&mut applied, slashing, &config, &active_balances)
+                .unwrap();
+        }
+        for slashing in &packed.attester_slashings {
+            stf::pq::process_attester_slashing(&mut applied, slashing, &config, &active_balances)
+                .unwrap();
+        }
+        assert!(applied.validator(3).unwrap().slashed);
+        assert!(applied.validator(5).unwrap().slashed);
+        assert!(!applied.validator(7).unwrap().slashed);
     }
 }

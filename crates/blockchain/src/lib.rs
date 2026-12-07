@@ -4646,8 +4646,10 @@ impl Handler<NewAttesterSlashing> for BlockChainServer {
     /// `on_attester_slashing` for a slashing gossip validated: its
     /// validators' votes leave fork choice now, not when a block carries the
     /// slashing (which runs [`fork_choice::on_attester_slashing`] itself, and
-    /// finds them already marked). Gossip checked both attestations, their
-    /// signatures included, against the head state, so nothing is checked
+    /// finds them already marked). The sender checked both attestations,
+    /// their proofs included, on the head state, and that the justified state
+    /// gives those proofs the same statement, which is the specification's
+    /// condition (`attester_slashing_equivocators`), so nothing is checked
     /// again here; the head moves at the next recomputation.
     async fn handle(&mut self, msg: NewAttesterSlashing, _ctx: &Context<Self>) {
         let ChainDuties::Beacon = &self.duties else {

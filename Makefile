@@ -44,6 +44,9 @@ test-consensus: leanSpec/fixtures ## 🧪 Run the consensus half of the workspac
 	# The PQ fork's leanVM prover, end to end: ignored by a plain `cargo test`,
 	# which spends minutes on it unoptimized. A second or two here.
 	$(TEST) -p ethlambda-crypto --lib -- --ignored leanvm_proofs_merge_and_verify
+	# A PQ attester slashing with leanVM proofs, from the gossip rules to the
+	# block. Alone in its process: it installs leanVM as the proof backend.
+	$(TEST) -p ethlambda-state-transition --lib -- --ignored leanvm_pq_attester_slashing_is_accepted_packed_and_processed
 
 test-node: leanSpec/fixtures slashing-protection-interchange-tests ## 🧪 Run the node half of the workspace suite
 	$(TEST) --workspace $(addprefix --exclude ,$(CONSENSUS_CRATES))

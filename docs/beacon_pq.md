@@ -116,12 +116,20 @@ this node's aggregators registered (`Store::pq_signature_pool`), a payload
 attestation or an envelope to the chain actor, and a bid or preferences to
 the PQ builder market, which PQ block production does not read yet (it
 self-builds). A slashing goes into the operation pool, held apart from the
-other forks' (`OperationPool::pq_proposer_slashings`, `pq_attester_slashings`,
-the second capped at `MAX_PQ_ATTESTER_SLASHINGS`), which PQ block production
-packs from; an attester slashing's validators are also reported to the chain
-actor (`new_attester_slashing`), which marks them equivocating in fork choice,
-as `on_attester_slashing` does for one a block carries. No accepted PQ message
-raises an event. A message that does not decode as PQ's container is ignored, not
+other forks' (`OperationPool::pq_proposer_slashings`, `pq_attester_slashings`),
+which PQ block production packs from. The attester slashings are capped at
+`MAX_PQ_ATTESTER_SLASHINGS` (32, each up to 2.6 MiB): one that convicts nobody
+the held ones do not is not kept, and a full pool keeps the slashings
+convicting the most validators, the newcomer replacing the weakest held when
+it convicts more. An attester slashing's validators are also reported to the
+chain actor (`new_attester_slashing`), which marks them equivocating in fork
+choice, as `on_attester_slashing` does for one a block carries. That rule
+judges the slashing on the justified state where gossip judges it on the
+head's, so the validators are reported only when the justified state gives
+both proofs the statement the head state did (every attester under the same
+key, the vote under the same domain: `attester_slashing_equivocators`), which
+is when the proofs hold there, without verifying them twice. No accepted PQ
+message raises an event. A message that does not decode as PQ's container is ignored, not
 rejected, as on every topic of a fork the node does not follow.
 
 Blocks, data column sidecars and the topic set the node holds keep the shared
@@ -496,14 +504,18 @@ asks for again.
   pq-devnet-1's first hours (about four seconds on the local devnet's VM,
   for Lighthouse too), which is what packing ahead takes off every block's
   path.
-  The block also packs the pool's PQ slashings (`pack_pq_slashings`): every
-  proposer slashing whose proposer is still slashable, up to the block's
-  limit, and the attester slashing that convicts the most slashable
-  validators (a PQ block holds one). Each was validated when it was pooled,
-  and the block is run through `process_block` before it is returned; a
-  build that fails is retried without the slashings before it is retried
-  without the attestations, so a slashing the head state no longer accepts
-  costs the block nothing else.
+  The block also packs the pool's PQ slashings (`pack_pq_slashings`), chosen
+  as electra's are: each candidate is run through PQ's `process_*` on a
+  scratch copy of the block's pre-state with the ones kept before it applied,
+  so one the state no longer accepts is left out alone. Proposer slashings
+  go first, up to the block's limit; the attester slashings are ranked by how
+  many validators each would still slash after those, and a PQ block holds
+  one. An attester slashing's two proofs are therefore verified twice on the
+  way into a block (to choose it, and in `process_block`), so the choosing
+  and the assembly run on the blocking pool, and a block already past its
+  merge budget (three quarters of the attestation deadline) leaves the
+  slashings pooled for a later one. A build that still fails is retried
+  without its attestations, then without its slashings as well.
   A payload with blobs keeps them on the node that built it, and the
   envelope's publication builds the data columns from them and gossips them
   with it (PQ keeps gloas's sidecar).

@@ -667,8 +667,10 @@ the chain actor writes, so no request waits on the actor.
   proposer), attester slashings (one per `hash_tree_root`), voluntary exits and
   BLS changes (one per validator), first one wins. Entries come from the four
   `pool/*` POST routes and from gossip P2P accepts, so each has passed the
-  topic's gossip rules; the pool never checks a signature. Entries the head
-  state has made pointless are pruned.
+  topic's gossip rules; the pool never checks a signature. Entries the
+  finalized state has made pointless are pruned (not the head's: an operation
+  a reorged-out block carried is wanted again, and gossip does not deliver
+  one twice); block production packs only what its own pre-state accepts.
 - **`pool/proposer_slashings`, `pool/attester_slashings`, `pool/voluntary_exits`
   and `pool/bls_to_execution_changes`**: `GET` lists the pool. `POST` runs the
   specification's `validate_*_gossip` rule for the topic against the head's
@@ -683,7 +685,12 @@ the chain actor writes, so no request waits on the actor.
   async threads, one submission at a time: the others wait, and one that
   waited ten seconds is a `503` to retry), pools it for PQ block production
   and gossips it; an
-  attester slashing's validators stop counting in this node's fork choice.
+  attester slashing's validators stop counting in this node's fork choice
+  when the slashing also holds on the justified state. A slashing the pool
+  already holds is a `200` at once, with nothing verified or gossiped again.
+  A valid one the pool does not keep (see [beacon_pq.md](./beacon_pq.md)) is
+  still gossiped. The attester slashings route reads bodies up to 8 MiB, since
+  a PQ slashing's two proofs pass axum's 2 MiB default in JSON.
   Another fork's slashing does not parse there. `bls_to_execution_changes`
   takes an array: on
   partial failure the response is a `400` listing the failures by index, and

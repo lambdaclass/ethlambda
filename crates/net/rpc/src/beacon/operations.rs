@@ -34,7 +34,7 @@ use std::time::Duration;
 use axum::{
     Extension, Router,
     body::Bytes,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
@@ -49,8 +49,10 @@ use ethlambda_types::beacon::{
     containers::{capella::SignedBLSToExecutionChange, electra, pq, shared},
     fork::ForkName,
     operation::BeaconOperation,
+    primitives::ValidatorIndex,
     signing::compute_epoch_at_slot,
 };
+use ethlambda_types::primitives::HashTreeRoot as _;
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, warn};
@@ -69,7 +71,9 @@ pub(crate) fn routes() -> Router<Store> {
         )
         .route(
             "/eth/v2/beacon/pool/attester_slashings",
-            get(get_attester_slashings).post(post_attester_slashing),
+            get(get_attester_slashings)
+                .post(post_attester_slashing)
+                .layer(DefaultBodyLimit::max(MAX_ATTESTER_SLASHING_BODY_BYTES)),
         )
         .route(
             "/eth/v1/beacon/pool/voluntary_exits",
@@ -244,6 +248,13 @@ impl Rejection {
     }
 }
 
+/// The largest body the attester slashings route reads. A PQ attester
+/// slashing is up to `MAX_ATTESTER_SLASHING_SIZE_PQ` (2.6 MiB) of SSZ, most
+/// of it its two proofs, and JSON spends two characters on each of their
+/// bytes and up to three per byte of a quoted index, so axum's 2 MiB default
+/// would answer a valid one with 413.
+const MAX_ATTESTER_SLASHING_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 /// How many PQ slashings submitted to the pool routes are validated at once.
 ///
 /// A PQ attester slashing that names a slashable validator and two
@@ -320,22 +331,39 @@ impl PqSlashing {
     }
 
     /// PQ's gossip rules for it, against a fresh seen set (see the module
-    /// documentation). Verifies leanXMSS signatures or leanVM proofs.
-    fn validate(&self, store: &Store) -> Outcome {
+    /// documentation), and for an accepted attester slashing the validators
+    /// fork choice is to stop counting. Verifies leanXMSS signatures or
+    /// leanVM proofs.
+    fn validate(&self, store: &Store) -> (Outcome, Vec<ValidatorIndex>) {
         let seen = SeenOperations::default();
         match self {
             Self::Proposer(slashing) => {
-                match gossip::pq::proposer_slashing_cheap_checks(&seen, slashing) {
+                let outcome = match gossip::pq::proposer_slashing_cheap_checks(&seen, slashing) {
                     Ok(()) => gossip::pq::proposer_slashing_stateful_checks(store, slashing),
                     Err(outcome) => outcome,
-                }
+                };
+                (outcome, Vec::new())
             }
             Self::Attester(slashing) => {
                 match gossip::pq::attester_slashing_cheap_checks(&seen, slashing) {
-                    Ok(()) => gossip::pq::attester_slashing_stateful_checks(store, slashing),
-                    Err(outcome) => outcome,
+                    Ok(()) => gossip::pq::attester_slashing_verdict(store, slashing),
+                    Err(outcome) => (outcome, Vec::new()),
                 }
             }
+        }
+    }
+
+    /// Whether the pool holds it already: this attester slashing, or a
+    /// slashing of this proposer. Such a submission was validated, pooled and
+    /// published once, and is answered without doing any of it again, so
+    /// repeating a request does not repeat its proof verification.
+    fn is_pooled(&self, store: &Store) -> bool {
+        let pool = store.operation_pool();
+        match self {
+            Self::Proposer(slashing) => {
+                pool.holds_pq_proposer_slashing(slashing.signed_header_1.message.proposer_index)
+            }
+            Self::Attester(slashing) => pool.holds_pq_attester_slashing(&slashing.hash_tree_root()),
         }
     }
 }
@@ -385,16 +413,26 @@ async fn accept_pq_within(
     wait: Duration,
 ) -> Result<(), Rejection> {
     let kind = slashing.kind();
+    if slashing.is_pooled(store) {
+        debug!(kind, "A submitted PQ slashing is already pooled");
+        return Ok(());
+    }
     let Ok(Ok(permit)) = tokio::time::timeout(wait, permits.acquire_owned()).await else {
         warn!(kind, "Too many submitted PQ slashings are being validated");
         return Err(Rejection::Busy(
             "the node is validating other PQ slashings; try again",
         ));
     };
+    // Asked again with the permit held: the same slashing submitted twice at
+    // once waits here for the first one's check, and then finds it pooled.
+    if slashing.is_pooled(store) {
+        debug!(kind, "A submitted PQ slashing is already pooled");
+        return Ok(());
+    }
     // The checks verify signatures or proofs, so they run off the async
     // threads. The permit goes with them: a request dropped while its check
     // runs must not free the check's place before the check ends.
-    let outcome = {
+    let (outcome, equivocators) = {
         let store = store.clone();
         let slashing = slashing.clone();
         tokio::task::spawn_blocking(move || {
@@ -413,24 +451,31 @@ async fn accept_pq_within(
             "{kind} refused: {verdict}: {reason}"
         )));
     }
-    // Pooled as well as published, for the same reason as `accept`.
-    let object = match slashing {
+    // Pooled as well as published, for the same reason as `accept`. A valid
+    // slashing the pool does not keep (it convicts nobody new, or the pool
+    // is full of slashings convicting more) is published all the same: other
+    // nodes' proposers may have room for it, and fork choice hears of it.
+    let (object, pooled) = match slashing {
         PqSlashing::Proposer(slashing) => {
-            store
+            let pooled = store
                 .operation_pool()
                 .insert_pq_proposer_slashing((*slashing).clone());
-            PqGossipObject::ProposerSlashing(slashing)
+            (PqGossipObject::ProposerSlashing(slashing), pooled)
         }
         PqSlashing::Attester(slashing) => {
-            store
+            let pooled = store
                 .operation_pool()
                 .insert_pq_attester_slashing((*slashing).clone());
-            PqGossipObject::AttesterSlashing(slashing)
+            let object = PqGossipObject::AttesterSlashing {
+                slashing,
+                equivocators,
+            };
+            (object, pooled)
         }
     };
     p2p.publish_pq_gossip(object)
         .map_err(|_| Rejection::Internal("the network actor is not running"))?;
-    debug!(kind, "Accepted operation for gossip");
+    debug!(kind, pooled, "Accepted operation for gossip");
     Ok(())
 }
 
@@ -455,17 +500,14 @@ mod tests {
             test_state::{sign_for, with_signing_validators_at},
         },
     };
-    use ethlambda_types::{
-        beacon::{
-            constants::{
-                DOMAIN_BEACON_PROPOSER, DOMAIN_BLS_TO_EXECUTION_CHANGE, DOMAIN_VOLUNTARY_EXIT,
-            },
-            containers::{BeaconState, capella::BLSToExecutionChange},
-            fork::ForkName,
-            primitives::ExecutionAddress,
-            signing::{compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch},
+    use ethlambda_types::beacon::{
+        constants::{
+            DOMAIN_BEACON_PROPOSER, DOMAIN_BLS_TO_EXECUTION_CHANGE, DOMAIN_VOLUNTARY_EXIT,
         },
-        primitives::HashTreeRoot as _,
+        containers::{BeaconState, capella::BLSToExecutionChange},
+        fork::ForkName,
+        primitives::ExecutionAddress,
+        signing::{compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch},
     };
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
@@ -949,5 +991,148 @@ mod tests {
         let (status, json) = post(&fixture, ATTESTER_SLASHINGS, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json["message"], "invalid request body");
+    }
+
+    /// From PQ on, a PQ attester slashing whose proofs verify is pooled and
+    /// gossiped as PQ's, with the validators fork choice is to stop counting,
+    /// and the pool list answers with it under `pq`. One whose proof fails is
+    /// refused, and neither pooled nor gossiped. Submitted again, the pooled
+    /// one is answered without being validated or gossiped a second time.
+    #[tokio::test]
+    async fn a_valid_pq_attester_slashing_is_pooled_and_published_once() {
+        use ethlambda_crypto::lean_xmss;
+        use ethlambda_state_transition::beacon::helpers::{
+            pq::attestation_message, test_state::with_validators_at,
+        };
+        use ethlambda_types::beacon::{
+            config::Config,
+            containers::shared::{AttestationData, Checkpoint},
+            primitives::{Root, XmssPubkey, XmssSignature},
+        };
+
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Pq, 0);
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let slashed = 5;
+        let slot = state.slot();
+        let vote = |root_byte: u8| AttestationData {
+            slot,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(root_byte),
+            source: Checkpoint::default(),
+            target: Checkpoint {
+                epoch: compute_epoch_at_slot(slot),
+                root: Root::ZERO,
+            },
+        };
+        let (_, leaf) = attestation_message(&state, &vote(1)).unwrap();
+        let secret = lean_xmss::range_key(&[7; 32], leaf as u32, leaf as u32);
+        let BeaconState::Pq(inner) = &mut state else {
+            unreachable!("built at PQ")
+        };
+        inner
+            .validators
+            .get_mut(slashed as usize)
+            .unwrap()
+            .record
+            .pubkey = XmssPubkey(secret.public_key().to_bytes()).to_request_key();
+        state.apply_pending_mutations();
+        let indexed = |data: AttestationData, proven: bool| {
+            let (message, leaf) = attestation_message(&state, &data).unwrap();
+            let proof = if proven {
+                let signature = secret.sign(&message.0, leaf as u32).unwrap();
+                XmssSignature(signature.to_bytes().try_into().unwrap())
+                    .0
+                    .to_vec()
+            } else {
+                Vec::new()
+            };
+            pq::IndexedAttestation {
+                attesting_indices: vec![slashed].into(),
+                data,
+                proof: proof.try_into().unwrap(),
+            }
+        };
+        let slashing = |proven| pq::AttesterSlashing {
+            attestation_1: indexed(vote(1), true),
+            attestation_2: indexed(vote(2), proven),
+        };
+        let (store, _root) = crate::test_utils::beacon_store_with_config(state.clone(), config);
+        let fixture = Fixture {
+            store,
+            state: state.clone(),
+            network: Arc::new(RecordingNetwork::default()),
+        };
+
+        let body = serde_json::to_vec(&slashing(false)).unwrap();
+        let (status, json) = post(&fixture, ATTESTER_SLASHINGS, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json["message"],
+            "PQ attester slashing refused: reject: invalid_operation"
+        );
+        assert!(
+            fixture
+                .store
+                .operation_pool()
+                .pq_attester_slashings()
+                .is_empty()
+        );
+        assert!(fixture.network.pq_gossip.lock().unwrap().is_empty());
+
+        let body = serde_json::to_vec(&slashing(true)).unwrap();
+        let (status, _) = post(&fixture, ATTESTER_SLASHINGS, body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            fixture.store.operation_pool().pq_attester_slashings(),
+            vec![slashing(true)]
+        );
+        assert!(
+            fixture
+                .store
+                .operation_pool()
+                .attester_slashings()
+                .is_empty()
+        );
+        // The anchor is both head and justified checkpoint, so the slashing
+        // holds on the justified state and its validator goes to fork choice.
+        let published = fixture.network.pq_gossip.lock().unwrap().clone();
+        assert!(
+            matches!(
+                &published[..],
+                [PqGossipObject::AttesterSlashing { slashing: published, equivocators }]
+                    if **published == slashing(true) && equivocators == &[slashed]
+            ),
+            "{published:?}"
+        );
+
+        let (status, headers, json) = get(&fixture, ATTESTER_SLASHINGS).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["eth-consensus-version"], "pq");
+        assert_eq!(json["version"], "pq");
+        assert_eq!(json["data"], serde_json::json!([slashing(true)]));
+
+        // Again: answered from the pool.
+        let (status, _) = post(&fixture, ATTESTER_SLASHINGS, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fixture.network.pq_gossip.lock().unwrap().len(), 1);
+    }
+
+    /// The attester slashings route reads a body past axum's 2 MiB default,
+    /// which a PQ slashing's two proofs exceed in JSON, and refuses one past
+    /// its own limit before reading it.
+    #[tokio::test]
+    async fn the_attester_slashings_route_reads_a_pq_sized_body() {
+        let fixture = pq_fixture();
+        // Not a slashing, so it is refused as a body, having been read.
+        let large = vec![b' '; 3 * 1024 * 1024];
+        let (status, json) = post(&fixture, ATTESTER_SLASHINGS, large).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+
+        let too_large = vec![b' '; MAX_ATTESTER_SLASHING_BODY_BYTES + 1];
+        let (status, _) = post(&fixture, ATTESTER_SLASHINGS, too_large).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
