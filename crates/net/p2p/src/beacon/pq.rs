@@ -309,11 +309,10 @@ impl PqValidated {
     pub(crate) fn pool(&self) -> &'static str {
         match self {
             Self::Envelope(_) => "gossip",
-            Self::Aggregate { .. }
-            | Self::Attestation { .. }
-            | Self::PayloadAttestation(_)
-            | Self::ProposerSlashing(_)
-            | Self::AttesterSlashing(_) => "attestation",
+            Self::Aggregate { .. } | Self::Attestation { .. } | Self::PayloadAttestation(_) => {
+                "attestation"
+            }
+            Self::ProposerSlashing(_) | Self::AttesterSlashing(_) => "operation",
             Self::ExecutionPayloadBid { .. } | Self::ProposerPreferences(_) => "builder",
         }
     }
