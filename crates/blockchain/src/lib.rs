@@ -834,6 +834,10 @@ enum NoVerdict {
 /// and holding it would stall the chain against data the network is entitled to
 /// have dropped. Above it, refusing to import without the columns is the point.
 ///
+/// The window is the network's own, read from its config: a devnet may keep
+/// columns for less than mainnet's 4096 epochs, and its other clients prune,
+/// and stop serving, at the depth that config names.
+///
 /// Pre-fulu blocks are never gated: the column matrix does not exist for them,
 /// and their own blob shape has no pipeline here (see [`data_availability_for`]).
 ///
@@ -843,7 +847,7 @@ fn da_check_required_for_slot(block_slot: u64, current_slot: u64, config: &Confi
     let block_epoch = block_slot / preset::slots_per_epoch();
     let current_epoch = current_slot / preset::slots_per_epoch();
     let boundary = current_epoch
-        .saturating_sub(constants::MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS)
+        .saturating_sub(config.min_epochs_for_data_column_sidecars_requests)
         .max(config.fulu_fork_epoch);
     block_epoch >= boundary
 }
@@ -5336,11 +5340,10 @@ mod tests {
         let fulu_start = config.fulu_fork_epoch * preset::slots_per_epoch();
         // Far enough past fulu that the retention window, not the fork, is
         // what sets the boundary.
-        let current_epoch =
-            config.fulu_fork_epoch + constants::MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS + 100;
+        let window = config.min_epochs_for_data_column_sidecars_requests;
+        let current_epoch = config.fulu_fork_epoch + window + 100;
         let current_slot = current_epoch * preset::slots_per_epoch();
-        let boundary_epoch =
-            current_epoch - constants::MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS;
+        let boundary_epoch = current_epoch - window;
 
         // Inside the window: peers MUST be able to serve these, so insisting
         // is fair.
@@ -5376,6 +5379,32 @@ mod tests {
         assert!(!da_check_required_for_slot(
             fulu_start - 1,
             just_after_fork,
+            &config
+        ));
+    }
+
+    /// The window is the config's, not mainnet's: on a network that keeps
+    /// columns for 256 epochs, a block 257 epochs back is not held for
+    /// columns its peers have pruned, as it would be under 4096.
+    #[test]
+    fn the_availability_gate_follows_the_configured_window() {
+        let mut config = Config::mainnet();
+        config.fulu_fork_epoch = 0;
+        let slots_per_epoch = preset::slots_per_epoch();
+        let current_slot = 1_000 * slots_per_epoch;
+        let old_block = (1_000 - 257) * slots_per_epoch;
+        assert!(da_check_required_for_slot(old_block, current_slot, &config));
+
+        config.min_epochs_for_data_column_sidecars_requests = 256;
+        assert!(!da_check_required_for_slot(
+            old_block,
+            current_slot,
+            &config
+        ));
+        let at_boundary = (1_000 - 256) * slots_per_epoch;
+        assert!(da_check_required_for_slot(
+            at_boundary,
+            current_slot,
             &config
         ));
     }
