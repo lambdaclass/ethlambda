@@ -28,7 +28,14 @@
 //! What `produceBlockV4` builds is kept in a small cache, keyed by slot and
 //! block root and holding the current and the previous slot only, so the
 //! envelope and the blobs can be served and published without the caller
-//! sending them back (`Eth-Blob-Data-Included: false`).
+//! sending them back (`Eth-Blob-Data-Included: false`). The cache is bounded
+//! by entries and by bytes as well ([`MAX_CACHED_PAYLOADS`],
+//! [`MAX_CACHED_PAYLOAD_BYTES`]), since a caller can ask for any number of
+//! productions within one slot. Within the two live slots nothing is evicted
+//! to make room: a production that would exceed a bound is answered `503`
+//! instead, so a flood of requests cannot drop a real proposer's payload
+//! before its envelope is fetched or published. Entries are shared rather
+//! than copied when read.
 
 use std::{
     collections::BTreeMap,
@@ -113,13 +120,14 @@ use tracing::{debug, info, warn};
 use crate::beacon::{
     ApiError, BodyEncoding,
     bid_selection::{LocalCandidate, PayloadChoice, bid_total_gwei, choose_payload, wei_u128},
-    builder_config::{BuilderConfig, decode_builder_config},
+    builder_config::{BuilderConfig, decode_builder_config, usable_entries},
     emit_accepted,
     graffiti::{self, OwnVersion},
     proposal::{
         Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, prepared_build, randao_verification,
         refuse_future_slot, require_gloas_slot,
     },
+    ptc::require_gloas_or_absent,
     validator::head,
 };
 use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
@@ -137,6 +145,16 @@ use crate::CustodyColumns as NodeCustodyColumns;
 const BLOCK_WAIT: Duration = Duration::from_secs(4);
 const BLOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// The most productions [`PayloadCache`] holds at once. A validator client
+/// asks once per proposal, so the current and previous slot need two; the
+/// rest is room for retries and for several validator clients on one node.
+const MAX_CACHED_PAYLOADS: usize = 16;
+
+/// The most bytes [`PayloadCache`] holds at once, counting each entry's
+/// envelope (its SSZ size), blobs and cell proofs. One production is at most
+/// tens of MiB (see `MAX_PUBLISH_BODY_BYTES`), so this keeps several.
+const MAX_CACHED_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
+
 /// What `produceBlockV4` built for one block, kept for the envelope endpoints.
 #[derive(Debug, Clone)]
 struct CachedPayload {
@@ -145,24 +163,106 @@ struct CachedPayload {
     cell_proofs: Vec<KzgProof>,
 }
 
-/// The current and previous slots' productions, by `(slot, block root)`.
+impl CachedPayload {
+    /// The bytes this entry holds, as the cache counts them against
+    /// [`MAX_CACHED_PAYLOAD_BYTES`].
+    fn size(&self) -> usize {
+        let blobs: usize = self.blobs.iter().map(Vec::len).sum();
+        let proofs = self.cell_proofs.len() * std::mem::size_of::<KzgProof>();
+        self.envelope.encoded_len() + blobs + proofs
+    }
+}
+
+/// One held production, with the bytes it is counted for.
+#[derive(Debug)]
+struct CacheEntry {
+    size: usize,
+    payload: Arc<CachedPayload>,
+}
+
+#[derive(Debug, Default)]
+struct CacheEntries {
+    by_key: BTreeMap<(Slot, H256), CacheEntry>,
+    bytes: usize,
+}
+
+impl CacheEntries {
+    fn remove(&mut self, key: &(Slot, H256)) {
+        if let Some(entry) = self.by_key.remove(key) {
+            self.bytes -= entry.size;
+        }
+    }
+}
+
+/// Why [`PayloadCache::insert`] did not hold a production: the live slots'
+/// productions already take the cache's room, and none of them is dropped
+/// for a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CacheFull;
+
+/// The current and previous slots' productions, by `(slot, block root)`,
+/// bounded by [`MAX_CACHED_PAYLOADS`] entries and [`MAX_CACHED_PAYLOAD_BYTES`]
+/// bytes. Entries are shared: reading one copies no blob.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PayloadCache(Arc<Mutex<BTreeMap<(Slot, H256), CachedPayload>>>);
+pub(crate) struct PayloadCache(Arc<Mutex<CacheEntries>>);
 
 impl PayloadCache {
-    fn insert(&self, slot: Slot, block_root: H256, payload: CachedPayload) {
-        let mut entries = self.0.lock().expect("payload cache lock poisoned");
-        entries.insert((slot, block_root), payload);
+    /// Hold `payload` for `(slot, block_root)`, replacing what was held for
+    /// that pair, after dropping every slot before the previous one.
+    ///
+    /// What is left is live: the current and previous slot's productions,
+    /// whose envelopes their proposers may still fetch or publish. None of
+    /// them is dropped to make room. When holding `payload` too would exceed
+    /// [`MAX_CACHED_PAYLOADS`] or [`MAX_CACHED_PAYLOAD_BYTES`], nothing
+    /// changes and the answer is [`CacheFull`]: a caller asking for more
+    /// productions than the cache holds is refused, rather than dropping a
+    /// real proposer's payload before its envelope goes out.
+    fn insert(
+        &self,
+        slot: Slot,
+        block_root: H256,
+        payload: Arc<CachedPayload>,
+    ) -> Result<(), CacheFull> {
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let keep_from = slot.saturating_sub(1);
-        entries.retain(|(held, _), _| *held >= keep_from);
+        let stale: Vec<(Slot, H256)> = cache
+            .by_key
+            .keys()
+            .filter(|(held, _)| *held < keep_from)
+            .copied()
+            .collect();
+        for stale in &stale {
+            cache.remove(stale);
+        }
+
+        let key = (slot, block_root);
+        let size = payload.size();
+        // A replacement takes the room of the entry it replaces.
+        let (replaced_entries, replaced_bytes) = cache
+            .by_key
+            .get(&key)
+            .map_or((0, 0), |entry| (1, entry.size));
+        let entries = cache.by_key.len() - replaced_entries + 1;
+        let bytes = cache.bytes - replaced_bytes + size;
+        if entries > MAX_CACHED_PAYLOADS || bytes > MAX_CACHED_PAYLOAD_BYTES {
+            return Err(CacheFull);
+        }
+        cache.remove(&key);
+        cache.bytes += size;
+        cache.by_key.insert(key, CacheEntry { size, payload });
+        Ok(())
     }
 
-    fn get(&self, slot: Slot, block_root: H256) -> Option<CachedPayload> {
+    fn get(&self, slot: Slot, block_root: H256) -> Option<Arc<CachedPayload>> {
         self.0
             .lock()
-            .expect("payload cache lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_key
             .get(&(slot, block_root))
-            .cloned()
+            .map(|entry| entry.payload.clone())
     }
 }
 
@@ -251,8 +351,10 @@ async fn post_produce_block(
         )
         .into_response();
     };
-    if consensus_version(&headers).is_some_and(|fork| fork != ForkName::Gloas) {
-        return ApiError::BadRequest("Eth-Consensus-Version must be gloas").into_response();
+    // Optional, since a caller may leave it out; given, it must name gloas, and
+    // a value that names no fork at all is refused too.
+    if let Err(err) = require_gloas_or_absent(&headers) {
+        return err.into_response();
     }
     // Ahead of the engine check, like the slot check below: a bad flag is the
     // caller's mistake, a 400 on any node.
@@ -278,7 +380,7 @@ async fn post_produce_block(
         Ok(config) => config,
         Err(err) => return err.into_response(),
     };
-    let builders = builder_config.usable_entries(slot);
+    let builders = usable_entries(&builder_config, slot);
     if builders > 0 {
         debug!(%slot, builders, "Not consulting the builder entries of the block production request");
     }
@@ -335,27 +437,35 @@ async fn post_produce_block(
             payload_value,
         }) => {
             let block_root = block.hash_tree_root();
-            cache.insert(
-                slot,
-                block_root,
-                CachedPayload {
-                    envelope: envelope.clone(),
-                    blobs: built.blobs_bundle.blobs.clone(),
-                    cell_proofs: built.blobs_bundle.proofs.clone(),
-                },
-            );
+            let cached = Arc::new(CachedPayload {
+                envelope,
+                blobs: built.blobs_bundle.blobs,
+                cell_proofs: built.blobs_bundle.proofs,
+            });
+            // Refused rather than made room for: every held production is
+            // still live (see `PayloadCache::insert`).
+            if cache.insert(slot, block_root, cached.clone()).is_err() {
+                warn!(
+                    %slot,
+                    "Payload cache full for the live slots; refusing another production"
+                );
+                return ApiError::ServiceUnavailable(
+                    "the payload cache is full for the current slot; retry shortly",
+                )
+                .into_response();
+            }
             let included = query.include_payload;
             let response = if included {
                 let (Ok(kzg_proofs), Ok(blobs)) = (
-                    CellKzgProofs::try_from(built.blobs_bundle.proofs),
-                    blobs_list(built.blobs_bundle.blobs),
+                    CellKzgProofs::try_from(cached.cell_proofs.clone()),
+                    blobs_list(cached.blobs.clone()),
                 ) else {
                     return ApiError::Internal("the blobs bundle exceeds the block's bounds")
                         .into_response();
                 };
                 let contents = GloasBlockContents {
                     block,
-                    execution_payload_envelope: envelope,
+                    execution_payload_envelope: cached.envelope.clone(),
                     kzg_proofs,
                     blobs,
                 };
@@ -1105,6 +1215,30 @@ async fn get_envelope(
     with_consensus_version(response, ForkName::Gloas)
 }
 
+/// The blobs and cell proofs an envelope's data columns are built from: the
+/// ones the request carried, or the cached production's, shared rather than
+/// copied.
+enum BlobSource {
+    Supplied(Vec<Vec<u8>>, Vec<KzgProof>),
+    Cached(Arc<CachedPayload>),
+}
+
+impl BlobSource {
+    fn blobs(&self) -> &[Vec<u8>] {
+        match self {
+            Self::Supplied(blobs, _) => blobs,
+            Self::Cached(cached) => &cached.blobs,
+        }
+    }
+
+    fn cell_proofs(&self) -> &[KzgProof] {
+        match self {
+            Self::Supplied(_, proofs) => proofs,
+            Self::Cached(cached) => &cached.cell_proofs,
+        }
+    }
+}
+
 pub(crate) fn parse_root(text: &str) -> Option<H256> {
     let bytes: [u8; 32] = hex::decode(text.strip_prefix("0x")?)
         .ok()?
@@ -1309,11 +1443,13 @@ async fn post_envelope_emitting(
     }
 
     let supplied_in_body = supplied.is_some();
-    let (blobs, cell_proofs) = match supplied {
-        Some(supplied) => supplied,
+    let blob_source = match supplied {
+        Some((blobs, cell_proofs)) => BlobSource::Supplied(blobs, cell_proofs),
         None => match cache.get(block_slot, block_root) {
-            Some(cached) => (cached.blobs, cached.cell_proofs),
-            None if bid.blob_kzg_commitments.is_empty() => (Vec::new(), Vec::new()),
+            Some(cached) => BlobSource::Cached(cached),
+            None if bid.blob_kzg_commitments.is_empty() => {
+                BlobSource::Supplied(Vec::new(), Vec::new())
+            }
             None => {
                 return ApiError::BadRequest(
                     "no cached blobs for the block: send them with Eth-Blob-Data-Included: true",
@@ -1322,7 +1458,7 @@ async fn post_envelope_emitting(
             }
         },
     };
-    if blobs.len() != bid.blob_kzg_commitments.len() {
+    if blob_source.blobs().len() != bid.blob_kzg_commitments.len() {
         return ApiError::BadRequest("the blobs do not match the bid's commitments")
             .into_response();
     }
@@ -1356,13 +1492,14 @@ async fn post_envelope_emitting(
                 ));
             }
         }
+        let (blobs, cell_proofs) = (blob_source.blobs(), blob_source.cell_proofs());
         let sidecars = if blobs.is_empty() {
             Vec::new()
         } else {
-            let sidecars = gloas_data_column_sidecars(block_root, block_slot, &blobs, &cell_proofs)
+            let sidecars = gloas_data_column_sidecars(block_root, block_slot, blobs, cell_proofs)
                 .map_err(|_| {
-                    ApiError::BadRequest("the blobs and proofs do not form valid columns")
-                })?;
+                ApiError::BadRequest("the blobs and proofs do not form valid columns")
+            })?;
             // The cell proofs of cached blobs are not verified here: they came
             // from this node's own execution client (`engine_getPayload`'s
             // blobs bundle), which checked them when it admitted their blob
@@ -1619,6 +1756,68 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// `Eth-Consensus-Version` may be left out, but a value that names no
+    /// fork, or one other than gloas, is a 400; a `Content-Type` other than
+    /// the two the endpoint takes is a 415, a near miss included. Past those
+    /// checks a node without an execution client answers 503, which is how
+    /// the accepted cases show they got through.
+    #[tokio::test]
+    async fn the_headers_are_checked_strictly() {
+        let (store, head_slot) = gloas_scheduled_store();
+        let path = format!(
+            "/eth/v4/validator/blocks/{}?randao_reveal=0x{}&include_payload=true",
+            head_slot + 1,
+            "00".repeat(96)
+        );
+        let cases: [(Option<&str>, Option<&str>, StatusCode); 8] = [
+            (
+                None,
+                Some("application/json"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (Some("gloas"), None, StatusCode::SERVICE_UNAVAILABLE),
+            (
+                Some("garbage"),
+                Some("application/json"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (Some(""), Some("application/json"), StatusCode::BAD_REQUEST),
+            (
+                Some("GLOAS"),
+                Some("application/json"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Some("fulu"),
+                Some("application/json"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Some("gloas"),
+                Some("text/plain"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                Some("gloas"),
+                Some("application/octet-streamjunk"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+        ];
+        for (version, content_type, expected) in cases {
+            let mut request = Request::post(&path);
+            if let Some(version) = version {
+                request = request.header("eth-consensus-version", version);
+            }
+            if let Some(content_type) = content_type {
+                request = request.header(header::CONTENT_TYPE, content_type);
+            }
+            let request = request.body(Body::from(EMPTY_CONFIG)).unwrap();
+            let (status, json) = respond(produce_app(store.clone(), None), request).await;
+            assert_eq!(status, expected, "{version:?} {content_type:?}: {json}");
+            assert_eq!(json["code"], expected.as_u16());
+        }
+    }
+
     #[test]
     fn a_builder_config_decodes_as_json_or_ssz() {
         let mut headers = HeaderMap::new();
@@ -1653,19 +1852,108 @@ mod tests {
         let cache = PayloadCache::default();
         let state = state_to_build_on();
         let produced = produce_block(&state, true, Vec::new()).unwrap();
-        let entry = CachedPayload {
+        let entry = Arc::new(CachedPayload {
             envelope: produced.envelope,
             blobs: Vec::new(),
             cell_proofs: Vec::new(),
-        };
+        });
         for slot in [10, 11, 12] {
-            cache.insert(slot, H256::repeat_byte(slot as u8), entry.clone());
+            cache
+                .insert(slot, H256::repeat_byte(slot as u8), entry.clone())
+                .expect("room in the cache");
         }
         assert!(cache.get(10, H256::repeat_byte(10)).is_none());
         assert!(cache.get(11, H256::repeat_byte(11)).is_some());
         assert!(cache.get(12, H256::repeat_byte(12)).is_some());
         // The root is part of the key: a re-orged block gets no envelope.
         assert!(cache.get(12, H256::repeat_byte(99)).is_none());
+    }
+
+    /// A production holding `blob_bytes` of blobs, for the cache's bounds.
+    /// The blob is zeroed memory, which the allocator maps lazily, so even a
+    /// cap-sized one costs the test next to nothing.
+    fn cached_payload(blob_bytes: usize) -> Arc<CachedPayload> {
+        let state = state_to_build_on();
+        let produced = produce_block(&state, true, Vec::new()).unwrap();
+        Arc::new(CachedPayload {
+            envelope: produced.envelope,
+            blobs: vec![vec![0u8; blob_bytes]],
+            cell_proofs: Vec::new(),
+        })
+    }
+
+    fn held(cache: &PayloadCache) -> (usize, usize) {
+        let entries = cache.0.lock().unwrap();
+        (entries.by_key.len(), entries.bytes)
+    }
+
+    /// The live slots' productions are never dropped for a new one: past
+    /// [`MAX_CACHED_PAYLOADS`] a production is refused and every held one is
+    /// still there, replacing a held pair still works, and so does a slot
+    /// whose arrival puts the held ones two slots back, which frees their
+    /// room. What is read back is the entry held, shared rather than copied.
+    #[test]
+    fn live_productions_are_never_dropped_for_a_new_one() {
+        let cache = PayloadCache::default();
+        let entry = cached_payload(0);
+        let root = |i: usize| H256::repeat_byte(i as u8);
+        for i in 0..MAX_CACHED_PAYLOADS {
+            assert_eq!(cache.insert(10, root(i), entry.clone()), Ok(()), "{i}");
+        }
+        let extra = root(MAX_CACHED_PAYLOADS);
+        assert_eq!(cache.insert(10, extra, entry.clone()), Err(CacheFull));
+        assert_eq!(cache.insert(11, extra, entry.clone()), Err(CacheFull));
+        assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
+        for i in 0..MAX_CACHED_PAYLOADS {
+            assert!(cache.get(10, root(i)).is_some(), "live production {i} kept");
+        }
+        assert!(cache.get(10, extra).is_none());
+
+        // The same pair again replaces, and takes no new room.
+        let replacement = cached_payload(0);
+        assert_eq!(cache.insert(10, root(3), replacement.clone()), Ok(()));
+        let read = cache.get(10, root(3)).expect("held");
+        assert!(
+            Arc::ptr_eq(&read, &replacement),
+            "read back shared, not copied"
+        );
+        assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
+
+        // Slot 12 makes slot 10 stale, which frees its room.
+        assert_eq!(cache.insert(12, extra, entry.clone()), Ok(()));
+        assert_eq!(held(&cache).0, 1);
+        assert!(cache.get(10, root(0)).is_none());
+        assert!(cache.get(12, extra).is_some());
+    }
+
+    /// The byte bound works the same way: a production that would take the
+    /// live ones past [`MAX_CACHED_PAYLOAD_BYTES`] is refused and they are
+    /// kept, a replacement counts its bytes once, and one larger than the
+    /// bound on its own is refused even into an empty cache.
+    #[test]
+    fn the_byte_bound_refuses_rather_than_drops() {
+        let cache = PayloadCache::default();
+        let third = MAX_CACHED_PAYLOAD_BYTES / 3 + 1;
+        let root = H256::repeat_byte;
+        assert_eq!(cache.insert(10, root(0), cached_payload(third)), Ok(()));
+        assert_eq!(cache.insert(10, root(1), cached_payload(third)), Ok(()));
+        assert_eq!(
+            cache.insert(10, root(2), cached_payload(third)),
+            Err(CacheFull)
+        );
+        assert!(cache.get(10, root(0)).is_some());
+        assert!(cache.get(10, root(1)).is_some());
+        let (count, bytes) = held(&cache);
+        assert_eq!(count, 2);
+        assert!(bytes <= MAX_CACHED_PAYLOAD_BYTES);
+
+        assert_eq!(cache.insert(10, root(1), cached_payload(third)), Ok(()));
+        assert_eq!(held(&cache), (2, bytes), "counted once");
+
+        let empty = PayloadCache::default();
+        let oversized = cached_payload(MAX_CACHED_PAYLOAD_BYTES + 1);
+        assert_eq!(empty.insert(10, root(9), oversized), Err(CacheFull));
+        assert_eq!(held(&empty), (0, 0));
     }
 
     /// A store holding the built block and its post-state (the way the chain
@@ -2337,15 +2625,17 @@ mod tests {
         // The route layer's own cache cannot be reached from here, so the
         // handler is exercised directly through a router with a seeded one.
         let cache = PayloadCache::default();
-        cache.insert(
-            slot,
-            root,
-            CachedPayload {
-                envelope: produced.envelope.clone(),
-                blobs: Vec::new(),
-                cell_proofs: Vec::new(),
-            },
-        );
+        cache
+            .insert(
+                slot,
+                root,
+                Arc::new(CachedPayload {
+                    envelope: produced.envelope.clone(),
+                    blobs: Vec::new(),
+                    cell_proofs: Vec::new(),
+                }),
+            )
+            .expect("room in the cache");
         let seeded = Router::new()
             .route(
                 "/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}",
@@ -2598,15 +2888,17 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let cache = PayloadCache::default();
-        cache.insert(
-            produced.block.slot,
-            root,
-            CachedPayload {
-                envelope: produced.envelope.clone(),
-                blobs: vec![blob],
-                cell_proofs: proofs.clone(),
-            },
-        );
+        cache
+            .insert(
+                produced.block.slot,
+                root,
+                Arc::new(CachedPayload {
+                    envelope: produced.envelope.clone(),
+                    blobs: vec![blob],
+                    cell_proofs: proofs.clone(),
+                }),
+            )
+            .expect("room in the cache");
         let response = post_envelope_waiting(&store, &p2p, &cache, &headers, &body, wait).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(rejected.envelopes.lock().unwrap().len(), 1);
@@ -2616,15 +2908,17 @@ mod tests {
         let trusted = Arc::new(RecordingNetwork::default());
         let p2p: RpcToP2PRef = trusted.clone();
         let cache = PayloadCache::default();
-        cache.insert(
-            produced.block.slot,
-            root,
-            CachedPayload {
-                envelope: produced.envelope.clone(),
-                blobs: vec![tampered],
-                cell_proofs: proofs,
-            },
-        );
+        cache
+            .insert(
+                produced.block.slot,
+                root,
+                Arc::new(CachedPayload {
+                    envelope: produced.envelope.clone(),
+                    blobs: vec![tampered],
+                    cell_proofs: proofs,
+                }),
+            )
+            .expect("room in the cache");
         let response = post_envelope_waiting(&store, &p2p, &cache, &headers, &body, wait).await;
         assert_eq!(response.status(), StatusCode::OK);
         let published = trusted.envelopes.lock().unwrap();

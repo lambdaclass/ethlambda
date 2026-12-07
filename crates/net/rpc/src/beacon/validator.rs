@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -76,6 +76,42 @@ pub(crate) fn routes() -> Router<Store> {
             "/eth/v1/validator/prepare_beacon_proposer",
             post(post_prepare_beacon_proposer),
         )
+        .route(
+            "/eth/v1/validator/beacon_committee_selections",
+            post(post_beacon_committee_selections),
+        )
+        .route(
+            "/eth/v1/validator/sync_committee_selections",
+            post(post_sync_committee_selections),
+        )
+}
+
+/// `POST /eth/v1/validator/beacon_committee_selections`: a distributed
+/// validator middleware's combined selection proofs. The Beacon API lets a
+/// consensus client leave it unimplemented ("Consensus clients need not
+/// support this endpoint and may return a 501"), and this node does: the
+/// middleware sits between the validator client and the beacon node, and
+/// answers this call itself.
+///
+/// Deliberately takes no body extractor, so nothing a caller sends is read or
+/// buffered just to be refused.
+async fn post_beacon_committee_selections() -> Response {
+    ApiError::NotImplemented(
+        "beacon_committee_selections is served by distributed validator middleware, not by \
+         this beacon node",
+    )
+    .into_response()
+}
+
+/// `POST /eth/v1/validator/sync_committee_selections`: the sync committee
+/// counterpart of [`post_beacon_committee_selections`], left unimplemented
+/// for the same reason and refused the same way, without reading the body.
+async fn post_sync_committee_selections() -> Response {
+    ApiError::NotImplemented(
+        "sync_committee_selections is served by distributed validator middleware, not by \
+         this beacon node",
+    )
+    .into_response()
 }
 
 #[derive(Debug, Serialize)]
@@ -138,7 +174,8 @@ fn sync_duties(
     let clock_period =
         compute_sync_committee_period(compute_epoch_at_slot(crate::beacon::node::wall_slot(store)));
     let requested_period = compute_sync_committee_period(epoch);
-    if requested_period < head_period || requested_period > head_period.max(clock_period) + 1 {
+    let latest_period = head_period.max(clock_period).saturating_add(1);
+    if requested_period < head_period || requested_period > latest_period {
         return Err(ApiError::BadRequest(
             "epoch is outside the sync committee periods the node serves duties for",
         ));
@@ -148,10 +185,16 @@ fn sync_duties(
     // head is behind the clock) is read from a copy of the head advanced to
     // the first epoch of the period before it, whose `next_sync_committee` is
     // the requested one.
-    let state = if requested_period <= head_period + 1 {
+    let state = if requested_period <= head_period.saturating_add(1) {
         head_state
     } else {
-        let first_epoch = (requested_period - 1) * preset::epochs_per_sync_committee_period();
+        // Past the branch above `requested_period >= head_period + 2`, so the
+        // subtraction cannot underflow; the product is bounded by the wall
+        // clock's period, checked above, but is checked all the same.
+        let first_epoch = requested_period
+            .saturating_sub(1)
+            .checked_mul(preset::epochs_per_sync_committee_period())
+            .ok_or(ApiError::BadRequest("epoch is out of range"))?;
         state_for_epoch(store, head_root, first_epoch)?
     };
     let state_period = compute_sync_committee_period(compute_epoch_at_slot(state.slot()));
@@ -242,7 +285,7 @@ fn liveness(store: &Store, epoch: &str, indices: &[String]) -> Result<serde_json
         .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
 
     let current = get_current_store_epoch(store, &store.config());
-    if epoch + 1 < current || epoch > current + 1 {
+    if epoch.saturating_add(1) < current || epoch > current.saturating_add(1) {
         return Err(ApiError::BadRequest(
             "epoch is not the previous, current or next epoch",
         ));
@@ -258,7 +301,7 @@ fn liveness(store: &Store, epoch: &str, indices: &[String]) -> Result<serde_json
         .and_then(|(previous, current, _)| {
             if epoch == state_epoch {
                 Some(current)
-            } else if epoch + 1 == state_epoch {
+            } else if epoch.saturating_add(1) == state_epoch {
                 Some(previous)
             } else {
                 None
@@ -297,6 +340,26 @@ struct CommitteeSubscription {
     is_aggregator: bool,
 }
 
+impl CommitteeSubscription {
+    /// Whether the committee this entry names can exist at all: a slot has
+    /// between one and `MAX_COMMITTEES_PER_SLOT` committees, numbered from
+    /// zero.
+    fn names_a_possible_committee(&self) -> bool {
+        let max = preset::max_committees_per_slot() as u64;
+        (1..=max).contains(&self.committees_at_slot)
+            && self.committee_index < self.committees_at_slot
+    }
+}
+
+/// The last slot of `epoch`, saturating rather than overflowing for an epoch
+/// whose slots do not fit in a `u64`.
+fn last_slot_of_epoch(epoch: Epoch) -> Slot {
+    epoch
+        .saturating_add(1)
+        .saturating_mul(preset::slots_per_epoch())
+        .saturating_sub(1)
+}
+
 /// `POST /eth/v1/validator/beacon_committee_subscriptions`.
 ///
 /// Each aggregator's entry has the node join its committee's attestation
@@ -307,22 +370,56 @@ struct CommitteeSubscription {
 ///
 /// Every entry's validator, aggregator or not, is recorded as attached to
 /// this node: a validator client subscribes for each of its validators' duties
-/// every epoch, which is what fulu validator custody counts.
+/// every epoch, which is what fulu validator custody counts. An index the head
+/// state's registry does not hold is left out of that record, silently (the
+/// Beacon API's own rule for `prepare_beacon_proposer`), so the record is
+/// bounded by the registry rather than by what callers make up.
+///
+/// Every entry must name a committee that can exist at its slot
+/// (`0 < committees_at_slot <= MAX_COMMITTEES_PER_SLOT`, `committee_index <
+/// committees_at_slot`), or the whole request is a `400` and nothing is
+/// recorded or joined.
+///
+/// The subnet is the one the entry's own slot names. How long the node stays
+/// on it is bounded: an aggregator's entry whose slot is already past joins
+/// nothing, and the slot handed to the network as the subscription's end is
+/// at most the last slot of the latest epoch the node serves duties for
+/// ([`epoch_upper_bound`]), so a request naming a slot far in the future
+/// cannot keep the node on a subnet for longer than a duty could need.
 async fn post_committee_subscriptions(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     attached: Option<Extension<AttachedValidators>>,
     Json(subscriptions): Json<Vec<CommitteeSubscription>>,
 ) -> Response {
+    if let Some(index) = subscriptions
+        .iter()
+        .position(|entry| !entry.names_a_possible_committee())
+    {
+        return ApiError::BadRequestDetail(format!(
+            "subscription {index} names a committee that cannot exist at its slot: \
+             committees_at_slot must be between 1 and {}, committee_index below it",
+            preset::max_committees_per_slot()
+        ))
+        .into_response();
+    }
+    let (_head_root, state) = match head(&store) {
+        Ok(found) => found,
+        Err(err) => return err.into_response(),
+    };
     record_attached(
         &store,
         attached,
         subscriptions.iter().map(|entry| entry.validator_index),
+        state.validator_count(),
     );
     let config = store.config();
+    let head_epoch = compute_epoch_at_slot(state.slot());
+    let last_slot = last_slot_of_epoch(epoch_upper_bound(&store, head_epoch));
+    let now = crate::beacon::node::wall_slot(&store);
     let subnets: Vec<(u64, Slot)> = subscriptions
         .iter()
-        .filter(|entry| entry.is_aggregator)
+        .filter(|entry| entry.is_aggregator && entry.slot >= now)
         .map(|entry| {
             let subnet_id = compute_subnet_for_attestation(
                 entry.committees_at_slot,
@@ -330,7 +427,7 @@ async fn post_committee_subscriptions(
                 entry.committee_index,
                 &config,
             );
-            (subnet_id, entry.slot)
+            (subnet_id, entry.slot.min(last_slot))
         })
         .collect();
     if !subnets.is_empty() && p2p.subscribe_attestation_subnets(subnets).is_err() {
@@ -352,18 +449,34 @@ struct ProposerPreparation {
 /// `POST /eth/v1/validator/prepare_beacon_proposer`: record where each
 /// validator's block rewards should be paid, and that each validator is
 /// attached to this node (for validator custody).
+///
+/// An index the head state's registry does not hold is skipped without an
+/// error, as the Beacon API requires ("the beacon node MUST NOT return an
+/// error if a validator is unknown"). Skipped rather than stored, so neither
+/// record grows past the registry with indices a caller made up; a validator
+/// client sends its preparations again every epoch, so one whose deposit the
+/// head has not processed yet is recorded once it has.
 async fn post_prepare_beacon_proposer(
     State(store): State<Store>,
     Extension(fee_recipients): Extension<FeeRecipients>,
     attached: Option<Extension<AttachedValidators>>,
     Json(preparations): Json<Vec<ProposerPreparation>>,
 ) -> Response {
+    let known = match head(&store) {
+        Ok((_head_root, state)) => state.validator_count(),
+        Err(err) => return err.into_response(),
+    };
+    let preparations: Vec<ProposerPreparation> = preparations
+        .into_iter()
+        .filter(|preparation| is_registered(preparation.validator_index, known))
+        .collect();
     record_attached(
         &store,
         attached,
         preparations
             .iter()
             .map(|preparation| preparation.validator_index),
+        known,
     );
     for preparation in preparations {
         fee_recipients.insert(preparation.validator_index, preparation.fee_recipient);
@@ -371,7 +484,14 @@ async fn post_prepare_beacon_proposer(
     axum::http::StatusCode::OK.into_response()
 }
 
-/// Record `indices` as attached to this node at the wall clock's epoch.
+/// Whether `index` names a validator in a registry of `known` validators.
+fn is_registered(index: ValidatorIndex, known: usize) -> bool {
+    usize::try_from(index).is_ok_and(|index| index < known)
+}
+
+/// Record those of `indices` a registry of `known` validators holds as
+/// attached to this node at the wall clock's epoch. The rest are dropped, so
+/// the set stays bounded by the registry.
 ///
 /// The set is optional so a router built without it (a test's, say) still
 /// answers both endpoints: without the p2p layer that reads it, nothing would.
@@ -379,13 +499,17 @@ fn record_attached(
     store: &Store,
     attached: Option<Extension<AttachedValidators>>,
     indices: impl IntoIterator<Item = ValidatorIndex>,
+    known: usize,
 ) {
     // The wall clock's epoch, the one validator custody expires the set by:
     // the store's clock trails it while the chain actor's mailbox is backed
     // up, and a mention stamped with it would be dropped as already old.
     if let Some(Extension(attached)) = attached {
         let epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(store));
-        attached.record(indices, epoch);
+        let registered = indices
+            .into_iter()
+            .filter(|index| is_registered(*index, known));
+        attached.record(registered, epoch);
     }
 }
 
@@ -453,7 +577,7 @@ pub(crate) fn require_execution_client(engine: &Option<EngineClient>) -> Result<
 /// lagging clock, where refusing it would be a regression.
 pub(crate) fn epoch_upper_bound(store: &Store, head_epoch: Epoch) -> Epoch {
     let clock_epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(store));
-    head_epoch.max(clock_epoch) + 1
+    head_epoch.max(clock_epoch).saturating_add(1)
 }
 
 /// The head's post-state advanced through empty slots to the first slot of
@@ -463,7 +587,7 @@ pub(crate) fn epoch_upper_bound(store: &Store, head_epoch: Epoch) -> Epoch {
 ///
 /// Runs `process_slots` on a miss, which is seconds on a mainnet registry, so
 /// callers run on a blocking thread.
-fn state_for_epoch(
+pub(crate) fn state_for_epoch(
     store: &Store,
     head_root: H256,
     epoch: Epoch,
@@ -604,7 +728,7 @@ fn proposer_duties(
     // The lookahead holds the state's own epoch and the next `MIN_SEED_LOOKAHEAD`.
     // A later epoch the wall clock already allows (the head is behind it) is
     // read from the head advanced to the first epoch whose lookahead covers it.
-    let state = if epoch > head_epoch + preset::MIN_SEED_LOOKAHEAD {
+    let state = if epoch > head_epoch.saturating_add(preset::MIN_SEED_LOOKAHEAD) {
         state_for_epoch(store, head_root, epoch - preset::MIN_SEED_LOOKAHEAD)?
     } else {
         head_state.clone()
@@ -648,7 +772,7 @@ fn proposer_duties(
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent.slot(epoch))?;
     Ok(serde_json::json!({
         "dependent_root": dependent_root,
-        "execution_optimistic": store.is_beacon_optimistic(head_root),
+        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, head_root),
         "data": duties,
     }))
 }
@@ -717,7 +841,7 @@ fn attester_duties(
     let (head_root, head_state) = head(store)?;
 
     let head_epoch = compute_epoch_at_slot(head_state.slot());
-    if epoch + 1 < head_epoch || epoch > epoch_upper_bound(store, head_epoch) {
+    if epoch.saturating_add(1) < head_epoch || epoch > epoch_upper_bound(store, head_epoch) {
         return Err(ApiError::BadRequest(
             "epoch is outside the range the node serves duties for",
         ));
@@ -725,7 +849,7 @@ fn attester_duties(
 
     // The head answers as it is up to its next epoch (see the endpoint's doc);
     // beyond that it is advanced to the start of the epoch before `epoch`.
-    let state = if epoch > head_epoch + 1 {
+    let state = if epoch > head_epoch.saturating_add(1) {
         state_for_epoch(store, head_root, epoch - 1)?
     } else {
         head_state.clone()
@@ -764,7 +888,7 @@ fn attester_duties(
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent_slot)?;
     Ok(serde_json::json!({
         "dependent_root": dependent_root,
-        "execution_optimistic": store.is_beacon_optimistic(head_root),
+        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, head_root),
         "data": duties,
     }))
 }
@@ -804,18 +928,33 @@ struct AttestationDataQuery {
 ///
 /// So is every request, with a `503`, on a node run without an execution
 /// client (see [`require_execution_client`]). Block production refuses the
-/// same way, for its own reason.
+/// same way, for its own reason. A query without a `slot`, or with a value
+/// that is not an unsigned integer, is a `400` in the Beacon API's error
+/// shape.
+///
+/// Computed on a blocking thread: an attestation for a slot in an epoch the
+/// head has not reached advances the head state across the boundary, epoch
+/// processing included, which on a mainnet registry is seconds of work on a
+/// cache miss.
 async fn get_attestation_data(
-    Query(query): Query<AttestationDataQuery>,
+    query: Result<Query<AttestationDataQuery>, QueryRejection>,
     State(store): State<Store>,
     Extension(engine): Extension<Option<EngineClient>>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return ApiError::BadRequest(
+            "slot is required, and committee_index when given, as unsigned integers",
+        )
+        .into_response();
+    };
     if let Err(err) = require_execution_client(&engine) {
         return err.into_response();
     }
-    match attestation_data(&store, query.slot) {
-        Ok(data) => crate::json_response(serde_json::json!({ "data": data })),
-        Err(err) => err.into_response(),
+    let computed = tokio::task::spawn_blocking(move || attestation_data(&store, query.slot)).await;
+    match computed {
+        Ok(Ok(data)) => crate::json_response(serde_json::json!({ "data": data })),
+        Ok(Err(err)) => err.into_response(),
+        Err(_) => ApiError::Internal("computing the attestation data failed").into_response(),
     }
 }
 
@@ -824,7 +963,7 @@ fn attestation_data(store: &Store, slot: Slot) -> Result<AttestationData, ApiErr
     if slot < state.slot() {
         return Err(ApiError::BadRequest("slot is before the head block"));
     }
-    if slot > crate::beacon::node::wall_slot(store) + 1 {
+    if slot > crate::beacon::node::wall_slot(store).saturating_add(1) {
         return Err(ApiError::BadRequest("slot is in the future"));
     }
     require_validated(store, head_root)?;
@@ -1577,7 +1716,9 @@ mod tests {
     /// plain attester's joins nothing.
     #[tokio::test]
     async fn only_aggregators_join_their_committee_subnet() {
-        let (store, _) = beacon_store_at(fulu_state());
+        // The wall clock a slot before the subscriptions' slot: one whose slot
+        // has passed joins nothing (see the bounded-in-time test below).
+        let (store, _) = crate::test_utils::beacon_store_at_clock(fulu_state(), 33);
         let network = Arc::new(crate::test_utils::RecordingNetwork::default());
         let p2p: RpcToP2PRef = network.clone();
         let app = routes().with_state(store).layer(Extension(p2p));
@@ -1775,6 +1916,296 @@ mod tests {
             let uri = format!("/eth/{version}/validator/duties/proposer/{before}");
             let (status, _) = get(state.clone(), &uri).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{version}");
+        }
+    }
+
+    // --- distributed-validator selections ---------------------------------
+
+    /// Both selection endpoints are a 501 in the Beacon API's shape, answered
+    /// without reading the body: a body that never ends still gets its answer.
+    #[tokio::test]
+    async fn the_selection_endpoints_are_a_501_without_reading_the_body() {
+        let (store, _) = beacon_store_at(fulu_state());
+        for path in [
+            "/eth/v1/validator/beacon_committee_selections",
+            "/eth/v1/validator/sync_committee_selections",
+        ] {
+            let endless = Body::from_stream(futures_util::stream::pending::<
+                Result<axum::body::Bytes, std::io::Error>,
+            >());
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .body(endless)
+                .unwrap();
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                routes().with_state(store.clone()).oneshot(request),
+            )
+            .await
+            .expect("answered without reading the body")
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{path}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], 501, "{path}");
+            assert!(json["message"].is_string(), "{path}");
+        }
+    }
+
+    // --- what the two per-epoch calls record ---------------------------------
+
+    /// Indices past the head's registry, `u64::MAX` among them, are skipped
+    /// without an error (the Beacon API forbids one for an unknown validator)
+    /// and stored nowhere, so neither record grows with indices a caller made
+    /// up. The known ones beside them are recorded as before.
+    #[tokio::test]
+    async fn unknown_validator_indices_are_accepted_and_stored_nowhere() {
+        let (store, _) = beacon_store_at(fulu_state());
+        let epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(&store));
+        let fee_recipients = FeeRecipients::default();
+        let attached = AttachedValidators::default();
+        let p2p: RpcToP2PRef = Arc::new(crate::test_utils::RecordingNetwork::default());
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(p2p))
+            .layer(Extension(fee_recipients.clone()))
+            .layer(Extension(attached.clone()));
+        let address = format!("0x{}", "ab".repeat(20));
+        let past_registry = COUNT.to_string();
+        let max = u64::MAX.to_string();
+        let preparations = serde_json::json!([
+            { "validator_index": "7", "fee_recipient": address },
+            { "validator_index": past_registry, "fee_recipient": address },
+            { "validator_index": max, "fee_recipient": address },
+        ]);
+        let subscription = |index: &str| {
+            serde_json::json!({ "validator_index": index, "committee_index": "0",
+                "committees_at_slot": "1", "slot": "33", "is_aggregator": false })
+        };
+        let subscriptions = serde_json::json!([
+            subscription(&max),
+            subscription(&past_registry),
+            subscription("5")
+        ]);
+        for (uri, body) in [
+            ("/eth/v1/validator/prepare_beacon_proposer", preparations),
+            (
+                "/eth/v1/validator/beacon_committee_subscriptions",
+                subscriptions,
+            ),
+        ] {
+            let request = Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
+
+        let paid = ExecutionAddress::from_slice(&[0xab; 20]);
+        assert_eq!(fee_recipients.prepared(7), Some(paid));
+        assert_eq!(fee_recipients.prepared(COUNT as u64), None);
+        assert_eq!(fee_recipients.prepared(u64::MAX), None);
+        assert_eq!(attached.at(epoch), vec![5, 7]);
+    }
+
+    /// A subscription naming a committee that cannot exist at its slot (none
+    /// at all, more than `MAX_COMMITTEES_PER_SLOT`, or an index past the
+    /// count) refuses the whole request, and nothing is recorded or joined,
+    /// the well-formed entry beside it included.
+    #[tokio::test]
+    async fn an_impossible_committee_refuses_the_whole_request() {
+        let max_committees = preset::max_committees_per_slot() as u64;
+        let too_many = (max_committees + 1).to_string();
+        let max = u64::MAX.to_string();
+        for (committee_index, committees_at_slot) in [
+            ("0", "0"),
+            ("0", too_many.as_str()),
+            ("4", "4"),
+            (max.as_str(), "1"),
+            ("0", max.as_str()),
+        ] {
+            let (store, _) = crate::test_utils::beacon_store_at_clock(fulu_state(), 33);
+            let epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(&store));
+            let network = Arc::new(crate::test_utils::RecordingNetwork::default());
+            let p2p: RpcToP2PRef = network.clone();
+            let attached = AttachedValidators::default();
+            let app = routes()
+                .with_state(store)
+                .layer(Extension(p2p))
+                .layer(Extension(attached.clone()));
+            let body = serde_json::json!([
+                { "validator_index": "1", "committee_index": "0", "committees_at_slot": "1",
+                  "slot": "40", "is_aggregator": true },
+                { "validator_index": "2", "committee_index": committee_index,
+                  "committees_at_slot": committees_at_slot, "slot": "40", "is_aggregator": true },
+            ]);
+            let request = Request::post("/eth/v1/validator/beacon_committee_subscriptions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let case = format!("{committee_index} of {committees_at_slot}");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{case}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], 400, "{case}");
+            assert!(network.subscriptions.lock().unwrap().is_empty(), "{case}");
+            assert!(attached.at(epoch).is_empty(), "{case}");
+        }
+    }
+
+    /// How long an aggregator's subscription keeps the node on its subnet is
+    /// bounded (issue #814): a slot past the latest epoch duties are served
+    /// for ends at that epoch's last slot, `u64::MAX` included, while the
+    /// subnet is still the one the entry's own slot names; a slot that has
+    /// passed joins nothing.
+    #[tokio::test]
+    async fn an_aggregators_subscription_is_bounded_in_time() {
+        // Head at the first slot of epoch 1, the wall clock at slot 40 (also
+        // epoch 1): duties are served up to epoch 2, whose last slot is 95.
+        let (store, _) = crate::test_utils::beacon_store_at_clock(fulu_state(), 40);
+        let last_slot = compute_start_slot_at_epoch(3) - 1;
+        let config = store.config();
+        let network = Arc::new(crate::test_utils::RecordingNetwork::default());
+        let p2p: RpcToP2PRef = network.clone();
+        let app = routes().with_state(store).layer(Extension(p2p));
+        let entry = |committee: u64, slot: u64| {
+            serde_json::json!({ "validator_index": "1", "committee_index": committee.to_string(),
+                "committees_at_slot": "4", "slot": slot.to_string(), "is_aggregator": true })
+        };
+        let far = 1_000_000;
+        let body = serde_json::json!([
+            entry(3, u64::MAX),
+            entry(2, far),
+            entry(1, 10),
+            entry(0, 60),
+        ]);
+        let request = Request::post("/eth/v1/validator/beacon_committee_subscriptions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let subnet =
+            |committee: u64, slot: u64| compute_subnet_for_attestation(4, slot, committee, &config);
+        assert_eq!(
+            *network.subscriptions.lock().unwrap(),
+            vec![
+                (subnet(3, u64::MAX), last_slot),
+                (subnet(2, far), last_slot),
+                (subnet(0, 60), 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_slot_of_an_epoch_saturates() {
+        let slots = preset::slots_per_epoch();
+        assert_eq!(last_slot_of_epoch(0), slots - 1);
+        assert_eq!(last_slot_of_epoch(2), 3 * slots - 1);
+        assert_eq!(last_slot_of_epoch(u64::MAX), u64::MAX - 1);
+    }
+
+    // --- gloas execution_optimistic ------------------------------------------
+
+    /// A gloas head built on a payload with no verdict is reported optimistic
+    /// by every duties answer, though it never joined the optimistic set:
+    /// the flag follows the Beacon API's rule for the head block, as every
+    /// other endpoint's does, not the set alone.
+    #[tokio::test]
+    async fn gloas_duties_report_a_head_on_an_unverified_payload_as_optimistic() {
+        let mut state = with_signing_validators_at(ForkName::Gloas, COUNT);
+        let lookahead = initialize_proposer_lookahead(&state).unwrap();
+        let BeaconState::Gloas(gloas) = &mut state else {
+            unreachable!("built as gloas")
+        };
+        gloas.proposer_lookahead = lookahead.try_into().unwrap();
+        let epoch = compute_epoch_at_slot(state.slot());
+        let (store, _root) = crate::test_utils::optimistic_gloas_head(state);
+
+        let requests = [
+            get_request(format!("/eth/v1/validator/duties/proposer/{epoch}")),
+            get_request(format!("/eth/v2/validator/duties/proposer/{epoch}")),
+            Request::post(format!("/eth/v1/validator/duties/attester/{epoch}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"["0"]"#))
+                .unwrap(),
+        ];
+        for request in requests {
+            let uri = request.uri().to_string();
+            let response = routes()
+                .with_state(store.clone())
+                .layer(Extension(SyncStatusController::default()))
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["execution_optimistic"], true, "{uri}");
+        }
+    }
+
+    // --- the largest values --------------------------------------------------
+
+    /// `u64::MAX` as an epoch or a slot is out of range wherever one is taken:
+    /// a 400, never arithmetic that wraps back into range.
+    #[tokio::test]
+    async fn the_largest_epoch_or_slot_is_a_400_everywhere() {
+        let max = u64::MAX;
+        let (store, _) = beacon_store_at(fulu_state());
+        let requests = [
+            get_request(format!("/eth/v1/validator/duties/proposer/{max}")),
+            get_request(format!("/eth/v2/validator/duties/proposer/{max}")),
+            Request::post(format!("/eth/v1/validator/duties/attester/{max}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"["0"]"#))
+                .unwrap(),
+            Request::post(format!("/eth/v1/validator/duties/sync/{max}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"["0"]"#))
+                .unwrap(),
+            Request::post(format!("/eth/v1/validator/liveness/{max}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"["0"]"#))
+                .unwrap(),
+            get_request(format!("/eth/v1/validator/attestation_data?slot={max}")),
+        ];
+        for request in requests {
+            let uri = request.uri().to_string();
+            let response = routes()
+                .with_state(store.clone())
+                .layer(Extension(SyncStatusController::default()))
+                .layer(Extension(idle_engine()))
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], 400, "{uri}");
+        }
+    }
+
+    /// A query `attestation_data` cannot read is a 400 in the Beacon API's
+    /// `{code, message}` shape, not axum's plain-text rejection.
+    #[tokio::test]
+    async fn a_malformed_attestation_data_query_is_a_400_in_the_beacon_shape() {
+        let (store, _) = beacon_store_at(fulu_state_at(0));
+        for query in ["", "?slot=x", "?slot=-1", "?slot=1&committee_index=x"] {
+            let request = get_request(format!("/eth/v1/validator/attestation_data{query}"));
+            let response = routes()
+                .with_state(store.clone())
+                .layer(Extension(idle_engine()))
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], 400, "{query}");
         }
     }
 

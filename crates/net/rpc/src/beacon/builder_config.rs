@@ -1,134 +1,69 @@
 //! The `BuilderConfig` a validator client sends with `produceBlockV4`.
 //!
 //! Its containers are the Beacon API's own (`types/gloas/builder_entry.yaml`
-//! and `request_auth.yaml`), not consensus containers, so they live with the
-//! API. Each has the SSZ form the specification gives and the JSON form with
-//! quoted integers and hex byte strings.
+//! and `request_auth.yaml`), not consensus containers. They live in
+//! `ethlambda_types::beacon::builder`, shared with the validator client that
+//! builds and signs them. Each has the SSZ form the specification gives and
+//! the JSON form with quoted integers and hex byte strings.
 //!
 //! Only the top-level `min_bid` and `builder_boost_factor` are used today: they
 //! govern the bids this node sees over p2p. The `builders` entries (bid
-//! requests to a builder's URL) are decoded and left alone.
+//! requests to a builder's URL, each with the proposer's signed
+//! `BuilderRequestAuth`) are decoded and left alone: this node does not yet ask
+//! builders for bids over HTTP (`docs/spec_deviations.md`).
 
-use axum::http::{HeaderMap, header};
-use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature};
-use libssz_derive::{SszDecode, SszEncode};
-use libssz_types::SszList;
-use serde::{Deserialize, Serialize};
+use axum::http::HeaderMap;
 
-use crate::beacon::ApiError;
+use crate::beacon::{ApiError, BodyEncoding};
 
-pub(crate) const MAX_BUILDER_ENTRIES: usize = 64;
-pub(crate) const MAX_BUILDER_URL_SIZE: usize = 2048;
-pub(crate) const MAX_BUILDER_PUBKEYS: usize = 64;
-pub(crate) const MAX_BUILDER_AUTH_DATA_SIZE: usize = 4096;
+pub(crate) use ethlambda_types::beacon::builder::{BuilderConfig, BuilderEntry};
+#[cfg(test)]
+pub(crate) use ethlambda_types::beacon::builder::{
+    BuilderRequestAuth, MAX_BUILDER_ENTRIES, MAX_BUILDER_URL_SIZE, SignedBuilderRequestAuth,
+};
 
-/// The builder-specs' `BuilderRequestAuth`: opaque authentication bytes and the
-/// slot they authorize.
-#[derive(Debug, Clone, Default, PartialEq, Eq, SszEncode, SszDecode, Serialize, Deserialize)]
-pub(crate) struct BuilderRequestAuth {
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::ssz_hex")]
-    pub(crate) data: SszList<u8, MAX_BUILDER_AUTH_DATA_SIZE>,
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
-    pub(crate) slot: u64,
+/// A non-empty url, non-empty `auth.data` and `auth.message.slot == slot`.
+/// An unusable entry never fails the request: it yields no bid.
+pub(crate) fn is_usable_for(entry: &BuilderEntry, slot: u64) -> bool {
+    !entry.url.is_empty() && !entry.auth.message.data.is_empty() && entry.auth.message.slot == slot
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, SszEncode, SszDecode, Serialize, Deserialize)]
-pub(crate) struct SignedBuilderRequestAuth {
-    pub(crate) message: BuilderRequestAuth,
-    pub(crate) signature: BlsSignature,
+/// How many of `config`'s entries a builder request could be made for at
+/// `slot`.
+pub(crate) fn usable_entries(config: &BuilderConfig, slot: u64) -> usize {
+    config
+        .builders
+        .iter()
+        .filter(|entry| is_usable_for(entry, slot))
+        .count()
 }
 
-/// The URL as the SSZ container holds it (UTF-8 bytes) and JSON writes it (a
-/// string).
-mod url_text {
-    use super::{MAX_BUILDER_URL_SIZE, SszList};
-
-    pub fn serialize<S: serde::Serializer>(
-        value: &SszList<u8, MAX_BUILDER_URL_SIZE>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&String::from_utf8_lossy(value))
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<SszList<u8, MAX_BUILDER_URL_SIZE>, D::Error> {
-        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
-        SszList::try_from(text.into_bytes())
-            .map_err(|_| serde::de::Error::custom("url exceeds MAX_BUILDER_URL_SIZE"))
-    }
-}
-
-/// A per-builder bid request a validator client supplies.
-#[derive(Debug, Clone, Default, PartialEq, Eq, SszEncode, SszDecode, Serialize, Deserialize)]
-pub(crate) struct BuilderEntry {
-    #[serde(with = "url_text")]
-    pub(crate) url: SszList<u8, MAX_BUILDER_URL_SIZE>,
-    pub(crate) auth: SignedBuilderRequestAuth,
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
-    pub(crate) builder_pubkeys: SszList<BlsPubkey, MAX_BUILDER_PUBKEYS>,
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
-    pub(crate) max_execution_payment: u64,
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
-    pub(crate) min_bid: u64,
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
-    pub(crate) builder_boost_factor: u64,
-}
-
-/// The resolved per-key builder config of one block-production request.
-#[derive(Debug, Clone, Default, PartialEq, Eq, SszEncode, SszDecode, Serialize, Deserialize)]
-pub(crate) struct BuilderConfig {
-    /// Minimum total payment, in Gwei, accepted from a p2p bid.
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
-    pub(crate) min_bid: u64,
-    /// Percentage multiplier applied to a p2p bid against the local build.
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
-    pub(crate) builder_boost_factor: u64,
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
-    pub(crate) builders: SszList<BuilderEntry, MAX_BUILDER_ENTRIES>,
-}
-
-impl BuilderEntry {
-    /// A non-empty url, non-empty `auth.data` and `auth.message.slot == slot`.
-    /// An unusable entry never fails the request: it yields no bid.
-    pub(crate) fn is_usable_for(&self, slot: u64) -> bool {
-        !self.url.is_empty() && !self.auth.message.data.is_empty() && self.auth.message.slot == slot
-    }
-}
-
-impl BuilderConfig {
-    /// How many entries a builder request could be made for at `slot`.
-    pub(crate) fn usable_entries(&self, slot: u64) -> usize {
-        self.builders
-            .iter()
-            .filter(|entry| entry.is_usable_for(slot))
-            .count()
-    }
-}
-
-/// Decodes the request body as a `BuilderConfig`: SSZ for an
-/// `application/octet-stream` body, JSON otherwise (what a client with no
-/// `Content-Type` sends). A missing or undecodable body is a 400.
+/// Decodes the request body as a `BuilderConfig`, by its `Content-Type` as
+/// every submission endpoint reads it ([`BodyEncoding::from_headers`]): SSZ
+/// for `application/octet-stream`, JSON for `application/json` or no
+/// `Content-Type` at all. Any other media type is a 415, so a type that only
+/// begins like one of the two (`application/octet-streamjunk`) is not taken
+/// for it. A missing or undecodable body is a 400.
 pub(crate) fn decode_builder_config(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<BuilderConfig, ApiError> {
     let invalid = || ApiError::BadRequest("the body is not a BuilderConfig");
-    let ssz = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with(crate::SSZ_CONTENT_TYPE));
-    if ssz {
-        <BuilderConfig as libssz::SszDecode>::from_ssz_bytes(body).map_err(|_| invalid())
-    } else {
-        serde_json::from_slice(body).map_err(|_| invalid())
+    match BodyEncoding::from_headers(headers)? {
+        BodyEncoding::Ssz => {
+            <BuilderConfig as libssz::SszDecode>::from_ssz_bytes(body).map_err(|_| invalid())
+        }
+        BodyEncoding::Json => serde_json::from_slice(body).map_err(|_| invalid()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::header;
+    use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature};
     use libssz::SszEncode as _;
+    use libssz_types::SszList;
 
     fn entry(url: &str, data: &[u8], slot: u64) -> BuilderEntry {
         BuilderEntry {
@@ -206,10 +141,10 @@ mod tests {
             entry("https://b.example", b"auth", slot + 1),
         ];
         for bad in &unusable {
-            assert!(!bad.is_usable_for(slot));
+            assert!(!is_usable_for(bad, slot));
         }
         let usable = entry("https://b.example", b"auth", slot);
-        assert!(usable.is_usable_for(slot));
+        assert!(is_usable_for(&usable, slot));
         let original = config(vec![
             unusable[0].clone(),
             unusable[1].clone(),
@@ -219,7 +154,7 @@ mod tests {
         let json = serde_json::to_vec(&original).unwrap();
         let decoded = decode_builder_config(&HeaderMap::new(), &json).unwrap();
         assert_eq!(decoded, original);
-        assert_eq!(decoded.usable_entries(slot), 1);
+        assert_eq!(usable_entries(&decoded, slot), 1);
         let ssz = decode_builder_config(&ssz_headers(), &original.to_ssz()).unwrap();
         assert_eq!(ssz, original);
     }
@@ -260,6 +195,36 @@ mod tests {
         assert!(
             decode_builder_config(&HeaderMap::new(), &serde_json::to_vec(&json).unwrap()).is_err()
         );
+    }
+
+    /// Only the two media types the endpoint takes are decoded; anything
+    /// else, a type that merely starts like one of them included, is a 415
+    /// rather than a guess. Parameters after `;` are allowed.
+    #[test]
+    fn an_unsupported_content_type_is_a_415() {
+        let body = br#"{"min_bid":"0","builder_boost_factor":"0","builders":[]}"#;
+        for content_type in [
+            "text/plain",
+            "application/octet-streamjunk",
+            "application/jsonx",
+            "multipart/form-data",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+            assert!(
+                matches!(
+                    decode_builder_config(&headers, body),
+                    Err(ApiError::UnsupportedMediaType(_))
+                ),
+                "{content_type}"
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "application/json; charset=utf-8".parse().unwrap(),
+        );
+        assert!(decode_builder_config(&headers, body).is_ok());
     }
 
     #[test]

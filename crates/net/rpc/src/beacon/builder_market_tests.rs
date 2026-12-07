@@ -621,6 +621,66 @@ async fn a_bid_won_block_is_served_as_ssz_too() {
     assert_eq!(block.body.signed_execution_payload_bid, bid);
 }
 
+/// Once the live slot's productions fill the payload cache, another
+/// production is a 503 and every one already held is still served: a flood of
+/// requests within a slot cannot drop a real proposer's payload before its
+/// envelope is fetched or published.
+#[tokio::test]
+async fn a_full_payload_cache_refuses_a_production_rather_than_drop_a_live_one() {
+    let world = World::proposing();
+    let engine = fake_engine(GWEI, false).await;
+    let app = world.app(Some(&engine));
+    let reveal = randao_reveal(&world.advanced());
+    // A graffiti of its own per request, so each builds a block of its own.
+    let produce = |i: usize| {
+        Request::post(format!(
+            "/eth/v4/validator/blocks/{SLOT}?randao_reveal=0x{}&include_payload=false&graffiti=0x{:02x}{}",
+            hex::encode(reveal.0),
+            i,
+            "00".repeat(31)
+        ))
+        .header("eth-consensus-version", "gloas")
+        .header("content-type", "application/json")
+        .header("accept", "application/octet-stream")
+        .body(Body::from(builder_config(0, 100)))
+        .unwrap()
+    };
+
+    let mut roots = Vec::new();
+    for i in 0..super::MAX_CACHED_PAYLOADS {
+        let reply = send(&app, produce(i)).await;
+        assert_eq!(reply.status, StatusCode::OK, "production {i}");
+        roots.push(
+            BeaconBlock::from_ssz_bytes(&reply.body)
+                .unwrap()
+                .hash_tree_root(),
+        );
+    }
+    let distinct: std::collections::HashSet<_> = roots.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        roots.len(),
+        "every production is a block of its own"
+    );
+
+    let reply = send(&app, produce(super::MAX_CACHED_PAYLOADS)).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.json()["code"], 503);
+
+    for root in roots {
+        let reply = send(
+            &app,
+            Request::get(format!(
+                "/eth/v1/validator/execution_payload_envelopes/{SLOT}/{root:?}"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{root:?} is still served");
+    }
+}
+
 #[tokio::test]
 async fn nothing_is_cached_for_a_bid_block_and_a_self_build_envelope_for_it_is_refused() {
     let world = World::proposing();
@@ -1517,7 +1577,8 @@ async fn preferences_with_a_bad_header_type_body_or_count_are_refused() {
 // ---------------------------------------------------------------------------
 
 /// Every new route answers something other than a 500 through the layer set
-/// the production server applies, and the phase-2 route does not exist.
+/// the production server applies, `builder_preferences` among them: without
+/// its required `Eth-Consensus-Version` it is the endpoint's own 400.
 #[tokio::test]
 async fn the_new_routes_are_wired_with_the_production_layers() {
     use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
@@ -1558,7 +1619,7 @@ async fn the_new_routes_are_wired_with_the_production_layers() {
             .unwrap(),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

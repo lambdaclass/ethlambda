@@ -34,7 +34,6 @@ use ethlambda_state_transition::beacon::{
     helpers::{accessors::get_block_root_at_slot, gloas::get_ptc_assignments},
     payload_attestation_pool::SharedPayloadAttestationPool,
     preset,
-    stf::process_slots,
 };
 use ethlambda_storage::Store;
 use ethlambda_types::{
@@ -57,7 +56,7 @@ use crate::{
     CustodyColumns,
     beacon::{
         ApiError, copy_if_listened, decode_list, emit_accepted,
-        validator::{head, require_execution_client, require_validated},
+        validator::{head, require_execution_client, require_validated, state_for_epoch},
     },
     shared::content::{Encoding, ssz_response, with_consensus_version},
 };
@@ -197,6 +196,17 @@ fn ptc_duties(
         ));
     }
 
+    // A gloas epoch more than one before the head state's is refused before
+    // anything is read off the state: its committee is not in the state's
+    // window. A pre-gloas epoch has no committee to read, so it is answered
+    // (empty, below) as long as its dependent root still is.
+    let gloas_epoch = epoch >= config.gloas_fork_epoch;
+    if gloas_epoch && epoch.saturating_add(1) < state_epoch {
+        return Err(ApiError::BadRequest(
+            "epoch is more than one before the head state's",
+        ));
+    }
+
     // The fork epoch's committee is fixed by the last state before the fork,
     // every other epoch's by the end of the epoch before the previous one. Both
     // saturate to the genesis block's slot.
@@ -205,40 +215,41 @@ fn ptc_duties(
     } else {
         compute_start_slot_at_epoch(epoch.saturating_sub(1)).saturating_sub(1)
     };
+    // Outside the state's root window only for an epoch far behind the head,
+    // which is the caller's to fix (a `400`), not the node's failure.
     let dependent_root = if dependent_slot >= head_state.slot() {
         head_root
     } else {
-        get_block_root_at_slot(&head_state, dependent_slot)
-            .map_err(|_| ApiError::Internal("dependent slot is outside the state's root window"))?
+        get_block_root_at_slot(&head_state, dependent_slot).map_err(|_| {
+            ApiError::BadRequest(
+                "epoch is too far before the head state for its dependent root to be known",
+            )
+        })?
     };
     let respond = |duties: Vec<PtcDuty>| {
         serde_json::json!({
             "dependent_root": dependent_root,
-            "execution_optimistic": store.is_beacon_optimistic(head_root),
+            "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, head_root),
             "data": duties,
         })
     };
 
     // Before gloas there is no committee: an empty `200`, not an error, so a
     // client can ask every epoch.
-    if epoch < config.gloas_fork_epoch {
+    if !gloas_epoch {
         return Ok(respond(Vec::new()));
     }
-    if epoch + 1 < state_epoch {
-        return Err(ApiError::BadRequest(
-            "epoch is more than one before the head state's",
-        ));
-    }
 
+    // Otherwise the head advanced to the epoch's first slot, through fork
+    // choice's checkpoint-state cache (`attestation_data` and the attester
+    // duties read the same entries), so a repeated request does no epoch
+    // processing.
     let readable_from_head = matches!(*head_state, BeaconState::Gloas(_))
-        && epoch <= state_epoch + preset::MIN_SEED_LOOKAHEAD;
+        && epoch <= state_epoch.saturating_add(preset::MIN_SEED_LOOKAHEAD);
     let state: Arc<BeaconState> = if readable_from_head {
         head_state
     } else {
-        let mut advanced = (*head_state).clone();
-        process_slots(&mut advanced, start_slot, &config)
-            .map_err(|_| ApiError::Internal("advancing the head state failed"))?;
-        Arc::new(advanced)
+        state_for_epoch(store, head_root, epoch)?
     };
 
     let assignments = get_ptc_assignments(&state, epoch, wanted, &config)
@@ -504,7 +515,7 @@ async fn post_pool_payload_attestations(
 
 /// `Eth-Consensus-Version` is optional here, and must name gloas when given:
 /// the container exists from that fork alone.
-fn require_gloas_or_absent(headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn require_gloas_or_absent(headers: &HeaderMap) -> Result<(), ApiError> {
     let Some(value) = headers.get("eth-consensus-version") else {
         return Ok(());
     };
@@ -887,12 +898,23 @@ mod tests {
         let state = fulu_state();
         let head_epoch = compute_epoch_at_slot(state.slot());
         let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, head_epoch + 1);
-        let (store, _root) = crate::test_utils::beacon_store_with_config(state, config);
+        let (store, head_root) = crate::test_utils::beacon_store_with_config(state, config);
         let everyone = everyone();
 
         let reply = request(store.clone(), duties_request(head_epoch + 1, &everyone)).await;
 
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        // Advanced through fork choice's checkpoint-state cache, so a repeated
+        // request (or attestation data for that epoch) does no epoch
+        // processing again.
+        let key = ethlambda_storage::CacheKey::CheckpointState {
+            epoch: head_epoch + 1,
+            root: head_root,
+        };
+        assert!(
+            store.cached_state(key).is_some(),
+            "the advanced state is cached"
+        );
         let duties = reply.json()["data"].as_array().unwrap().clone();
         assert!(
             !duties.is_empty(),
@@ -906,6 +928,71 @@ mod tests {
         // The fulu epoch itself has none.
         let reply = request(store, duties_request(head_epoch, &everyone)).await;
         assert_eq!(reply.json()["data"], serde_json::json!([]));
+    }
+
+    /// An epoch far enough back that its dependent slot has left the head
+    /// state's root window is the caller's mistake, a 400, not a failure to
+    /// read that window (a 500). The epoch before the head's is still served.
+    #[tokio::test]
+    async fn an_ancient_epoch_is_a_400_not_a_500() {
+        let mut state = gloas_state();
+        let BeaconState::Gloas(inner) = &mut state else {
+            unreachable!("built as gloas")
+        };
+        let state_epoch = 300;
+        inner.slot = compute_start_slot_at_epoch(state_epoch);
+        let (store, _) = store_with_head(state, gloas_config(), 0);
+        for epoch in [0, 10, state_epoch - 2] {
+            let reply = request(store.clone(), duties_request(epoch, r#"["1"]"#)).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "epoch {epoch}");
+            assert_eq!(reply.json()["code"], 400, "epoch {epoch}");
+        }
+        let reply = request(store, duties_request(state_epoch - 1, r#"["1"]"#)).await;
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+
+    /// A pre-gloas epoch more than one before the head's is still answered,
+    /// empty, while its dependent root is in the head state's root window, as
+    /// it was before gloas epochs were checked for age; one far enough back
+    /// that the root has left the window is the caller's mistake, a 400, not
+    /// a 500.
+    #[tokio::test]
+    async fn an_old_pre_gloas_epoch_is_empty_while_its_root_is_known() {
+        let mut state = gloas_state();
+        let BeaconState::Gloas(inner) = &mut state else {
+            unreachable!("built as gloas")
+        };
+        let state_epoch = 300;
+        inner.slot = compute_start_slot_at_epoch(state_epoch);
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 400);
+        let recent = state_epoch - 2;
+        let dependent_slot = compute_start_slot_at_epoch(recent - 1) - 1;
+        let expected = get_block_root_at_slot(&state, dependent_slot).unwrap();
+        let (store, _) = store_with_head(state, config, 0);
+
+        let reply = request(store.clone(), duties_request(recent, r#"["1"]"#)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(reply.json()["data"], serde_json::json!([]));
+        assert_eq!(reply.json()["dependent_root"], format!("{expected:?}"));
+
+        for ancient in [0, 10] {
+            let reply = request(store.clone(), duties_request(ancient, r#"["1"]"#)).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "epoch {ancient}");
+            assert_eq!(reply.json()["code"], 400, "epoch {ancient}");
+        }
+    }
+
+    /// A gloas head built on a payload with no verdict is reported optimistic,
+    /// though it never joined the optimistic set: the Beacon API's rule for
+    /// the head block, which the other duties follow too.
+    #[tokio::test]
+    async fn a_head_on_an_unverified_payload_is_reported_optimistic() {
+        let state = gloas_state();
+        let epoch = compute_epoch_at_slot(state.slot());
+        let (store, _) = crate::test_utils::optimistic_gloas_head(state);
+        let reply = request(store, duties_request(epoch, r#"["1"]"#)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(reply.json()["execution_optimistic"], true);
     }
 
     /// A fulu state with a real proposer lookahead (epoch processing needs it

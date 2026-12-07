@@ -78,6 +78,48 @@ pub struct CipherParams {
     pub iv: String,
 }
 
+/// The largest scrypt `r` (block size) this client derives a key with.
+const MAX_SCRYPT_R: u64 = 64;
+/// The largest scrypt `p` (parallelism) this client derives a key with.
+const MAX_SCRYPT_P: u64 = 16;
+/// The most memory one scrypt derivation may take, `128 * r * n` bytes:
+/// 512 MiB, twice what the standard EIP-2335 parameters (`n = 2^18`, `r = 8`)
+/// take, so every keystore a staking tool writes decrypts.
+const MAX_SCRYPT_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+/// The most PBKDF2 rounds this client runs for one key: the standard
+/// `c = 2^18` with about forty times the headroom.
+const MAX_PBKDF2_ROUNDS: u64 = 10_000_000;
+
+/// Refuse scrypt parameters whose cost is out of bounds, before any memory is
+/// allocated or work done.
+///
+/// A keystore is untrusted input (the keymanager API imports them), and
+/// scrypt's cost is whatever its parameters say: `n = 2^40` would ask for
+/// terabytes, and a `p` of millions would hold a thread for hours, both from
+/// a file a few hundred bytes long. Every product is checked, so no
+/// combination overflows into a small number that passes.
+fn check_scrypt_cost(n: u64, r: u64, p: u64) -> std::result::Result<(), String> {
+    if !(1..=MAX_SCRYPT_R).contains(&r) {
+        return Err(format!("scrypt r={r} is outside 1..={MAX_SCRYPT_R}"));
+    }
+    if !(1..=MAX_SCRYPT_P).contains(&p) {
+        return Err(format!("scrypt p={p} is outside 1..={MAX_SCRYPT_P}"));
+    }
+    // RFC 7914's own bound, `r * p < 2^30`; implied by the two above, and
+    // kept so it holds if either is ever raised.
+    if r.checked_mul(p).is_none_or(|product| product >= 1 << 30) {
+        return Err(format!("scrypt r*p must be below 2^30, got r={r} p={p}"));
+    }
+    let memory = 128u64.checked_mul(r).and_then(|bytes| bytes.checked_mul(n));
+    if memory.is_none_or(|bytes| bytes > MAX_SCRYPT_MEMORY_BYTES) {
+        return Err(format!(
+            "scrypt n={n} r={r} needs more than the {MAX_SCRYPT_MEMORY_BYTES} bytes this client \
+             will allocate to derive one key"
+        ));
+    }
+    Ok(())
+}
+
 impl Keystore {
     /// Parse a keystore from its JSON form.
     pub fn from_json(json: &str) -> Result<Self> {
@@ -174,9 +216,10 @@ impl Keystore {
                         .keystore_error(format!("scrypt n must be a power of two >= 2, got {n}")));
                 }
                 let r = self.u64_param(params, "r")?;
+                let p = self.u64_param(params, "p")?;
+                check_scrypt_cost(n, r, p).map_err(|why| self.keystore_error(why))?;
                 let r = u32::try_from(r)
                     .map_err(|_| self.keystore_error(format!("scrypt r={r} out of range")))?;
-                let p = self.u64_param(params, "p")?;
                 let p = u32::try_from(p)
                     .map_err(|_| self.keystore_error(format!("scrypt p={p} out of range")))?;
                 // n was just verified to be an exact power of two, so this
@@ -189,6 +232,12 @@ impl Keystore {
             }
             "pbkdf2" => {
                 let c = self.u64_param(params, "c")?;
+                if !(1..=MAX_PBKDF2_ROUNDS).contains(&c) {
+                    return Err(self.keystore_error(format!(
+                        "pbkdf2 c={c} is outside 1..={MAX_PBKDF2_ROUNDS}, the work this client \
+                         will spend deriving one key"
+                    )));
+                }
                 let c = u32::try_from(c)
                     .map_err(|_| self.keystore_error(format!("pbkdf2 c={c} out of range")))?;
                 let prf = self.string_param(params, "prf")?;
@@ -376,6 +425,67 @@ mod tests {
                 assert!(reason.contains("power of two"), "got {err:?}");
             }
             _ => panic!("got {err:?}"),
+        }
+    }
+
+    /// The standard EIP-2335 parameters are well inside every bound: they
+    /// are what the two vectors above decrypt with.
+    #[test]
+    fn the_standard_kdf_parameters_are_within_the_bounds() {
+        assert_eq!(check_scrypt_cost(1 << 18, 8, 1), Ok(()));
+        // At the bounds themselves.
+        assert_eq!(
+            check_scrypt_cost(1 << 16, MAX_SCRYPT_R, MAX_SCRYPT_P),
+            Ok(())
+        );
+        assert_eq!(check_scrypt_cost(1 << 22, 1, 1), Ok(()));
+    }
+
+    /// Each scrypt cost bound, refused before anything is allocated: the
+    /// test would run out of memory, or time, if any of them were derived.
+    #[test]
+    fn rejects_scrypt_parameters_past_the_cost_bounds() {
+        for (n, r, p, needle) in [
+            // 1 TiB of memory.
+            (1u64 << 33, 8, 1, "needs more than"),
+            // One step past the memory bound at the standard r.
+            (1 << 20, 8, 1, "needs more than"),
+            // A product that overflows u64.
+            (1 << 62, 64, 1, "needs more than"),
+            (1 << 18, 0, 1, "r=0"),
+            (1 << 18, 65, 1, "r=65"),
+            (1 << 18, u64::MAX, 1, "is outside"),
+            (1 << 18, 8, 0, "p=0"),
+            (1 << 18, 8, 17, "p=17"),
+            (1 << 18, 8, u32::MAX as u64 + 1, "is outside"),
+        ] {
+            let json = SCRYPT
+                .replace("\"n\": 262144", &format!("\"n\": {n}"))
+                .replace("\"r\": 8", &format!("\"r\": {r}"))
+                .replace("\"p\": 1", &format!("\"p\": {p}"));
+            let keystore = Keystore::from_json(&json).expect("parses");
+            let err = keystore.decrypt(PASSWORD).expect_err("must reject");
+            match &err {
+                Error::Keystore { reason, .. } => {
+                    assert!(reason.contains(needle), "n={n} r={r} p={p}: {err:?}")
+                }
+                _ => panic!("n={n} r={r} p={p}: {err:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_pbkdf2_rounds_outside_the_bounds() {
+        for c in [0, MAX_PBKDF2_ROUNDS + 1, u32::MAX as u64, u64::MAX] {
+            let json = PBKDF2.replace("\"c\": 262144", &format!("\"c\": {c}"));
+            let keystore = Keystore::from_json(&json).expect("parses");
+            let err = keystore.decrypt(PASSWORD).expect_err("must reject");
+            match &err {
+                Error::Keystore { reason, .. } => {
+                    assert!(reason.contains("is outside"), "c={c}: {err:?}")
+                }
+                _ => panic!("c={c}: {err:?}"),
+            }
         }
     }
 

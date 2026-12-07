@@ -22,6 +22,7 @@ pub(crate) mod blocks;
 pub(crate) mod builder_client;
 pub(crate) mod builder_config;
 pub(crate) mod builder_flow;
+pub(crate) mod builder_preferences;
 pub(crate) mod builders;
 pub(crate) mod config;
 pub(crate) mod envelopes;
@@ -92,6 +93,11 @@ pub(crate) enum ApiError {
     /// A request body in an encoding this endpoint does not take (415). A
     /// client that posted SSZ and gets this one falls back to JSON.
     UnsupportedMediaType(&'static str),
+    /// An endpoint the specification lets a node leave unimplemented (501),
+    /// such as the distributed-validator selection endpoints.
+    NotImplemented(&'static str),
+    /// An `Accept` header refusing every encoding the endpoint serves (406).
+    NotAcceptable(&'static str),
 }
 
 impl From<IdError> for ApiError {
@@ -112,6 +118,8 @@ impl IntoResponse for ApiError {
             ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m.into()),
             ApiError::ServiceUnavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m.into()),
             ApiError::UnsupportedMediaType(m) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, m.into()),
+            ApiError::NotImplemented(m) => (StatusCode::NOT_IMPLEMENTED, m.into()),
+            ApiError::NotAcceptable(m) => (StatusCode::NOT_ACCEPTABLE, m.into()),
         };
         let body = serde_json::json!({ "code": status.as_u16(), "message": message });
         let mut response = crate::json_response(body);
@@ -228,6 +236,7 @@ pub(crate) fn routes(version: &'static str, peer_id: String) -> Router<Store> {
         .merge(config::routes())
         .merge(node::routes(version, peer_id))
         .merge(validator::routes())
+        .merge(builder_preferences::routes())
         .merge(registrations::routes())
         .merge(pool::routes())
         .merge(operations::routes())
@@ -256,6 +265,16 @@ mod tests {
         // The Beacon API's shape, not the lean surface's `{"error": ...}`.
         assert_eq!(json["code"], 404);
         assert_eq!(json["message"], "block not found");
+    }
+
+    #[tokio::test]
+    async fn not_implemented_is_a_501_in_the_beacon_shape() {
+        let response = ApiError::NotImplemented("not supported").into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], 501);
+        assert_eq!(json["message"], "not supported");
     }
 
     #[test]

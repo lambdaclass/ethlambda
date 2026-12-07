@@ -20,8 +20,8 @@
 use axum::{
     Extension, Router,
     body::Bytes,
-    extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Query, State, rejection::QueryRejection},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -49,6 +49,7 @@ use ethlambda_types::{
     },
     primitives::HashTreeRoot as _,
 };
+use libssz::SszEncode as _;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -56,6 +57,7 @@ use crate::beacon::{
     ApiError, decode_list, emit_accepted,
     validator::{head, require_execution_client, require_validated},
 };
+use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
 
 pub(crate) fn routes() -> Router<Store> {
     Router::new()
@@ -468,12 +470,35 @@ struct AggregateQuery {
 /// unvalidated (see [`require_validated`]). That block is the one the votes
 /// name, which need not be this node's head. Also a 503 on a node run without
 /// an execution client (see [`require_execution_client`]), whose blocks all
-/// go unvalidated.
+/// go unvalidated. A query missing a parameter, or with one that does not
+/// parse, is a 400 in the Beacon API's error shape.
+///
+/// JSON unless `Accept` asks for `application/octet-stream`, in which case
+/// the body is the bare SSZ attestation (gloas's container at a gloas slot,
+/// electra's before). Both carry `Eth-Consensus-Version`. An `Accept` that
+/// refuses both, or names neither, is a 406 ([`Encoding::negotiate`]).
 async fn get_aggregate_attestation(
     State(store): State<Store>,
     Extension(engine): Extension<Option<EngineClient>>,
-    Query(query): Query<AggregateQuery>,
+    query: Result<Query<AggregateQuery>, QueryRejection>,
+    headers: HeaderMap,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return ApiError::BadRequest(
+            "attestation_data_root, slot and committee_index are required: a 32-byte hex root \
+             and unsigned integers",
+        )
+        .into_response();
+    };
+    // Before anything is aggregated: an `Accept` refusing both encodings can
+    // be answered no other way.
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let Some(encoding) = Encoding::negotiate(accept) else {
+        return ApiError::NotAcceptable(
+            "Accept must allow application/json or application/octet-stream",
+        )
+        .into_response();
+    };
     if let Err(err) = require_execution_client(&engine) {
         return err.into_response();
     }
@@ -492,17 +517,25 @@ async fn get_aggregate_attestation(
         return err.into_response();
     }
     // The pool holds electra-shaped votes; a gloas slot is served the same
-    // vote in gloas's container, whose JSON is the same shape.
-    let data = if fork == ForkName::Gloas {
-        serde_json::json!(gloas::Attestation::from(&aggregate))
-    } else {
-        serde_json::json!(aggregate)
+    // vote in gloas's container, whose JSON is the same shape and whose SSZ is
+    // gloas's own.
+    let gloas = fork == ForkName::Gloas;
+    let response = match encoding {
+        Encoding::Ssz if gloas => ssz_response(gloas::Attestation::from(&aggregate).to_ssz()),
+        Encoding::Ssz => ssz_response(aggregate.to_ssz()),
+        Encoding::Json => {
+            let data = if gloas {
+                serde_json::json!(gloas::Attestation::from(&aggregate))
+            } else {
+                serde_json::json!(aggregate)
+            };
+            crate::json_response(serde_json::json!({
+                "version": fork.as_str(),
+                "data": data,
+            }))
+        }
     };
-    let response = crate::json_response(serde_json::json!({
-        "version": fork.as_str(),
-        "data": data,
-    }));
-    crate::shared::content::with_consensus_version(response, fork)
+    with_consensus_version(response, fork)
 }
 
 /// The root of the latest block at or before `epoch`'s first slot on the chain
@@ -913,6 +946,123 @@ mod tests {
         store.remove_beacon_optimistic_root(data.beacon_block_root);
         let (status, _) = get_aggregate(&fixture, data.hash_tree_root(), data.slot, 0).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The aggregate endpoint's raw answer to `uri` with `accept`.
+    async fn get_aggregate_raw(
+        fixture: &Fixture,
+        uri: &str,
+        accept: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(idle_engine()));
+        let mut request = Request::get(uri);
+        if let Some(accept) = accept {
+            request = request.header(header::ACCEPT, accept);
+        }
+        let response = app
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, body)
+    }
+
+    /// Asked for SSZ, the aggregate comes back as the bare container of the
+    /// slot's fork, the same attestation the JSON answer carries, and both
+    /// name the fork in `Eth-Consensus-Version`.
+    #[tokio::test]
+    async fn the_aggregate_is_served_as_ssz_on_request() {
+        use libssz::SszDecode as _;
+        for fork in [ForkName::Fulu, ForkName::Gloas] {
+            let fixture = fixture_at(fork, 0);
+            let votes = [attestation(&fixture, 0, 0), attestation(&fixture, 0, 1)];
+            let (status, _) = submit(&fixture, &votes).await;
+            assert_eq!(status, StatusCode::OK, "{fork:?}");
+            let data = votes[0].data;
+            let uri = format!(
+                "/eth/v2/validator/aggregate_attestation?attestation_data_root={}&slot={}&committee_index=0",
+                data.hash_tree_root(),
+                data.slot
+            );
+
+            let (status, headers, json_body) = get_aggregate_raw(&fixture, &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{fork:?}");
+            assert_eq!(headers["eth-consensus-version"], fork.as_str());
+            let json: serde_json::Value = serde_json::from_slice(&json_body).unwrap();
+
+            let (status, headers, ssz) =
+                get_aggregate_raw(&fixture, &uri, Some("application/octet-stream")).await;
+            assert_eq!(status, StatusCode::OK, "{fork:?}");
+            assert_eq!(headers["eth-consensus-version"], fork.as_str());
+            assert_eq!(headers[header::CONTENT_TYPE], crate::SSZ_CONTENT_TYPE);
+            let decoded = if fork == ForkName::Gloas {
+                serde_json::to_value(gloas::Attestation::from_ssz_bytes(&ssz).unwrap()).unwrap()
+            } else {
+                serde_json::to_value(electra::Attestation::from_ssz_bytes(&ssz).unwrap()).unwrap()
+            };
+            assert_eq!(decoded, json["data"], "{fork:?}");
+        }
+    }
+
+    /// `Accept` is negotiated, not guessed at: refusing both encodings (or
+    /// naming neither) is a 406 in the Beacon API's shape, decided before any
+    /// vote is looked at, and refusing JSON by name while accepting the
+    /// `application/*` family serves SSZ.
+    #[tokio::test]
+    async fn the_aggregate_answers_406_when_accept_refuses_both_encodings() {
+        let fixture = fixture();
+        let votes = [attestation(&fixture, 0, 0)];
+        let (status, _) = submit(&fixture, &votes).await;
+        assert_eq!(status, StatusCode::OK);
+        let data = votes[0].data;
+        let uri = format!(
+            "/eth/v2/validator/aggregate_attestation?attestation_data_root={}&slot={}&committee_index=0",
+            data.hash_tree_root(),
+            data.slot
+        );
+
+        for accept in [
+            "application/json;q=0, application/octet-stream;q=0",
+            "text/html",
+        ] {
+            let (status, _, body) = get_aggregate_raw(&fixture, &uri, Some(accept)).await;
+            assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{accept}");
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], 406, "{accept}");
+        }
+
+        let (status, headers, _) = get_aggregate_raw(
+            &fixture,
+            &uri,
+            Some("application/json;q=0, application/*;q=1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], crate::SSZ_CONTENT_TYPE);
+    }
+
+    /// A query missing a parameter or carrying one that does not parse is a
+    /// 400 in the Beacon API's `{code, message}` shape, not axum's plain text.
+    #[tokio::test]
+    async fn a_malformed_aggregate_query_is_a_400_in_the_beacon_shape() {
+        let fixture = fixture();
+        let root = format!("0x{}", "11".repeat(32));
+        for query in [
+            format!("attestation_data_root={root}&slot=1"),
+            format!("attestation_data_root={root}&slot=x&committee_index=0"),
+            "attestation_data_root=0x12&slot=1&committee_index=0".to_string(),
+            String::new(),
+        ] {
+            let uri = format!("/eth/v2/validator/aggregate_attestation?{query}");
+            let (status, _, body) = get_aggregate_raw(&fixture, &uri, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], 400, "{query}");
+        }
     }
 
     /// With no execution client nothing is ever optimistic, so the check above

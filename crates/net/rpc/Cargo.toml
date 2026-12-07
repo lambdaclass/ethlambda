@@ -14,7 +14,7 @@ axum = "0.8.1"
 # Peer-id validation for /eth/v1/node/peers/{peer_id}; already in the tree
 # through libp2p, which this crate does not depend on.
 bs58 = "0.5.1"
-tokio = { workspace = true, features = ["macros", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
 tokio-util.workspace = true
 ethlambda-blockchain.workspace = true
 ethlambda-engine.workspace = true

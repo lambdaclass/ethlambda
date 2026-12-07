@@ -520,6 +520,19 @@ pub(crate) struct MainnetOptions {
     /// finalized checkpoint.
     #[arg(long, default_value_t = ethlambda_rpc::FallbackThresholds::DEFAULT.epochs_since_finalization, requires = "builder")]
     pub(crate) builder_fallback_epochs_since_finalization: u64,
+
+    /// Let `POST /eth/v1/validator/builder_preferences` forward to builders
+    /// whose addresses are not publicly routable: loopback, private (RFC 1918,
+    /// IPv6 unique-local), link-local (where cloud metadata services sit),
+    /// shared (CGNAT), documentation and other reserved ranges.
+    ///
+    /// Off by default: the builder URLs come from the request, so without the
+    /// check a caller could have this node open connections into its own
+    /// network. For a devnet whose builders sit on private addresses. Every
+    /// other guard (http or https only, no credentials, no redirects, no
+    /// proxy, the time and size limits) holds either way.
+    #[arg(long)]
+    pub(crate) allow_private_builder_urls: bool,
 }
 
 /// `--builder`'s value, refused while the flags are parsed unless it is an
@@ -1598,6 +1611,30 @@ mod tests {
         assert_eq!(beacon.mainnet.builder_fallback_skips, 5);
         assert_eq!(beacon.mainnet.builder_fallback_skips_per_epoch, 12);
         assert_eq!(beacon.mainnet.builder_fallback_epochs_since_finalization, 2);
+    }
+
+    /// `--allow-private-builder-urls` is off unless given, needs no
+    /// `--builder` (the builders it concerns come from requests), and is a
+    /// beacon flag: `node` refuses it.
+    #[test]
+    fn private_builder_urls_are_refused_unless_allowed() {
+        assert!(
+            !parse_beacon(beacon_args())
+                .mainnet
+                .allow_private_builder_urls
+        );
+
+        let mut args = beacon_args();
+        args.push("--allow-private-builder-urls");
+        assert!(parse_beacon(args).mainnet.allow_private_builder_urls);
+
+        let mut lean = base_args();
+        lean.push("--allow-private-builder-urls");
+        let err = try_parse_from(lean).expect_err("a beacon-only flag");
+        assert!(
+            err.to_string().contains("--allow-private-builder-urls"),
+            "{err}"
+        );
     }
 
     #[test]

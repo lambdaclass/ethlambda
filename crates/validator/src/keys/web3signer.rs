@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use ethlambda_types::beacon::builder::ValidatorRegistrationV1;
+use ethlambda_types::beacon::builder::{BuilderRequestAuth, ValidatorRegistrationV1};
 use ethlambda_types::beacon::containers::altair::{
     ContributionAndProof, SyncAggregatorSelectionData,
 };
@@ -372,6 +372,13 @@ pub enum SigningBody<'a> {
     ProposerPreferences {
         proposer_preferences: Versioned<&'a ProposerPreferences>,
     },
+    /// A gloas builder request authorization, as Web3Signer's
+    /// `BUILDER_REQUEST_AUTH` takes it (Lighthouse and Prysm send the same
+    /// shape): the message under `data`, versioned by fork name, and no
+    /// `fork_info`, since its domain is the genesis fork version's.
+    BuilderRequestAuth {
+        builder_request_auth: Versioned<&'a BuilderRequestAuth>,
+    },
 }
 
 impl SigningBody<'_> {
@@ -393,6 +400,7 @@ impl SigningBody<'_> {
             Self::VoluntaryExit { .. } => "VOLUNTARY_EXIT",
             Self::ValidatorRegistration { .. } => "VALIDATOR_REGISTRATION",
             Self::ProposerPreferences { .. } => "PROPOSER_PREFERENCES",
+            Self::BuilderRequestAuth { .. } => "BUILDER_REQUEST_AUTH",
         }
     }
 }
@@ -738,6 +746,41 @@ mod tests {
                     "gas_limit": "36000000",
                     "timestamp": "1700000000",
                     "pubkey": format!("0x{}", "11".repeat(48))
+                }
+            })
+        );
+    }
+
+    /// Web3Signer's `BUILDER_REQUEST_AUTH`: the authorization under
+    /// `builder_request_auth`, versioned `GLOAS`, its `data` as hex and its
+    /// slot quoted, with no `fork_info`.
+    #[test]
+    fn a_builder_request_auth_request_has_the_signers_shape_and_no_fork_info() {
+        let auth = BuilderRequestAuth {
+            data: b"builder.example.com".to_vec().try_into().unwrap(),
+            slot: 3200,
+        };
+        let encoded = encode(&SigningRequest::new(
+            None,
+            Root::repeat_byte(0x44),
+            SigningBody::BuilderRequestAuth {
+                builder_request_auth: Versioned {
+                    version: "GLOAS".to_string(),
+                    data: &auth,
+                },
+            },
+        ));
+        assert_eq!(
+            encoded,
+            json!({
+                "type": "BUILDER_REQUEST_AUTH",
+                "signingRoot": format!("0x{}", "44".repeat(32)),
+                "builder_request_auth": {
+                    "version": "GLOAS",
+                    "data": {
+                        "data": format!("0x{}", hex::encode(b"builder.example.com")),
+                        "slot": "3200"
+                    }
                 }
             })
         );

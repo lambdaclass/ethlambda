@@ -513,6 +513,16 @@ async fn run_node(
              for a proposer no validator client named a fee recipient for burns its fees."
         );
     }
+    let allow_private_builder_urls = match &network {
+        Network::Lean(_) => false,
+        Network::Mainnet { mainnet, .. } => mainnet.allow_private_builder_urls,
+    };
+    if allow_private_builder_urls {
+        warn!(
+            "--allow-private-builder-urls: builder_preferences may forward to loopback, private \
+             and link-local addresses; meant for devnets only"
+        );
+    }
     let builder_fallback = match &network {
         Network::Lean(_) => ethlambda_rpc::FallbackThresholds::DEFAULT,
         Network::Mainnet { mainnet, .. } => ethlambda_rpc::FallbackThresholds {
@@ -1031,6 +1041,7 @@ async fn run_node(
                     identity: rpc_identity,
                     builder,
                     builder_fallback,
+                    allow_private_builder_urls,
                 },
                 local_peer_id,
                 rpc_shutdown,

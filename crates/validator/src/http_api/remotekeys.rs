@@ -338,6 +338,7 @@ fn prepare_import(
         suggested_fee_recipient: None,
         graffiti: None,
         gas_limit: None,
+        builder_config: None,
     });
     known.insert(pubkey);
     Ok(Some((pubkey, signer)))
@@ -620,6 +621,37 @@ mod tests {
         assert_eq!(store.read().await.len(), 1);
         let reloaded = ValidatorStore::load(dir.path()).expect("loads");
         assert_eq!(reloaded.len(), 1, "the delete is persisted");
+    }
+
+    /// A deleted remote key's overrides go with it, its builder configuration
+    /// among them, so the key imported again starts on the client's.
+    #[tokio::test]
+    async fn deleting_a_remote_key_forgets_its_builder_config() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let context = context_with_dirs(store.clone(), dir.path(), None);
+        let settings = context.settings.clone();
+        let app = router(context, TOKEN.to_string());
+        let import =
+            serde_json::json!({ "remote_keys": [{ "pubkey": pubkey_hex(1), "url": SIGNER }] });
+        let (status, _) = send(app.clone(), authed("POST", "/eth/v1/remotekeys", import)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let uri = format!("/eth/v1/validator/{}/builder_config", pubkey_hex(1));
+        let set = serde_json::json!({ "builders": [{ "url": "https://b.example" }] });
+        let (status, _) = send(app.clone(), authed("POST", &uri, set)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let pubkey = crate::beacon_node::dto::parse_pubkey(&pubkey_hex(1)).expect("key");
+        assert!(settings.overrides(&pubkey).builder_config.is_some());
+        // Persisted on the web3signer entry, which then still loads.
+        let reloaded = ValidatorStore::load(dir.path()).expect("loads");
+        assert_eq!(reloaded.remote_entries().len(), 1);
+
+        let delete = serde_json::json!({ "pubkeys": [pubkey_hex(1)] });
+        let (status, body) = send(app, authed("DELETE", "/eth/v1/remotekeys", delete)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(statuses(&body), ["deleted"]);
+        assert_eq!(settings.overrides(&pubkey), Default::default());
     }
 
     #[tokio::test]
@@ -961,6 +993,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }])
         .save(dir.path())
         .expect("saves");
@@ -1020,6 +1053,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }])
         .save(dir.path())
         .expect("saves");
