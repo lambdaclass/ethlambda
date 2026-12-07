@@ -24,7 +24,12 @@
 //! fork's containers instead (leanXMSS header signatures; a proof of each
 //! vote's signatures), on both verbs: the pool keeps the two families apart,
 //! and a PQ block packs only its own. A posted PQ slashing goes through PQ's
-//! gossip rules (`gossip::pq`), which verify its signatures or proofs.
+//! gossip rules (`gossip::pq`), which verify its signatures or proofs, one
+//! submission at a time ([`PQ_SLASHING_CHECKS`]): the others wait, and one
+//! that waited [`PQ_SLASHING_CHECK_WAIT`] is answered `503`.
+
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use axum::{
     Extension, Router,
@@ -47,6 +52,7 @@ use ethlambda_types::beacon::{
     signing::compute_epoch_at_slot,
 };
 use serde::de::DeserializeOwned;
+use tokio::sync::Semaphore;
 use tracing::{debug, error, warn};
 
 use crate::beacon::{
@@ -214,6 +220,7 @@ async fn submit<T: DeserializeOwned>(
             bad_request(message)
         }
         Err(Rejection::Internal(message)) => ApiError::Internal(message).into_response(),
+        Err(Rejection::Busy(message)) => ApiError::ServiceUnavailable(message).into_response(),
     }
 }
 
@@ -223,16 +230,40 @@ enum Rejection {
     Refused(String),
     /// The node could not finish the job: a 500.
     Internal(&'static str),
+    /// The node is checking as many as it does at once, and this one's turn
+    /// did not come in time: a 503, and the caller may try again.
+    Busy(&'static str),
 }
 
 impl Rejection {
     fn message(&self) -> &str {
         match self {
             Self::Refused(message) => message,
-            Self::Internal(message) => message,
+            Self::Internal(message) | Self::Busy(message) => message,
         }
     }
 }
+
+/// How many PQ slashings submitted to the pool routes are validated at once.
+///
+/// A PQ attester slashing that names a slashable validator and two
+/// conflicting votes has its two leanVM proofs verified, whoever sent it and
+/// whatever the proofs hold, and a junk proof costs about as much to refuse
+/// as an honest one to verify (leanEthereum/leanVM#1035). Gossip bounds those
+/// checks with the p2p actor's permit pool; without a bound here the same
+/// message posted to an exposed API port would run on every blocking thread
+/// the runtime has, beside the prover. One at a time: an operator's slashing
+/// is rare, and it waits its turn ([`PQ_SLASHING_CHECK_WAIT`]) rather than
+/// being refused.
+const PQ_SLASHING_CHECKS: usize = 1;
+
+/// How long a submitted PQ slashing waits for its turn to be validated
+/// before the node answers 503.
+const PQ_SLASHING_CHECK_WAIT: Duration = Duration::from_secs(10);
+
+/// The permits [`PQ_SLASHING_CHECKS`] counts.
+static PQ_SLASHING_PERMITS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(PQ_SLASHING_CHECKS)));
 
 /// Validates `operation` under the gossip rules, then pools and publishes it.
 async fn accept(
@@ -328,6 +359,7 @@ async fn submit_pq<T: DeserializeOwned>(
             bad_request(message)
         }
         Err(Rejection::Internal(message)) => ApiError::Internal(message).into_response(),
+        Err(Rejection::Busy(message)) => ApiError::ServiceUnavailable(message).into_response(),
     }
 }
 
@@ -339,18 +371,41 @@ async fn accept_pq(
     p2p: &RpcToP2PRef,
     slashing: PqSlashing,
 ) -> Result<(), Rejection> {
+    let permits = PQ_SLASHING_PERMITS.clone();
+    accept_pq_within(store, p2p, slashing, permits, PQ_SLASHING_CHECK_WAIT).await
+}
+
+/// [`accept_pq`], validating under a permit of `permits` it waits at most
+/// `wait` for.
+async fn accept_pq_within(
+    store: &Store,
+    p2p: &RpcToP2PRef,
+    slashing: PqSlashing,
+    permits: Arc<Semaphore>,
+    wait: Duration,
+) -> Result<(), Rejection> {
     let kind = slashing.kind();
+    let Ok(Ok(permit)) = tokio::time::timeout(wait, permits.acquire_owned()).await else {
+        warn!(kind, "Too many submitted PQ slashings are being validated");
+        return Err(Rejection::Busy(
+            "the node is validating other PQ slashings; try again",
+        ));
+    };
     // The checks verify signatures or proofs, so they run off the async
-    // threads.
+    // threads. The permit goes with them: a request dropped while its check
+    // runs must not free the check's place before the check ends.
     let outcome = {
         let store = store.clone();
         let slashing = slashing.clone();
-        tokio::task::spawn_blocking(move || slashing.validate(&store))
-            .await
-            .map_err(|err| {
-                error!(%err, kind, "Operation validation task failed");
-                Rejection::Internal("validation did not complete")
-            })?
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            slashing.validate(&store)
+        })
+        .await
+        .map_err(|err| {
+            error!(%err, kind, "Operation validation task failed");
+            Rejection::Internal("validation did not complete")
+        })?
     };
     if outcome != Outcome::Accept {
         let (verdict, reason) = outcome.labels();
@@ -389,8 +444,6 @@ fn bad_request(message: String) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::test_utils::{RecordingNetwork, beacon_store_at};
     use axum::{body::Body, http::Request};
@@ -854,6 +907,30 @@ mod tests {
         );
         let pool = fixture.store.operation_pool();
         assert!(pool.pq_attester_slashings().is_empty());
+    }
+
+    /// A submitted PQ slashing is validated under a permit: while every
+    /// permit is held it waits, and past its wait it is answered `Busy`
+    /// without having been validated; with a permit free the same slashing
+    /// reaches the rules (and is refused by them, being no slashing).
+    #[tokio::test]
+    async fn a_submitted_pq_slashing_waits_for_a_validation_permit() {
+        let fixture = pq_fixture();
+        let network: RpcToP2PRef = fixture.network.clone();
+        let slashing = || PqSlashing::Proposer(Box::new(pq_proposer_slashing(3, true)));
+        let permits = Arc::new(Semaphore::new(1));
+        let wait = Duration::from_millis(50);
+
+        let held = permits.clone().acquire_owned().await.unwrap();
+        let busy =
+            accept_pq_within(&fixture.store, &network, slashing(), permits.clone(), wait).await;
+        assert!(matches!(busy, Err(Rejection::Busy(_))));
+
+        drop(held);
+        let judged =
+            accept_pq_within(&fixture.store, &network, slashing(), permits.clone(), wait).await;
+        assert!(matches!(judged, Err(Rejection::Refused(_))));
+        assert_eq!(permits.available_permits(), 1, "the check gave it back");
     }
 
     /// The other forks' slashing has a BLS signature where PQ's has a proof,

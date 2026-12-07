@@ -680,7 +680,9 @@ the chain actor writes, so no request waits on the actor.
   pool's PQ slashings (`attester_slashings` under version `pq`), and `POST`
   reads a PQ `ProposerSlashing` or `AttesterSlashing`, runs PQ's gossip rules
   for it (its leanXMSS signatures or its two proofs are verified, off the
-  async threads), pools it for PQ block production and gossips it; an
+  async threads, one submission at a time: the others wait, and one that
+  waited ten seconds is a `503` to retry), pools it for PQ block production
+  and gossips it; an
   attester slashing's validators stop counting in this node's fork choice.
   Another fork's slashing does not parse there. `bls_to_execution_changes`
   takes an array: on
