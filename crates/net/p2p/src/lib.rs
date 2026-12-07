@@ -296,6 +296,18 @@ const ATTESTATION_VALIDATION_PERMITS: usize = 128;
 /// than failing without one.
 const RECHECK_PERMITS: usize = 32;
 
+/// How many operation stateful checks (the slashing, exit and BLS change
+/// topics) may run at once.
+///
+/// A pool of its own, small because honest operations are rare: a PQ
+/// attester slashing that passes the cheap rules costs up to two STARK
+/// verifications, so a flood of them on the attestation pool would take its
+/// permits and get honest aggregates ignored as overloaded. The gloas exit and
+/// BLS change topics share it; each of their checks is one or two BLS
+/// verifications, so 8 at once keeps up with a burst of them. Revisit once
+/// `lean_beacon_validation_permit_exhausted_total{pool="operation"}` has data.
+const OPERATION_VALIDATION_PERMITS: usize = 8;
+
 /// How many `execution_payload_bid` and `proposer_preferences` stateful checks
 /// may run at once. A pool of its own, so a burst of bids (each costs a BLS
 /// verification) cannot starve blocks, columns or attestations of permits.
@@ -1696,6 +1708,9 @@ impl P2P {
             builder_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 BUILDER_VALIDATION_PERMITS,
             )),
+            operation_validation_permits: Arc::new(tokio::sync::Semaphore::new(
+                OPERATION_VALIDATION_PERMITS,
+            )),
             sync_committee_pool,
             gossip_events,
             aggregator_subnets: HashMap::new(),
@@ -1929,6 +1944,9 @@ pub struct P2PServer {
     /// Permits for `execution_payload_bid` and `proposer_preferences` stateful
     /// checks, see [`BUILDER_VALIDATION_PERMITS`].
     pub(crate) builder_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for operation stateful checks, see
+    /// [`OPERATION_VALIDATION_PERMITS`].
+    pub(crate) operation_validation_permits: Arc<tokio::sync::Semaphore>,
 
     /// Accepted sync committee messages and contributions, shared with the
     /// Beacon API that serves and fills the same pool (block production reads
@@ -4269,6 +4287,9 @@ pub(crate) mod test_support {
             pq_builder_market: Default::default(),
             builder_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BUILDER_VALIDATION_PERMITS,
+            )),
+            operation_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::OPERATION_VALIDATION_PERMITS,
             )),
             sync_committee_pool: Default::default(),
             gossip_events: None,

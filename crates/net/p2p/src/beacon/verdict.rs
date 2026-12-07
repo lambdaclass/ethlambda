@@ -3,10 +3,11 @@
 //! The rules live in `ethlambda_state_transition::beacon::gossip`; this module
 //! decides where each half runs and what happens to the result. Cheap checks
 //! run inline in the p2p actor. Stateful checks run on a `spawn_blocking`
-//! thread, bounded by one of three pools depending on the kind: a block or a
+//! thread, bounded by one of several pools depending on the kind: a block or a
 //! column draws from [`P2PServer::gossip_validation_permits`], an aggregate or
 //! a subnet attestation from [`P2PServer::attestation_validation_permits`] (see
-//! that field's own documentation for why they must not share one), a sync
+//! that field's own documentation for why they must not share one), an
+//! operation from [`P2PServer::operation_validation_permits`], a sync
 //! committee message or contribution from
 //! [`P2PServer::sync_validation_permits`]. Either way
 //! the blocking task sends a [`GossipVerdict`] back to the actor. Every beacon
@@ -971,10 +972,10 @@ pub(crate) fn report_cl(
 }
 
 /// The permit pool `object`'s stateful checks draw from: blocks, columns and
-/// envelopes from the gossip pool, everything the attesters send (and the
-/// operation topics) from the attestation pool, and the sync committee's
-/// messages and contributions from a pool of their own, so no burst starves
-/// another.
+/// envelopes from the gossip pool, everything the attesters send from the
+/// attestation pool, and the operation topics, the builder's messages and the
+/// sync committee's messages and contributions each from a pool of their own,
+/// so no burst starves another.
 fn permits_for<'a>(
     server: &'a P2PServer,
     object: &Validated,
@@ -982,6 +983,7 @@ fn permits_for<'a>(
     match pool_of(object) {
         "gossip" => &server.gossip_validation_permits,
         "attestation" => &server.attestation_validation_permits,
+        "operation" => &server.operation_validation_permits,
         "builder" => &server.builder_validation_permits,
         _ => &server.sync_validation_permits,
     }
@@ -995,8 +997,8 @@ fn pool_of(object: &Validated) -> &'static str {
         Validated::Block { .. } | Validated::Column(_) | Validated::Envelope(_) => "gossip",
         Validated::Aggregate { .. }
         | Validated::Attestation { .. }
-        | Validated::PayloadAttestation(_)
-        | Validated::Operation(_) => "attestation",
+        | Validated::PayloadAttestation(_) => "attestation",
+        Validated::Operation(_) => "operation",
         Validated::ExecutionPayloadBid { .. } | Validated::ProposerPreferences(_) => "builder",
         Validated::SyncCommitteeMessage { .. } | Validated::SyncContribution(_) => "sync",
         Validated::Pq(object) => object.pool(),
@@ -1006,11 +1008,8 @@ fn pool_of(object: &Validated) -> &'static str {
 /// Run `object`'s stateful checks on a blocking thread. The verdict comes back
 /// to the actor as a [`GossipVerdict`].
 ///
-/// A block or a column draws its permit from
-/// [`P2PServer::gossip_validation_permits`]; an aggregate or a subnet
-/// attestation from [`P2PServer::attestation_validation_permits`], a pool of
-/// its own so neither topic's per-slot burst can starve the other (see that
-/// field's documentation).
+/// Each kind draws its permit from the pool [`permits_for`] names, so no
+/// family's burst can starve another (see each pool's documentation).
 ///
 /// With every permit taken, the object is reported `Ignore(Overloaded)`
 /// instead of queued: queueing it would only make its verdict later than
@@ -1116,11 +1115,12 @@ mod tests {
     use ethlambda_types::attestation::{SignedAggregatedAttestation, SignedAttestation};
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::containers::{
-        AttestationData, Checkpoint, electra, gloas, phase0,
+        AttestationData, Checkpoint, electra, gloas, phase0, pq,
     };
     use spawned_concurrency::error::ActorError;
 
     use super::*;
+    use crate::OPERATION_VALIDATION_PERMITS;
     use crate::test_support::{
         RecordingChain, envelope, unconnected_beacon_server, valid_shaped_sidecar,
     };
@@ -2031,6 +2031,53 @@ mod tests {
             server.gossip_validation_permits.available_permits(),
             gossip_before
         );
+        assert_eq!(
+            server.attestation_validation_permits.available_permits(),
+            attestation_before
+        );
+    }
+
+    /// Operations, PQ's slashings among them, draw from a small pool of their
+    /// own: a flood of slashings, each costing proof verifications, cannot
+    /// take the attestation pool's permits.
+    #[tokio::test]
+    async fn the_operation_permit_pool_is_independent_of_the_attestation_pool() {
+        let server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let indexed = || pq::IndexedAttestation {
+            attesting_indices: vec![1].into(),
+            data: Default::default(),
+            proof: Default::default(),
+        };
+        let operations = [
+            Validated::Operation(Box::new(BeaconOperation::ProposerSlashing(
+                Default::default(),
+            ))),
+            Validated::Pq(Box::new(PqValidated::ProposerSlashing(Box::default()))),
+            Validated::Pq(Box::new(PqValidated::AttesterSlashing {
+                slashing: Box::new(pq::AttesterSlashing {
+                    attestation_1: indexed(),
+                    attestation_2: indexed(),
+                }),
+                equivocators: Vec::new(),
+            })),
+        ];
+        for object in &operations {
+            assert!(Arc::ptr_eq(
+                permits_for(&server, object),
+                &server.operation_validation_permits
+            ));
+        }
+
+        let attestation_before = server.attestation_validation_permits.available_permits();
+        let mut held = Vec::new();
+        while let Ok(permit) = server
+            .operation_validation_permits
+            .clone()
+            .try_acquire_owned()
+        {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), OPERATION_VALIDATION_PERMITS);
         assert_eq!(
             server.attestation_validation_permits.available_permits(),
             attestation_before
