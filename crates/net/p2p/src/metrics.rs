@@ -902,6 +902,31 @@ pub fn inc_gossipsub_score_disconnects() {
     LEAN_GOSSIPSUB_SCORE_DISCONNECTS_TOTAL.inc();
 }
 
+/// Count an IP banned after several peers were evicted from it for their
+/// gossipsub scores.
+pub fn inc_gossipsub_ip_bans() {
+    static LEAN_GOSSIPSUB_IP_BANS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+        register_int_counter!(
+            "lean_gossipsub_ip_bans_total",
+            "IPs banned after several peers were evicted from them for gossipsub scores below the graylist threshold"
+        )
+        .unwrap()
+    });
+    LEAN_GOSSIPSUB_IP_BANS_TOTAL.inc();
+}
+
+/// Count a peer disconnected for connecting from a banned IP.
+pub fn inc_gossipsub_banned_ip_disconnects() {
+    static LEAN_GOSSIPSUB_BANNED_IP_DISCONNECTS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+        register_int_counter!(
+            "lean_gossipsub_banned_ip_disconnects_total",
+            "Peers disconnected for connecting from a banned IP"
+        )
+        .unwrap()
+    });
+    LEAN_GOSSIPSUB_BANNED_IP_DISCONNECTS_TOTAL.inc();
+}
+
 /// Count a peer disconnected for persistently failing to take gossipsub
 /// messages.
 pub fn inc_gossipsub_slow_peer_disconnects() {

@@ -1548,6 +1548,142 @@ mod tests {
         );
     }
 
+    /// A peer whose invalid messages take it below the graylist is
+    /// disconnected as the Reject that does it is reported, with no periodic
+    /// check run, and the eviction is counted against the IP it came from.
+    #[tokio::test]
+    async fn a_peer_rejected_below_the_graylist_is_disconnected_at_the_verdict() {
+        use crate::BehaviourEvent;
+        use crate::swarm_adapter::{IpBans, close_if_banned, disconnect_if_graylisted, ip_of};
+        use libp2p::gossipsub::{Event, MessageAcceptance};
+
+        let config = rollover_config();
+        let digest = [0xAB; 4];
+        let build = |node_key_byte: u8| {
+            build_swarm(SwarmConfig {
+                node_key: vec![node_key_byte; 32],
+                bootnodes: Vec::new(),
+                listening_socket: "127.0.0.1:0".parse().expect("valid socket"),
+                target_peers: crate::discovery::DEFAULT_DISCOVERY_TARGET_PEERS,
+                agent_version: "ethlambda/test",
+                wire: WireConfig::Beacon(Box::new(BeaconWireConfig {
+                    fork_digest: digest,
+                    fork: ForkName::Fulu,
+                    config: config.clone(),
+                    genesis_time: config.genesis_time,
+                    genesis_validators_root: Root::ZERO,
+                    custody_columns: Vec::new(),
+                    attestation_subnets: Vec::new(),
+                    attestation_subnets_pq: Vec::new(),
+                })),
+            })
+            .expect("beacon swarm builds")
+        };
+        let mut node = build(1);
+        let mut peer = build(2);
+        let (node_id, peer_id) = (node.local_peer_id, peer.local_peer_id);
+        let node_addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = node.swarm.select_next_some().await {
+                break address.with_p2p(node_id).expect("a peer id fits");
+            }
+        };
+        peer.swarm.dial(node_addr).expect("dial is accepted");
+
+        let topic = IdentTopic::new(topic_name(digest, ATTESTER_SLASHING));
+        let params = ScoreSettings::new(&config, crate::MESH_N)
+            .digest_topic_params(digest, DigestRole::Current, ScoreInputs::placeholder())
+            .into_iter()
+            .find(|(scored, _)| scored.hash() == topic.hash())
+            .expect("the attester slashing topic is scored")
+            .1;
+        let gossipsub = &mut node.swarm.behaviour_mut().gossipsub;
+        gossipsub
+            .set_topic_params(topic.clone(), params)
+            .expect("the beacon swarm scores peers");
+        let _ = gossipsub.subscribe(&topic);
+        let _ = peer.swarm.behaviour_mut().gossipsub.subscribe(&topic);
+
+        let mut bans = IpBans::default();
+        let mut peer_ip = None;
+        let (mut published, mut rejected) = (0u64, 0u64);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let graylisted_at = loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{rejected} Rejects of {published} messages did not graylist the peer"
+            );
+            // A few messages ahead of the verdicts, each one different.
+            let node_subscribed = peer
+                .swarm
+                .behaviour()
+                .gossipsub
+                .all_peers()
+                .any(|(id, topics)| *id == node_id && topics.contains(&&topic.hash()));
+            if node_subscribed && published < rejected + 3 {
+                published += 1;
+                let data = published.to_le_bytes().to_vec();
+                let _ = peer
+                    .swarm
+                    .behaviour_mut()
+                    .gossipsub
+                    .publish(topic.clone(), data);
+            }
+            tokio::select! {
+                event = node.swarm.select_next_some() => match event {
+                    SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                        let ip = ip_of(endpoint.get_remote_address()).expect("an IP address");
+                        close_if_banned(&mut node.swarm, &mut bans, peer_id, ip);
+                        peer_ip = Some(ip);
+                    }
+                    SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(Event::Message {
+                        propagation_source,
+                        message_id,
+                        ..
+                    })) => {
+                        let verdict = SwarmCommand::ReportValidation {
+                            message_id,
+                            propagation_source,
+                            acceptance: MessageAcceptance::Reject,
+                            kind: ATTESTER_SLASHING,
+                        };
+                        execute_command(&mut node.swarm, verdict);
+                        rejected += 1;
+                        disconnect_if_graylisted(&mut node.swarm, &mut bans, propagation_source);
+                        let score = node.swarm.behaviour().gossipsub.peer_score(&peer_id);
+                        if score.is_some_and(|score| score < GRAYLIST_THRESHOLD) {
+                            break rejected;
+                        }
+                    }
+                    _ => {}
+                },
+                _ = peer.swarm.select_next_some() => {}
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        };
+        assert!(graylisted_at > 1, "one Reject is not the whole budget");
+
+        // No periodic check runs here: the connection closes on the verdict's
+        // own disconnect.
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    event = node.swarm.select_next_some() => {
+                        if let SwarmEvent::ConnectionClosed { peer_id: closed, .. } = event
+                            && closed == peer_id
+                        {
+                            break;
+                        }
+                    }
+                    _ = peer.swarm.select_next_some() => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the graylisted peer is disconnected");
+        assert!(!node.swarm.is_connected(&peer_id));
+        assert_eq!(bans.evicted_from(peer_ip.expect("the peer connected")), 1);
+    }
+
     /// The built beacon swarm scores peers and already has parameters for a
     /// subnet it does not subscribe to; a lean swarm scores nothing.
     #[tokio::test]

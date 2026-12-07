@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::time::Duration;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 use libp2p::{
     PeerId,
@@ -41,6 +42,19 @@ const SLOW_PEER_REPORT_THRESHOLD: usize = 10;
 /// discovery refills them. That case is deliberately left alone, since
 /// bandwidth that slow is not something the node can solve from its side.
 const MAX_SLOW_PEER_DISCONNECTS_PER_CHECK: usize = 10;
+
+/// How long a peer's eviction for a graylisted score counts against the IP
+/// it connected from; see [`IpBans`].
+const IP_EVICTION_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// How many different peer ids evicted from one IP inside
+/// [`IP_EVICTION_WINDOW`] ban the IP. One id is never enough: an honest node
+/// keeps its id, so a node this one scored badly by mistake costs its IP
+/// nothing, however often it reconnects.
+const IP_BAN_EVICTED_PEERS: usize = 3;
+
+/// How long a banned IP's connections are closed as they open.
+const IP_BAN_DURATION: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) enum PqPublishHook {
     Aggregate {
@@ -389,15 +403,24 @@ async fn swarm_loop(
     let mut pq_traffic: Option<std::sync::Arc<ethlambda_telemetry::pq_events::traffic::Collector>> =
         None;
     let mut slow_peers = SlowPeers::default();
+    let mut ip_bans = IpBans::default();
     let exit = loop {
         tokio::select! {
             event = swarm.next() => {
                 let Some(event) = event else { break LoopExit::SwarmEnded };
-                if let SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(
-                    libp2p::gossipsub::Event::SlowPeer { peer_id, failed_messages },
-                )) = &event
-                {
-                    slow_peers.record(*peer_id, failed_messages);
+                match &event {
+                    SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(
+                        libp2p::gossipsub::Event::SlowPeer { peer_id, failed_messages },
+                    )) => slow_peers.record(*peer_id, failed_messages),
+                    SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                        if let Some(ip) = ip_of(endpoint.get_remote_address()) {
+                            close_if_banned(&mut swarm, &mut ip_bans, *peer_id, ip);
+                        }
+                    }
+                    SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+                        ip_bans.closed(peer_id);
+                    }
+                    _ => {}
                 }
                 if event_tx.send(event).is_err() { break LoopExit::ActorStopped }
             }
@@ -406,7 +429,22 @@ async fn swarm_loop(
                 if let SwarmCommand::SetTrafficCollector(collector) = cmd {
                     pq_traffic = Some(collector);
                 } else {
+                    // A Reject is what takes a peer below the graylist, so
+                    // that is when to look: left to the periodic check, the
+                    // peer keeps its connection for up to
+                    // `MESH_METRIC_REFRESH_INTERVAL` more.
+                    let rejected = match &cmd {
+                        SwarmCommand::ReportValidation {
+                            propagation_source,
+                            acceptance: libp2p::gossipsub::MessageAcceptance::Reject,
+                            ..
+                        } => Some(*propagation_source),
+                        _ => None,
+                    };
                     execute_command(&mut swarm, cmd);
+                    if let Some(peer_id) = rejected {
+                        disconnect_if_graylisted(&mut swarm, &mut ip_bans, peer_id);
+                    }
                 }
             }
             _ = pq_traffic_tick.tick(), if pq_traffic.is_some() => {
@@ -433,7 +471,7 @@ async fn swarm_loop(
                     counters.num_established_incoming(),
                     counters.num_established_outgoing(),
                 );
-                disconnect_graylisted_peers(&mut swarm);
+                disconnect_graylisted_peers(&mut swarm, &mut ip_bans);
                 disconnect_slow_peers(&mut swarm, &mut slow_peers);
             }
         }
@@ -613,15 +651,23 @@ fn disconnect_slow_peers(swarm: &mut libp2p::Swarm<Behaviour>, slow_peers: &mut 
 /// the rest are spread across the score bands.
 ///
 /// Gossipsub on its own only ignores a graylisted peer's RPCs, so the peer
-/// would keep a connection slot it is no use in. There is no ban list, so the
-/// peer may reconnect, but its score is retained for `retain_score` after it
-/// leaves: it comes back graylisted and is dropped again on the next pass.
+/// would keep a connection slot it is no use in. The peer may reconnect, but
+/// its score is retained for `retain_score` after it leaves: it comes back
+/// graylisted and is dropped again on the next pass. A score is kept by peer
+/// id, though, and a new id costs nothing, so each eviction also counts
+/// against the IP the peer connected from ([`IpBans`]).
+///
+/// A peer a Reject takes below the graylist does not wait for this pass:
+/// [`disconnect_if_graylisted`] drops it as the verdict is reported. This
+/// pass is for the scores that fall without one (a decayed mesh-delivery
+/// count, an IP shared with too many peers).
 ///
 /// Does nothing on lean, which runs without scoring.
-fn disconnect_graylisted_peers(swarm: &mut libp2p::Swarm<Behaviour>) {
+fn disconnect_graylisted_peers(swarm: &mut libp2p::Swarm<Behaviour>, ip_bans: &mut IpBans) {
     if !scoring_enabled(swarm) {
         return;
     }
+    ip_bans.expire(Instant::now());
     let gossipsub = &swarm.behaviour().gossipsub;
     let mut bands: HashMap<&'static str, i64> =
         scoring::SCORE_BANDS.iter().map(|&band| (band, 0)).collect();
@@ -637,10 +683,164 @@ fn disconnect_graylisted_peers(swarm: &mut libp2p::Swarm<Behaviour>) {
     }
     metrics::set_gossipsub_peers_by_score(&bands);
     for (peer_id, score) in graylisted {
-        if swarm.disconnect_peer_id(peer_id).is_ok() {
-            metrics::inc_gossipsub_score_disconnects();
-            info!(%peer_id, score, "Disconnecting peer scored below the gossipsub graylist");
+        evict_graylisted(swarm, ip_bans, peer_id, score);
+    }
+}
+
+/// Disconnect `peer_id` now if gossipsub scores it below the graylist. Called
+/// when a Reject was just reported against it, which gossipsub counts at once.
+pub(crate) fn disconnect_if_graylisted(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    ip_bans: &mut IpBans,
+    peer_id: PeerId,
+) {
+    let Some(score) = swarm.behaviour().gossipsub.peer_score(&peer_id) else {
+        return;
+    };
+    if score < scoring::GRAYLIST_THRESHOLD {
+        evict_graylisted(swarm, ip_bans, peer_id, score);
+    }
+}
+
+/// Disconnect a peer scored below the graylist, count the eviction against
+/// its IP, and, when that bans the IP, disconnect every peer connected from
+/// it.
+fn evict_graylisted(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    ip_bans: &mut IpBans,
+    peer_id: PeerId,
+    score: f64,
+) {
+    if ip_bans.evicting.contains(&peer_id) || swarm.disconnect_peer_id(peer_id).is_err() {
+        return;
+    }
+    ip_bans.evicting.insert(peer_id);
+    metrics::inc_gossipsub_score_disconnects();
+    info!(%peer_id, score, "Disconnecting peer scored below the gossipsub graylist");
+    let Some(ban) = ip_bans.evicted(peer_id, Instant::now()) else {
+        return;
+    };
+    metrics::inc_gossipsub_ip_bans();
+    warn!(
+        ip = %ban.ip,
+        evicted_peers = IP_BAN_EVICTED_PEERS,
+        ban_secs = IP_BAN_DURATION.as_secs(),
+        "Banning an IP several peers were evicted from for their gossipsub scores"
+    );
+    for peer_id in ban.connected {
+        let _ = swarm.disconnect_peer_id(peer_id);
+    }
+}
+
+/// Record that `peer_id` connected from `ip`, and close the connection when
+/// the IP is banned.
+pub(crate) fn close_if_banned(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    ip_bans: &mut IpBans,
+    peer_id: PeerId,
+    ip: IpAddr,
+) {
+    if ip_bans.connected(peer_id, ip, Instant::now()) && swarm.disconnect_peer_id(peer_id).is_ok() {
+        metrics::inc_gossipsub_banned_ip_disconnects();
+        debug!(%peer_id, %ip, "Disconnecting a peer that connected from a banned IP");
+    }
+}
+
+/// The IP a connection's remote address names, if it names one.
+pub(crate) fn ip_of(address: &libp2p::Multiaddr) -> Option<IpAddr> {
+    address.iter().find_map(|protocol| match protocol {
+        libp2p::multiaddr::Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+        libp2p::multiaddr::Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
+        _ => None,
+    })
+}
+
+/// The IPs whose connections are closed as they open, and the evictions that
+/// put them there.
+///
+/// Gossipsub keeps a score by peer id, and an id is free: a peer evicted for
+/// its score reconnects under a new one and starts from zero. On the PQ fork
+/// that budget is worth something, since each invalid `attester_slashing` it
+/// buys makes this node verify a leanVM proof before the Reject is counted.
+/// So an eviction for a graylisted score is also counted against the IP the
+/// peer connected from, and [`IP_BAN_EVICTED_PEERS`] different peer ids
+/// evicted from one IP inside [`IP_EVICTION_WINDOW`] ban it for
+/// [`IP_BAN_DURATION`].
+///
+/// By address, not by prefix: an IPv6 host with a routed prefix has an
+/// address per attempt, and is not held back by this.
+#[derive(Default)]
+pub(crate) struct IpBans {
+    /// The IP each connected peer's latest connection came from.
+    peer_ips: HashMap<PeerId, IpAddr>,
+    /// The peers evicted from each IP, and when, once per peer id.
+    evictions: HashMap<IpAddr, HashMap<PeerId, Instant>>,
+    /// When each banned IP's ban ends.
+    banned_until: HashMap<IpAddr, Instant>,
+    /// The peers being disconnected for their score, until their last
+    /// connection closes: several verdicts can be reported against a peer
+    /// between its eviction and that.
+    evicting: std::collections::HashSet<PeerId>,
+}
+
+/// An IP [`IpBans::evicted`] just banned, and the peers connected from it.
+#[derive(Debug, PartialEq)]
+struct NewIpBan {
+    ip: IpAddr,
+    connected: Vec<PeerId>,
+}
+
+impl IpBans {
+    /// Records a connection of `peer_id` from `ip`. `true` when the IP is
+    /// banned, and the connection is to be closed.
+    fn connected(&mut self, peer_id: PeerId, ip: IpAddr, now: Instant) -> bool {
+        self.peer_ips.insert(peer_id, ip);
+        self.evicting.remove(&peer_id);
+        self.banned_until.get(&ip).is_some_and(|until| now < *until)
+    }
+
+    /// Forgets where `peer_id` connected from, its last connection closed.
+    fn closed(&mut self, peer_id: &PeerId) {
+        self.peer_ips.remove(peer_id);
+        self.evicting.remove(peer_id);
+    }
+
+    /// How many peer ids evicted from `ip` currently count against it.
+    #[cfg(test)]
+    pub(crate) fn evicted_from(&self, ip: IpAddr) -> usize {
+        self.evictions.get(&ip).map_or(0, HashMap::len)
+    }
+
+    /// Counts `peer_id`'s eviction against the IP it is connected from. When
+    /// that makes [`IP_BAN_EVICTED_PEERS`] peer ids inside the window, the IP
+    /// is banned, and the answer names it and every peer connected from it.
+    fn evicted(&mut self, peer_id: PeerId, now: Instant) -> Option<NewIpBan> {
+        let ip = *self.peer_ips.get(&peer_id)?;
+        let evicted = self.evictions.entry(ip).or_default();
+        evicted.retain(|_, at| now.duration_since(*at) < IP_EVICTION_WINDOW);
+        evicted.insert(peer_id, now);
+        if evicted.len() < IP_BAN_EVICTED_PEERS {
+            return None;
         }
+        self.evictions.remove(&ip);
+        self.banned_until.insert(ip, now + IP_BAN_DURATION);
+        let mut connected: Vec<PeerId> = self
+            .peer_ips
+            .iter()
+            .filter(|(_, at)| **at == ip)
+            .map(|(peer_id, _)| *peer_id)
+            .collect();
+        connected.sort();
+        Some(NewIpBan { ip, connected })
+    }
+
+    /// Drops the bans that have ended and the evictions too old to count.
+    fn expire(&mut self, now: Instant) {
+        self.banned_until.retain(|_, until| now < *until);
+        self.evictions.retain(|_, evicted| {
+            evicted.retain(|_, at| now.duration_since(*at) < IP_EVICTION_WINDOW);
+            !evicted.is_empty()
+        });
     }
 }
 
@@ -923,6 +1123,109 @@ fn pq_publish_telemetry_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ip(last: u8) -> IpAddr {
+        IpAddr::from([203, 0, 113, last])
+    }
+
+    /// `count` peers connected from `ip` at `now`.
+    fn peers_from(bans: &mut IpBans, ip: IpAddr, count: usize, now: Instant) -> Vec<PeerId> {
+        let peers: Vec<PeerId> = (0..count).map(|_| PeerId::random()).collect();
+        for peer in &peers {
+            assert!(!bans.connected(*peer, ip, now));
+        }
+        peers
+    }
+
+    /// Peer ids evicted in turn from one IP ban it at the limit, with every
+    /// peer still connected from it named for disconnection; connections from
+    /// it are then refused until the ban ends, and other IPs never are.
+    #[test]
+    fn an_ip_is_banned_once_enough_peer_ids_were_evicted_from_it() {
+        let start = Instant::now();
+        let mut bans = IpBans::default();
+        let attackers = peers_from(&mut bans, ip(1), IP_BAN_EVICTED_PEERS, start);
+        let bystander = peers_from(&mut bans, ip(1), 1, start)[0];
+        let elsewhere = peers_from(&mut bans, ip(2), 1, start)[0];
+
+        let (last, earlier) = attackers.split_last().unwrap();
+        for peer in earlier {
+            assert_eq!(bans.evicted(*peer, start), None);
+            bans.closed(peer);
+        }
+        let ban = bans.evicted(*last, start).expect("the limit is reached");
+        assert_eq!(ban.ip, ip(1));
+        let mut still_connected = vec![*last, bystander];
+        still_connected.sort();
+        assert_eq!(ban.connected, still_connected);
+
+        let newcomer = PeerId::random();
+        let during = start + IP_BAN_DURATION - Duration::from_secs(1);
+        assert!(bans.connected(newcomer, ip(1), during));
+        assert!(!bans.connected(elsewhere, ip(2), during));
+        assert!(!bans.connected(newcomer, ip(1), start + IP_BAN_DURATION));
+    }
+
+    /// One peer id evicted again and again counts once: an honest node keeps
+    /// its id, so a node scored badly by mistake never costs its IP a ban.
+    #[test]
+    fn one_peer_id_evicted_repeatedly_does_not_ban_its_ip() {
+        let start = Instant::now();
+        let mut bans = IpBans::default();
+        let peer = peers_from(&mut bans, ip(1), 1, start)[0];
+        for pass in 0..10 * IP_BAN_EVICTED_PEERS as u32 {
+            let now = start + Duration::from_secs(10) * pass;
+            assert!(!bans.connected(peer, ip(1), now));
+            assert_eq!(bans.evicted(peer, now), None);
+            bans.closed(&peer);
+        }
+    }
+
+    /// Evictions further apart than the window do not add up, and an
+    /// eviction of a peer whose IP is not known counts against nothing.
+    #[test]
+    fn evictions_outside_the_window_do_not_count() {
+        let start = Instant::now();
+        let mut bans = IpBans::default();
+        let peers = peers_from(&mut bans, ip(1), IP_BAN_EVICTED_PEERS, start);
+        for (index, peer) in peers.iter().enumerate() {
+            let now = start + IP_EVICTION_WINDOW * index as u32;
+            assert_eq!(bans.evicted(*peer, now), None);
+        }
+        assert_eq!(bans.evicted(PeerId::random(), start), None);
+
+        // What is left after the window is nothing to keep.
+        bans.expire(start + IP_EVICTION_WINDOW * (IP_BAN_EVICTED_PEERS as u32 + 1));
+        assert!(bans.evictions.is_empty());
+    }
+
+    /// An expired ban is dropped, and the IP starts from nothing.
+    #[test]
+    fn a_ban_ends() {
+        let start = Instant::now();
+        let mut bans = IpBans::default();
+        let peers = peers_from(&mut bans, ip(1), IP_BAN_EVICTED_PEERS, start);
+        let banned = peers.iter().filter_map(|peer| bans.evicted(*peer, start));
+        assert_eq!(banned.count(), 1);
+
+        bans.expire(start + IP_BAN_DURATION - Duration::from_secs(1));
+        assert_eq!(bans.banned_until.len(), 1);
+        let after = start + IP_BAN_DURATION;
+        bans.expire(after);
+        assert!(bans.banned_until.is_empty());
+        let again = peers_from(&mut bans, ip(1), 1, after)[0];
+        assert_eq!(bans.evicted(again, after), None);
+    }
+
+    #[test]
+    fn a_remote_address_names_its_ip() {
+        let quic: libp2p::Multiaddr = "/ip4/203.0.113.7/udp/9000/quic-v1".parse().unwrap();
+        assert_eq!(ip_of(&quic), Some(ip(7)));
+        let tcp6: libp2p::Multiaddr = "/ip6/2001:db8::1/tcp/9000".parse().unwrap();
+        assert_eq!(ip_of(&tcp6), Some("2001:db8::1".parse().unwrap()));
+        let dns: libp2p::Multiaddr = "/dns4/example.org/tcp/9000".parse().unwrap();
+        assert_eq!(ip_of(&dns), None);
+    }
 
     /// The fewest failures in one count that make a report count.
     const COUNTED: usize = SLOW_PEER_REPORT_THRESHOLD + 1;
