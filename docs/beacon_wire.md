@@ -332,7 +332,7 @@ leaves, so a peer that reconnects comes back graylisted and is dropped again.
 A score is kept by peer id, and a new id starts from zero, so each of those
 evictions is also counted against the IP the peer connected from (`IpBans` in
 `swarm_adapter.rs`). Three different peer ids evicted from one IP within ten
-minutes ban it for ten: every peer connected from it is disconnected, and a
+minutes ban it for ten: every connection open from it is closed, and a
 connection from it is closed as it opens. One peer id never bans its IP,
 however often it is evicted, so a node this one scored badly by mistake costs
 its address nothing; three such nodes behind one address do, for the length
@@ -340,6 +340,19 @@ of the ban. The ban is by address, not by prefix, so it does not hold back an
 IPv6 host with a routed prefix. What it bounds on the PQ fork: each invalid
 `attester_slashing` a peer sends makes this node verify a leanVM proof before
 the Reject counts, and it takes thirteen to graylist a peer id.
+
+Addresses are kept per connection, since a peer may hold two from different
+addresses: an eviction counts against every IP the peer has a connection
+from, and a ban closes the connections from the banned IP and leaves a peer's
+connection from another address alone. A closed connection's IP stays tied to
+its peer for two minutes, for the peer that leaves before its verdict. Such a
+peer cannot be evicted, and gossipsub drops a departing peer's counters unless
+its score is zero or less, so a Reject reported against a peer with no
+connection left counts as an eviction of that peer id against its IP whatever
+the score says, once per departure. Without that, sending invalid messages
+and disconnecting ahead of the verdicts would spend each peer id's budget and
+never reach the address. At most 4,096 peers' addresses are kept, the peer
+that left longest ago forgotten first.
 
 The same check also disconnects a peer gossipsub reported as slow (`SlowPeer`:
 its send queue refused a message, or a message expired in it) in each of the
@@ -1004,7 +1017,8 @@ as a query filter, so a `quic`-only record is invisible to it.
 | `lean_gossipsub_peers_by_score{band}` | Gossipsub peers by score band; see [Peer scoring](#peer-scoring) |
 | `lean_gossipsub_score_disconnects_total` | Peers disconnected for a score below the graylist |
 | `lean_gossipsub_ip_bans_total` | IPs banned after three peer ids were evicted from them for their scores; see [Peer scoring](#peer-scoring) |
-| `lean_gossipsub_banned_ip_disconnects_total` | Peers disconnected for connecting from a banned IP |
+| `lean_gossipsub_banned_ip_disconnects_total` | Connections closed for being opened from a banned IP |
+| `lean_gossipsub_departed_peer_rejects_total` | Peers counted against their IP for a Reject reported after they left; see [Peer scoring](#peer-scoring) |
 | `lean_gossipsub_slow_peer_disconnects_total` | Peers disconnected for persistently failing to take gossipsub messages; see [Peer scoring](#peer-scoring) |
 | `lean_gossipsub_mesh_delivery_scoring` | 1 while P3 is scored, 0 while the head lags or is warming up |
 | `lean_beacon_publish_data_columns_seconds` | Time to compute and verify a published block's cells and build its sidecars; see [metrics.md](./metrics.md) |

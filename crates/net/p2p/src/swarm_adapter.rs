@@ -7,7 +7,7 @@ use libp2p::{
     futures::StreamExt,
     gossipsub::{FailedMessages, IdentTopic, TopicScoreParams},
     request_response,
-    swarm::{SwarmEvent, dial_opts::DialOpts},
+    swarm::{ConnectionId, SwarmEvent, dial_opts::DialOpts},
 };
 use tokio::{sync::mpsc, time::MissedTickBehavior};
 use tracing::{debug, error, info, warn};
@@ -55,6 +55,24 @@ const IP_BAN_EVICTED_PEERS: usize = 3;
 
 /// How long a banned IP's connections are closed as they open.
 const IP_BAN_DURATION: Duration = Duration::from_secs(10 * 60);
+
+/// How long a closed connection's IP stays tied to the peer that used it, so
+/// that a Reject reported after the peer left still counts against the
+/// address ([`after_reject`]). A verdict follows its message by the time the
+/// check takes plus the time it waited for a permit, which is longest exactly
+/// when a peer is spending this node's proof verifications.
+const DEPARTED_PEER_MEMORY: Duration = Duration::from_secs(2 * 60);
+
+/// How many closed connections' IPs [`IpBans`] keeps for one peer, the oldest
+/// dropped first. A peer may open and close connections from as many
+/// addresses as it has.
+const MAX_CLOSED_IPS_PER_PEER: usize = 4;
+
+/// How many peers [`IpBans`] keeps addresses for. Past it, the peer without a
+/// connection that left longest ago is forgotten: connected peers are bounded
+/// by the connection limits, departed ones only by how fast peers come and
+/// go.
+const MAX_TRACKED_PEERS: usize = 4096;
 
 pub(crate) enum PqPublishHook {
     Aggregate {
@@ -412,13 +430,12 @@ async fn swarm_loop(
                     SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(
                         libp2p::gossipsub::Event::SlowPeer { peer_id, failed_messages },
                     )) => slow_peers.record(*peer_id, failed_messages),
-                    SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
-                        if let Some(ip) = ip_of(endpoint.get_remote_address()) {
-                            close_if_banned(&mut swarm, &mut ip_bans, *peer_id, ip);
-                        }
+                    SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
+                        let ip = ip_of(endpoint.get_remote_address());
+                        close_if_banned(&mut swarm, &mut ip_bans, *peer_id, *connection_id, ip);
                     }
-                    SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
-                        ip_bans.closed(peer_id);
+                    SwarmEvent::ConnectionClosed { peer_id, connection_id, .. } => {
+                        ip_bans.closed(peer_id, *connection_id, Instant::now());
                     }
                     _ => {}
                 }
@@ -432,7 +449,8 @@ async fn swarm_loop(
                     // A Reject is what takes a peer below the graylist, so
                     // that is when to look: left to the periodic check, the
                     // peer keeps its connection for up to
-                    // `MESH_METRIC_REFRESH_INTERVAL` more.
+                    // `MESH_METRIC_REFRESH_INTERVAL` more. It is also the
+                    // only moment a peer that already left can be charged.
                     let rejected = match &cmd {
                         SwarmCommand::ReportValidation {
                             propagation_source,
@@ -443,7 +461,7 @@ async fn swarm_loop(
                     };
                     execute_command(&mut swarm, cmd);
                     if let Some(peer_id) = rejected {
-                        disconnect_if_graylisted(&mut swarm, &mut ip_bans, peer_id);
+                        after_reject(&mut swarm, &mut ip_bans, peer_id);
                     }
                 }
             }
@@ -655,10 +673,10 @@ fn disconnect_slow_peers(swarm: &mut libp2p::Swarm<Behaviour>, slow_peers: &mut 
 /// its score is retained for `retain_score` after it leaves: it comes back
 /// graylisted and is dropped again on the next pass. A score is kept by peer
 /// id, though, and a new id costs nothing, so each eviction also counts
-/// against the IP the peer connected from ([`IpBans`]).
+/// against every IP the peer is connected from ([`IpBans`]).
 ///
 /// A peer a Reject takes below the graylist does not wait for this pass:
-/// [`disconnect_if_graylisted`] drops it as the verdict is reported. This
+/// [`after_reject`] drops it as the verdict is reported. This
 /// pass is for the scores that fall without one (a decayed mesh-delivery
 /// count, an IP shared with too many peers).
 ///
@@ -687,9 +705,20 @@ fn disconnect_graylisted_peers(swarm: &mut libp2p::Swarm<Behaviour>, ip_bans: &m
     }
 }
 
-/// Disconnect `peer_id` now if gossipsub scores it below the graylist. Called
-/// when a Reject was just reported against it, which gossipsub counts at once.
-pub(crate) fn disconnect_if_graylisted(
+/// Act on a Reject just reported against `peer_id`, which gossipsub counts at
+/// once: disconnect the peer if that took its score below the graylist, or,
+/// when the peer left before its verdict, count the Reject against the IP it
+/// was connected from.
+///
+/// The second half does not read the score. A peer that has left cannot be
+/// evicted, and gossipsub drops a departing peer's counters outright unless
+/// its score is zero or less, so a peer that leaves ahead of its verdicts
+/// would otherwise spend a peer id's whole budget of invalid messages and
+/// cost its IP nothing. An honest peer does not send what earns a Reject and
+/// leave before it lands, three times from one address under three ids.
+///
+/// Does nothing on lean, which runs without scoring.
+pub(crate) fn after_reject(
     swarm: &mut libp2p::Swarm<Behaviour>,
     ip_bans: &mut IpBans,
     peer_id: PeerId,
@@ -697,52 +726,70 @@ pub(crate) fn disconnect_if_graylisted(
     let Some(score) = swarm.behaviour().gossipsub.peer_score(&peer_id) else {
         return;
     };
-    if score < scoring::GRAYLIST_THRESHOLD {
-        evict_graylisted(swarm, ip_bans, peer_id, score);
+    if swarm.is_connected(&peer_id) {
+        if score < scoring::GRAYLIST_THRESHOLD {
+            evict_graylisted(swarm, ip_bans, peer_id, score);
+        }
+        return;
     }
+    let now = Instant::now();
+    if ip_bans.counted(&peer_id) || !ip_bans.left_recently(&peer_id, now) {
+        return;
+    }
+    metrics::inc_gossipsub_departed_peer_rejects();
+    info!(%peer_id, score, "Counting a Reject against the IP of a peer that left before it");
+    let bans = ip_bans.evicted(peer_id, now);
+    apply_ip_bans(swarm, bans);
 }
 
 /// Disconnect a peer scored below the graylist, count the eviction against
-/// its IP, and, when that bans the IP, disconnect every peer connected from
-/// it.
+/// every IP it is connected from, and, when that bans one, close every
+/// connection from it.
 fn evict_graylisted(
     swarm: &mut libp2p::Swarm<Behaviour>,
     ip_bans: &mut IpBans,
     peer_id: PeerId,
     score: f64,
 ) {
-    if ip_bans.evicting.contains(&peer_id) || swarm.disconnect_peer_id(peer_id).is_err() {
+    if ip_bans.counted(&peer_id) || swarm.disconnect_peer_id(peer_id).is_err() {
         return;
     }
-    ip_bans.evicting.insert(peer_id);
     metrics::inc_gossipsub_score_disconnects();
     info!(%peer_id, score, "Disconnecting peer scored below the gossipsub graylist");
-    let Some(ban) = ip_bans.evicted(peer_id, Instant::now()) else {
-        return;
-    };
-    metrics::inc_gossipsub_ip_bans();
-    warn!(
-        ip = %ban.ip,
-        evicted_peers = IP_BAN_EVICTED_PEERS,
-        ban_secs = IP_BAN_DURATION.as_secs(),
-        "Banning an IP several peers were evicted from for their gossipsub scores"
-    );
-    for peer_id in ban.connected {
-        let _ = swarm.disconnect_peer_id(peer_id);
+    let bans = ip_bans.evicted(peer_id, Instant::now());
+    apply_ip_bans(swarm, bans);
+}
+
+/// Close every connection from the IPs an eviction just banned.
+fn apply_ip_bans(swarm: &mut libp2p::Swarm<Behaviour>, bans: Vec<NewIpBan>) {
+    for ban in bans {
+        metrics::inc_gossipsub_ip_bans();
+        warn!(
+            ip = %ban.ip,
+            evicted_peers = IP_BAN_EVICTED_PEERS,
+            ban_secs = IP_BAN_DURATION.as_secs(),
+            "Banning an IP several peers were evicted from for their gossipsub scores"
+        );
+        for (_, connection_id) in ban.connections {
+            swarm.close_connection(connection_id);
+        }
     }
 }
 
-/// Record that `peer_id` connected from `ip`, and close the connection when
-/// the IP is banned.
+/// Record that `peer_id` opened `connection_id` from `ip`, and close that
+/// connection when the IP is banned. A peer's connections from other
+/// addresses stay.
 pub(crate) fn close_if_banned(
     swarm: &mut libp2p::Swarm<Behaviour>,
     ip_bans: &mut IpBans,
     peer_id: PeerId,
-    ip: IpAddr,
+    connection_id: ConnectionId,
+    ip: Option<IpAddr>,
 ) {
-    if ip_bans.connected(peer_id, ip, Instant::now()) && swarm.disconnect_peer_id(peer_id).is_ok() {
+    let banned = ip_bans.connected(peer_id, connection_id, ip, Instant::now());
+    if banned && swarm.close_connection(connection_id) {
         metrics::inc_gossipsub_banned_ip_disconnects();
-        debug!(%peer_id, %ip, "Disconnecting a peer that connected from a banned IP");
+        debug!(%peer_id, ?ip, "Closing a connection opened from a banned IP");
     }
 }
 
@@ -767,42 +814,134 @@ pub(crate) fn ip_of(address: &libp2p::Multiaddr) -> Option<IpAddr> {
 /// evicted from one IP inside [`IP_EVICTION_WINDOW`] ban it for
 /// [`IP_BAN_DURATION`].
 ///
+/// A peer may hold several connections, from different addresses, so the
+/// addresses are kept per connection: an eviction counts against every IP
+/// the peer has a connection from, and a ban closes the connections from
+/// that IP and no others. A closed connection's IP stays tied to its peer
+/// for [`DEPARTED_PEER_MEMORY`], which is what lets a Reject reported after
+/// the peer left still count ([`after_reject`]).
+///
 /// By address, not by prefix: an IPv6 host with a routed prefix has an
 /// address per attempt, and is not held back by this.
 #[derive(Default)]
 pub(crate) struct IpBans {
-    /// The IP each connected peer's latest connection came from.
-    peer_ips: HashMap<PeerId, IpAddr>,
+    /// Every peer with a connection, or with one closed inside
+    /// [`DEPARTED_PEER_MEMORY`].
+    peers: HashMap<PeerId, PeerAddresses>,
     /// The peers evicted from each IP, and when, once per peer id.
     evictions: HashMap<IpAddr, HashMap<PeerId, Instant>>,
     /// When each banned IP's ban ends.
     banned_until: HashMap<IpAddr, Instant>,
-    /// The peers being disconnected for their score, until their last
-    /// connection closes: several verdicts can be reported against a peer
-    /// between its eviction and that.
-    evicting: std::collections::HashSet<PeerId>,
 }
 
-/// An IP [`IpBans::evicted`] just banned, and the peers connected from it.
+/// Where one peer is, and recently was, connected from.
+#[derive(Default)]
+struct PeerAddresses {
+    /// Each open connection and the IP it came from, if its address names
+    /// one.
+    open: Vec<(ConnectionId, Option<IpAddr>)>,
+    /// The IPs of closed connections and when the last one from each closed,
+    /// oldest first, at most [`MAX_CLOSED_IPS_PER_PEER`].
+    closed: Vec<(IpAddr, Instant)>,
+    /// Whether an eviction was counted since the peer's last connection
+    /// opened. Several verdicts can be reported against a peer between its
+    /// eviction and its last connection closing, and after it left.
+    counted: bool,
+}
+
+impl PeerAddresses {
+    /// When the peer's last connection closed, if it has none open.
+    fn left_at(&self) -> Option<Instant> {
+        match self.open.is_empty() {
+            true => self.closed.last().map(|(_, at)| *at),
+            false => None,
+        }
+    }
+}
+
+/// An IP [`IpBans::evicted`] just banned, and the connections open from it.
 #[derive(Debug, PartialEq)]
 struct NewIpBan {
     ip: IpAddr,
-    connected: Vec<PeerId>,
+    connections: Vec<(PeerId, ConnectionId)>,
 }
 
 impl IpBans {
-    /// Records a connection of `peer_id` from `ip`. `true` when the IP is
-    /// banned, and the connection is to be closed.
-    fn connected(&mut self, peer_id: PeerId, ip: IpAddr, now: Instant) -> bool {
-        self.peer_ips.insert(peer_id, ip);
-        self.evicting.remove(&peer_id);
-        self.banned_until.get(&ip).is_some_and(|until| now < *until)
+    /// Records that `peer_id` opened `connection_id` from `ip`. `true` when
+    /// the IP is banned, and the connection is to be closed.
+    fn connected(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        ip: Option<IpAddr>,
+        now: Instant,
+    ) -> bool {
+        let addresses = self.peers.entry(peer_id).or_default();
+        addresses.open.push((connection_id, ip));
+        addresses.counted = false;
+        ip.and_then(|ip| self.banned_until.get(&ip))
+            .is_some_and(|until| now < *until)
     }
 
-    /// Forgets where `peer_id` connected from, its last connection closed.
-    fn closed(&mut self, peer_id: &PeerId) {
-        self.peer_ips.remove(peer_id);
-        self.evicting.remove(peer_id);
+    /// Records that `connection_id` closed. Its IP stays tied to `peer_id`
+    /// for [`DEPARTED_PEER_MEMORY`].
+    pub(crate) fn closed(&mut self, peer_id: &PeerId, connection_id: ConnectionId, now: Instant) {
+        let Some(addresses) = self.peers.get_mut(peer_id) else {
+            return;
+        };
+        let Some(position) = addresses
+            .open
+            .iter()
+            .position(|(open, _)| *open == connection_id)
+        else {
+            return;
+        };
+        if let (_, Some(ip)) = addresses.open.swap_remove(position) {
+            addresses.closed.retain(|(closed, at)| {
+                *closed != ip && now.duration_since(*at) < DEPARTED_PEER_MEMORY
+            });
+            if addresses.closed.len() == MAX_CLOSED_IPS_PER_PEER {
+                addresses.closed.remove(0);
+            }
+            addresses.closed.push((ip, now));
+        }
+        if !addresses.open.is_empty() {
+            return;
+        }
+        if addresses.closed.is_empty() {
+            self.peers.remove(peer_id);
+        } else if self.peers.len() > MAX_TRACKED_PEERS {
+            self.forget_longest_departed();
+        }
+    }
+
+    /// Drops the peer without a connection that left longest ago.
+    fn forget_longest_departed(&mut self) {
+        let longest_departed = self
+            .peers
+            .iter()
+            .filter_map(|(peer_id, addresses)| Some((addresses.left_at()?, *peer_id)))
+            .min();
+        if let Some((_, peer_id)) = longest_departed {
+            self.peers.remove(&peer_id);
+        }
+    }
+
+    /// Whether an eviction of `peer_id` was already counted since its last
+    /// connection opened.
+    fn counted(&self, peer_id: &PeerId) -> bool {
+        self.peers
+            .get(peer_id)
+            .is_some_and(|addresses| addresses.counted)
+    }
+
+    /// Whether `peer_id` has no connection and closed its last one inside
+    /// [`DEPARTED_PEER_MEMORY`].
+    fn left_recently(&self, peer_id: &PeerId, now: Instant) -> bool {
+        self.peers
+            .get(peer_id)
+            .and_then(PeerAddresses::left_at)
+            .is_some_and(|at| now.duration_since(at) < DEPARTED_PEER_MEMORY)
     }
 
     /// How many peer ids evicted from `ip` currently count against it.
@@ -811,11 +950,33 @@ impl IpBans {
         self.evictions.get(&ip).map_or(0, HashMap::len)
     }
 
-    /// Counts `peer_id`'s eviction against the IP it is connected from. When
-    /// that makes [`IP_BAN_EVICTED_PEERS`] peer ids inside the window, the IP
-    /// is banned, and the answer names it and every peer connected from it.
-    fn evicted(&mut self, peer_id: PeerId, now: Instant) -> Option<NewIpBan> {
-        let ip = *self.peer_ips.get(&peer_id)?;
+    /// Counts `peer_id`'s eviction against every IP it has a connection
+    /// from, and every IP it closed one from inside
+    /// [`DEPARTED_PEER_MEMORY`]. Each IP that reaches
+    /// [`IP_BAN_EVICTED_PEERS`] peer ids inside the window is banned, and the
+    /// answer names it and every connection open from it.
+    fn evicted(&mut self, peer_id: PeerId, now: Instant) -> Vec<NewIpBan> {
+        let Some(addresses) = self.peers.get_mut(&peer_id) else {
+            return Vec::new();
+        };
+        addresses.counted = true;
+        let open = addresses.open.iter().filter_map(|(_, ip)| *ip);
+        let closed = addresses
+            .closed
+            .iter()
+            .filter(|(_, at)| now.duration_since(*at) < DEPARTED_PEER_MEMORY)
+            .map(|(ip, _)| *ip);
+        let mut ips: Vec<IpAddr> = open.chain(closed).collect();
+        ips.sort();
+        ips.dedup();
+        ips.into_iter()
+            .filter_map(|ip| self.count_against(ip, peer_id, now))
+            .collect()
+    }
+
+    /// Counts one eviction of `peer_id` against `ip`, and bans the IP when
+    /// that makes [`IP_BAN_EVICTED_PEERS`] peer ids inside the window.
+    fn count_against(&mut self, ip: IpAddr, peer_id: PeerId, now: Instant) -> Option<NewIpBan> {
         let evicted = self.evictions.entry(ip).or_default();
         evicted.retain(|_, at| now.duration_since(*at) < IP_EVICTION_WINDOW);
         evicted.insert(peer_id, now);
@@ -824,22 +985,31 @@ impl IpBans {
         }
         self.evictions.remove(&ip);
         self.banned_until.insert(ip, now + IP_BAN_DURATION);
-        let mut connected: Vec<PeerId> = self
-            .peer_ips
+        let mut connections: Vec<(PeerId, ConnectionId)> = self
+            .peers
             .iter()
-            .filter(|(_, at)| **at == ip)
-            .map(|(peer_id, _)| *peer_id)
+            .flat_map(|(peer_id, addresses)| {
+                let from_ip = addresses.open.iter().filter(|(_, at)| *at == Some(ip));
+                from_ip.map(|(connection_id, _)| (*peer_id, *connection_id))
+            })
             .collect();
-        connected.sort();
-        Some(NewIpBan { ip, connected })
+        connections.sort();
+        Some(NewIpBan { ip, connections })
     }
 
-    /// Drops the bans that have ended and the evictions too old to count.
+    /// Drops the bans that have ended, the evictions too old to count, and
+    /// the peers that left too long ago for a verdict to matter.
     fn expire(&mut self, now: Instant) {
         self.banned_until.retain(|_, until| now < *until);
         self.evictions.retain(|_, evicted| {
             evicted.retain(|_, at| now.duration_since(*at) < IP_EVICTION_WINDOW);
             !evicted.is_empty()
+        });
+        self.peers.retain(|_, addresses| {
+            addresses
+                .closed
+                .retain(|(_, at)| now.duration_since(*at) < DEPARTED_PEER_MEMORY);
+            !addresses.open.is_empty() || !addresses.closed.is_empty()
         });
     }
 }
@@ -1128,18 +1298,31 @@ mod tests {
         IpAddr::from([203, 0, 113, last])
     }
 
-    /// `count` peers connected from `ip` at `now`.
-    fn peers_from(bans: &mut IpBans, ip: IpAddr, count: usize, now: Instant) -> Vec<PeerId> {
-        let peers: Vec<PeerId> = (0..count).map(|_| PeerId::random()).collect();
-        for peer in &peers {
-            assert!(!bans.connected(*peer, ip, now));
+    /// A connection id no other call returned.
+    fn connection() -> ConnectionId {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        ConnectionId::new_unchecked(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// `count` peers, each with one connection opened from `ip` at `now`.
+    fn peers_from(
+        bans: &mut IpBans,
+        ip: IpAddr,
+        count: usize,
+        now: Instant,
+    ) -> Vec<(PeerId, ConnectionId)> {
+        let peers: Vec<_> = (0..count)
+            .map(|_| (PeerId::random(), connection()))
+            .collect();
+        for (peer, connection) in &peers {
+            assert!(!bans.connected(*peer, *connection, Some(ip), now));
         }
         peers
     }
 
     /// Peer ids evicted in turn from one IP ban it at the limit, with every
-    /// peer still connected from it named for disconnection; connections from
-    /// it are then refused until the ban ends, and other IPs never are.
+    /// connection still open from it named for closing; connections from it
+    /// are then refused until the ban ends, and other IPs never are.
     #[test]
     fn an_ip_is_banned_once_enough_peer_ids_were_evicted_from_it() {
         let start = Instant::now();
@@ -1149,21 +1332,25 @@ mod tests {
         let elsewhere = peers_from(&mut bans, ip(2), 1, start)[0];
 
         let (last, earlier) = attackers.split_last().unwrap();
-        for peer in earlier {
-            assert_eq!(bans.evicted(*peer, start), None);
-            bans.closed(peer);
+        for (peer, connection) in earlier {
+            assert_eq!(bans.evicted(*peer, start), Vec::new());
+            bans.closed(peer, *connection, start);
         }
-        let ban = bans.evicted(*last, start).expect("the limit is reached");
-        assert_eq!(ban.ip, ip(1));
-        let mut still_connected = vec![*last, bystander];
-        still_connected.sort();
-        assert_eq!(ban.connected, still_connected);
+        let banned = bans.evicted(last.0, start);
+        let mut still_open = vec![*last, bystander];
+        still_open.sort();
+        let expected = NewIpBan {
+            ip: ip(1),
+            connections: still_open,
+        };
+        assert_eq!(banned, vec![expected]);
 
         let newcomer = PeerId::random();
         let during = start + IP_BAN_DURATION - Duration::from_secs(1);
-        assert!(bans.connected(newcomer, ip(1), during));
-        assert!(!bans.connected(elsewhere, ip(2), during));
-        assert!(!bans.connected(newcomer, ip(1), start + IP_BAN_DURATION));
+        assert!(bans.connected(newcomer, connection(), Some(ip(1)), during));
+        assert!(!bans.connected(elsewhere.0, connection(), Some(ip(2)), during));
+        let after = start + IP_BAN_DURATION;
+        assert!(!bans.connected(newcomer, connection(), Some(ip(1)), after));
     }
 
     /// One peer id evicted again and again counts once: an honest node keeps
@@ -1172,13 +1359,15 @@ mod tests {
     fn one_peer_id_evicted_repeatedly_does_not_ban_its_ip() {
         let start = Instant::now();
         let mut bans = IpBans::default();
-        let peer = peers_from(&mut bans, ip(1), 1, start)[0];
+        let peer = PeerId::random();
         for pass in 0..10 * IP_BAN_EVICTED_PEERS as u32 {
             let now = start + Duration::from_secs(10) * pass;
-            assert!(!bans.connected(peer, ip(1), now));
-            assert_eq!(bans.evicted(peer, now), None);
-            bans.closed(&peer);
+            let connection = connection();
+            assert!(!bans.connected(peer, connection, Some(ip(1)), now));
+            assert_eq!(bans.evicted(peer, now), Vec::new());
+            bans.closed(&peer, connection, now);
         }
+        assert_eq!(bans.evicted_from(ip(1)), 1);
     }
 
     /// Evictions further apart than the window do not add up, and an
@@ -1188,11 +1377,15 @@ mod tests {
         let start = Instant::now();
         let mut bans = IpBans::default();
         let peers = peers_from(&mut bans, ip(1), IP_BAN_EVICTED_PEERS, start);
-        for (index, peer) in peers.iter().enumerate() {
+        for (index, (peer, _)) in peers.iter().enumerate() {
             let now = start + IP_EVICTION_WINDOW * index as u32;
-            assert_eq!(bans.evicted(*peer, now), None);
+            assert_eq!(bans.evicted(*peer, now), Vec::new());
         }
-        assert_eq!(bans.evicted(PeerId::random(), start), None);
+        assert_eq!(bans.evicted(PeerId::random(), start), Vec::new());
+        let unnamed = PeerId::random();
+        assert!(!bans.connected(unnamed, connection(), None, start));
+        assert_eq!(bans.evicted(unnamed, start), Vec::new());
+        assert!(bans.counted(&unnamed));
 
         // What is left after the window is nothing to keep.
         bans.expire(start + IP_EVICTION_WINDOW * (IP_BAN_EVICTED_PEERS as u32 + 1));
@@ -1205,7 +1398,9 @@ mod tests {
         let start = Instant::now();
         let mut bans = IpBans::default();
         let peers = peers_from(&mut bans, ip(1), IP_BAN_EVICTED_PEERS, start);
-        let banned = peers.iter().filter_map(|peer| bans.evicted(*peer, start));
+        let banned = peers
+            .iter()
+            .flat_map(|(peer, _)| bans.evicted(*peer, start));
         assert_eq!(banned.count(), 1);
 
         bans.expire(start + IP_BAN_DURATION - Duration::from_secs(1));
@@ -1214,7 +1409,148 @@ mod tests {
         bans.expire(after);
         assert!(bans.banned_until.is_empty());
         let again = peers_from(&mut bans, ip(1), 1, after)[0];
-        assert_eq!(bans.evicted(again, after), None);
+        assert_eq!(bans.evicted(again.0, after), Vec::new());
+    }
+
+    /// A peer with connections from two addresses is evicted from both, and
+    /// a ban of one closes its connection from that one, whichever it opened
+    /// last.
+    #[test]
+    fn a_peers_addresses_are_kept_per_connection() {
+        let start = Instant::now();
+        let mut bans = IpBans::default();
+        let dual = PeerId::random();
+        let (from_first, from_second) = (connection(), connection());
+        assert!(!bans.connected(dual, from_first, Some(ip(1)), start));
+        assert!(!bans.connected(dual, from_second, Some(ip(2)), start));
+
+        // The first address is banned by other peers' evictions: the dual
+        // peer's connection from it is named, its other one is not.
+        let attackers = peers_from(&mut bans, ip(1), IP_BAN_EVICTED_PEERS, start);
+        let banned: Vec<NewIpBan> = attackers
+            .iter()
+            .flat_map(|(peer, _)| bans.evicted(*peer, start))
+            .collect();
+        let mut from_banned = attackers.clone();
+        from_banned.push((dual, from_first));
+        from_banned.sort();
+        let expected = NewIpBan {
+            ip: ip(1),
+            connections: from_banned,
+        };
+        assert_eq!(banned, vec![expected]);
+
+        // Its own eviction counts against both addresses.
+        assert_eq!(bans.evicted(dual, start), Vec::new());
+        assert_eq!(bans.evicted_from(ip(1)), 1);
+        assert_eq!(bans.evicted_from(ip(2)), 1);
+    }
+
+    /// A closed connection's address stops counting once it is no longer
+    /// recent, while the peer's open connection still does.
+    #[test]
+    fn a_long_closed_connections_address_is_not_charged() {
+        let start = Instant::now();
+        let mut bans = IpBans::default();
+        let peer = PeerId::random();
+        let (kept, dropped) = (connection(), connection());
+        assert!(!bans.connected(peer, kept, Some(ip(1)), start));
+        assert!(!bans.connected(peer, dropped, Some(ip(2)), start));
+        bans.closed(&peer, dropped, start);
+        assert!(!bans.left_recently(&peer, start));
+
+        assert_eq!(bans.evicted(peer, start + DEPARTED_PEER_MEMORY), Vec::new());
+        assert_eq!(bans.evicted_from(ip(1)), 1);
+        assert_eq!(bans.evicted_from(ip(2)), 0);
+    }
+
+    /// A peer that closed its last connection stays tied to its address for
+    /// `DEPARTED_PEER_MEMORY`: counted then, its eviction reaches the IP, and
+    /// enough peers that left ban it with no connection open to close.
+    #[test]
+    fn a_peer_that_left_still_counts_against_its_address() {
+        let start = Instant::now();
+        let mut bans = IpBans::default();
+        let peers = peers_from(&mut bans, ip(1), IP_BAN_EVICTED_PEERS, start);
+        for (peer, connection) in &peers {
+            assert!(!bans.left_recently(peer, start));
+            bans.closed(peer, *connection, start);
+        }
+        let late = start + DEPARTED_PEER_MEMORY;
+        let in_time = late - Duration::from_secs(1);
+        let (last, earlier) = peers.split_last().unwrap();
+        for (peer, _) in earlier {
+            assert!(bans.left_recently(peer, in_time));
+            assert!(!bans.counted(peer));
+            assert_eq!(bans.evicted(*peer, in_time), Vec::new());
+            assert!(bans.counted(peer));
+        }
+        assert_eq!(bans.evicted_from(ip(1)), IP_BAN_EVICTED_PEERS - 1);
+        let expected = NewIpBan {
+            ip: ip(1),
+            connections: Vec::new(),
+        };
+        assert_eq!(bans.evicted(last.0, in_time), vec![expected]);
+
+        // Too late, the address is no longer the peer's to answer for, and
+        // nothing is kept about it.
+        let forgotten = peers_from(&mut bans, ip(2), 1, start)[0];
+        bans.closed(&forgotten.0, forgotten.1, start);
+        assert!(!bans.left_recently(&forgotten.0, late));
+        assert_eq!(bans.evicted(forgotten.0, late), Vec::new());
+        assert_eq!(bans.evicted_from(ip(2)), 0);
+        bans.expire(late);
+        assert!(bans.peers.is_empty());
+    }
+
+    /// A peer that comes back is counted afresh: the eviction counted while
+    /// it was away does not hide the next one.
+    #[test]
+    fn a_new_connection_clears_the_counted_eviction() {
+        let start = Instant::now();
+        let mut bans = IpBans::default();
+        let (peer, first) = peers_from(&mut bans, ip(1), 1, start)[0];
+        bans.closed(&peer, first, start);
+        assert_eq!(bans.evicted(peer, start), Vec::new());
+        assert!(bans.counted(&peer));
+
+        assert!(!bans.connected(peer, connection(), Some(ip(1)), start));
+        assert!(!bans.counted(&peer));
+        assert!(!bans.left_recently(&peer, start));
+    }
+
+    /// What is kept about peers without a connection is bounded: past the
+    /// limit the one that left longest ago goes, and one peer's closed
+    /// connections keep only its latest addresses.
+    #[test]
+    fn the_addresses_kept_are_bounded() {
+        let start = Instant::now();
+        let mut bans = IpBans::default();
+        let mut departed = Vec::new();
+        for index in 0..=MAX_TRACKED_PEERS as u32 {
+            let now = start + Duration::from_millis(1) * index;
+            let (peer, connection) = peers_from(&mut bans, ip(1), 1, now)[0];
+            bans.closed(&peer, connection, now);
+            departed.push(peer);
+        }
+        assert_eq!(bans.peers.len(), MAX_TRACKED_PEERS);
+        let now = start + Duration::from_secs(10);
+        assert!(!bans.left_recently(&departed[0], now));
+        assert!(bans.left_recently(&departed[1], now));
+        assert!(bans.left_recently(departed.last().unwrap(), now));
+
+        let mut bans = IpBans::default();
+        let peer = PeerId::random();
+        let anchor = connection();
+        assert!(!bans.connected(peer, anchor, Some(ip(100)), start));
+        for last in 0..=MAX_CLOSED_IPS_PER_PEER as u8 {
+            let connection = connection();
+            assert!(!bans.connected(peer, connection, Some(ip(last)), start));
+            bans.closed(&peer, connection, start);
+        }
+        let closed: Vec<IpAddr> = bans.peers[&peer].closed.iter().map(|(ip, _)| *ip).collect();
+        let latest: Vec<IpAddr> = (1..=MAX_CLOSED_IPS_PER_PEER as u8).map(ip).collect();
+        assert_eq!(closed, latest);
     }
 
     #[test]

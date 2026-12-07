@@ -915,16 +915,28 @@ pub fn inc_gossipsub_ip_bans() {
     LEAN_GOSSIPSUB_IP_BANS_TOTAL.inc();
 }
 
-/// Count a peer disconnected for connecting from a banned IP.
+/// Count a connection closed for being opened from a banned IP.
 pub fn inc_gossipsub_banned_ip_disconnects() {
     static LEAN_GOSSIPSUB_BANNED_IP_DISCONNECTS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
         register_int_counter!(
             "lean_gossipsub_banned_ip_disconnects_total",
-            "Peers disconnected for connecting from a banned IP"
+            "Connections closed for being opened from a banned IP"
         )
         .unwrap()
     });
     LEAN_GOSSIPSUB_BANNED_IP_DISCONNECTS_TOTAL.inc();
+}
+
+/// Count a peer charged against its IP for a Reject reported after it left.
+pub fn inc_gossipsub_departed_peer_rejects() {
+    static LEAN_GOSSIPSUB_DEPARTED_PEER_REJECTS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+        register_int_counter!(
+            "lean_gossipsub_departed_peer_rejects_total",
+            "Peers counted against their IP for a Reject reported after they disconnected"
+        )
+        .unwrap()
+    });
+    LEAN_GOSSIPSUB_DEPARTED_PEER_REJECTS_TOTAL.inc();
 }
 
 /// Count a peer disconnected for persistently failing to take gossipsub
