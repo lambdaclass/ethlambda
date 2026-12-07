@@ -63,6 +63,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use ethlambda_types::beacon::constants::XMSS_DEPOSIT_PREFIX;
 use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot};
 use tokio_util::sync::CancellationToken;
@@ -70,6 +71,7 @@ use tracing::{debug, warn};
 
 use crate::beacon_node::dto::encode_hex;
 use crate::error::{Error, Result};
+use crate::pq::LeafHistory;
 
 /// The handle the duty services and the keymanager share.
 ///
@@ -256,6 +258,8 @@ impl Signed {
 pub struct StagedHistory {
     root: Root,
     entries: Vec<(BlsPubkey, Record)>,
+    /// Each PQ key's leaf history, for the PQ leaf record rather than this one.
+    leaves: Vec<(BlsPubkey, LeafHistory)>,
 }
 
 impl StagedHistory {
@@ -263,6 +267,11 @@ impl StagedHistory {
     /// belong to.
     pub fn root(&self) -> Root {
         self.root
+    }
+
+    /// The leaf histories the interchange carries, in file order.
+    pub fn leaves(&self) -> &[(BlsPubkey, LeafHistory)] {
+        &self.leaves
     }
 }
 
@@ -743,13 +752,55 @@ impl SlashingProtection {
 
     /// Parse `interchange` into what [`Self::absorb`] takes, off any lock:
     /// its version and shape are judged here, its chain by `absorb`.
+    ///
+    /// An interchange that marks any XMSS leaf spent is refused.
+    /// Absorbing it writes no leaf, so a caller of this would drop them.
+    /// A caller that merges them into the PQ leaf record stages with the leaves kept.
     pub fn stage(interchange: &str) -> Result<StagedHistory> {
-        let (root, entries) =
+        let staged = Self::stage_with_leaves(interchange)?;
+        if let Some((pubkey, _)) = staged.leaves.iter().find(|(_, leaves)| !leaves.is_empty()) {
+            return Err(Error::SlashingProtection {
+                path: "interchange".to_string(),
+                reason: format!(
+                    "validator {} carries XMSS leaves, which only the keymanager import merges",
+                    encode_hex(&pubkey.0)
+                ),
+            });
+        }
+        Ok(staged)
+    }
+
+    /// Parse `interchange` like a plain staging, keeping the leaf histories it carries.
+    ///
+    /// The caller must merge them into the PQ leaf record before the keys they name can sign.
+    pub fn stage_with_leaves(interchange: &str) -> Result<StagedHistory> {
+        let (root, parsed) =
             file::parse(interchange).map_err(|reason| Error::SlashingProtection {
                 path: "interchange".to_string(),
                 reason,
             })?;
-        Ok(StagedHistory { root, entries })
+        let mut entries = Vec::with_capacity(parsed.len());
+        let mut leaves = Vec::new();
+        for (pubkey, record, history) in parsed {
+            // An XMSS key's entry names its 32-byte key and always carries a history.
+            // A 48-byte entry for its request form would bring the key in with no leaf state.
+            if history.is_none() && pubkey.0[..16] == XMSS_DEPOSIT_PREFIX {
+                return Err(Error::SlashingProtection {
+                    path: "interchange".to_string(),
+                    reason: format!(
+                        "validator {} is an XMSS key's request form, but carries no leaf history",
+                        encode_hex(&pubkey.0)
+                    ),
+                });
+            }
+            entries.push((pubkey, record));
+            leaves.extend(history.map(|history| (pubkey, history)));
+        }
+        Ok(StagedHistory {
+            root,
+            entries,
+            leaves,
+        })
     }
 
     /// Whether `staged` is for this record's chain, changing nothing.
@@ -836,12 +887,24 @@ impl SlashingProtection {
     /// names a validator twice is refused by stricter importers, this client's
     /// own record reader among them.
     pub fn export(&self, pubkeys: &[BlsPubkey]) -> Result<String> {
+        self.export_with_leaves(pubkeys, &HashMap::new())
+    }
+
+    /// The records of `pubkeys` as a minimal interchange, like a plain export.
+    ///
+    /// An entry whose key has a history in `leaves` carries it.
+    /// A key with a leaf history but no record is left out, as in a plain export.
+    pub fn export_with_leaves(
+        &self,
+        pubkeys: &[BlsPubkey],
+        leaves: &HashMap<BlsPubkey, LeafHistory>,
+    ) -> Result<String> {
         let mut seen = HashSet::with_capacity(pubkeys.len());
         let selected = pubkeys
             .iter()
             .filter(|pubkey| seen.insert(**pubkey))
             .filter_map(|pubkey| self.records.get_key_value(pubkey));
-        file::render(self.genesis_validators_root, selected).map_err(|err| {
+        file::render(self.genesis_validators_root, selected, leaves).map_err(|err| {
             Error::SlashingProtection {
                 path: "interchange".to_string(),
                 reason: format!("could not encode the export: {err}"),
@@ -1589,6 +1652,68 @@ mod tests {
         assert_eq!(once, twice);
         assert!(propose(&mut protection, 1, 97).is_err());
         assert!(propose(&mut protection, 1, 98).is_ok());
+    }
+
+    #[test]
+    fn only_the_leaf_aware_staging_takes_an_interchange_with_spent_leaves() {
+        // An entry with leaves names the 32-byte XMSS key; the record keys it by its request form.
+        let xmss = [1; 32];
+        let handle = ethlambda_types::beacon::primitives::XmssPubkey(xmss).to_request_key();
+        let with_leaves = |leaves: &str| {
+            interchange(0x42, 1, 97, 2, 3)
+                .replace(&encode_hex(&pubkey(1).0), &encode_hex(&xmss))
+                .replace(
+                    r#""signed_attestations":"#,
+                    &format!(r#""xmss_signed_leaves":{leaves},"signed_attestations":"#),
+                )
+        };
+        let spent = with_leaves(&format!(
+            r#"[{{"leaf_index":"9","signing_root":"{}"}}]"#,
+            encode_hex(&root(7).0)
+        ));
+
+        // Fixture state: one entry that spent leaf 9 with root 7.
+        let err = SlashingProtection::stage(&spent).expect_err("would drop the leaves");
+        let Error::SlashingProtection { reason, .. } = err else {
+            panic!("{err}");
+        };
+        assert_eq!(
+            reason,
+            format!(
+                "validator {} carries XMSS leaves, which only the keymanager import merges",
+                encode_hex(&handle.0)
+            )
+        );
+        let staged = SlashingProtection::stage_with_leaves(&spent).expect("stages");
+        let expected = LeafHistory {
+            next_leaf_index: None,
+            signed: vec![(9, root(7))],
+        };
+        assert_eq!(staged.leaves(), [(handle, expected)]);
+
+        // An empty list spends nothing, so dropping it loses nothing.
+        let staged = SlashingProtection::stage(&with_leaves("[]")).expect("stages");
+        assert_eq!(staged.leaves(), [(handle, LeafHistory::default())]);
+
+        // Mutation: the key's 48-byte request form, with no leaf history, would bring it in with no leaf state.
+        let request_form = interchange(0x42, 1, 97, 2, 3)
+            .replace(&encode_hex(&pubkey(1).0), &encode_hex(&handle.0));
+        for staging in [
+            SlashingProtection::stage,
+            SlashingProtection::stage_with_leaves,
+        ] {
+            let err = staging(&request_form).expect_err("no leaf state");
+            let Error::SlashingProtection { reason, .. } = err else {
+                panic!("{err}");
+            };
+            assert_eq!(
+                reason,
+                format!(
+                    "validator {} is an XMSS key's request form, but carries no leaf history",
+                    encode_hex(&handle.0)
+                )
+            );
+        }
     }
 
     #[test]

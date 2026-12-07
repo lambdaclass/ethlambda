@@ -65,9 +65,26 @@ pub use ethlambda_types::beacon::constants::{
 /// records (the 48-byte BLS key, the leaf as a little-endian `u64`, the
 /// signing root), appended and flushed before each first signature at a
 /// leaf, a batch's records with one flush.
+///
+/// An imported leaf history lands in the same file, in the same records.
+/// One append-only file then stays the whole truth about a key's leaves:
+///
+/// - A blocked leaf is two records for one key and leaf, with different roots.
+///   No root signs there again, not even one of the two.
+/// - A floor (every leaf below it is spent) is a record at the floor marker leaf.
+///   Its root holds the floor as a little-endian `u64` in its first 8 bytes, then zeros.
+///   A key's highest floor wins, and reopening the record keeps only that one.
+///
+/// A second file would need its own durable write and its own torn-write rule.
+/// A crash between the two writes would also leave them disagreeing.
 pub const LEAF_RECORD_FILE: &str = "pq_signed_leaves.bin";
 
 const LEAF_RECORD_SIZE: usize = 48 + 8 + 32;
+
+/// The leaf a floor record is written at.
+/// It is past leanXMSS's `2^32` leaves, so it never names one.
+/// It is past every slot's leaves, so pruning never drops it.
+const FLOOR_MARKER: u64 = u64::MAX;
 
 /// How many slots back [`open_leaf_record`] keeps a leaf. The client signs
 /// only for the current slot, the next epoch's proposals' preferences and the
@@ -315,10 +332,31 @@ fn registry() -> &'static RwLock<Registry> {
 /// Every leaf signed at, with its root, and the file that keeps them.
 #[derive(Default)]
 struct LeafRecord {
+    /// The first root recorded at each leaf.
     roots: HashMap<(BlsPubkey, u64), Root>,
+    /// The other roots an import recorded at a leaf, which block it for every root.
+    conflicts: HashMap<(BlsPubkey, u64), Vec<Root>>,
+    /// Each key's floor: every leaf below it is spent.
+    floors: HashMap<BlsPubkey, u64>,
     /// `None` until [`open_leaf_record`]: the record is then in memory only,
     /// as in tests.
     file: Option<std::fs::File>,
+}
+
+/// One record of the leaf record file.
+fn encode_leaf_record(pubkey: &BlsPubkey, leaf: u64, root: &Root) -> [u8; LEAF_RECORD_SIZE] {
+    let mut record = [0; LEAF_RECORD_SIZE];
+    record[..48].copy_from_slice(&pubkey.0);
+    record[48..56].copy_from_slice(&leaf.to_le_bytes());
+    record[56..].copy_from_slice(&root.0);
+    record
+}
+
+/// The root a floor record carries.
+fn floor_root(floor: u64) -> Root {
+    let mut root = [0; 32];
+    root[..8].copy_from_slice(&floor.to_le_bytes());
+    Root::from(root)
 }
 
 impl LeafRecord {
@@ -326,38 +364,91 @@ impl LeafRecord {
     /// rewritten that way so it does not grow without bound, and open for
     /// appending. A torn trailing record is dropped: it was never flushed, so
     /// no signature at its leaf left the process.
+    /// Both roots of a blocked leaf are kept, and of a key's floors only the highest.
     fn open(path: &Path, keep_from: Slot) -> std::io::Result<(Self, usize)> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(err) => return Err(err),
         };
-        let mut roots = HashMap::new();
+        let mut record = Self::default();
         let mut kept = Vec::with_capacity(bytes.len());
-        for record in bytes.chunks_exact(LEAF_RECORD_SIZE) {
-            let pubkey = BlsPubkey(record[..48].try_into().expect("48 bytes"));
-            let leaf = u64::from_le_bytes(record[48..56].try_into().expect("8 bytes"));
-            let root = Root::from(<[u8; 32]>::try_from(&record[56..]).expect("32 bytes"));
+        for bytes in bytes.chunks_exact(LEAF_RECORD_SIZE) {
+            let pubkey = BlsPubkey(bytes[..48].try_into().expect("48 bytes"));
+            let leaf = u64::from_le_bytes(bytes[48..56].try_into().expect("8 bytes"));
+            let root = Root::from(<[u8; 32]>::try_from(&bytes[56..]).expect("32 bytes"));
+            // Floors are written back below, once per key, at their highest.
+            if leaf == FLOOR_MARKER {
+                let floor = u64::from_le_bytes(root.0[..8].try_into().expect("8 bytes"));
+                record.raise_floor(pubkey, floor);
+                continue;
+            }
             if leaf_slot(leaf).is_some_and(|slot| slot < keep_from) {
                 continue;
             }
-            if roots.insert((pubkey, leaf), root).is_none() {
-                kept.extend_from_slice(record);
+            if record.insert(pubkey, leaf, root) {
+                kept.extend_from_slice(bytes);
             }
         }
+        for (pubkey, floor) in &record.floors {
+            let marker = encode_leaf_record(pubkey, FLOOR_MARKER, &floor_root(*floor));
+            kept.extend_from_slice(&marker);
+        }
         crate::secure_fs::write_private_durably(path, &kept).map_err(std::io::Error::other)?;
-        let file = std::fs::OpenOptions::new().append(true).open(path)?;
-        let count = roots.len();
-        Ok((
-            Self {
-                roots,
-                file: Some(file),
-            },
-            count,
-        ))
+        record.file = Some(std::fs::OpenOptions::new().append(true).open(path)?);
+        let count = record.roots.len();
+        Ok((record, count))
+    }
+
+    /// Records `root` at `leaf` of `pubkey` in memory, as the leaf's first root or as one that blocks it.
+    /// Returns whether it was new.
+    fn insert(&mut self, pubkey: BlsPubkey, leaf: u64, root: Root) -> bool {
+        let at = (pubkey, leaf);
+        match self.roots.get(&at) {
+            None => {
+                self.roots.insert(at, root);
+                true
+            }
+            Some(first) if *first == root => false,
+            Some(_) => {
+                let others = self.conflicts.entry(at).or_default();
+                let new = !others.contains(&root);
+                if new {
+                    others.push(root);
+                }
+                new
+            }
+        }
+    }
+
+    /// Raises `pubkey`'s floor to `floor`, returning whether it rose.
+    fn raise_floor(&mut self, pubkey: BlsPubkey, floor: u64) -> bool {
+        let current = self.floors.entry(pubkey).or_default();
+        let rises = floor > *current;
+        if rises {
+            *current = floor;
+        }
+        rises
+    }
+
+    /// Whether `root` is already recorded at `leaf` of `pubkey`.
+    fn holds(&self, pubkey: &BlsPubkey, leaf: u64, root: &Root) -> bool {
+        let at = (*pubkey, leaf);
+        self.roots.get(&at) == Some(root)
+            || self
+                .conflicts
+                .get(&at)
+                .is_some_and(|others| others.contains(root))
+    }
+
+    /// Whether `leaf` of `pubkey` refuses every root: below the key's floor, or blocked.
+    fn spent_for_any_root(&self, pubkey: &BlsPubkey, leaf: u64) -> bool {
+        self.floors.get(pubkey).is_some_and(|floor| leaf < *floor)
+            || self.conflicts.contains_key(&(*pubkey, leaf))
     }
 
     /// Claims `leaf` of `pubkey` for `root`: [`Self::claim_all`] of one.
+    #[cfg(test)]
     fn claim(&mut self, pubkey: &BlsPubkey, leaf: u64, root: Root) -> Result<(), PqSignError> {
         let request = SignRequest {
             pubkey: *pubkey,
@@ -372,15 +463,21 @@ impl LeafRecord {
     /// Claims each request's leaf for its root, in order, answering in the
     /// same order: refused when the leaf already signed another root, before
     /// this call or earlier in `requests`, so a batch cannot spend one leaf
-    /// on two roots either. The leaves claimed for the first time are
-    /// recorded together, one write and one flush; when that fails, every
-    /// one of them fails with it and none is kept.
+    /// on two roots either.
+    /// A leaf below the key's floor, or blocked, is refused for every root.
+    /// The leaves claimed for the first time are recorded together, one write and one flush.
+    /// When that fails, every one of them fails with it and none is kept.
     fn claim_all(&mut self, requests: &[SignRequest]) -> Vec<Result<(), PqSignError>> {
         let mut fresh: HashMap<(BlsPubkey, u64), Root> = HashMap::new();
         let mut record = Vec::new();
         // `None` for a request whose leaf the write below claims.
         let mut outcomes = Vec::with_capacity(requests.len());
         for request in requests {
+            debug_assert_ne!(request.leaf, FLOOR_MARKER, "the floor marker is no leaf");
+            if self.spent_for_any_root(&request.pubkey, request.leaf) {
+                outcomes.push(Some(Err(PqSignError::LeafUsed(request.leaf))));
+                continue;
+            }
             let at = (request.pubkey, request.leaf);
             let held = match self.roots.get(&at) {
                 Some(root) => Some((*root, true)),
@@ -393,19 +490,13 @@ impl LeafRecord {
                 Some((_, durable)) => durable.then_some(Ok(())),
                 None => {
                     fresh.insert(at, request.root);
-                    record.extend_from_slice(&request.pubkey.0);
-                    record.extend_from_slice(&request.leaf.to_le_bytes());
-                    record.extend_from_slice(&request.root.0);
+                    let bytes = encode_leaf_record(&request.pubkey, request.leaf, &request.root);
+                    record.extend_from_slice(&bytes);
                     None
                 }
             });
         }
-        let written = match &mut self.file {
-            Some(file) if !record.is_empty() => {
-                file.write_all(&record).and_then(|()| file.sync_data())
-            }
-            _ => Ok(()),
-        };
+        let written = self.append(&record);
         if written.is_ok() {
             self.roots.extend(fresh);
         }
@@ -420,6 +511,149 @@ impl LeafRecord {
                 ))),
             })
             .collect()
+    }
+
+    /// Merges `histories` into the record, keeping every leaf either side marks spent.
+    ///
+    /// - The signed leaves are the union of both sides.
+    /// - Another root at a held leaf blocks that leaf.
+    /// - The higher of two floors wins.
+    ///
+    /// What is new is written with one write and one flush.
+    /// Memory takes it only once that write succeeded.
+    ///
+    /// # Errors
+    ///
+    /// The write's error; the record in memory is then unchanged.
+    fn merge(&mut self, histories: &[(BlsPubkey, LeafHistory)]) -> std::io::Result<()> {
+        let mut staged = Self::default();
+        let mut record = Vec::new();
+        for (pubkey, history) in histories {
+            if let Some(floor) = history.next_leaf_index
+                && floor > self.floors.get(pubkey).copied().unwrap_or(0)
+                && staged.raise_floor(*pubkey, floor)
+            {
+                let marker = encode_leaf_record(pubkey, FLOOR_MARKER, &floor_root(floor));
+                record.extend_from_slice(&marker);
+            }
+            for (leaf, root) in &history.signed {
+                // Recorded, it would read back as a floor.
+                if *leaf == FLOOR_MARKER {
+                    return Err(std::io::Error::other(format!(
+                        "leaf {leaf} is the floor marker, never a leaf"
+                    )));
+                }
+                if !self.holds(pubkey, *leaf, root) && !staged.holds(pubkey, *leaf, root) {
+                    staged.insert(*pubkey, *leaf, *root);
+                    record.extend_from_slice(&encode_leaf_record(pubkey, *leaf, root));
+                }
+            }
+        }
+        self.append(&record)?;
+        for (pubkey, floor) in staged.floors {
+            self.raise_floor(pubkey, floor);
+        }
+        let others = staged
+            .conflicts
+            .into_iter()
+            .flat_map(|((pubkey, leaf), roots)| {
+                roots.into_iter().map(move |root| (pubkey, leaf, root))
+            });
+        let firsts = staged
+            .roots
+            .into_iter()
+            .map(|((pubkey, leaf), root)| (pubkey, leaf, root));
+        for (pubkey, leaf, root) in firsts.chain(others) {
+            self.insert(pubkey, leaf, root);
+        }
+        Ok(())
+    }
+
+    /// Appends `records` to the file and flushes it.
+    /// An empty write, or a record held in memory only, does nothing.
+    fn append(&mut self, records: &[u8]) -> std::io::Result<()> {
+        match &mut self.file {
+            Some(file) if !records.is_empty() => {
+                file.write_all(records).and_then(|()| file.sync_data())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// What the record holds for `pubkey`: its floor, and each leaf with each root recorded there.
+    fn history(&self, pubkey: &BlsPubkey) -> LeafHistory {
+        let firsts = self
+            .roots
+            .iter()
+            .filter(|((key, _), _)| key == pubkey)
+            .map(|((_, leaf), root)| (*leaf, *root));
+        let others = self
+            .conflicts
+            .iter()
+            .filter(|((key, _), _)| key == pubkey)
+            .flat_map(|((_, leaf), roots)| roots.iter().map(|root| (*leaf, *root)));
+        let mut signed: Vec<(u64, Root)> = firsts.chain(others).collect();
+        signed.sort_unstable_by_key(|(leaf, root)| (*leaf, root.0));
+        LeafHistory {
+            next_leaf_index: self.floors.get(pubkey).copied(),
+            signed,
+        }
+    }
+
+    /// Takes every leaf and floor `other` holds into this record, written through to its file.
+    ///
+    /// # Errors
+    ///
+    /// `other` signed a leaf this record holds with another root, so a leaf was already spent twice.
+    /// The write's error otherwise.
+    fn adopt(&mut self, other: Self) -> std::io::Result<()> {
+        for ((pubkey, leaf), root) in &other.roots {
+            if self
+                .roots
+                .get(&(*pubkey, *leaf))
+                .is_some_and(|held| held != root)
+            {
+                return Err(std::io::Error::other(
+                    PqSignError::LeafUsed(*leaf).to_string(),
+                ));
+            }
+        }
+        let mut histories: HashMap<BlsPubkey, LeafHistory> = HashMap::new();
+        for (pubkey, floor) in other.floors {
+            histories.entry(pubkey).or_default().next_leaf_index = Some(floor);
+        }
+        let others = other
+            .conflicts
+            .into_iter()
+            .flat_map(|(at, roots)| roots.into_iter().map(move |root| (at, root)));
+        // Each leaf's first root comes before its others.
+        // A leaf this record does not hold yet then keeps the first root `other` had.
+        for ((pubkey, leaf), root) in other.roots.into_iter().chain(others) {
+            histories
+                .entry(pubkey)
+                .or_default()
+                .signed
+                .push((leaf, root));
+        }
+        let histories: Vec<(BlsPubkey, LeafHistory)> = histories.into_iter().collect();
+        self.merge(&histories)
+    }
+}
+
+/// One key's leaf history, as an EIP-3076 interchange entry carries it (proposed EIP-8310, section 7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeafHistory {
+    /// The key's floor: every leaf below it is spent, whatever it signed.
+    pub next_leaf_index: Option<u64>,
+    /// Each leaf signed at, with the root signed there, in leaf then root order.
+    /// A leaf listed with two roots is blocked for every root.
+    pub signed: Vec<(u64, Root)>,
+}
+
+impl LeafHistory {
+    /// Whether it marks no leaf spent.
+    pub fn is_empty(&self) -> bool {
+        self.next_leaf_index.is_none() && self.signed.is_empty()
     }
 }
 
@@ -452,14 +686,66 @@ pub fn open_leaf_record(validators_dir: &Path, current_slot: Slot) -> std::io::R
     let mut global = signed_leaves().lock().expect("PQ leaf record poisoned");
     // Anything this process signed before opening is kept, and written
     // through so the next start sees it too.
-    for ((pubkey, leaf), root) in std::mem::take(&mut global.roots) {
-        record.claim(&pubkey, leaf, root).map_err(|err| match err {
-            PqSignError::Record(io) => io,
-            other => std::io::Error::other(other.to_string()),
-        })?;
-    }
+    record.adopt(std::mem::take(&mut *global))?;
     *global = record;
     Ok(count)
+}
+
+/// `pubkey`'s leaf history in this process's leaf record.
+/// It holds the key's floor, and every leaf it signed at that the record still keeps.
+pub fn leaf_history(pubkey: &BlsPubkey) -> LeafHistory {
+    signed_leaves()
+        .lock()
+        .expect("PQ leaf record poisoned")
+        .history(pubkey)
+}
+
+/// Merges imported leaf histories into this process's leaf record, durably.
+///
+/// A record not opened yet (the client started with no PQ key) is opened here first.
+/// It is opened in `validators_dir` and pruned from `current_slot`, as at startup.
+/// Held in memory alone, the history would be lost to a restart.
+/// Nothing is opened for histories that mark no leaf spent.
+///
+/// # Errors
+///
+/// The record could not be opened or written; the record in memory is then unchanged.
+pub fn merge_leaf_history(
+    validators_dir: &Path,
+    current_slot: Slot,
+    histories: &[(BlsPubkey, LeafHistory)],
+) -> std::io::Result<()> {
+    if histories.iter().all(|(_, history)| history.is_empty()) {
+        return Ok(());
+    }
+    let mut global = signed_leaves().lock().expect("PQ leaf record poisoned");
+    if global.file.is_none() {
+        let keep_from = current_slot.saturating_sub(leaf_record_keep_slots());
+        let path = validators_dir.join(LEAF_RECORD_FILE);
+        let (mut record, _) = LeafRecord::open(&path, keep_from)?;
+        record.adopt(std::mem::take(&mut *global))?;
+        *global = record;
+    }
+    global.merge(histories)
+}
+
+/// Drops every leaf and floor of `pubkey` from this process's record, in memory only.
+/// This is the state of a client that never held the key.
+#[cfg(test)]
+pub(crate) fn forget_leaves(pubkey: &BlsPubkey) {
+    let mut global = signed_leaves().lock().expect("PQ leaf record poisoned");
+    global.roots.retain(|(key, _), _| key != pubkey);
+    global.conflicts.retain(|(key, _), _| key != pubkey);
+    global.floors.remove(pubkey);
+}
+
+/// Claims `leaf` of `pubkey` for `root` in this process's record, with no key to sign with.
+#[cfg(test)]
+pub(crate) fn claim_leaf(pubkey: &BlsPubkey, leaf: u64, root: Root) -> Result<(), PqSignError> {
+    signed_leaves()
+        .lock()
+        .expect("PQ leaf record poisoned")
+        .claim(pubkey, leaf, root)
 }
 
 /// The size of one record of ethereum-package's leanXMSS cache file
@@ -1780,6 +2066,139 @@ mod tests {
             3 * LEAF_RECORD_SIZE as u64
         );
         assert_eq!(leaf_slot(attestation_leaf(3)), Some(96));
+    }
+
+    fn history(next_leaf_index: Option<u64>, signed: &[(u64, u8)]) -> LeafHistory {
+        LeafHistory {
+            next_leaf_index,
+            signed: signed
+                .iter()
+                .map(|(leaf, root)| (*leaf, Root::from([*root; 32])))
+                .collect(),
+        }
+    }
+
+    fn refused(record: &mut LeafRecord, pubkey: &BlsPubkey, leaf: u64, root: u8) -> bool {
+        matches!(
+            record.claim(pubkey, leaf, Root::from([root; 32])),
+            Err(PqSignError::LeafUsed(refused)) if refused == leaf
+        )
+    }
+
+    #[test]
+    fn a_merge_keeps_the_leaves_of_both_sides() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(LEAF_RECORD_FILE);
+        let pubkey = BlsPubkey([0xc1; 48]);
+        let (local, imported) = (
+            slot_leaf(100, LEAF_OFFSET_PTC_ATTESTER),
+            slot_leaf(101, LEAF_OFFSET_PTC_ATTESTER),
+        );
+        // Fixture state: this client signed `local` with root 1.
+        // The other client signed `local` with the same root, and `imported` with root 2.
+        {
+            let (mut record, _) = LeafRecord::open(&path, 0).unwrap();
+            record.claim(&pubkey, local, Root::from([1; 32])).unwrap();
+            record
+                .merge(&[(pubkey, history(None, &[(local, 1), (imported, 2)]))])
+                .unwrap();
+            assert_eq!(
+                record.history(&pubkey),
+                history(None, &[(local, 1), (imported, 2)])
+            );
+        }
+        // The leaf both sides hold is written once.
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            2 * LEAF_RECORD_SIZE as u64
+        );
+        // After a restart, each leaf still signs only its own root.
+        let (mut record, count) = LeafRecord::open(&path, 0).unwrap();
+        assert_eq!(count, 2);
+        assert!(refused(&mut record, &pubkey, local, 9));
+        assert!(refused(&mut record, &pubkey, imported, 9));
+        record
+            .claim(&pubkey, imported, Root::from([2; 32]))
+            .unwrap();
+    }
+
+    #[test]
+    fn another_root_at_a_held_leaf_blocks_it_for_every_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(LEAF_RECORD_FILE);
+        let pubkey = BlsPubkey([0xc2; 48]);
+        let recent = slot_leaf(100, LEAF_OFFSET_PTC_ATTESTER);
+        let old = slot_leaf(10, LEAF_OFFSET_PTC_ATTESTER);
+        // Fixture state: this client signed `recent` with root 1, the other client with root 2.
+        // The two clients also signed `old`, with roots 3 and 4.
+        {
+            let (mut record, _) = LeafRecord::open(&path, 0).unwrap();
+            record.claim(&pubkey, recent, Root::from([1; 32])).unwrap();
+            record.claim(&pubkey, old, Root::from([3; 32])).unwrap();
+            record
+                .merge(&[(pubkey, history(None, &[(recent, 2), (old, 4)]))])
+                .unwrap();
+            for root in [1, 2, 5] {
+                assert!(refused(&mut record, &pubkey, recent, root), "root {root}");
+            }
+            assert_eq!(
+                record.history(&pubkey),
+                history(None, &[(old, 3), (old, 4), (recent, 1), (recent, 2)])
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            4 * LEAF_RECORD_SIZE as u64
+        );
+        // A restart from slot 50 keeps both roots of the recent leaf, and drops both of the old one.
+        let (mut record, count) = LeafRecord::open(&path, 50).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            2 * LEAF_RECORD_SIZE as u64
+        );
+        for root in [1, 2, 5] {
+            assert!(refused(&mut record, &pubkey, recent, root), "root {root}");
+        }
+        record.claim(&pubkey, old, Root::from([5; 32])).unwrap();
+    }
+
+    #[test]
+    fn the_highest_floor_wins_and_refuses_every_leaf_below_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(LEAF_RECORD_FILE);
+        let (pubkey, other) = (BlsPubkey([0xc3; 48]), BlsPubkey([0xc4; 48]));
+        // Fixture state: leaf 1999 was signed here.
+        // Three imports then raise the floor to 1000, then 2000, then offer 500.
+        {
+            let (mut record, _) = LeafRecord::open(&path, 0).unwrap();
+            record.claim(&pubkey, 1999, Root::from([1; 32])).unwrap();
+            for floor in [1000, 2000, 500] {
+                record
+                    .merge(&[(pubkey, history(Some(floor), &[]))])
+                    .unwrap();
+            }
+            assert_eq!(record.history(&pubkey).next_leaf_index, Some(2000));
+            assert!(refused(&mut record, &pubkey, 1999, 1), "held, but below");
+            assert!(refused(&mut record, &pubkey, 0, 1));
+            assert!(!refused(&mut record, &other, 0, 1), "another key's floor");
+        }
+        // Leaf 1999, the floors 1000 and 2000, and the other key's leaf 0.
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            4 * LEAF_RECORD_SIZE as u64
+        );
+        // A restart far past every slot keeps the floor, written once.
+        let (mut record, _) = LeafRecord::open(&path, 1 << 40).unwrap();
+        assert_eq!(record.history(&pubkey).next_leaf_index, Some(2000));
+        assert!(refused(&mut record, &pubkey, 1999, 1));
+        record.claim(&pubkey, 2000, Root::from([1; 32])).unwrap();
+        let markers = std::fs::read(&path)
+            .unwrap()
+            .chunks_exact(LEAF_RECORD_SIZE)
+            .filter(|record| record[48..56] == FLOOR_MARKER.to_le_bytes())
+            .count();
+        assert_eq!(markers, 1);
     }
 
     #[test]
