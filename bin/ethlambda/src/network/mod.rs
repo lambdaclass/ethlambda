@@ -185,6 +185,10 @@ impl std::error::Error for ConstantsMismatch {}
 /// defines as a constant; a field the node does not act on at all (such as
 /// `SUBNETS_PER_NODE`, since it subscribes to no attestation subnet) has no
 /// constant to disagree with and is reported as the file sets it.
+///
+/// `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS` is not on it: the node reads
+/// the window from `Config` (the chain actor's availability boundary), since
+/// a devnet shortens it to keep its nodes' disks from filling.
 pub(crate) fn check_constants(config: &Config) -> Result<(), ConstantsMismatch> {
     use ethlambda_p2p::beacon::{constants as p2p, protocols};
     use ethlambda_types::beacon::constants;
@@ -210,8 +214,6 @@ pub(crate) fn check_constants(config: &Config) -> Result<(), ConstantsMismatch> 
         number_of_custody_groups == constants::NUMBER_OF_CUSTODY_GROUPS,
         custody_requirement == constants::CUSTODY_REQUIREMENT,
         samples_per_slot == constants::SAMPLES_PER_SLOT,
-        min_epochs_for_data_column_sidecars_requests
-            == constants::MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS,
         maximum_gossip_clock_disparity == constants::MAXIMUM_GOSSIP_CLOCK_DISPARITY,
         max_request_blocks == protocols::MAX_REQUEST_BLOCKS,
         max_request_blocks_deneb == protocols::MAX_REQUEST_BLOCKS_DENEB,
@@ -528,6 +530,19 @@ mod tests {
             err.contains("MESSAGE_DOMAIN_VALID_SNAPPY is [2, 0, 0, 0]"),
             "got {err}"
         );
+    }
+
+    /// pq-devnet-2 keeps data columns for 256 epochs where mainnet keeps them
+    /// for 4096. The node reads the window from the config, so a network may
+    /// set it.
+    #[test]
+    fn a_config_file_may_shorten_the_data_column_window() {
+        let text = include_str!("../../tests/fixtures/networks/devnet/config.yaml")
+            .replace("_SIDECARS_REQUESTS: 4096", "_SIDECARS_REQUESTS: 256");
+        let config = config_file::ConfigFile::parse(&text).unwrap().config;
+        assert_eq!(config.min_epochs_for_data_column_sidecars_requests, 256);
+        assert_eq!(config.min_epochs_for_blob_sidecars_requests, 256);
+        check_constants(&config).unwrap();
     }
 
     #[test]

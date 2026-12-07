@@ -590,6 +590,11 @@ the preset sets that state's container bounds:
   `/eth/v1/config/spec` reports these keys off the stored `Config`, so this is
   what keeps it from reporting a value the node does not use. A new such
   constant needs a line in `check_constants`.
+  `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS` is read from `Config`
+  instead (the chain actor's availability boundary,
+  `da_check_required_for_slot`), so a network may shorten it, as pq-devnet-2
+  does to 256. Nothing prunes `DataColumns` yet, so a shorter window changes
+  which blocks are held for their columns, not what the node keeps.
 
 Two consequences, on the built-in arm. `beacon` takes **no genesis**
 configuration of its own the way `node` does: `genesis_time` and
