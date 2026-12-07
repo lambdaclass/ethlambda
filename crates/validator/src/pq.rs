@@ -393,12 +393,7 @@ impl LeafRecord {
     /// a part-written record does not stay ahead of the ones written next;
     /// when that fails too the record is [`Self::unusable`].
     fn append(&mut self, record: &[u8]) -> std::io::Result<()> {
-        if self.unusable {
-            return Err(std::io::Error::other(
-                "an earlier write to the PQ leaf record failed and could not be undone; \
-                 restart the client to recover the record",
-            ));
-        }
+        self.usable()?;
         let written = self.write_and_flush(record);
         match &written {
             Ok(()) => self.durable_len += record.len() as u64,
@@ -417,6 +412,18 @@ impl LeafRecord {
             }
         }
         written
+    }
+
+    /// An error when the record is [`Self::unusable`]: nothing more can be
+    /// appended to it, so no key can sign a leaf it has not signed before.
+    fn usable(&self) -> std::io::Result<()> {
+        if self.unusable {
+            return Err(std::io::Error::other(
+                "an earlier write to the PQ leaf record failed and could not be undone; \
+                 restart the client to recover the record",
+            ));
+        }
+        Ok(())
     }
 
     fn write_and_flush(&mut self, record: &[u8]) -> std::io::Result<()> {
@@ -543,7 +550,8 @@ pub(crate) fn open_test_leaf_record() {
 ///
 /// Call it before a key can sign: at startup, and when a key is imported.
 /// Once open, a call for the same directory returns how many leaves the
-/// record holds and drops none.
+/// record holds and drops none, or an error when a failed write has left the
+/// record taking no more leaves until a restart.
 /// A call for another directory is an error: one process keeps one record.
 pub fn open_leaf_record(validators_dir: &Path, current_slot: Slot) -> std::io::Result<usize> {
     let mut global = signed_leaves().lock().expect("PQ leaf record poisoned");
@@ -564,6 +572,10 @@ fn open_in(
                 record.path.display()
             )));
         }
+        // Open is not enough for the caller, which is about to let a key
+        // sign: a record that takes no more leaves would have an imported
+        // key reported as ready while every new signature of it is refused.
+        record.usable()?;
         return Ok(record.roots.len());
     }
     let keep_from = current_slot.saturating_sub(leaf_record_keep_slots());
@@ -2037,6 +2049,31 @@ mod tests {
                 Err(PqSignError::LeafUsed(_))
             ));
         }
+    }
+
+    /// A record that takes no more leaves is not one a key can be imported
+    /// against: opening it again says so, where it would otherwise answer as
+    /// if the key about to be registered could sign.
+    #[test]
+    fn an_unusable_leaf_record_does_not_open_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut slot = None;
+        assert_eq!(open_in(&mut slot, directory.path(), 0).unwrap(), 0);
+        let pubkey = BlsPubkey([20; 48]);
+        let leaf = |slot| slot_leaf(slot, LEAF_OFFSET_PTC_ATTESTER);
+        let record = slot.as_mut().unwrap();
+        record.claim(&pubkey, leaf(1), Root::from([1; 32])).unwrap();
+        assert_eq!(open_in(&mut slot, directory.path(), 0).unwrap(), 1);
+
+        let record = slot.as_mut().unwrap();
+        record.fault = Some(AppendFault {
+            written: LEAF_RECORD_SIZE / 2,
+            cut_back_fails: true,
+        });
+        assert!(record.claim(&pubkey, leaf(2), Root::from([1; 32])).is_err());
+        let err = open_in(&mut slot, directory.path(), 0).unwrap_err();
+        assert!(err.to_string().contains("restart the client"), "got {err}");
+        assert!(slot.is_some(), "the record stays, for the leaves it holds");
     }
 
     /// When the fragment of a failed append cannot be cut off, nothing more

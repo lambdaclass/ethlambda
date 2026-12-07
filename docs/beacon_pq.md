@@ -453,7 +453,8 @@ imported key; with no record open no leaf is claimed and nothing is signed
 the last whole record, and that batch's leaves are not claimed. If the file
 cannot be cut back it may end in a fragment, and records appended behind a
 fragment would read back as other leaves, so the client claims no new leaf
-until a restart, which drops the torn tail.
+until a restart, which drops the torn tail. Until then the keymanager API
+refuses to import a PQ key, which could sign nothing new.
 A duty's keys sign as one batch: its leaves are written with one sync, then
 the keys sign in parallel on rayon's global pool (leanVM signs on one
 thread; a signature recomputes a 256th of its bottom tree, roughly 10 ms on

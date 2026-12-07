@@ -205,6 +205,8 @@ pub struct MockBeaconNode {
     /// arrival order.
     pub pq_aggregate_calls: Mutex<Vec<(tokio::time::Instant, u64)>>,
     pub submitted_payload_attestations: Mutex<Vec<gloas::PayloadAttestationMessage>>,
+    /// The validator index of every PQ payload attestation message submitted.
+    pub submitted_pq_payload_attesters: Mutex<Vec<u64>>,
     /// The fork each `attestation_data` call named, in call order.
     pub attestation_data_forks: Mutex<Vec<ForkName>>,
     pub duties_calls: Mutex<usize>,
@@ -775,6 +777,15 @@ impl MockBeaconNode {
 
     pub fn payload_attestation_data_call_count(&self) -> usize {
         *self.payload_attestation_data_calls.lock().expect("lock")
+    }
+
+    /// The validator index of every PQ payload attestation message submitted
+    /// so far.
+    pub fn submitted_pq_payload_attesters(&self) -> Vec<u64> {
+        self.submitted_pq_payload_attesters
+            .lock()
+            .expect("lock")
+            .clone()
     }
 
     /// Every payload attestation message submitted so far.
@@ -1356,6 +1367,11 @@ impl BeaconNodeApi for MockBeaconNode {
         messages: &[ethlambda_types::beacon::containers::pq::PayloadAttestationMessage],
     ) -> Result<usize> {
         self.guard("submit_pq_payload_attestations")?;
+        let attesters = messages.iter().map(|message| message.validator_index);
+        self.submitted_pq_payload_attesters
+            .lock()
+            .expect("lock")
+            .extend(attesters);
         Ok(messages.len())
     }
 

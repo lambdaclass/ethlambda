@@ -242,8 +242,21 @@ pub(crate) fn sync_directory(directory: &Path) -> std::io::Result<()> {
 /// 0700, for a directory that will hold secrets. Every directory that gains
 /// an entry here is flushed, so neither the new directory nor a parent
 /// created with it is lost with a file written into it next.
+///
+/// A flush that fails takes the directories created here away again. Left in
+/// place they would look, to the call that retries, like directories that
+/// were always there, and nothing would flush their entries then.
 #[cfg(unix)]
 pub(crate) fn create_private_dir_all(directory: &Path) -> std::io::Result<()> {
+    create_private_dir_all_flushing(directory, sync_directory)
+}
+
+/// [`create_private_dir_all`], flushing each directory with `flush`.
+#[cfg(unix)]
+fn create_private_dir_all_flushing(
+    directory: &Path,
+    flush: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     if directory.is_dir() {
         return Ok(());
@@ -253,9 +266,17 @@ pub(crate) fn create_private_dir_all(directory: &Path) -> std::io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(directory)?;
-    gaining_entries
-        .iter()
-        .try_for_each(|parent| sync_directory(parent))
+    let flushed = gaining_entries.iter().try_for_each(|parent| flush(parent));
+    if flushed.is_err() {
+        // Deepest first, and only what was missing: the last directory
+        // gaining an entry is the one that already existed. Each is empty,
+        // so a directory something else has since written into stays.
+        let created_parents = &gaining_entries[..gaining_entries.len().saturating_sub(1)];
+        for created in std::iter::once(directory).chain(created_parents.iter().map(AsRef::as_ref)) {
+            let _ = std::fs::remove_dir(created);
+        }
+    }
+    flushed
 }
 
 /// The directories that gain an entry when `directory` and its missing
@@ -317,6 +338,41 @@ mod tests {
         assert_eq!(
             parents_of_missing(Path::new("no-such-directory-here")),
             [Path::new(".")]
+        );
+    }
+
+    /// A flush that fails leaves none of the directories it was for behind,
+    /// so the call that retries creates them again and flushes every one: a
+    /// directory left in place would be taken for one that was always there.
+    #[test]
+    fn a_failed_flush_is_not_forgotten_by_the_retry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let nested = dir.path().join("a").join("b").join("secrets");
+        let failing = dir.path().join("a");
+        let failed = create_private_dir_all_flushing(&nested, |parent| {
+            if parent == failing {
+                return Err(std::io::Error::other("the flush failed"));
+            }
+            sync_directory(parent)
+        });
+        assert_eq!(failed.expect_err("fails").to_string(), "the flush failed");
+        assert!(!failing.exists(), "nothing created is left behind");
+        assert!(dir.path().is_dir(), "what was there before stays");
+
+        let flushed = std::cell::RefCell::new(Vec::new());
+        create_private_dir_all_flushing(&nested, |parent| {
+            flushed.borrow_mut().push(parent.to_path_buf());
+            sync_directory(parent)
+        })
+        .expect("the retry creates and flushes");
+        assert!(nested.is_dir());
+        assert_eq!(
+            flushed.into_inner(),
+            [
+                dir.path().join("a").join("b"),
+                dir.path().join("a"),
+                dir.path().to_path_buf(),
+            ]
         );
     }
 
