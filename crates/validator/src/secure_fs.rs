@@ -238,6 +238,33 @@ pub(crate) fn sync_directory(directory: &Path) -> std::io::Result<()> {
     result
 }
 
+/// Makes sure `directory` exists, creating it and any missing parent at mode
+/// 0700, for a directory that will hold secrets. One created here is flushed
+/// into its parent, so a file written into it next is not lost with it.
+#[cfg(unix)]
+pub(crate) fn create_private_dir_all(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    if directory.is_dir() {
+        return Ok(());
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    match directory
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => sync_directory(parent),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_private_dir_all(directory: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)
+}
+
 /// Refused, as [`write_private_durably`] is off unix and for its reason: an
 /// `Ok` here would vouch for a flush that did not happen.
 #[cfg(not(unix))]
@@ -252,6 +279,25 @@ pub(crate) fn sync_directory(_directory: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn create_private_dir_all_creates_missing_directories_at_mode_0700() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("a").join("secrets");
+        create_private_dir_all(&path).expect("creates");
+        for created in [&path, &dir.path().join("a")] {
+            let mode = std::fs::metadata(created)
+                .expect("stat")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // One that is already there is left as it is.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+        create_private_dir_all(&path).expect("exists");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+    }
 
     #[test]
     fn write_private_creates_a_mode_0600_file() {

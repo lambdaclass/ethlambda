@@ -375,7 +375,7 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 |---|---|---|
 | `--beacon-nodes` | required | Base URLs of the beacon nodes to use, comma-separated or repeated. Tried in list order; the first that answers serves the request, so the order is a preference, not load balancing |
 | `--validators-dir` | required | Directory holding the EIP-2335 keystores and `validator_definitions.yml`, which also lists the keys a remote signer holds (see [Remote signing](#remote-signing-web3signer)). Without that file, keystores in the Lighthouse layout (`<0xpubkey>/voting-keystore.json`, password in `--secrets-dir/<0xpubkey>`) are discovered and the file is written |
-| `--secrets-dir` | `<validators-dir>/secrets` | Directory holding one password file per keystore, named after the validator's public key. Optional when PQ keys come solely from `--pq-mnemonic` or `--pq-seeds-file` |
+| `--secrets-dir` | `<validators-dir>/secrets` | Directory holding one password file per keystore, named after the validator's public key. Optional when PQ keys come solely from `--pq-mnemonic` or `--pq-seeds-file`. A keymanager import creates it (mode 0700) when it does not exist |
 | `--http-address` | `127.0.0.1` | Bind address for the metrics and keymanager servers |
 | `--metrics-port` | `5064` | Prometheus metrics port |
 | `--keymanager-port` | `5062` | Keymanager API port. Only bound with `--enable-keymanager` |
