@@ -139,18 +139,27 @@ impl BodyEncoding {
     /// An absent `Content-Type` is read as JSON, which is what every client
     /// that predates SSZ submission sends. Anything else is a 415 rather than a
     /// guess, so a client that tries SSZ first (prysm) learns this node wants
-    /// the other.
+    /// the other. The media type is matched ignoring ASCII case, as RFC 9110
+    /// has it (`Application/JSON` is JSON), and its parameters are ignored. A
+    /// value that is not visible ASCII names no media type, so it is a 415
+    /// too, not read as an absent header.
     pub(crate) fn from_headers(headers: &axum::http::HeaderMap) -> Result<Self, ApiError> {
-        let content_type = headers
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| value.split(';').next().unwrap_or("").trim());
-        match content_type {
-            None | Some("application/json") => Ok(Self::Json),
-            Some(crate::SSZ_CONTENT_TYPE) => Ok(Self::Ssz),
-            Some(_) => Err(ApiError::UnsupportedMediaType(
+        let unsupported = || {
+            ApiError::UnsupportedMediaType(
                 "Content-Type must be application/json or application/octet-stream",
-            )),
+            )
+        };
+        let Some(raw) = headers.get(axum::http::header::CONTENT_TYPE) else {
+            return Ok(Self::Json);
+        };
+        let content_type = raw.to_str().map_err(|_| unsupported())?;
+        let media_type = content_type.split(';').next().unwrap_or("").trim();
+        if media_type.eq_ignore_ascii_case("application/json") {
+            Ok(Self::Json)
+        } else if media_type.eq_ignore_ascii_case(crate::SSZ_CONTENT_TYPE) {
+            Ok(Self::Ssz)
+        } else {
+            Err(unsupported())
         }
     }
 
@@ -287,6 +296,76 @@ mod tests {
             ApiError::from(IdError::NotFound).into_response().status(),
             axum::http::StatusCode::NOT_FOUND
         );
+    }
+
+    fn content_type(value: axum::http::HeaderValue) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::CONTENT_TYPE, value);
+        headers
+    }
+
+    /// Media types are matched ignoring ASCII case, with parameters and the
+    /// space around them ignored; an absent header is JSON.
+    #[test]
+    fn a_body_encoding_is_read_from_the_content_type_in_any_case() {
+        assert_eq!(
+            BodyEncoding::from_headers(&axum::http::HeaderMap::new()).unwrap(),
+            BodyEncoding::Json
+        );
+        for (value, expected) in [
+            ("application/json", BodyEncoding::Json),
+            ("Application/JSON", BodyEncoding::Json),
+            ("APPLICATION/JSON", BodyEncoding::Json),
+            ("Application/JSON; charset=utf-8", BodyEncoding::Json),
+            ("  application/json ;charset=UTF-8", BodyEncoding::Json),
+            ("application/octet-stream", BodyEncoding::Ssz),
+            ("Application/Octet-Stream", BodyEncoding::Ssz),
+            ("APPLICATION/OCTET-STREAM; q=1", BodyEncoding::Ssz),
+        ] {
+            let headers = content_type(axum::http::HeaderValue::from_static(value));
+            assert_eq!(
+                BodyEncoding::from_headers(&headers).unwrap(),
+                expected,
+                "{value}"
+            );
+        }
+    }
+
+    /// Any other media type, one that merely starts like an accepted one
+    /// included, and a value that is not visible ASCII are a 415.
+    #[test]
+    fn an_unsupported_or_unreadable_content_type_is_a_415() {
+        for value in [
+            "",
+            "text/plain",
+            "Text/Plain",
+            "application/jsonx",
+            "Application/JSONX",
+            "application/octet-streamjunk",
+            "application/json-seq",
+            "multipart/form-data",
+        ] {
+            let headers = content_type(axum::http::HeaderValue::from_static(value));
+            let err = BodyEncoding::from_headers(&headers).unwrap_err();
+            assert_eq!(
+                err.into_response().status(),
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{value:?}"
+            );
+        }
+        for bytes in [
+            &b"application/json\xff"[..],
+            &b"\xe9application/octet-stream"[..],
+        ] {
+            let value = axum::http::HeaderValue::from_bytes(bytes).unwrap();
+            assert!(value.to_str().is_err(), "not visible ASCII");
+            let err = BodyEncoding::from_headers(&content_type(value)).unwrap_err();
+            assert_eq!(
+                err.into_response().status(),
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{bytes:?}"
+            );
+        }
     }
 
     #[test]

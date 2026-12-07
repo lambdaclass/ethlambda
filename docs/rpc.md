@@ -63,7 +63,8 @@ one the node does not check:
   `/eth/v1/validator/sync_committee_subscriptions` join gossip subnets on
   request, which costs bandwidth and CPU until the slot or epoch the caller
   named. A sync committee subscription is capped at the end of the next sync
-  committee period; an attestation subnet's is not capped.
+  committee period; an attestation subnet's is capped at the last slot of the
+  latest epoch duties are served for.
 - **How many custody groups the node holds.** Both
   `beacon_committee_subscriptions` (every entry's, an aggregator's or not) and
   `prepare_beacon_proposer` record every validator index they name as attached
@@ -723,7 +724,7 @@ configuration (see the keymanager's `builder_config` in [CLI](./cli.md)).
 | | |
 |---|---|
 | Query | `randao_reveal` (required), `include_payload` (required, `true` or `false`), `graffiti` (optional, 32-byte hex), `skip_randao_verification` (optional, a flag without a value: `randao_reveal` must then be the point at infinity, and is not verified; a value, or a real reveal with the flag, is a `400`) |
-| Request headers | `Eth-Consensus-Version` is optional, but when present must be `gloas`: another fork, or a value naming none, is a `400`. `Content-Type` is `application/json` (also the reading of none) or `application/octet-stream`; anything else is a `415`. `Accept: application/octet-stream` for SSZ, JSON otherwise |
+| Request headers | `Eth-Consensus-Version` is optional, but when present must be `gloas`: another fork, or a value naming none, is a `400`. `Content-Type` is `application/json` (also the reading of none) or `application/octet-stream`, in any letter case; anything else is a `415`. `Accept: application/octet-stream` for SSZ, JSON otherwise |
 | Body | A `BuilderConfig`, JSON or SSZ: `min_bid` and `builder_boost_factor` (govern the bids seen over p2p) and `builders` (up to 64 entries, each with its `SignedBuilderRequestAuth`; decoded and not consulted, see above). Integers are quoted strings, as everywhere in the Beacon API. A missing or undecodable one is a `400` |
 | `200` SSZ | Self-built with `include_payload=true`: `BlockContents` (`block`, `execution_payload_envelope`, `kzg_proofs`, `blobs`). Otherwise, and for every bid-won block, the bare `gloas::BeaconBlock` |
 | `200` JSON | `{version: "gloas", consensus_block_value, execution_payload_value, execution_payload_included, data}`, where `data` is the same container as the SSZ body |
@@ -775,13 +776,22 @@ serves the cached unsigned envelope, for a client that asked for the block with
 `ExecutionPayloadEnvelope` on `Accept: application/octet-stream`, with
 `Eth-Consensus-Version: gloas`. `404` when nothing is cached for the pair
 (unknown, or older than the previous slot); `400` for an unparseable slot or
-root. The cache holds the current and previous slot's productions, at most 16
-of them and 128 MiB of envelopes, blobs and proofs, since a caller can ask for
-any number of productions within a slot. A held production is never dropped
-to make room while its slot is live: a production that would take the cache
-past either bound is answered `503` (`the payload cache is full for the
-current slot`) instead, and the room comes back once those slots have passed.
-An envelope is read from the cache shared, not copied.
+root. The cache holds the productions of two slots, the highest one asked for
+and the one before it, at most 16 of them and 128 MiB of envelopes, blobs and
+proofs, since a caller can ask for any number of productions within a slot.
+A production whose `randao_reveal` was verified is never evicted while its
+slot is live; each slot holds at most 8 of them and 64 MiB, so the two live
+slots' verified productions fit the cache together. Productions made with
+`skip_randao_verification` evict each other oldest first, and are evicted
+first to make room for a verified one. Neither a flood of
+`skip_randao_verification` requests, which anyone can make, nor a replay of a
+verified `randao_reveal`, which anyone can read off the gossiped block, can
+therefore evict a held proposal or keep the next slot's proposer out. A
+verified production past its slot's 8 or 64 MiB, an unverified one the
+verified ones leave no room for or larger than 128 MiB on its own, and any
+production for a slot older than the two live ones, is answered `503` (`the
+payload cache is full for the current slot`) and evicts nothing. An envelope
+is read from the cache shared, not copied.
 
 **`POST /eth/v1/beacon/execution_payload_envelopes`** takes the signed envelope,
 as JSON or SSZ by `Content-Type` (any other is a `415`; teku's validator client

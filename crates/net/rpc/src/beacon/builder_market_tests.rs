@@ -621,40 +621,54 @@ async fn a_bid_won_block_is_served_as_ssz_too() {
     assert_eq!(block.body.signed_execution_payload_bid, bid);
 }
 
-/// Once the live slot's productions fill the payload cache, another
-/// production is a 503 and every one already held is still served: a flood of
-/// requests within a slot cannot drop a real proposer's payload before its
-/// envelope is fetched or published.
+/// A self-built production for [`SLOT`] with a graffiti of its own, so each
+/// builds a block of its own, wanted back bare as SSZ. `flag` is a raw query
+/// suffix such as `&skip_randao_verification`.
+fn graffiti_production(reveal: BlsSignature, flag: &str, graffiti: usize) -> Request<Body> {
+    Request::post(format!(
+        "/eth/v4/validator/blocks/{SLOT}?randao_reveal=0x{}&include_payload=false&graffiti=0x{:02x}{}{flag}",
+        hex::encode(reveal.0),
+        graffiti,
+        "00".repeat(31)
+    ))
+    .header("eth-consensus-version", "gloas")
+    .header("content-type", "application/json")
+    .header("accept", "application/octet-stream")
+    .body(Body::from(builder_config(0, 100)))
+    .unwrap()
+}
+
+fn produced_root(reply: &Reply) -> H256 {
+    BeaconBlock::from_ssz_bytes(&reply.body)
+        .unwrap()
+        .hash_tree_root()
+}
+
+/// The status `GET .../execution_payload_envelopes/{SLOT}/{root}` answers.
+async fn envelope_status(app: &Router, root: H256) -> StatusCode {
+    let request = Request::get(format!(
+        "/eth/v1/validator/execution_payload_envelopes/{SLOT}/{root:?}"
+    ))
+    .body(Body::empty())
+    .unwrap();
+    send(app, request).await.status
+}
+
+/// Once verified productions fill their slot's budget, another verified one
+/// (a replay of the reveal, which anyone can make once the block is
+/// gossiped) is a 503 that evicts nothing: every held one is still served.
 #[tokio::test]
-async fn a_full_payload_cache_refuses_a_production_rather_than_drop_a_live_one() {
+async fn a_verified_production_past_the_slot_budget_is_refused_and_evicts_nothing() {
     let world = World::proposing();
     let engine = fake_engine(GWEI, false).await;
     let app = world.app(Some(&engine));
     let reveal = randao_reveal(&world.advanced());
-    // A graffiti of its own per request, so each builds a block of its own.
-    let produce = |i: usize| {
-        Request::post(format!(
-            "/eth/v4/validator/blocks/{SLOT}?randao_reveal=0x{}&include_payload=false&graffiti=0x{:02x}{}",
-            hex::encode(reveal.0),
-            i,
-            "00".repeat(31)
-        ))
-        .header("eth-consensus-version", "gloas")
-        .header("content-type", "application/json")
-        .header("accept", "application/octet-stream")
-        .body(Body::from(builder_config(0, 100)))
-        .unwrap()
-    };
 
     let mut roots = Vec::new();
-    for i in 0..super::MAX_CACHED_PAYLOADS {
-        let reply = send(&app, produce(i)).await;
+    for i in 0..super::MAX_VERIFIED_PAYLOADS_PER_SLOT {
+        let reply = send(&app, graffiti_production(reveal, "", i)).await;
         assert_eq!(reply.status, StatusCode::OK, "production {i}");
-        roots.push(
-            BeaconBlock::from_ssz_bytes(&reply.body)
-                .unwrap()
-                .hash_tree_root(),
-        );
+        roots.push(produced_root(&reply));
     }
     let distinct: std::collections::HashSet<_> = roots.iter().collect();
     assert_eq!(
@@ -663,21 +677,91 @@ async fn a_full_payload_cache_refuses_a_production_rather_than_drop_a_live_one()
         "every production is a block of its own"
     );
 
-    let reply = send(&app, produce(super::MAX_CACHED_PAYLOADS)).await;
+    let past_budget = graffiti_production(reveal, "", super::MAX_VERIFIED_PAYLOADS_PER_SLOT);
+    let reply = send(&app, past_budget).await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply.json()["code"], 503);
 
-    for root in roots {
-        let reply = send(
-            &app,
-            Request::get(format!(
-                "/eth/v1/validator/execution_payload_envelopes/{SLOT}/{root:?}"
-            ))
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(reply.status, StatusCode::OK, "{root:?} is still served");
+    for root in &roots {
+        assert_eq!(
+            envelope_status(&app, *root).await,
+            StatusCode::OK,
+            "{root:?} is still served"
+        );
+    }
+}
+
+/// Unverified productions (`skip_randao_verification`, which anyone may ask
+/// for) filling the payload cache do not keep a proposer whose reveal
+/// verifies out, and the ones that follow do not evict its production: they
+/// only rotate among themselves.
+#[tokio::test]
+async fn unverified_productions_cannot_crowd_out_a_verified_one() {
+    use ethlambda_state_transition::beacon::bls::G2_POINT_AT_INFINITY;
+
+    let world = World::proposing();
+    let engine = fake_engine(GWEI, false).await;
+    // One router for every request, so they all share its cache.
+    let app = world.app(Some(&engine));
+    let infinity = BlsSignature(G2_POINT_AT_INFINITY);
+    let skip = "&skip_randao_verification";
+
+    let mut unverified = Vec::new();
+    for i in 0..super::MAX_CACHED_PAYLOADS {
+        let reply = send(&app, graffiti_production(infinity, skip, i)).await;
+        assert_eq!(reply.status, StatusCode::OK, "unverified production {i}");
+        unverified.push(produced_root(&reply));
+    }
+
+    let reveal = randao_reveal(&world.advanced());
+    let reply = send(
+        &app,
+        graffiti_production(reveal, "", super::MAX_CACHED_PAYLOADS),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    let honest = produced_root(&reply);
+    assert_eq!(envelope_status(&app, honest).await, StatusCode::OK);
+    assert_eq!(
+        envelope_status(&app, unverified[0]).await,
+        StatusCode::NOT_FOUND,
+        "the oldest unverified production made room"
+    );
+    assert_eq!(envelope_status(&app, unverified[1]).await, StatusCode::OK);
+
+    // A second flood, every request a block of its own, rotates the first
+    // one out entirely and leaves the verified production served.
+    let mut flood = Vec::new();
+    for i in 1..=super::MAX_CACHED_PAYLOADS {
+        let graffiti = super::MAX_CACHED_PAYLOADS + i;
+        let reply = send(&app, graffiti_production(infinity, skip, graffiti)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "unverified production {graffiti}"
+        );
+        flood.push(produced_root(&reply));
+    }
+    assert_eq!(envelope_status(&app, honest).await, StatusCode::OK);
+    for root in &unverified {
+        assert_eq!(
+            envelope_status(&app, *root).await,
+            StatusCode::NOT_FOUND,
+            "{root:?} was rotated out"
+        );
+    }
+    assert_eq!(
+        envelope_status(&app, flood[0]).await,
+        StatusCode::NOT_FOUND,
+        "the flood's own oldest made room for its last"
+    );
+    for root in &flood[1..] {
+        assert_eq!(envelope_status(&app, *root).await, StatusCode::OK);
     }
 }
 

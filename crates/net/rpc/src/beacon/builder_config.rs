@@ -227,6 +227,45 @@ mod tests {
         assert!(decode_builder_config(&headers, body).is_ok());
     }
 
+    /// Media types are case-insensitive: a client spelling one in another
+    /// case gets its body decoded, not a 415.
+    #[test]
+    fn a_content_type_in_any_case_is_decoded() {
+        let json = br#"{"min_bid":"0","builder_boost_factor":"0","builders":[]}"#;
+        for content_type in [
+            "Application/JSON",
+            "APPLICATION/JSON",
+            "Application/JSON; charset=utf-8",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+            assert_eq!(
+                decode_builder_config(&headers, json).unwrap(),
+                BuilderConfig::default(),
+                "{content_type}"
+            );
+        }
+        let ssz = BuilderConfig::default().to_ssz();
+        for content_type in ["Application/Octet-Stream", "APPLICATION/OCTET-STREAM"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+            assert_eq!(
+                decode_builder_config(&headers, &ssz).unwrap(),
+                BuilderConfig::default(),
+                "{content_type}"
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_bytes(b"application/json\xff").unwrap(),
+        );
+        assert!(matches!(
+            decode_builder_config(&headers, json),
+            Err(ApiError::UnsupportedMediaType(_))
+        ));
+    }
+
     #[test]
     fn the_empty_local_preferred_config_decodes() {
         let body = br#"{"min_bid":"0","builder_boost_factor":"0","builders":[]}"#;

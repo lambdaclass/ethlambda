@@ -1609,6 +1609,24 @@ mod tests {
                 post_json(b"[]".to_vec(), Some("gloas"), "application/json"),
                 StatusCode::BAD_REQUEST,
             ),
+            // Media types are case-insensitive, so these get past the
+            // Content-Type check to the body's (an empty list is a 400).
+            (
+                post_json(b"[]".to_vec(), Some("gloas"), "Application/JSON"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                post_json(
+                    b"[]".to_vec(),
+                    Some("gloas"),
+                    "APPLICATION/JSON; charset=utf-8",
+                ),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                post_json(vec![1, 2, 3], Some("gloas"), "Application/Octet-Stream"),
+                StatusCode::BAD_REQUEST,
+            ),
             (
                 post_json(b"not json".to_vec(), Some("gloas"), "application/json"),
                 StatusCode::BAD_REQUEST,
