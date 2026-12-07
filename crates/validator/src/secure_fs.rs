@@ -238,6 +238,51 @@ pub(crate) fn sync_directory(directory: &Path) -> std::io::Result<()> {
     result
 }
 
+/// Makes sure `directory` exists, creating it and any missing parent at mode
+/// 0700, for a directory that will hold secrets. Every directory that gains
+/// an entry here is flushed, so neither the new directory nor a parent
+/// created with it is lost with a file written into it next.
+#[cfg(unix)]
+pub(crate) fn create_private_dir_all(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    if directory.is_dir() {
+        return Ok(());
+    }
+    let gaining_entries = parents_of_missing(directory);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    gaining_entries
+        .iter()
+        .try_for_each(|parent| sync_directory(parent))
+}
+
+/// The directories that gain an entry when `directory` and its missing
+/// parents are created: its ancestors up to and including the first that
+/// exists. A bare relative name's parent is the working directory.
+#[cfg(unix)]
+fn parents_of_missing(directory: &Path) -> Vec<std::path::PathBuf> {
+    let mut parents = Vec::new();
+    for ancestor in directory.ancestors().skip(1) {
+        let ancestor = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        parents.push(ancestor.to_path_buf());
+        if ancestor.is_dir() {
+            break;
+        }
+    }
+    parents
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_private_dir_all(directory: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)
+}
+
 /// Refused, as [`write_private_durably`] is off unix and for its reason: an
 /// `Ok` here would vouch for a flush that did not happen.
 #[cfg(not(unix))]
@@ -252,6 +297,47 @@ pub(crate) fn sync_directory(_directory: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    /// Each directory created has its entry in the one above it, so every
+    /// one of those is flushed, down from the first that already existed.
+    #[test]
+    fn every_directory_gaining_an_entry_is_flushed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let nested = dir.path().join("a").join("b").join("secrets");
+        assert_eq!(
+            parents_of_missing(&nested),
+            [
+                dir.path().join("a").join("b"),
+                dir.path().join("a"),
+                dir.path().to_path_buf(),
+            ]
+        );
+        create_private_dir_all(&nested).expect("creates and flushes all three");
+        // A bare relative name is created in the working directory.
+        assert_eq!(
+            parents_of_missing(Path::new("no-such-directory-here")),
+            [Path::new(".")]
+        );
+    }
+
+    #[test]
+    fn create_private_dir_all_creates_missing_directories_at_mode_0700() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("a").join("secrets");
+        create_private_dir_all(&path).expect("creates");
+        for created in [&path, &dir.path().join("a")] {
+            let mode = std::fs::metadata(created)
+                .expect("stat")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // One that is already there is left as it is.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+        create_private_dir_all(&path).expect("exists");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+    }
 
     #[test]
     fn write_private_creates_a_mode_0600_file() {

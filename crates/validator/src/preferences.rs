@@ -578,7 +578,9 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                 // Signed once the check clears the key, by a later round:
                 // on the PQ fork a preference spends its slot's leaf, and a
                 // second client with other settings would spend the same one
-                // on another message (see `pq::withhold_until_cleared`).
+                // on another message. `pq::sign` would refuse it too
+                // (`PqSignError::DoppelgangerProtected`); skipping here
+                // keeps a key under the check out of the failure log.
                 None if !self.context.doppelganger_allows(&pubkey) => continue,
                 None => {
                     // The gas limit for the proposal's epoch, `target`, as at
@@ -598,12 +600,13 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                     };
                     let root = self.context.proposer_preferences_signing_root(&message);
                     let leaf = crate::pq::slot_leaf(duty.slot, LEAF_OFFSET_PROPOSER_PREFERENCES);
-                    match crate::pq::sign(&pubkey, leaf, root).await {
+                    match crate::pq::sign(&self.context, &pubkey, leaf, root).await {
                         Ok(signature) => {
                             (pq::SignedProposerPreferences { message, signature }, true)
                         }
                         // Most often a reorg: the slot was signed for under
-                        // another dependent root, and its leaf takes one.
+                        // another dependent root, and its leaf takes one. Or
+                        // doppelganger protection has not cleared the key.
                         Err(err) => {
                             debug!(
                                 slot = duty.slot,
@@ -1102,6 +1105,7 @@ mod tests {
     /// takes one message.
     #[tokio::test]
     async fn a_pq_preference_is_signed_once_per_slot_at_its_leaf() {
+        crate::pq::open_test_leaf_record();
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         let slot = slot_in(GLOAS_EPOCH, 10);
@@ -1165,6 +1169,7 @@ mod tests {
     /// does.
     #[tokio::test]
     async fn a_pq_preference_waits_for_doppelganger_protection() {
+        crate::pq::open_test_leaf_record();
         use crate::doppelganger::Doppelganger;
 
         let (store, pubkeys) = store_with_keys(1);
@@ -1213,6 +1218,7 @@ mod tests {
     async fn a_pq_preference_carries_the_scheduled_gas_limit() {
         use ethlambda_types::beacon::config::GasLimitScheduleEntry;
 
+        crate::pq::open_test_leaf_record();
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         let slot = slot_in(GLOAS_EPOCH, 12);

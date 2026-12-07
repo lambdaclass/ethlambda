@@ -171,9 +171,9 @@ pub struct ValidatorConfig {
     /// schedules PQ (an HTTP(S) URL or a file path), so a key's tree need
     /// not be hashed in full (`load_vrf_states`, [`pq::adopt_vrf_state`]).
     pub vrf_state_url: Option<String>,
-    /// Withhold every key's attestations and blocks until the beacon network
-    /// has seen it stay silent for a full epoch, and stop if it does not. See
-    /// [`doppelganger`].
+    /// Withhold every key's attestations and blocks, and at PQ all its
+    /// leanXMSS signatures, until the beacon network has seen it stay silent
+    /// for a full epoch, and stop if it does not. See [`doppelganger`].
     pub doppelganger_protection: bool,
     /// Where precomputed leanXMSS keys are read from on a network that
     /// schedules PQ (an HTTP(S) URL or a file path, ethereum-package's
@@ -437,11 +437,29 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     let mut vrf_startup: Option<Vec<BlsPubkey>> = None;
     let current_slot = clock.now().unwrap_or(0);
     if pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
+        // The leaf record and the tree store before any key, and whether or
+        // not the directory holds one yet: a key the keymanager API imports
+        // later signs under the same record and stores its trees in the same
+        // place. Opened only beside the keys loaded here, a client started on
+        // an empty directory kept an imported key's leaves in memory, and its
+        // next start signed other messages at them.
+        pq::use_tree_store(&config.validators_dir);
+        let kept =
+            pq::open_leaf_record(&config.validators_dir, current_slot).map_err(|source| {
+                Error::Io {
+                    path: config
+                        .validators_dir
+                        .join(pq::LEAF_RECORD_FILE)
+                        .display()
+                        .to_string(),
+                    source,
+                }
+            })?;
+        info!(leaves = kept, "Opened the PQ leaf record");
         let candidates = collect_pq_candidates(&store, &config, spec.deposit_chain_id).await?;
         if !candidates.is_empty() {
             let count = candidates.len();
             let started = std::time::Instant::now();
-            pq::use_tree_store(&config.validators_dir);
             let stored_by_param = pq::stored_tree_paths_by_param(&config.validators_dir);
             let mut unstored: Vec<(usize, [u8; 32])> = Vec::new();
             let mut stored_count = 0usize;
@@ -562,18 +580,6 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "Derived the validators' PQ keys"
             );
-            let kept =
-                pq::open_leaf_record(&config.validators_dir, current_slot).map_err(|source| {
-                    Error::Io {
-                        path: config
-                            .validators_dir
-                            .join(pq::LEAF_RECORD_FILE)
-                            .display()
-                            .to_string(),
-                        source,
-                    }
-                })?;
-            info!(leaves = kept, "Opened the PQ leaf record");
             vrf_startup = Some(validator_pubkeys);
         } else if config.pq_mnemonic.is_some() || config.pq_seeds_file.is_some() {
             warn!("PQ seed source yielded zero accounts; the client will idle");
@@ -635,9 +641,6 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     let mut context = SigningContext::new(spec, genesis.genesis_validators_root);
     if let Some(doppelganger) = &doppelganger {
         context = context.with_doppelganger(doppelganger.clone());
-        // On the PQ fork every signature spends a leaf, so a key under the
-        // check signs none of them (see `pq::withhold_until_cleared`).
-        pq::withhold_until_cleared(doppelganger.clone());
     }
     let context = Arc::new(context);
 
@@ -954,9 +957,9 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             triggers.report_within(slot, first_duty).await;
 
             // Attesting and aggregating both start from these, so a key
-            // doppelganger protection still withholds does neither; its sync
-            // committee and payload committee duties go on (see
-            // `doppelganger`).
+            // doppelganger protection still withholds does neither. Before
+            // PQ its sync committee and payload committee duties go on; at PQ
+            // the payload attestation service skips it (see `doppelganger`).
             let slot_duties = withhold_uncleared(&context, slot, duties.at_slot(slot, epoch));
             let committee = duties.ptc_at_slot(slot, epoch);
             let sync_duties = duties.sync_at_slot(slot);

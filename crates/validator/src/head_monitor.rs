@@ -618,7 +618,23 @@ impl DutyTriggers {
                     debug!(%slot, block = %ShortRoot(&block.0), "Slot's payload is available; voting now");
                     metrics::inc_duty_trigger(Duty::PayloadAttestation, Fired::Event);
                     let voted = service.attest_with(slot, committee, store, data).await;
-                    return (Fired::Event, voted);
+                    // A member the early vote left out is still owed its
+                    // vote at the deadline: at PQ, one doppelganger
+                    // protection clears in between signs then, and not
+                    // before, as it would have with no event at all.
+                    let Ok(early) = voted else {
+                        return (Fired::Event, voted);
+                    };
+                    if !service.has_unserved(slot, committee) {
+                        return (Fired::Event, Ok(early));
+                    }
+                    tokio::time::sleep_until(deadline).await;
+                    let late = service
+                        .attest(slot, committee, store)
+                        .await
+                        .inspect_err(|err| warn!(%slot, %err, "The deadline's payload attestations failed after the early ones"))
+                        .unwrap_or(0);
+                    return (Fired::Event, Ok(early + late));
                 }
                 Ok(Some(data)) => debug!(
                     %slot,
@@ -1290,6 +1306,64 @@ mod tests {
             let sent = node.submitted_payload_attestations();
             assert_eq!(sent.len(), 1);
             assert_eq!(sent[0].data, payload_data(present, blobs));
+        }
+    }
+
+    /// At PQ a committee member doppelganger protection still withholds when
+    /// the payload event arrives is not given up for the slot: cleared
+    /// before the deadline, it votes at the deadline, as it would have with
+    /// no event. One still withheld then costs the node no second request.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_cleared_after_the_payload_event_votes_at_the_deadline() {
+        crate::pq::open_test_leaf_record();
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
+        for cleared_in_time in [true, false] {
+            // A key of its own per case: the PQ registry is the process's.
+            let secret = [0x5a + u8::from(cleared_in_time); 32];
+            let mut store = ValidatorStore::new();
+            let pubkey = store.insert_secret("pq", &secret).expect("inserts");
+            crate::pq::derive_and_register(pubkey, &secret, gloas_slot(), None);
+            let store = RwLock::new(store);
+            let doppelganger = Arc::new(crate::doppelganger::Doppelganger::new());
+            doppelganger.register(pubkey, 100);
+            let context = SigningContext::new(config.clone(), Root::ZERO)
+                .with_doppelganger(doppelganger.clone());
+            let node = Arc::new(
+                MockBeaconNode::new()
+                    .with_payload_attestation_data(payload_data(true, true))
+                    .with_topic_stream(
+                        Topic::ExecutionPayloadAvailable,
+                        vec![after(1_000), payload(gloas_slot(), block())],
+                        StreamEnd::Hang,
+                    ),
+            );
+            let (_monitor, triggers) = read_streams(std::slice::from_ref(&node), true);
+            let service = PayloadAttestationService::new(node.clone(), Arc::new(context));
+            let duty = PtcDutyDto {
+                pubkey: encode_hex(&pubkey.0),
+                validator_index: 1,
+                slot: gloas_slot(),
+            };
+            if cleared_in_time {
+                // Between the event and the deadline.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(2_000)).await;
+                    doppelganger.register(pubkey, 0);
+                });
+            }
+
+            let started = Instant::now();
+            let (fired, voted) = triggers
+                .payload_traced(&service, gloas_slot(), WAIT, &[duty], &store)
+                .await;
+            assert_eq!(fired, Fired::Event);
+            assert!(started.elapsed() >= WAIT, "waited for the deadline");
+            assert_eq!(voted.expect("votes"), usize::from(cleared_in_time));
+            let fetches = if cleared_in_time { 2 } else { 1 };
+            assert_eq!(node.payload_attestation_data_call_count(), fetches);
         }
     }
 

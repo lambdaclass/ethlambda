@@ -39,12 +39,13 @@
 //!
 //! # What is withheld, and what is not
 //!
-//! Only what a doppelganger makes slashable, and what the node counts towards
-//! liveness: attestations, blocks (with their RANDAO reveal) and aggregates.
+//! Before PQ, only what a doppelganger makes slashable, and what the node
+//! counts towards liveness: attestations, blocks (with their RANDAO reveal)
+//! and aggregates.
 //! An aggregate is not slashable, but the node marks its aggregator live, so
 //! one published by this client during the check would be read back as a
-//! doppelganger of itself. Everything else goes on for a key under the check,
-//! as it does in Lighthouse: its duties are fetched and its subnets
+//! doppelganger of itself. Before PQ, everything else goes on for a key under
+//! the check, as it does in Lighthouse: its duties are fetched and its subnets
 //! subscribed (selection proofs included), so the key is ready the moment it
 //! is cleared, and it signs sync committee messages and contributions,
 //! payload timeliness votes, builder registrations, proposer preferences and
@@ -52,18 +53,18 @@
 //! does not count any of them as liveness (it counts attestations, aggregates
 //! and block proposers).
 //!
-//! On the PQ fork that list is empty: a key under the check signs nothing.
-//! A leanXMSS signature spends a leaf, two clients running one key sign at
-//! the same leaves, and two different messages at one leaf expose its
-//! one-time key, slashable or not. So `crate::pq` refuses every signature of
-//! a key not cleared (`pq::withhold_until_cleared`), and the payload vote and
-//! proposer preference services skip such a key before recording anything.
+//! At PQ a key under the check signs nothing at all (see [`crate::pq`]).
+//! Every leanXMSS signature spends a one-time leaf.
+//! A doppelganger keeps its own leaf record, so it can sign another message
+//! at the same leaf, and two messages at one leaf expose the key.
 //!
 //! The duty loop drops a withheld key's attester and proposer duties before
 //! anything is recorded or asked of the beacon node, and
 //! [`crate::signing::SigningContext`] refuses those four signatures for it on
 //! its own as well, so a path that skipped the duty loop's filter still could
-//! not sign one.
+//! not sign one. At PQ, [`crate::pq`] refuses every leanXMSS signature on its
+//! own, but only the duty loop withholds the VRF proof (the RANDAO reveal),
+//! which spends no leaf.
 //!
 //! # Failing towards silence
 //!
@@ -229,8 +230,8 @@ impl Doppelganger {
     }
 
     /// Whether `pubkey` may sign an attestation, a block, a RANDAO reveal or
-    /// an aggregate: it is known, it has passed the check, and no key of this
-    /// client has been seen elsewhere.
+    /// an aggregate, and at PQ any leanXMSS signature: it is known, it has
+    /// passed the check, and no key of this client has been seen elsewhere.
     ///
     /// Once anything is detected no key signs those again: the client is
     /// stopping, and what is left of the process until it does is no time to

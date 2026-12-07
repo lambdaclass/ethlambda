@@ -375,7 +375,7 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 |---|---|---|
 | `--beacon-nodes` | required | Base URLs of the beacon nodes to use, comma-separated or repeated. Tried in list order; the first that answers serves the request, so the order is a preference, not load balancing |
 | `--validators-dir` | required | Directory holding the EIP-2335 keystores and `validator_definitions.yml`, which also lists the keys a remote signer holds (see [Remote signing](#remote-signing-web3signer)). Without that file, keystores in the Lighthouse layout (`<0xpubkey>/voting-keystore.json`, password in `--secrets-dir/<0xpubkey>`) are discovered and the file is written |
-| `--secrets-dir` | `<validators-dir>/secrets` | Directory holding one password file per keystore, named after the validator's public key. Optional when PQ keys come solely from `--pq-mnemonic` or `--pq-seeds-file` |
+| `--secrets-dir` | `<validators-dir>/secrets` | Directory holding one password file per keystore, named after the validator's public key. Optional when PQ keys come solely from `--pq-mnemonic` or `--pq-seeds-file`. A keymanager import creates it (mode 0700) when it does not exist |
 | `--http-address` | `127.0.0.1` | Bind address for the metrics and keymanager servers |
 | `--metrics-port` | `5064` | Prometheus metrics port |
 | `--keymanager-port` | `5062` | Keymanager API port. Only bound with `--enable-keymanager` |
@@ -389,7 +389,7 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 | `--prefer-builder-proposals` | off | Take the builder's block whenever there is a valid bid: this client sends `builder_boost_factor = u64::MAX`. The beacon node still keeps its local payload when its execution client sets `shouldOverrideBuilder`. Requires `--builder-proposals`; conflicts with `--builder-boost-factor` |
 | `--builder-min-bid` | `0` | The smallest builder bid, in gwei, a gloas block may be built on: sent as `produceBlockV4`'s `min_bid`, so the node takes no p2p bid whose value plus execution payment is below it, however the boost factor weighs it. Gloas only. Worth setting with `--prefer-builder-proposals`, which otherwise takes a 1-gwei bid over the local payload. `0` sets no floor. Taken with or without `--builder-proposals`: without it, it is the floor for the bid a node may build on when its own execution client fails at the slot |
 | `--init-slashing-protection` | off | Register every loaded key with no slashing-protection record as never having signed, instead of refusing to start. Dangerous: only for keys that have signed nothing anywhere for at least two epochs, and even then it rules out a double vote only, not a surround of an older vote; a key with a history should bring it instead. Never lowers an existing record; remove it once the keys are registered, and startup warns while it is set for nothing |
-| `--enable-doppelganger-protection` | off | Sign no attestation or block for a validator until the beacon node has seen it stay silent for a full epoch, and stop if it sees one act meanwhile. Applies at every start and to every key the keymanager API imports, and costs two to three epochs of attestations each time. See [Doppelganger protection](#doppelganger-protection) |
+| `--enable-doppelganger-protection` | off | Sign no attestation or block (at PQ, no message at all) for a validator until the beacon node has seen it stay silent for a full epoch, and stop if it sees one act meanwhile. Applies at every start and to every key the keymanager API imports, and costs two to three epochs of attestations each time. See [Doppelganger protection](#doppelganger-protection) |
 | `--disable-event-stream` | off | Read no beacon node's event stream, so every attestation, sync committee message and payload timeliness committee vote waits for its offset into the slot. One flag for what Lighthouse splits between `--disable-beacon-head-monitor` and `--disable-payload-available-monitor`; Prysm's nearest is `--disable-attest-timely`. For a node whose stream is broken, or a proxy in front of it that holds events back. See [Duties start on the block](#duties-start-on-the-block) |
 | `--vrf-state-url` | none | URL or path of precomputed 1028-byte VRF tree state records (`vrf_state_url`), indexed by validator index on a PQ network |
 | `--xmss-cache-url` | none | URL or path of precomputed 14696-byte leanXMSS tree cache records (`xmss_cache_url`), indexed by validator index on a PQ network |
@@ -586,8 +586,10 @@ cleared, and sync committee messages and contributions, payload timeliness
 votes, builder registrations, proposer preferences and voluntary exits are
 signed as usual, as Lighthouse's client signs them during its own check. None
 of them is slashable, and an ethlambda beacon node counts none of them as
-liveness: it counts attestations, aggregates and block proposers. A beacon node
-that did count one of them (a sync committee message, say) would report this
+liveness: it counts attestations, aggregates and block proposers. At PQ a key
+under the check signs nothing: every leanXMSS signature spends a one-time leaf,
+and a doppelganger keeps its own leaf record, so it could sign another message
+at the same leaf. A beacon node that did count one of them (a sync committee message, say) would report this
 client's own message back as a doppelganger and stop it; against such a node,
 leave the flag off.
 
@@ -597,12 +599,14 @@ leaf, and a leaf is a function of the slot or the target epoch, so two clients
 running one key sign at the same leaves. Whenever they disagree (two beacon
 nodes that saw a payload differently, two fee recipients), the key has signed
 two messages at one leaf, which exposes that leaf's one-time key: a loss that
-needs no slashing to count. The refusal is in the signer itself
-(`pq::withhold_until_cleared`), so it covers any leanXMSS signature, and the
-two services skip a withheld key before recording anything, so the vote or
-preference is made once the key is cleared if it is still due. A proposer
-preference first signed after the check may reach the builders late for the
-key's first proposals.
+needs no slashing to count. The refusal is in the signer itself (`pq::sign`,
+`sign_all` and `sign_each` take the `SigningContext` and ask it before a leaf
+is claimed), so it covers any leanXMSS signature, and the two services skip a
+withheld key before recording anything, so the vote or preference is made
+once the key is cleared if it is still due: a payload vote left out when the
+payload arrived early is cast at the slot's deadline if the check has cleared
+the key by then. A proposer preference first signed after the check may reach
+the builders late for the key's first proposals.
 
 A key with no validator index yet is not asked about and stays withheld; with
 no index it has no duties either. A key deleted through the keymanager API is

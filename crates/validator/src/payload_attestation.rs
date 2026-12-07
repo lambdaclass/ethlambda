@@ -92,8 +92,10 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
         duties: &[PtcDutyDto],
         store: &RwLock<ValidatorStore>,
     ) -> Result<usize> {
-        // Cheap pre-check, so a slot already served costs the node no request.
-        if self.pending(slot, duties).is_empty() {
+        // Cheap pre-check, so a slot already served, or one whose remaining
+        // members doppelganger protection still withholds, costs the node no
+        // request.
+        if !self.owes_a_vote(slot, duties) {
             return Ok(0);
         }
 
@@ -236,17 +238,10 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
                     continue;
                 }
             };
-            // Withheld before it is recorded, so the vote is not counted as
-            // served: on the PQ fork a payload vote spends a leaf, and a
-            // second client running this key would spend the same one,
-            // perhaps on the other answer (see `pq::withhold_until_cleared`).
+            // `crate::pq` refuses every signature of a key under the
+            // doppelganger check; skipped here, not reported as a failure.
             if !self.context.doppelganger_allows(&pubkey) {
-                debug!(
-                    %slot,
-                    validator = duty.validator_index,
-                    "Not signing a PQ payload attestation: doppelganger protection has not \
-                     cleared this validator yet"
-                );
+                debug!(%slot, validator = duty.validator_index, "Not signing a PQ payload attestation: doppelganger protection has not cleared this validator yet");
                 continue;
             }
             if !self.record(duty.validator_index, slot) {
@@ -259,7 +254,7 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
         }
         // Signed together, in parallel off this task.
         let requests = owed.iter().map(|(_, request)| *request).collect();
-        let signatures = crate::pq::sign_all(requests).await;
+        let signatures = crate::pq::sign_all(&self.context, requests).await;
         let mut messages = Vec::with_capacity(owed.len());
         for ((validator_index, _), signature) in owed.into_iter().zip(signatures) {
             match signature {
@@ -291,6 +286,28 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
         );
         crate::metrics::inc_payload_attestations_published(published as u64);
         Ok(published)
+    }
+
+    /// Whether a member of `duties` has no vote recorded for `slot`: one the
+    /// slot's early vote left out, which a later call may still serve.
+    pub(crate) fn has_unserved(&self, slot: Slot, duties: &[PtcDutyDto]) -> bool {
+        !self.pending(slot, duties).is_empty()
+    }
+
+    /// Whether a call now would sign for a member of `duties`: one not yet
+    /// served for `slot` that, at a PQ slot, doppelganger protection has
+    /// cleared (before PQ the check does not withhold this vote). A duty
+    /// whose pubkey does not parse counts, so the call that follows reports
+    /// it.
+    fn owes_a_vote(&self, slot: Slot, duties: &[PtcDutyDto]) -> bool {
+        let is_pq = self.context.config.fork_at_epoch(
+            ethlambda_types::beacon::signing::compute_epoch_at_slot(slot),
+        ) == ethlambda_types::beacon::fork::ForkName::Pq;
+        self.pending(slot, duties).into_iter().any(|duty| {
+            !is_pq
+                || parse_pubkey(&duty.pubkey)
+                    .map_or(true, |pubkey| self.context.doppelganger_allows(&pubkey))
+        })
     }
 
     /// The duties not yet served for `slot`.
@@ -426,53 +443,35 @@ mod tests {
         );
     }
 
-    /// On the PQ fork a payload vote spends its slot's leaf, which a second
-    /// client running the key would spend too, perhaps on the other answer.
-    /// So a key doppelganger protection has not cleared casts none, and the
-    /// duty is not counted as served; a cleared key votes.
+    /// At PQ a member that doppelganger protection has not cleared signs no
+    /// vote, and its duty stays unrecorded. Once cleared, it is served.
     #[tokio::test]
-    async fn a_pq_vote_waits_for_doppelganger_protection() {
-        use crate::doppelganger::Doppelganger;
-
-        let (store, pubkey) = store();
-        // The secret `attestation`'s tests register this key with: the key
-        // registry is the process's.
-        crate::pq::derive_and_register(pubkey, &secret(), slot(), None);
-        let config = Config::mainnet()
-            .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
-            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
-            .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
-        let service = |registered_in| {
-            let doppelganger = Arc::new(Doppelganger::new());
-            doppelganger.register(pubkey, registered_in);
-            let context =
-                SigningContext::new(config.clone(), Root::ZERO).with_doppelganger(doppelganger);
-            let node = MockBeaconNode::new().with_payload_attestation_data(data(slot()));
-            PayloadAttestationService::new(Arc::new(node), Arc::new(context))
-        };
-        let duties = [duty(&pubkey, 9, slot())];
-
-        // Registered this epoch: still under the check.
-        let withheld = service(GLOAS_EPOCH);
-        let published = withheld
-            .attest(slot(), &duties, &store)
-            .await
-            .expect("nothing to publish is not an error");
-        assert_eq!(published, 0);
-        assert_eq!(
-            withheld.pending(slot(), &duties).len(),
-            1,
-            "a withheld vote is not recorded as cast"
+    async fn a_pq_member_waits_for_doppelganger_protection_to_clear_it() {
+        crate::pq::open_test_leaf_record();
+        let mut pq_secret = secret();
+        pq_secret[31] ^= 0x04;
+        let mut store = ValidatorStore::new();
+        let pubkey = store.insert_secret("pq", &pq_secret).expect("inserts");
+        crate::pq::derive_and_register(pubkey, &[44; 32], 0, None);
+        let store = RwLock::new(store);
+        let doppelganger = Arc::new(crate::doppelganger::Doppelganger::new());
+        doppelganger.register(pubkey, 100);
+        let config = Config::mainnet().with_fork_epoch(ForkName::Pq, 0);
+        let context = Arc::new(
+            SigningContext::new(config, Root::ZERO).with_doppelganger(doppelganger.clone()),
         );
+        let node = Arc::new(MockBeaconNode::new().with_payload_attestation_data(data(4)));
+        let service = PayloadAttestationService::new(node, context);
+        let duties = [duty(&pubkey, 9, 4)];
 
-        // Registered at genesis: signs at once.
-        let cleared = service(0);
-        let published = cleared
-            .attest(slot(), &duties, &store)
-            .await
-            .expect("attests");
+        let published = service.attest(4, &duties, &store).await.expect("skips");
+        assert_eq!(published, 0);
+        assert_eq!(service.pending(4, &duties).len(), 1, "not recorded");
+
+        // Registered at genesis: cleared at once.
+        doppelganger.register(pubkey, 0);
+        let published = service.attest(4, &duties, &store).await.expect("attests");
         assert_eq!(published, 1);
-        assert!(cleared.pending(slot(), &duties).is_empty());
     }
 
     /// A 204 is an ordinary answer: nothing is signed and nothing fails.
