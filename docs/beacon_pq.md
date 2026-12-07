@@ -119,6 +119,20 @@ self-builds). Slashings are relayed only, and no accepted PQ message raises an
 event. A message that does not decode as PQ's container is ignored, not
 rejected, as on every topic of a fork the node does not follow.
 
+The two slashing topics run their stateful checks on a permit pool of their
+own, two permits wide (`SLASHING_VALIDATION_PERMITS`), where every other PQ
+topic shares its gloas counterpart's. An attester slashing is the one message
+a peer holding no key can have a leanVM proof verified for: an aggregate's
+proof is checked after its aggregator's signature, a slashing's as soon as it
+names a slashable validator and two conflicting votes. The leanVM revision
+pq-devnet-2 runs rejects a few hundred bytes of junk at about the cost of
+verifying an honest proof (leanEthereum/leanVM#1035, fixed on its `main` by a
+change to the proof's bytes, so every client has to move at once), on the
+calling thread. On the attestation pool a burst of them held all 128 permits,
+so the aggregates and votes arriving meanwhile were ignored as overloaded and
+the checks competed with the prover for every core. On its own pool a burst
+occupies two threads, and what does not fit is ignored without being checked.
+
 Blocks, data column sidecars and the topic set the node holds keep the shared
 path: a PQ block's columns are judged against its bid's commitments, as a
 gloas block's are. A block of a fork the node does not follow is ignored

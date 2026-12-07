@@ -504,11 +504,12 @@ pub fn observe_beacon_gossip_verdict(
 /// `column_check` is [`P2PServer::column_check_permits`](crate::P2PServer),
 /// shared by the fetched-column and fetched-envelope checks; `recheck` is
 /// [`P2PServer::recheck_permits`](crate::P2PServer), for parked votes checked
-/// again; the rest are the four gossip pools.
+/// again; the rest are the five gossip pools.
 pub(crate) const VALIDATION_POOLS: &[&str] = &[
     "gossip",
     "attestation",
     "builder",
+    "slashing",
     "sync",
     "column_check",
     "recheck",

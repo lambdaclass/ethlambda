@@ -3752,6 +3752,9 @@ pub(crate) mod tests {
             builder_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BUILDER_VALIDATION_PERMITS,
             )),
+            slashing_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::SLASHING_VALIDATION_PERMITS,
+            )),
             sync_committee_pool: Default::default(),
             gossip_events: None,
             aggregator_subnets: HashMap::new(),

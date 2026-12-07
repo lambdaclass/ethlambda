@@ -301,6 +301,25 @@ const RECHECK_PERMITS: usize = 32;
 /// verification) cannot starve blocks, columns or attestations of permits.
 const BUILDER_VALIDATION_PERMITS: usize = 32;
 
+/// How many PQ `proposer_slashing` and `attester_slashing` stateful checks
+/// may run at once.
+///
+/// A pool of its own, and a small one. A PQ attester slashing is the one
+/// message a peer holding no key can make this node verify a leanVM proof
+/// for: an aggregate's proof comes after its aggregator's signature, while a
+/// slashing naming any slashable validator, with two conflicting votes, goes
+/// straight to its proofs. leanVM rejects a few hundred bytes of junk at
+/// about the cost of verifying an honest proof (leanEthereum/leanVM#1035,
+/// fixed after the revision pq-devnet-2 runs), on the thread that asks. On
+/// [`ATTESTATION_VALIDATION_PERMITS`], one peer's burst of them took every
+/// permit: each aggregate and vote arriving meanwhile was ignored as
+/// overloaded, and the checks ran on as many cores as the machine has, beside
+/// the prover. Here a burst holds this many threads and no other topic's
+/// permit, and the rest of it is ignored at no cost. A real slashing is rare,
+/// so two is room enough; one ignored during a burst is relayed by no one
+/// through this node, which is what the burst's sender would get anyway.
+const SLASHING_VALIDATION_PERMITS: usize = 2;
+
 /// How many `sync_committee_{subnet_id}` and
 /// `sync_committee_contribution_and_proof` stateful checks may run at once.
 ///
@@ -1696,6 +1715,9 @@ impl P2P {
             builder_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 BUILDER_VALIDATION_PERMITS,
             )),
+            slashing_validation_permits: Arc::new(tokio::sync::Semaphore::new(
+                SLASHING_VALIDATION_PERMITS,
+            )),
             sync_committee_pool,
             gossip_events,
             aggregator_subnets: HashMap::new(),
@@ -1929,6 +1951,9 @@ pub struct P2PServer {
     /// Permits for `execution_payload_bid` and `proposer_preferences` stateful
     /// checks, see [`BUILDER_VALIDATION_PERMITS`].
     pub(crate) builder_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for the PQ fork's `proposer_slashing` and `attester_slashing`
+    /// stateful checks, see [`SLASHING_VALIDATION_PERMITS`].
+    pub(crate) slashing_validation_permits: Arc<tokio::sync::Semaphore>,
 
     /// Accepted sync committee messages and contributions, shared with the
     /// Beacon API that serves and fills the same pool (block production reads
@@ -4263,6 +4288,9 @@ pub(crate) mod test_support {
             pq_builder_market: Default::default(),
             builder_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BUILDER_VALIDATION_PERMITS,
+            )),
+            slashing_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::SLASHING_VALIDATION_PERMITS,
             )),
             sync_committee_pool: Default::default(),
             gossip_events: None,

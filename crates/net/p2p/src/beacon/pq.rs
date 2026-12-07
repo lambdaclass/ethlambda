@@ -305,15 +305,16 @@ impl PqValidated {
     }
 
     /// The permit pool its stateful checks draw from, as the matching gloas
-    /// object's does.
+    /// object's does, but for the slashings: theirs is a pool of their own
+    /// (see [`crate::SLASHING_VALIDATION_PERMITS`]), since a PQ attester
+    /// slashing has any peer's proof verified.
     pub(crate) fn pool(&self) -> &'static str {
         match self {
             Self::Envelope(_) => "gossip",
-            Self::Aggregate { .. }
-            | Self::Attestation { .. }
-            | Self::PayloadAttestation(_)
-            | Self::ProposerSlashing(_)
-            | Self::AttesterSlashing(_) => "attestation",
+            Self::Aggregate { .. } | Self::Attestation { .. } | Self::PayloadAttestation(_) => {
+                "attestation"
+            }
+            Self::ProposerSlashing(_) | Self::AttesterSlashing(_) => "slashing",
             Self::ExecutionPayloadBid { .. } | Self::ProposerPreferences(_) => "builder",
         }
     }

@@ -972,9 +972,9 @@ pub(crate) fn report_cl(
 
 /// The permit pool `object`'s stateful checks draw from: blocks, columns and
 /// envelopes from the gossip pool, everything the attesters send (and the
-/// operation topics) from the attestation pool, and the sync committee's
-/// messages and contributions from a pool of their own, so no burst starves
-/// another.
+/// operation topics) from the attestation pool, the PQ fork's slashings from
+/// a small pool of their own, and the sync committee's messages and
+/// contributions from another, so no burst starves another.
 fn permits_for<'a>(
     server: &'a P2PServer,
     object: &Validated,
@@ -983,6 +983,7 @@ fn permits_for<'a>(
         "gossip" => &server.gossip_validation_permits,
         "attestation" => &server.attestation_validation_permits,
         "builder" => &server.builder_validation_permits,
+        "slashing" => &server.slashing_validation_permits,
         _ => &server.sync_validation_permits,
     }
 }
@@ -2018,6 +2019,80 @@ mod tests {
                 .clone()
                 .try_acquire_owned()
                 .is_err()
+        );
+        assert_eq!(
+            server.gossip_validation_permits.available_permits(),
+            gossip_before
+        );
+        assert_eq!(
+            server.attestation_validation_permits.available_permits(),
+            attestation_before
+        );
+    }
+
+    /// The PQ fork's slashings draw from a small pool of their own: a peer
+    /// needs no key to have an attester slashing's proofs verified, so a
+    /// burst of them must not take the permits of the aggregates and votes
+    /// arriving meanwhile, nor more than a couple of threads.
+    #[tokio::test]
+    async fn the_pq_slashing_permit_pool_is_independent_of_the_others() {
+        let server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        use ethlambda_types::beacon::containers::pq;
+        let indexed = || pq::IndexedAttestation {
+            attesting_indices: Default::default(),
+            data: Default::default(),
+            proof: Default::default(),
+        };
+        let slashing = pq::AttesterSlashing {
+            attestation_1: indexed(),
+            attestation_2: indexed(),
+        };
+        let attester = Validated::Pq(Box::new(PqValidated::AttesterSlashing(Box::new(slashing))));
+        let proposer = Validated::Pq(Box::new(PqValidated::ProposerSlashing(Box::default())));
+        for object in [&attester, &proposer] {
+            assert_eq!(pool_of(object), "slashing");
+            assert!(Arc::ptr_eq(
+                permits_for(&server, object),
+                &server.slashing_validation_permits
+            ));
+        }
+        assert!(metrics::VALIDATION_POOLS.contains(&"slashing"));
+        // The votes the attesters send keep the attestation pool.
+        let vote = Validated::Pq(Box::new(PqValidated::Attestation {
+            attestation: Box::default(),
+            subnet_id: 0,
+        }));
+        assert!(Arc::ptr_eq(
+            permits_for(&server, &vote),
+            &server.attestation_validation_permits
+        ));
+
+        let gossip_before = server.gossip_validation_permits.available_permits();
+        let attestation_before = server.attestation_validation_permits.available_permits();
+        let mut held = Vec::new();
+        while let Ok(permit) = server
+            .slashing_validation_permits
+            .clone()
+            .try_acquire_owned()
+        {
+            held.push(permit);
+        }
+        // A burst holds this many blocking threads and no more.
+        assert_eq!(held.len(), crate::SLASHING_VALIDATION_PERMITS);
+        assert!(held.len() < 4, "a burst must leave cores to the prover");
+        // Exhausted: a slashing's stateful checks would answer
+        // `Ignore(Overloaded)`, and a vote's still run.
+        assert!(
+            permits_for(&server, &attester)
+                .clone()
+                .try_acquire_owned()
+                .is_err()
+        );
+        assert!(
+            permits_for(&server, &vote)
+                .clone()
+                .try_acquire_owned()
+                .is_ok()
         );
         assert_eq!(
             server.gossip_validation_permits.available_permits(),
