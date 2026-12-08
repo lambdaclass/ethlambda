@@ -123,11 +123,14 @@ the held ones do not is not kept, and a full pool never comes to convict
 fewer: the newcomer replaces the held slashing the pool loses the fewest
 validators without (those only it convicts, and the newcomer does not), and
 only when the newcomer adds more validators than that. That exchange counts
-only validators the head state can still slash: the gossip rules ask a
-slashing for one, so it may name any number already slashed, which would
-otherwise let it push out the only evidence against others. While there is
-room the head is not asked, since a slashing whose validators a head block
-slashed is wanted again if that block is reorged out. An attester slashing's validators are also reported to the
+only validators the head state can slash now (`is_slashable_validator`): the
+gossip rules ask a slashing for one, so it may name any number already
+slashed or never activated, which would otherwise let it push out the only
+evidence against others. A held slashing with no such validator left is
+spent; a head block that carried it may still be reorged out, so the eight
+spent most recently are kept whatever arrives
+(`PQ_ATTESTER_SLASHINGS_KEPT_SPENT`), and past eight a newcomer takes the
+place of the one spent longest. While there is room the head is not asked. An attester slashing's validators are also reported to the
 chain actor (`new_attester_slashing`), which marks them equivocating in fork
 choice, as `on_attester_slashing` does for one a block carries. That rule
 judges the slashing on the justified state where gossip judges it on the
