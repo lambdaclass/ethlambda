@@ -1,0 +1,1821 @@
+//! Reads of one state that `state_id` names, beyond the registry routes in
+//! [`super::states`]:
+//!
+//! | Route (under `/eth/v1/beacon/states/{state_id}`) | Answer |
+//! |---|---|
+//! | `GET /root` | the state's canonical root |
+//! | `GET /committees` | an epoch's beacon committees, by `epoch`, `index`, `slot` |
+//! | `GET /sync_committees` | the current or next sync committee, as indices |
+//! | `GET /randao` | an epoch's RANDAO mix |
+//! | `GET`, `POST /validator_balances` | balances, all or by id (JSON or SSZ) |
+//! | `POST /validator_identities` | index, pubkey and activation epoch (JSON or SSZ) |
+//! | `GET /pending_deposits` | the electra deposit queue (JSON or SSZ, versioned) |
+//! | `GET /pending_consolidations` | the electra consolidation queue (versioned) |
+//! | `GET /pending_partial_withdrawals` | the electra partial withdrawal queue (versioned) |
+//! | `GET /proposer_lookahead` | the fulu proposer lookahead (versioned) |
+//!
+//! Every state is resolved by [`crate::shared::state_id`], so a state root, a
+//! skipped slot and a checkpoint's epoch boundary all mean what they mean
+//! everywhere else, and the response flags are the resolver's. Anything that
+//! walks the registry or encodes a large list runs on the blocking pool under
+//! the API's job gate, and the bodies are typed: a whole-registry answer is
+//! encoded element by element, never built as a JSON value tree first.
+
+use std::collections::HashMap;
+
+use axum::{
+    Extension, Router,
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use ethlambda_state_transition::beacon::helpers::accessors::{
+    CommitteeCacheExt as _, PubkeyIndexCacheExt as _,
+};
+use ethlambda_storage::Store;
+use ethlambda_types::{
+    beacon::{
+        constants::SYNC_COMMITTEE_SUBNET_COUNT,
+        containers::BeaconState,
+        fork::ForkName,
+        preset,
+        primitives::{BlsPubkey, ValidatorIndex},
+        serde_helpers::{quoted_u64_seq, seq},
+        signing::{compute_epoch_at_slot, compute_start_slot_at_epoch},
+    },
+    primitives::H256,
+};
+use libssz::SszEncode as _;
+use serde::{Serialize, ser::Error as _};
+
+use crate::{
+    beacon::{
+        ApiError, Envelope, Flagged, accepted_encoding,
+        admission::RpcAdmission,
+        body_response, encoded_response, query_u64, query_values, require_json_content_type,
+        states::{MAX_GET_VALIDATOR_IDS, ValidatorId, selected_indices},
+        to_json_bytes,
+    },
+    shared::{
+        content::{Encoding, with_consensus_version},
+        state_id::{ResolvedState, resolve},
+    },
+};
+
+pub(crate) fn routes() -> Router<Store> {
+    // The routes answering JSON only refuse an `Accept` that refuses JSON.
+    let json_only = Router::new()
+        .route("/eth/v1/beacon/states/{state_id}/root", get(get_root))
+        .route(
+            "/eth/v1/beacon/states/{state_id}/committees",
+            get(get_committees),
+        )
+        .route(
+            "/eth/v1/beacon/states/{state_id}/sync_committees",
+            get(get_sync_committees),
+        )
+        .route("/eth/v1/beacon/states/{state_id}/randao", get(get_randao))
+        .route_layer(axum::middleware::from_fn(super::json_only));
+    Router::new()
+        .merge(json_only)
+        .route(
+            "/eth/v1/beacon/states/{state_id}/validator_balances",
+            get(get_balances).post(post_balances),
+        )
+        .route(
+            "/eth/v1/beacon/states/{state_id}/validator_identities",
+            post(post_identities),
+        )
+        .route(
+            "/eth/v1/beacon/states/{state_id}/pending_deposits",
+            get(get_pending_deposits),
+        )
+        .route(
+            "/eth/v1/beacon/states/{state_id}/pending_consolidations",
+            get(get_pending_consolidations),
+        )
+        .route(
+            "/eth/v1/beacon/states/{state_id}/pending_partial_withdrawals",
+            get(get_pending_partial_withdrawals),
+        )
+        .route(
+            "/eth/v1/beacon/states/{state_id}/proposer_lookahead",
+            get(get_proposer_lookahead),
+        )
+}
+
+fn respond(result: Result<Response, ApiError>) -> Response {
+    result.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// A JSON body for `value`, encoded on the blocking pool under the job gate,
+/// whose permit is released once the body is encoded.
+async fn json_job<T, F>(admission: &RpcAdmission, build: F) -> Result<Response, ApiError>
+where
+    F: FnOnce() -> Result<T, ApiError> + Send + 'static,
+    T: Serialize,
+{
+    let bytes = admission
+        .jobs
+        .run_blocking(move || to_json_bytes(&build()?))
+        .await??;
+    Ok(encoded_response(bytes, Encoding::Json))
+}
+
+// ---------------------------------------------------------------------------
+// Root
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct RootData {
+    root: H256,
+}
+
+/// `GET .../root`: the state's canonical root, which is the root the state
+/// merkleizes to once the root cached in its latest block header is cleared
+/// (`BeaconState::compute_state_root`), computed on the blocking pool when it
+/// is not already known (`ResolvedState::canonical_state_root`).
+async fn get_root(
+    Path(state_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+) -> Response {
+    let admission = RpcAdmission::of(admission);
+    let resolved = match resolve(&store, &admission, &state_id).await {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_response(),
+    };
+    match resolved.canonical_state_root(&admission).await {
+        Ok(root) => crate::json_response(Flagged {
+            execution_optimistic: resolved.execution_optimistic,
+            finalized: resolved.finalized,
+            data: RootData { root },
+        }),
+        Err(err) => err.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Committees
+// ---------------------------------------------------------------------------
+
+/// Validator indices, as the Beacon API quotes them.
+struct QuotedIndices<'a>(&'a [ValidatorIndex]);
+
+impl Serialize for QuotedIndices<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        quoted_u64_seq::serialize(self.0, serializer)
+    }
+}
+
+#[derive(Serialize)]
+struct CommitteeEntry<'a> {
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+    index: u64,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+    slot: u64,
+    validators: QuotedIndices<'a>,
+}
+
+/// `GET .../committees?epoch=&index=&slot=`.
+///
+/// The epoch defaults to the state's own, and must be the state's previous,
+/// current or next epoch: the epochs whose shuffling the state determines
+/// (a later epoch's seed is not in its RANDAO mixes yet, an earlier one's
+/// active set may have changed since). A `slot` outside that epoch, or an
+/// `index` at or past the epoch's committees per slot, is a `400`. The epoch's
+/// shuffling is computed once, through the shared committee cache, and every
+/// committee is a slice of it.
+async fn get_committees(
+    Path(state_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Response {
+    respond(committees(&store, admission, &state_id, &pairs).await)
+}
+
+async fn committees(
+    store: &Store,
+    admission: Option<Extension<RpcAdmission>>,
+    state_id: &str,
+    pairs: &[(String, String)],
+) -> Result<Response, ApiError> {
+    let epoch = query_u64(pairs, "epoch")?;
+    let index = query_u64(pairs, "index")?;
+    let slot = query_u64(pairs, "slot")?;
+    let admission = RpcAdmission::of(admission);
+    let resolved = resolve(store, &admission, state_id).await?;
+    let state_epoch = compute_epoch_at_slot(resolved.slot());
+    let epoch = epoch.unwrap_or(state_epoch);
+    if epoch < state_epoch.saturating_sub(1) || epoch > state_epoch.saturating_add(1) {
+        return Err(ApiError::BadRequest(
+            "epoch must be the state's previous, current or next epoch",
+        ));
+    }
+    if slot.is_some_and(|slot| compute_epoch_at_slot(slot) != epoch) {
+        return Err(ApiError::BadRequest("slot does not belong in epoch"));
+    }
+    let cache = store.committee_cache();
+    let bytes = admission
+        .jobs
+        .run_blocking(move || {
+            let committees = cache.committees(&resolved.state, epoch);
+            let per_slot = committees.committees_per_slot();
+            if index.is_some_and(|index| index >= per_slot) {
+                return Err(ApiError::BadRequest(
+                    "index is not below the epoch's committees per slot",
+                ));
+            }
+            let first = compute_start_slot_at_epoch(epoch);
+            let slots: Vec<u64> = match slot {
+                Some(slot) => vec![slot],
+                None => (first..first + preset::slots_per_epoch()).collect(),
+            };
+            let indices: Vec<u64> = match index {
+                Some(index) => vec![index],
+                None => (0..per_slot).collect(),
+            };
+            // Every committee is a slice of the one cached shuffling, borrowed
+            // rather than copied.
+            let mut data: Vec<CommitteeEntry<'_>> = Vec::with_capacity(slots.len() * indices.len());
+            for &slot in &slots {
+                for &index in &indices {
+                    let validators = committees
+                        .committee(slot, index)
+                        .map_err(|_| ApiError::Internal("a committee was out of range"))?;
+                    data.push(CommitteeEntry {
+                        index,
+                        slot,
+                        validators: QuotedIndices(validators),
+                    });
+                }
+            }
+            to_json_bytes(&Flagged {
+                execution_optimistic: resolved.execution_optimistic,
+                finalized: resolved.finalized,
+                data,
+            })
+        })
+        .await??;
+    Ok(encoded_response(bytes, Encoding::Json))
+}
+
+// ---------------------------------------------------------------------------
+// Sync committees
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct SyncCommitteeData<'a> {
+    validators: QuotedIndices<'a>,
+    validator_aggregates: Vec<QuotedIndices<'a>>,
+}
+
+/// `GET .../sync_committees?epoch=`: the state's current or next sync
+/// committee as validator indices, one per seat (a validator holding two
+/// seats is listed twice), and the same list split into the
+/// `SYNC_COMMITTEE_SUBNET_COUNT` subcommittees.
+///
+/// A state before altair has no sync committee, and an epoch outside the
+/// state's current and next sync committee periods is not one it holds: both
+/// are a `400`. The public keys are placed through the shared pubkey cache,
+/// verified against this state, and whatever it cannot place is found in one
+/// pass over the registry.
+async fn get_sync_committees(
+    Path(state_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Response {
+    respond(sync_committees(&store, admission, &state_id, &pairs).await)
+}
+
+async fn sync_committees(
+    store: &Store,
+    admission: Option<Extension<RpcAdmission>>,
+    state_id: &str,
+    pairs: &[(String, String)],
+) -> Result<Response, ApiError> {
+    let epoch = query_u64(pairs, "epoch")?;
+    let admission = RpcAdmission::of(admission);
+    let resolved = resolve(store, &admission, state_id).await?;
+    if resolved.state.fork_name() < ForkName::Altair {
+        return Err(ApiError::BadRequest(
+            "the requested state is prior to Altair",
+        ));
+    }
+    let state_epoch = compute_epoch_at_slot(resolved.slot());
+    let epoch = epoch.unwrap_or(state_epoch);
+    let period_length = preset::epochs_per_sync_committee_period();
+    let state_period = state_epoch / period_length;
+    let next = match epoch / period_length {
+        period if period == state_period => false,
+        period if period == state_period + 1 => true,
+        _ => {
+            return Err(ApiError::BadRequest(
+                "epoch is outside the sync committee periods the state holds",
+            ));
+        }
+    };
+    let store = store.clone();
+    json_job(&admission, move || {
+        let state = resolved.state.as_ref();
+        let (current, upcoming) = state
+            .sync_committees()
+            .map_err(|_| ApiError::BadRequest("the requested state is prior to Altair"))?;
+        let committee = if next { upcoming } else { current };
+        let validators = indices_of(&store, state, committee.pubkeys.iter())?;
+        let size = (validators.len() / SYNC_COMMITTEE_SUBNET_COUNT).max(1);
+        Ok(Flagged {
+            execution_optimistic: resolved.execution_optimistic,
+            finalized: resolved.finalized,
+            data: SyncCommitteeOwned { validators, size },
+        })
+    })
+    .await
+}
+
+/// [`SyncCommitteeData`] owning its indices, so it can leave the job.
+struct SyncCommitteeOwned {
+    validators: Vec<ValidatorIndex>,
+    size: usize,
+}
+
+impl Serialize for SyncCommitteeOwned {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SyncCommitteeData {
+            validators: QuotedIndices(&self.validators),
+            validator_aggregates: self
+                .validators
+                .chunks(self.size)
+                .map(QuotedIndices)
+                .collect(),
+        }
+        .serialize(serializer)
+    }
+}
+
+/// The registry index of every key in `pubkeys`, in order and repeats kept.
+/// The cache places what it can, verified against `state`; the rest are
+/// found together in one registry pass. A key the registry does not hold is
+/// a `500`: a sync committee is drawn from the registry.
+fn indices_of<'a>(
+    store: &Store,
+    state: &BeaconState,
+    pubkeys: impl Iterator<Item = &'a BlsPubkey>,
+) -> Result<Vec<ValidatorIndex>, ApiError> {
+    let cache = store.pubkey_index_cache();
+    let mut placed: Vec<Option<ValidatorIndex>> = Vec::new();
+    let mut unplaced: HashMap<BlsPubkey, Option<ValidatorIndex>> = HashMap::new();
+    let keys: Vec<&BlsPubkey> = pubkeys.collect();
+    for pubkey in &keys {
+        let index = cache.verified_index(state, pubkey);
+        if index.is_none() {
+            unplaced.insert(**pubkey, None);
+        }
+        placed.push(index);
+    }
+    if !unplaced.is_empty() {
+        let mut remaining = unplaced.len();
+        for (index, validator) in state.iter_validators().enumerate() {
+            if let Some(slot @ None) = unplaced.get_mut(&validator.pubkey) {
+                *slot = Some(index as ValidatorIndex);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    keys.iter()
+        .zip(placed)
+        .map(|(pubkey, index)| {
+            index
+                .or_else(|| unplaced.get(*pubkey).copied().flatten())
+                .ok_or(ApiError::Internal(
+                    "a sync committee member is not in the registry",
+                ))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// RANDAO
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct RandaoData {
+    randao: H256,
+}
+
+/// `GET .../randao?epoch=`: the mix the state holds for `epoch` (default:
+/// the state's own epoch).
+///
+/// The mixes are a ring of `EPOCHS_PER_HISTORICAL_VECTOR` entries, so both
+/// ends are checked before the ring is indexed: an epoch past the state's
+/// has no mix yet, and one a whole ring or more behind it has been
+/// overwritten. Either is a `400`, never another epoch's mix.
+async fn get_randao(
+    Path(state_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Response {
+    respond(randao(&store, admission, &state_id, &pairs).await)
+}
+
+async fn randao(
+    store: &Store,
+    admission: Option<Extension<RpcAdmission>>,
+    state_id: &str,
+    pairs: &[(String, String)],
+) -> Result<Response, ApiError> {
+    let epoch = query_u64(pairs, "epoch")?;
+    let resolved = resolve(store, &RpcAdmission::of(admission), state_id).await?;
+    let state_epoch = compute_epoch_at_slot(resolved.slot());
+    let epoch = epoch.unwrap_or(state_epoch);
+    if !randao_epoch_in_ring(epoch, state_epoch) {
+        return Err(ApiError::BadRequest(
+            "epoch is out of range for the state's randao_mixes",
+        ));
+    }
+    Ok(crate::json_response(Flagged {
+        execution_optimistic: resolved.execution_optimistic,
+        finalized: resolved.finalized,
+        data: RandaoData {
+            randao: resolved.state.randao_mix(epoch),
+        },
+    }))
+}
+
+/// Whether a state at `state_epoch` still holds `epoch`'s mix: not ahead of
+/// it, and less than a whole ring behind it.
+fn randao_epoch_in_ring(epoch: u64, state_epoch: u64) -> bool {
+    epoch <= state_epoch && state_epoch - epoch < preset::epochs_per_historical_vector() as u64
+}
+
+// ---------------------------------------------------------------------------
+// Balances and identities
+// ---------------------------------------------------------------------------
+
+/// The ids a `GET` query names (`?id=`, repeated or comma-separated), at most
+/// [`MAX_GET_VALIDATOR_IDS`] of them (`414` past that).
+fn get_ids(pairs: &[(String, String)]) -> Result<Vec<ValidatorId>, ApiError> {
+    let raw: Vec<&str> = query_values(pairs, "id").collect();
+    if raw.len() > MAX_GET_VALIDATOR_IDS {
+        return Err(ApiError::UriTooLong(
+            "at most 64 validator ids per GET; use POST for more",
+        ));
+    }
+    raw.into_iter().map(ValidatorId::parse).collect()
+}
+
+/// The ids a `POST` body names: a JSON array of ids. An absent or empty body,
+/// and `[]`, name none, which asks for every validator.
+fn post_ids(body: &[u8]) -> Result<Vec<ValidatorId>, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Vec::new());
+    }
+    let raw: Vec<String> = serde_json::from_slice(body)
+        .map_err(|_| ApiError::BadRequest("the body must be a JSON array of validator ids"))?;
+    raw.iter().map(|id| ValidatorId::parse(id)).collect()
+}
+
+/// Which registry entries a request covers: every one, or the ones its ids
+/// name, ascending.
+enum Selection {
+    All,
+    Some(Vec<ValidatorIndex>),
+}
+
+impl Selection {
+    fn of(store: &Store, state: &BeaconState, ids: &[ValidatorId]) -> Self {
+        if ids.is_empty() {
+            Self::All
+        } else {
+            Self::Some(selected_indices(store, state, ids).into_iter().collect())
+        }
+    }
+}
+
+/// The balances a selection covers, serialized as the API's
+/// `[{index, balance}]` without collecting them first.
+struct BalancesView<'a> {
+    state: &'a BeaconState,
+    selection: &'a Selection,
+}
+
+#[derive(Serialize)]
+struct BalanceEntry {
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+    index: u64,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+    balance: u64,
+}
+
+impl BalancesView<'_> {
+    fn entries(&self) -> Result<Vec<BalanceEntry>, ApiError> {
+        match self.selection {
+            Selection::All => Ok(self
+                .state
+                .iter_balances()
+                .enumerate()
+                .map(|(index, balance)| BalanceEntry {
+                    index: index as u64,
+                    balance,
+                })
+                .collect()),
+            Selection::Some(indices) => indices
+                .iter()
+                .map(|&index| {
+                    self.state
+                        .balance(index)
+                        .map(|balance| BalanceEntry { index, balance })
+                        .map_err(|_| ApiError::Internal("the registry and balances disagree"))
+                })
+                .collect(),
+        }
+    }
+
+    /// `List[Container{index: uint64, balance: uint64}, ...]`: fixed-size
+    /// elements, so the encoding is the elements' encodings in order.
+    fn ssz(&self) -> Result<Vec<u8>, ApiError> {
+        let mut bytes = Vec::new();
+        let mut push = |index: u64, balance: u64| {
+            bytes.extend_from_slice(&index.to_le_bytes());
+            bytes.extend_from_slice(&balance.to_le_bytes());
+        };
+        match self.selection {
+            Selection::All => {
+                for (index, balance) in self.state.iter_balances().enumerate() {
+                    push(index as u64, balance);
+                }
+            }
+            Selection::Some(indices) => {
+                for &index in indices {
+                    let balance = self
+                        .state
+                        .balance(index)
+                        .map_err(|_| ApiError::Internal("the registry and balances disagree"))?;
+                    push(index, balance);
+                }
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+impl Serialize for BalancesView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.selection {
+            Selection::All => seq::serialize(
+                self.state
+                    .iter_balances()
+                    .enumerate()
+                    .map(|(index, balance)| BalanceEntry {
+                        index: index as u64,
+                        balance,
+                    }),
+                serializer,
+            ),
+            Selection::Some(_) => {
+                let entries = self.entries().map_err(|_| {
+                    S::Error::custom("the registry and balances disagree in length")
+                })?;
+                seq::serialize(&entries, serializer)
+            }
+        }
+    }
+}
+
+/// `GET .../validator_balances?id=`.
+async fn get_balances(
+    Path(state_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Response {
+    let ids = match get_ids(&pairs) {
+        Ok(ids) => ids,
+        Err(err) => return err.into_response(),
+    };
+    respond(balances(&store, admission, &state_id, &headers, ids).await)
+}
+
+/// `POST .../validator_balances`, whose body is a JSON array of ids.
+async fn post_balances(
+    Path(state_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ids = match parse_post_ids(&admission, &headers, body).await {
+        Ok(ids) => ids,
+        Err(err) => return err.into_response(),
+    };
+    respond(balances(&store, admission, &state_id, &headers, ids).await)
+}
+
+/// A `POST` body's ids: `Content-Type` absent or JSON (a `415` otherwise),
+/// and the body, which can name every validator, parsed on the blocking pool
+/// under the job gate rather than on the runtime.
+async fn parse_post_ids(
+    admission: &Option<Extension<RpcAdmission>>,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<Vec<ValidatorId>, ApiError> {
+    require_json_content_type(headers)?;
+    RpcAdmission::of(admission.clone())
+        .jobs
+        .run_blocking(move || post_ids(&body))
+        .await?
+}
+
+/// The balances `ids` name (every one when empty), in index order, JSON or
+/// SSZ. An id naming no validator is left out, as the Beacon API specifies.
+async fn balances(
+    store: &Store,
+    admission: Option<Extension<RpcAdmission>>,
+    state_id: &str,
+    headers: &HeaderMap,
+    ids: Vec<ValidatorId>,
+) -> Result<Response, ApiError> {
+    let encoding = accepted_encoding(headers)?;
+    let admission = RpcAdmission::of(admission);
+    let resolved = resolve(store, &admission, state_id).await?;
+    let store = store.clone();
+    let whole_registry = crate::beacon::admission::may_cover_registry(ids.len());
+    let encode = move || {
+        let state = resolved.state.as_ref();
+        let selection = Selection::of(&store, state, &ids);
+        let view = BalancesView {
+            state,
+            selection: &selection,
+        };
+        match encoding {
+            Encoding::Ssz => view.ssz(),
+            Encoding::Json => to_json_bytes(&Flagged {
+                execution_optimistic: resolved.execution_optimistic,
+                finalized: resolved.finalized,
+                data: view,
+            }),
+        }
+    };
+    registry_response(&admission, whole_registry, encoding, encode).await
+}
+
+/// A response whose body `encode` builds on the blocking pool under the job
+/// gate. With `whole_registry` (no ids, or more than
+/// `MAX_IDS_WITHOUT_MEMORY_GATE`) the body can cover every validator, so it is
+/// also held under the large-response gate until it has been sent
+/// (`RpcAdmission::run_large_body`); either way the job permit is released
+/// once the bytes exist.
+async fn registry_response<F>(
+    admission: &RpcAdmission,
+    whole_registry: bool,
+    encoding: Encoding,
+    encode: F,
+) -> Result<Response, ApiError>
+where
+    F: FnOnce() -> Result<Vec<u8>, ApiError> + Send + 'static,
+{
+    if !whole_registry {
+        let bytes = admission.jobs.run_blocking(encode).await??;
+        return Ok(encoded_response(bytes, encoding));
+    }
+    let body = admission.run_large_body(encode).await?;
+    let content_type = match encoding {
+        Encoding::Json => crate::JSON_CONTENT_TYPE,
+        Encoding::Ssz => crate::SSZ_CONTENT_TYPE,
+    };
+    Ok(body_response(body, content_type))
+}
+
+#[derive(Serialize)]
+struct IdentityEntry<'a> {
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+    index: u64,
+    pubkey: &'a BlsPubkey,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+    activation_epoch: u64,
+}
+
+/// The identities a selection covers, serialized as `[{index, pubkey,
+/// activation_epoch}]` without collecting them first.
+struct IdentitiesView<'a> {
+    state: &'a BeaconState,
+    selection: &'a Selection,
+}
+
+impl IdentitiesView<'_> {
+    fn entries(&self) -> impl Iterator<Item = Result<IdentityEntry<'_>, ApiError>> + '_ {
+        let all = matches!(self.selection, Selection::All);
+        let selected: &[ValidatorIndex] = match self.selection {
+            Selection::All => &[],
+            Selection::Some(indices) => indices,
+        };
+        let everyone = all
+            .then(|| self.state.iter_validators().enumerate())
+            .into_iter()
+            .flatten()
+            .map(|(index, validator)| {
+                Ok(IdentityEntry {
+                    index: index as u64,
+                    pubkey: &validator.pubkey,
+                    activation_epoch: validator.activation_epoch,
+                })
+            });
+        let some = selected.iter().map(|&index| {
+            self.state
+                .validator(index)
+                .map(|validator| IdentityEntry {
+                    index,
+                    pubkey: &validator.pubkey,
+                    activation_epoch: validator.activation_epoch,
+                })
+                .map_err(|_| ApiError::Internal("a selected index is past the registry"))
+        });
+        everyone.chain(some)
+    }
+
+    /// `List[Container{index: uint64, pubkey: BLSPubkey, activation_epoch:
+    /// uint64}, ...]`: fixed-size elements, encoded in order.
+    fn ssz(&self) -> Result<Vec<u8>, ApiError> {
+        let mut bytes = Vec::new();
+        for entry in self.entries() {
+            let entry = entry?;
+            bytes.extend_from_slice(&entry.index.to_le_bytes());
+            bytes.extend_from_slice(&entry.pubkey.0);
+            bytes.extend_from_slice(&entry.activation_epoch.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+}
+
+impl Serialize for IdentitiesView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut sequence = serializer.serialize_seq(None)?;
+        for entry in self.entries() {
+            let entry =
+                entry.map_err(|_| S::Error::custom("a selected index is past the registry"))?;
+            sequence.serialize_element(&entry)?;
+        }
+        sequence.end()
+    }
+}
+
+/// `POST .../validator_identities`, whose body is a JSON array of ids (none:
+/// every validator), JSON or SSZ, in index order.
+async fn post_identities(
+    Path(state_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ids = match parse_post_ids(&admission, &headers, body).await {
+        Ok(ids) => ids,
+        Err(err) => return err.into_response(),
+    };
+    respond(identities(&store, admission, &state_id, &headers, ids).await)
+}
+
+async fn identities(
+    store: &Store,
+    admission: Option<Extension<RpcAdmission>>,
+    state_id: &str,
+    headers: &HeaderMap,
+    ids: Vec<ValidatorId>,
+) -> Result<Response, ApiError> {
+    let encoding = accepted_encoding(headers)?;
+    let admission = RpcAdmission::of(admission);
+    let resolved = resolve(store, &admission, state_id).await?;
+    let store = store.clone();
+    let whole_registry = crate::beacon::admission::may_cover_registry(ids.len());
+    let encode = move || {
+        let state = resolved.state.as_ref();
+        let selection = Selection::of(&store, state, &ids);
+        let view = IdentitiesView {
+            state,
+            selection: &selection,
+        };
+        match encoding {
+            Encoding::Ssz => view.ssz(),
+            Encoding::Json => to_json_bytes(&Flagged {
+                execution_optimistic: resolved.execution_optimistic,
+                finalized: resolved.finalized,
+                data: view,
+            }),
+        }
+    };
+    registry_response(&admission, whole_registry, encoding, encode).await
+}
+
+// ---------------------------------------------------------------------------
+// Electra queues and the fulu proposer lookahead
+// ---------------------------------------------------------------------------
+
+/// A list field of the state, served whole as the Beacon API versions it.
+#[derive(Debug, Clone, Copy)]
+enum QueueField {
+    PendingDeposits,
+    PendingConsolidations,
+    PendingPartialWithdrawals,
+    ProposerLookahead,
+}
+
+impl QueueField {
+    /// The first fork whose state has the field.
+    fn since(self) -> ForkName {
+        match self {
+            Self::ProposerLookahead => ForkName::Fulu,
+            Self::PendingDeposits
+            | Self::PendingConsolidations
+            | Self::PendingPartialWithdrawals => ForkName::Electra,
+        }
+    }
+
+    fn too_early(self) -> ApiError {
+        match self.since() {
+            ForkName::Fulu => ApiError::BadRequest("the requested state is prior to Fulu"),
+            _ => ApiError::BadRequest("the requested state is prior to Electra"),
+        }
+    }
+
+    /// The field's SSZ encoding in `state`'s fork (a progressive list from
+    /// gloas for the three queues), `None` when the fork lacks it.
+    fn ssz(self, state: &BeaconState) -> Option<Vec<u8>> {
+        Some(match (self, state) {
+            (Self::PendingDeposits, BeaconState::Electra(s)) => s.pending_deposits.to_ssz(),
+            (Self::PendingDeposits, BeaconState::Fulu(s)) => s.pending_deposits.to_ssz(),
+            (Self::PendingDeposits, BeaconState::Gloas(s)) => s.pending_deposits.to_ssz(),
+            (Self::PendingConsolidations, BeaconState::Electra(s)) => {
+                s.pending_consolidations.to_ssz()
+            }
+            (Self::PendingConsolidations, BeaconState::Fulu(s)) => {
+                s.pending_consolidations.to_ssz()
+            }
+            (Self::PendingConsolidations, BeaconState::Gloas(s)) => {
+                s.pending_consolidations.to_ssz()
+            }
+            (Self::PendingPartialWithdrawals, BeaconState::Electra(s)) => {
+                s.pending_partial_withdrawals.to_ssz()
+            }
+            (Self::PendingPartialWithdrawals, BeaconState::Fulu(s)) => {
+                s.pending_partial_withdrawals.to_ssz()
+            }
+            (Self::PendingPartialWithdrawals, BeaconState::Gloas(s)) => {
+                s.pending_partial_withdrawals.to_ssz()
+            }
+            (Self::ProposerLookahead, BeaconState::Fulu(s)) => s.proposer_lookahead.to_ssz(),
+            (Self::ProposerLookahead, BeaconState::Gloas(s)) => s.proposer_lookahead.to_ssz(),
+            _ => return None,
+        })
+    }
+}
+
+/// One queue field of one state, serialized in queue order without a copy.
+struct QueueView<'a> {
+    field: QueueField,
+    state: &'a BeaconState,
+}
+
+impl Serialize for QueueView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match (self.field, self.state) {
+            (QueueField::PendingDeposits, BeaconState::Electra(s)) => {
+                seq::serialize(&s.pending_deposits, serializer)
+            }
+            (QueueField::PendingDeposits, BeaconState::Fulu(s)) => {
+                seq::serialize(&s.pending_deposits, serializer)
+            }
+            (QueueField::PendingDeposits, BeaconState::Gloas(s)) => {
+                seq::serialize(&s.pending_deposits, serializer)
+            }
+            (QueueField::PendingConsolidations, BeaconState::Electra(s)) => {
+                seq::serialize(&s.pending_consolidations, serializer)
+            }
+            (QueueField::PendingConsolidations, BeaconState::Fulu(s)) => {
+                seq::serialize(&s.pending_consolidations, serializer)
+            }
+            (QueueField::PendingConsolidations, BeaconState::Gloas(s)) => {
+                seq::serialize(&s.pending_consolidations, serializer)
+            }
+            (QueueField::PendingPartialWithdrawals, BeaconState::Electra(s)) => {
+                seq::serialize(&s.pending_partial_withdrawals, serializer)
+            }
+            (QueueField::PendingPartialWithdrawals, BeaconState::Fulu(s)) => {
+                seq::serialize(&s.pending_partial_withdrawals, serializer)
+            }
+            (QueueField::PendingPartialWithdrawals, BeaconState::Gloas(s)) => {
+                seq::serialize(&s.pending_partial_withdrawals, serializer)
+            }
+            (QueueField::ProposerLookahead, BeaconState::Fulu(s)) => {
+                quoted_u64_seq::serialize(&s.proposer_lookahead, serializer)
+            }
+            (QueueField::ProposerLookahead, BeaconState::Gloas(s)) => {
+                quoted_u64_seq::serialize(&s.proposer_lookahead, serializer)
+            }
+            _ => Err(S::Error::custom("the state's fork has no such field")),
+        }
+    }
+}
+
+/// `field` of the state `state_id` names, JSON (versioned) or SSZ, tagged
+/// with the state's fork in both. A state from before the field's fork is a
+/// `400`, as the Beacon API requires. Encoded on the blocking pool: the
+/// deposit queue can hold hundreds of thousands of entries.
+async fn queue(
+    store: &Store,
+    admission: Option<Extension<RpcAdmission>>,
+    state_id: &str,
+    headers: &HeaderMap,
+    field: QueueField,
+) -> Result<Response, ApiError> {
+    let encoding = accepted_encoding(headers)?;
+    let admission = RpcAdmission::of(admission);
+    let resolved: ResolvedState = resolve(store, &admission, state_id).await?;
+    let fork = resolved.state.fork_name();
+    if fork < field.since() || fork == ForkName::Lean {
+        return Err(field.too_early());
+    }
+    let bytes = admission
+        .jobs
+        .run_blocking(move || {
+            let state = resolved.state.as_ref();
+            match encoding {
+                Encoding::Ssz => field.ssz(state).ok_or(field.too_early()),
+                Encoding::Json => to_json_bytes(&Envelope {
+                    version: fork.as_str(),
+                    execution_optimistic: resolved.execution_optimistic,
+                    finalized: resolved.finalized,
+                    data: QueueView { field, state },
+                }),
+            }
+        })
+        .await??;
+    Ok(with_consensus_version(
+        encoded_response(bytes, encoding),
+        fork,
+    ))
+}
+
+async fn get_pending_deposits(
+    Path(state_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
+) -> Response {
+    respond(
+        queue(
+            &store,
+            admission,
+            &state_id,
+            &headers,
+            QueueField::PendingDeposits,
+        )
+        .await,
+    )
+}
+
+async fn get_pending_consolidations(
+    Path(state_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
+) -> Response {
+    respond(
+        queue(
+            &store,
+            admission,
+            &state_id,
+            &headers,
+            QueueField::PendingConsolidations,
+        )
+        .await,
+    )
+}
+
+async fn get_pending_partial_withdrawals(
+    Path(state_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
+) -> Response {
+    respond(
+        queue(
+            &store,
+            admission,
+            &state_id,
+            &headers,
+            QueueField::PendingPartialWithdrawals,
+        )
+        .await,
+    )
+}
+
+/// `GET .../proposer_lookahead`: `(MIN_SEED_LOOKAHEAD + 1) * SLOTS_PER_EPOCH`
+/// proposer indices, as many as the active preset's vector holds.
+async fn get_proposer_lookahead(
+    Path(state_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
+) -> Response {
+    respond(
+        queue(
+            &store,
+            admission,
+            &state_id,
+            &headers,
+            QueueField::ProposerLookahead,
+        )
+        .await,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::test_utils::{beacon_fixture, beacon_store_at, beacon_store_with_config};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use ethlambda_state_transition::beacon::helpers::{
+        accessors::get_beacon_committee, test_state::with_signing_validators_at,
+    };
+    use ethlambda_types::beacon::{
+        config::Config,
+        containers::electra::{PendingConsolidation, PendingDeposit, PendingPartialWithdrawal},
+        primitives::BlsSignature,
+    };
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    const COUNT: usize = 64;
+
+    /// A whole-registry body goes through the large-response gate whether
+    /// the request names no ids or more than `MAX_IDS_WITHOUT_MEMORY_GATE`,
+    /// so a long id list cannot route a registry-sized body around it; a
+    /// short list does not need the gate.
+    #[tokio::test]
+    async fn every_registry_sized_request_needs_memory_admission() {
+        use crate::beacon::admission::{
+            AdmissionLimits, MAX_IDS_WITHOUT_MEMORY_GATE, RpcAdmission,
+        };
+        let fixture = beacon_fixture(64);
+        let admission = RpcAdmission::new(AdmissionLimits {
+            large_responses: 1,
+            ..AdmissionLimits::default()
+        });
+        // The gate is full, and its queue waits out at once in this test.
+        let saturated = RpcAdmission {
+            large_responses: crate::beacon::admission::Gate::new(
+                "test",
+                1,
+                0,
+                std::time::Duration::ZERO,
+            ),
+            ..admission
+        };
+        let _held = saturated.large_responses.try_enter().unwrap();
+        let post = |ids: String| {
+            let app = routes()
+                .with_state(fixture.store.clone())
+                .layer(axum::Extension(saturated.clone()));
+            async move {
+                app.oneshot(
+                    Request::post("/eth/v1/beacon/states/head/validator_balances")
+                        .header("content-type", "application/json")
+                        .body(Body::from(ids))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        let ids = |count: usize| {
+            serde_json::to_string(&(0..count).map(|id| id.to_string()).collect::<Vec<_>>()).unwrap()
+        };
+        assert_eq!(post(ids(0)).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            post(ids(MAX_IDS_WITHOUT_MEMORY_GATE + 1)).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a long id list is gated like no ids"
+        );
+        assert_eq!(post(ids(MAX_IDS_WITHOUT_MEMORY_GATE)).await, StatusCode::OK);
+        assert_eq!(post(ids(3)).await, StatusCode::OK);
+    }
+
+    struct Reply {
+        status: StatusCode,
+        headers: axum::http::HeaderMap,
+        body: Bytes,
+    }
+
+    impl Reply {
+        fn json(&self) -> serde_json::Value {
+            serde_json::from_slice(&self.body)
+                .unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&self.body)))
+        }
+
+        fn version(&self) -> &str {
+            self.headers
+                .get("eth-consensus-version")
+                .map(|value| value.to_str().unwrap())
+                .unwrap_or("")
+        }
+    }
+
+    async fn send(
+        store: &Store,
+        method: &str,
+        uri: &str,
+        accept: Option<&str>,
+        body: &str,
+    ) -> Reply {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(accept) = accept {
+            request = request.header("accept", accept);
+        }
+        let response = routes()
+            .with_state(store.clone())
+            .oneshot(request.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        Reply {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    async fn get(store: &Store, uri: &str) -> Reply {
+        send(store, "GET", uri, None, "").await
+    }
+
+    fn fulu_store() -> Store {
+        beacon_store_at(with_signing_validators_at(ForkName::Fulu, COUNT)).0
+    }
+
+    /// `/root` after a real block import is the root the block declares for
+    /// its post-state, the root the exported state merkleizes to, not the
+    /// stored state's (which caches that root in its latest header).
+    #[tokio::test]
+    async fn the_root_after_a_real_import_is_the_blocks_declared_state_root() {
+        use ethlambda_state_transition::beacon::fork_choice::{
+            DataAvailability, PayloadValidity, get_forkchoice_store, get_head, on_block,
+        };
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let (anchor_state, anchor_block) = crate::test_utils::fulu_anchor();
+        let anchor_root = anchor_block.message_hash_tree_root();
+        let mut store = get_forkchoice_store(
+            Arc::new(ethlambda_storage::backend::InMemoryBackend::new()),
+            anchor_state.clone(),
+            anchor_block,
+            &config,
+        )
+        .unwrap();
+        let slot = anchor_state.slot() + 1;
+        let block = crate::test_utils::fulu_signed_block_on(&anchor_state, slot, &config);
+        let declared = block.state_root();
+        let root = block.message_hash_tree_root();
+        // The import's clock must have reached the block's slot.
+        let slot_ms = config.slot_duration_ms;
+        let genesis_ms = anchor_state.genesis_time() * 1000;
+        store.set_time_ms(genesis_ms + slot * slot_ms).unwrap();
+        let committees = store.committee_cache();
+        on_block(
+            &mut store,
+            block,
+            &config,
+            &DataAvailability::NotRequired,
+            &PayloadValidity::NotRequired,
+            &committees,
+        )
+        .unwrap();
+        assert_eq!(get_head(&mut store, &config).unwrap(), root);
+        let stored = store.get_state(&root).unwrap().unwrap();
+        assert_ne!(
+            stored.hash_tree_root(),
+            declared,
+            "the stored state caches its own root in its header"
+        );
+
+        for id in ["head".to_owned(), slot.to_string()] {
+            let reply = get(&store, &format!("/eth/v1/beacon/states/{id}/root")).await;
+            assert_eq!(reply.status, StatusCode::OK, "{id}");
+            assert_eq!(
+                reply.json()["data"]["root"],
+                format!("0x{declared:x}"),
+                "{id}"
+            );
+        }
+        // A block root names no state.
+        let by_block_root = get(&store, &format!("/eth/v1/beacon/states/0x{root:x}/root")).await;
+        assert_eq!(by_block_root.status, StatusCode::NOT_FOUND);
+        let by_state_root = get(
+            &store,
+            &format!("/eth/v1/beacon/states/0x{declared:x}/root"),
+        )
+        .await;
+        assert_eq!(by_state_root.status, StatusCode::OK);
+        assert_eq!(
+            by_state_root.json()["data"]["root"],
+            format!("0x{declared:x}")
+        );
+
+        // The same import feeds the fork-choice debug routes end to end: the
+        // anchor and the block are recorded with their checkpoints, and the
+        // snapshot the chain actor would publish serves both.
+        for recorded in [anchor_root, root] {
+            let record = store
+                .fork_choice_record(&recorded)
+                .expect("recorded at import");
+            assert!(record.checkpoints.is_some());
+            assert_eq!(record.hashes.bid_parent, None);
+        }
+        assert!(store.publish_fork_choice_snapshot(&store.block_index()));
+        let response = crate::beacon::debug::routes()
+            .with_state(store.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/eth/v2/debug/fork_choice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let nodes = json["data"]["fork_choice_nodes"].as_array().unwrap();
+        let roots: Vec<&str> = nodes
+            .iter()
+            .map(|node| node["block_root"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roots,
+            [format!("0x{anchor_root:x}"), format!("0x{root:x}")],
+            "parents first"
+        );
+        assert_eq!(nodes[1]["parent_payload_status"], "full");
+        assert_eq!(nodes[1]["validity"], "valid");
+    }
+
+    #[tokio::test]
+    async fn committees_are_the_epochs_shuffling_sliced_and_filtered() {
+        let state = with_signing_validators_at(ForkName::Fulu, COUNT);
+        let (store, _) = beacon_store_at(state.clone());
+        let epoch = compute_epoch_at_slot(state.slot());
+        let reply = get(&store, "/eth/v1/beacon/states/head/committees").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        let json = reply.json();
+        let committees = json["data"].as_array().unwrap();
+        // 64 validators: one committee per slot.
+        assert_eq!(committees.len() as u64, preset::slots_per_epoch());
+        let first_slot = compute_start_slot_at_epoch(epoch);
+        for (offset, committee) in committees.iter().enumerate() {
+            let slot = first_slot + offset as u64;
+            assert_eq!(committee["slot"], slot.to_string(), "integers are quoted");
+            assert_eq!(committee["index"], "0");
+            let expected: Vec<String> = get_beacon_committee(&state, slot, 0)
+                .unwrap()
+                .iter()
+                .map(u64::to_string)
+                .collect();
+            assert_eq!(committee["validators"], serde_json::json!(expected));
+        }
+
+        // A slot and an index narrow it to one committee.
+        let slot = first_slot + 3;
+        let one = get(
+            &store,
+            &format!("/eth/v1/beacon/states/head/committees?slot={slot}&index=0"),
+        )
+        .await
+        .json();
+        assert_eq!(one["data"].as_array().unwrap().len(), 1);
+        assert_eq!(one["data"][0]["slot"], slot.to_string());
+
+        // The next epoch is the state's to name; two ahead is not.
+        let next = get(
+            &store,
+            &format!("/eth/v1/beacon/states/head/committees?epoch={}", epoch + 1),
+        )
+        .await;
+        assert_eq!(next.status, StatusCode::OK);
+        for uri in [
+            format!("/eth/v1/beacon/states/head/committees?epoch={}", epoch + 2),
+            format!(
+                "/eth/v1/beacon/states/head/committees?slot={}",
+                first_slot + 64
+            ),
+            "/eth/v1/beacon/states/head/committees?index=1".to_owned(),
+            "/eth/v1/beacon/states/head/committees?epoch=x".to_owned(),
+            "/eth/v1/beacon/states/head/committees?slot=-1".to_owned(),
+        ] {
+            assert_eq!(
+                get(&store, &uri).await.status,
+                StatusCode::BAD_REQUEST,
+                "{uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_epoch_before_the_previous_one_is_refused() {
+        let mut state = with_signing_validators_at(ForkName::Fulu, COUNT);
+        let slot = 5 * preset::slots_per_epoch();
+        *state.slot_mut() = slot;
+        state.latest_block_header_mut().slot = slot;
+        state.apply_pending_mutations();
+        let (store, _) = beacon_store_at(state);
+        assert_eq!(
+            get(&store, "/eth/v1/beacon/states/head/committees?epoch=3")
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get(&store, "/eth/v1/beacon/states/head/committees?epoch=4")
+                .await
+                .status,
+            StatusCode::OK
+        );
+    }
+
+    /// 512 seats from 64 validators: every seat is listed, repeats included,
+    /// and the four subcommittees are the list cut in order.
+    #[tokio::test]
+    async fn a_sync_committee_keeps_every_seat_and_splits_into_subcommittees() {
+        let (state, _block) = crate::test_utils::fulu_anchor();
+        let (current, _) = state.sync_committees().unwrap();
+        let expected: Vec<String> = current
+            .pubkeys
+            .iter()
+            .map(|pubkey| {
+                state
+                    .iter_validators()
+                    .position(|validator| validator.pubkey == *pubkey)
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        let (store, _) = beacon_store_at(state);
+        let reply = get(&store, "/eth/v1/beacon/states/head/sync_committees").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        let json = reply.json();
+        let validators = json["data"]["validators"].as_array().unwrap();
+        assert_eq!(validators.len(), preset::sync_committee_size());
+        assert_eq!(json["data"]["validators"], serde_json::json!(expected));
+        let distinct: std::collections::HashSet<_> = validators.iter().collect();
+        assert!(distinct.len() < validators.len(), "seats repeat");
+        let aggregates = json["data"]["validator_aggregates"].as_array().unwrap();
+        assert_eq!(aggregates.len(), SYNC_COMMITTEE_SUBNET_COUNT);
+        let size = preset::sync_committee_size() / SYNC_COMMITTEE_SUBNET_COUNT;
+        for (subnet, aggregate) in aggregates.iter().enumerate() {
+            assert_eq!(
+                aggregate.as_array().unwrap(),
+                &validators[subnet * size..(subnet + 1) * size]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_committees_refuse_phase0_and_a_period_the_state_does_not_hold() {
+        let fixture = beacon_fixture(64);
+        assert_eq!(
+            get(&fixture.store, "/eth/v1/beacon/states/head/sync_committees")
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        let (state, _block) = crate::test_utils::fulu_anchor();
+        let (store, _) = beacon_store_at(state);
+        let period = preset::epochs_per_sync_committee_period();
+        let next = get(
+            &store,
+            &format!("/eth/v1/beacon/states/head/sync_committees?epoch={period}"),
+        )
+        .await;
+        assert_eq!(next.status, StatusCode::OK, "the next period is held");
+        let beyond = get(
+            &store,
+            &format!(
+                "/eth/v1/beacon/states/head/sync_committees?epoch={}",
+                2 * period
+            ),
+        )
+        .await;
+        assert_eq!(beyond.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn randao_reads_the_ring_only_inside_both_of_its_bounds() {
+        let mut state = with_signing_validators_at(ForkName::Fulu, COUNT);
+        let epoch = compute_epoch_at_slot(state.slot());
+        let mix = H256::repeat_byte(0x5a);
+        state.randao_mixes_mut()[epoch as usize % preset::epochs_per_historical_vector()] = mix;
+        state.apply_pending_mutations();
+        let (store, _) = beacon_store_at(state);
+        let reply = get(&store, "/eth/v1/beacon/states/head/randao").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.json()["data"]["randao"], format!("0x{mix:x}"));
+        let explicit = get(
+            &store,
+            &format!("/eth/v1/beacon/states/head/randao?epoch={epoch}"),
+        )
+        .await;
+        assert_eq!(explicit.json()["data"]["randao"], format!("0x{mix:x}"));
+        // An epoch the state has not reached aliases a ring slot it does not
+        // hold yet.
+        let ahead = get(
+            &store,
+            &format!("/eth/v1/beacon/states/head/randao?epoch={}", epoch + 1),
+        )
+        .await;
+        assert_eq!(ahead.status, StatusCode::BAD_REQUEST);
+        let ring = preset::epochs_per_historical_vector() as u64;
+        // Wrapping around to the same slot from either side is refused too.
+        let wrapped = get(
+            &store,
+            &format!("/eth/v1/beacon/states/head/randao?epoch={}", epoch + ring),
+        )
+        .await;
+        assert_eq!(wrapped.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn the_randao_ring_bounds_hold_at_both_ends() {
+        let ring = preset::epochs_per_historical_vector() as u64;
+        let state_epoch = ring + 10;
+        assert!(randao_epoch_in_ring(state_epoch, state_epoch));
+        assert!(randao_epoch_in_ring(state_epoch - ring + 1, state_epoch));
+        assert!(!randao_epoch_in_ring(state_epoch - ring, state_epoch));
+        assert!(!randao_epoch_in_ring(state_epoch + 1, state_epoch));
+        assert!(randao_epoch_in_ring(0, 0));
+    }
+
+    #[tokio::test]
+    async fn balances_answer_get_and_post_in_json_and_ssz() {
+        let store = fulu_store();
+        let state = store.get_state(&store.head().unwrap()).unwrap().unwrap();
+        let pubkey = state.validator(3).unwrap().pubkey;
+
+        let all = get(&store, "/eth/v1/beacon/states/head/validator_balances").await;
+        assert_eq!(all.status, StatusCode::OK);
+        let json = all.json();
+        assert_eq!(json["data"].as_array().unwrap().len(), COUNT);
+        assert_eq!(json["data"][0]["index"], "0");
+        assert_eq!(
+            json["data"][0]["balance"],
+            state.balance(0).unwrap().to_string()
+        );
+        assert_eq!(json["execution_optimistic"], false);
+
+        let some = get(
+            &store,
+            &format!(
+                "/eth/v1/beacon/states/head/validator_balances?id=5&id=0x{},1,999",
+                hex::encode(pubkey.0)
+            ),
+        )
+        .await
+        .json();
+        let indices: Vec<&str> = some["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["index"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            indices,
+            ["1", "3", "5"],
+            "ascending, the unknown id left out"
+        );
+
+        let too_many: Vec<String> = (0..65).map(|index| index.to_string()).collect();
+        let reply = get(
+            &store,
+            &format!(
+                "/eth/v1/beacon/states/head/validator_balances?id={}",
+                too_many.join(",")
+            ),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::URI_TOO_LONG);
+        assert_eq!(
+            get(
+                &store,
+                "/eth/v1/beacon/states/head/validator_balances?id=0xzz"
+            )
+            .await
+            .status,
+            StatusCode::BAD_REQUEST
+        );
+
+        let posted = send(
+            &store,
+            "POST",
+            "/eth/v1/beacon/states/head/validator_balances",
+            None,
+            r#"["2", "7"]"#,
+        )
+        .await;
+        assert_eq!(posted.status, StatusCode::OK);
+        assert_eq!(posted.json()["data"].as_array().unwrap().len(), 2);
+        for body in ["", "[]"] {
+            let everyone = send(
+                &store,
+                "POST",
+                "/eth/v1/beacon/states/head/validator_balances",
+                None,
+                body,
+            )
+            .await;
+            assert_eq!(
+                everyone.json()["data"].as_array().unwrap().len(),
+                COUNT,
+                "{body:?}"
+            );
+        }
+        let object = send(
+            &store,
+            "POST",
+            "/eth/v1/beacon/states/head/validator_balances",
+            None,
+            r#"{"ids": ["1"]}"#,
+        )
+        .await;
+        assert_eq!(
+            object.status,
+            StatusCode::BAD_REQUEST,
+            "the body is an array"
+        );
+
+        let ssz = send(
+            &store,
+            "POST",
+            "/eth/v1/beacon/states/head/validator_balances",
+            Some("application/octet-stream"),
+            r#"["4","2"]"#,
+        )
+        .await;
+        assert_eq!(ssz.status, StatusCode::OK);
+        let mut expected = Vec::new();
+        for index in [2u64, 4] {
+            expected.extend_from_slice(&index.to_le_bytes());
+            expected.extend_from_slice(&state.balance(index).unwrap().to_le_bytes());
+        }
+        assert_eq!(ssz.body.as_ref(), expected.as_slice());
+
+        let refused = send(
+            &store,
+            "GET",
+            "/eth/v1/beacon/states/head/validator_balances",
+            Some("text/html"),
+            "",
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::NOT_ACCEPTABLE);
+    }
+
+    #[tokio::test]
+    async fn identities_answer_a_posted_array_in_json_and_ssz() {
+        let store = fulu_store();
+        let state = store.get_state(&store.head().unwrap()).unwrap().unwrap();
+        let validator = state.validator(6).unwrap().clone();
+        let pubkey = format!("0x{}", hex::encode(validator.pubkey.0));
+
+        let reply = send(
+            &store,
+            "POST",
+            "/eth/v1/beacon/states/head/validator_identities",
+            None,
+            &format!(r#"["{pubkey}"]"#),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        let json = reply.json();
+        assert_eq!(json["data"].as_array().unwrap().len(), 1);
+        assert_eq!(json["data"][0]["index"], "6");
+        assert_eq!(json["data"][0]["pubkey"], pubkey);
+        assert_eq!(
+            json["data"][0]["activation_epoch"],
+            validator.activation_epoch.to_string()
+        );
+
+        for body in ["", "[]"] {
+            let everyone = send(
+                &store,
+                "POST",
+                "/eth/v1/beacon/states/head/validator_identities",
+                None,
+                body,
+            )
+            .await;
+            assert_eq!(everyone.json()["data"].as_array().unwrap().len(), COUNT);
+        }
+
+        let ssz = send(
+            &store,
+            "POST",
+            "/eth/v1/beacon/states/head/validator_identities",
+            Some("application/octet-stream"),
+            r#"["6"]"#,
+        )
+        .await;
+        let mut expected = 6u64.to_le_bytes().to_vec();
+        expected.extend_from_slice(&validator.pubkey.0);
+        expected.extend_from_slice(&validator.activation_epoch.to_le_bytes());
+        assert_eq!(ssz.body.as_ref(), expected.as_slice());
+
+        let refused = send(
+            &store,
+            "POST",
+            "/eth/v1/beacon/states/head/validator_identities",
+            Some("application/json;q=0"),
+            "[]",
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::NOT_ACCEPTABLE);
+        let malformed = send(
+            &store,
+            "POST",
+            "/eth/v1/beacon/states/head/validator_identities",
+            None,
+            r#"["nope"]"#,
+        )
+        .await;
+        assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
+    }
+
+    fn deposit(amount: u64) -> PendingDeposit {
+        PendingDeposit {
+            pubkey: BlsPubkey([amount as u8; 48]),
+            withdrawal_credentials: H256::repeat_byte(1),
+            amount,
+            signature: BlsSignature::default(),
+            slot: amount,
+        }
+    }
+
+    /// An electra and a gloas state with the three queues filled, in a known
+    /// order.
+    fn with_queues(fork: ForkName) -> BeaconState {
+        let mut state = with_signing_validators_at(fork, COUNT);
+        let consolidation = PendingConsolidation {
+            source_index: 1,
+            target_index: 2,
+        };
+        let withdrawals = [
+            PendingPartialWithdrawal {
+                validator_index: 9,
+                amount: 5,
+                withdrawable_epoch: 3,
+            },
+            PendingPartialWithdrawal {
+                validator_index: 4,
+                amount: 6,
+                withdrawable_epoch: 2,
+            },
+        ];
+        match &mut state {
+            BeaconState::Electra(inner) => {
+                inner.pending_deposits.push(deposit(7)).unwrap();
+                inner.pending_deposits.push(deposit(3)).unwrap();
+                inner.pending_consolidations = vec![consolidation].try_into().unwrap();
+                inner.pending_partial_withdrawals = withdrawals.to_vec().try_into().unwrap();
+            }
+            BeaconState::Gloas(inner) => {
+                inner.pending_deposits.push(deposit(7)).unwrap();
+                inner.pending_deposits.push(deposit(3)).unwrap();
+                inner.pending_consolidations = vec![consolidation].into();
+                inner.pending_partial_withdrawals = withdrawals.to_vec().into();
+            }
+            _ => unreachable!("built as electra or gloas"),
+        }
+        state.apply_pending_mutations();
+        state
+    }
+
+    #[tokio::test]
+    async fn the_queues_come_back_versioned_in_order_in_json_and_ssz() {
+        for fork in [ForkName::Electra, ForkName::Gloas] {
+            let state = with_queues(fork);
+            let config = Config::mainnet().with_fork_epoch(fork, 0);
+            let (store, _) = beacon_store_with_config(state.clone(), config);
+            for (path, field) in [
+                ("pending_deposits", QueueField::PendingDeposits),
+                ("pending_consolidations", QueueField::PendingConsolidations),
+                (
+                    "pending_partial_withdrawals",
+                    QueueField::PendingPartialWithdrawals,
+                ),
+            ] {
+                let uri = format!("/eth/v1/beacon/states/head/{path}");
+                let json = get(&store, &uri).await;
+                assert_eq!(json.status, StatusCode::OK, "{fork} {path}");
+                assert_eq!(json.version(), fork.as_str());
+                assert_eq!(json.json()["version"], fork.as_str());
+                let ssz = send(&store, "GET", &uri, Some("application/octet-stream"), "").await;
+                assert_eq!(ssz.version(), fork.as_str());
+                assert_eq!(
+                    ssz.body.as_ref(),
+                    field.ssz(&state).unwrap().as_slice(),
+                    "{fork} {path}: the state's own encoding (progressive from gloas)"
+                );
+            }
+            let deposits = get(&store, "/eth/v1/beacon/states/head/pending_deposits")
+                .await
+                .json();
+            let amounts: Vec<&str> = deposits["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|deposit| deposit["amount"].as_str().unwrap())
+                .collect();
+            assert_eq!(amounts, ["7", "3"], "queue order");
+            let withdrawals = get(
+                &store,
+                "/eth/v1/beacon/states/head/pending_partial_withdrawals",
+            )
+            .await
+            .json();
+            assert_eq!(withdrawals["data"][0]["validator_index"], "9");
+            assert_eq!(withdrawals["data"][1]["validator_index"], "4");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_queues_refuse_a_state_before_electra() {
+        let fixture = beacon_fixture(64);
+        for path in [
+            "pending_deposits",
+            "pending_consolidations",
+            "pending_partial_withdrawals",
+        ] {
+            let reply = get(
+                &fixture.store,
+                &format!("/eth/v1/beacon/states/head/{path}"),
+            )
+            .await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lookahead_is_preset_sized_and_refused_before_fulu() {
+        let (state, _block) = crate::test_utils::fulu_anchor();
+        let BeaconState::Fulu(inner) = &state else {
+            unreachable!("built as fulu")
+        };
+        let expected_ssz = inner.proposer_lookahead.to_ssz();
+        let expected: Vec<String> = inner
+            .proposer_lookahead
+            .iter()
+            .map(u64::to_string)
+            .collect();
+        let (store, _) = beacon_store_at(state);
+        let json = get(&store, "/eth/v1/beacon/states/head/proposer_lookahead").await;
+        assert_eq!(json.status, StatusCode::OK);
+        assert_eq!(json.version(), "fulu");
+        let body = json.json();
+        assert_eq!(body["version"], "fulu");
+        assert_eq!(
+            body["data"].as_array().unwrap().len(),
+            preset::proposer_lookahead_length()
+        );
+        assert_eq!(body["data"], serde_json::json!(expected));
+        let ssz = send(
+            &store,
+            "GET",
+            "/eth/v1/beacon/states/head/proposer_lookahead",
+            Some("application/octet-stream"),
+            "",
+        )
+        .await;
+        assert_eq!(ssz.body.as_ref(), expected_ssz.as_slice());
+
+        let electra = beacon_store_at(with_signing_validators_at(ForkName::Electra, COUNT)).0;
+        assert_eq!(
+            get(&electra, "/eth/v1/beacon/states/head/proposer_lookahead")
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+}

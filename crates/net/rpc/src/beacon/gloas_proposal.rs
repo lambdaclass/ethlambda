@@ -58,7 +58,7 @@ use axum::{
     Extension, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State, rejection::QueryRejection},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -80,10 +80,7 @@ use ethlambda_state_transition::beacon::{
     },
     bls,
     builder_market::SharedBuilderMarket,
-    fork_choice::{
-        gloas_verify_data_column_sidecar, gloas_verify_data_column_sidecar_kzg_proofs,
-        is_proposer_equivocation,
-    },
+    fork_choice::{gloas_verify_data_column_sidecar, gloas_verify_data_column_sidecar_kzg_proofs},
     gloas_block_production::{
         GloasBidBlockInputs, GloasBlockInputs, GloasPayloadInputs, GloasProduced,
         assemble_gloas_block, assemble_gloas_block_on_bid, bid_is_includable,
@@ -128,8 +125,10 @@ use libssz_derive::{SszDecode, SszEncode};
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
+use crate::beacon::publication::{import_status, proposer_equivocates};
 use crate::beacon::{
     ApiError, BodyEncoding,
+    admission::RpcAdmission,
     bid_selection::{LocalCandidate, PayloadChoice, bid_total_gwei, choose_payload, wei_u128},
     builder_config::{BuilderConfig, decode_builder_config, usable_entries},
     emit_accepted,
@@ -440,6 +439,12 @@ async fn post_produce_block(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // Before anything is produced: an `Accept` refusing both encodings can be
+    // answered no other way, and producing first would waste a build.
+    let encoding = match crate::beacon::accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
     let Ok(slot) = slot.parse::<Slot>() else {
         return ApiError::BadRequest("invalid slot").into_response();
     };
@@ -517,8 +522,6 @@ async fn post_produce_block(
         Ok(produced) => produced,
         Err(err) => return err.into_response(),
     };
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let encoding = Encoding::from_accept(accept);
     let (mut response, included, payload_value) = match produced {
         Production::Bid { block, bid } => {
             let payload_value = bid_payload_value(&bid);
@@ -1303,8 +1306,11 @@ async fn get_envelope(
         return ApiError::NotFound("execution payload envelope not available for the slot")
             .into_response();
     };
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let response = match Encoding::from_accept(accept) {
+    let encoding = match crate::beacon::accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
+    let response = match encoding {
         Encoding::Ssz => ssz_response(cached.envelope.to_ssz()),
         Encoding::Json => crate::json_response(serde_json::json!({
             "version": ForkName::Gloas.as_str(),
@@ -1348,53 +1354,90 @@ pub(crate) fn parse_root(text: &str) -> Option<H256> {
 
 /// The block and its post-state for `root`, waiting up to `timeout` for the
 /// chain actor to import them.
+///
+/// Each look is the cheap one: whether the block's row and its post-state are
+/// stored (point reads, no decode). Only once both are does one task on the
+/// blocking pool, under `admission`'s publish gate, decode the block and load
+/// the state, so a publish waiting for its block takes no permit while it
+/// waits and is never refused by a busy gate for a look that found nothing. A
+/// gate that refuses the load is the caller's `503`; a failed read is a look
+/// that found nothing.
 async fn wait_for_block(
     store: &Store,
+    admission: &RpcAdmission,
     root: H256,
     timeout: Duration,
-) -> Option<(containers::SignedBeaconBlock, Arc<BeaconState>)> {
+) -> Result<Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>, ApiError> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let (Ok(Some(block)), Ok(Some(state))) =
-            (store.get_signed_block(&root), store.get_state(&root))
-        {
-            return Some((block, state));
+        if store.try_has_block(&root).unwrap_or(false) && store.has_state(&root).unwrap_or(false) {
+            let reader = store.clone();
+            let found = admission
+                .publish_jobs
+                .run_blocking(move || {
+                    match (reader.get_signed_block(&root), reader.get_state(&root)) {
+                        (Ok(Some(block)), Ok(Some(state))) => Some((block, state)),
+                        _ => None,
+                    }
+                })
+                .await?;
+            if found.is_some() {
+                return Ok(found);
+            }
         }
         if Instant::now() >= deadline {
-            return None;
+            return Ok(None);
         }
         tokio::time::sleep(BLOCK_POLL_INTERVAL).await;
     }
 }
 
-/// `broadcast_validation` on the envelope POST: how much is checked before
-/// anything is broadcast. A failure at the requested level is a `400`, and
-/// nothing goes out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum EnvelopeValidation {
-    /// The default: the checks below, which are the topic's gossip rules for
-    /// an envelope this node's own block names, plus its data columns.
-    Gossip,
-    /// Also `verify_execution_payload_envelope` against the block's
-    /// post-state, every field and the execution requests included. The
-    /// execution client's verdict is left to the import, which runs anyway.
-    Consensus,
-    /// Also refuse an envelope whose block's proposer published another block
-    /// for the slot that this node holds, the builders' guard against a
-    /// proposer that equivocates to unbundle a revealed payload.
-    ConsensusAndEquivocation,
-}
+/// The blobs and cell proofs an envelope POST carries in its body, when it
+/// carries any.
+type SuppliedBlobs = Option<(Vec<Vec<u8>>, Vec<KzgProof>)>;
 
-impl EnvelopeValidation {
-    fn parse(value: Option<&str>) -> Result<Self, ApiError> {
-        match value {
-            None | Some("gossip") => Ok(Self::Gossip),
-            Some("consensus") => Ok(Self::Consensus),
-            Some("consensus_and_equivocation") => Ok(Self::ConsensusAndEquivocation),
-            Some(_) => Err(ApiError::BadRequest("invalid broadcast_validation")),
-        }
+/// An envelope POST's body: `SignedExecutionPayloadEnvelopeContents` (the
+/// envelope with its blobs and cell proofs) when `blob_data_included`, a bare
+/// `SignedExecutionPayloadEnvelope` otherwise. Run on the blocking pool.
+fn decode_envelope_body(
+    encoding: BodyEncoding,
+    blob_data_included: bool,
+    body: &[u8],
+) -> Result<(SignedExecutionPayloadEnvelope, SuppliedBlobs), ApiError> {
+    if blob_data_included {
+        let contents =
+            encoding
+                .decode::<GloasSignedEnvelopeContents>(body)
+                .ok_or(ApiError::BadRequest(
+                    "the body is not a gloas SignedExecutionPayloadEnvelopeContents",
+                ))?;
+        let blobs = contents
+            .blobs
+            .iter()
+            .map(|blob| blob.to_vec())
+            .collect::<Vec<_>>();
+        Ok((
+            contents.signed_execution_payload_envelope,
+            Some((blobs, contents.kzg_proofs.to_vec())),
+        ))
+    } else {
+        let signed = encoding
+            .decode::<SignedExecutionPayloadEnvelope>(body)
+            .ok_or(ApiError::BadRequest(
+                "the body is not a gloas SignedExecutionPayloadEnvelope",
+            ))?;
+        Ok((signed, None))
     }
 }
+
+/// `broadcast_validation` on the envelope POST: the levels every publication
+/// endpoint shares (`beacon::publication`). At `consensus` the envelope also
+/// goes through `verify_execution_payload_envelope` against its block's
+/// post-state; at `consensus_and_equivocation` an envelope whose block's
+/// proposer has another block for the slot that this node holds is refused,
+/// checked once its data columns have verified, immediately before the
+/// broadcast.
+use crate::beacon::publication::BroadcastValidation as EnvelopeValidation;
 
 #[derive(Debug, Deserialize)]
 struct EnvelopeQuery {
@@ -1414,11 +1457,14 @@ struct EnvelopeQuery {
 /// body: cached ones are this node's own execution client's (see the check).
 /// `broadcast_validation` adds the consensus checks, and the equivocation
 /// check after them (see [`EnvelopeValidation`]).
+// An axum handler takes each extractor as an argument.
+#[allow(clippy::too_many_arguments)]
 async fn post_envelope(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(cache): Extension<PayloadCache>,
     events: Option<Extension<EventBus>>,
+    admission: Option<Extension<RpcAdmission>>,
     Query(query): Query<EnvelopeQuery>,
     headers: HeaderMap,
     body: Bytes,
@@ -1432,8 +1478,9 @@ async fn post_envelope(
         &p2p,
         &cache,
         events.as_deref(),
+        &RpcAdmission::of(admission),
         &headers,
-        &body,
+        body,
         BLOCK_WAIT,
         validation,
     )
@@ -1455,8 +1502,9 @@ async fn post_envelope_waiting(
         p2p,
         cache,
         None,
+        &RpcAdmission::default(),
         headers,
-        body,
+        Bytes::copy_from_slice(body),
         block_wait,
         EnvelopeValidation::Gossip,
     )
@@ -1469,8 +1517,9 @@ async fn post_envelope_emitting(
     p2p: &RpcToP2PRef,
     cache: &PayloadCache,
     events: Option<&EventBus>,
+    admission: &RpcAdmission,
     headers: &HeaderMap,
-    body: &[u8],
+    body: Bytes,
     block_wait: Duration,
     validation: EnvelopeValidation,
 ) -> Response {
@@ -1492,40 +1541,23 @@ async fn post_envelope_emitting(
                 .into_response();
         }
     };
-    let (signed, supplied) = if blob_data_included {
-        match encoding.decode::<GloasSignedEnvelopeContents>(body) {
-            Some(contents) => (
-                contents.signed_execution_payload_envelope,
-                Some((
-                    contents
-                        .blobs
-                        .iter()
-                        .map(|blob| blob.to_vec())
-                        .collect::<Vec<_>>(),
-                    contents.kzg_proofs.to_vec(),
-                )),
-            ),
-            None => {
-                return ApiError::BadRequest(
-                    "the body is not a gloas SignedExecutionPayloadEnvelopeContents",
-                )
-                .into_response();
-            }
-        }
-    } else {
-        match encoding.decode::<SignedExecutionPayloadEnvelope>(body) {
-            Some(signed) => (signed, None),
-            None => {
-                return ApiError::BadRequest(
-                    "the body is not a gloas SignedExecutionPayloadEnvelope",
-                )
-                .into_response();
-            }
-        }
+    // Admitted before the decode: a body with blobs runs to megabytes.
+    let decoded = admission
+        .publish_jobs
+        .run_blocking(move || decode_envelope_body(encoding, blob_data_included, &body))
+        .await;
+    let (signed, supplied) = match decoded {
+        Ok(Ok(decoded)) => decoded,
+        Ok(Err(err)) | Err(err) => return err.into_response(),
     };
 
     let block_root = signed.message.beacon_block_root;
-    let Some((block, post_state)) = wait_for_block(store, block_root, block_wait).await else {
+    let Some((block, post_state)) =
+        (match wait_for_block(store, admission, block_root, block_wait).await {
+            Ok(found) => found,
+            Err(err) => return err.into_response(),
+        })
+    else {
         return ApiError::BadRequest("unknown block: the envelope's block is not held")
             .into_response();
     };
@@ -1533,6 +1565,7 @@ async fn post_envelope_emitting(
         return ApiError::BadRequest("the envelope's block is not a gloas block").into_response();
     };
     let block_slot = block.message.slot;
+    let proposer_index = block.message.proposer_index;
     let bid = block.message.body.signed_execution_payload_bid.message;
     if signed.message.builder_index != bid.builder_index
         || signed.message.payload.block_hash != bid.block_hash
@@ -1565,75 +1598,79 @@ async fn post_envelope_emitting(
     // Signature and the columns' proofs are CPU-bound; off the runtime.
     let commitments: Vec<_> = bid.blob_kzg_commitments.iter().copied().collect();
     let envelope_for_check = signed.clone();
-    let (store_for_check, config) = (store.clone(), store.config());
-    let checked = tokio::task::spawn_blocking(move || {
-        if !verify_execution_payload_envelope_signature(&post_state, &envelope_for_check)
-            .map_err(|_| ApiError::BadRequest("the envelope's signer is unknown"))?
-        {
-            return Err(ApiError::BadRequest("invalid envelope signature"));
-        }
-        if validation >= EnvelopeValidation::Consensus {
-            verify_execution_payload_envelope(
-                &post_state,
-                &envelope_for_check,
-                &config,
-                &ExecutionEngine::valid(),
-            )
-            .map_err(|_| ApiError::BadRequest("the envelope fails the consensus checks"))?;
-        }
-        if validation >= EnvelopeValidation::ConsensusAndEquivocation {
-            let index = store_for_check.block_index();
-            let equivocation = is_proposer_equivocation(&store_for_check, &index, block_root)
-                .map_err(|_| ApiError::Internal("the equivocation check failed"))?;
-            if equivocation {
-                return Err(ApiError::BadRequest(
-                    "the envelope's block is an equivocation",
-                ));
+    let config = store.config();
+    let checked = admission
+        .publish_jobs
+        .run_blocking(move || {
+            if !verify_execution_payload_envelope_signature(&post_state, &envelope_for_check)
+                .map_err(|_| ApiError::BadRequest("the envelope's signer is unknown"))?
+            {
+                return Err(ApiError::BadRequest("invalid envelope signature"));
             }
-        }
-        let (blobs, cell_proofs) = (blob_source.blobs(), blob_source.cell_proofs());
-        let sidecars = if blobs.is_empty() {
-            Vec::new()
-        } else {
-            let sidecars = gloas_data_column_sidecars(block_root, block_slot, blobs, cell_proofs)
-                .map_err(|_| {
-                ApiError::BadRequest("the blobs and proofs do not form valid columns")
-            })?;
-            // The cell proofs of cached blobs are not verified here: they came
-            // from this node's own execution client (`engine_getPayload`'s
-            // blobs bundle), which checked them when it admitted their blob
-            // transactions (EIP-7594 has the sender compute them and the node
-            // verify them), and Lighthouse and Prysm trust their own when
-            // they publish. Verifying them, one batch per column, is nearly
-            // all of what publishing costs: 0.5 s for one blob and 1.3 s for
-            // eight on a laptop, against milliseconds to build the columns,
-            // and it held pq-devnet-0's envelopes back 1.3 to 3.4 s. They are
-            // still verified once, after they are gossiped: p2p puts this
-            // node's own copy of each column through the chain checks, KZG
-            // proofs included, before it is stored. Blobs sent in the body
-            // come from the caller, and their proofs are verified here.
-            let verified = sidecars.iter().all(|sidecar| {
-                gloas_verify_data_column_sidecar(sidecar, &commitments)
-                    && (!supplied_in_body
-                        || gloas_verify_data_column_sidecar_kzg_proofs(sidecar, &commitments)
-                            .unwrap_or(false))
-            });
-            if !verified {
-                return Err(ApiError::BadRequest(
-                    "the data columns do not verify against the bid's commitments",
-                ));
+            if validation >= EnvelopeValidation::Consensus {
+                verify_execution_payload_envelope(
+                    &post_state,
+                    &envelope_for_check,
+                    &config,
+                    &ExecutionEngine::valid(),
+                )
+                .map_err(|_| ApiError::BadRequest("the envelope fails the consensus checks"))?;
             }
-            sidecars
-        };
-        Ok(sidecars)
-    })
-    .await;
+            let (blobs, cell_proofs) = (blob_source.blobs(), blob_source.cell_proofs());
+            let sidecars = if blobs.is_empty() {
+                Vec::new()
+            } else {
+                let sidecars =
+                    gloas_data_column_sidecars(block_root, block_slot, blobs, cell_proofs)
+                        .map_err(|_| {
+                            ApiError::BadRequest("the blobs and proofs do not form valid columns")
+                        })?;
+                // The cell proofs of cached blobs are not verified here: they came
+                // from this node's own execution client (`engine_getPayload`'s
+                // blobs bundle), which checked them when it admitted their blob
+                // transactions (EIP-7594 has the sender compute them and the node
+                // verify them). Verifying them, one batch per column, is nearly
+                // all of what publishing costs: 0.5 s for one blob and 1.3 s for
+                // eight on a laptop, against milliseconds to build the columns,
+                // and it held pq-devnet-0's envelopes back 1.3 to 3.4 s. They are
+                // still verified once, after they are gossiped: p2p puts this
+                // node's own copy of each column through the chain checks, KZG
+                // proofs included, before it is stored. Blobs sent in the body
+                // come from the caller, and their proofs are verified here.
+                let verified = sidecars.iter().all(|sidecar| {
+                    gloas_verify_data_column_sidecar(sidecar, &commitments)
+                        && (!supplied_in_body
+                            || gloas_verify_data_column_sidecar_kzg_proofs(sidecar, &commitments)
+                                .unwrap_or(false))
+                });
+                if !verified {
+                    return Err(ApiError::BadRequest(
+                        "the data columns do not verify against the bid's commitments",
+                    ));
+                }
+                sidecars
+            };
+            Ok(sidecars)
+        })
+        .await;
     let sidecars = match checked {
         Ok(Ok(sidecars)) => sidecars,
-        Ok(Err(err)) => return err.into_response(),
-        Err(_) => return ApiError::Internal("verifying the envelope failed").into_response(),
+        Ok(Err(err)) | Err(err) => return err.into_response(),
     };
 
+    // The equivocation decision at the publication boundary: after every
+    // other check, the columns' included, so nothing between it and the
+    // broadcast can let a second block for the slot slip in unseen.
+    if validation >= EnvelopeValidation::ConsensusAndEquivocation {
+        match proposer_equivocates(store, block_slot, proposer_index, block_root) {
+            Ok(false) => {}
+            Ok(true) => {
+                return ApiError::BadRequest("the envelope's block is an equivocation")
+                    .into_response();
+            }
+            Err(err) => return err.into_response(),
+        }
+    }
     let sidecars: Vec<DataColumnSidecar> =
         sidecars.into_iter().map(DataColumnSidecar::Gloas).collect();
     let accepted = GossipEvent::ExecutionPayloadGossip {
@@ -1649,13 +1686,18 @@ async fn post_envelope_emitting(
         return ApiError::Internal("the network actor is not running").into_response();
     }
     emit_accepted(events, || accepted);
-    StatusCode::OK.into_response()
+    // `200` once this node has verified the envelope too, `202` when it went
+    // out but was not integrated in time.
+    import_status(|| store.has_verified_payload(&block_root))
+        .await
+        .into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_utils::{RecordingNetwork, beacon_store_with_config};
+    use axum::http::{StatusCode, header};
     use axum::{body::Body, http::Request};
     use ethlambda_state_transition::beacon::gloas_block_production::gloas_payload_inputs;
     use ethlambda_state_transition::beacon::gloas_block_production::test_support::{
@@ -2711,8 +2753,8 @@ mod tests {
         (headers, body)
     }
 
-    /// The same as [`envelope_request`] with a JSON body, which is what teku's
-    /// validator client posts.
+    /// The same as [`envelope_request`] with a JSON body, the Beacon API's
+    /// default encoding for a submission.
     fn json_envelope_request(included: Option<&str>, body: Vec<u8>) -> (HeaderMap, Vec<u8>) {
         let (mut headers, body) = envelope_request(included, body);
         headers.insert(
@@ -2749,7 +2791,7 @@ mod tests {
                 wait,
             )
             .await;
-            assert_eq!(response.status(), StatusCode::OK, "json: {json}");
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "json: {json}");
             published.push(network.envelopes.lock().unwrap().clone());
         }
         assert_eq!(published[0].len(), 1);
@@ -3127,7 +3169,7 @@ mod tests {
             Duration::from_millis(100),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         let published = network.envelopes.lock().unwrap();
         assert_eq!(published.len(), 1);
         assert_eq!(published[0].0, signed);
@@ -3182,8 +3224,9 @@ mod tests {
                     &p2p,
                     &PayloadCache::default(),
                     None,
+                    &RpcAdmission::default(),
                     &headers,
-                    &body,
+                    Bytes::from(body),
                     Duration::from_millis(100),
                     level,
                 )
@@ -3200,13 +3243,13 @@ mod tests {
         ] {
             assert_eq!(
                 post_at(&valid, level).await,
-                (StatusCode::OK, 1),
+                (StatusCode::ACCEPTED, 1),
                 "{level:?}"
             );
         }
         assert_eq!(
             post_at(&tampered, EnvelopeValidation::Gossip).await,
-            (StatusCode::OK, 1)
+            (StatusCode::ACCEPTED, 1)
         );
         for level in [
             EnvelopeValidation::Consensus,
@@ -3251,7 +3294,7 @@ mod tests {
         )
         .await;
         importer.await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(network.envelopes.lock().unwrap().len(), 1);
     }
 
@@ -3490,7 +3533,7 @@ mod tests {
 
         let network = Arc::new(RecordingNetwork::default());
         let response = send(network.clone(), contents(&blob)).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(
             network.envelopes.lock().unwrap()[0].1.len(),
             ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS
@@ -3566,7 +3609,7 @@ mod tests {
             wait,
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         {
             let published = network.envelopes.lock().unwrap();
             assert_eq!(published.len(), 1);
@@ -3620,7 +3663,7 @@ mod tests {
             "room in the cache"
         );
         let response = post_envelope_waiting(&store, &p2p, &cache, &headers, &body, wait).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(rejected.envelopes.lock().unwrap().len(), 1);
 
         // A cached blob is this node's execution client's: its proofs are not
@@ -3642,7 +3685,7 @@ mod tests {
             "room in the cache"
         );
         let response = post_envelope_waiting(&store, &p2p, &cache, &headers, &body, wait).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         let published = trusted.envelopes.lock().unwrap();
         assert_eq!(
             published[0].1.len(),

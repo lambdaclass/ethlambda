@@ -1,9 +1,8 @@
 //! What a response is encoded as, and how it says so.
 //!
 //! The Beacon API negotiates on `Accept`: JSON unless the caller asks for
-//! `application/octet-stream`, which is the same order lighthouse serves
-//! (`beacon_node/http_api/src/lib.rs`, the `get_beacon_block` and
-//! `get_debug_beacon_states` handlers). The lean surface predates this and
+//! `application/octet-stream`, and a `406` when the header accepts neither
+//! (`crate::beacon::accepted_encoding`). The lean surface predates this and
 //! defaults the other way on its two SSZ endpoints, so the default is the
 //! caller's to pass rather than a constant here.
 
@@ -21,15 +20,6 @@ pub(crate) enum Encoding {
 }
 
 impl Encoding {
-    /// Read an `Accept` header, defaulting to JSON.
-    ///
-    /// [`Self::negotiate`]'s choice, or JSON where it finds none: a route that
-    /// has no `406` of its own serves the encoding every consumer can read to
-    /// a header it cannot satisfy, as it always has.
-    pub(crate) fn from_accept(accept: Option<&str>) -> Self {
-        Self::negotiate(accept).unwrap_or(Encoding::Json)
-    }
-
     /// The encoding an `Accept` header asks for, or `None` when it accepts
     /// neither (RFC 9110, 12.5.1), which a route answers with a `406`.
     ///
@@ -47,32 +37,7 @@ impl Encoding {
             return Some(Encoding::Json);
         };
 
-        let mut json = Acceptance::default();
-        let mut ssz = Acceptance::default();
-        for (position, entry) in accept.split(',').enumerate() {
-            let mut parts = entry.split(';');
-            let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            if media.is_empty() {
-                continue;
-            }
-            let weight = parts
-                .find_map(|p| {
-                    let p = p.trim();
-                    let value = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))?;
-                    value.trim().parse::<f32>().ok()
-                })
-                .unwrap_or(1.0);
-            // A malformed or out-of-range weight reads as the nearest valid
-            // one; NaN as a refusal.
-            let weight = if weight.is_nan() {
-                0.0
-            } else {
-                weight.clamp(0.0, 1.0)
-            };
-            json.consider(&media, "application/json", weight, position);
-            ssz.consider(&media, crate::SSZ_CONTENT_TYPE, weight, position);
-        }
-
+        let (json, ssz) = acceptances(accept);
         let (json_weight, ssz_weight) = (json.weight(), ssz.weight());
         if json_weight <= 0.0 && ssz_weight <= 0.0 {
             return None;
@@ -85,6 +50,44 @@ impl Encoding {
             Encoding::Json
         })
     }
+}
+
+/// Whether an `Accept` header lets a route answer JSON, weighed as
+/// [`Encoding::negotiate`] weighs it: absent, or JSON's most specific range
+/// (`application/json`, then `application/*`, then `*/*`) weighted above
+/// zero. For a route that serves JSON only, whatever else the header prefers.
+pub(crate) fn accepts_json(accept: Option<&str>) -> bool {
+    accept.is_none_or(|accept| acceptances(accept).0.weight() > 0.0)
+}
+
+/// How an `Accept` header weighs JSON and SSZ, in that order.
+fn acceptances(accept: &str) -> (Acceptance, Acceptance) {
+    let mut json = Acceptance::default();
+    let mut ssz = Acceptance::default();
+    for (position, entry) in accept.split(',').enumerate() {
+        let mut parts = entry.split(';');
+        let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        if media.is_empty() {
+            continue;
+        }
+        let weight = parts
+            .find_map(|p| {
+                let p = p.trim();
+                let value = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))?;
+                value.trim().parse::<f32>().ok()
+            })
+            .unwrap_or(1.0);
+        // A malformed or out-of-range weight reads as the nearest valid one;
+        // NaN as a refusal.
+        let weight = if weight.is_nan() {
+            0.0
+        } else {
+            weight.clamp(0.0, 1.0)
+        };
+        json.consider(&media, "application/json", weight, position);
+        ssz.consider(&media, crate::SSZ_CONTENT_TYPE, weight, position);
+    }
+    (json, ssz)
 }
 
 /// The most specific media range an `Accept` header names one type by.
@@ -168,52 +171,81 @@ pub(crate) fn ssz_response(bytes: Vec<u8>) -> Response {
 mod tests {
     use super::*;
 
+    /// A JSON-only route serves JSON whenever the header weighs it above
+    /// zero, even when it prefers SSZ, and refuses it otherwise.
+    #[test]
+    fn a_json_only_route_reads_json_s_own_weight() {
+        for accepted in [
+            None,
+            Some("application/json"),
+            Some("APPLICATION/JSON"),
+            Some("*/*"),
+            Some("application/*"),
+            Some("application/octet-stream, application/json;q=0.1"),
+        ] {
+            assert!(accepts_json(accepted), "{accepted:?}");
+        }
+        for refused in [
+            Some("application/octet-stream"),
+            Some("application/json;q=0"),
+            Some("application/json;q=0, application/octet-stream"),
+            Some("text/html"),
+        ] {
+            assert!(!accepts_json(refused), "{refused:?}");
+        }
+    }
+
     #[test]
     fn no_accept_header_means_json() {
-        assert_eq!(Encoding::from_accept(None), Encoding::Json);
+        assert_eq!(Encoding::negotiate(None), Some(Encoding::Json));
     }
 
     #[test]
     fn octet_stream_means_ssz() {
         assert_eq!(
-            Encoding::from_accept(Some("application/octet-stream")),
-            Encoding::Ssz
+            Encoding::negotiate(Some("application/octet-stream")),
+            Some(Encoding::Ssz)
         );
     }
 
     #[test]
     fn a_q_weighted_header_picks_the_higher_weight() {
-        // Lighthouse and the curl default both send lists; the spec orders by q.
+        // RFC 9110 lets a client list several types; the weights order them.
         assert_eq!(
-            Encoding::from_accept(Some("application/json;q=0.9,application/octet-stream")),
-            Encoding::Ssz
+            Encoding::negotiate(Some("application/json;q=0.9,application/octet-stream")),
+            Some(Encoding::Ssz)
         );
         assert_eq!(
-            Encoding::from_accept(Some("application/octet-stream;q=0.1,application/json")),
-            Encoding::Json
+            Encoding::negotiate(Some("application/octet-stream;q=0.1,application/json")),
+            Some(Encoding::Json)
         );
     }
 
     /// `q=0` refuses a type: SSZ weighted zero is never served, whatever else
-    /// the header lists, and JSON weighted zero loses to SSZ.
+    /// the header lists, and JSON weighted zero loses to SSZ. A header whose
+    /// only acceptable type is refused accepts nothing.
     #[test]
     fn a_zero_weight_is_never_chosen() {
         assert_eq!(
-            Encoding::from_accept(Some("application/octet-stream;q=0")),
-            Encoding::Json
+            Encoding::negotiate(Some("application/octet-stream;q=0, */*")),
+            Some(Encoding::Json)
         );
         assert_eq!(
-            Encoding::from_accept(Some("application/octet-stream; q=0, text/html")),
-            Encoding::Json
+            Encoding::negotiate(Some("application/octet-stream;q=0")),
+            None
         );
         assert_eq!(
-            Encoding::from_accept(Some("application/json;q=0,application/octet-stream;q=0.5")),
-            Encoding::Ssz
+            Encoding::negotiate(Some("application/octet-stream; q=0, text/html")),
+            None
+        );
+        assert_eq!(
+            Encoding::negotiate(Some("application/json;q=0,application/octet-stream;q=0.5")),
+            Some(Encoding::Ssz)
         );
     }
 
-    /// Both types refused, or neither named: nothing acceptable, which a route
-    /// with a `406` answers with one and every other route as JSON.
+    /// Both types refused, or neither named: nothing acceptable, which a
+    /// Beacon route answers with a `406`.
     #[test]
     fn a_header_accepting_neither_type_negotiates_nothing() {
         for accept in [
@@ -224,11 +256,6 @@ mod tests {
             "application/json;q=0",
         ] {
             assert_eq!(Encoding::negotiate(Some(accept)), None, "{accept}");
-            assert_eq!(
-                Encoding::from_accept(Some(accept)),
-                Encoding::Json,
-                "{accept}"
-            );
         }
         assert_eq!(Encoding::negotiate(None), Some(Encoding::Json));
     }
@@ -260,13 +287,12 @@ mod tests {
                 Some(expected),
                 "{accept}"
             );
-            assert_eq!(Encoding::from_accept(Some(accept)), expected, "{accept}");
         }
     }
 
     #[test]
-    fn a_wildcard_or_unknown_type_falls_back_to_json() {
-        assert_eq!(Encoding::from_accept(Some("*/*")), Encoding::Json);
-        assert_eq!(Encoding::from_accept(Some("text/html")), Encoding::Json);
+    fn a_wildcard_is_json_and_an_unknown_type_is_nothing() {
+        assert_eq!(Encoding::negotiate(Some("*/*")), Some(Encoding::Json));
+        assert_eq!(Encoding::negotiate(Some("text/html")), None);
     }
 }

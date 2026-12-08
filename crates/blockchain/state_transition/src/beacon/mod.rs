@@ -69,6 +69,7 @@
 //! [specs]: https://github.com/ethereum/consensus-specs
 
 pub mod aggregate;
+pub mod blob_recovery;
 pub mod block_production;
 pub mod builder_market;
 /// The specification's `bls` module, which lives in `ethlambda-crypto` so the

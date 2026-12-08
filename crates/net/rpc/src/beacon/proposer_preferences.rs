@@ -14,7 +14,7 @@ use axum::{
     Extension, Router,
     body::Bytes,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -78,6 +78,10 @@ async fn get_proposer_preferences(
     Extension(market): Extension<SharedBuilderMarket>,
     headers: HeaderMap,
 ) -> Response {
+    let encoding = match crate::beacon::accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
     let slot = match query.slot.as_deref().map(str::parse::<u64>) {
         None => None,
         Some(Ok(slot)) => Some(slot),
@@ -93,8 +97,7 @@ async fn get_proposer_preferences(
     let mut held = market.preferences_matching(slot, dependent_root);
     let wall_slot = crate::beacon::node::wall_slot(&store);
     held.retain(|signed| signed.message.proposal_slot >= wall_slot);
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let response = match Encoding::from_accept(accept) {
+    let response = match encoding {
         Encoding::Ssz => ssz_response(held.iter().flat_map(|signed| signed.to_ssz()).collect()),
         Encoding::Json => crate::json_response(serde_json::json!({
             "version": ForkName::Gloas.as_str(),
@@ -128,10 +131,11 @@ async fn post_proposer_preferences(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    // Every validator client names gloas, even during the epoch before it:
-    // Prysm hardcodes it, the others (this one's too) take the fork of the
-    // preference's slot. Fulu is still accepted, as leniency towards a client
-    // that names the fork of its wall clock instead.
+    // The preferences are a gloas container, signed at the proposal slot's
+    // fork, so a client names gloas even during the epoch before it (this
+    // one's validator client takes the fork of the preference's slot). Fulu
+    // is still accepted, as leniency towards a client that names the fork of
+    // its wall clock instead.
     if let Err(err) = require_version(&headers, &[ForkName::Fulu, ForkName::Gloas]) {
         return err.into_response();
     }

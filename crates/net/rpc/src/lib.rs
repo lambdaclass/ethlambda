@@ -238,10 +238,57 @@ fn build_api_router(store: Store, version: &'static str, peer_id: String) -> Rou
 /// The metrics and debug routers are **not** merged here, for the same reason
 /// [`build_api_router`] does not merge them: [`start_http_servers`] serves
 /// them itself, and merging a path twice makes axum panic at startup.
+///
+/// The router carries its own [`beacon::admission::RpcAdmission`], so every
+/// request it serves shares one set of bounds on the API's heavy work, and its
+/// own [`beacon::submissions::SubmissionLedger`], so gossip's dedup rules hold
+/// across the submissions it takes.
 pub fn build_beacon_api_router(store: Store, version: &'static str, peer_id: String) -> Router {
     Router::new()
         .merge(beacon::routes(version, peer_id))
         .with_state(store)
+        .layer(Extension(beacon::admission::RpcAdmission::default()))
+        .layer(Extension(beacon::submissions::SubmissionLedger::default()))
+}
+
+/// Index the blocks a directory held before the Beacon API's indexes existed
+/// (`ethlambda_storage::beacon_api_index`), a bounded batch at a time on the
+/// blocking pool, until every row has been visited or `shutdown` fires.
+///
+/// A directory already indexed costs one metadata read. A failing batch is
+/// logged and retried later rather than ending the task: the indexes are the
+/// API's, and a storage hiccup must not leave them half-built for the
+/// process's whole life.
+fn spawn_index_backfill(store: Store, shutdown: CancellationToken) {
+    use ethlambda_storage::beacon_api_index::{BACKFILL_BATCH, BackfillProgress};
+    tokio::spawn(async move {
+        loop {
+            let batch = store.clone();
+            let progress = tokio::task::spawn_blocking(move || {
+                batch.backfill_beacon_api_index(BACKFILL_BATCH)
+            })
+            .await;
+            let pause = match progress {
+                Ok(Ok(BackfillProgress::Complete)) => {
+                    tracing::debug!("Beacon API index is complete");
+                    return;
+                }
+                Ok(Ok(BackfillProgress::Partial(_))) => std::time::Duration::from_millis(50),
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "Beacon API index backfill failed; retrying");
+                    std::time::Duration::from_secs(5)
+                }
+                Err(err) => {
+                    tracing::error!(%err, "Beacon API index backfill task failed");
+                    return;
+                }
+            };
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(pause) => {}
+            }
+        }
+    });
 }
 
 /// The data columns this node custodies, as the chain actor's availability
@@ -384,6 +431,23 @@ pub async fn start_beacon_rpc_server(
             sync_status.clone(),
         ))
     });
+    // Before anything is served: a complete index that an older build's run
+    // left blocks out of is sent back to the backfill, so `/headers` answers
+    // `503` rather than a list missing them.
+    let reconciling = store.clone();
+    match tokio::task::spawn_blocking(move || reconciling.reconcile_beacon_api_index()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => tracing::warn!(%err, "Checking the Beacon API index failed"),
+        Err(err) => tracing::error!(%err, "Checking the Beacon API index failed"),
+    }
+    spawn_index_backfill(store.clone(), shutdown.clone());
+    let own_version = Arc::new(handles.client_version);
+    // Warmed now, so `/eth/v2/node/version` can name the execution client
+    // from its first request on without ever waiting for it.
+    let execution_version = beacon::node::ExecutionVersionCache::default();
+    if let Some(engine) = handles.engine.clone() {
+        execution_version.refresh_in_background(engine, Arc::clone(&own_version));
+    }
     let api_router = build_beacon_api_router(store, config.version, peer_id)
         .layer(Extension(sync_status))
         .layer(Extension(handles.p2p))
@@ -400,9 +464,8 @@ pub async fn start_beacon_rpc_server(
         .layer(Extension(beacon::builder_preferences::BuilderEgress::new(
             handles.allow_private_builder_urls,
         )))
-        .layer(Extension(beacon::graffiti::OwnVersion(Arc::new(
-            handles.client_version,
-        ))));
+        .layer(Extension(execution_version))
+        .layer(Extension(beacon::graffiti::OwnVersion(own_version)));
     // Layered only when `--builder` is set, so every handler reads it as an
     // `Option<Extension<_>>` and a node without one keeps the local path.
     let api_router = match builder {
@@ -540,7 +603,7 @@ pub(crate) mod test_utils {
     /// `ethlambda_storage::store`'s own tests: nothing here reads validators
     /// or history, so every fixed-length vector is zero-filled rather than
     /// populated with real content.
-    fn phase0_beacon_state(slot: u64, parent_root: H256) -> phase0::BeaconState {
+    pub(crate) fn phase0_beacon_state(slot: u64, parent_root: H256) -> phase0::BeaconState {
         phase0::BeaconState {
             genesis_time: 1_606_824_023,
             genesis_validators_root: H256::ZERO,
@@ -621,6 +684,9 @@ pub(crate) mod test_utils {
             std::sync::Mutex<Vec<ethlambda_types::beacon::containers::DataColumnSidecar>>,
         /// When set, `publish_beacon_operation` fails as a stopped actor would.
         pub(crate) fail_operations: std::sync::atomic::AtomicBool,
+        /// When set, the attestation, aggregate, bid and payload attestation
+        /// publishes fail as a stopped actor would.
+        pub(crate) fail_publishes: std::sync::atomic::AtomicBool,
         pub(crate) envelopes: std::sync::Mutex<
             Vec<(
                 ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope,
@@ -650,12 +716,26 @@ pub(crate) mod test_utils {
         pub(crate) sync_subscriptions: std::sync::Mutex<Vec<(u64, u64)>>,
     }
 
+    impl RecordingNetwork {
+        /// A stopped actor's answer while [`Self::fail_publishes`] is set.
+        fn refuse_if_failing(&self) -> Result<(), spawned_concurrency::error::ActorError> {
+            if self
+                .fail_publishes
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(spawned_concurrency::error::ActorError::ActorStopped);
+            }
+            Ok(())
+        }
+    }
+
     impl ethlambda_network_api::RpcToP2P for RecordingNetwork {
         fn publish_beacon_attestation(
             &self,
             subnet_id: u64,
             attestation: ethlambda_types::beacon::containers::electra::SingleAttestation,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
             self.published
                 .lock()
                 .unwrap()
@@ -668,6 +748,7 @@ pub(crate) mod test_utils {
             aggregate: ethlambda_types::beacon::containers::SignedAggregateAndProof,
             attesting_indices: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
             self.aggregates
                 .lock()
                 .unwrap()
@@ -722,6 +803,7 @@ pub(crate) mod test_utils {
             &self,
             bid: ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadBid,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
             self.bids.lock().unwrap().push(bid);
             Ok(())
         }
@@ -738,6 +820,7 @@ pub(crate) mod test_utils {
             &self,
             message: ethlambda_types::beacon::containers::gloas::PayloadAttestationMessage,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
             self.payload_attestations.lock().unwrap().push(message);
             Ok(())
         }
@@ -1053,6 +1136,120 @@ pub(crate) mod test_utils {
     /// the backend directly. That is what distinguishes this from
     /// `beacon_test_state`/`beacon_test_block` in `ethlambda_storage::store`'s
     /// own tests, which this otherwise mirrors.
+    /// A fulu anchor state with signing validators, a proposer lookahead and
+    /// a sync committee, and the block it is the post-state of: a pair
+    /// `get_forkchoice_store` accepts, on which real blocks can be built.
+    pub(crate) fn fulu_anchor() -> (BeaconState, SignedBeaconBlock) {
+        use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
+        use ethlambda_types::beacon::{
+            containers::electra::{self, BeaconBlockBody},
+            fork::ForkName,
+            primitives::BlsSignature,
+        };
+        let mut state = with_signing_validators_at(ForkName::Fulu, 64);
+        let lookahead =
+            ethlambda_state_transition::beacon::helpers::fulu::initialize_proposer_lookahead(
+                &state,
+            )
+            .unwrap();
+        let sync_committee =
+            ethlambda_state_transition::beacon::helpers::altair::get_next_sync_committee(&state)
+                .unwrap();
+        let BeaconState::Fulu(inner) = &mut state else {
+            unreachable!("built as fulu")
+        };
+        inner.proposer_lookahead = lookahead.try_into().unwrap();
+        inner.current_sync_committee = sync_committee.clone();
+        inner.next_sync_committee = sync_committee;
+        let body = BeaconBlockBody::empty();
+        let slot = state.slot();
+        let header = state.latest_block_header_mut();
+        header.slot = slot;
+        header.body_root = body.hash_tree_root();
+        header.state_root = H256::ZERO;
+        state.apply_pending_mutations();
+        let header = state.latest_block_header().clone();
+        let block = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot: header.slot,
+                proposer_index: header.proposer_index,
+                parent_root: header.parent_root,
+                state_root: state.hash_tree_root(),
+                body,
+            },
+            signature: BlsSignature::default(),
+        });
+        (state, block)
+    }
+
+    /// A block at `slot` on `parent`, signed by its proposer.
+    pub(crate) fn fulu_signed_block_on(
+        parent: &BeaconState,
+        slot: u64,
+        config: &Config,
+    ) -> SignedBeaconBlock {
+        use ethlambda_state_transition::beacon::{
+            block_production::{
+                BlockInputs, advance_to_slot, assemble_block, empty_sync_aggregate, payload_inputs,
+            },
+            helpers::{
+                accessors::{
+                    PubkeyIndexCache, get_beacon_proposer_index, get_current_epoch, get_domain,
+                },
+                test_state::sign_for,
+            },
+            stf::block::BlockProcessingOptions,
+        };
+        use ethlambda_types::beacon::{
+            constants::{DOMAIN_BEACON_PROPOSER, DOMAIN_RANDAO},
+            containers::{
+                deneb::ExecutionPayload,
+                electra::{self, BeaconBlockBody, ExecutionRequests},
+            },
+            primitives::Bytes32,
+            signing::compute_signing_root,
+        };
+        let advanced = advance_to_slot(parent, slot, config).unwrap();
+        let proposer = get_beacon_proposer_index(&advanced).unwrap();
+        let epoch = get_current_epoch(&advanced);
+        let randao_domain = get_domain(&advanced, DOMAIN_RANDAO, Some(epoch));
+        let randao_reveal = sign_for(
+            proposer as usize,
+            compute_signing_root(epoch.hash_tree_root(), randao_domain),
+        );
+        let payload = payload_inputs(&advanced, config).unwrap();
+        let inputs = BlockInputs {
+            randao_reveal,
+            graffiti: Bytes32::ZERO,
+            attestations: Vec::new(),
+            operations: Default::default(),
+            execution_payload: ExecutionPayload {
+                parent_hash: payload.parent_hash,
+                prev_randao: payload.prev_randao,
+                timestamp: payload.timestamp,
+                withdrawals: payload.withdrawals.try_into().unwrap(),
+                ..BeaconBlockBody::empty().execution_payload
+            },
+            blob_kzg_commitments: Vec::new(),
+            execution_requests: ExecutionRequests::default(),
+            sync_aggregate: empty_sync_aggregate(),
+        };
+        let message = assemble_block(
+            &advanced,
+            inputs,
+            config,
+            &PubkeyIndexCache::default(),
+            BlockProcessingOptions::default(),
+        )
+        .unwrap();
+        let domain = get_domain(&advanced, DOMAIN_BEACON_PROPOSER, None);
+        let signature = sign_for(
+            proposer as usize,
+            compute_signing_root(message.hash_tree_root(), domain),
+        );
+        SignedBeaconBlock::Fulu(electra::SignedBeaconBlock { message, signature })
+    }
+
     pub(crate) fn beacon_fixture(anchor_slot: u64) -> BeaconFixture {
         let anchor_block = phase0_beacon_block(anchor_slot, H256::ZERO);
         let anchor_root = anchor_block.message_hash_tree_root();

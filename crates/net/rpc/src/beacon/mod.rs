@@ -15,9 +15,11 @@ use serde::Serialize;
 
 use crate::shared::block_id::IdError;
 
+pub(crate) mod admission;
 pub(crate) mod bid_selection;
 pub(crate) mod bids;
 pub(crate) mod blinded_blocks;
+pub(crate) mod blobs;
 pub(crate) mod blocks;
 pub(crate) mod builder_client;
 pub(crate) mod builder_config;
@@ -25,6 +27,7 @@ pub(crate) mod builder_flow;
 pub(crate) mod builder_preferences;
 pub(crate) mod builders;
 pub(crate) mod config;
+pub(crate) mod debug;
 pub(crate) mod envelopes;
 pub(crate) mod events;
 pub(crate) mod genesis;
@@ -38,8 +41,11 @@ pub(crate) mod pool;
 pub(crate) mod proposal;
 pub(crate) mod proposer_preferences;
 pub(crate) mod ptc;
+pub(crate) mod publication;
 pub(crate) mod registrations;
+pub(crate) mod state_queries;
 pub(crate) mod states;
+pub(crate) mod submissions;
 pub(crate) mod sync_committee;
 pub(crate) mod validator;
 #[cfg(test)]
@@ -74,6 +80,63 @@ pub(crate) struct Envelope<T> {
     pub(crate) data: T,
 }
 
+/// The wrapper an unversioned Beacon API read travels in: [`Envelope`]
+/// without the fork, for the responses whose `data` is the same shape in
+/// every fork (a root, committees, balances).
+#[derive(Debug, Serialize)]
+pub(crate) struct Flagged<T> {
+    pub(crate) execution_optimistic: bool,
+    pub(crate) finalized: bool,
+    pub(crate) data: T,
+}
+
+/// The values a query names for `name`: every occurrence, each split on
+/// commas, as the Beacon API takes repeated and comma-separated lists alike.
+/// Empty pieces (`?id=` or a trailing comma) are skipped.
+pub(crate) fn query_values<'a>(
+    pairs: &'a [(String, String)],
+    name: &'a str,
+) -> impl Iterator<Item = &'a str> + 'a {
+    pairs
+        .iter()
+        .filter(move |(key, _)| key == name)
+        .flat_map(|(_, value)| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// The one unsigned integer a query names for `name`, or `None` when it names
+/// none; a `400` naming `name` when the value is not one, or when the query
+/// names it more than once.
+pub(crate) fn query_u64(pairs: &[(String, String)], name: &str) -> Result<Option<u64>, ApiError> {
+    let mut values = query_values(pairs, name);
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ApiError::BadRequestDetail(format!(
+            "{name} may be given once"
+        )));
+    }
+    first
+        .parse()
+        .map(Some)
+        .map_err(|_| ApiError::BadRequestDetail(format!("invalid {name}: {first}")))
+}
+
+/// A response whose body is `bytes` in `encoding`, tagged with its content
+/// type.
+pub(crate) fn encoded_response(
+    bytes: Vec<u8>,
+    encoding: crate::shared::content::Encoding,
+) -> Response {
+    let content_type = match encoding {
+        crate::shared::content::Encoding::Ssz => crate::SSZ_CONTENT_TYPE,
+        crate::shared::content::Encoding::Json => crate::JSON_CONTENT_TYPE,
+    };
+    body_response(axum::body::Body::from(bytes), content_type)
+}
+
 /// A Beacon API error body.
 ///
 /// `{"code": …, "message": …}`, deliberately not the lean surface's
@@ -98,6 +161,8 @@ pub(crate) enum ApiError {
     NotImplemented(&'static str),
     /// An `Accept` header refusing every encoding the endpoint serves (406).
     NotAcceptable(&'static str),
+    /// A query naming more ids than the endpoint takes in a URL (414).
+    UriTooLong(&'static str),
 }
 
 impl From<IdError> for ApiError {
@@ -105,6 +170,7 @@ impl From<IdError> for ApiError {
         match err {
             IdError::Malformed => ApiError::BadRequest("invalid block id"),
             IdError::NotFound => ApiError::NotFound("block not found"),
+            IdError::Storage => ApiError::Internal("store read failed"),
         }
     }
 }
@@ -120,6 +186,7 @@ impl IntoResponse for ApiError {
             ApiError::UnsupportedMediaType(m) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, m.into()),
             ApiError::NotImplemented(m) => (StatusCode::NOT_IMPLEMENTED, m.into()),
             ApiError::NotAcceptable(m) => (StatusCode::NOT_ACCEPTABLE, m.into()),
+            ApiError::UriTooLong(m) => (StatusCode::URI_TOO_LONG, m.into()),
         };
         let body = serde_json::json!({ "code": status.as_u16(), "message": message });
         let mut response = crate::json_response(body);
@@ -138,8 +205,8 @@ pub(crate) enum BodyEncoding {
 impl BodyEncoding {
     /// An absent `Content-Type` is read as JSON, which is what every client
     /// that predates SSZ submission sends. Anything else is a 415 rather than a
-    /// guess, so a client that tries SSZ first (prysm) learns this node wants
-    /// the other. The media type is matched ignoring ASCII case, as RFC 9110
+    /// guess, so a client that tries SSZ first learns which one this node
+    /// wants. The media type is matched ignoring ASCII case, as RFC 9110
     /// has it (`Application/JSON` is JSON), and its parameters are ignored. A
     /// value that is not visible ASCII names no media type, so it is a 415
     /// too, not read as an absent header.
@@ -175,6 +242,96 @@ impl BodyEncoding {
             Self::Ssz => T::from_ssz_bytes(body).ok(),
         }
     }
+}
+
+/// The encoding a beacon response is served in, from the request's `Accept`,
+/// or a `406` when it accepts neither JSON nor SSZ.
+pub(crate) fn accepted_encoding(
+    headers: &axum::http::HeaderMap,
+) -> Result<crate::shared::content::Encoding, ApiError> {
+    let accept = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok());
+    crate::shared::content::Encoding::negotiate(accept).ok_or(ApiError::NotAcceptable(
+        "Accept must allow application/json or application/octet-stream",
+    ))
+}
+
+/// `Accept` for a route whose answer is JSON only: the header is absent or
+/// weighs JSON above zero ([`crate::shared::content::accepts_json`]). A header
+/// refusing JSON (`application/octet-stream` alone, or
+/// `application/json;q=0`) is a `406`, as RFC 9110 has it, never a JSON body
+/// the client said it cannot take.
+pub(crate) fn require_json_accept(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    let accept = headers
+        .get(axum::http::header::ACCEPT)
+        .map(|value| value.to_str().ok());
+    match accept {
+        // A header that is not visible ASCII names no type JSON could match.
+        Some(None) => Err(ApiError::NotAcceptable(
+            "Accept must allow application/json",
+        )),
+        Some(Some(accept)) if !crate::shared::content::accepts_json(Some(accept)) => Err(
+            ApiError::NotAcceptable("Accept must allow application/json"),
+        ),
+        Some(Some(_)) | None => Ok(()),
+    }
+}
+
+/// [`require_json_accept`] as a route layer, for the routes whose answer is
+/// JSON only: a request whose `Accept` refuses JSON is a `406` before the
+/// handler runs.
+pub(crate) async fn json_only(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match require_json_accept(request.headers()) {
+        Ok(()) => next.run(request).await,
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `Content-Type` for a request body a route reads as JSON only: absent (the
+/// body is taken as JSON) or `application/json`, with any parameters and in
+/// any letter case. Anything else is a `415`.
+pub(crate) fn require_json_content_type(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    let Some(raw) = headers.get(axum::http::header::CONTENT_TYPE) else {
+        return Ok(());
+    };
+    let is_json = raw.to_str().is_ok_and(|content_type| {
+        content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+    });
+    if is_json {
+        Ok(())
+    } else {
+        Err(ApiError::UnsupportedMediaType(
+            "Content-Type must be application/json",
+        ))
+    }
+}
+
+/// A response whose body was encoded elsewhere (on the blocking pool), tagged
+/// with `content_type`.
+pub(crate) fn body_response(body: axum::body::Body, content_type: &'static str) -> Response {
+    let mut response = Response::new(body);
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(content_type),
+    );
+    response
+}
+
+/// `value` as JSON bytes, or a `500` naming nothing about it.
+pub(crate) fn to_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, ApiError> {
+    serde_json::to_vec(value).map_err(|err| {
+        tracing::error!(%err, "Encoding a Beacon API response failed");
+        ApiError::Internal("encoding the response failed")
+    })
 }
 
 /// Report an object the API accepted on the event stream, when the node has an
@@ -237,12 +394,15 @@ where
 pub(crate) fn routes(version: &'static str, peer_id: String) -> Router<Store> {
     Router::new()
         .merge(blocks::routes())
+        .merge(blobs::routes())
         .merge(events::routes())
         .merge(envelopes::routes())
         .merge(headers::routes())
         .merge(states::routes())
+        .merge(state_queries::routes())
         .merge(genesis::routes())
         .merge(config::routes())
+        .merge(debug::routes())
         .merge(node::routes(version, peer_id))
         .merge(validator::routes())
         .merge(builder_preferences::routes())
@@ -366,6 +526,119 @@ mod tests {
                 "{bytes:?}"
             );
         }
+    }
+
+    /// The JSON-only routes answer `406` to an `Accept` refusing JSON, before
+    /// their handler runs, and still serve one that weighs JSON above zero;
+    /// the POST routes reading a JSON body answer `415` to another
+    /// `Content-Type`, matched in any letter case.
+    #[tokio::test]
+    async fn json_only_routes_refuse_what_the_client_cannot_take() {
+        use axum::http::{Request, StatusCode, header};
+        use tower::ServiceExt as _;
+
+        let fixture = crate::test_utils::beacon_fixture(64);
+        let app = crate::build_beacon_api_router(fixture.store, "ethlambda/test", "peer".into());
+        let send = |request: Request<axum::body::Body>| {
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        let get = |uri: &str, accept: &str| {
+            Request::get(uri)
+                .header(header::ACCEPT, accept)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let json_only = [
+            "/eth/v1/beacon/states/head/root",
+            "/eth/v1/beacon/states/head/committees",
+            "/eth/v1/beacon/states/head/sync_committees",
+            "/eth/v1/beacon/states/head/randao",
+            "/eth/v1/beacon/states/head/fork",
+            "/eth/v1/beacon/states/head/finality_checkpoints",
+            "/eth/v1/beacon/states/head/validators",
+            "/eth/v1/beacon/states/head/validators/0",
+            "/eth/v1/beacon/blocks/head/root",
+            "/eth/v2/beacon/blocks/head/attestations",
+            "/eth/v1/beacon/headers",
+            "/eth/v1/beacon/headers/head",
+            "/eth/v1/beacon/genesis",
+            "/eth/v1/config/spec",
+            "/eth/v1/config/fork_schedule",
+            "/eth/v1/config/deposit_contract",
+            "/eth/v1/node/syncing",
+            "/eth/v1/node/version",
+            "/eth/v1/node/peer_count",
+            "/eth/v2/debug/beacon/heads",
+            "/eth/v2/debug/fork_choice",
+            "/eth/v2/beacon/pool/attestations",
+        ];
+        for uri in json_only {
+            for refused in [
+                "application/octet-stream",
+                "application/json;q=0",
+                "application/json;q=0, application/octet-stream",
+            ] {
+                assert_eq!(
+                    send(get(uri, refused)).await,
+                    StatusCode::NOT_ACCEPTABLE,
+                    "{uri} with {refused}"
+                );
+            }
+            assert_ne!(
+                send(get(uri, "application/octet-stream, application/json;q=0.5")).await,
+                StatusCode::NOT_ACCEPTABLE,
+                "{uri} accepting JSON at a lower weight"
+            );
+        }
+        assert_eq!(
+            send(get("/eth/v1/beacon/states/head/root", "*/*")).await,
+            StatusCode::OK
+        );
+
+        let post = |uri: &str, content_type: &str, body: &'static str| {
+            Request::post(uri)
+                .header(header::CONTENT_TYPE, content_type)
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        };
+        for uri in [
+            "/eth/v1/beacon/states/head/validator_balances",
+            "/eth/v1/beacon/states/head/validator_identities",
+            "/eth/v1/beacon/states/head/validators",
+            "/eth/v1/beacon/states/head/builders",
+        ] {
+            for unsupported in [
+                "text/plain",
+                "application/octet-stream",
+                "application/jsonx",
+            ] {
+                assert_eq!(
+                    send(post(uri, unsupported, "[]")).await,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "{uri} with {unsupported}"
+                );
+            }
+        }
+        for uri in [
+            "/eth/v1/beacon/states/head/validator_balances",
+            "/eth/v1/beacon/states/head/validator_identities",
+        ] {
+            assert_eq!(
+                send(post(uri, "Application/JSON; charset=utf-8", "[\"0\"]")).await,
+                StatusCode::OK,
+                "{uri}"
+            );
+        }
+        assert_eq!(
+            send(post(
+                "/eth/v1/beacon/states/head/validators",
+                "APPLICATION/json",
+                "{}"
+            ))
+            .await,
+            StatusCode::OK
+        );
     }
 
     #[test]

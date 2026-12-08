@@ -1165,6 +1165,90 @@ async fn a_bid_is_accepted_as_ssz() {
     assert_eq!(*world.network.bids.lock().unwrap(), vec![bid]);
 }
 
+/// #687: a bid whose publish the network actor did not take is never
+/// recorded in the market, so the builder's retry is published rather than
+/// answered from a record of a bid that never went out.
+#[tokio::test]
+async fn a_failed_bid_publish_is_never_recorded_and_the_retry_goes_out() {
+    let world = world_ready_for_bids();
+    let bid = world.bid(5, address(0xaa));
+    let app = world.app(None);
+    world
+        .network
+        .fail_publishes
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let reply = send(&app, bid_request(&bid)).await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!world.market.contains_bid(&bid), "never recorded");
+    assert_eq!(world.market.bid_count(&bid.message), 0);
+
+    world
+        .network
+        .fail_publishes
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let reply = send(&app, bid_request(&bid)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(*world.network.bids.lock().unwrap(), vec![bid.clone()]);
+    assert!(world.market.contains_bid(&bid));
+}
+
+/// A failed publish into a full pool changes nothing: the bid it would have
+/// outranked is not evicted, no count is taken, the bar is not raised, and
+/// the bid is never visible in the market.
+#[tokio::test]
+async fn a_failed_bid_publish_into_a_full_pool_evicts_and_counts_nothing() {
+    use ethlambda_state_transition::beacon::builder_market::MAX_BIDS_PER_PARENT;
+    let world = world_ready_for_bids();
+    let template = world.bid(1, address(0xaa));
+    for builder in 0..MAX_BIDS_PER_PARENT as u64 {
+        let mut held = template.clone();
+        held.message.builder_index = 1_000 + builder;
+        held.message.value = builder + 1;
+        world.prime_bid(&held);
+    }
+    let pooled_before = world.market.bids_for(
+        SLOT,
+        template.message.parent_block_root,
+        template.message.parent_block_hash,
+    );
+    assert_eq!(pooled_before.len(), MAX_BIDS_PER_PARENT);
+
+    let bid = world.bid(5_000, address(0xaa));
+    world
+        .network
+        .fail_publishes
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let reply = send(&world.app(None), bid_request(&bid)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert!(!world.market.contains_bid(&bid));
+    assert_eq!(world.market.bid_count(&bid.message), 0);
+    assert_eq!(
+        world.market.bids_for(
+            SLOT,
+            template.message.parent_block_root,
+            template.message.parent_block_hash,
+        ),
+        pooled_before,
+        "nothing was evicted"
+    );
+    let mut just_above = template.clone();
+    just_above.message.value = MAX_BIDS_PER_PARENT as u64 + 1;
+    assert!(
+        world.market.check_bid_seen(&just_above.message).is_ok(),
+        "the bar was not raised"
+    );
+}
+
 #[tokio::test]
 async fn a_bid_with_a_bad_signature_is_a_400_naming_the_verdict() {
     let world = world_ready_for_bids();
@@ -1221,7 +1305,14 @@ async fn a_bid_with_a_wrong_header_or_content_type_or_body_is_refused() {
         .unwrap();
     assert_eq!(send(&app, wrong_fork).await.status, StatusCode::BAD_REQUEST);
 
+    // The header is required, as the Beacon API specifies.
+    let no_fork = Request::post("/eth/v1/beacon/execution_payload_bids")
+        .body(Body::from(json.clone()))
+        .unwrap();
+    assert_eq!(send(&app, no_fork).await.status, StatusCode::BAD_REQUEST);
+
     let plain = Request::post("/eth/v1/beacon/execution_payload_bids")
+        .header("eth-consensus-version", "gloas")
         .header("content-type", "text/plain")
         .body(Body::from(json.clone()))
         .unwrap();
@@ -1231,21 +1322,25 @@ async fn a_bid_with_a_wrong_header_or_content_type_or_body_is_refused() {
     );
 
     let garbage = Request::post("/eth/v1/beacon/execution_payload_bids")
+        .header("eth-consensus-version", "gloas")
         .body(Body::from("not a bid"))
         .unwrap();
     assert_eq!(send(&app, garbage).await.status, StatusCode::BAD_REQUEST);
+    assert!(world.network.bids.lock().unwrap().is_empty());
 
     let oversized = Request::post("/eth/v1/beacon/execution_payload_bids")
+        .header("eth-consensus-version", "gloas")
         .header("content-type", crate::SSZ_CONTENT_TYPE)
         .body(Body::from(vec![0u8; 196_933]))
         .unwrap();
     assert_eq!(send(&app, oversized).await.status, StatusCode::BAD_REQUEST);
 
-    // No header at all is read leniently.
-    let lenient = Request::post("/eth/v1/beacon/execution_payload_bids")
+    // With the header the same bid goes out.
+    let versioned = Request::post("/eth/v1/beacon/execution_payload_bids")
+        .header("eth-consensus-version", "gloas")
         .body(Body::from(json))
         .unwrap();
-    assert_eq!(send(&app, lenient).await.status, StatusCode::OK);
+    assert_eq!(send(&app, versioned).await.status, StatusCode::OK);
 }
 
 // ---------------------------------------------------------------------------
@@ -1452,13 +1547,13 @@ async fn preferences_signed_by_the_validator_client_pass_this_nodes_gossip_rules
 
 /// The same across a fulu-to-gloas boundary, for a slot in the first gloas
 /// epoch: the one case where the fork of the proposal's epoch (gloas, what
-/// consensus-specs since v1.7.0-beta.4 and every client sign and verify with)
-/// and the fork of the epoch before it (fulu, beta.2's gossip rule) differ.
+/// consensus-specs since v1.7.0-beta.4 signs and verifies with) and the fork
+/// of the epoch before it (fulu, beta.2's gossip rule) differ.
 ///
 /// The signature is also checked against the two domains directly, so the
 /// test says which one the client used rather than only that this node
-/// accepted it: gloas's version, which this node's rule and Lighthouse and the
-/// others demand, and not fulu's, which Lighthouse refused.
+/// accepted it: gloas's version, which consensus-specs since v1.7.0-beta.4
+/// and this node's rule demand, and not fulu's, which that rule refuses.
 #[tokio::test]
 async fn a_first_gloas_epoch_preference_from_the_validator_client_passes_this_nodes_gossip_rules() {
     let world = World::at_the_gloas_fork();
@@ -1748,9 +1843,7 @@ async fn the_infinity_reveal_is_produced_only_when_the_flag_skips_its_verificati
 
 /// The events a router layered with the bus published, in order, as
 /// `{topic, body}`.
-fn drained(
-    rx: &mut tokio::sync::broadcast::Receiver<ethlambda_blockchain::ChainEvent>,
-) -> Vec<serde_json::Value> {
+fn drained(rx: &mut ethlambda_blockchain::EventReceiver) -> Vec<serde_json::Value> {
     std::iter::from_fn(|| rx.try_recv().ok())
         .map(|event| {
             serde_json::json!({

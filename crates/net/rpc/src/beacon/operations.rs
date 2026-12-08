@@ -9,22 +9,32 @@
 //! | `/eth/v1/beacon/pool/voluntary_exits` | pool list | one `SignedVoluntaryExit` |
 //! | `/eth/v1/beacon/pool/bls_to_execution_changes` | pool list | array of `SignedBLSToExecutionChange` |
 //!
-//! These are the routes Lighthouse and Prysm both serve. The v1 attester
-//! slashings route is omitted: Prysm removed it, and fulu only has
-//! electra-shaped slashings.
+//! These are the operation pool routes `ethereum/beacon-APIs` specifies for
+//! the forks this node serves. The v1 attester slashings route is omitted:
+//! the specification (`ethereum/beacon-APIs@9341b5ce`) lists only v2, and
+//! from electra on only electra-shaped slashings exist, which v1's phase0
+//! container cannot carry.
 //!
 //! A POSTed operation is checked with the same rules gossip applies to a
-//! peer's (`gossip::operations::validate`), against a fresh seen set: the
-//! node's own gossip seen set holds what peers sent, and a node never receives
-//! its own messages. An accepted operation is pooled, for block production,
-//! and published. Validating first is not optional: a peer that relays invalid
-//! operations has its gossipsub score cut.
+//! peer's (`gossip::operations::validate`), on the blocking pool under the
+//! API's job gate. Gossip's first-per-validator rule holds across this API's
+//! own requests through the [`SubmissionLedger`] (the node's gossip seen set
+//! holds what peers sent, and a node never receives its own messages). An
+//! operation already in the pool is a success that publishes nothing. A valid
+//! one is published, and only once the publish was handed to the network actor
+//! is it pooled for block production, recorded and reported (see
+//! `beacon::submissions`): a failed publish leaves nothing behind, so a retry
+//! is published afresh. Validating first is not optional: a peer that relays
+//! invalid operations has its gossipsub score cut.
+//!
+//! `POST /eth/v2/beacon/pool/attester_slashings` requires
+//! `Eth-Consensus-Version` (electra, fulu or gloas), as the Beacon API does.
 
 use axum::{
     Extension, Router,
     body::Bytes,
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -37,15 +47,20 @@ use ethlambda_state_transition::beacon::gossip::{
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::{
     containers::{capella::SignedBLSToExecutionChange, electra, shared},
+    fork::ForkName,
     operation::BeaconOperation,
     signing::compute_epoch_at_slot,
 };
 use serde::de::DeserializeOwned;
-use tracing::{debug, error, warn};
+use tracing::{debug, warn};
 
 use crate::beacon::{
-    ApiError, emit_accepted,
+    ApiError,
+    admission::RpcAdmission,
+    bids::require_consensus_version,
+    emit_accepted,
     pool::{Failure, batch_response},
+    submissions::SubmissionLedger,
 };
 use crate::shared::content::with_consensus_version;
 
@@ -107,17 +122,45 @@ async fn get_bls_to_execution_changes(State(store): State<Store>) -> Response {
     crate::json_response(serde_json::json!({ "data": data }))
 }
 
+/// What every submission handler hands [`accept`] beside the operation.
+struct Submission<'a> {
+    store: &'a Store,
+    p2p: &'a RpcToP2PRef,
+    events: Option<&'a EventBus>,
+    ledger: SubmissionLedger,
+    admission: RpcAdmission,
+}
+
+impl<'a> Submission<'a> {
+    fn new(
+        store: &'a Store,
+        p2p: &'a RpcToP2PRef,
+        events: Option<&'a EventBus>,
+        ledger: Option<Extension<SubmissionLedger>>,
+        admission: Option<Extension<RpcAdmission>>,
+    ) -> Self {
+        Self {
+            store,
+            p2p,
+            events,
+            ledger: SubmissionLedger::of(ledger),
+            admission: RpcAdmission::of(admission),
+        }
+    }
+}
+
 async fn post_proposer_slashing(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     events: Option<Extension<EventBus>>,
+    ledger: Option<Extension<SubmissionLedger>>,
+    admission: Option<Extension<RpcAdmission>>,
     body: Bytes,
 ) -> Response {
     let events = events.map(|Extension(events)| events);
+    let submission = Submission::new(&store, &p2p, events.as_ref(), ledger, admission);
     submit::<shared::ProposerSlashing>(
-        &store,
-        &p2p,
-        events.as_ref(),
+        &submission,
         &body,
         "proposer slashing",
         BeaconOperation::ProposerSlashing,
@@ -129,13 +172,23 @@ async fn post_attester_slashing(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     events: Option<Extension<EventBus>>,
+    ledger: Option<Extension<SubmissionLedger>>,
+    admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // The electra container serves every fork that takes this route: gloas's
+    // has the same JSON, field for field.
+    if let Err(err) = require_consensus_version(
+        &headers,
+        &[ForkName::Electra, ForkName::Fulu, ForkName::Gloas],
+    ) {
+        return err.into_response();
+    }
     let events = events.map(|Extension(events)| events);
+    let submission = Submission::new(&store, &p2p, events.as_ref(), ledger, admission);
     submit::<electra::AttesterSlashing>(
-        &store,
-        &p2p,
-        events.as_ref(),
+        &submission,
         &body,
         "attester slashing",
         BeaconOperation::AttesterSlashing,
@@ -147,13 +200,14 @@ async fn post_voluntary_exit(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     events: Option<Extension<EventBus>>,
+    ledger: Option<Extension<SubmissionLedger>>,
+    admission: Option<Extension<RpcAdmission>>,
     body: Bytes,
 ) -> Response {
     let events = events.map(|Extension(events)| events);
+    let submission = Submission::new(&store, &p2p, events.as_ref(), ledger, admission);
     submit::<shared::SignedVoluntaryExit>(
-        &store,
-        &p2p,
-        events.as_ref(),
+        &submission,
         &body,
         "voluntary exit",
         BeaconOperation::VoluntaryExit,
@@ -165,33 +219,34 @@ async fn post_bls_to_execution_changes(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     events: Option<Extension<EventBus>>,
+    ledger: Option<Extension<SubmissionLedger>>,
+    admission: Option<Extension<RpcAdmission>>,
     body: Bytes,
 ) -> Response {
     let events = events.map(|Extension(events)| events);
     let Ok(changes) = serde_json::from_slice::<Vec<SignedBLSToExecutionChange>>(&body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
+    let submission = Submission::new(&store, &p2p, events.as_ref(), ledger, admission);
     let mut failures = Vec::new();
     for (index, change) in changes.into_iter().enumerate() {
         let validator = change.message.validator_index;
         let operation = BeaconOperation::BlsToExecutionChange(change);
-        if let Err(rejection) = accept(
-            &store,
-            &p2p,
-            events.as_ref(),
-            operation,
-            "BLS to execution change",
-        )
-        .await
-        {
-            // An internal failure stays a failure entry, as a publish failure
-            // does for the attestation pool.
-            let message = rejection.message();
-            warn!(validator, reason = %message, "Refused a submitted BLS to execution change");
-            failures.push(Failure {
-                index,
-                message: message.to_string().into(),
-            });
+        match accept(&submission, operation, "BLS to execution change").await {
+            Ok(()) => {}
+            // The node cannot take work right now: no later item would fare
+            // better, so the whole request says so.
+            Err(Rejection::Api(err)) => return err.into_response(),
+            Err(rejection) => {
+                // An internal failure stays a failure entry, as a publish
+                // failure does for the attestation pool.
+                let message = rejection.message();
+                warn!(validator, reason = %message, "Refused a submitted BLS to execution change");
+                failures.push(Failure {
+                    index,
+                    message: message.to_string().into(),
+                });
+            }
         }
     }
     batch_response(
@@ -200,11 +255,9 @@ async fn post_bls_to_execution_changes(
     )
 }
 
-/// Parses one operation of type `T`, then validates, pools and publishes it.
+/// Parses one operation of type `T`, then validates, publishes and pools it.
 async fn submit<T: DeserializeOwned>(
-    store: &Store,
-    p2p: &RpcToP2PRef,
-    events: Option<&EventBus>,
+    submission: &Submission<'_>,
     body: &[u8],
     kind: &'static str,
     wrap: fn(T) -> BeaconOperation,
@@ -212,13 +265,14 @@ async fn submit<T: DeserializeOwned>(
     let Ok(operation) = serde_json::from_slice::<T>(body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
-    match accept(store, p2p, events, wrap(operation), kind).await {
+    match accept(submission, wrap(operation), kind).await {
         Ok(()) => StatusCode::OK.into_response(),
         Err(Rejection::Refused(message)) => {
             warn!(kind, reason = %message, "Refused a submitted operation");
             bad_request(message)
         }
         Err(Rejection::Internal(message)) => ApiError::Internal(message).into_response(),
+        Err(Rejection::Api(err)) => err.into_response(),
     }
 }
 
@@ -228,6 +282,8 @@ enum Rejection {
     Refused(String),
     /// The node could not finish the job: a 500.
     Internal(&'static str),
+    /// The node could not take the job on (its admission was saturated).
+    Api(ApiError),
 }
 
 impl Rejection {
@@ -235,35 +291,47 @@ impl Rejection {
         match self {
             Self::Refused(message) => message,
             Self::Internal(message) => message,
+            Self::Api(_) => "the node could not take the request",
         }
     }
 }
 
-/// Validates `operation` under the gossip rules, then pools and publishes it,
-/// and reports it on the event stream as gossip's accepts are.
+/// Validates `operation` under the gossip rules, publishes it, and only then
+/// pools it, records it and reports it on the event stream, as gossip's
+/// accepts are. A failure at any step before the publish is handed over
+/// leaves no record, so a retry is validated and published afresh.
 async fn accept(
-    store: &Store,
-    p2p: &RpcToP2PRef,
-    events: Option<&EventBus>,
+    submission: &Submission<'_>,
     operation: BeaconOperation,
     kind: &'static str,
 ) -> Result<(), Rejection> {
+    let store = submission.store;
+    // The identical operation is already pooled (published through this API,
+    // or accepted from gossip): nothing more to do, and nothing to republish.
+    if store.operation_pool().contains(&operation) {
+        debug!(kind, "Operation already pooled; not republishing");
+        return Ok(());
+    }
+    submission
+        .ledger
+        .check_operation(&operation)
+        .map_err(|reason| Rejection::Refused(format!("{kind} refused: {reason}")))?;
+
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0);
     // The signature checks are pairings, so they run off the async threads.
+    // The seen records were consulted by the ledger above.
     let outcome = {
         let store = store.clone();
         let operation = operation.clone();
-        tokio::task::spawn_blocking(move || {
-            validate(&SeenOperations::default(), &store, &operation, now_ms)
-        })
-        .await
-        .map_err(|err| {
-            error!(%err, kind, "Operation validation task failed");
-            Rejection::Internal("validation did not complete")
-        })?
+        submission
+            .admission
+            .jobs
+            .run_blocking(move || validate(&SeenOperations::default(), &store, &operation, now_ms))
+            .await
+            .map_err(Rejection::Api)?
     };
     if outcome != Outcome::Accept {
         let (verdict, reason) = outcome.labels();
@@ -271,14 +339,29 @@ async fn accept(
             "{kind} refused: {verdict}: {reason}"
         )));
     }
+    // Claim, publish, commit, with no `.await` in between: a failed publish
+    // drops the claim, which records nothing.
+    let claim = submission
+        .ledger
+        .claim_operation(&operation)
+        .map_err(|reason| Rejection::Refused(format!("{kind} refused: {reason}")))?;
+    let for_event = submission
+        .events
+        .is_some_and(EventBus::has_subscribers)
+        .then(|| operation.clone());
+    submission
+        .p2p
+        .publish_beacon_operation(operation.clone())
+        .map_err(|_| Rejection::Internal("the network actor is not running"))?;
+    claim.commit();
     // Pooled as well as published: gossip never delivers a node its own
     // messages, so without this a block this node proposes would miss it.
-    store.operation_pool().insert(operation.clone());
-    emit_accepted(events, || {
-        GossipEvent::Operation(Box::new(operation.clone()))
-    });
-    p2p.publish_beacon_operation(operation)
-        .map_err(|_| Rejection::Internal("the network actor is not running"))?;
+    store.operation_pool().insert(operation);
+    if let Some(operation) = for_event {
+        emit_accepted(submission.events, || {
+            GossipEvent::Operation(Box::new(operation))
+        });
+    }
     debug!(kind, "Accepted operation for gossip");
     Ok(())
 }
@@ -544,6 +627,85 @@ mod tests {
         let body = serde_json::to_vec(&exit).unwrap();
         let (status, _) = post(&fixture, EXITS, body).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// #687: an operation whose publish the network actor did not take is not
+    /// pooled, recorded or reported, so the same router publishes the retry;
+    /// once published, a repeat is a success that publishes nothing more.
+    #[tokio::test]
+    async fn a_failed_publish_leaves_nothing_behind_and_the_retry_goes_out() {
+        let fixture = fixture();
+        let exit = signed_exit(&fixture, 3);
+        let events = EventBus::new(8);
+        let mut received = events.subscribe();
+        let network: RpcToP2PRef = fixture.network.clone();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network))
+            .layer(Extension(events))
+            .layer(Extension(SubmissionLedger::default()));
+        let post_exit = || {
+            let app = app.clone();
+            let body = serde_json::to_vec(&exit).unwrap();
+            async move {
+                let request = Request::post(EXITS)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+
+        fixture
+            .network
+            .fail_operations
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(post_exit().await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(fixture.store.operation_pool().voluntary_exits().is_empty());
+        assert!(received.try_recv().is_err(), "not reported");
+
+        fixture
+            .network
+            .fail_operations
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(post_exit().await, StatusCode::OK);
+        assert_eq!(fixture.network.operations.lock().unwrap().len(), 1);
+        assert_eq!(
+            fixture.store.operation_pool().voluntary_exits(),
+            vec![exit.clone()]
+        );
+        assert!(received.try_recv().is_ok(), "reported once it went out");
+
+        assert_eq!(post_exit().await, StatusCode::OK, "a repeat is a success");
+        assert_eq!(
+            fixture.network.operations.lock().unwrap().len(),
+            1,
+            "and is not published again"
+        );
+    }
+
+    /// The attester slashing route requires `Eth-Consensus-Version`, as the
+    /// Beacon API specifies, and refuses a fork before electra.
+    #[tokio::test]
+    async fn an_attester_slashing_needs_a_consensus_version() {
+        let fixture = fixture();
+        let uri = "/eth/v2/beacon/pool/attester_slashings";
+        for version in [None, Some("deneb"), Some("bogus")] {
+            let mut request = Request::post(uri).header("content-type", "application/json");
+            if let Some(version) = version {
+                request = request.header("eth-consensus-version", version);
+            }
+            let request = request.body(Body::from("{}")).unwrap();
+            let (status, _, json) = send(&fixture, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{version:?}");
+            assert!(
+                json["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Eth-Consensus-Version"),
+                "{version:?}: {json}"
+            );
+        }
     }
 
     #[tokio::test]

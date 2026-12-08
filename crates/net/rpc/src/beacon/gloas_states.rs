@@ -11,27 +11,25 @@
 //! and a state before gloas is a `400`, as the Beacon API requires.
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, header},
+    http::HeaderMap,
     response::{IntoResponse, Response},
     routing::get,
 };
 use ethlambda_state_transition::beacon::helpers::gloas::get_ptc;
 use ethlambda_storage::Store;
-use ethlambda_types::{
-    beacon::{
-        containers::{BeaconState, gloas},
-        fork::ForkName,
-        primitives::Slot,
-    },
-    primitives::H256,
+use ethlambda_types::beacon::{
+    containers::{BeaconState, gloas},
+    fork::ForkName,
+    primitives::Slot,
 };
 use libssz::SszEncode as _;
 use serde::Deserialize;
 
-use crate::beacon::{ApiError, blocks::is_finalized, states::load};
+use crate::beacon::{ApiError, accepted_encoding, admission::RpcAdmission};
 use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
+use crate::shared::state_id::{ResolvedState, resolve};
 
 pub(crate) fn routes() -> Router<Store> {
     Router::new()
@@ -48,21 +46,18 @@ pub(crate) fn routes() -> Router<Store> {
 
 const PRE_GLOAS: ApiError = ApiError::BadRequest("the requested state is prior to Gloas");
 
-/// The gloas state `state_id` names, with its block root, or the error the
-/// Beacon API gives for one that does not resolve or is older than gloas.
-fn load_gloas(
+/// The gloas state `state_id` names, or the error the Beacon API gives for
+/// one that does not resolve or is older than gloas.
+async fn load_gloas(
     store: &Store,
+    admission: Option<Extension<RpcAdmission>>,
     state_id: &str,
-) -> Result<(H256, std::sync::Arc<BeaconState>), ApiError> {
-    let (root, state) = load(store, state_id)?;
-    if !matches!(state.as_ref(), BeaconState::Gloas(_)) {
+) -> Result<ResolvedState, ApiError> {
+    let resolved = resolve(store, &RpcAdmission::of(admission), state_id).await?;
+    if !matches!(resolved.state.as_ref(), BeaconState::Gloas(_)) {
         return Err(PRE_GLOAS);
     }
-    Ok((root, state))
-}
-
-fn encoding(headers: &HeaderMap) -> Encoding {
-    Encoding::from_accept(headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()))
+    Ok(resolved)
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,26 +76,32 @@ async fn get_state_ptc(
     Path(state_id): Path<String>,
     Query(query): Query<PtcQuery>,
     State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
+    let encoding = match accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
     let slot = match query.slot.as_deref().map(str::parse::<Slot>) {
         None => None,
         Some(Ok(slot)) => Some(slot),
         Some(Err(_)) => return ApiError::BadRequest("invalid slot").into_response(),
     };
-    let (root, state) = match load_gloas(&store, &state_id) {
+    let resolved = match load_gloas(&store, admission, &state_id).await {
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
+    let state = &resolved.state;
     let slot = slot.unwrap_or_else(|| state.slot());
     let config = store.config();
-    let Ok(committee) = get_ptc(&state, slot, &config) else {
+    let Ok(committee) = get_ptc(state, slot, &config) else {
         return ApiError::BadRequest(
             "the slot is prior to Gloas or outside the state's PTC window",
         )
         .into_response();
     };
-    match encoding(&headers) {
+    match encoding {
         Encoding::Ssz => {
             let mut bytes = slot.to_ssz();
             bytes.extend(committee.to_ssz());
@@ -109,8 +110,8 @@ async fn get_state_ptc(
         Encoding::Json => {
             let validators: Vec<String> = committee.iter().map(u64::to_string).collect();
             crate::json_response(serde_json::json!({
-                "execution_optimistic": crate::shared::optimistic::block_is_optimistic(&store, root),
-                "finalized": is_finalized(&store, state.slot()),
+                "execution_optimistic": resolved.execution_optimistic,
+                "finalized": resolved.finalized,
                 "data": { "slot": slot.to_string(), "validators": validators },
             }))
         }
@@ -119,26 +120,31 @@ async fn get_state_ptc(
 
 /// One of the gloas state's fields, versioned as the Beacon API asks: `ssz`
 /// and `json` read it off the state for the encoding the caller chose.
-fn versioned_field(
+async fn versioned_field(
     store: &Store,
+    admission: Option<Extension<RpcAdmission>>,
     state_id: &str,
     headers: &HeaderMap,
     ssz: impl FnOnce(&gloas::BeaconState) -> Vec<u8>,
     json: impl FnOnce(&gloas::BeaconState) -> serde_json::Value,
 ) -> Response {
-    let (root, state) = match load_gloas(store, state_id) {
+    let encoding = match accepted_encoding(headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
+    let resolved = match load_gloas(store, admission, state_id).await {
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
-    let BeaconState::Gloas(inner) = state.as_ref() else {
+    let BeaconState::Gloas(inner) = resolved.state.as_ref() else {
         return PRE_GLOAS.into_response();
     };
-    let response = match encoding(headers) {
+    let response = match encoding {
         Encoding::Ssz => ssz_response(ssz(inner)),
         Encoding::Json => crate::json_response(serde_json::json!({
             "version": ForkName::Gloas.as_str(),
-            "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, root),
-            "finalized": is_finalized(store, state.slot()),
+            "execution_optimistic": resolved.execution_optimistic,
+            "finalized": resolved.finalized,
             "data": json(inner),
         })),
     };
@@ -150,10 +156,12 @@ fn versioned_field(
 async fn get_builder_pending_payments(
     Path(state_id): Path<String>,
     State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
     versioned_field(
         &store,
+        admission,
         &state_id,
         &headers,
         |state| state.builder_pending_payments.to_ssz(),
@@ -162,16 +170,19 @@ async fn get_builder_pending_payments(
             serde_json::json!(payments)
         },
     )
+    .await
 }
 
 /// `GET /eth/v1/beacon/states/{state_id}/builder_pending_withdrawals`.
 async fn get_builder_pending_withdrawals(
     Path(state_id): Path<String>,
     State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
     versioned_field(
         &store,
+        admission,
         &state_id,
         &headers,
         |state| state.builder_pending_withdrawals.to_ssz(),
@@ -180,12 +191,14 @@ async fn get_builder_pending_withdrawals(
             serde_json::json!(withdrawals)
         },
     )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_utils::beacon_store_with_config;
+    use axum::http::header;
     use axum::{
         body::Body,
         http::{Request, StatusCode},

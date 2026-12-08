@@ -106,6 +106,17 @@ pub enum Error {
         .checkpoint.slot, .checkpoint.root
     )]
     AnchorStateLost { checkpoint: Checkpoint },
+    /// A stored block row did not decode as the fork its tag names.
+    #[error("the stored block for root {0} is corrupt")]
+    CorruptBlock(H256),
+    /// A Beacon API index row (`beacon_api/v1/...` in `Metadata`) did not
+    /// decode. The index is derived data, so this is corruption at rest, not
+    /// an old directory: a directory written before the index has no rows.
+    #[error("the Beacon API index row {0} is corrupt")]
+    CorruptIndex(String),
+    /// A stored gloas execution payload envelope did not decode.
+    #[error("the stored execution payload envelope for root {0} is corrupt")]
+    CorruptEnvelope(H256),
     /// A stored data column sidecar did not decode as the fork its slot
     /// names. The table keeps no tag beside the bytes, so the fork is read off
     /// the row's slot and the config's schedule; a disagreement means the

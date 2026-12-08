@@ -39,7 +39,15 @@ struct Votes {
     signatures: Vec<Option<BlsSignature>>,
 }
 
-#[derive(Debug, Default)]
+/// The memory the pool may hold, as [`AttestationPool::bytes`] counts it.
+///
+/// An epoch of mainnet votes, every committee of every slot holding one
+/// `Option<BlsSignature>` per member, is about 1M members times 97 bytes, so
+/// under 100 MiB; this leaves room above that while bounding what a stream of
+/// valid votes on many distinct `AttestationData` could make the pool keep.
+pub const MAX_ATTESTATION_POOL_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug)]
 pub struct AttestationPool {
     /// Keyed by the data's root and the committee, which is exactly what an
     /// aggregate request names.
@@ -50,33 +58,86 @@ pub struct AttestationPool {
     /// verified all three of their signatures. Block production packs from
     /// these as well as from `votes`.
     aggregates: HashMap<(Root, CommitteeIndex), Attestation>,
+    /// What `votes` and `aggregates` hold, by [`votes_bytes`] and
+    /// [`aggregate_bytes`].
+    bytes: usize,
+    /// The most `bytes` may reach; an insert that would pass it is refused.
+    byte_budget: usize,
+}
+
+impl Default for AttestationPool {
+    fn default() -> Self {
+        Self::with_byte_budget(MAX_ATTESTATION_POOL_BYTES)
+    }
+}
+
+/// What one committee's vote entry costs: the entry and one signature slot per
+/// member.
+fn votes_bytes(committee_len: usize) -> usize {
+    std::mem::size_of::<Votes>()
+        + committee_len.saturating_mul(std::mem::size_of::<Option<BlsSignature>>())
+}
+
+/// What one held aggregate costs: the container and its bitlist.
+fn aggregate_bytes(aggregate: &Attestation) -> usize {
+    std::mem::size_of::<Attestation>() + aggregate.aggregation_bits.len().div_ceil(8)
 }
 
 impl AttestationPool {
+    /// An empty pool that holds at most `byte_budget` bytes.
+    pub fn with_byte_budget(byte_budget: usize) -> Self {
+        Self {
+            votes: HashMap::new(),
+            aggregates: HashMap::new(),
+            bytes: 0,
+            byte_budget,
+        }
+    }
+
+    /// What the pool holds, in the bytes its budget counts.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Record a validated attestation, and drop everything more than an epoch
     /// older than it: an aggregate is requested in the slot its votes were
     /// cast, so older votes can no longer be asked for.
     ///
     /// A second attestation from the same committee position keeps the first,
     /// the same way gossip keeps the first valid attestation per validator.
+    ///
+    /// Returns whether the vote was recorded: `false` when its position
+    /// already holds one, or when a new data and committee entry would take
+    /// the pool past its byte budget.
     pub fn insert(
         &mut self,
         attestation: &SingleAttestation,
         committee_position: usize,
         committee_len: usize,
-    ) {
+    ) -> bool {
         self.prune_before(attestation.data.slot);
 
         let key = (
             attestation.data.hash_tree_root(),
             attestation.committee_index,
         );
+        if !self.votes.contains_key(&key) {
+            let cost = votes_bytes(committee_len);
+            if self.bytes.saturating_add(cost) > self.byte_budget {
+                return false;
+            }
+            self.bytes += cost;
+        }
         let votes = self.votes.entry(key).or_insert_with(|| Votes {
             data: attestation.data,
             signatures: vec![None; committee_len],
         });
-        if let Some(position @ None) = votes.signatures.get_mut(committee_position) {
-            *position = Some(attestation.signature);
+        match votes.signatures.get_mut(committee_position) {
+            Some(position @ None) => {
+                *position = Some(attestation.signature);
+                true
+            }
+            Some(Some(_)) | None => false,
         }
     }
 
@@ -84,19 +145,29 @@ impl AttestationPool {
     /// and the one already held for its data and committee covers more
     /// members. An aggregate naming other than exactly one committee is
     /// ignored: this pool's unit is one committee.
-    pub fn insert_aggregate(&mut self, aggregate: Attestation) {
+    ///
+    /// Returns whether it was kept: `false` when the held one covers as many,
+    /// or when keeping it would take the pool past its byte budget.
+    pub fn insert_aggregate(&mut self, aggregate: Attestation) -> bool {
         let Some(committee_index) = single_committee(&aggregate) else {
-            return;
+            return false;
         };
         self.prune_before(aggregate.data.slot);
         let key = (aggregate.data.hash_tree_root(), committee_index);
-        let better = self
-            .aggregates
-            .get(&key)
-            .is_none_or(|held| set_bits(&aggregate) > set_bits(held));
-        if better {
-            self.aggregates.insert(key, aggregate);
+        let held = self.aggregates.get(&key);
+        let better = held.is_none_or(|held| set_bits(&aggregate) > set_bits(held));
+        if !better {
+            return false;
         }
+        let freed = held.map_or(0, aggregate_bytes);
+        let cost = aggregate_bytes(&aggregate);
+        let after = self.bytes.saturating_sub(freed).saturating_add(cost);
+        if after > self.byte_budget {
+            return false;
+        }
+        self.bytes = after;
+        self.aggregates.insert(key, aggregate);
+        true
     }
 
     /// The best single-committee aggregate held for every data and
@@ -129,10 +200,22 @@ impl AttestationPool {
     /// Inserts call this themselves; P2P also calls it once per slot, so a
     /// pool nothing is inserted into does not keep stale entries.
     pub fn prune_before(&mut self, slot: Slot) {
-        self.votes
-            .retain(|_, votes| votes.data.slot + preset::slots_per_epoch() > slot);
-        self.aggregates
-            .retain(|_, aggregate| aggregate.data.slot + preset::slots_per_epoch() > slot);
+        let mut freed = 0;
+        self.votes.retain(|_, votes| {
+            let keep = votes.data.slot + preset::slots_per_epoch() > slot;
+            if !keep {
+                freed += votes_bytes(votes.signatures.len());
+            }
+            keep
+        });
+        self.aggregates.retain(|_, aggregate| {
+            let keep = aggregate.data.slot + preset::slots_per_epoch() > slot;
+            if !keep {
+                freed += aggregate_bytes(aggregate);
+            }
+            keep
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
     }
 
     /// Every vote held for `data_root` from `committee_index`'s committee,
@@ -170,6 +253,128 @@ impl AttestationPool {
             signature: bls::aggregate(&signatures).ok()?,
             committee_bits,
         })
+    }
+}
+
+/// One data and committee's votes and recorded aggregate, copied out of the
+/// pool by [`AttestationPool::snapshot`] so the aggregation that turns them
+/// into an `Attestation` runs without the pool's lock.
+#[derive(Debug, Clone)]
+pub struct PoolEntrySnapshot {
+    pub data: AttestationData,
+    pub committee_index: CommitteeIndex,
+    /// The committee's length, the aggregation bitlist's.
+    committee_len: usize,
+    /// The positions holding a vote, with their signatures.
+    votes: Vec<(usize, BlsSignature)>,
+    /// The best single-committee aggregate recorded for this data and
+    /// committee.
+    recorded: Option<Attestation>,
+}
+
+impl PoolEntrySnapshot {
+    /// The best aggregate this entry makes: whichever of the votes aggregated
+    /// and the recorded aggregate covers more members, as
+    /// [`AttestationPool::block_candidates`] picks. Aggregates BLS signatures,
+    /// so call it off the lock and off an async worker.
+    pub fn best_aggregate(&self) -> Option<Attestation> {
+        let from_votes = (!self.votes.is_empty())
+            .then(|| {
+                aggregate_votes(
+                    &self.data,
+                    self.committee_index,
+                    self.committee_len,
+                    &self.votes,
+                )
+            })
+            .flatten();
+        match (from_votes, self.recorded.clone()) {
+            (Some(a), Some(b)) => Some(if set_bits(&a) >= set_bits(&b) { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// `votes` (committee positions and their signatures) aggregated into
+/// electra's single-committee `Attestation`.
+fn aggregate_votes(
+    data: &AttestationData,
+    committee_index: CommitteeIndex,
+    committee_len: usize,
+    votes: &[(usize, BlsSignature)],
+) -> Option<Attestation> {
+    let mut aggregation_bits = AggregationBits::with_length(committee_len).ok()?;
+    let mut signatures = Vec::with_capacity(votes.len());
+    for &(position, signature) in votes {
+        aggregation_bits.set(position, true).ok()?;
+        signatures.push(signature);
+    }
+    let mut committee_bits = CommitteeBits::default();
+    committee_bits.set(committee_index as usize, true).ok()?;
+    Some(Attestation {
+        aggregation_bits,
+        data: *data,
+        signature: bls::aggregate(&signatures).ok()?,
+        committee_bits,
+    })
+}
+
+impl AttestationPool {
+    /// Every data and committee the pool holds votes or an aggregate for,
+    /// narrowed to `slot` and `committee_index` when given, copied out so the
+    /// caller can aggregate them after releasing the lock.
+    ///
+    /// Holds the lock only for the copy, which is bounded by the pool's byte
+    /// budget and copies just the positions that voted; no signature is
+    /// aggregated under it.
+    pub fn snapshot(
+        &self,
+        slot: Option<Slot>,
+        committee_index: Option<CommitteeIndex>,
+    ) -> Vec<PoolEntrySnapshot> {
+        let wanted = |data: &AttestationData, committee: CommitteeIndex| {
+            slot.is_none_or(|slot| data.slot == slot)
+                && committee_index.is_none_or(|index| committee == index)
+        };
+        let mut entries: HashMap<(Root, CommitteeIndex), PoolEntrySnapshot> = HashMap::new();
+        for (&(data_root, committee), votes) in &self.votes {
+            if !wanted(&votes.data, committee) {
+                continue;
+            }
+            entries.insert(
+                (data_root, committee),
+                PoolEntrySnapshot {
+                    data: votes.data,
+                    committee_index: committee,
+                    committee_len: votes.signatures.len(),
+                    votes: votes
+                        .signatures
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(position, signature)| signature.map(|s| (position, s)))
+                        .collect(),
+                    recorded: None,
+                },
+            );
+        }
+        for (&(data_root, committee), aggregate) in &self.aggregates {
+            if !wanted(&aggregate.data, committee) {
+                continue;
+            }
+            entries
+                .entry((data_root, committee))
+                .or_insert_with(|| PoolEntrySnapshot {
+                    data: aggregate.data,
+                    committee_index: committee,
+                    committee_len: aggregate.aggregation_bits.len(),
+                    votes: Vec::new(),
+                    recorded: None,
+                })
+                .recorded = Some(aggregate.clone());
+        }
+        let mut entries: Vec<_> = entries.into_values().collect();
+        entries.sort_by_key(|entry| (entry.data.slot, entry.committee_index));
+        entries
     }
 }
 
@@ -294,5 +499,91 @@ mod tests {
         pool.insert(&vote(5, 0, 10), 0, 2);
         pool.insert(&vote(5 + preset::slots_per_epoch(), 0, 11), 0, 2);
         assert!(pool.aggregate(data(5).hash_tree_root(), 5, 0).is_none());
+    }
+
+    /// A new data and committee entry past the byte budget is refused, a
+    /// vote into an entry already held is not, and pruning gives the budget
+    /// back.
+    #[test]
+    fn the_pool_refuses_entries_past_its_byte_budget() {
+        let committee_len = 4;
+        let mut pool = AttestationPool::with_byte_budget(votes_bytes(committee_len));
+        let data = |slot: Slot, root: u8| AttestationData {
+            slot,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(root),
+            source: Checkpoint::default(),
+            target: Checkpoint::default(),
+        };
+        let vote = |data: AttestationData, attester| SingleAttestation {
+            committee_index: 0,
+            attester_index: attester,
+            data,
+            signature: BlsSignature::default(),
+        };
+        assert!(pool.insert(&vote(data(1, 1), 0), 0, committee_len));
+        assert!(pool.insert(&vote(data(1, 1), 1), 1, committee_len));
+        assert!(
+            !pool.insert(&vote(data(1, 1), 1), 1, committee_len),
+            "the position is taken"
+        );
+        assert!(
+            !pool.insert(&vote(data(1, 2), 0), 0, committee_len),
+            "a second entry is past the budget"
+        );
+        assert_eq!(pool.bytes(), votes_bytes(committee_len));
+
+        let later = 1 + preset::slots_per_epoch();
+        assert!(pool.insert(&vote(data(later, 3), 0), 0, committee_len));
+        assert_eq!(pool.bytes(), votes_bytes(committee_len));
+    }
+
+    /// The snapshot narrows by slot and committee, and aggregates outside the
+    /// lock to exactly what block production would pack from the same pool.
+    #[test]
+    fn a_snapshot_filters_and_aggregates_like_the_block_candidates() {
+        let mut pool = AttestationPool::default();
+        pool.insert(&vote(5, 0, 10), 0, 4);
+        pool.insert(&vote(5, 0, 11), 2, 4);
+        pool.insert(&vote(5, 3, 12), 1, 2);
+        pool.insert(&vote(6, 0, 13), 0, 3);
+
+        let all = pool.snapshot(None, None);
+        assert_eq!(all.len(), 3);
+        let mut from_snapshot: Vec<Attestation> = all
+            .iter()
+            .filter_map(PoolEntrySnapshot::best_aggregate)
+            .collect();
+        let mut candidates = pool.block_candidates();
+        let key =
+            |attestation: &Attestation| (attestation.data.slot, single_committee(attestation));
+        from_snapshot.sort_by_key(key);
+        candidates.sort_by_key(key);
+        assert_eq!(from_snapshot, candidates);
+
+        let slot_five = pool.snapshot(Some(5), None);
+        assert_eq!(slot_five.len(), 2);
+        let committee_zero = pool.snapshot(None, Some(0));
+        assert_eq!(committee_zero.len(), 2, "slots 5 and 6");
+        let one = pool.snapshot(Some(5), Some(0));
+        assert_eq!(one.len(), 1);
+        let aggregate = one[0].best_aggregate().unwrap();
+        assert_eq!(set_bits(&aggregate), 2);
+        assert!(pool.snapshot(Some(9), None).is_empty());
+    }
+
+    /// A recorded aggregate covering more members than the pooled votes wins,
+    /// as it does for block production.
+    #[test]
+    fn a_snapshot_prefers_the_better_covered_aggregate() {
+        let mut pool = AttestationPool::default();
+        pool.insert(&vote(5, 0, 10), 0, 4);
+        let mut wide = pool.aggregate(data(5).hash_tree_root(), 5, 0).unwrap();
+        for position in 1..4 {
+            wide.aggregation_bits.set(position, true).unwrap();
+        }
+        assert!(pool.insert_aggregate(wide.clone()));
+        let snapshot = pool.snapshot(Some(5), Some(0));
+        assert_eq!(snapshot[0].best_aggregate().unwrap(), wide);
     }
 }

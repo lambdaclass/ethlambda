@@ -7,6 +7,10 @@
 //! feature it can instead call an embedded ethrex's handlers directly (see
 //! [`crate::in_process`]).
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 use std::time::Duration;
 
 use ethlambda_types::beacon::containers::{deneb, gloas};
@@ -43,11 +47,8 @@ pub const ENGINE_GET_BLOBS_TIMEOUT: Duration = Duration::from_secs(1);
 ///
 /// execution-apis #958 (merged 2026-10-26) dropped `getPayload`'s timeout: the
 /// method "MUST respond immediately", and the consensus client "MAY abort such
-/// a call at its own discretion". One second is the value it replaced, and the
-/// one Nimbus uses (`GETPAYLOAD_TIMEOUT`, `el/el_manager.nim:53`) and Prysm
-/// uses before gloas (300 ms from gloas, `execution/engine_jsonrpc.go:116-118`
-/// and `:300-304`). Lighthouse (`engine_api/http.rs:52`) and Teku
-/// (`AbstractExecutionEngineClient.java:85`) allow 2 s.
+/// a call at its own discretion". One second is the timeout the
+/// specification named before that change.
 ///
 /// Not retried, unlike every other method: the payload is due at the start of
 /// the slot, so an answer a retry ladder could still get (seconds later) is
@@ -103,7 +104,17 @@ struct HttpTransport {
     http: reqwest::Client,
     endpoint: String,
     secret: JwtSecret,
+    /// What the most recent call learned about the execution client's
+    /// reachability, shared by every clone of the client.
+    connectivity: Arc<AtomicU8>,
 }
+
+/// [`HttpTransport::connectivity`]: no call has finished yet.
+const CONNECTIVITY_UNKNOWN: u8 = 0;
+/// The last call got an answer, a JSON-RPC error included.
+const CONNECTIVITY_ONLINE: u8 = 1;
+/// The last call got no answer: it could not connect, or timed out.
+const CONNECTIVITY_OFFLINE: u8 = 2;
 
 impl EngineClient {
     pub fn new(endpoint: String, secret: JwtSecret) -> Result<Self, EngineError> {
@@ -116,8 +127,27 @@ impl EngineClient {
                 http,
                 endpoint,
                 secret,
+                connectivity: Arc::new(AtomicU8::new(CONNECTIVITY_UNKNOWN)),
             }),
         })
+    }
+
+    /// Whether the execution client failed to answer the most recent call
+    /// any clone of this client made: it could not be reached, or did not
+    /// answer in time. An answer of any kind, a JSON-RPC error included, is
+    /// the client being online; so is not having called it yet.
+    ///
+    /// What the Beacon API reports as `el_offline`. The chain actor calls
+    /// the execution client at least once a slot, so the answer is current to
+    /// within about a slot. An embedded client is never offline.
+    pub fn is_offline(&self) -> bool {
+        match &self.transport {
+            Transport::Http(http) => {
+                http.connectivity.load(Ordering::Acquire) == CONNECTIVITY_OFFLINE
+            }
+            #[cfg(feature = "include-ethrex")]
+            Transport::InProcess(_) => false,
+        }
     }
 
     /// A client for an ethrex running in this process, driven through the
@@ -357,9 +387,8 @@ impl EngineClient {
     /// `engine_getPayloadV6`: [`Self::get_payload`] for Amsterdam, answering
     /// with `ExecutionPayloadV4` (`blockAccessList` and `slotNumber` included).
     ///
-    /// One attempt at [`ENGINE_GET_PAYLOAD_TIMEOUT`], like V5. Prysm tightens
-    /// its own to 300 ms from gloas; this keeps the second until an execution
-    /// client's gloas build times are known.
+    /// One attempt at [`ENGINE_GET_PAYLOAD_TIMEOUT`], like V5: the second is
+    /// kept until execution clients' gloas build times are known.
     pub async fn get_payload_v6(
         &self,
         payload_id: crate::building::PayloadId,
@@ -548,7 +577,9 @@ impl HttpTransport {
         let mut last = EngineError::Transport("no attempt was made".to_string());
 
         for attempt in 1..=attempts {
-            match self.call_once(method, &params, timeout).await {
+            let outcome = self.call_once(method, &params, timeout).await;
+            self.record_connectivity(&outcome);
+            match outcome {
                 Ok(value) => return Ok(value),
                 // An answer, not a failure to get one. Do not retry.
                 Err(err @ EngineError::Rpc { .. }) => return Err(err),
@@ -564,6 +595,18 @@ impl HttpTransport {
         }
 
         Err(last)
+    }
+
+    /// Record whether `outcome` came from an execution client that answered.
+    /// A failure that never reached it (signing the token) says nothing
+    /// either way and leaves the record alone.
+    fn record_connectivity<T>(&self, outcome: &Result<T, EngineError>) {
+        let state = match outcome {
+            Err(EngineError::Transport(_) | EngineError::Timeout(_)) => CONNECTIVITY_OFFLINE,
+            Ok(_) | Err(EngineError::Rpc { .. } | EngineError::Decode(_)) => CONNECTIVITY_ONLINE,
+            Err(EngineError::Jwt(_) | EngineError::EnvelopeMismatch(_)) => return,
+        };
+        self.connectivity.store(state, Ordering::Release);
     }
 
     async fn call_once<T: serde::de::DeserializeOwned>(
@@ -711,6 +754,21 @@ mod tests {
         assert!(params[0].get("headBlockHash").is_some());
         assert!(params[1].is_null());
         assert_eq!(params[2], "0x01020000000000000000000000000000");
+    }
+
+    /// A client that has made no call is not offline; one whose last call
+    /// could not connect is, and every clone sees it.
+    #[tokio::test]
+    async fn an_unreachable_execution_client_reads_as_offline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let client = EngineClient::new(endpoint, JwtSecret::new([7; 32])).unwrap();
+        let clone = client.clone();
+        assert!(!client.is_offline(), "no call made yet");
+        assert!(client.exchange_capabilities(&[]).await.is_err());
+        assert!(client.is_offline());
+        assert!(clone.is_offline());
     }
 
     #[test]

@@ -3,19 +3,25 @@
 //! how an aggregator gets them back combined; and
 //! `POST /eth/v2/validator/aggregate_and_proofs`, how it publishes the result.
 //!
-//! Each attestation is checked against the electra `beacon_attestation_{subnet_id}`
-//! gossip conditions (p2p-interface) that can be evaluated here (gloas's
-//! payload-status rule on `data.index` too, at a gloas slot), then
-//! published on its subnet. Validating before publishing is not optional: a
-//! peer that relays invalid attestations has its gossipsub score cut, and
-//! enough of that disconnects it.
+//! Each attestation is checked against the `beacon_attestation_{subnet_id}`
+//! gossip conditions through the very functions gossip runs
+//! (`gossip::attestation::cheap_checks` and `checks_against_vote_state`):
+//! against the voted block's own state rather than the head's, so a vote on a
+//! competing branch is judged by its branch's committees; signature before any
+//! committee is derived; target and finalized ancestry; and gloas's
+//! payload-status rule at a gloas slot. Then it is published on its subnet.
+//! Validating before publishing is not optional: a peer that relays invalid
+//! attestations has its gossipsub score cut, and enough of that disconnects
+//! it.
 //!
-//! Conditions not checked, each because it needs state this node does not
-//! keep: the "first valid attestation from this validator for this target
-//! epoch" deduplication (no seen cache; the validator client already signs at
-//! most once per slot), and "the target is a descendant of the finalized
-//! checkpoint" (the voted block being in the store already implies it, since
-//! only blocks descending from finalization are imported).
+//! Gossip's "first valid attestation from this validator for this target
+//! epoch" holds across this API's requests through the
+//! [`SubmissionLedger`]: a repeat of a published attestation is a success
+//! that publishes nothing, and a different one for the same epoch is refused.
+//! Nothing is pooled, marked live or reported before its publish was handed
+//! to the network actor (see `beacon::submissions`).
+
+use std::borrow::Cow;
 
 use axum::{
     Extension, Router,
@@ -28,24 +34,20 @@ use axum::{
 use ethlambda_blockchain::EventBus;
 use ethlambda_engine::EngineClient;
 use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
-use ethlambda_state_transition::beacon::{
-    bls,
-    gossip::attestation::compute_subnet_for_attestation,
-    gossip::{IgnoreReason, Outcome, RejectReason, aggregate, verify_attestation_payload_status},
-    helpers::accessors::{CommitteeCacheExt as _, get_domain_from_schedule},
+use ethlambda_state_transition::beacon::gossip::{
+    IgnoreReason, Outcome, RejectReason, aggregate, attestation,
 };
-use ethlambda_storage::Store;
+use ethlambda_storage::{CacheKey, Store};
 use ethlambda_types::{
     beacon::{
-        constants::{DOMAIN_BEACON_ATTESTER, MAXIMUM_GOSSIP_CLOCK_DISPARITY},
         containers::{
-            BeaconState, SignedAggregateAndProof,
+            SignedAggregateAndProof,
             electra::{self, SingleAttestation},
             gloas,
         },
         fork::ForkName,
-        primitives::{CommitteeIndex, Epoch, Root, Slot},
-        signing::{compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch},
+        primitives::{CommitteeIndex, Root, Slot, ValidatorIndex},
+        signing::compute_epoch_at_slot,
     },
     primitives::HashTreeRoot as _,
 };
@@ -54,8 +56,11 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::beacon::{
-    ApiError, decode_list, emit_accepted,
-    validator::{head, require_execution_client, require_validated},
+    ApiError,
+    admission::RpcAdmission,
+    decode_list, emit_accepted,
+    submissions::{Reservation, SubmissionLedger},
+    validator::{require_execution_client, require_validated},
 };
 use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
 
@@ -63,7 +68,7 @@ pub(crate) fn routes() -> Router<Store> {
     Router::new()
         .route(
             "/eth/v2/beacon/pool/attestations",
-            post(post_pool_attestations),
+            get(get_pool_attestations).post(post_pool_attestations),
         )
         .route(
             "/eth/v2/validator/aggregate_attestation",
@@ -75,26 +80,20 @@ pub(crate) fn routes() -> Router<Store> {
         )
 }
 
-/// What validating a submitted attestation establishes about it: where it is
-/// published, and where it sits in its committee, which the pool needs.
-struct Checked {
-    subnet_id: u64,
-    committee_position: usize,
-    committee_len: usize,
-}
-
 /// One rejected attestation, in the Beacon API's `IndexedErrorMessage` shape:
 /// its position in the submitted array, and why.
 #[derive(Debug, Serialize)]
 pub(crate) struct Failure {
     pub(crate) index: usize,
-    pub(crate) message: std::borrow::Cow<'static, str>,
+    pub(crate) message: Cow<'static, str>,
 }
 
 async fn post_pool_attestations(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     events: Option<Extension<EventBus>>,
+    ledger: Option<Extension<SubmissionLedger>>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -106,66 +105,125 @@ async fn post_pool_attestations(
         Ok(attestations) => attestations,
         Err(err) => return err.into_response(),
     };
-    let (_head_root, state) = match head(&store) {
-        Ok(found) => found,
-        Err(err) => return err.into_response(),
-    };
-
+    let ledger = SubmissionLedger::of(ledger);
+    let admission = RpcAdmission::of(admission);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0);
+
+    // The checks that read only the message and the clock, and the ledger's
+    // record of what this API already published, before anything costs a
+    // pairing.
     let mut failures = Vec::new();
+    let mut pending = Vec::new();
     for (index, attestation) in attestations.into_iter().enumerate() {
         let slot = attestation.data.slot;
         let validator = attestation.attester_index;
-        let checked = if header_matches_slot(&store, header_fork, slot) {
-            validate(&store, &state, &attestation, now_ms)
+        let data_root = attestation.data.hash_tree_root();
+        let cheap = if header_matches_slot(&store, header_fork, slot) {
+            attestation::cheap_checks(&no_seen_votes(), &store, &attestation, now_ms)
+                .map_err(failure_message)
         } else {
-            Err("Eth-Consensus-Version does not match the attestation slot's fork")
+            Err("Eth-Consensus-Version does not match the attestation slot's fork".into())
         };
-        // Pooled as well as published: gossip never delivers a node its own
-        // messages, so without this an aggregator served by this node would
-        // be missing its own validator client's votes.
-        let published = checked.and_then(|checked| {
-            // Live for liveness too: gossip never delivers this node its own
-            // validator clients' messages, so this is where it sees them.
-            store
-                .observed_liveness()
-                .record(attestation.data.target.epoch, validator);
-            store.attestation_pool().insert(
-                &attestation,
-                checked.committee_position,
-                checked.committee_len,
-            );
-            // The event needs its own copy, since the attestation moves into
-            // the publish; made only when a client is subscribed, as a batch
-            // can carry a whole validator client's votes.
-            let for_event = events
-                .as_deref()
-                .is_some_and(EventBus::has_subscribers)
-                .then(|| attestation.clone());
-            p2p.publish_beacon_attestation(checked.subnet_id, attestation)
-                .map(|()| {
-                    // The `(from P2P or API)` half of `single_attestation`.
-                    if let Some(attestation) = for_event {
-                        emit_accepted(events.as_deref(), || {
-                            GossipEvent::SingleAttestation(Box::new(attestation))
-                        });
-                    }
-                })
-                .map_err(|_| "the network actor is not running")
+        let held = cheap.and_then(|()| {
+            ledger
+                .check_attestation(attestation.data.target.epoch, validator, data_root)
+                .map_err(Cow::Borrowed)
         });
-        match published {
-            Ok(()) => debug!(%slot, validator, "Accepted attestation for gossip"),
+        match held {
+            Ok(Reservation::Fresh(_)) => pending.push((index, attestation, data_root)),
+            Ok(Reservation::AlreadyPublished) => {
+                debug!(%slot, validator, "Attestation already published; not republishing");
+            }
             Err(message) => {
-                warn!(%slot, validator, reason = message, "Refused a submitted attestation");
+                warn!(%slot, validator, reason = %message, "Refused a submitted attestation");
+                failures.push(Failure { index, message });
+            }
+        }
+    }
+
+    // The checks against the voted block's state, signature first, on the
+    // blocking pool under the API's job gate.
+    let checked = {
+        let store = store.clone();
+        let batch: Vec<_> = pending
+            .iter()
+            .map(|(_, attestation, _)| attestation.clone())
+            .collect();
+        admission
+            .jobs
+            .run_blocking(move || {
+                batch
+                    .iter()
+                    .map(|attestation| check_against_vote_state(&store, attestation))
+                    .collect::<Vec<_>>()
+            })
+            .await
+    };
+    let checked = match checked {
+        Ok(checked) => checked,
+        Err(err) => return err.into_response(),
+    };
+
+    // Claim, publish, commit, with no `.await` once the claim exists, so
+    // neither a failed publish nor a cancelled request leaves a claim behind;
+    // only then is the attestation pooled, marked live and reported. Taking
+    // the claim may await another request's in-flight publish of the
+    // identical attestation, before this one holds anything.
+    for ((index, attestation, data_root), verdict) in pending.into_iter().zip(checked) {
+        let slot = attestation.data.slot;
+        let validator = attestation.attester_index;
+        let epoch = attestation.data.target.epoch;
+        let checked = match verdict {
+            Ok(checked) => checked,
+            Err(message) => {
+                warn!(%slot, validator, reason = %message, "Refused a submitted attestation");
+                failures.push(Failure { index, message });
+                continue;
+            }
+        };
+        let claim = match ledger.claim_attestation(epoch, validator, data_root).await {
+            Ok(Reservation::Fresh(Some(claim))) => claim,
+            Ok(Reservation::Fresh(None) | Reservation::AlreadyPublished) => {
+                debug!(%slot, validator, "Attestation already published; not republishing");
+                continue;
+            }
+            Err(message) => {
                 failures.push(Failure {
                     index,
                     message: message.into(),
                 });
+                continue;
             }
+        };
+        if p2p
+            .publish_beacon_attestation(checked.subnet_id, attestation.clone())
+            .is_err()
+        {
+            failures.push(Failure {
+                index,
+                message: "the network actor is not running".into(),
+            });
+            continue;
         }
+        claim.commit();
+        // Live for liveness too: gossip never delivers this node its own
+        // validator clients' messages, so this is where it sees them.
+        store.observed_liveness().record(epoch, validator);
+        // Pooled as well as published, for the same reason: without this an
+        // aggregator served by this node would miss its own client's votes.
+        store.attestation_pool().insert(
+            &attestation,
+            checked.committee_position,
+            checked.committee_len,
+        );
+        // The `(from P2P or API)` half of `single_attestation`.
+        emit_accepted(events.as_deref(), || {
+            GossipEvent::SingleAttestation(Box::new(attestation))
+        });
+        debug!(%slot, validator, "Accepted attestation for gossip");
     }
 
     batch_response(
@@ -174,121 +232,88 @@ async fn post_pool_attestations(
     )
 }
 
-/// Where `attestation` belongs, if it passes every gossip condition
-/// this node can check, or the first one it fails.
-///
-/// `state` is the fork-choice head's post-state, whose shuffling is the
-/// attestation's for any target epoch from the head's previous to its next.
-/// The committees come from the store's shared cache, which the chain actor
-/// fills too, so a batch of one slot's attestations derives its shuffling at
-/// most once.
-fn validate(
-    store: &Store,
-    state: &BeaconState,
-    attestation: &SingleAttestation,
-    now_ms: u64,
-) -> Result<Checked, &'static str> {
-    let data = &attestation.data;
-    let config = store.config();
-
-    // [IGNORE] Not from the future, and from the current or previous epoch,
-    // both with MAXIMUM_GOSSIP_CLOCK_DISPARITY of allowance (deneb's form).
-    let slot_start_ms = config
-        .genesis_time_ms()
-        .saturating_add(data.slot.saturating_mul(config.slot_duration_ms));
-    if slot_start_ms > now_ms + MAXIMUM_GOSSIP_CLOCK_DISPARITY {
-        return Err("attestation slot is in the future");
-    }
-    let clock_epoch = |ms: u64| {
-        let slot = ms.saturating_sub(config.genesis_time_ms()) / config.slot_duration_ms.max(1);
-        compute_epoch_at_slot(slot)
-    };
-    let earliest_epoch = clock_epoch(now_ms.saturating_sub(MAXIMUM_GOSSIP_CLOCK_DISPARITY));
-    let attestation_epoch = compute_epoch_at_slot(data.slot);
-    if attestation_epoch + 1 < earliest_epoch {
-        return Err("attestation is older than the previous epoch");
-    }
-
-    // [REJECT] data.index == 0 (electra), or at a gloas slot 0 or 1, the
-    // payload-present flag; the target epoch is the slot's.
-    let at_gloas = config.fork_at_epoch(attestation_epoch) == ForkName::Gloas;
-    if at_gloas {
-        if data.index > 1 {
-            return Err("data.index must be 0 or 1 from gloas on");
-        }
-    } else if data.index != 0 {
-        return Err("data.index must be zero from electra on");
-    }
-    if data.target.epoch != attestation_epoch {
-        return Err("target epoch does not match the attestation slot");
-    }
-
-    // The head state's shuffling covers its previous, current and next epoch.
-    let state_epoch = compute_epoch_at_slot(state.slot());
-    if data.target.epoch + 1 < state_epoch || data.target.epoch > state_epoch + 1 {
-        return Err("target epoch is too far from this node's head to check");
-    }
-
-    // [IGNORE] The voted block has been seen. [REJECT] The target is that
-    // block's checkpoint for the target epoch.
-    if !store.has_block(&data.beacon_block_root) {
-        return Err("the voted block is unknown to this node");
-    }
-    if checkpoint_block(store, data.beacon_block_root, data.target.epoch) != Some(data.target.root)
-    {
-        return Err("target root is not the voted block's checkpoint");
-    }
-    // [New in Gloas:EIP7732] The payload flag agrees with what this node knows
-    // of the voted block's payload.
-    if at_gloas {
-        verify_attestation_payload_status(store, data).map_err(payload_status_failure)?;
-    }
-
-    // [REJECT] The committee index is in range, and the attester is in it.
-    let epoch_committees = store.committee_cache().committees(state, data.target.epoch);
-    let committees_per_slot = epoch_committees.committees_per_slot();
-    if attestation.committee_index >= committees_per_slot {
-        return Err("committee index is out of range");
-    }
-    let committee = epoch_committees
-        .committee(data.slot, attestation.committee_index)
-        .map_err(|_| "committee computation failed")?;
-    let committee_position = committee
-        .iter()
-        .position(|&member| member == attestation.attester_index)
-        .ok_or("attester is not in the named committee")?;
-    let committee_len = committee.len();
-
-    // [REJECT] The signature is valid, under the attester domain at the target
-    // epoch. The schedule's domain, not the head state's: the head may still be
-    // the previous fork's while the target epoch's first slots are empty.
-    let pubkey = bls::IndexedPubkey {
-        index: attestation.attester_index,
-        pubkey: state
-            .validator(attestation.attester_index)
-            .map_err(|_| "attester index is unknown")?
-            .pubkey,
-    };
-    let domain =
-        get_domain_from_schedule(&config, state, DOMAIN_BEACON_ATTESTER, data.target.epoch);
-    let signing_root = compute_signing_root(data.hash_tree_root(), domain);
-    if !bls::verify(&pubkey, signing_root, &attestation.signature) {
-        return Err("invalid signature");
-    }
-
-    Ok(Checked {
-        subnet_id: compute_subnet_for_attestation(
-            committees_per_slot,
-            data.slot,
-            attestation.committee_index,
-            &config,
-        ),
-        committee_position,
-        committee_len,
-    })
+/// An empty seen cache for [`attestation::cheap_checks`]: the API applies
+/// gossip's first-vote rule through its [`SubmissionLedger`] instead.
+fn no_seen_votes() -> attestation::SeenAttestations {
+    attestation::SeenAttestations::new(std::num::NonZeroUsize::MIN)
 }
 
-/// Why a gloas vote failed [`verify_attestation_payload_status`]. The gossip
+/// Gossip's stateful rules for `attestation`, against the voted block's own
+/// post-state: the one in memory, or rebuilt from storage. A vote whose
+/// target epoch is past that state's lookahead is refused rather than judged
+/// by committees the state cannot give yet.
+fn check_against_vote_state(
+    store: &Store,
+    attestation: &SingleAttestation,
+) -> Result<attestation::CheckedAttestation, Cow<'static, str>> {
+    let root = attestation.data.beacon_block_root;
+    let held = store.try_has_block(&root).map_err(|err| {
+        warn!(%err, "Reading a voted block failed");
+        Cow::Borrowed("the voted block could not be read")
+    })?;
+    if !held {
+        return Err("the voted block is unknown to this node".into());
+    }
+    let state = match store.cached_state(CacheKey::BlockState(root)) {
+        Some(state) => state,
+        None => store
+            .get_state(&root)
+            .map_err(|err| {
+                warn!(%err, "Reading a voted block's state failed");
+                Cow::Borrowed("the voted block's state could not be read")
+            })?
+            .ok_or("the voted block's state is not available")?,
+    };
+    if attestation.data.target.epoch > compute_epoch_at_slot(state.slot()) + 1 {
+        return Err("the voted block is too far behind the target epoch to check".into());
+    }
+    attestation::checks_against_vote_state(store, &state, attestation, None)
+        .map_err(failure_message)
+}
+
+/// Why a submitted attestation failed a gossip rule, in words a validator
+/// client operator can act on.
+fn failure_message(outcome: Outcome) -> Cow<'static, str> {
+    let message = match outcome {
+        Outcome::Reject(RejectReason::BadSignature) => "invalid signature",
+        Outcome::Reject(RejectReason::NotInCommittee) => "attester is not in the named committee",
+        Outcome::Reject(RejectReason::CommitteeIndex) => "committee index is out of range",
+        Outcome::Reject(RejectReason::UnknownValidator) => "attester index is unknown",
+        Outcome::Reject(RejectReason::TargetNotAncestor) => {
+            "target root is not the voted block's checkpoint"
+        }
+        Outcome::Reject(RejectReason::EpochMismatch) => {
+            "target epoch does not match the attestation slot"
+        }
+        Outcome::Reject(RejectReason::DataIndexOutOfRange) => {
+            "data.index must be 0 or 1 from gloas on"
+        }
+        Outcome::Reject(RejectReason::NonZeroDataIndex) => {
+            "data.index must be zero from electra on"
+        }
+        Outcome::Ignore(IgnoreReason::FutureSlot) => "attestation slot is in the future",
+        Outcome::Ignore(IgnoreReason::OutsideEpochWindow) => {
+            "attestation is older than the previous epoch"
+        }
+        Outcome::Ignore(IgnoreReason::FinalizedNotAncestor) => {
+            "the voted block does not descend from the finalized checkpoint"
+        }
+        Outcome::Ignore(IgnoreReason::AncestryUnknown) => {
+            "the voted block's ancestry could not be checked"
+        }
+        outcome @ (Outcome::Reject(RejectReason::SameSlotPayloadFlag)
+        | Outcome::Ignore(IgnoreReason::PayloadEnvelopeUnseen)
+        | Outcome::Ignore(IgnoreReason::PayloadOptimistic)) => payload_status_failure(outcome),
+        other => {
+            let (verdict, reason) = other.labels();
+            return format!("{verdict}: {reason}").into();
+        }
+    };
+    message.into()
+}
+
+/// Why a gloas vote failed gossip's payload-status rule
+/// (`gossip::verify_attestation_payload_status`). The gossip
 /// rule's `IGNORE`s are failures here too: a vote this node would not
 /// propagate must not be published on a validator client's say-so.
 fn payload_status_failure(outcome: Outcome) -> &'static str {
@@ -363,9 +388,17 @@ pub(crate) fn batch_response(failures: Vec<Failure>, message: &'static str) -> R
 /// would say nothing about these; what it guards against, a second aggregate
 /// for one aggregator and epoch, the validator client already guards against
 /// by signing one per duty.
+///
+/// The body is decoded and every aggregate checked (three signatures each)
+/// on the blocking pool under the API's job gate. Then, per aggregate,
+/// publish first and accept after (`beacon::submissions`): only once the
+/// publish was handed to the network actor are the aggregator and its
+/// attesters marked live and the aggregate pooled for block production, so a
+/// failed publish leaves nothing behind.
 async fn post_aggregate_and_proofs(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -373,85 +406,125 @@ async fn post_aggregate_and_proofs(
         Ok(fork) => fork,
         Err(err) => return err.into_response(),
     };
-    // Gloas's aggregate is its own container, so the header picks the decoder.
-    let aggregates: Result<Vec<SignedAggregateAndProof>, ApiError> =
-        if header_fork == ForkName::Gloas {
-            decode_list::<gloas::SignedAggregateAndProof>(&headers, &body).map(|signed| {
-                signed
-                    .into_iter()
-                    .map(SignedAggregateAndProof::Gloas)
-                    .collect()
-            })
-        } else {
-            decode_list::<electra::SignedAggregateAndProof>(&headers, &body).map(|signed| {
-                signed
-                    .into_iter()
-                    .map(SignedAggregateAndProof::Electra)
-                    .collect()
-            })
-        };
-    let aggregates = match aggregates {
-        Ok(aggregates) => aggregates,
-        Err(err) => return err.into_response(),
+    let checking = store.clone();
+    let checked = RpcAdmission::of(admission)
+        .jobs
+        .run_blocking(move || check_aggregates(&checking, header_fork, &headers, &body))
+        .await;
+    let checked = match checked {
+        Ok(Ok(checked)) => checked,
+        Ok(Err(err)) | Err(err) => return err.into_response(),
     };
 
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0);
-    let capacity = std::num::NonZeroUsize::MIN;
     let mut failures = Vec::new();
-    for (index, aggregate) in aggregates.into_iter().enumerate() {
+    for (index, aggregate, verdict) in checked {
         let slot = aggregate.slot();
         let aggregator = aggregate.aggregator_index();
-        let seen = aggregate::SeenAggregates::new(capacity, capacity);
-        // The stateful checks resolve the aggregate's bits to the validators
-        // behind them, which the chain actor applies to fork choice once the
-        // network actor hands it over.
-        let checked = if header_matches_slot(&store, header_fork, slot) {
-            aggregate::cheap_checks(&seen, &store, &aggregate, now_ms)
-                .and_then(|()| aggregate::stateful_checks(&store, &aggregate))
-                .map_err(|outcome: Outcome| {
-                    warn!(%slot, aggregator, ?outcome, "Refused a submitted aggregate");
-                    "aggregate failed validation"
-                })
-        } else {
-            Err("Eth-Consensus-Version does not match the aggregate slot's fork")
-        };
-        let published = checked.and_then(|attesting_indices| {
-            // The aggregator and every attester its signature verified are
-            // live, as when P2P accepts a gossip aggregate.
-            let (epoch, _root) = aggregate.target();
-            let live = std::iter::once(aggregator).chain(attesting_indices.iter().copied());
-            store.observed_liveness().record_all(epoch, live);
-            // Recorded for block production, which packs the aggregates this
-            // node has validated. The pool holds electra's shape, which a
-            // gloas aggregate converts to.
-            let pooled = match &aggregate {
-                SignedAggregateAndProof::Electra(signed) => Some(signed.message.aggregate.clone()),
-                SignedAggregateAndProof::Gloas(signed) => {
-                    electra::Attestation::try_from(&signed.message.aggregate).ok()
-                }
-                SignedAggregateAndProof::Phase0(_) => None,
-            };
-            if let Some(pooled) = pooled {
-                store.attestation_pool().insert_aggregate(pooled);
+        let attesting_indices = match verdict {
+            Ok(attesting_indices) => attesting_indices,
+            Err(message) => {
+                failures.push(Failure {
+                    index,
+                    message: message.into(),
+                });
+                continue;
             }
-            p2p.publish_beacon_aggregate(aggregate, attesting_indices)
-                .map_err(|_| "the network actor is not running")
-        });
-        match published {
-            Ok(()) => debug!(%slot, aggregator, "Accepted aggregate for gossip"),
-            Err(message) => failures.push(Failure {
+        };
+        let (epoch, _root) = aggregate.target();
+        // The pool holds electra's shape, which a gloas aggregate converts
+        // to. Taken before the publish, which consumes the aggregate.
+        let pooled = match &aggregate {
+            SignedAggregateAndProof::Electra(signed) => Some(signed.message.aggregate.clone()),
+            SignedAggregateAndProof::Gloas(signed) => {
+                electra::Attestation::try_from(&signed.message.aggregate).ok()
+            }
+            SignedAggregateAndProof::Phase0(_) => None,
+        };
+        // The chain actor applies the attesting indices the checks resolved,
+        // once the network actor hands them over with the aggregate.
+        if p2p
+            .publish_beacon_aggregate(aggregate, attesting_indices.clone())
+            .is_err()
+        {
+            failures.push(Failure {
                 index,
-                message: message.into(),
-            }),
+                message: "the network actor is not running".into(),
+            });
+            continue;
         }
+        // Published: the aggregator and every attester its signature
+        // verified are live, as when P2P accepts a gossip aggregate, and the
+        // aggregate is recorded for block production, which packs the
+        // aggregates this node has validated.
+        let live = std::iter::once(aggregator).chain(attesting_indices.iter().copied());
+        store.observed_liveness().record_all(epoch, live);
+        if let Some(pooled) = pooled {
+            store.attestation_pool().insert_aggregate(pooled);
+        }
+        debug!(%slot, aggregator, "Accepted aggregate for gossip");
     }
     batch_response(
         failures,
         "some aggregates failed validation and were not published",
     )
+}
+
+/// One submitted aggregate's position, the aggregate, and its verdict: the
+/// attesting indices its checks resolved, or why it failed.
+type CheckedAggregate = (
+    usize,
+    SignedAggregateAndProof,
+    Result<Vec<ValidatorIndex>, &'static str>,
+);
+
+/// [`post_aggregate_and_proofs`]'s decode and checks, on the blocking pool.
+/// A body that does not decode fails the request; an aggregate that fails a
+/// check fails only itself.
+fn check_aggregates(
+    store: &Store,
+    header_fork: ForkName,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Vec<CheckedAggregate>, ApiError> {
+    // Gloas's aggregate is its own container, so the header picks the decoder.
+    let aggregates: Vec<SignedAggregateAndProof> = if header_fork == ForkName::Gloas {
+        decode_list::<gloas::SignedAggregateAndProof>(headers, body)?
+            .into_iter()
+            .map(SignedAggregateAndProof::Gloas)
+            .collect()
+    } else {
+        decode_list::<electra::SignedAggregateAndProof>(headers, body)?
+            .into_iter()
+            .map(SignedAggregateAndProof::Electra)
+            .collect()
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let capacity = std::num::NonZeroUsize::MIN;
+    Ok(aggregates
+        .into_iter()
+        .enumerate()
+        .map(|(index, aggregate)| {
+            let slot = aggregate.slot();
+            let aggregator = aggregate.aggregator_index();
+            let seen = aggregate::SeenAggregates::new(capacity, capacity);
+            // The stateful checks resolve the aggregate's bits to the
+            // validators behind them.
+            let verdict = if header_matches_slot(store, header_fork, slot) {
+                aggregate::cheap_checks(&seen, store, &aggregate, now_ms)
+                    .and_then(|()| aggregate::stateful_checks(store, &aggregate))
+                    .map_err(|outcome: Outcome| {
+                        warn!(%slot, aggregator, ?outcome, "Refused a submitted aggregate");
+                        "aggregate failed validation"
+                    })
+            } else {
+                Err("Eth-Consensus-Version does not match the aggregate slot's fork")
+            };
+            (index, aggregate, verdict)
+        })
+        .collect())
 }
 
 #[derive(Debug, Deserialize)]
@@ -538,17 +611,82 @@ async fn get_aggregate_attestation(
     with_consensus_version(response, fork)
 }
 
-/// The root of the latest block at or before `epoch`'s first slot on the chain
-/// ending in `root`: the spec's `get_checkpoint_block`, walked through the
-/// store's block index. `None` if the walk leaves the stored chain.
-fn checkpoint_block(store: &Store, mut root: Root, epoch: Epoch) -> Option<Root> {
-    let boundary = compute_start_slot_at_epoch(epoch);
-    loop {
-        let (slot, parent) = store.block_entry(&root)?;
-        if slot <= boundary {
-            return Some(root);
+/// A fork-versioned body without the optimistic and finalized flags, which
+/// the pool routes do not carry.
+#[derive(Serialize)]
+struct Versioned<T> {
+    version: &'static str,
+    data: T,
+}
+
+/// `GET /eth/v2/beacon/pool/attestations?slot=&committee_index=`: the best
+/// aggregate the pool makes for every data and committee it holds votes or a
+/// recorded aggregate for, narrowed by slot and by committee (the committee
+/// each entry was pooled under, which from electra on is not `data.index`).
+///
+/// The version is the fork of `slot`, or of the current slot without one.
+/// The pool takes votes only from electra on (it holds electra's container),
+/// so an earlier fork's answer is empty; a gloas answer is the same votes in
+/// gloas's container, whose JSON has the same shape. The pool's lock is held
+/// only to copy the matching entries out; the copy and the aggregation run
+/// on the blocking pool under the job gate.
+async fn get_pool_attestations(
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Response {
+    // JSON only; the route's POST half takes SSZ bodies, so the check is the
+    // GET handler's own rather than a route layer.
+    if let Err(err) = crate::beacon::require_json_accept(&headers) {
+        return err.into_response();
+    }
+    let (slot, committee_index) = match (
+        crate::beacon::query_u64(&pairs, "slot"),
+        crate::beacon::query_u64(&pairs, "committee_index"),
+    ) {
+        (Ok(slot), Ok(committee_index)) => (slot, committee_index),
+        (Err(err), _) | (_, Err(err)) => return err.into_response(),
+    };
+    let fork_slot = slot.unwrap_or_else(|| crate::beacon::node::wall_slot(&store));
+    let fork = store
+        .config()
+        .fork_at_epoch(compute_epoch_at_slot(fork_slot));
+    let admission = RpcAdmission::of(admission);
+    let encoded = admission
+        .jobs
+        .run_blocking(move || {
+            // The copy runs here too, off the async workers: unfiltered, it
+            // copies up to the pool's byte budget.
+            let snapshot = if fork >= ForkName::Electra && fork != ForkName::Lean {
+                store.attestation_pool().snapshot(slot, committee_index)
+            } else {
+                Vec::new()
+            };
+            let aggregates = snapshot
+                .iter()
+                .filter_map(ethlambda_storage::pools::PoolEntrySnapshot::best_aggregate);
+            if fork == ForkName::Gloas {
+                let data: Vec<gloas::Attestation> =
+                    aggregates.map(|aggregate| (&aggregate).into()).collect();
+                crate::beacon::to_json_bytes(&Versioned {
+                    version: fork.as_str(),
+                    data,
+                })
+            } else {
+                let data: Vec<electra::Attestation> = aggregates.collect();
+                crate::beacon::to_json_bytes(&Versioned {
+                    version: fork.as_str(),
+                    data,
+                })
+            }
+        })
+        .await;
+    match encoded {
+        Ok(Ok(bytes)) => {
+            with_consensus_version(crate::beacon::encoded_response(bytes, Encoding::Json), fork)
         }
-        root = parent;
+        Ok(Err(err)) | Err(err) => err.into_response(),
     }
 }
 
@@ -559,12 +697,19 @@ mod tests {
     use super::*;
     use crate::test_utils::{RecordingNetwork, idle_engine};
     use axum::{body::Body, http::Request};
+    use ethlambda_state_transition::beacon::gossip::attestation::compute_subnet_for_attestation;
+    use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt as _;
     use ethlambda_state_transition::beacon::helpers::{
         accessors::{get_beacon_committee, get_domain_from_schedule},
         test_state::{sign_for, with_signing_validators_at},
     };
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::containers::shared::{AttestationData, Checkpoint, Fork};
+    use ethlambda_types::beacon::{
+        constants::DOMAIN_BEACON_ATTESTER,
+        containers::BeaconState,
+        signing::{compute_signing_root, compute_start_slot_at_epoch},
+    };
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
@@ -601,6 +746,18 @@ mod tests {
             BeaconState::Fulu(fulu) => fulu.slot = head_slot,
             BeaconState::Gloas(gloas) => gloas.slot = head_slot,
             _ => unreachable!("built as fulu or gloas"),
+        }
+        // The store finalizes its anchor at the anchor's own epoch
+        // (`beacon_store_with_config`), so the state's history names the
+        // anchor at that epoch's first slot, as a real checkpoint state's
+        // history names its checkpoint block: what the finalized-ancestry rule
+        // reads.
+        let anchor_root =
+            crate::test_utils::phase0_beacon_block(head_slot, Root::ZERO).message_hash_tree_root();
+        let finalized_start = compute_start_slot_at_epoch(compute_epoch_at_slot(head_slot));
+        if finalized_start < head_slot {
+            let ring = ethlambda_types::beacon::preset::slots_per_historical_root();
+            state.block_roots_mut()[finalized_start as usize % ring] = anchor_root;
         }
         let (store, head_root) = crate::test_utils::beacon_store_with_config(state.clone(), config);
         Fixture {
@@ -820,7 +977,17 @@ mod tests {
                     .contains(index)
             })
             .expect("a 64-validator epoch spreads validators over several slots");
+        // Signed by the outsider itself: the signature is checked first, as
+        // gossip checks it, so only a valid one reaches the committee check.
         wrong.attester_index = outsider;
+        let domain = get_domain_from_schedule(
+            &fixture.store.config(),
+            &fixture.state,
+            DOMAIN_BEACON_ATTESTER,
+            wrong.data.target.epoch,
+        );
+        let signing_root = compute_signing_root(wrong.data.hash_tree_root(), domain);
+        wrong.signature = sign_for(outsider as usize, signing_root);
         let (status, json) = submit(&fixture, &[wrong]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
@@ -1205,6 +1372,132 @@ mod tests {
 
     /// Gossip never delivers a node its own validator clients' messages, so a
     /// submission through this API is where the node sees them act.
+    /// Posts `attestations` through `app`, a router shared across calls.
+    async fn submit_through(
+        app: &Router,
+        attestations: &[SingleAttestation],
+        version: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::post("/eth/v2/beacon/pool/attestations")
+            .header("content-type", "application/json")
+            .header("eth-consensus-version", version)
+            .body(Body::from(serde_json::to_vec(attestations).unwrap()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json = if body.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        (status, json)
+    }
+
+    /// A router that remembers its submissions across requests, as the
+    /// node's does.
+    fn ledgered_app(fixture: &Fixture, events: Option<EventBus>) -> Router {
+        let network: RpcToP2PRef = fixture.network.clone();
+        let mut app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network))
+            .layer(Extension(SubmissionLedger::default()));
+        if let Some(events) = events {
+            app = app.layer(Extension(events));
+        }
+        app
+    }
+
+    /// #687: a publish the network actor did not take leaves no trace (not
+    /// pooled, not live, not reported, not recorded as published), so the
+    /// retry is validated and published afresh.
+    #[tokio::test]
+    async fn a_failed_publish_leaves_nothing_behind_and_the_retry_goes_out() {
+        let fixture = fixture();
+        let vote = attestation(&fixture, 0, 0);
+        let epoch = vote.data.target.epoch;
+        let events = EventBus::new(8);
+        let mut stream = events.subscribe();
+        let app = ledgered_app(&fixture, Some(events));
+
+        fixture
+            .network
+            .fail_publishes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (status, json) =
+            submit_through(&app, std::slice::from_ref(&vote), fixture.version).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json["failures"][0]["message"],
+            "the network actor is not running"
+        );
+        let data_root = vote.data.hash_tree_root();
+        let pooled = |store: &Store| {
+            store
+                .attestation_pool()
+                .aggregate(data_root, vote.data.slot, vote.committee_index)
+        };
+        assert!(pooled(&fixture.store).is_none(), "not pooled");
+        assert!(
+            !fixture
+                .store
+                .observed_liveness()
+                .is_live(epoch, vote.attester_index)
+        );
+        assert!(stream.try_recv().is_err(), "not reported");
+
+        fixture
+            .network
+            .fail_publishes
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (status, json) =
+            submit_through(&app, std::slice::from_ref(&vote), fixture.version).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(fixture.network.published.lock().unwrap().len(), 1);
+        assert!(pooled(&fixture.store).is_some());
+        assert!(
+            fixture
+                .store
+                .observed_liveness()
+                .is_live(epoch, vote.attester_index)
+        );
+        assert!(stream.try_recv().is_ok(), "reported once it went out");
+    }
+
+    /// Gossip's first-vote rule across the API's requests: the same vote again
+    /// is a success that publishes nothing, a different one for the epoch is
+    /// refused.
+    #[tokio::test]
+    async fn a_repeat_publishes_nothing_and_a_second_vote_for_the_epoch_is_refused() {
+        let fixture = fixture();
+        let vote = attestation(&fixture, 0, 0);
+        let app = ledgered_app(&fixture, None);
+        let (status, _) = submit_through(&app, std::slice::from_ref(&vote), fixture.version).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = submit_through(&app, std::slice::from_ref(&vote), fixture.version).await;
+        assert_eq!(status, StatusCode::OK, "a repeat is a success");
+        assert_eq!(
+            fixture.network.published.lock().unwrap().len(),
+            1,
+            "and is not published again"
+        );
+
+        // The same validator, another vote for the same target epoch: the
+        // head is the only block, so vote for it from a later slot.
+        let mut other = vote.clone();
+        other.data.source = Checkpoint {
+            epoch: other.data.source.epoch,
+            root: Root::repeat_byte(9),
+        };
+        let (status, json) = submit_through(&app, &[other], fixture.version).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json["failures"][0]["message"],
+            "the validator already attested to this target epoch"
+        );
+        assert_eq!(fixture.network.published.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn a_published_attestation_marks_its_attester_live() {
         let fixture = fixture();
@@ -1257,6 +1550,59 @@ mod tests {
         for validator in &committee {
             assert!(observed.is_live(epoch, *validator), "{validator}");
         }
+    }
+
+    /// Publish first, accept after: an aggregate whose publish fails is a
+    /// failure, and leaves neither a liveness mark nor a pooled aggregate
+    /// behind, so nothing reports a message that never went out.
+    #[tokio::test]
+    async fn a_failed_aggregate_publish_marks_nothing_live_and_pools_nothing() {
+        let builder = fixture();
+        let slot = builder.state.slot();
+        let committee = get_beacon_committee(&builder.state, slot, 0).unwrap();
+        let votes: Vec<SingleAttestation> = (0..committee.len())
+            .map(|position| attestation(&builder, 0, position))
+            .collect();
+        submit(&builder, &votes).await;
+        let data_root = votes[0].data.hash_tree_root();
+        let aggregate = builder
+            .store
+            .attestation_pool()
+            .aggregate(data_root, slot, 0)
+            .unwrap();
+
+        let fresh = fixture();
+        fresh
+            .network
+            .fail_publishes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let signed = signed_aggregate(&fresh, committee[0], aggregate);
+        let (status, json) = submit_aggregates(&fresh, std::slice::from_ref(&signed)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(
+            json["failures"][0]["message"],
+            "the network actor is not running"
+        );
+        assert!(fresh.network.aggregates.lock().unwrap().is_empty());
+        let epoch = compute_epoch_at_slot(slot);
+        let observed = fresh.store.observed_liveness();
+        for validator in &committee {
+            assert!(!observed.is_live(epoch, *validator), "{validator}");
+        }
+        assert!(
+            fresh.store.attestation_pool().block_candidates().is_empty(),
+            "nothing was pooled"
+        );
+
+        // The same aggregate, published, is accepted in full.
+        fresh
+            .network
+            .fail_publishes
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (status, json) = submit_aggregates(&fresh, std::slice::from_ref(&signed)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(observed.is_live(epoch, committee[0]));
+        assert_eq!(fresh.store.attestation_pool().block_candidates().len(), 1);
     }
 
     #[tokio::test]
@@ -1359,6 +1705,16 @@ mod tests {
             .store
             .insert_signed_block(block_root, block)
             .expect("insert gloas block");
+        // The block's post-state, which the votes are judged against: the
+        // head's, one slot on, in the same epoch and so with its committees.
+        let mut post = fixture.state.clone();
+        *post.slot_mut() = head_slot + 1;
+        post.latest_block_header_mut().slot = head_slot + 1;
+        post.latest_block_header_mut().parent_root = fixture.head_root;
+        fixture
+            .store
+            .insert_state(block_root, post)
+            .expect("insert the block's state");
         let slot = head_slot + 3;
         let roots = (block_root, block_root);
         let empty = attestation_for(&fixture, slot, roots, 0, 0, 0);
@@ -1566,7 +1922,8 @@ mod tests {
         )
     }
 
-    /// Nimbus submits its attestations this way.
+    /// The SSZ submission the Beacon API allows (`Content-Type:
+    /// application/octet-stream`).
     #[tokio::test]
     async fn attestations_are_accepted_as_ssz() {
         use libssz::SszEncode as _;
@@ -1610,7 +1967,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
-    /// Prysm publishes its aggregates as SSZ and falls back to JSON only on a 415.
+    /// SSZ aggregates are accepted as the Beacon API allows: a client that
+    /// sends SSZ first falls back to JSON only on a 415.
     #[tokio::test]
     async fn aggregates_are_accepted_as_ssz() {
         use libssz::SszEncode as _;
@@ -1679,5 +2037,150 @@ mod tests {
         let published = fixture.network.aggregates.lock().unwrap();
         assert_eq!(published.len(), 1);
         assert_eq!(published[0].0, SignedAggregateAndProof::Gloas(signed));
+    }
+
+    mod pool_get {
+        use super::*;
+        use ethlambda_state_transition::beacon::helpers::test_state::{
+            sign_for, with_signing_validators_at,
+        };
+        use ethlambda_types::beacon::{
+            config::Config,
+            containers::shared::{AttestationData, Checkpoint},
+        };
+
+        fn data(slot: Slot, index: u64) -> AttestationData {
+            AttestationData {
+                slot,
+                index,
+                beacon_block_root: Root::repeat_byte(1),
+                source: Checkpoint::default(),
+                target: Checkpoint {
+                    epoch: 0,
+                    root: Root::repeat_byte(2),
+                },
+            }
+        }
+
+        fn vote(attester: u64, committee_index: u64, data: AttestationData) -> SingleAttestation {
+            SingleAttestation {
+                committee_index,
+                attester_index: attester,
+                data,
+                signature: sign_for(attester as usize, data.hash_tree_root()),
+            }
+        }
+
+        /// A store on `fork` from epoch 0, its pool holding two votes for one
+        /// committee at slot 3, one for another committee at slot 3, and one
+        /// at slot 4.
+        fn store_with_votes(fork: ForkName) -> Store {
+            let config = Config::mainnet()
+                .with_fork_epoch(ForkName::Electra, 0)
+                .with_fork_epoch(fork, 0);
+            let state = with_signing_validators_at(fork, 64);
+            let (store, _) = crate::test_utils::beacon_store_with_config(state, config);
+            let mut pool = store.attestation_pool();
+            let payload_index = u64::from(fork == ForkName::Gloas);
+            assert!(pool.insert(&vote(0, 1, data(3, payload_index)), 0, 4));
+            assert!(pool.insert(&vote(1, 1, data(3, payload_index)), 2, 4));
+            assert!(pool.insert(&vote(2, 5, data(3, payload_index)), 1, 3));
+            assert!(pool.insert(&vote(3, 1, data(4, payload_index)), 0, 2));
+            drop(pool);
+            store
+        }
+
+        async fn get(store: &Store, query: &str) -> (StatusCode, HeaderMap, serde_json::Value) {
+            let response = routes()
+                .with_state(store.clone())
+                .oneshot(
+                    Request::get(format!("/eth/v2/beacon/pool/attestations{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (status, headers, serde_json::from_slice(&body).unwrap())
+        }
+
+        #[tokio::test]
+        async fn the_pool_is_filtered_by_slot_and_committee_and_aggregated() {
+            let store = store_with_votes(ForkName::Electra);
+            let (status, headers, all) = get(&store, "?slot=3").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers.get("eth-consensus-version").unwrap(), "electra");
+            assert_eq!(all["version"], "electra");
+            assert_eq!(
+                all["data"].as_array().unwrap().len(),
+                2,
+                "one per committee"
+            );
+
+            let (_, _, one) = get(&store, "?slot=3&committee_index=1").await;
+            let entries = one["data"].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            // Positions 0 and 2 of a 4-member committee: bits 0101 plus the
+            // bitlist's length bit, so 0x15.
+            assert_eq!(entries[0]["aggregation_bits"], "0x15");
+            assert_eq!(entries[0]["data"]["slot"], "3");
+            // Committee 1 named in the committee bits.
+            assert!(
+                entries[0]["committee_bits"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("0x02")
+            );
+            let expected = ethlambda_state_transition::beacon::bls::aggregate(&[
+                sign_for(0, data(3, 0).hash_tree_root()),
+                sign_for(1, data(3, 0).hash_tree_root()),
+            ])
+            .unwrap();
+            assert_eq!(
+                entries[0]["signature"],
+                format!("0x{}", hex::encode(expected.0))
+            );
+
+            let (_, _, by_committee) = get(&store, "?committee_index=1").await;
+            assert_eq!(
+                by_committee["data"].as_array().unwrap().len(),
+                2,
+                "slots 3 and 4"
+            );
+            let (_, _, none) = get(&store, "?slot=9").await;
+            assert_eq!(none["data"], serde_json::json!([]));
+            for query in ["?slot=x", "?committee_index=-1", "?slot=1&slot=2"] {
+                let (status, _, _) = get(&store, query).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            }
+        }
+
+        /// At a gloas slot the same votes come back in gloas's container, the
+        /// payload flag in `data.index` untouched, and filtering by committee
+        /// still reads the committee the vote was pooled under.
+        #[tokio::test]
+        async fn a_gloas_slot_is_served_gloas_attestations() {
+            let store = store_with_votes(ForkName::Gloas);
+            let (status, headers, body) = get(&store, "?slot=3&committee_index=5").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers.get("eth-consensus-version").unwrap(), "gloas");
+            assert_eq!(body["version"], "gloas");
+            let entries = body["data"].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["data"]["index"], "1");
+        }
+
+        /// The pool takes only electra-shaped votes, so a phase0 slot's
+        /// answer is empty and versioned by that fork.
+        #[tokio::test]
+        async fn a_slot_before_electra_has_an_empty_pool() {
+            let fixture = crate::test_utils::beacon_fixture(64);
+            let (status, headers, body) = get(&fixture.store, "?slot=65").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers.get("eth-consensus-version").unwrap(), "phase0");
+            assert_eq!(body["data"], serde_json::json!([]));
+        }
     }
 }

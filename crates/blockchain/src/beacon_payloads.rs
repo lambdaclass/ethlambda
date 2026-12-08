@@ -33,7 +33,7 @@ use ethlambda_engine::ForkchoiceStateV1;
 use ethlambda_state_transition::beacon::fork_choice::{
     self, PayloadStatus, PayloadStatusEnum, PayloadValidity,
 };
-use ethlambda_storage::Store;
+use ethlambda_storage::{Store, beacon_api_index::ExecutionVerdict};
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::{SignedBeaconBlock, gloas};
 use ethlambda_types::beacon::primitives::ExecutionBlockHash;
@@ -319,16 +319,34 @@ pub(crate) fn resolve_invalid_payload(
 /// otherwise.
 pub(crate) fn mark_payloads_validated(store: &mut Store, root: H256) {
     if !store.has_unvalidated_block_payloads() && !store.has_beacon_optimistic_roots() {
+        // Nothing left to validate in the scratch, but payloads finality
+        // pruned from it before their answer came may still carry a
+        // `NotValidated` record for the Beacon API; the cheap gate keeps the
+        // healthy case to one read.
+        if store.durable_verdicts_may_lag() {
+            store.promote_durable_ancestors(root);
+        }
         return;
     }
-    for block in el_chain(store, root) {
-        store.remove_beacon_optimistic_root(block);
+    let chain = el_chain(store, root);
+    for &block in &chain {
+        if store.is_beacon_optimistic(block) {
+            store.remove_beacon_optimistic_root(block);
+            // The Beacon API's durable record; consensus never reads it.
+            store.record_execution_verdict(block, ExecutionVerdict::Valid);
+        }
         if store.has_verified_payload(&block)
             && store.beacon_block_payload_status(block).is_not_validated()
             && let Some((slot, _parent)) = store.block_entry(&block)
         {
             store.insert_beacon_block_payload_status(block, slot, PayloadStatusEnum::Valid);
         }
+    }
+    // The chain above ends at finality, where the scratch does; the payloads
+    // it builds on below that keep only the Beacon API's records, carried on
+    // from the last one.
+    if let Some(&last) = chain.last() {
+        store.promote_durable_ancestors(last);
     }
 }
 
@@ -533,6 +551,60 @@ mod tests {
             },
             signature: Default::default(),
         })
+    }
+
+    /// With nothing left to validate in the scratch (finality pruned it), a
+    /// `VALID` payload still carries to the payloads it builds on through
+    /// their persisted records, by bid hash: the one it skipped keeps its
+    /// record. Once the finalized block's record is `Valid`, the cheap gate
+    /// keeps the walk from running at all.
+    #[test]
+    fn a_valid_payload_reaches_ancestors_the_scratch_no_longer_holds() {
+        let mut store = beacon_store(0, 0);
+        let hash = H256::repeat_byte;
+        let g1 = gloas_block(1, H256::ZERO, hash(0x10), hash(0x11));
+        let g1_root = g1.message_hash_tree_root();
+        let g2 = gloas_block(2, g1_root, hash(0x11), hash(0x12));
+        let g2_root = g2.message_hash_tree_root();
+        // g3 builds on g1's payload: g2's was skipped.
+        let g3 = gloas_block(3, g2_root, hash(0x11), hash(0x13));
+        let g3_root = g3.message_hash_tree_root();
+        for (root, block) in [(g1_root, g1), (g2_root, g2), (g3_root, g3)] {
+            store.insert_signed_block(root, block).expect("insert");
+        }
+        for root in [g1_root, g2_root] {
+            store.record_execution_verdict(root, ExecutionVerdict::NotValidated);
+        }
+        assert!(!store.has_unvalidated_block_payloads());
+        assert!(!store.has_beacon_optimistic_roots());
+        assert!(store.durable_verdicts_may_lag());
+
+        mark_payloads_validated(&mut store, g3_root);
+        assert_eq!(
+            store.api_execution_verdict(&g1_root).unwrap(),
+            Some(ExecutionVerdict::Valid)
+        );
+        assert_eq!(
+            store.api_execution_verdict(&g2_root).unwrap(),
+            Some(ExecutionVerdict::NotValidated),
+            "a skipped payload is not vouched for"
+        );
+
+        // The finalized block's payload `Valid`: the gate stays shut.
+        let mut gated = beacon_store(0, 0);
+        let finalized = gated.latest_finalized().unwrap().root;
+        gated.record_execution_verdict(finalized, ExecutionVerdict::Valid);
+        assert!(!gated.durable_verdicts_may_lag());
+        let g1 = gloas_block(1, H256::ZERO, hash(0x10), hash(0x11));
+        let g2 = gloas_block(2, g1_root, hash(0x11), hash(0x12));
+        gated.insert_signed_block(g1_root, g1).expect("insert");
+        gated.insert_signed_block(g2_root, g2).expect("insert");
+        gated.record_execution_verdict(g1_root, ExecutionVerdict::NotValidated);
+        mark_payloads_validated(&mut gated, g2_root);
+        assert_eq!(
+            gated.api_execution_verdict(&g1_root).unwrap(),
+            Some(ExecutionVerdict::NotValidated)
+        );
     }
 
     /// `get_safe_execution_block_hash` before gloas: the confirmed block's own

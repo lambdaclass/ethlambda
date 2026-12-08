@@ -18,9 +18,9 @@ use axum::{
 };
 use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
-    builder_market::SharedBuilderMarket,
+    builder_market::{BidRefusal, SharedBuilderMarket},
     gossip::{
-        IgnoreReason, Outcome,
+        Outcome,
         execution_payload_bid::{
             MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE, cheap_checks, stateful_checks_with_limit,
         },
@@ -30,7 +30,9 @@ use ethlambda_storage::Store;
 use ethlambda_types::beacon::{containers::gloas::SignedExecutionPayloadBid, fork::ForkName};
 use tracing::{debug, warn};
 
-use crate::beacon::{ApiError, BodyEncoding, copy_if_listened, emit_accepted};
+use crate::beacon::{
+    ApiError, BodyEncoding, admission::RpcAdmission, copy_if_listened, emit_accepted,
+};
 
 pub(crate) fn routes() -> Router<Store> {
     Router::new().route("/eth/v1/beacon/execution_payload_bids", post(post_bid))
@@ -57,6 +59,23 @@ pub(crate) fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// `Eth-Consensus-Version`, required, naming one of `allowed`: what the
+/// Beacon API asks of a submission whose container depends on the fork.
+pub(crate) fn require_consensus_version(
+    headers: &HeaderMap,
+    allowed: &[ForkName],
+) -> Result<ForkName, ApiError> {
+    let value = headers
+        .get("eth-consensus-version")
+        .ok_or(ApiError::BadRequest("Eth-Consensus-Version is required"))?;
+    match value.to_str().ok().and_then(ForkName::parse) {
+        Some(fork) if allowed.contains(&fork) => Ok(fork),
+        _ => Err(ApiError::BadRequest(
+            "Eth-Consensus-Version names a fork this endpoint does not take",
+        )),
+    }
+}
+
 /// `Eth-Consensus-Version` is optional, and must name `allowed` when given.
 pub(crate) fn require_version(headers: &HeaderMap, allowed: &[ForkName]) -> Result<(), ApiError> {
     let Some(value) = headers.get("eth-consensus-version") else {
@@ -72,21 +91,30 @@ pub(crate) fn require_version(headers: &HeaderMap, allowed: &[ForkName]) -> Resu
 
 /// `POST /eth/v1/beacon/execution_payload_bids`.
 ///
-/// 1. An identical bid already pooled is a success without republishing, so a
+/// 1. `Eth-Consensus-Version` is required, and must name gloas.
+/// 2. An identical bid already pooled is a success without republishing, so a
 ///    builder that retries does not flood the topic.
-/// 2. The cheap rules run inline and the stateful ones (cached states, the
-///    signature) on a blocking thread.
-/// 3. An accepted bid is recorded in the market, which is where block
-///    production reads it and where gossip's own seen rules look, then gossiped.
+/// 3. The cheap rules run inline and the stateful ones (cached states, the
+///    signature) on the blocking pool under the API's job gate.
+/// 4. An accepted bid is reserved in the market (`BuilderMarket::reserve_bid`),
+///    which re-runs the best-value and bid-limit rules under its lock but
+///    changes nothing a reader sees: the bid is not pooled, counted, made the
+///    best value or allowed to evict another until it has gone out. It is
+///    then gossiped, and recorded only once the publish was handed to the
+///    network actor. A failed publish drops the reservation, leaving the
+///    market as it was, so a retry is validated and published afresh. The
+///    identical bid being published by another request at that moment is a
+///    retryable `503`, never a success it cannot vouch for yet.
 async fn post_bid(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(market): Extension<SharedBuilderMarket>,
     events: Option<Extension<ethlambda_blockchain::EventBus>>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = require_version(&headers, &[ForkName::Gloas]) {
+    if let Err(err) = require_consensus_version(&headers, &[ForkName::Gloas]) {
         return err.into_response();
     }
     let encoding = match BodyEncoding::from_headers(&headers) {
@@ -114,14 +142,13 @@ async fn post_bid(
     let checked = match cheap_checks(&market, &store, &bid, unix_ms()) {
         Ok(()) => {
             let (store, market, bid) = (store.clone(), market.clone(), bid.clone());
-            let task = tokio::task::spawn_blocking(move || {
-                stateful_checks_with_limit(&store, &market, &bid)
-            });
-            match task.await {
+            let task = RpcAdmission::of(admission)
+                .jobs
+                .run_blocking(move || stateful_checks_with_limit(&store, &market, &bid))
+                .await;
+            match task {
                 Ok(checked) => checked,
-                Err(_) => {
-                    return ApiError::Internal("validating the bid failed").into_response();
-                }
+                Err(err) => return err.into_response(),
             }
         }
         Err(outcome) => Err(outcome),
@@ -146,28 +173,40 @@ async fn post_bid(
     // limit under the market's lock.
     let slot = bid.message.slot;
     let builder_index = bid.message.builder_index;
-    if !market.record_bid_within(bid.clone(), bid_limit) {
-        let reason = if market.bid_count(&bid.message) >= bid_limit {
-            IgnoreReason::BidLimitReached
-        } else {
-            IgnoreReason::NotHighestBid
-        };
-        return bad_request(describe(&Outcome::Ignore(reason)));
-    }
-    let for_event = copy_if_listened(events.as_deref(), &bid);
-    match p2p.publish_execution_payload_bid(bid) {
-        Ok(()) => {
-            if let Some(bid) = for_event {
-                emit_accepted(events.as_deref(), || {
-                    GossipEvent::ExecutionPayloadBid(Box::new(bid))
-                });
-            }
-            debug!(
-                slot,
-                builder_index, "Accepted execution payload bid for gossip"
-            );
-            StatusCode::OK.into_response()
+    let reservation = match market.reserve_bid(&bid, bid_limit) {
+        Ok(reservation) => reservation,
+        // Published by a request that raced this one since the check above.
+        Err(BidRefusal::Pooled) => return StatusCode::OK.into_response(),
+        Err(BidRefusal::InFlight) => {
+            return ApiError::ServiceUnavailable("an identical bid is being published; retry")
+                .into_response();
         }
-        Err(_) => ApiError::Internal("the network actor is not running").into_response(),
+        Err(BidRefusal::Ignore(reason)) => {
+            return bad_request(describe(&Outcome::Ignore(reason)));
+        }
+    };
+    let for_event = copy_if_listened(events.as_deref(), &bid);
+    if p2p.publish_execution_payload_bid(bid).is_err() {
+        // Dropping the reservation leaves the market as it was.
+        drop(reservation);
+        return ApiError::Internal("the network actor is not running").into_response();
     }
+    if !reservation.commit() {
+        // A higher bid for the slot and parent was recorded while this one
+        // was going out: it is published, but no longer the one to pool.
+        debug!(
+            slot,
+            builder_index, "Published an execution payload bid outbid meanwhile; not pooled"
+        );
+    }
+    if let Some(bid) = for_event {
+        emit_accepted(events.as_deref(), || {
+            GossipEvent::ExecutionPayloadBid(Box::new(bid))
+        });
+    }
+    debug!(
+        slot,
+        builder_index, "Accepted execution payload bid for gossip"
+    );
+    StatusCode::OK.into_response()
 }

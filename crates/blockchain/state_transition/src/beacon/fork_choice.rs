@@ -164,6 +164,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use ethlambda_storage::beacon_api_index::ExecutionVerdict;
+use ethlambda_storage::fork_choice_snapshot::NodeExecutionHashes;
 use ethlambda_storage::{
     CacheKey, ForkCheckpoints, ProtoArrayError, StorageBackend, TargetBalances, WeightRules,
 };
@@ -895,6 +897,7 @@ pub fn invalidate_subtree(store: &mut Store, invalid_root: Root) -> usize {
         // No longer merely unvalidated: it is refused. `optimistic_roots` holds
         // only blocks still awaiting an answer.
         store.remove_beacon_optimistic_root(*root);
+        store.record_execution_verdict(*root, ExecutionVerdict::Invalid);
     }
     store.delete_live_chain_entries(&doomed);
     doomed.len()
@@ -914,6 +917,9 @@ pub fn invalidate_subtree(store: &mut Store, invalid_root: Root) -> usize {
 /// `SYNCING` eventually becomes validated.
 pub fn mark_validated(store: &mut Store, root: Root) {
     store.remove_beacon_optimistic_root(root);
+    // The Beacon API's durable record of the verdict, which outlives the
+    // optimistic set's finality prune; consensus never reads it.
+    store.record_execution_verdict(root, ExecutionVerdict::Valid);
 
     // With a healthy execution client nothing is optimistic, and the walk below
     // would exit on its own first iteration. Ask that before paying for
@@ -923,19 +929,23 @@ pub fn mark_validated(store: &mut Store, root: Root) {
     // (each finalization advance prunes it below the finalized block's own
     // slot), which still grows with every block for as long as finality
     // stalls.
-    if !store.has_beacon_optimistic_roots() {
-        return;
-    }
-
-    let index = store.block_index();
     let mut cursor = root;
-    while let Some((_slot, parent)) = index.get(&cursor).copied() {
-        if !store.is_beacon_optimistic(parent) {
-            break;
+    if store.has_beacon_optimistic_roots() {
+        let index = store.block_index();
+        while let Some((_slot, parent)) = index.get(&cursor).copied() {
+            if !store.is_beacon_optimistic(parent) {
+                break;
+            }
+            store.remove_beacon_optimistic_root(parent);
+            store.record_execution_verdict(parent, ExecutionVerdict::Valid);
+            cursor = parent;
         }
-        store.remove_beacon_optimistic_root(parent);
-        cursor = parent;
     }
+    // The walk above ends where the optimistic set and the index do, at the
+    // finalized window. An ancestor imported optimistically and pruned below
+    // it keeps only the Beacon API's record, which is carried on from here
+    // (two point reads when the next ancestor is already `Valid`).
+    store.promote_durable_ancestors(cursor);
 }
 
 /// Whether a block may be imported before its payload has been validated.
@@ -1255,9 +1265,10 @@ pub fn get_forkchoice_store(
     // `finalized_checkpoint.epoch.start_slot()`, and when that slot was empty
     // the state has been advanced past its own `latest_block_header`.
     //
-    // Lighthouse makes the same deviation, validating the header instead:
-    // `beacon_node/beacon_chain/src/builder.rs`, `weak_subjectivity_state`.
-    // The header root still pins the pair, since it names exactly one block.
+    // So the header is validated instead: the block's root must be the root
+    // of the state's `latest_block_header` (with that header's `state_root`
+    // filled in). The header root still pins the pair, since it names
+    // exactly one block.
     //
     // While the state is inside its block's own slot the header's `state_root`
     // is this state's own root, which the specification leaves zero;
@@ -1331,6 +1342,13 @@ pub fn get_forkchoice_store(
     // now derives that second copy on demand instead of caching it, so the
     // anchor is written once.
     let anchor_el_hash = anchor_block.execution_block_hash_if_execution_block();
+    // What the Beacon API's fork-choice debug snapshot reports for the
+    // anchor, read before the block and state move into the store.
+    let anchor_node_hashes = NodeExecutionHashes::of(&anchor_block);
+    let anchor_node_checkpoints = (
+        anchor_state.current_justified_checkpoint(),
+        anchor_state.finalized_checkpoint(),
+    );
     store
         .insert_signed_block(anchor_root, anchor_block)
         .expect("insert");
@@ -1364,6 +1382,12 @@ pub fn get_forkchoice_store(
     // nothing reads one, since the head walk only asks for a status when the
     // parent is indexed.
     store.set_payload_link(anchor_root, anchor_slot, anchor_rules.payload_link(None));
+    store.record_fork_choice_node(
+        anchor_root,
+        anchor_slot,
+        anchor_node_hashes,
+        Some(anchor_node_checkpoints),
+    );
     match anchor_rules {
         ForkRules::Gloas => {
             store.set_gloas_block_timeliness(anchor_root, [true, true]);
@@ -1465,9 +1489,8 @@ pub fn get_ancestor_or_missing(
 /// Slashed validators are left out of the total, as consensus-specs #5679
 /// (v1.7.0-beta.4) defines it: fork choice weighs none of their votes, so a
 /// total that kept them would size the proposer boost and the reorg
-/// thresholds against votes that can no longer be cast. Lighthouse already
-/// computed it this way. It is therefore not `get_total_active_balance`,
-/// which the state transition still uses.
+/// thresholds against votes that can no longer be cast. It is therefore not
+/// `get_total_active_balance`, which the state transition still uses.
 ///
 /// `committee_percent` is a plain percentage, not basis points: unlike the
 /// `*_due_bps` configuration values (fractions of [`Config::slot_duration_ms`]
@@ -1908,9 +1931,7 @@ pub fn compute_weights(
 /// `compute_pulled_up_tip`'s own write landing, which `has_state` then skips
 /// re-importing on resume. Rather than raise here (which would freeze
 /// `get_head` on that one leaf for as long as it stays a leaf), this falls
-/// back to `store.beacon_justified_checkpoint()`, the way Prysm seeds every
-/// block it rebuilds at startup (`buildForkchoiceChain` /
-/// doubly-linked-tree's `insert`). That value is always viable in
+/// back to `store.beacon_justified_checkpoint()`. That value is always viable in
 /// `filter_block_tree` (`voting_source.epoch == store.justified.epoch`), so
 /// the fallback can only ever make a block *more* likely to survive
 /// filtering, never change what weight it casts once it does: this function
@@ -2991,8 +3012,7 @@ fn walk_head(
 /// fork choice" section for the rule in full). consensus-specs PR
 /// ethereum/consensus-specs#5125 (open, unmerged as of this writing) answers
 /// a pre-gloas parent with the existing `PENDING` status instead of a new
-/// one, and says Lighthouse does the same; our FULL rule differs from both.
-/// Adopt PENDING here if that PR lands.
+/// one; our FULL rule differs from it. Adopt PENDING here if that PR lands.
 ///
 /// Committees are read through the store's shared [`Store::committee_cache`],
 /// the cache `on_block` and the gossip checks use: gloas's boost gate reads
@@ -3494,8 +3514,7 @@ pub fn get_proposer_head(
 // ([`get_head_node`]) is reported as `(root, Full)`. consensus-specs PR
 // ethereum/consensus-specs#5125 (open, unmerged as of this writing) answers
 // a pre-gloas parent with the existing `PENDING` status instead of a new
-// one, and says Lighthouse does the same; our FULL rule differs from both.
-// Adopt PENDING here if that PR lands.
+// one; our FULL rule differs from it. Adopt PENDING here if that PR lands.
 //
 // Functions here are named exactly as the specification names them, with a
 // `gloas_` prefix only where a pre-gloas function of the same name already
@@ -6112,6 +6131,15 @@ pub fn on_block_speculative(
     // head computation on another thread never finds the block's index row
     // without one (which would cost it a full rebuild).
     let signed_block_el_hash = signed_block.execution_block_hash_if_execution_block();
+    // What the Beacon API's fork-choice debug snapshot reports for the block:
+    // its execution hashes and its post-state's checkpoints, both in hand
+    // here and never again without a state read.
+    store.record_fork_choice_node(
+        block_root,
+        block_slot,
+        NodeExecutionHashes::of(&signed_block),
+        Some((current_justified, finalized)),
+    );
     store.insert_fork_choice_node(block_root, block_slot, parent_root, payload_link);
     store
         .insert_signed_block(block_root, signed_block)
@@ -11575,6 +11603,127 @@ mod tests {
             stats.gloas_steps > 0 && stats.pre_gloas_steps > 0,
             "{stats:?}"
         );
+    }
+
+    /// The snapshot the chain actor publishes after a head computation holds
+    /// every block the walk weighed, parents first, with the cached weights
+    /// raw (no proposer boost, which the random trees set), the payload links
+    /// fork choice reads, and a FULL node exactly where the payload is
+    /// verified. Each publish takes the next version.
+    #[test]
+    fn the_published_snapshot_carries_the_cached_weights_and_payload_nodes() {
+        let mut gloas_blocks = 0;
+        for seed in 0..40 {
+            let mut tree = random_tree(seed, Arc::new(InMemoryBackend::new()));
+            let config = tree.config.clone();
+            let latest = tree.slots.iter().copied().max().unwrap();
+            let current_slot = latest.max(tree.first_gloas_slot) + 1;
+            tree.store
+                .set_time_ms(current_slot * config.slot_duration_ms)
+                .unwrap();
+            let index = tree.store.block_index();
+            get_head_node(&tree.store, &config)
+                .unwrap_or_else(|err| panic!("seed {seed}: {err:?}"));
+            assert!(
+                tree.store.publish_fork_choice_snapshot(&index),
+                "seed {seed}"
+            );
+            let snapshot = tree.store.fork_choice_snapshot().unwrap();
+            assert_eq!(snapshot.blocks.len(), index.len(), "seed {seed}");
+
+            let balances = justified_balances(&tree.store, &config).unwrap();
+            let bound = walk_bound(&tree.store, &index);
+            let raw = tree
+                .store
+                .proto_array_weights(&index, &balances, bound, WeightRules::Gloas)
+                .unwrap();
+            let mut seen = std::collections::HashSet::new();
+            for block in &snapshot.blocks {
+                if block.parent_retained {
+                    assert!(
+                        seen.contains(&block.parent_root),
+                        "seed {seed}: parents first"
+                    );
+                }
+                seen.insert(block.root);
+                assert_eq!(
+                    block.link,
+                    tree.store.payload_link(&block.root),
+                    "seed {seed}"
+                );
+                if block.slot >= bound {
+                    for status in [
+                        PayloadStatus::Empty,
+                        PayloadStatus::Full,
+                        PayloadStatus::Pending,
+                    ] {
+                        let node = ForkChoiceNode {
+                            root: block.root,
+                            payload_status: status,
+                        };
+                        assert_eq!(
+                            block.weights[status as usize],
+                            raw.get(&node).copied().unwrap_or(0),
+                            "seed {seed}: raw weight of {node:?}"
+                        );
+                    }
+                }
+                if block.is_gloas() {
+                    gloas_blocks += 1;
+                    assert_eq!(
+                        block.payload_verified,
+                        tree.store.has_verified_payload(&block.root),
+                        "seed {seed}"
+                    );
+                    let timeliness = tree.store.payload_timeliness_vote(&block.root).unwrap();
+                    let availability = tree
+                        .store
+                        .payload_data_availability_vote(&block.root)
+                        .unwrap();
+                    assert_eq!(
+                        block.ptc,
+                        ethlambda_storage::fork_choice_snapshot::PtcCounts::of(
+                            &timeliness,
+                            &availability
+                        ),
+                        "seed {seed}"
+                    );
+                } else {
+                    assert!(!block.payload_verified);
+                }
+            }
+            let version = snapshot.version;
+            assert!(tree.store.publish_fork_choice_snapshot(&index));
+            assert_eq!(
+                tree.store.fork_choice_snapshot().unwrap().version,
+                version + 1
+            );
+        }
+        assert!(gloas_blocks > 0, "no gloas block was ever published");
+    }
+
+    /// The PTC counts the snapshot reports come from the vote vectors the
+    /// fork choice's own writer fills, one entry per seat: a validator seated
+    /// twice counts twice.
+    #[test]
+    fn ptc_counts_count_every_seat_the_writer_fills() {
+        let config = Config::active().with_fork_epoch(ForkName::Gloas, 0);
+        let root = Root::repeat_byte(0xb1);
+        let mut store = payload_attestation_store(root);
+        on_payload_attestation_message(
+            &mut store,
+            &payload_attestation_message(root, 3, 1),
+            true,
+            &config,
+        )
+        .unwrap();
+        let counts = ethlambda_storage::fork_choice_snapshot::PtcCounts::of(
+            &store.payload_timeliness_vote(&root).unwrap(),
+            &store.payload_data_availability_vote(&root).unwrap(),
+        );
+        assert_eq!(counts.attesters, 2, "validator 3 holds seats 2 and 7");
+        assert_eq!(counts.payload_present, 2);
+        assert_eq!(counts.blob_data_available, 2);
     }
 
     /// Mainnet-sized timing of the head computation's weights: the tally

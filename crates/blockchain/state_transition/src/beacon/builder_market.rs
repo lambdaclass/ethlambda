@@ -68,6 +68,11 @@ struct SlotBids {
 #[derive(Debug, Default)]
 struct BidPool {
     slots: BTreeMap<Slot, SlotBids>,
+    /// Bids reserved by [`BuilderMarket::reserve_bid`] and being published
+    /// now. Counted against their builder's bid limit and refused as
+    /// duplicates, but never pooled, never the best value and never seen by
+    /// a reader, so a publish that fails leaves the market as it found it.
+    in_flight: Vec<gloas::SignedExecutionPayloadBid>,
 }
 
 impl BidPool {
@@ -91,6 +96,113 @@ impl BidPool {
             .and_then(|slot| slot.counts.get(&(parent, bid.builder_index)))
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Whether `signed` itself is pooled.
+    fn contains(&self, signed: &gloas::SignedExecutionPayloadBid) -> bool {
+        self.slots
+            .get(&signed.message.slot)
+            .and_then(|slot| {
+                slot.parents.get(&(
+                    signed.message.parent_block_hash,
+                    signed.message.parent_block_root,
+                ))
+            })
+            .is_some_and(|parent| parent.bids.contains(signed))
+    }
+
+    /// How many reserved bids share `bid`'s slot, parent and builder.
+    fn in_flight_count(&self, bid: &gloas::ExecutionPayloadBid) -> u64 {
+        self.in_flight
+            .iter()
+            .filter(|held| {
+                held.message.slot == bid.slot
+                    && held.message.parent_block_hash == bid.parent_block_hash
+                    && held.message.parent_block_root == bid.parent_block_root
+                    && held.message.builder_index == bid.builder_index
+            })
+            .count() as u64
+    }
+
+    /// [`BuilderMarket::record_bid_within`] under a lock already held.
+    fn record_within(&mut self, signed: gloas::SignedExecutionPayloadBid, bid_limit: u64) -> bool {
+        if self.check(&signed.message).is_err() || self.count(&signed.message) >= bid_limit {
+            return false;
+        }
+        let bid_slot = signed.message.slot;
+        let slot = self.slots.entry(bid_slot).or_default();
+        let parent = (
+            signed.message.parent_block_hash,
+            signed.message.parent_block_root,
+        );
+        let key = (parent, signed.message.builder_index);
+        if !slot.counts.contains_key(&key) && slot.counts.len() >= MAX_SEEN_BID_KEYS_PER_SLOT {
+            return false;
+        }
+        *slot.counts.entry(key).or_default() += 1;
+        let entry = slot.parents.entry(parent).or_default();
+        entry.best_value = Some(signed.message.value);
+        entry.bids.push(signed);
+        entry.bids.sort_by(|a, b| {
+            b.message
+                .value
+                .cmp(&a.message.value)
+                .then(a.message.builder_index.cmp(&b.message.builder_index))
+        });
+        entry.bids.truncate(MAX_BIDS_PER_PARENT);
+        let keep_from = bid_slot.saturating_sub(1);
+        self.slots = self.slots.split_off(&keep_from);
+        true
+    }
+}
+
+/// Why [`BuilderMarket::reserve_bid`] refused a bid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BidRefusal {
+    /// The identical bid is already pooled, so it was published.
+    Pooled,
+    /// The identical bid is being published by another caller right now; its
+    /// outcome is not known yet.
+    InFlight,
+    /// The gossip rule the bid now fails, re-run under the market's lock.
+    Ignore(IgnoreReason),
+}
+
+/// A bid reserved for a publish: see [`BuilderMarket::reserve_bid`]. Dropped
+/// uncommitted (a failed publish, a cancelled request), it leaves the market
+/// exactly as it was.
+#[derive(Debug)]
+pub struct BidReservation {
+    market: SharedBuilderMarket,
+    bid: Option<gloas::SignedExecutionPayloadBid>,
+    bid_limit: u64,
+}
+
+impl BidReservation {
+    /// Record the published bid: [`BuilderMarket::record_bid_within`], with
+    /// the reservation released under the same lock. `false` when the rules
+    /// it is re-checked against refuse it now (a higher bid recorded while it
+    /// was being published), in which case it is published but not pooled.
+    pub fn commit(mut self) -> bool {
+        let bid = self.bid.take().expect("a reservation commits once");
+        let mut pool = lock(&self.market.bids);
+        release(&mut pool, &bid);
+        pool.record_within(bid, self.bid_limit)
+    }
+}
+
+impl Drop for BidReservation {
+    fn drop(&mut self) {
+        if let Some(bid) = self.bid.take() {
+            release(&mut lock(&self.market.bids), &bid);
+        }
+    }
+}
+
+/// Take `bid` off the reserved list.
+fn release(pool: &mut BidPool, bid: &gloas::SignedExecutionPayloadBid) {
+    if let Some(position) = pool.in_flight.iter().position(|held| held == bid) {
+        pool.in_flight.swap_remove(position);
     }
 }
 
@@ -177,48 +289,53 @@ impl BuilderMarket {
         signed: gloas::SignedExecutionPayloadBid,
         bid_limit: u64,
     ) -> bool {
+        lock(&self.bids).record_within(signed, bid_limit)
+    }
+
+    /// Reserve `signed`, a bid whose checks passed with `bid_limit`, for a
+    /// publish that has not happened yet, without changing what the market
+    /// holds: nothing is pooled, counted, raised or evicted until the
+    /// reservation is committed after the publish succeeds
+    /// ([`BidReservation::commit`]), and a reservation dropped uncommitted
+    /// leaves no trace.
+    ///
+    /// Under the lock, the best-value rule is re-run against the pooled bids
+    /// and the bid limit against the pooled and reserved ones, so concurrent
+    /// submissions of one builder's bids cannot together pass a limit each
+    /// passed alone. An identical bid already pooled, or being published by
+    /// another caller, is refused as such rather than reported published: a
+    /// reserved bid's publish may still fail.
+    ///
+    /// For the Beacon API's bid submissions; gossip records what it accepts
+    /// through [`Self::record_bid_within`].
+    pub fn reserve_bid(
+        self: &Arc<Self>,
+        signed: &gloas::SignedExecutionPayloadBid,
+        bid_limit: u64,
+    ) -> Result<BidReservation, BidRefusal> {
         let mut pool = lock(&self.bids);
-        if pool.check(&signed.message).is_err() || pool.count(&signed.message) >= bid_limit {
-            return false;
+        if pool.contains(signed) {
+            return Err(BidRefusal::Pooled);
         }
-        let bid_slot = signed.message.slot;
-        let slot = pool.slots.entry(bid_slot).or_default();
-        let parent = (
-            signed.message.parent_block_hash,
-            signed.message.parent_block_root,
-        );
-        let key = (parent, signed.message.builder_index);
-        if !slot.counts.contains_key(&key) && slot.counts.len() >= MAX_SEEN_BID_KEYS_PER_SLOT {
-            return false;
+        if pool.in_flight.contains(signed) {
+            return Err(BidRefusal::InFlight);
         }
-        *slot.counts.entry(key).or_default() += 1;
-        let entry = slot.parents.entry(parent).or_default();
-        entry.best_value = Some(signed.message.value);
-        entry.bids.push(signed);
-        entry.bids.sort_by(|a, b| {
-            b.message
-                .value
-                .cmp(&a.message.value)
-                .then(a.message.builder_index.cmp(&b.message.builder_index))
-        });
-        entry.bids.truncate(MAX_BIDS_PER_PARENT);
-        let keep_from = bid_slot.saturating_sub(1);
-        pool.slots = pool.slots.split_off(&keep_from);
-        true
+        pool.check(&signed.message).map_err(BidRefusal::Ignore)?;
+        let held = pool.count(&signed.message) + pool.in_flight_count(&signed.message);
+        if held >= bid_limit {
+            return Err(BidRefusal::Ignore(IgnoreReason::BidLimitReached));
+        }
+        pool.in_flight.push(signed.clone());
+        Ok(BidReservation {
+            market: Arc::clone(self),
+            bid: Some(signed.clone()),
+            bid_limit,
+        })
     }
 
     /// The identical message and signature is pooled (API idempotency).
     pub fn contains_bid(&self, signed: &gloas::SignedExecutionPayloadBid) -> bool {
-        let pool = lock(&self.bids);
-        pool.slots
-            .get(&signed.message.slot)
-            .and_then(|slot| {
-                slot.parents.get(&(
-                    signed.message.parent_block_hash,
-                    signed.message.parent_block_root,
-                ))
-            })
-            .is_some_and(|parent| parent.bids.contains(signed))
+        lock(&self.bids).contains(signed)
     }
 
     /// Pooled bids for the key: value descending, then builder index ascending.
@@ -537,6 +654,64 @@ mod tests {
             },
             signature: Default::default(),
         }
+    }
+
+    /// A reserved bid changes nothing a reader sees, and a reservation
+    /// dropped uncommitted (a failed publish) leaves a full pool exactly as
+    /// it was: nothing evicted, no count, no raised bar.
+    #[test]
+    fn a_reservation_dropped_uncommitted_leaves_a_full_pool_untouched() {
+        let market = Arc::new(BuilderMarket::default());
+        for builder in 0..MAX_BIDS_PER_PARENT as u64 {
+            assert!(market.record_bid(bid(5, builder, builder + 1)));
+        }
+        let before = market.bids_for(5, Root::repeat_byte(2), hash(1));
+        assert_eq!(before.len(), MAX_BIDS_PER_PARENT);
+
+        let high = bid(5, 99, 1_000);
+        let reservation = market.reserve_bid(&high, 1).unwrap();
+        assert!(!market.contains_bid(&high), "a reserved bid is not pooled");
+        assert_eq!(market.bid_count(&high.message), 0);
+        assert_eq!(market.bids_for(5, Root::repeat_byte(2), hash(1)), before);
+        assert_eq!(
+            market.reserve_bid(&high, 1).unwrap_err(),
+            BidRefusal::InFlight,
+            "an identical bid in flight is not reported published"
+        );
+        assert_eq!(
+            market.reserve_bid(&bid(5, 99, 2_000), 1).unwrap_err(),
+            BidRefusal::Ignore(IgnoreReason::BidLimitReached),
+            "a reserved bid counts against its builder's limit"
+        );
+
+        drop(reservation);
+        assert_eq!(market.bids_for(5, Root::repeat_byte(2), hash(1)), before);
+        assert_eq!(market.bid_count(&high.message), 0);
+        assert!(market.check_bid_seen(&bid(5, 7, 17).message).is_ok());
+
+        let reservation = market.reserve_bid(&high, 1).unwrap();
+        assert!(reservation.commit());
+        assert!(market.contains_bid(&high));
+        assert_eq!(market.bid_count(&high.message), 1);
+        assert_eq!(
+            market.reserve_bid(&high, 1).unwrap_err(),
+            BidRefusal::Pooled
+        );
+        let after = market.bids_for(5, Root::repeat_byte(2), hash(1));
+        assert_eq!(after.len(), MAX_BIDS_PER_PARENT);
+        assert_eq!(after[0], high);
+    }
+
+    /// The best-value rule is re-run at commit: a bid outbid while it was
+    /// being published is published but not pooled.
+    #[test]
+    fn a_reservation_outbid_meanwhile_is_not_pooled() {
+        let market = Arc::new(BuilderMarket::default());
+        let reservation = market.reserve_bid(&bid(5, 1, 10), u64::MAX).unwrap();
+        assert!(market.record_bid(bid(5, 2, 20)));
+        assert!(!reservation.commit());
+        assert!(!market.contains_bid(&bid(5, 1, 10)));
+        assert_eq!(market.bid_count(&bid(5, 1, 10).message), 0);
     }
 
     fn prefs(slot: Slot, dependent: u8, validator: u64) -> gloas::SignedProposerPreferences {

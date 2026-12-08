@@ -1250,9 +1250,9 @@ impl BeaconNodeApi for HttpBeaconNode {
     }
 
     /// Maps the answer as the trait's contract says: 2xx is handed to the
-    /// builder (202 is the node's broadcast-without-import, as for a full
-    /// block); a 4xx, a 503 and a connection that was never established are
-    /// definite; every other 5xx, and any failure once connected, is
+    /// builder (200 once the node imported the builder's block, 202 while it
+    /// has not yet); a 4xx, a 503 and a connection that was never established
+    /// are definite; every other 5xx, and any failure once connected, is
     /// [`Error::BlindedUnconfirmed`].
     ///
     /// A connect error covers a connection refused and one that timed out

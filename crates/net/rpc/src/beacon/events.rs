@@ -7,7 +7,8 @@
 //!
 //! - `topics` is the specification's repeated array parameter
 //!   (`?topics=head&topics=block`), and a comma-separated value
-//!   (`?topics=head,block`) is split too, as Lighthouse accepts it. Duplicates
+//!   (`?topics=head,block`) is split too, so either spelling a client sends
+//!   subscribes to the same topics. Duplicates
 //!   collapse. Every name in [`Topic::BEACON`] is accepted, though the node
 //!   emits only some of them; see `docs/rpc.md`.
 //! - A refusal is the Beacon API error body, `{"code": 400, "message": ...}`.
@@ -28,19 +29,28 @@ use axum::{
 use ethlambda_blockchain::{EventBus, Topic};
 use ethlambda_storage::Store;
 
-use super::ApiError;
+use super::{ApiError, admission::RpcAdmission};
 use crate::events::ShutdownSignal;
 
+/// Each stream holds one of the API's subscriber slots for as long as it is
+/// open; with every slot taken, a new subscriber is a `503` rather than one
+/// more receiver on the bus.
 async fn get_events(
     Extension(events): Extension<EventBus>,
     shutdown: Option<Extension<ShutdownSignal>>,
+    admission: Option<Extension<RpcAdmission>>,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     let shutdown = shutdown.map(|Extension(signal)| signal);
-    match requested_topics(&params) {
-        Ok(topics) => crate::events::sse_response(&events, topics, shutdown),
-        Err(err) => err.into_response(),
-    }
+    let topics = match requested_topics(&params) {
+        Ok(topics) => topics,
+        Err(err) => return err.into_response(),
+    };
+    let slot = match RpcAdmission::of(admission).event_subscribers.try_enter() {
+        Ok(slot) => slot,
+        Err(err) => return err.into_response(),
+    };
+    crate::events::sse_response(&events, topics, shutdown, Some(slot))
 }
 
 /// Every topic the query names, in first-mention order, without duplicates.
@@ -289,5 +299,60 @@ mod tests {
             }
         }
         assert!(frames.contains(": error - dropped 1 messages"), "{frames}");
+    }
+
+    /// Each open stream holds a subscriber slot: with every slot taken the
+    /// next subscriber is a 503, and a client that leaves gives its slot back.
+    #[tokio::test]
+    async fn subscribers_past_the_admission_limit_are_refused_until_one_leaves() {
+        use crate::beacon::admission::{AdmissionLimits, RpcAdmission};
+        let events = EventBus::new(16);
+        let admission = RpcAdmission::new(AdmissionLimits {
+            event_subscribers: 1,
+            ..AdmissionLimits::default()
+        });
+        let fixture = beacon_fixture(64);
+        let app = routes()
+            .with_state(fixture.store)
+            .layer(Extension(events.clone()))
+            .layer(Extension(admission.clone()));
+        let request = || {
+            Request::builder()
+                .uri("/eth/v1/events?topics=head")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let first = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        drop(first);
+        let third = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(
+            third.status(),
+            StatusCode::OK,
+            "the first client's slot came back"
+        );
+    }
+
+    /// Two subscribers to one topic get the same frame, encoded once.
+    #[tokio::test]
+    async fn every_subscriber_gets_the_one_encoding_of_an_event() {
+        let events = EventBus::new(16);
+        let mut first = events.subscribe_shared();
+        let mut second = events.subscribe_shared();
+        events.emit(head_event(5));
+        let (a, b) = (first.recv().await.unwrap(), second.recv().await.unwrap());
+        assert_eq!(a.topic(), Topic::Head);
+        let encodings = std::sync::atomic::AtomicUsize::new(0);
+        let encode = |event: &ChainEvent| {
+            encodings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            serde_json::to_string(event).ok()
+        };
+        let (json_a, json_b) = (a.encoded_with(encode), b.encoded_with(encode));
+        assert_eq!(encodings.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(std::sync::Arc::ptr_eq(&json_a.unwrap(), &json_b.unwrap()));
     }
 }

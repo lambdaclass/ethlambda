@@ -247,11 +247,15 @@ pub struct BlockRequest {
 pub enum Published {
     /// 200: broadcast, and in the node's own database.
     Imported,
-    /// 202: broadcast, but the node could not import it.
+    /// 202: broadcast, but the node could not import it. From
+    /// `blinded_blocks`: handed to the builder, but not imported by the node
+    /// yet.
     BroadcastNotImported,
     /// 200 from `blinded_blocks`: the node handed the signed blinded block to
-    /// its builder, which publishes the block and reveals the payload. Nothing
-    /// says the node imported it.
+    /// its builder, which publishes the block and reveals the payload, and
+    /// imported the builder's block within its wait. A builder that took the
+    /// block but whose block the node has not imported yet is a 202,
+    /// [`Published::BroadcastNotImported`].
     HandedToBuilder,
 }
 

@@ -4,5 +4,5 @@
 mod attestation;
 mod operation;
 
-pub use attestation::{AttestationPool, single_committee};
+pub use attestation::{AttestationPool, PoolEntrySnapshot, single_committee};
 pub use operation::OperationPool;

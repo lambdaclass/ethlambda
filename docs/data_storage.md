@@ -447,6 +447,62 @@ merkleized into the state root, so its layout is fixed by the spec and holds onl
 schedule, which the node needs to schedule duties but which never enter a state
 root.
 
+#### Beacon API indexes
+
+The Beacon API keeps its own indexes as additive `Metadata` rows, every key
+under `beacon_api/v1/` (`crates/storage/src/beacon_api_index.rs`). Additive
+keys rather than new tables: `DB_VERSION` stays 7, an older build opens the
+directory and never reads them, and no existing row changes.
+
+| Key | Value | Written |
+|---|---|---|
+| `beacon_api/v1/block/<root>` | `BlockSummary`: slot, proposer, parent, declared state root, body root, fork, signature (209 bytes) | in `insert_signed_block`'s own batch |
+| `beacon_api/v1/slot/<slot be>/<root>` | empty: every admitted block at a slot, any branch | same batch |
+| `beacon_api/v1/parent/<parent>/<slot be>/<root>` | empty: every admitted child of a block | same batch |
+| `beacon_api/v1/state/<state root>` | `StateLocation`: the block whose stored state it is (or is advanced from), the state's slot, block post-state or advanced | in the state writer's batch for that state; visible before the commit from an in-memory map |
+| `beacon_api/v1/execution/<root>` | `ExecutionVerdict`: not validated, valid, invalid | when the optimistic set or the gloas verdict map records one, and on validation, carried to the ancestors the validated payload builds on; a `VALID` is never downgraded to not validated |
+| `beacon_api/v1/index_state` | revision, completeness, the backfill cursor, rows indexed | by the backfill |
+
+The state-root row is keyed by the state's **canonical** root
+(`BeaconState::compute_state_root`), never by the stored representation's
+plain merkle root, which differs whenever import cached the root in the
+state's `latest_block_header`. An advanced checkpoint anchor gets its own root,
+not its block's declared one. A row says where a state was stored, not that
+it still is: a reader rebuilding it must still find the block's state, which
+finalized-state pruning may have deleted (a `404`).
+
+A directory written before the indexes is indexed by
+`Store::backfill_beacon_api_index`, which the RPC server drives from a
+background task, `BACKFILL_BATCH` block rows at a time, never from a request.
+The cursor commits with the rows it covers, so a restart resumes rather than
+repeats. A block row is indexed when the block is known to have been admitted:
+a `LiveChain` entry, a canonical `BlockRoots` row, a stored state, or, at or
+below the finalized slot, its parent's row stored. The last covers a block on
+a branch that lost, whose `LiveChain` entry and state finality pruned, so a
+complete index holds every branch. Left out is a row above finality that
+`LiveChain` does not hold, or one whose parent was never stored: a block
+parked for a missing parent. A reader of a block summary falls back to
+decoding the block row when the summary is missing, so an unindexed block is
+never reported absent.
+
+An older build writing into an indexed directory leaves its blocks without
+summaries while the index still reads complete.
+`Store::reconcile_beacon_api_index`, run once before the Beacon API serves,
+checks that the head, the justified and finalized checkpoints' blocks and
+every `LiveChain` block have their summaries (an older build's run moves the
+head onto, or leaves in `LiveChain`, every block it imports), and sends the
+backfill over the whole directory again when one does not. Until it finishes,
+`/eth/v1/beacon/headers` answers `503`.
+
+A `VALID` verdict reaches ancestors the chain actor's own walk no longer
+covers. That walk follows the optimistic set and `LiveChain`, which finality
+prunes, so `Store::promote_durable_ancestors` carries it on through the
+stored blocks: a pre-gloas payload's parent block, a gloas payload's ancestor
+whose payload hash its bid names, turning each `not validated` record into
+`valid` until it meets one that is not `not validated`. An `invalid` record
+is read before the slot rule, so an invalidated block above finality is
+never reported validated.
+
 ### LiveChain
 
 `slot ‖ root → parent_root`. A pure **index** for fork choice: it lets
@@ -629,9 +685,8 @@ write is not in the same atomic batch as the block's import. A crash between
 the two leaves that one block without an unrealized-justification entry;
 `has_state` then skips re-importing it on resume, so nothing ever fills the
 row in afterward either. `get_voting_source` no longer treats that miss as
-fatal: it falls back to `store.beacon_justified_checkpoint()`, the way Prysm
-seeds a rebuilt node's forkchoice store, and logs at `debug` rather than
-raising. That is safe because the fallback only affects whether the block
+fatal: it falls back to `store.beacon_justified_checkpoint()` and logs at
+`debug` rather than raising. That is safe because the fallback only affects whether the block
 counts as viable in `filter_block_tree` (`voting_source.epoch ==
 store.justified.epoch` is always true for it), never how much weight it
 casts once it does. `is_ffg_competitive` still raises on a miss: nothing in

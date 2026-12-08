@@ -1,10 +1,12 @@
 mod active_balance_cache;
 mod api;
 pub mod backend;
+pub mod beacon_api_index;
 mod beacon_state_delta;
 mod committee_cache;
 mod error;
 mod execution_optimistic;
+pub mod fork_choice_snapshot;
 mod liveness;
 pub mod metrics;
 pub mod pools;

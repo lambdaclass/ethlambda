@@ -24,8 +24,16 @@ use ethlambda_types::{
     primitives::HashTreeRoot as _,
 };
 
+/// The memory the pool's attester slashings may hold, as
+/// [`attester_slashing_bytes`] counts it.
+///
+/// The other three kinds are keyed by validator index, so the registry bounds
+/// them; an attester slashing is keyed by its own root and can carry up to two
+/// committees' worth of indices each, so this is what bounds those.
+pub const MAX_ATTESTER_SLASHING_BYTES: usize = 64 * 1024 * 1024;
+
 /// Operations awaiting inclusion in a block, one map per kind.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct OperationPool {
     /// Keyed by the slashed proposer.
     proposer_slashings: BTreeMap<ValidatorIndex, ProposerSlashing>,
@@ -35,6 +43,25 @@ pub struct OperationPool {
     voluntary_exits: BTreeMap<ValidatorIndex, SignedVoluntaryExit>,
     /// Keyed by the validator whose credentials change.
     bls_to_execution_changes: BTreeMap<ValidatorIndex, SignedBLSToExecutionChange>,
+    /// What `attester_slashings` holds, by [`attester_slashing_bytes`].
+    attester_slashing_bytes: usize,
+    /// The most `attester_slashing_bytes` may reach.
+    attester_slashing_budget: usize,
+}
+
+impl Default for OperationPool {
+    fn default() -> Self {
+        Self::with_attester_slashing_budget(MAX_ATTESTER_SLASHING_BYTES)
+    }
+}
+
+/// What one held attester slashing costs: the container and its two index
+/// lists.
+fn attester_slashing_bytes(slashing: &AttesterSlashing) -> usize {
+    let indices = slashing.attestation_1.attesting_indices.len()
+        + slashing.attestation_2.attesting_indices.len();
+    std::mem::size_of::<AttesterSlashing>()
+        .saturating_add(indices.saturating_mul(std::mem::size_of::<ValidatorIndex>()))
 }
 
 /// The specification's `is_slashable_validator`.
@@ -45,6 +72,41 @@ fn is_slashable(validator: &Validator, epoch: Epoch) -> bool {
 }
 
 impl OperationPool {
+    /// An empty pool whose attester slashings hold at most `budget` bytes.
+    pub fn with_attester_slashing_budget(budget: usize) -> Self {
+        Self {
+            proposer_slashings: BTreeMap::new(),
+            attester_slashings: BTreeMap::new(),
+            voluntary_exits: BTreeMap::new(),
+            bls_to_execution_changes: BTreeMap::new(),
+            attester_slashing_bytes: 0,
+            attester_slashing_budget: budget,
+        }
+    }
+
+    /// Whether this very operation is held: not merely another one under its
+    /// key, which a second [`Self::insert`] would also refuse.
+    pub fn contains(&self, operation: &BeaconOperation) -> bool {
+        match operation {
+            BeaconOperation::ProposerSlashing(op) => {
+                self.proposer_slashings
+                    .get(&op.signed_header_1.message.proposer_index)
+                    == Some(op)
+            }
+            BeaconOperation::AttesterSlashing(op) => {
+                self.attester_slashings.contains_key(&op.hash_tree_root())
+            }
+            BeaconOperation::VoluntaryExit(op) => {
+                self.voluntary_exits.get(&op.message.validator_index) == Some(op)
+            }
+            BeaconOperation::BlsToExecutionChange(op) => {
+                self.bls_to_execution_changes
+                    .get(&op.message.validator_index)
+                    == Some(op)
+            }
+        }
+    }
+
     /// Keeps the first slashing per proposer. Returns whether this one was new.
     /// Callers insert only validated operations.
     pub fn insert_proposer_slashing(&mut self, slashing: ProposerSlashing) -> bool {
@@ -54,8 +116,20 @@ impl OperationPool {
 
     /// Keeps the first slashing per `hash_tree_root`. Returns whether this one
     /// was new. Callers insert only validated operations.
+    ///
+    /// Also `false`, holding nothing, when the slashing would take the held
+    /// ones past their byte budget.
     pub fn insert_attester_slashing(&mut self, slashing: AttesterSlashing) -> bool {
         let key = slashing.hash_tree_root();
+        if self.attester_slashings.contains_key(&key) {
+            return false;
+        }
+        let cost = attester_slashing_bytes(&slashing);
+        let after = self.attester_slashing_bytes.saturating_add(cost);
+        if after > self.attester_slashing_budget {
+            return false;
+        }
+        self.attester_slashing_bytes = after;
         insert_first(&mut self.attester_slashings, key, slashing)
     }
 
@@ -130,6 +204,7 @@ impl OperationPool {
             })
         });
         self.proposer_slashings.retain(|&index, _| slashable(index));
+        let mut freed = 0;
         self.attester_slashings.retain(|_, slashing| {
             let first: HashSet<ValidatorIndex> = slashing
                 .attestation_1
@@ -137,12 +212,17 @@ impl OperationPool {
                 .iter()
                 .copied()
                 .collect();
-            slashing
+            let keep = slashing
                 .attestation_2
                 .attesting_indices
                 .iter()
-                .any(|index| first.contains(index) && slashable(*index))
+                .any(|index| first.contains(index) && slashable(*index));
+            if !keep {
+                freed += attester_slashing_bytes(slashing);
+            }
+            keep
         });
+        self.attester_slashing_bytes = self.attester_slashing_bytes.saturating_sub(freed);
     }
 }
 
@@ -285,6 +365,28 @@ mod tests {
         let mut validator = active_validator();
         validator.withdrawal_credentials.0[0] = prefix;
         validator
+    }
+
+    /// Attester slashings past the byte budget are refused; pruning one gives
+    /// its bytes back.
+    #[test]
+    fn attester_slashings_are_held_within_a_byte_budget() {
+        let first = attester_slashing(&[1, 2], &[2, 3], 1);
+        let second = attester_slashing(&[4, 5], &[5, 6], 1);
+        let mut pool =
+            OperationPool::with_attester_slashing_budget(attester_slashing_bytes(&first));
+        assert!(pool.insert_attester_slashing(first.clone()));
+        assert!(pool.contains(&BeaconOperation::AttesterSlashing(first.clone())));
+        assert!(
+            !pool.insert_attester_slashing(second.clone()),
+            "over budget"
+        );
+        assert!(!pool.contains(&BeaconOperation::AttesterSlashing(second.clone())));
+
+        // Validator 2, the one the first slashing slashes, is gone.
+        pool.prune(&state_with(vec![active_validator(); 2]));
+        assert!(pool.attester_slashings().is_empty());
+        assert!(pool.insert_attester_slashing(second));
     }
 
     #[test]

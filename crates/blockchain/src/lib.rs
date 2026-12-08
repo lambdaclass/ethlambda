@@ -59,7 +59,7 @@ use crate::import_timing::{
 };
 use crate::store::StoreError;
 
-pub use events::{ChainEvent, EventBus, Topic, UnknownTopic};
+pub use events::{ChainEvent, EventBus, EventReceiver, SharedEvent, Topic, UnknownTopic};
 pub use payload_attributes::{
     BuildAttributes, FeeRecipients, PayloadPreparation, PreparedPayloads,
 };
@@ -861,9 +861,6 @@ enum NoVerdict {
 ///
 /// Pre-fulu blocks are never gated: the column matrix does not exist for them,
 /// and their own blob shape has no pipeline here (see [`data_availability_for`]).
-///
-/// Mirrors lighthouse's `da_check_required_for_epoch`, which asks the same
-/// question of the same boundary.
 fn da_check_required_for_slot(block_slot: u64, current_slot: u64, config: &Config) -> bool {
     let block_epoch = block_slot / preset::slots_per_epoch();
     let current_epoch = current_slot / preset::slots_per_epoch();
@@ -895,9 +892,9 @@ fn da_check_required_for_slot(block_slot: u64, current_slot: u64, config: &Confi
 /// sidecar it receives; this node's own proposal's are checked by the Beacon
 /// API before it publishes them (`data_columns::verified_sidecars`). Debug
 /// builds keep a safety net on the write side instead, in
-/// `on_checked_data_columns`. Lighthouse skips the same work at import, with
-/// the proof carried by its verified-column types; here nothing in the type
-/// carries it, and the write gate is what makes it hold.
+/// `on_checked_data_columns`. Nothing in the column's type carries the proof
+/// that it was checked, so the write gate (only checked sidecars reach the
+/// table) is the invariant this rests on.
 fn data_availability_for(
     store: &Store,
     block: &SignedBeaconBlock,
@@ -2942,6 +2939,11 @@ impl BlockChainServer {
         }
         timings.head_end = Some(Instant::now());
         timings.head_ok = true;
+        // The Beacon API's fork-choice debug routes read this picture rather
+        // than the cached weights themselves, so no request ever takes the
+        // scratch lock for a rebuild. One copy of the live window per head
+        // computation, taken while the weights the walk just read are fresh.
+        self.store.publish_fork_choice_snapshot(&index);
         let head = self.store.beacon_head();
         if let Some((head_slot, _)) = head {
             metrics::update_head_slot(head_slot);
@@ -3728,10 +3730,10 @@ impl BlockChainServer {
     /// The same shape as a block held for a missing parent: the block itself is
     /// already in the DB, so only its root is remembered here, and the map is
     /// cleared by the finality eviction the pending path already performs.
-    /// There is no timer on the block. Neither das-core nor lighthouse puts one
-    /// there: das-core leaves the timing question open, and lighthouse prunes
-    /// its pending components at `max(finalized_epoch + 1, the availability
-    /// boundary)` instead.
+    /// There is no timer on the block: the specification (`das-core.md`)
+    /// leaves the timing question open, and what bounds the wait is the
+    /// finality eviction, which drops a block finality has passed, and the
+    /// availability boundary, past which a block is no longer gated.
     ///
     /// Nothing is asked for here for a block still at or ahead of
     /// `current_slot`. A block's columns are published alongside it, so a
@@ -3949,6 +3951,11 @@ impl BlockChainServer {
         }
         self.store
             .prune_beacon_payload_links(finalized_slot, finalized.root);
+        // The Beacon API's fork-choice debug records: the snapshot covers
+        // only the blocks fork choice still holds, at or above the finalized
+        // block.
+        self.store
+            .prune_fork_choice_records(finalized_slot, finalized.root);
 
         // Same horizon, same reason, same exemption. An execution client
         // doing a long state sync answers `NOT_VALIDATED` to every block, so
@@ -6184,6 +6191,62 @@ mod tests {
         );
     }
 
+    /// Each successful head computation publishes the fork-choice snapshot
+    /// the Beacon API's debug routes read, carrying what the anchor's import
+    /// recorded, and each publish takes the next version.
+    #[test]
+    fn a_head_recompute_publishes_the_fork_choice_snapshot() {
+        use ethlambda_state_transition::beacon::helpers::test_state::with_validators_at;
+        use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock, electra};
+        use ethlambda_types::primitives::HashTreeRoot as _;
+
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let mut state = with_validators_at(ForkName::Fulu, 16);
+        let body = electra::BeaconBlockBody::empty();
+        let slot = state.slot();
+        let header = state.latest_block_header_mut();
+        header.slot = slot;
+        header.body_root = body.hash_tree_root();
+        header.state_root = H256::ZERO;
+        state.apply_pending_mutations();
+        let header = state.latest_block_header().clone();
+        let anchor = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index: header.proposer_index,
+                parent_root: header.parent_root,
+                state_root: BeaconState::hash_tree_root(&state),
+                body,
+            },
+            signature: Default::default(),
+        });
+        let anchor_root = anchor.message_hash_tree_root();
+        let store = fork_choice::get_forkchoice_store(
+            Arc::new(InMemoryBackend::new()),
+            state,
+            anchor,
+            &config,
+        )
+        .expect("anchor store");
+        let mut server = beacon_server(store);
+        assert!(server.store.fork_choice_snapshot().is_none());
+
+        server.update_head_from_fork_choice();
+        let snapshot = server.store.fork_choice_snapshot().expect("published");
+        assert_eq!(snapshot.blocks.len(), 1);
+        let block = &snapshot.blocks[0];
+        assert_eq!(block.root, anchor_root);
+        let record = block.record.expect("the anchor's import recorded it");
+        assert!(record.checkpoints.is_some());
+        assert_eq!(record.hashes.bid_parent, None, "a fulu block names no bid");
+
+        server.update_head_from_fork_choice();
+        assert_eq!(
+            server.store.fork_choice_snapshot().unwrap().version,
+            snapshot.version + 1
+        );
+    }
+
     #[tokio::test]
     async fn a_block_arrival_judges_the_gate_without_waiting_for_the_tick() {
         // A node reconnecting to peers far ahead of it: range sync forwards
@@ -7500,7 +7563,6 @@ mod tests {
     use ethlambda_types::beacon::fork_choice::{
         BlockPayloadLink, PayloadStatus, PayloadStatusEnum,
     };
-    use tokio::sync::broadcast;
 
     const G: H256 = H256::repeat_byte(0x10);
     const A: H256 = H256::repeat_byte(0x11);
@@ -7572,7 +7634,7 @@ mod tests {
 
     /// What is on the channel but `head_v2`, which rides every `head` and is
     /// tested apart (see [`drain_all`]).
-    fn drain(rx: &mut broadcast::Receiver<ChainEvent>) -> Vec<ChainEvent> {
+    fn drain(rx: &mut crate::events::EventReceiver) -> Vec<ChainEvent> {
         std::iter::from_fn(|| rx.try_recv().ok())
             .filter(|event| !matches!(event, ChainEvent::BeaconHeadV2(_)))
             .collect()
@@ -7594,7 +7656,7 @@ mod tests {
 
     /// G(0) <- A(1) <- B(2), and C(3) a second child of A: the store, the
     /// actor's events started with the head at `head`, and a subscriber.
-    fn fork_fixture(head: H256) -> (Store, ChainEvents, broadcast::Receiver<ChainEvent>) {
+    fn fork_fixture(head: H256) -> (Store, ChainEvents, crate::events::EventReceiver) {
         let mut store = event_store(GENESIS_TIME);
         insert_event_block(&mut store, A, 1, G, &[(0, G)]);
         insert_event_block(&mut store, B, 2, A, &[(0, G), (1, A)]);
@@ -7999,7 +8061,7 @@ mod tests {
     /// Everything on the channel, `head_v2` included. [`drain`] leaves it
     /// out, so the tests of `head` and `chain_reorg` keep reading the
     /// events they name.
-    fn drain_all(rx: &mut broadcast::Receiver<ChainEvent>) -> Vec<ChainEvent> {
+    fn drain_all(rx: &mut crate::events::EventReceiver) -> Vec<ChainEvent> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 

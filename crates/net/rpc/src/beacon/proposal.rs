@@ -21,8 +21,8 @@
 use axum::{
     Extension, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{DefaultBodyLimit, Path, Query, State, rejection::QueryRejection},
+    http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -50,6 +50,7 @@ use ethlambda_state_transition::beacon::{
     gossip::is_future_slot,
     helpers::accessors::get_beacon_proposer_index,
     stf::{
+        BlockCaches, ExecutionEngine, apply_block,
         block::{BlockProcessingOptions, RandaoVerification},
         verify_block_signature,
     },
@@ -82,8 +83,9 @@ use libssz_types::SszList;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
+use crate::beacon::admission::RpcAdmission;
 use crate::beacon::bid_selection::wei_u128;
 use crate::beacon::blinded_blocks::{self, PublishedProposals, finalized_slot};
 use crate::beacon::builder_client::VersionedBid;
@@ -94,6 +96,9 @@ use crate::beacon::builder_flow::{
     choice::{self, DEFAULT_BOOST_FACTOR, LocalOffer, Source},
 };
 use crate::beacon::graffiti::{self, OwnVersion};
+use crate::beacon::publication::{
+    BroadcastQuery, BroadcastValidation, block_imported, import_status, proposer_equivocates,
+};
 use crate::beacon::{ApiError, BodyEncoding, validator::FeeRecipients, validator::head};
 use crate::metrics::{inc_bid_rejection, inc_builder_fallback, inc_payload_source};
 use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
@@ -146,6 +151,17 @@ pub(crate) fn routes() -> Router<Store> {
 /// `POST /eth/v2/beacon/blocks`, `SignedBlockContents` (fulu) or a bare
 /// `SignedBeaconBlock` (gloas), as SSZ or JSON by `Content-Type`.
 ///
+/// `broadcast_validation` (`beacon::publication`): at `consensus` the block
+/// also goes through the whole state transition on its parent's state, the
+/// post-state root included, before anything is broadcast, and at
+/// `consensus_and_equivocation` a block whose proposer has another block for
+/// the slot that this node holds is refused just before the broadcast. A
+/// failure at the requested level is a `400`, and nothing goes out.
+///
+/// The answer is `200` once this node has imported the block too, and `202`
+/// when the block was broadcast but not imported within
+/// `publication::import_status`'s wait.
+///
 /// Checked before it goes anywhere: the fork is fulu (both the header and the
 /// slot's place in the schedule), the slot is after the finalized one, its
 /// parent is a block this node holds (not necessarily the head) that can
@@ -155,15 +171,29 @@ pub(crate) fn routes() -> Router<Store> {
 /// proofs match the block's commitments and verify. Then handed to P2P with
 /// the data column sidecars built from them, which gossips both and gives
 /// the block to the chain actor to import. The
-/// full import runs there, so `200` here means validated and broadcast, the
-/// `gossip` level of `broadcast_validation`, which is the endpoint's default.
+/// full import runs there.
+///
+/// Admitted through the API's publish gate (`publish_jobs`, apart from the
+/// job gate reads and pool submissions share, so they cannot hold a proposal
+/// back) before anything expensive: the body is decoded, the parent's state
+/// loaded and advanced, and every check run on the blocking pool under one
+/// permit, which the work keeps until it returns even if the caller hangs up.
 async fn post_block(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(published): Extension<PublishedProposals>,
+    admission: Option<Extension<RpcAdmission>>,
+    query: Result<Query<BroadcastQuery>, QueryRejection>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return ApiError::BadRequest("invalid query").into_response();
+    };
+    let validation = match BroadcastValidation::parse(query.broadcast_validation.as_deref()) {
+        Ok(validation) => validation,
+        Err(err) => return err.into_response(),
+    };
     let fork = headers
         .get("eth-consensus-version")
         .and_then(|value| value.to_str().ok())
@@ -175,81 +205,18 @@ async fn post_block(
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
+    let admission = RpcAdmission::of(admission);
     if fork == Some(ForkName::Gloas) {
-        return post_gloas_block(&store, &p2p, &published, encoding, &body).await;
+        return post_gloas_block(
+            &store, &p2p, &published, &admission, encoding, body, validation,
+        )
+        .await;
     }
-    let Some(contents) = encoding.decode::<FuluSignedBlockContents>(&body) else {
-        return ApiError::BadRequest("the body is not fulu SignedBlockContents").into_response();
-    };
-    // Before the parent's state is advanced: a fulu body at a gloas slot would
-    // run `upgrade_to_gloas` only to be refused afterwards.
-    let slot = contents.signed_block.message.slot;
-    if let Err(err) = require_fulu_slot(
-        &store.config(),
-        slot,
-        "blocks are accepted for fulu slots only",
-    )
-    .and_then(|()| refuse_future_slot(&store.config(), slot))
-    .and_then(|()| refuse_finalized_slot(&store, slot))
-    {
-        return err.into_response();
-    }
-
-    let FuluSignedBlockContents {
-        signed_block,
-        kzg_proofs,
-        blobs,
-    } = contents;
-    let parent_root = signed_block.message.parent_root;
-    let Some(parent_state) = store.get_state(&parent_root).ok().flatten() else {
-        return ApiError::BadRequest("the block's parent is not known to this node")
-            .into_response();
-    };
-    if let Err(err) = refuse_parent_behind_finality(&store, parent_root, parent_state.slot()) {
-        return err.into_response();
-    }
-    let config = store.config();
-    let checked = tokio::task::spawn_blocking(move || {
-        let slot = signed_block.message.slot;
-        if slot <= parent_state.slot() {
-            return Err(("the block is not after its parent", None));
-        }
-        let state = advance_to_slot(&parent_state, slot, &config).map_err(|err| {
-            warn!(slot, %err, "Advancing a published block's parent state failed");
-            ("advancing the parent state failed", None)
-        })?;
-        let proposer =
-            get_beacon_proposer_index(&state).map_err(|_| ("no proposer for the slot", None))?;
-        if signed_block.message.proposer_index != proposer {
-            return Err(("wrong proposer for the slot", None));
-        }
-        let block = containers::SignedBeaconBlock::Fulu(signed_block);
-        if !verify_block_signature(&state, &block) {
-            return Err(("invalid block signature", None));
-        }
-        let containers::SignedBeaconBlock::Fulu(signed_block) = block else {
-            unreachable!("the block was wrapped as fulu above");
-        };
-        // Without blobs there is no KZG work, and the metric would only be
-        // diluted by free samples.
-        if signed_block.message.body.blob_kzg_commitments.is_empty() && blobs.is_empty() {
-            return Ok((signed_block, Vec::new(), None));
-        }
-        let started = std::time::Instant::now();
-        let sidecars = data_columns::verified_sidecars(&signed_block, &blobs, &kzg_proofs)
-            .map_err(|err| {
-                let message = match err {
-                    SidecarError::Shape(_) => {
-                        "the block's blobs and cell proofs do not match its commitments"
-                    }
-                    SidecarError::InvalidBlob => "a blob is not a valid polynomial evaluation",
-                    SidecarError::InvalidProofs => "the cell proofs do not verify",
-                };
-                (message, Some((slot, err)))
-            })?;
-        Ok((signed_block, sidecars, Some(started.elapsed())))
-    })
-    .await;
+    let checking = store.clone();
+    let checked = admission
+        .publish_jobs
+        .run_blocking(move || check_fulu_block(&checking, encoding, &body, validation))
+        .await;
     let (signed_block, sidecars) = match checked {
         Ok(Ok((signed_block, sidecars, elapsed))) => {
             if let Some(elapsed) = elapsed {
@@ -257,16 +224,7 @@ async fn post_block(
             }
             (signed_block, sidecars)
         }
-        Ok(Err((message, detail))) => {
-            if let Some((slot, err)) = detail {
-                warn!(slot, %err, "Refusing a published block's blobs");
-            }
-            return ApiError::BadRequest(message).into_response();
-        }
-        Err(err) => {
-            error!(%err, "Checking a published block failed");
-            return ApiError::Internal("building the data column sidecars failed").into_response();
-        }
+        Ok(Err(err)) | Err(err) => return err.into_response(),
     };
     let root = signed_block.message.hash_tree_root();
     let slot = signed_block.message.slot;
@@ -279,10 +237,162 @@ async fn post_block(
         .into_iter()
         .map(containers::DataColumnSidecar::Fulu)
         .collect();
+    broadcast(&store, &p2p, block, sidecars, validation).await
+}
+
+/// A fulu block's checks, on the blocking pool: the body decodes as
+/// `SignedBlockContents`, the slot is a fulu one after the finalized slot and
+/// not in the future, the parent is held and can descend from the finalized
+/// checkpoint, the block is after it, its proposer is the one the parent's
+/// state advanced to its slot names and signed it, `validation` passes, and
+/// its blobs and cell proofs build data column sidecars that verify. With the
+/// time the sidecars took, when there were any.
+#[allow(clippy::type_complexity)]
+fn check_fulu_block(
+    store: &Store,
+    encoding: BodyEncoding,
+    body: &[u8],
+    validation: BroadcastValidation,
+) -> Result<
+    (
+        containers::electra::SignedBeaconBlock,
+        Vec<containers::fulu::DataColumnSidecar>,
+        Option<std::time::Duration>,
+    ),
+    ApiError,
+> {
+    let contents = encoding
+        .decode::<FuluSignedBlockContents>(body)
+        .ok_or(ApiError::BadRequest(
+            "the body is not fulu SignedBlockContents",
+        ))?;
+    // Before the parent's state is advanced: a fulu body at a gloas slot would
+    // run `upgrade_to_gloas` only to be refused afterwards.
+    let config = store.config();
+    let slot = contents.signed_block.message.slot;
+    require_fulu_slot(&config, slot, "blocks are accepted for fulu slots only")?;
+    refuse_future_slot(&config, slot)?;
+    refuse_finalized_slot(store, slot)?;
+
+    let FuluSignedBlockContents {
+        signed_block,
+        kzg_proofs,
+        blobs,
+    } = contents;
+    let parent_root = signed_block.message.parent_root;
+    let parent_state = match store.get_state(&parent_root) {
+        Ok(Some(state)) => state,
+        Ok(None) => {
+            return Err(ApiError::BadRequest(
+                "the block's parent is not known to this node",
+            ));
+        }
+        Err(err) => {
+            warn!(%err, "Reading a published block's parent state failed");
+            return Err(ApiError::Internal("store read failed"));
+        }
+    };
+    refuse_parent_behind_finality(store, parent_root, parent_state.slot())?;
+    if slot <= parent_state.slot() {
+        return Err(ApiError::BadRequest("the block is not after its parent"));
+    }
+    let state = advance_to_slot(&parent_state, slot, &config).map_err(|err| {
+        warn!(slot, %err, "Advancing a published block's parent state failed");
+        ApiError::BadRequest("advancing the parent state failed")
+    })?;
+    let proposer = get_beacon_proposer_index(&state)
+        .map_err(|_| ApiError::BadRequest("no proposer for the slot"))?;
+    if signed_block.message.proposer_index != proposer {
+        return Err(ApiError::BadRequest("wrong proposer for the slot"));
+    }
+    let block = containers::SignedBeaconBlock::Fulu(signed_block);
+    if !verify_block_signature(&state, &block) {
+        return Err(ApiError::BadRequest("invalid block signature"));
+    }
+    if validation >= BroadcastValidation::Consensus
+        && !passes_consensus(store, &state, &block, &config)
+    {
+        return Err(ApiError::BadRequest("the block fails the consensus checks"));
+    }
+    let containers::SignedBeaconBlock::Fulu(signed_block) = block else {
+        unreachable!("the block was wrapped as fulu above");
+    };
+    // Without blobs there is no KZG work, and the metric would only be
+    // diluted by free samples.
+    if signed_block.message.body.blob_kzg_commitments.is_empty() && blobs.is_empty() {
+        return Ok((signed_block, Vec::new(), None));
+    }
+    let started = std::time::Instant::now();
+    let sidecars =
+        data_columns::verified_sidecars(&signed_block, &blobs, &kzg_proofs).map_err(|err| {
+            warn!(slot, %err, "Refusing a published block's blobs");
+            ApiError::BadRequest(match err {
+                SidecarError::Shape(_) => {
+                    "the block's blobs and cell proofs do not match its commitments"
+                }
+                SidecarError::InvalidBlob => "a blob is not a valid polynomial evaluation",
+                SidecarError::InvalidProofs => "the cell proofs do not verify",
+            })
+        })?;
+    Ok((signed_block, sidecars, Some(started.elapsed())))
+}
+
+/// Broadcast a block that passed every check its `validation` level asks
+/// for, the equivocation check last, immediately before it goes out, then
+/// answer by whether this node imported it.
+async fn broadcast(
+    store: &Store,
+    p2p: &RpcToP2PRef,
+    block: containers::SignedBeaconBlock,
+    sidecars: Vec<containers::DataColumnSidecar>,
+    validation: BroadcastValidation,
+) -> Response {
+    let root = block.message_hash_tree_root();
+    if validation >= BroadcastValidation::ConsensusAndEquivocation {
+        match proposer_equivocates(store, block.slot(), block.proposer_index(), root) {
+            Ok(false) => {}
+            Ok(true) => {
+                return ApiError::BadRequest("the block is an equivocation").into_response();
+            }
+            Err(err) => return err.into_response(),
+        }
+    }
     if p2p.publish_beacon_block(block, sidecars).is_err() {
         return ApiError::Internal("the network actor is not running").into_response();
     }
-    StatusCode::OK.into_response()
+    import_status(|| block_imported(store, root))
+        .await
+        .into_response()
+}
+
+/// Whether `block` passes the whole state transition on `state`, its parent's
+/// state advanced to its slot: every signature and field, and the post-state
+/// root, but not the execution payload's transactions, which are the
+/// execution client's to judge (the payload is taken as valid here).
+fn passes_consensus(
+    store: &Store,
+    state: &BeaconState,
+    block: &containers::SignedBeaconBlock,
+    config: &Config,
+) -> bool {
+    let mut post = state.clone();
+    let caches = BlockCaches {
+        committees: &store.committee_cache(),
+        active_balances: &store.active_balance_cache(),
+        pubkey_indices: &store.pubkey_index_cache(),
+    };
+    apply_block(
+        &mut post,
+        block,
+        true,
+        config,
+        &ExecutionEngine::valid(),
+        caches,
+    )
+    .inspect_err(
+        |err| warn!(slot = block.slot(), %err, "A published block failed the consensus checks"),
+    )
+    .is_ok()
 }
 
 /// The gloas half of `publishBlockV2`: a bare `SignedBeaconBlock`, since a
@@ -293,72 +403,26 @@ async fn post_block(
 /// and can descend from the finalized checkpoint, the slot is after the
 /// finalized one and the parent's and scheduled at gloas, the proposer is the
 /// slot's, and the proposer's signature verifies against the parent's state
-/// advanced to the slot. The advance and the signature are CPU-bound and run
-/// off the runtime.
+/// advanced to the slot. Everything from the decode on runs on the blocking
+/// pool under the publish gate ([`check_gloas_block`]).
 async fn post_gloas_block(
     store: &Store,
     p2p: &RpcToP2PRef,
     published: &PublishedProposals,
+    admission: &RpcAdmission,
     encoding: BodyEncoding,
-    body: &[u8],
+    body: Bytes,
+    validation: BroadcastValidation,
 ) -> Response {
-    let Some(signed) = encoding.decode::<containers::gloas::SignedBeaconBlock>(body) else {
-        return ApiError::BadRequest("the body is not a gloas SignedBeaconBlock").into_response();
+    let checking = store.clone();
+    let checked = admission
+        .publish_jobs
+        .run_blocking(move || check_gloas_block(&checking, encoding, &body, validation))
+        .await;
+    let block = match checked {
+        Ok(Ok(block)) => block,
+        Ok(Err(err)) | Err(err) => return err.into_response(),
     };
-    let block = containers::SignedBeaconBlock::Gloas(signed);
-    let config = store.config();
-    if let Err(err) = require_gloas_slot(
-        &config,
-        block.slot(),
-        "blocks are accepted for gloas slots only",
-    )
-    .and_then(|()| refuse_future_slot(&config, block.slot()))
-    .and_then(|()| refuse_finalized_slot(store, block.slot()))
-    {
-        return err.into_response();
-    }
-    let parent_state = match store.get_state(&block.parent_root()) {
-        Ok(Some(state)) => state,
-        Ok(None) => return ApiError::BadRequest("the block's parent is not held").into_response(),
-        Err(_) => return ApiError::Internal("store read failed").into_response(),
-    };
-    if let Err(err) = refuse_parent_behind_finality(store, block.parent_root(), parent_state.slot())
-    {
-        return err.into_response();
-    }
-    if block.slot() <= parent_state.slot() {
-        return ApiError::BadRequest("the block is not after its parent").into_response();
-    }
-    let verdict = {
-        let block = block.clone();
-        tokio::task::spawn_blocking(move || {
-            let state = advance_to_slot(&parent_state, block.slot(), &config).map_err(|err| {
-                let slot = block.slot();
-                warn!(slot, %err, "Advancing a published block's parent state failed");
-                ApiError::Internal("advancing the parent state failed")
-            })?;
-            let expected =
-                ethlambda_state_transition::beacon::helpers::accessors::get_beacon_proposer_index(
-                    &state,
-                )
-                .map_err(|_| ApiError::Internal("no proposer for the slot"))?;
-            if block.proposer_index() != expected {
-                return Err(ApiError::BadRequest(
-                    "the block's proposer is not the slot's",
-                ));
-            }
-            if !verify_block_signature(&state, &block) {
-                return Err(ApiError::BadRequest("invalid block signature"));
-            }
-            Ok(())
-        })
-        .await
-    };
-    match verdict {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => return err.into_response(),
-        Err(_) => return ApiError::Internal("verifying the block failed").into_response(),
-    }
     let slot = block.slot();
     let root = block.message_hash_tree_root();
     if let Err(err) = published.claim(slot, root, finalized_slot(store)) {
@@ -368,10 +432,66 @@ async fn post_gloas_block(
     // A gloas block carries no blobs of its own: its data columns travel with
     // the execution payload envelope, published separately, so there are no
     // sidecars to gossip with the block.
-    if p2p.publish_beacon_block(block, Vec::new()).is_err() {
-        return ApiError::Internal("the network actor is not running").into_response();
+    broadcast(store, p2p, block, Vec::new(), validation).await
+}
+
+/// A gloas block's checks, on the blocking pool: the body decodes, the slot
+/// is a gloas one after the finalized slot and not in the future, the parent
+/// is held and can descend from the finalized checkpoint, the block is after
+/// it, its proposer is the slot's and signed it, and `validation` passes.
+fn check_gloas_block(
+    store: &Store,
+    encoding: BodyEncoding,
+    body: &[u8],
+    validation: BroadcastValidation,
+) -> Result<containers::SignedBeaconBlock, ApiError> {
+    let signed = encoding
+        .decode::<containers::gloas::SignedBeaconBlock>(body)
+        .ok_or(ApiError::BadRequest(
+            "the body is not a gloas SignedBeaconBlock",
+        ))?;
+    let block = containers::SignedBeaconBlock::Gloas(signed);
+    let config = store.config();
+    require_gloas_slot(
+        &config,
+        block.slot(),
+        "blocks are accepted for gloas slots only",
+    )?;
+    refuse_future_slot(&config, block.slot())?;
+    refuse_finalized_slot(store, block.slot())?;
+    let parent_state = match store.get_state(&block.parent_root()) {
+        Ok(Some(state)) => state,
+        Ok(None) => return Err(ApiError::BadRequest("the block's parent is not held")),
+        Err(err) => {
+            warn!(%err, "Reading a published block's parent state failed");
+            return Err(ApiError::Internal("store read failed"));
+        }
+    };
+    refuse_parent_behind_finality(store, block.parent_root(), parent_state.slot())?;
+    if block.slot() <= parent_state.slot() {
+        return Err(ApiError::BadRequest("the block is not after its parent"));
     }
-    StatusCode::OK.into_response()
+    let state = advance_to_slot(&parent_state, block.slot(), &config).map_err(|err| {
+        let slot = block.slot();
+        warn!(slot, %err, "Advancing a published block's parent state failed");
+        ApiError::Internal("advancing the parent state failed")
+    })?;
+    let expected = get_beacon_proposer_index(&state)
+        .map_err(|_| ApiError::Internal("no proposer for the slot"))?;
+    if block.proposer_index() != expected {
+        return Err(ApiError::BadRequest(
+            "the block's proposer is not the slot's",
+        ));
+    }
+    if !verify_block_signature(&state, &block) {
+        return Err(ApiError::BadRequest("invalid block signature"));
+    }
+    if validation >= BroadcastValidation::Consensus
+        && !passes_consensus(store, &state, &block, &config)
+    {
+        return Err(ApiError::BadRequest("the block fails the consensus checks"));
+    }
+    Ok(block)
 }
 
 /// Refuses a slot the schedule does not place at gloas.
@@ -407,7 +527,9 @@ struct ProduceQuery {
 }
 
 /// Whether the block's RANDAO reveal is verified, from the request's
-/// `skip_randao_verification` flag, the way Lighthouse reads it.
+/// `skip_randao_verification` flag. beacon-APIs defines it as a flag ("If
+/// this flag is set"): a query parameter whose value must be empty
+/// (`maxLength: 0`, `allowEmptyValue: true`).
 ///
 /// The flag takes no value, so `?skip_randao_verification` and
 /// `?skip_randao_verification=` set it and any other value is refused rather
@@ -537,6 +659,12 @@ async fn get_block(
     prepared: Option<Extension<PreparedPayloads>>,
     headers: HeaderMap,
 ) -> Response {
+    // Before anything is produced: an `Accept` refusing both encodings can be
+    // answered no other way, and producing first would waste a build.
+    let encoding = match crate::beacon::accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
     let Ok(slot) = slot.parse::<Slot>() else {
         return ApiError::BadRequest("invalid slot").into_response();
     };
@@ -597,8 +725,7 @@ async fn get_block(
     };
 
     let blinded = matches!(produced, Produced::Blinded(_));
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let mut response = match (Encoding::from_accept(accept), produced) {
+    let mut response = match (encoding, produced) {
         (Encoding::Ssz, Produced::Full(contents)) => ssz_response(contents.to_ssz()),
         (Encoding::Ssz, Produced::Blinded(block)) => ssz_response(block.to_ssz()),
         (Encoding::Json, Produced::Full(contents)) => crate::json_response(serde_json::json!({
@@ -1073,18 +1200,11 @@ fn builder_request<'a>(
 /// `ENGINE_TIMEOUT` (8 s) with backoff, so a stalled execution client would
 /// hold a valid bid past the 12 s slot and the proposal would be missed.
 ///
-/// Two seconds follows the other clients. Lodestar waits for both sources
-/// until 1667 bps of the slot (2 s of 12 s, `BLOCK_PRODUCTION_RACE_CUTOFF_BPS`,
-/// `api/impl/validator/index.ts:129`) and then takes whichever has answered
-/// (`resolveOrRacePromises`, `utils/src/promise.ts:100`), measuring from the
-/// slot's start where this measures from the request, the same instant for a
-/// validator client that asks at the slot boundary, as they do. Lighthouse
-/// waits for both (`execution_layer/src/lib.rs:1077`) with no deadline of its
-/// own, but makes each engine call once (`Engine::request`, `engines.rs:352`),
-/// `getPayload` at 2 s and `forkchoiceUpdated` at 8 s
-/// (`engine_api/http.rs:52,59`); it usually starts the build before the slot,
-/// so only `getPayload` is on the path. A healthy execution client answers in
-/// well under a second, so it is never cut off.
+/// Two seconds is a sixth of a 12 s slot, measured from the request, which is
+/// the slot's start for a validator client that asks at the slot boundary:
+/// late enough that a healthy execution client, which answers in well under a
+/// second, is never cut off, and early enough that the block still goes out
+/// with most of the slot ahead of it for attesters to see it.
 const LOCAL_BUILD_DEADLINE: Duration = Duration::from_secs(2);
 
 /// The local payload and the accepted builder bid, both asked for at once.
@@ -1239,7 +1359,7 @@ fn blinded_block(
 /// empty payload and add transactions as they execute them, so without a
 /// window a block carries few or none of the transactions pending
 /// (lambdaclass/ethlambda#894: 0 to 3 of 16 back to back, 48 of 48 after
-/// 500 ms). Lodestar and Nimbus wait the same on this path. A proposal the
+/// 500 ms). A proposal the
 /// actor prepared waits only for what is left of it since that build
 /// started, which is nothing for a build started seconds ahead.
 pub(crate) const PAYLOAD_BUILD_WINDOW: Duration = Duration::from_millis(500);
@@ -1345,6 +1465,7 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use crate::test_utils::{RecordingNetwork, beacon_store_with_config};
+    use axum::http::{StatusCode, header};
     use axum::{body::Body, http::Request};
     use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
     use ethlambda_types::beacon::config::Config;
@@ -1672,7 +1793,7 @@ mod tests {
 
         let network = Arc::new(RecordingNetwork::default());
         let (status, _) = post(store.clone(), network.clone(), &signed).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(network.blocks.lock().unwrap().len(), 1);
 
         // The same block as JSON is accepted and published identically, and a
@@ -1690,7 +1811,7 @@ mod tests {
         };
         let via_json = Arc::new(RecordingNetwork::default());
         let (status, _) = post_json(via_json.clone(), &signed).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(
             *via_json.blocks.lock().unwrap(),
             *network.blocks.lock().unwrap()
@@ -1711,6 +1832,266 @@ mod tests {
         let (status, _) = post(store, rejected.clone(), &orphan).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(rejected.blocks.lock().unwrap().is_empty());
+    }
+
+    /// `broadcast_validation` on the fulu routes, on a store anchored at a real
+    /// block pair (so a valid block passes the whole state transition): a full
+    /// block with a wrong post-state root goes out at `gossip` but not at
+    /// `consensus`, a valid one goes out at `consensus`; a blinded block with
+    /// an unknown level, or failing `consensus`, never reaches the builder,
+    /// and one passing `consensus` does.
+    #[tokio::test]
+    async fn the_fulu_routes_run_the_consensus_checks_they_are_asked_for() {
+        use crate::beacon::builder_client::mock_relay::MockRelay;
+        use ethlambda_state_transition::beacon::fork_choice::get_forkchoice_store;
+        use ethlambda_storage::backend::InMemoryBackend;
+
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let (anchor_state, anchor_block) = crate::test_utils::fulu_anchor();
+        let store = get_forkchoice_store(
+            Arc::new(InMemoryBackend::new()),
+            anchor_state.clone(),
+            anchor_block,
+            &config,
+        )
+        .unwrap();
+        let slot = anchor_state.slot() + 1;
+        let containers::SignedBeaconBlock::Fulu(valid) =
+            crate::test_utils::fulu_signed_block_on(&anchor_state, slot, &config)
+        else {
+            unreachable!("built as fulu")
+        };
+        let advanced = advance_to_slot(&anchor_state, slot, &config).unwrap();
+        let resign = |message: BeaconBlock| {
+            let domain = ethlambda_state_transition::beacon::helpers::accessors::get_domain(
+                &advanced,
+                ethlambda_types::beacon::constants::DOMAIN_BEACON_PROPOSER,
+                None,
+            );
+            let root = ethlambda_types::beacon::signing::compute_signing_root(
+                message.hash_tree_root(),
+                domain,
+            );
+            SignedBeaconBlock {
+                signature: ethlambda_state_transition::beacon::helpers::test_state::sign_for(
+                    message.proposer_index as usize,
+                    root,
+                ),
+                message,
+            }
+        };
+        let mut wrong_root = valid.message.clone();
+        wrong_root.state_root = H256::repeat_byte(7);
+        let wrong_root = resign(wrong_root);
+
+        let post_full = |signed: SignedBeaconBlock, level: &str| {
+            let network = Arc::new(RecordingNetwork::default());
+            let p2p: RpcToP2PRef = network.clone();
+            let app = routes().with_state(store.clone()).layer(Extension(p2p));
+            let contents = FuluSignedBlockContents {
+                signed_block: signed,
+                kzg_proofs: Default::default(),
+                blobs: Default::default(),
+            };
+            let request = Request::post(format!(
+                "/eth/v2/beacon/blocks?broadcast_validation={level}"
+            ))
+            .header("eth-consensus-version", "fulu")
+            .header(header::CONTENT_TYPE, crate::SSZ_CONTENT_TYPE)
+            .body(Body::from(contents.to_ssz()))
+            .unwrap();
+            async move {
+                let (status, json) = respond(app, request).await;
+                (status, network.blocks.lock().unwrap().len(), json)
+            }
+        };
+        let (status, published, json) = post_full(wrong_root.clone(), "gossip").await;
+        assert_eq!((status, published), (StatusCode::ACCEPTED, 1), "{json}");
+        let (status, published, json) = post_full(wrong_root.clone(), "consensus").await;
+        assert_eq!((status, published), (StatusCode::BAD_REQUEST, 0), "{json}");
+        let (status, published, json) = post_full(valid.clone(), "consensus").await;
+        assert_eq!((status, published), (StatusCode::ACCEPTED, 1), "{json}");
+
+        // The blinded route, over a relay that records what reaches it.
+        let relay = MockRelay::start(config.genesis_fork_version).await;
+        let client =
+            BuilderClient::new(relay.url.clone(), Duration::from_secs(1), "ethlambda/test")
+                .unwrap();
+        let builder = Arc::new(Builder::new(
+            client,
+            NEVER_TRIP,
+            SyncStatusController::new(SyncStatus::Synced),
+        ));
+        let blinded = |signed: &SignedBeaconBlock| SignedBlindedBeaconBlock {
+            message: BlindedBeaconBlock::from(signed.message.clone()),
+            signature: signed.signature,
+        };
+        let post_blinded = |signed: SignedBlindedBeaconBlock, level: &str| {
+            let p2p: RpcToP2PRef = Arc::new(RecordingNetwork::default());
+            let app = routes()
+                .with_state(store.clone())
+                .layer(Extension(p2p))
+                .layer(Extension(builder.clone()));
+            let request = Request::post(format!(
+                "/eth/v2/beacon/blinded_blocks?broadcast_validation={level}"
+            ))
+            .header("eth-consensus-version", "fulu")
+            .header(header::CONTENT_TYPE, crate::SSZ_CONTENT_TYPE)
+            .body(Body::from(signed.to_ssz()))
+            .unwrap();
+            respond(app, request)
+        };
+        let (status, json) = post_blinded(blinded(&valid), "full").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let (status, json) = post_blinded(blinded(&wrong_root), "consensus").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            relay.blinded_blocks().is_empty(),
+            "the builder never saw them"
+        );
+        // Taken by the builder but not imported here (nothing feeds gossip
+        // back in this test): handed on, so a 202.
+        let (status, json) = post_blinded(blinded(&valid), "consensus").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(relay.blinded_blocks(), [blinded(&valid)]);
+
+        // An `eth1_data` vote other than the state's own, which this node's
+        // production never casts but `process_eth1_data` accepts, passes
+        // `consensus` too: the block is judged with the body it was signed
+        // with, not rebuilt as this node would have built it.
+        let mut voting = valid.message.clone();
+        voting.body.eth1_data = ethlambda_types::beacon::containers::Eth1Data {
+            deposit_root: H256::repeat_byte(0x99),
+            deposit_count: advanced.eth1_data().deposit_count,
+            block_hash: H256::repeat_byte(0x98),
+        };
+        assert_ne!(&voting.body.eth1_data, advanced.eth1_data());
+        let post_state_of = |message: &BeaconBlock| {
+            let mut post = advanced.clone();
+            let scratch = ethlambda_state_transition::beacon::stf::OwnedBlockCaches::default();
+            ethlambda_state_transition::beacon::stf::block::process_block(
+                &mut post,
+                &containers::SignedBeaconBlock::Fulu(SignedBeaconBlock {
+                    message: message.clone(),
+                    signature: Default::default(),
+                }),
+                &config,
+                &ExecutionEngine::valid(),
+                scratch.caches(),
+                ethlambda_state_transition::beacon::stf::block::BlockProcessingOptions::default(),
+            )
+            .unwrap();
+            post.apply_pending_mutations();
+            post
+        };
+        voting.state_root = post_state_of(&voting).hash_tree_root();
+        let voting = resign(voting);
+        let (status, json) = post_blinded(blinded(&voting), "consensus").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(relay.blinded_blocks().len(), 2);
+
+        // Imported here within the wait (its post-state stored, as the
+        // chain actor's import does once gossip brings the block back): a
+        // 200.
+        let mut importing = store.clone();
+        importing
+            .insert_state(
+                valid.message.hash_tree_root(),
+                post_state_of(&valid.message),
+            )
+            .unwrap();
+        let (status, json) = post_blinded(blinded(&valid), "gossip").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+    }
+
+    /// `broadcast_validation` decides what goes out, and import what the
+    /// answer is: an unknown level is a 400; a block whose proposer signed a
+    /// wrong post-state root passes `gossip` (and is broadcast) but not
+    /// `consensus` (and is not); a block this node imports is a 200; and
+    /// `consensus_and_equivocation` refuses a block whose proposer has another
+    /// one for the slot.
+    #[tokio::test]
+    async fn broadcast_validation_decides_what_goes_out_and_import_decides_the_answer() {
+        use ethlambda_state_transition::beacon::gloas_block_production::test_support::{
+            config, parent_state, post_state, produce, sign_block, state_to_build_on,
+        };
+        let parent = parent_state();
+        let state = state_to_build_on();
+        let produced = produce(&state, true, Vec::new()).unwrap();
+        let parent_slot = parent.slot();
+        let (mut store, anchor) = beacon_store_with_config(parent.clone(), config());
+        store
+            .insert_state(produced.block.parent_root, parent)
+            .unwrap();
+        let parent_root = produced.block.parent_root;
+        crate::test_utils::finalize_at(&mut store, anchor, parent_root, parent_slot);
+        let sign = |block: &containers::gloas::BeaconBlock| containers::gloas::SignedBeaconBlock {
+            signature: sign_block(&state, block),
+            message: block.clone(),
+        };
+        let post = |store: Store, signed: containers::gloas::SignedBeaconBlock, level: &str| {
+            let network = Arc::new(RecordingNetwork::default());
+            let p2p: RpcToP2PRef = network.clone();
+            let app = routes().with_state(store).layer(Extension(p2p));
+            let request = Request::post(format!(
+                "/eth/v2/beacon/blocks?broadcast_validation={level}"
+            ))
+            .header("eth-consensus-version", "gloas")
+            .header(header::CONTENT_TYPE, crate::SSZ_CONTENT_TYPE)
+            .body(Body::from(signed.to_ssz()))
+            .unwrap();
+            async move {
+                let (status, json) = respond(app, request).await;
+                let published = network.blocks.lock().unwrap().len();
+                (status, published, json)
+            }
+        };
+        let valid = sign(&produced.block);
+
+        let (status, published, _) = post(store.clone(), valid.clone(), "full").await;
+        assert_eq!((status, published), (StatusCode::BAD_REQUEST, 0));
+
+        let mut wrong_root = produced.block.clone();
+        wrong_root.state_root = H256::repeat_byte(7);
+        let wrong_root = sign(&wrong_root);
+        let (status, published, _) = post(store.clone(), wrong_root.clone(), "gossip").await;
+        assert_eq!(
+            (status, published),
+            (StatusCode::ACCEPTED, 1),
+            "gossip's checks pass it; nothing imports it"
+        );
+        let (status, published, json) = post(store.clone(), wrong_root, "consensus").await;
+        assert_eq!((status, published), (StatusCode::BAD_REQUEST, 0), "{json}");
+
+        let (status, published, json) = post(store.clone(), valid.clone(), "consensus").await;
+        assert_eq!((status, published), (StatusCode::ACCEPTED, 1), "{json}");
+
+        // Imported: its post-state is stored, which is what a 200 waits for.
+        let root = produced.block.hash_tree_root();
+        let imported = store.clone();
+        let mut imported_store = imported.clone();
+        imported_store
+            .insert_state(root, post_state(&state, &produced.block))
+            .unwrap();
+        let (status, published, json) = post(imported, valid.clone(), "gossip").await;
+        assert_eq!((status, published), (StatusCode::OK, 1), "{json}");
+
+        // The proposer's other block for the slot, held by this node.
+        let mut other = produced.block.clone();
+        other.body.graffiti = Bytes32::repeat_byte(0x42);
+        let other = containers::SignedBeaconBlock::Gloas(sign(&other));
+        store
+            .insert_signed_block(other.message_hash_tree_root(), other)
+            .unwrap();
+        let (status, published, json) =
+            post(store.clone(), valid.clone(), "consensus_and_equivocation").await;
+        assert_eq!((status, published), (StatusCode::BAD_REQUEST, 0), "{json}");
+        let (status, published, _) = post(store, valid, "consensus").await;
+        assert_eq!(
+            (status, published),
+            (StatusCode::OK, 1),
+            "without the equivocation check it goes out"
+        );
     }
 
     /// The gloas path claims the slot as the fulu ones do: the same block
@@ -1751,8 +2132,8 @@ mod tests {
             respond(app.clone(), request)
         };
 
-        assert_eq!(post(&first).await.0, StatusCode::OK);
-        assert_eq!(post(&first).await.0, StatusCode::OK);
+        assert_eq!(post(&first).await.0, StatusCode::ACCEPTED);
+        assert_eq!(post(&first).await.0, StatusCode::ACCEPTED);
         let (status, json) = post(&second).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
         assert_eq!(
@@ -2201,8 +2582,10 @@ mod tests {
     async fn a_signed_blinded_block_goes_to_the_builder() {
         let world = builder_world(true, SyncStatus::Synced).await;
         let block = signed_blinded(&world, 1, None);
+        // Taken by the builder; nothing brings it back over gossip here, so
+        // it is handed on but not imported: a 202.
         let (status, json) = post_blinded(publish_app(&world), &block).await;
-        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
         assert_eq!(world.relay.blinded_blocks(), [block]);
     }
 
@@ -2222,8 +2605,14 @@ mod tests {
         let app = publish_app(&world);
         let first = signed_blinded(&world, 1, None);
         let second = signed_blinded(&world, 2, None);
-        assert_eq!(post_blinded(app.clone(), &first).await.0, StatusCode::OK);
-        assert_eq!(post_blinded(app.clone(), &first).await.0, StatusCode::OK);
+        assert_eq!(
+            post_blinded(app.clone(), &first).await.0,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            post_blinded(app.clone(), &first).await.0,
+            StatusCode::ACCEPTED
+        );
         let (status, json) = post_blinded(app, &second).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
         assert_eq!(world.relay.blinded_blocks(), [first.clone(), first]);
@@ -2479,7 +2868,7 @@ mod tests {
         let app = publish_app_into(&world, &network);
 
         let (status, json) = post_full(app.clone(), &signed).await;
-        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
         assert_eq!(network.blocks.lock().unwrap().len(), 1);
 
         let blinded = signed_blinded(&world, 1, None);
@@ -2498,7 +2887,7 @@ mod tests {
 
         let blinded = signed_blinded(&world, 1, None);
         let (status, json) = post_blinded(app.clone(), &blinded).await;
-        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
         assert_eq!(world.relay.blinded_blocks(), [blinded]);
 
         let (status, json) = post_full(app, &signed).await;
@@ -2520,7 +2909,7 @@ mod tests {
 
         let genuine = signed_blinded(&world, 2, None);
         let (status, json) = post_blinded(app, &genuine).await;
-        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
         assert_eq!(world.relay.blinded_blocks(), [genuine]);
     }
 
@@ -2540,8 +2929,8 @@ mod tests {
 
         let mut statuses = [first_status, second_status];
         statuses.sort();
-        assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
-        let taken = if first_status == StatusCode::OK {
+        assert_eq!(statuses, [StatusCode::ACCEPTED, StatusCode::BAD_REQUEST]);
+        let taken = if first_status == StatusCode::ACCEPTED {
             first
         } else {
             second

@@ -1172,8 +1172,8 @@ fn blinded_outcome(
                     warn!(
                         %slot,
                         validator,
-                        "Block was broadcast but the beacon node could not import it; \
-                         check that node's execution layer"
+                        "Blinded block was handed to the builder, but the beacon node has not \
+                         imported it yet"
                     );
                     crate::metrics::inc_blocks_broadcast_not_imported();
                 }

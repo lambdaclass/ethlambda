@@ -1,0 +1,863 @@
+//! The Beacon API's own indexes: additive rows in `Table::Metadata`, every
+//! key under `beacon_api/v1/`.
+//!
+//! The consensus tables answer the questions fork choice and req/resp ask:
+//! `BlockHeaders` by block root, `BlockRoots` by canonical slot, `LiveChain`
+//! for the unfinalized window, and states by the root of the block they
+//! belong to. The Beacon API asks others: every block at a slot or under a
+//! parent on any branch, a state by its own root, and whether a payload was
+//! ever judged by the execution client after the scratch memory that
+//! recorded it has been pruned. These rows answer those.
+//!
+//! # Compatibility
+//!
+//! Additive keys in an existing table, not new tables, and no change to any
+//! existing row: [`crate::DB_VERSION`] stays where it is, an older build opens
+//! the directory and never looks at these keys, and a directory written
+//! before they existed is indexed by [`Store::backfill_beacon_api_index`]
+//! rather than refused. Each row carries its own fixed-width encoding, and
+//! [`INDEX_REVISION`] versions all of them together: a directory indexed under
+//! another revision is re-indexed from scratch by the same backfill.
+//!
+//! An older build that writes blocks into a directory this build indexed
+//! leaves those blocks unindexed while [`IndexState::complete`] still says
+//! the index is whole. Additive keys cannot stop that, so it is detected
+//! instead: [`Store::reconcile_beacon_api_index`], run before the API serves,
+//! checks that every block an older build's run would have left behind (the
+//! head, the checkpoints and every unfinalized block) has its summary, and
+//! sends the backfill over the whole directory again when one does not. A
+//! reader also treats a missing summary as "derive it from the block row"
+//! rather than "no such block" (see [`Store::api_block_summary`]).
+//!
+//! # Keys
+//!
+//! | Key | Value |
+//! |---|---|
+//! | `beacon_api/v1/block/<root>` | [`BlockSummary`], 209 bytes |
+//! | `beacon_api/v1/slot/<slot be>/<root>` | empty |
+//! | `beacon_api/v1/parent/<parent>/<slot be>/<root>` | empty |
+//! | `beacon_api/v1/state/<state root>` | [`StateLocation`], 41 bytes |
+//! | `beacon_api/v1/execution/<root>` | [`ExecutionVerdict`], 1 byte |
+//! | `beacon_api/v1/index_state` | [`IndexState`] |
+//!
+//! Slots are big-endian so a prefix scan returns them in slot order.
+
+use ethlambda_types::{
+    beacon::{
+        containers::{BeaconState, SignedBeaconBlock},
+        fork::ForkName,
+        fork_choice::PayloadStatusEnum,
+        primitives::BlsSignature,
+    },
+    primitives::H256,
+};
+
+use crate::{
+    StorageReadView, Store, Table,
+    api::StorageReadViewExt as _,
+    error::Error,
+    store::{Chain, encode_slot_root_key},
+};
+
+/// Every key this module writes starts with this.
+#[cfg(test)]
+pub(crate) const PREFIX: &[u8] = b"beacon_api/v1/";
+const BLOCK: &[u8] = b"beacon_api/v1/block/";
+const SLOT: &[u8] = b"beacon_api/v1/slot/";
+const PARENT: &[u8] = b"beacon_api/v1/parent/";
+const STATE: &[u8] = b"beacon_api/v1/state/";
+const EXECUTION: &[u8] = b"beacon_api/v1/execution/";
+const INDEX_STATE: &[u8] = b"beacon_api/v1/index_state";
+
+/// The encoding revision of every row above. A directory whose
+/// [`IndexState::revision`] differs is backfilled again from the start.
+pub const INDEX_REVISION: u64 = 1;
+
+/// How many blocks [`Store::backfill_beacon_api_index`] indexes per call when
+/// the background task drives it.
+pub const BACKFILL_BATCH: usize = 256;
+
+/// The fields of a signed beacon block header, kept so header queries never
+/// decode a whole block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockSummary {
+    pub slot: u64,
+    pub proposer_index: u64,
+    pub parent_root: H256,
+    /// The block's declared post-state root.
+    pub state_root: H256,
+    pub body_root: H256,
+    pub fork: ForkName,
+    pub signature: BlsSignature,
+}
+
+const BLOCK_SUMMARY_LEN: usize = 8 + 8 + 32 + 32 + 32 + 1 + 96;
+
+impl BlockSummary {
+    /// The summary of `block`. Hashes the body once, for `body_root`.
+    pub fn of(block: &SignedBeaconBlock) -> Self {
+        Self {
+            slot: block.slot(),
+            proposer_index: block.proposer_index(),
+            parent_root: block.parent_root(),
+            state_root: block.state_root(),
+            body_root: block.body_root(),
+            fork: block.fork_name(),
+            signature: block.signature(),
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(BLOCK_SUMMARY_LEN);
+        bytes.extend_from_slice(&self.slot.to_be_bytes());
+        bytes.extend_from_slice(&self.proposer_index.to_be_bytes());
+        bytes.extend_from_slice(&self.parent_root.0);
+        bytes.extend_from_slice(&self.state_root.0);
+        bytes.extend_from_slice(&self.body_root.0);
+        bytes.push(self.fork.selector());
+        bytes.extend_from_slice(&self.signature.0);
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != BLOCK_SUMMARY_LEN {
+            return None;
+        }
+        let u64_at = |at: usize| u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap());
+        let root_at = |at: usize| H256(bytes[at..at + 32].try_into().unwrap());
+        Some(Self {
+            slot: u64_at(0),
+            proposer_index: u64_at(8),
+            parent_root: root_at(16),
+            state_root: root_at(48),
+            body_root: root_at(80),
+            fork: ForkName::from_selector(bytes[112])?,
+            signature: BlsSignature(bytes[113..].try_into().ok()?),
+        })
+    }
+}
+
+/// Whether a state root names a block's own post-state or a state advanced
+/// past its block through empty slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateLocationKind {
+    /// The state applying the block produced, at the block's own slot.
+    BlockPostState,
+    /// A state at a later slot than its latest block: a checkpoint anchor
+    /// advanced to its epoch boundary, or a skipped-slot state.
+    Advanced,
+}
+
+/// Where the state with a given root can be rebuilt from: the block whose
+/// stored state it is, or is advanced from, and the slot it is at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateLocation {
+    pub block_root: H256,
+    pub state_slot: u64,
+    pub kind: StateLocationKind,
+}
+
+const STATE_LOCATION_LEN: usize = 32 + 8 + 1;
+
+impl StateLocation {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(STATE_LOCATION_LEN);
+        bytes.extend_from_slice(&self.block_root.0);
+        bytes.extend_from_slice(&self.state_slot.to_be_bytes());
+        bytes.push(match self.kind {
+            StateLocationKind::BlockPostState => 0,
+            StateLocationKind::Advanced => 1,
+        });
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != STATE_LOCATION_LEN {
+            return None;
+        }
+        Some(Self {
+            block_root: H256(bytes[..32].try_into().ok()?),
+            state_slot: u64::from_be_bytes(bytes[32..40].try_into().ok()?),
+            kind: match bytes[40] {
+                0 => StateLocationKind::BlockPostState,
+                1 => StateLocationKind::Advanced,
+                _ => return None,
+            },
+        })
+    }
+
+    /// Where `state`, stored under `block_root`, lives, and its canonical root.
+    ///
+    /// The root is [`BeaconState::compute_state_root`]'s: the header cache
+    /// when the state is inside its block's slot and a writer filled it, the
+    /// merkle root otherwise. Never the stored representation's plain
+    /// `hash_tree_root`, which differs from the canonical root whenever the
+    /// cache is filled.
+    pub fn of(block_root: H256, state: &BeaconState) -> (H256, Self) {
+        let kind = if state.slot() == state.latest_block_header().slot {
+            StateLocationKind::BlockPostState
+        } else {
+            StateLocationKind::Advanced
+        };
+        let location = Self {
+            block_root,
+            state_slot: state.slot(),
+            kind,
+        };
+        (state.compute_state_root(), location)
+    }
+}
+
+/// What this node's execution client said about a payload, kept after the
+/// scratch verdicts are pruned and across restarts. The absence of a row is
+/// "unknown", which is not the same as any of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionVerdict {
+    /// Imported or recorded on `SYNCING`/`ACCEPTED`, not resolved since.
+    NotValidated,
+    Valid,
+    Invalid,
+}
+
+impl ExecutionVerdict {
+    fn encode(self) -> u8 {
+        match self {
+            Self::NotValidated => 1,
+            Self::Valid => 2,
+            Self::Invalid => 3,
+        }
+    }
+
+    fn decode(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::NotValidated),
+            2 => Some(Self::Valid),
+            3 => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+}
+
+impl From<PayloadStatusEnum> for ExecutionVerdict {
+    fn from(status: PayloadStatusEnum) -> Self {
+        match status {
+            PayloadStatusEnum::Valid => Self::Valid,
+            PayloadStatusEnum::Invalid | PayloadStatusEnum::InvalidBlockHash => Self::Invalid,
+            PayloadStatusEnum::Syncing | PayloadStatusEnum::Accepted => Self::NotValidated,
+        }
+    }
+}
+
+/// How far [`Store::backfill_beacon_api_index`] has come.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IndexState {
+    /// The [`INDEX_REVISION`] the rows were written under; 0 when nothing has
+    /// been recorded yet.
+    pub revision: u64,
+    /// Whether every block row the directory held when backfill ran has been
+    /// visited. Blocks written since are indexed by the write path itself.
+    pub complete: bool,
+    /// The last `BlockHeaders` key the backfill visited, from which the next
+    /// call resumes. `None` before the first batch.
+    pub cursor: Option<Vec<u8>>,
+    /// How many block rows the backfill has indexed so far.
+    pub indexed: u64,
+}
+
+impl IndexState {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(8 + 1 + 8 + 2 + 32);
+        bytes.extend_from_slice(&self.revision.to_be_bytes());
+        bytes.push(u8::from(self.complete));
+        bytes.extend_from_slice(&self.indexed.to_be_bytes());
+        let cursor = self.cursor.as_deref().unwrap_or_default();
+        let len = u16::try_from(cursor.len()).unwrap_or(u16::MAX);
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(&cursor[..usize::from(len)]);
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 19 {
+            return None;
+        }
+        let revision = u64::from_be_bytes(bytes[..8].try_into().ok()?);
+        let complete = match bytes[8] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let indexed = u64::from_be_bytes(bytes[9..17].try_into().ok()?);
+        let len = usize::from(u16::from_be_bytes(bytes[17..19].try_into().ok()?));
+        let cursor = bytes.get(19..19 + len)?;
+        Some(Self {
+            revision,
+            complete,
+            cursor: (!cursor.is_empty()).then(|| cursor.to_vec()),
+            indexed,
+        })
+    }
+}
+
+/// What one [`Store::backfill_beacon_api_index`] call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillProgress {
+    /// Visited this many block rows; more remain.
+    Partial(usize),
+    /// Every block row has been visited.
+    Complete,
+}
+
+fn block_key(root: &H256) -> Vec<u8> {
+    [BLOCK, &root.0].concat()
+}
+
+fn slot_key(slot: u64, root: &H256) -> Vec<u8> {
+    [SLOT, &slot.to_be_bytes(), &root.0].concat()
+}
+
+fn parent_key(parent: &H256, slot: u64, root: &H256) -> Vec<u8> {
+    [PARENT, &parent.0, &slot.to_be_bytes(), &root.0].concat()
+}
+
+fn state_key(state_root: &H256) -> Vec<u8> {
+    [STATE, &state_root.0].concat()
+}
+
+fn execution_key(root: &H256) -> Vec<u8> {
+    [EXECUTION, &root.0].concat()
+}
+
+/// The three rows a beacon block contributes: its summary and its slot and
+/// parent entries. Written in the batch that writes the block itself.
+pub(crate) fn block_entries(root: &H256, block: &SignedBeaconBlock) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let summary = BlockSummary::of(block);
+    vec![
+        (block_key(root), summary.encode()),
+        (slot_key(summary.slot, root), Vec::new()),
+        (
+            parent_key(&summary.parent_root, summary.slot, root),
+            Vec::new(),
+        ),
+    ]
+}
+
+/// The row recording where the state with `state_root` lives.
+pub(crate) fn state_entry(state_root: &H256, location: &StateLocation) -> (Vec<u8>, Vec<u8>) {
+    (state_key(state_root), location.encode())
+}
+
+/// The root that follows `key` in byte order: the least key strictly after it.
+fn successor(key: &[u8]) -> Vec<u8> {
+    let mut next = key.to_vec();
+    next.push(0);
+    next
+}
+
+/// A storage error as the store's own error type.
+fn storage(err: crate::api::Error) -> Error {
+    Error::Storage(err)
+}
+
+impl Store {
+    /// The summary of the block at `root`: its index row, or, for a block
+    /// written before the index existed (or by a build without it), derived
+    /// from the block row. `None` when no block is stored under `root`.
+    ///
+    /// Read failures and rows that do not decode are errors, never a `None`.
+    pub fn api_block_summary(&self, root: &H256) -> Result<Option<BlockSummary>, Error> {
+        let view = self.backend_ref().begin_read().map_err(storage)?;
+        let indexed = view
+            .read_with(Table::Metadata, &block_key(root), BlockSummary::decode)
+            .map_err(storage)?;
+        match indexed {
+            Some(Some(summary)) => return Ok(Some(summary)),
+            Some(None) => return Err(Error::CorruptIndex(format!("block summary {root}"))),
+            None => {}
+        }
+        drop(view);
+        Ok(self
+            .get_signed_block(root)?
+            .map(|block| BlockSummary::of(&block)))
+    }
+
+    /// Every indexed block root at `slot`, on any branch, in root order.
+    pub fn api_block_roots_at_slot(&self, slot: u64) -> Result<Vec<H256>, Error> {
+        let prefix = [SLOT, &slot.to_be_bytes()].concat();
+        let view = self.backend_ref().begin_read().map_err(storage)?;
+        let mut roots = Vec::new();
+        for entry in view
+            .prefix_iterator(Table::Metadata, &prefix)
+            .map_err(storage)?
+        {
+            let (key, _) = entry.map_err(storage)?;
+            let root = key
+                .get(prefix.len()..)
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .ok_or_else(|| Error::CorruptIndex("slot index key".to_owned()))?;
+            roots.push(H256(root));
+        }
+        Ok(roots)
+    }
+
+    /// Every indexed child of `parent_root`, on any branch, as
+    /// `(slot, root)` in slot order.
+    pub fn api_block_children(&self, parent_root: &H256) -> Result<Vec<(u64, H256)>, Error> {
+        let prefix = [PARENT, &parent_root.0].concat();
+        let view = self.backend_ref().begin_read().map_err(storage)?;
+        let mut children = Vec::new();
+        for entry in view
+            .prefix_iterator(Table::Metadata, &prefix)
+            .map_err(storage)?
+        {
+            let (key, _) = entry.map_err(storage)?;
+            let rest = key
+                .get(prefix.len()..)
+                .filter(|rest| rest.len() == 40)
+                .ok_or_else(|| Error::CorruptIndex("parent index key".to_owned()))?;
+            let slot = u64::from_be_bytes(rest[..8].try_into().expect("8 bytes"));
+            children.push((slot, H256(rest[8..].try_into().expect("32 bytes"))));
+        }
+        Ok(children)
+    }
+
+    /// Where the state whose canonical root is `state_root` was stored: the
+    /// locations of states handed to the writer but not yet committed first,
+    /// then the index. `None` when the root was never recorded.
+    ///
+    /// A hit says where the state *was* stored, not that it still is: a
+    /// caller rebuilding it must still find the block's state, which
+    /// finalized-state pruning may since have deleted.
+    pub fn api_state_location(&self, state_root: &H256) -> Result<Option<StateLocation>, Error> {
+        if let Some(location) = self.recent_state_location(state_root) {
+            return Ok(Some(location));
+        }
+        let view = self.backend_ref().begin_read().map_err(storage)?;
+        match view
+            .read_with(
+                Table::Metadata,
+                &state_key(state_root),
+                StateLocation::decode,
+            )
+            .map_err(storage)?
+        {
+            Some(Some(location)) => Ok(Some(location)),
+            Some(None) => Err(Error::CorruptIndex(format!("state location {state_root}"))),
+            None => Ok(None),
+        }
+    }
+
+    /// The persisted execution verdict on `root`'s payload, `None` when none
+    /// was ever recorded.
+    pub fn api_execution_verdict(&self, root: &H256) -> Result<Option<ExecutionVerdict>, Error> {
+        let view = self.backend_ref().begin_read().map_err(storage)?;
+        match view
+            .read_with(Table::Metadata, &execution_key(root), |bytes| {
+                bytes.first().copied().and_then(ExecutionVerdict::decode)
+            })
+            .map_err(storage)?
+        {
+            Some(Some(verdict)) => Ok(Some(verdict)),
+            Some(None) => Err(Error::CorruptIndex(format!("execution verdict {root}"))),
+            None => Ok(None),
+        }
+    }
+
+    /// Persist `verdict` for `root`'s payload, replacing an earlier one,
+    /// except that a `Valid` row is never replaced by `NotValidated`.
+    ///
+    /// An execution client never takes back a `VALID`; what does write
+    /// `NotValidated` over one is this node itself, reseeding its scratch
+    /// verdicts as `SYNCING` after a restart until the execution client
+    /// answers again. Letting that through would lose, for every payload
+    /// finalized before the client answers, the one record that it was valid.
+    ///
+    /// A failed write is logged rather than returned: the callers are the
+    /// chain actor's import and validation paths, whose consensus work must
+    /// not stop over an API-only row, and a missing row reads as "unknown",
+    /// which the API answers conservatively.
+    pub fn record_execution_verdict(&self, root: H256, verdict: ExecutionVerdict) {
+        if self.chain != Chain::Beacon {
+            return;
+        }
+        if verdict == ExecutionVerdict::NotValidated
+            && matches!(
+                self.api_execution_verdict(&root),
+                Ok(Some(ExecutionVerdict::Valid))
+            )
+        {
+            return;
+        }
+        let entries = vec![(execution_key(&root), vec![verdict.encode()])];
+        let written = self.backend_ref().begin_write().and_then(|mut batch| {
+            batch.put_batch(Table::Metadata, entries)?;
+            batch.commit()
+        });
+        if let Err(err) = written {
+            tracing::warn!(%root, %err, "Failed to persist an execution verdict");
+        }
+    }
+
+    /// Whether the block at `root` and `slot` is finalized: at or below the
+    /// finalized checkpoint's slot **and** on the finalized chain.
+    ///
+    /// Slot alone is not enough: a block on a branch that lost stays in
+    /// storage, below finality, forever. On the finalized chain means the
+    /// canonical index names it at its slot (`BlockRoots` describes the branch
+    /// ending at the head, which descends from the finalized block), or it is
+    /// the finalized checkpoint's own block, which a directory bootstrapped
+    /// before the anchor was indexed has no `BlockRoots` row for.
+    pub fn is_beacon_block_finalized(&self, root: &H256, slot: u64) -> Result<bool, Error> {
+        let finalized = self.latest_finalized()?;
+        if slot > finalized.slot {
+            return Ok(false);
+        }
+        if *root == finalized.root {
+            return Ok(true);
+        }
+        Ok(self.canonical_root_at_slot(slot)? == Some(*root))
+    }
+
+    /// Where the Beacon API index stands.
+    pub fn api_index_state(&self) -> Result<IndexState, Error> {
+        let view = self.backend_ref().begin_read().map_err(storage)?;
+        match view
+            .read_with(Table::Metadata, INDEX_STATE, IndexState::decode)
+            .map_err(storage)?
+        {
+            Some(Some(state)) if state.revision == INDEX_REVISION => Ok(state),
+            // Another revision's rows are rebuilt from the start.
+            Some(Some(_)) | None => Ok(IndexState::default()),
+            Some(None) => Err(Error::CorruptIndex("index state".to_owned())),
+        }
+    }
+
+    /// Index up to `max_rows` more `BlockHeaders` rows the index has not
+    /// visited, resuming where the last call stopped.
+    ///
+    /// Bounded and restartable: the cursor is committed in the batch that
+    /// writes the rows it covers, so a crash between calls repeats nothing
+    /// and loses nothing, and rewriting a row that is already there is
+    /// harmless since every write is idempotent. Never called on an HTTP
+    /// request; the RPC server drives it from a background task.
+    ///
+    /// Every admitted block row is indexed, on every branch, so a complete
+    /// index answers `/eth/v1/beacon/headers` for all of them. A row is
+    /// admitted when it has a `LiveChain` entry, the canonical index names
+    /// it, its state is stored, or it is at or below the finalized slot with
+    /// its parent's row stored: a block on a branch that lost keeps its row
+    /// after finality prunes its `LiveChain` entry and its state, and its
+    /// parent's row with it. What is left out is a row above finality that
+    /// `LiveChain` does not hold, or one whose parent was never stored: a
+    /// block parked for a missing parent, never imported. The state location
+    /// of every indexed block with a stored state is recorded too: a diff is
+    /// always a block's own post-state, and a snapshot is read for its slot so
+    /// an advanced checkpoint anchor gets its own root rather than its block's.
+    pub fn backfill_beacon_api_index(&self, max_rows: usize) -> Result<BackfillProgress, Error> {
+        let mut index = self.api_index_state()?;
+        if self.chain != Chain::Beacon || index.complete {
+            if self.chain != Chain::Beacon && !index.complete {
+                index.revision = INDEX_REVISION;
+                index.complete = true;
+                self.write_index_state(&index, Vec::new())?;
+            }
+            return Ok(BackfillProgress::Complete);
+        }
+        index.revision = INDEX_REVISION;
+        // Read before the batch's view opens, which every read below goes
+        // through.
+        let finalized_slot = self.latest_finalized()?.slot;
+
+        let mut entries = Vec::new();
+        let mut advanced = Vec::new();
+        let mut visited = 0;
+        let mut finished = false;
+        {
+            let view = self.backend_ref().begin_read().map_err(storage)?;
+            let mut next = index.cursor.as_deref().map(successor).unwrap_or_default();
+            while visited < max_rows {
+                let Some((key, value)) = view
+                    .first_at_or_after(Table::BlockHeaders, &next)
+                    .map_err(storage)?
+                else {
+                    finished = true;
+                    break;
+                };
+                visited += 1;
+                next = successor(&key);
+                index.cursor = Some(key.to_vec());
+                let Ok(root) = <[u8; 32]>::try_from(&key[..]).map(H256) else {
+                    return Err(Error::CorruptIndex("block row key".to_owned()));
+                };
+                let block = crate::store::try_decode_beacon_block_value(&value)
+                    .ok_or_else(|| Error::CorruptIndex(format!("block row {root}")))?;
+                let slot = block.slot();
+                let stored_state = stored_state_kind(view.as_ref(), slot, &root)?;
+                // Every read goes through the one view this batch holds:
+                // opening a second while holding it can deadlock against a
+                // writer queued between the two on a non-reentrant backend.
+                let admitted = stored_state.is_some()
+                    || view
+                        .contains(Table::LiveChain, &encode_slot_root_key(slot, &root))
+                        .map_err(storage)?
+                    || view
+                        .read_with(Table::BlockRoots, &slot.to_be_bytes(), |bytes| {
+                            bytes == root.0.as_slice()
+                        })
+                        .map_err(storage)?
+                        .unwrap_or(false)
+                    || (slot <= finalized_slot
+                        && view
+                            .contains(Table::BlockHeaders, &block.parent_root().0)
+                            .map_err(storage)?);
+                if !admitted {
+                    continue;
+                }
+                entries.extend(block_entries(&root, &block));
+                index.indexed += 1;
+                match stored_state {
+                    Some(StoredState::Diff) => {
+                        let location = StateLocation {
+                            block_root: root,
+                            state_slot: slot,
+                            kind: StateLocationKind::BlockPostState,
+                        };
+                        entries.push(state_entry(&block.state_root(), &location));
+                    }
+                    Some(StoredState::Snapshot { state_slot }) if state_slot == slot => {
+                        let location = StateLocation {
+                            block_root: root,
+                            state_slot: slot,
+                            kind: StateLocationKind::BlockPostState,
+                        };
+                        entries.push(state_entry(&block.state_root(), &location));
+                    }
+                    // An anchor advanced past its block: its root is its own,
+                    // computed from the state itself once this view is gone.
+                    Some(StoredState::Snapshot { .. }) => advanced.push(root),
+                    None => {}
+                }
+            }
+        }
+        // At most one per directory, so the rebuild is bounded.
+        for root in advanced {
+            if let Some(state) = self.get_state(&root)? {
+                let (state_root, location) = StateLocation::of(root, &state);
+                entries.push(state_entry(&state_root, &location));
+            }
+        }
+        index.complete = finished;
+        self.write_index_state(&index, entries)?;
+        Ok(if finished {
+            BackfillProgress::Complete
+        } else {
+            BackfillProgress::Partial(visited)
+        })
+    }
+
+    /// Check that a complete index still covers every block an older
+    /// build's run would have written without indexing it, and send the
+    /// backfill over the whole directory again when it does not. Returns
+    /// whether it did.
+    ///
+    /// An older build writes `BlockHeaders` and `LiveChain` rows but no
+    /// summaries, and any run of it that imports a block moves the head onto
+    /// one, or leaves the block in `LiveChain` while it is unfinalized. So
+    /// the head, the justified and finalized checkpoints' blocks and every
+    /// `LiveChain` block having a summary rules such a run out, at a cost
+    /// bounded by the unfinalized window rather than the whole directory.
+    /// The rescan is the backfill's own, idempotent and restartable; while it
+    /// runs the index is incomplete, which the API answers with a `503`.
+    ///
+    /// Run once, before the Beacon API serves.
+    pub fn reconcile_beacon_api_index(&self) -> Result<bool, Error> {
+        if self.chain != Chain::Beacon {
+            return Ok(false);
+        }
+        let index = self.api_index_state()?;
+        if !index.complete {
+            return Ok(false);
+        }
+        let mut roots = vec![
+            self.head()?,
+            self.latest_justified()?.root,
+            self.latest_finalized()?.root,
+        ];
+        let missing = {
+            let view = self.backend_ref().begin_read().map_err(storage)?;
+            for entry in view
+                .prefix_iterator(Table::LiveChain, &[])
+                .map_err(storage)?
+            {
+                let (key, _) = entry.map_err(storage)?;
+                let root = key
+                    .get(8..)
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .ok_or_else(|| Error::CorruptIndex("LiveChain key".to_owned()))?;
+                roots.push(H256(root));
+            }
+            let mut missing = None;
+            for root in roots {
+                // A root with no block row (a zero checkpoint) has nothing to
+                // index.
+                let stored = view
+                    .contains(Table::BlockHeaders, &root.0)
+                    .map_err(storage)?;
+                if stored
+                    && !view
+                        .contains(Table::Metadata, &block_key(&root))
+                        .map_err(storage)?
+                {
+                    missing = Some(root);
+                    break;
+                }
+            }
+            missing
+        };
+        let Some(root) = missing else {
+            return Ok(false);
+        };
+        tracing::warn!(
+            %root,
+            "A block this directory holds has no Beacon API index row, as one written by an older build would not; re-indexing the directory"
+        );
+        let restart = IndexState {
+            revision: INDEX_REVISION,
+            ..IndexState::default()
+        };
+        self.write_index_state(&restart, Vec::new())?;
+        Ok(true)
+    }
+
+    pub(crate) fn write_index_state(
+        &self,
+        index: &IndexState,
+        mut entries: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<(), Error> {
+        entries.push((INDEX_STATE.to_vec(), index.encode()));
+        let mut batch = self.backend_ref().begin_write().map_err(storage)?;
+        batch.put_batch(Table::Metadata, entries).map_err(storage)?;
+        batch.commit().map_err(storage)
+    }
+}
+
+/// How a block's state is stored, if it is.
+enum StoredState {
+    Diff,
+    Snapshot { state_slot: u64 },
+}
+
+fn stored_state_kind(
+    view: &dyn StorageReadView,
+    block_slot: u64,
+    root: &H256,
+) -> Result<Option<StoredState>, Error> {
+    let key = encode_slot_root_key(block_slot, root);
+    if view.contains(Table::StateDiffs, &key).map_err(storage)? {
+        return Ok(Some(StoredState::Diff));
+    }
+    // A snapshot's slot is read at its fixed offset, without a decode.
+    let snapshot_slot = view
+        .read_with(Table::States, &key, |bytes| {
+            crate::state_codec::snapshot_state_slot(bytes)
+        })
+        .map_err(storage)?;
+    match snapshot_slot {
+        Some(Some(state_slot)) => Ok(Some(StoredState::Snapshot { state_slot })),
+        Some(None) => Err(Error::CorruptIndex(format!("state snapshot {root}"))),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_summary_round_trips() {
+        let summary = BlockSummary {
+            slot: 77,
+            proposer_index: 9,
+            parent_root: H256::repeat_byte(1),
+            state_root: H256::repeat_byte(2),
+            body_root: H256::repeat_byte(3),
+            fork: ForkName::Fulu,
+            signature: BlsSignature([7; 96]),
+        };
+        let bytes = summary.encode();
+        assert_eq!(bytes.len(), BLOCK_SUMMARY_LEN);
+        assert_eq!(BlockSummary::decode(&bytes), Some(summary));
+        assert_eq!(BlockSummary::decode(&bytes[1..]), None);
+    }
+
+    #[test]
+    fn a_state_location_round_trips() {
+        for kind in [
+            StateLocationKind::BlockPostState,
+            StateLocationKind::Advanced,
+        ] {
+            let location = StateLocation {
+                block_root: H256::repeat_byte(4),
+                state_slot: 1 << 40,
+                kind,
+            };
+            assert_eq!(StateLocation::decode(&location.encode()), Some(location));
+        }
+        let mut bytes = StateLocation {
+            block_root: H256::ZERO,
+            state_slot: 0,
+            kind: StateLocationKind::Advanced,
+        }
+        .encode();
+        bytes[40] = 9;
+        assert_eq!(StateLocation::decode(&bytes), None);
+    }
+
+    #[test]
+    fn an_index_state_round_trips_with_and_without_a_cursor() {
+        for state in [
+            IndexState::default(),
+            IndexState {
+                revision: INDEX_REVISION,
+                complete: true,
+                cursor: Some(vec![0xab; 32]),
+                indexed: 12,
+            },
+        ] {
+            assert_eq!(IndexState::decode(&state.encode()), Some(state));
+        }
+    }
+
+    #[test]
+    fn verdicts_map_from_payload_statuses() {
+        assert_eq!(
+            ExecutionVerdict::from(PayloadStatusEnum::Valid),
+            ExecutionVerdict::Valid
+        );
+        assert_eq!(
+            ExecutionVerdict::from(PayloadStatusEnum::InvalidBlockHash),
+            ExecutionVerdict::Invalid
+        );
+        assert_eq!(
+            ExecutionVerdict::from(PayloadStatusEnum::Accepted),
+            ExecutionVerdict::NotValidated
+        );
+        for verdict in [
+            ExecutionVerdict::NotValidated,
+            ExecutionVerdict::Valid,
+            ExecutionVerdict::Invalid,
+        ] {
+            assert_eq!(ExecutionVerdict::decode(verdict.encode()), Some(verdict));
+        }
+        assert_eq!(ExecutionVerdict::decode(0), None);
+    }
+
+    #[test]
+    fn slot_keys_sort_in_slot_order() {
+        let root = H256::repeat_byte(5);
+        assert!(slot_key(255, &root) < slot_key(256, &root));
+        assert!(parent_key(&root, 1, &root) < parent_key(&root, 1 << 32, &root));
+        assert!(successor(&[1, 2]) > vec![1, 2]);
+        assert!(successor(&[1, 2]) < vec![1, 3]);
+    }
+}

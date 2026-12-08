@@ -801,6 +801,11 @@ pub(crate) const STATE_WRITE_QUEUE_CAPACITY: usize = 2;
 pub(crate) struct StateWriteRequest {
     pub root: H256,
     pub state: Arc<BeaconState>,
+    /// The Beacon API's `beacon_api/v1/state/` row for this state: its
+    /// canonical root and location. Committed in the batch that writes the
+    /// state, so the row never names a state that was not written. `None` on
+    /// lean.
+    pub api_state: Option<(H256, crate::beacon_api_index::StateLocation)>,
 }
 
 /// What travels down the writer's channel, served strictly in order.
@@ -942,6 +947,12 @@ impl StateWriter {
             }
             None => None,
         };
+        if let Some((state_root, location)) = &request.api_state {
+            let entry = crate::beacon_api_index::state_entry(state_root, location);
+            batch
+                .put_batch(Table::Metadata, vec![entry])
+                .expect("put beacon api state location");
+        }
         batch.commit().expect("commit");
 
         if matches!(&*request.state, BeaconState::Lean(_)) {

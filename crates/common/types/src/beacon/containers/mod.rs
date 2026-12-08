@@ -475,6 +475,28 @@ impl BeaconState {
             self.hash_tree_root()
         }
     }
+
+    /// This state as the specification has it, for a caller that hands the
+    /// state itself out (the Beacon API's state export): `None` when it
+    /// already is, otherwise a copy with the cached root that
+    /// [`BeaconState::compute_state_root`] reads cleared from
+    /// `latest_block_header`.
+    ///
+    /// The specification leaves that field zero until the state leaves its
+    /// block's slot; a writer that filled it early (`on_block`, an anchor)
+    /// made the stored state a different SSZ object, whose plain merkle root
+    /// is not the state's root. The copy is what anyone decoding the export
+    /// and merkleizing it must get back, so it never touches `self`, which is
+    /// shared. Cheap: the tree-backed fields share their nodes with `self`.
+    pub fn to_canonical(&self) -> Option<BeaconState> {
+        let header = self.latest_block_header();
+        if self.slot() != header.slot || header.state_root.is_zero() {
+            return None;
+        }
+        let mut state = self.clone();
+        state.latest_block_header_mut().state_root = Root::ZERO;
+        Some(state)
+    }
 }
 
 /// Lists the tree-backed fields of one fork's state, once, and derives from
