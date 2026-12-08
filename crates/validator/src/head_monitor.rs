@@ -58,7 +58,10 @@
 //! attempt that got as far as recording is final for the slot whatever became
 //! of it, as [`AttestationService::attest`]'s rule against retrying requires.
 //! And no early request outlives the deadline, so an event can make a duty
-//! earlier but never later.
+//! earlier but never later. Nor do early payload votes still being signed or
+//! submitted at the deadline hold up the members they left out: the
+//! deadline's call runs beside them then, and the record keeps the two from
+//! signing for one member.
 //!
 //! # Every node's stream
 //!
@@ -621,7 +624,15 @@ impl DutyTriggers {
                 {
                     debug!(%slot, block = %ShortRoot(&block.0), "Slot's payload is available; voting now");
                     metrics::inc_duty_trigger(Duty::PayloadAttestation, Fired::Event);
-                    let early = service.attest_with(slot, committee, store, data).await;
+                    let early = service.attest_with(slot, committee, store, data);
+                    tokio::pin!(early);
+                    // The early votes are polled first, so the members they
+                    // are for are recorded before the deadline is looked at.
+                    let early_by_deadline = tokio::select! {
+                        biased;
+                        early = &mut early => Some(early),
+                        () = tokio::time::sleep_until(deadline) => None,
+                    };
                     // A member the early vote left out is still owed its
                     // vote at the deadline: at PQ, one doppelganger
                     // protection clears in between signs then, and not
@@ -629,6 +640,16 @@ impl DutyTriggers {
                     // holds whether or not the early votes were published:
                     // the members they were for are recorded either way, so
                     // the deadline's call signs only for the ones left out.
+                    let Some(early) = early_by_deadline else {
+                        // The early votes are still being signed or
+                        // submitted, which a slow node can stretch to the
+                        // end of the slot. The deadline's call does not wait
+                        // for them: it runs beside them.
+                        debug!(%slot, "Early payload attestations still outstanding at the deadline; voting for the members they left out beside them");
+                        let late = service.attest(slot, committee, store);
+                        let (early, late) = tokio::join!(early, late);
+                        return (Fired::Event, both_attempts(slot, early, late));
+                    };
                     if !service.has_unserved(slot, committee) {
                         return (Fired::Event, early);
                     }
@@ -1485,6 +1506,38 @@ mod tests {
         // Only the member left out: the other was signed for at the event,
         // and is not signed for twice.
         assert_eq!(case.node.submitted_pq_payload_attesters(), vec![1]);
+    }
+
+    /// Early votes a slow node keeps outstanding past the deadline do not
+    /// hold up the deadline's: a member cleared in between is voted for at
+    /// the deadline, beside them, and nobody is signed for twice.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_early_vote_does_not_delay_a_withheld_members_deadline_vote() {
+        const STALL: Duration = Duration::from_secs(8);
+        let node = MockBeaconNode::new().with_slow_first_pq_payload_submission(STALL);
+        let case = Arc::new(WithheldMember::new(node, 0x6e, true));
+        let between = case.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2_000)).await;
+            between.clear();
+        });
+        let started = Instant::now();
+        let voting = tokio::spawn({
+            let case = case.clone();
+            async move { case.vote().await }
+        });
+
+        // Past the deadline, with the early submission still out: the member
+        // left out has its vote in already.
+        tokio::time::sleep(WAIT + Duration::from_millis(500)).await;
+        assert!(!voting.is_finished(), "the early votes are still out");
+        assert_eq!(case.node.submitted_pq_payload_attesters(), vec![1]);
+
+        let (fired, voted) = voting.await.expect("joins");
+        assert_eq!(fired, Fired::Event);
+        assert_eq!(voted.expect("both attempts published"), 2);
+        assert!(started.elapsed() >= STALL);
+        assert_eq!(case.node.submitted_pq_payload_attesters(), vec![1, 2]);
     }
 
     /// The deadline's votes failing is the duty failing, though the early

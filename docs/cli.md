@@ -375,7 +375,7 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 |---|---|---|
 | `--beacon-nodes` | required | Base URLs of the beacon nodes to use, comma-separated or repeated. Tried in list order; the first that answers serves the request, so the order is a preference, not load balancing |
 | `--validators-dir` | required | Directory holding the EIP-2335 keystores and `validator_definitions.yml`, which also lists the keys a remote signer holds (see [Remote signing](#remote-signing-web3signer)). Without that file, keystores in the Lighthouse layout (`<0xpubkey>/voting-keystore.json`, password in `--secrets-dir/<0xpubkey>`) are discovered and the file is written |
-| `--secrets-dir` | `<validators-dir>/secrets` | Directory holding one password file per keystore, named after the validator's public key. Optional when PQ keys come solely from `--pq-mnemonic` or `--pq-seeds-file`. A keymanager import creates it (mode 0700) when it does not exist |
+| `--secrets-dir` | `<validators-dir>/secrets` | Directory holding one password file per keystore, named after the validator's public key. Optional when PQ keys come solely from `--pq-mnemonic` or `--pq-seeds-file`. A keymanager import creates it (mode 0700) when it does not exist, and flushes the directories above it that the client may write to, on the same filesystem, so a power cut does not take the path with a password in it: the first import into a directory does, whether or not this run created it |
 | `--http-address` | `127.0.0.1` | Bind address for the metrics and keymanager servers |
 | `--metrics-port` | `5064` | Prometheus metrics port |
 | `--keymanager-port` | `5062` | Keymanager API port. Only bound with `--enable-keymanager` |
@@ -605,7 +605,8 @@ is claimed), so it covers any leanXMSS signature, and the two services skip a
 withheld key before recording anything, so the vote or preference is made
 once the key is cleared if it is still due: a payload vote left out when the
 payload arrived early is cast at the slot's deadline if the check has cleared
-the key by then. A proposer preference first signed after the check may reach
+the key by then, beside the early votes when a slow node still has those
+outstanding. A proposer preference first signed after the check may reach
 the builders late for the key's first proposals.
 
 A key with no validator index yet is not asked about and stays withheld; with

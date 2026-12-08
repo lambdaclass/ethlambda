@@ -207,6 +207,9 @@ pub struct MockBeaconNode {
     pub submitted_payload_attestations: Mutex<Vec<gloas::PayloadAttestationMessage>>,
     /// The validator index of every PQ payload attestation message submitted.
     pub submitted_pq_payload_attesters: Mutex<Vec<u64>>,
+    /// How long the first `submit_pq_payload_attestations` call takes before
+    /// it answers, as a slow node would. Later calls answer at once.
+    pub first_pq_payload_submission_delay: Mutex<Option<std::time::Duration>>,
     /// The fork each `attestation_data` call named, in call order.
     pub attestation_data_forks: Mutex<Vec<ForkName>>,
     pub duties_calls: Mutex<usize>,
@@ -612,6 +615,13 @@ impl MockBeaconNode {
     /// Make `liveness` take `delay` before it answers.
     pub fn with_liveness_delay(mut self, delay: std::time::Duration) -> Self {
         self.liveness_delay = Some(delay);
+        self
+    }
+
+    /// Make the first `submit_pq_payload_attestations` call take `delay`
+    /// before it answers.
+    pub fn with_slow_first_pq_payload_submission(self, delay: std::time::Duration) -> Self {
+        *self.first_pq_payload_submission_delay.lock().expect("lock") = Some(delay);
         self
     }
 
@@ -1367,6 +1377,14 @@ impl BeaconNodeApi for MockBeaconNode {
         messages: &[ethlambda_types::beacon::containers::pq::PayloadAttestationMessage],
     ) -> Result<usize> {
         self.guard("submit_pq_payload_attestations")?;
+        let delay = self
+            .first_pq_payload_submission_delay
+            .lock()
+            .expect("lock")
+            .take();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let attesters = messages.iter().map(|message| message.validator_index);
         self.submitted_pq_payload_attesters
             .lock()
