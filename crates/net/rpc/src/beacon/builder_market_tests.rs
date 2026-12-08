@@ -654,18 +654,19 @@ async fn envelope_status(app: &Router, root: H256) -> StatusCode {
     send(app, request).await.status
 }
 
-/// Once verified productions fill their slot's budget, another verified one
-/// (a replay of the reveal, which anyone can make once the block is
-/// gossiped) is a 503 that evicts nothing: every held one is still served.
+/// Once verified productions fill the payload cache (replays of the reveal,
+/// which anyone can make once the proposer's first block of the epoch is
+/// gossiped), another verified one is still a 200 and is cached: it evicts
+/// the oldest verified production, and every other one is still served.
 #[tokio::test]
-async fn a_verified_production_past_the_slot_budget_is_refused_and_evicts_nothing() {
+async fn a_verified_production_past_the_cache_bound_is_served_and_evicts_the_oldest() {
     let world = World::proposing();
     let engine = fake_engine(GWEI, false).await;
     let app = world.app(Some(&engine));
     let reveal = randao_reveal(&world.advanced());
 
     let mut roots = Vec::new();
-    for i in 0..super::MAX_VERIFIED_PAYLOADS_PER_SLOT {
+    for i in 0..super::MAX_CACHED_PAYLOADS {
         let reply = send(&app, graffiti_production(reveal, "", i)).await;
         assert_eq!(reply.status, StatusCode::OK, "production {i}");
         roots.push(produced_root(&reply));
@@ -677,12 +678,17 @@ async fn a_verified_production_past_the_slot_budget_is_refused_and_evicts_nothin
         "every production is a block of its own"
     );
 
-    let past_budget = graffiti_production(reveal, "", super::MAX_VERIFIED_PAYLOADS_PER_SLOT);
-    let reply = send(&app, past_budget).await;
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(reply.json()["code"], 503);
-
-    for root in &roots {
+    let past_bound = graffiti_production(reveal, "", super::MAX_CACHED_PAYLOADS);
+    let reply = send(&app, past_bound).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let newest = produced_root(&reply);
+    assert_eq!(envelope_status(&app, newest).await, StatusCode::OK);
+    assert_eq!(
+        envelope_status(&app, roots[0]).await,
+        StatusCode::NOT_FOUND,
+        "the oldest made room"
+    );
+    for root in &roots[1..] {
         assert_eq!(
             envelope_status(&app, *root).await,
             StatusCode::OK,

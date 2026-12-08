@@ -417,9 +417,16 @@ the chain actor writes, so no request waits on the actor.
   without an execution client, whose blocks are never marked optimistic
   because nothing validates them. A query without a `slot`, or with a value
   that is not an unsigned integer, is a `400` in the Beacon API's
-  `{code, message}` shape. The answer is computed on a blocking thread, since
-  a slot in an epoch the head has not reached advances the head state across
-  the boundary.
+  `{code, message}` shape. A node with no head block yet answers `503`.
+  Those checks need no state and run first. The answer is computed on a
+  blocking thread, since a slot in an epoch the head has not reached advances
+  the head state across the boundary, and every validator client asks for the
+  same slot at once (the next epoch's first one included), so the computation
+  is shared: requests for a head root and slot already being computed wait for
+  that computation's answer and start nothing. At most 4 distinct pairs are
+  computed at once; a request that would start a fifth is a `503` at once.
+  A computation keeps its place among the four until it ends, even when every
+  request for it has given up, and nothing is kept once it ends.
   `committee_index` is optional and ignored: from electra on every committee of
   a slot attests to the same data. `data.index` is `0` before gloas. At a gloas
   slot it is the payload-present flag: `0` when the head block is from the
@@ -779,19 +786,21 @@ serves the cached unsigned envelope, for a client that asked for the block with
 root. The cache holds the productions of two slots, the highest one asked for
 and the one before it, at most 16 of them and 128 MiB of envelopes, blobs and
 proofs, since a caller can ask for any number of productions within a slot.
-A production whose `randao_reveal` was verified is never evicted while its
-slot is live; each slot holds at most 8 of them and 64 MiB, so the two live
-slots' verified productions fit the cache together. Productions made with
-`skip_randao_verification` evict each other oldest first, and are evicted
-first to make room for a verified one. Neither a flood of
-`skip_randao_verification` requests, which anyone can make, nor a replay of a
-verified `randao_reveal`, which anyone can read off the gossiped block, can
-therefore evict a held proposal or keep the next slot's proposer out. A
-verified production past its slot's 8 or 64 MiB, an unverified one the
-verified ones leave no room for or larger than 128 MiB on its own, and any
-production for a slot older than the two live ones, is answered `503` (`the
-payload cache is full for the current slot`) and evicts nothing. An envelope
-is read from the cache shared, not copied.
+Cache pressure never fails `produceBlockV4`: a production the cache cannot
+hold is still answered `200`, with a warning logged, and is only not cached,
+so its envelope must be published with its blobs (`include_payload=true`,
+then `Eth-Blob-Data-Included: true`). That is a production for a slot older
+than the two live ones, one larger than 128 MiB on its own, and one made with
+`skip_randao_verification` that finds no room. Productions made with
+`skip_randao_verification`, which anyone can ask for, evict each other oldest
+first and never evict or downgrade one whose `randao_reveal` was verified;
+they are evicted first to make room for a verified one. A verified production
+that still finds no room evicts the oldest verified ones (earlier slot first,
+then the order they were made in), so it is always cached. A reveal only
+names a proposer and an epoch, and anyone can read it off the proposer's
+first gossiped block of the epoch, so replaying it can still rotate a held
+verified production out of the cache; it can never make `produceBlockV4`
+fail. An envelope is read from the cache shared, not copied.
 
 **`POST /eth/v1/beacon/execution_payload_envelopes`** takes the signed envelope,
 as JSON or SSZ by `Content-Type` (any other is a `415`; teku's validator client
@@ -890,7 +899,7 @@ received. A builder's `202` is success.
 |---|---|
 | Request headers | `Eth-Consensus-Version: gloas` (required: missing or anything else is a `400`). `Content-Type` `application/json` (or none) or `application/octet-stream`; anything else is a `415` |
 | `200` | Every entry was accepted by its builder |
-| `400` | An empty list or more entries than the list holds, a body that does not decode, or one or more entries not accepted: `{code, message, failures: [{index, message}]}`, the others still submitted. An entry fails on its own for a URL that is not `http`/`https` with a host, carries credentials, a query or a fragment, an empty `auth.message.data`, an address that is not publicly routable (below), a builder that answers anything but `202` (its message, at most 256 characters of the first 8 KiB, control characters blanked), a transport error, or the batch deadline |
+| `400` | An empty list or more entries than the list holds (refused before any entry past the limit is decoded: in SSZ from the first offset alone, in JSON as soon as one more element follows the limit's worth, that element only skipped over; the message names the limit), a body that does not decode, or one or more entries not accepted: `{code, message, failures: [{index, message}]}`, the others still submitted. An entry fails on its own for a URL that is not `http`/`https` with a host, carries credentials, a query or a fragment, an empty `auth.message.data`, an address that is not publicly routable (below), a builder that answers anything but `202` (its message, at most 256 characters of the first 8 KiB, control characters blanked), a transport error, or the batch deadline |
 | `503` | The node is syncing, or four submissions are already being forwarded. Both are answered before the body is read |
 
 The URLs come from the request, so this endpoint opens connections to hosts a

@@ -45,7 +45,9 @@
 //!   is logged or echoed.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
@@ -76,12 +78,15 @@ use futures_util::{
 use libssz_derive::{SszDecode, SszEncode};
 use libssz_types::SszList;
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeSeed, IgnoredAny, SeqAccess, Visitor},
+};
 use tokio::sync::{OnceCell, Semaphore};
 use tracing::debug;
 
 use crate::beacon::{
-    ApiError, BodyEncoding, MAX_PUBLISH_BODY_BYTES, decode_list,
+    ApiError, BodyEncoding, MAX_PUBLISH_BODY_BYTES,
     pool::{Failure, batch_response},
 };
 
@@ -289,8 +294,9 @@ pub(crate) fn routes() -> Router<Store> {
 /// the media type (`415`), the node syncing (`503`) and a free submission
 /// slot (`503`). Then the body: at most [`MAX_PUBLISH_BODY_BYTES`], arriving
 /// within [`BODY_READ_TIMEOUT`], a list of one to [`max_builder_preferences`]
-/// entries (`400` otherwise). Each entry is then judged and submitted on its
-/// own; see the module doc.
+/// entries (`400` otherwise), a longer one refused before any entry past the
+/// limit is decoded ([`decode_bounded_entries`]). Each entry is then judged
+/// and submitted on its own; see the module doc.
 async fn post_builder_preferences(
     Extension(sync_status): Extension<SyncStatusController>,
     Extension(admission): Extension<Admission>,
@@ -325,21 +331,13 @@ async fn post_builder_preferences(
         )
         .into_response();
     };
-    let entries = match decode_list::<BuilderPreferencesEntry>(&headers, &bytes) {
+    let entries = match decode_bounded_entries(&headers, &bytes, max_builder_preferences()) {
         Ok(entries) => entries,
         Err(err) => return err.into_response(),
     };
     drop(bytes);
     if entries.is_empty() {
         return ApiError::BadRequest("no builder preferences given").into_response();
-    }
-    if entries.len() > max_builder_preferences() {
-        return ApiError::BadRequestDetail(format!(
-            "{} builder preferences given, at most {} are taken",
-            entries.len(),
-            max_builder_preferences()
-        ))
-        .into_response();
     }
 
     let failures = forward(&entries, &egress).await;
@@ -352,6 +350,141 @@ async fn post_builder_preferences(
         failures,
         "some builder preferences were not accepted by their builder",
     )
+}
+
+/// Decode a submission's entries, refusing a list of more than `limit` before
+/// any entry past the limit is decoded. A body may be up to
+/// [`MAX_PUBLISH_BODY_BYTES`], far more than `limit` entries take, so decoding
+/// the whole list first and counting it after would let one request cost
+/// that much memory and work before it is refused.
+///
+/// SSZ: a list of variable-size entries opens with one 4-byte offset per
+/// entry, the first pointing just past them, so the first offset alone gives
+/// the count, checked before anything else is read. JSON: entries are
+/// decoded one at a time ([`BoundedSeq`]), and at the limit one more is only
+/// skipped over, never decoded as an entry, before the list is refused.
+///
+/// Too many entries is a `400` naming the limit; a body that is not a list of
+/// entries is a `400` too, as an invalid body.
+fn decode_bounded_entries(
+    headers: &HeaderMap,
+    bytes: &[u8],
+    limit: usize,
+) -> Result<Vec<BuilderPreferencesEntry>, ApiError> {
+    let invalid = || ApiError::BadRequest("invalid request body");
+    let too_many = || {
+        ApiError::BadRequestDetail(format!(
+            "more than {limit} builder preferences given, at most {limit} are taken"
+        ))
+    };
+    match BodyEncoding::from_headers(headers)? {
+        BodyEncoding::Json => {
+            let past_limit = Cell::new(false);
+            let seed = BoundedSeq::<BuilderPreferencesEntry> {
+                limit,
+                past_limit: &past_limit,
+                element: PhantomData,
+            };
+            let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+            seed.deserialize(&mut deserializer)
+                .and_then(|entries| deserializer.end().map(|()| entries))
+                .map_err(|_| {
+                    if past_limit.get() {
+                        too_many()
+                    } else {
+                        invalid()
+                    }
+                })
+        }
+        BodyEncoding::Ssz => {
+            let count = ssz_list_len::<BuilderPreferencesEntry>(bytes).ok_or_else(invalid)?;
+            if count > limit {
+                return Err(too_many());
+            }
+            <Vec<BuilderPreferencesEntry> as libssz::SszDecode>::from_ssz_bytes(bytes)
+                .map_err(|_| invalid())
+        }
+    }
+}
+
+/// How many elements the SSZ list of `T` in `bytes` holds, read without
+/// decoding any of them, or `None` when even that much is malformed.
+///
+/// A list of fixed-size elements is its elements back to back, so its length
+/// gives the count. A list of variable-size ones opens with one 4-byte offset
+/// per element, the first pointing just past them, so the first offset gives
+/// it; the rest of the list is not looked at, which is the decoder's job.
+fn ssz_list_len<T: libssz::SszDecode>(bytes: &[u8]) -> Option<usize> {
+    const OFFSET_BYTES: usize = 4;
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    if T::is_fixed_size() {
+        let size = T::fixed_size();
+        if size == 0 {
+            return None;
+        }
+        return Some(bytes.len() / size);
+    }
+    let first_offset: [u8; OFFSET_BYTES] = bytes.get(..OFFSET_BYTES)?.try_into().ok()?;
+    let first_offset = usize::try_from(u32::from_le_bytes(first_offset)).ok()?;
+    if first_offset < OFFSET_BYTES
+        || !first_offset.is_multiple_of(OFFSET_BYTES)
+        || first_offset > bytes.len()
+    {
+        return None;
+    }
+    Some(first_offset / OFFSET_BYTES)
+}
+
+/// A JSON list of at most `limit` elements of `T`, decoded one at a time.
+///
+/// Holding `limit` of them, it only skips over a next element
+/// ([`IgnoredAny`]) to learn whether there is one, so one past the limit is
+/// never decoded as a `T` nor allocated for, and refuses the list if there is,
+/// setting `past_limit` so the caller can tell that refusal from a malformed
+/// body. The first allocation is capped by `limit` too, whatever size the
+/// format hints at.
+struct BoundedSeq<'a, T> {
+    limit: usize,
+    past_limit: &'a Cell<bool>,
+    element: PhantomData<T>,
+}
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedSeq<'_, T> {
+    type Value = Vec<T>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Vec<T>, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeq<'_, T> {
+    type Value = Vec<T>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "a list of at most {} entries", self.limit)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(self.limit));
+        loop {
+            if items.len() == self.limit {
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    self.past_limit.set(true);
+                    return Err(de::Error::custom(format_args!(
+                        "more than {} entries",
+                        self.limit
+                    )));
+                }
+                return Ok(items);
+            }
+            match seq.next_element::<T>()? {
+                Some(item) => items.push(item),
+                None => return Ok(items),
+            }
+        }
+    }
 }
 
 /// `Eth-Consensus-Version` is required here and must name gloas, the only
@@ -1657,6 +1790,219 @@ mod tests {
         let (status, _) = respond(app(Default::default(), egress(true, Vec::new())), request).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(builder.seen().is_empty());
+    }
+
+    // ----- bounded decoding ------------------------------------------------
+
+    fn content_type(value: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static(value),
+        );
+        headers
+    }
+
+    /// The message of a refusal for the list's length, or a panic naming
+    /// what came back instead.
+    fn refusal(decoded: Result<Vec<BuilderPreferencesEntry>, ApiError>) -> String {
+        match decoded {
+            Err(ApiError::BadRequestDetail(message)) => message,
+            other => panic!("expected the limit's refusal, got {other:?}"),
+        }
+    }
+
+    fn is_invalid(decoded: &Result<Vec<BuilderPreferencesEntry>, ApiError>) -> bool {
+        matches!(decoded, Err(ApiError::BadRequest("invalid request body")))
+    }
+
+    /// `count` entries for one builder, each with auth data of its own.
+    fn entries(count: usize) -> Vec<BuilderPreferencesEntry> {
+        (0..count)
+            .map(|i| entry("https://b.example", &[u8::try_from(i).unwrap()]))
+            .collect()
+    }
+
+    /// At the limit both encodings decode every entry, as they were sent; one
+    /// past it is refused with the limit named. An empty body is an empty
+    /// list, which the handler refuses on its own.
+    #[test]
+    fn a_list_at_the_limit_decodes_and_one_past_it_is_refused_naming_it() {
+        let limit = 3;
+        let json = content_type("application/json");
+        let ssz = content_type(crate::SSZ_CONTENT_TYPE);
+        let at_limit = entries(limit);
+        let past_limit = entries(limit + 1);
+
+        let decoded = decode_bounded_entries(&json, &serde_json::to_vec(&at_limit).unwrap(), limit);
+        assert_eq!(decoded.unwrap(), at_limit);
+        let decoded = decode_bounded_entries(&ssz, &at_limit.to_ssz(), limit);
+        assert_eq!(decoded.unwrap(), at_limit);
+
+        let body = serde_json::to_vec(&past_limit).unwrap();
+        let message = refusal(decode_bounded_entries(&json, &body, limit));
+        assert!(message.contains("at most 3 are taken"), "{message}");
+        let message = refusal(decode_bounded_entries(&ssz, &past_limit.to_ssz(), limit));
+        assert!(message.contains("at most 3 are taken"), "{message}");
+
+        assert_eq!(
+            decode_bounded_entries(&ssz, &[], limit).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            decode_bounded_entries(&json, b"[]", limit).unwrap(),
+            Vec::new()
+        );
+        // A limit of zero takes nothing.
+        let one = serde_json::to_vec(&entries(1)).unwrap();
+        refusal(decode_bounded_entries(&json, &one, 0));
+        refusal(decode_bounded_entries(&ssz, &entries(1).to_ssz(), 0));
+    }
+
+    /// JSON: with `limit` entries decoded, the next element is only skipped
+    /// over, never decoded as an entry, so a list one past the limit is
+    /// refused for its length whatever that element is, even one that is no
+    /// entry at all, and nothing after it is read. Within the limit the same
+    /// element is decoded as an entry, and refused as an invalid body, as are
+    /// trailing data and a body that is no list.
+    #[test]
+    fn a_json_element_past_the_limit_is_never_decoded_as_an_entry() {
+        let limit = 3;
+        let json = content_type("application/json");
+        let listed = serde_json::to_string(&entries(limit)).unwrap();
+        let open = listed.strip_suffix(']').unwrap();
+        for extra in [
+            "123",
+            "{}",
+            "null",
+            "\"not an entry\"",
+            "[[[]]]",
+            "{\"proposer_pubkey\": 7}",
+        ] {
+            let past = format!("{open},{extra}]");
+            let message = refusal(decode_bounded_entries(&json, past.as_bytes(), limit));
+            assert!(
+                message.contains("at most 3 are taken"),
+                "{extra}: {message}"
+            );
+            // Nothing past that element is read, not even its syntax.
+            let rest = format!("{open},{extra},this is not json at all");
+            refusal(decode_bounded_entries(&json, rest.as_bytes(), limit));
+
+            let within = format!("{open},{extra}]");
+            let decoded = decode_bounded_entries(&json, within.as_bytes(), limit + 1);
+            assert!(is_invalid(&decoded), "{extra}: {decoded:?}");
+        }
+        for bad in [
+            format!("{listed}x"),
+            format!("{listed}]"),
+            format!("{open},"),
+            "{}".to_string(),
+            "not json".to_string(),
+            String::new(),
+        ] {
+            let decoded = decode_bounded_entries(&json, bad.as_bytes(), limit);
+            assert!(is_invalid(&decoded), "{bad}: {decoded:?}");
+        }
+    }
+
+    /// SSZ: the count is read off the first offset before any entry is. An
+    /// offset table naming more entries than the limit is refused for its
+    /// length whatever follows it (garbage, offsets past the end, no entry
+    /// bodies at all), and within the limit the same bytes are an invalid
+    /// body. So is a first offset that cannot open a list.
+    #[test]
+    fn an_ssz_list_past_the_limit_is_refused_from_its_first_offset() {
+        let limit = 3;
+        let ssz = content_type(crate::SSZ_CONTENT_TYPE);
+        let opening = |count: usize, len: usize| {
+            let mut bytes = u32::try_from(count * 4).unwrap().to_le_bytes().to_vec();
+            bytes.resize(len, 0xff);
+            bytes
+        };
+        for len in [(limit + 1) * 4, (limit + 1) * 4 + 100, 64 * 1024] {
+            let declared = len / 4;
+            let past = opening(declared, len);
+            let message = refusal(decode_bounded_entries(&ssz, &past, limit));
+            assert!(message.contains("at most 3 are taken"), "{len}: {message}");
+        }
+        let within = opening(limit, limit * 4 + 100);
+        let decoded = decode_bounded_entries(&ssz, &within, limit);
+        assert!(is_invalid(&decoded), "{decoded:?}");
+
+        for first in [0u32, 1, 3, 6, 1000] {
+            let mut bytes = first.to_le_bytes().to_vec();
+            bytes.resize(8, 0);
+            let decoded = decode_bounded_entries(&ssz, &bytes, limit);
+            assert!(is_invalid(&decoded), "{first}: {decoded:?}");
+        }
+        for short in [&[16u8][..], &[16, 0, 0]] {
+            let decoded = decode_bounded_entries(&ssz, short, limit);
+            assert!(is_invalid(&decoded), "{short:?}: {decoded:?}");
+        }
+    }
+
+    /// The count is the one the full decoder finds, for variable-size and
+    /// fixed-size elements alike.
+    #[test]
+    fn the_ssz_count_is_the_lists_own() {
+        for count in [0, 1, 2, 7] {
+            let encoded = entries(count).to_ssz();
+            assert_eq!(
+                ssz_list_len::<BuilderPreferencesEntry>(&encoded),
+                Some(count)
+            );
+            let fixed: Vec<u64> = (0..count as u64).collect();
+            assert_eq!(ssz_list_len::<u64>(&fixed.to_ssz()), Some(count));
+        }
+        assert_eq!(ssz_list_len::<BuilderPreferencesEntry>(&[4, 0, 0]), None);
+    }
+
+    /// Over HTTP, at the real limit: a full list is forwarded in both
+    /// encodings, and one more entry is a 400 naming the limit with nothing
+    /// forwarded, as is an SSZ offset table naming one more entry with no
+    /// entry after it at all.
+    #[tokio::test]
+    async fn the_limit_holds_over_http_in_both_encodings() {
+        let builder = FakeBuilder::accepting().await;
+        let limit = max_builder_preferences();
+        let past_limit = vec![entry(&builder.url(), b"x"); limit + 1];
+        let at_limit = past_limit[..limit].to_vec();
+        let json = "application/json";
+        let ssz = crate::SSZ_CONTENT_TYPE;
+
+        for (body, content_type) in [
+            (serde_json::to_vec(&at_limit).unwrap(), json),
+            (at_limit.to_ssz(), ssz),
+        ] {
+            let request = post_json(body, Some("gloas"), content_type);
+            let app = app(Default::default(), egress(true, Vec::new()));
+            let (status, answer) = respond(app, request).await;
+            assert_eq!(status, StatusCode::OK, "{content_type}: {answer}");
+        }
+        assert_eq!(builder.seen().len(), 2 * limit);
+
+        let mut bare_table = u32::try_from((limit + 1) * 4)
+            .unwrap()
+            .to_le_bytes()
+            .to_vec();
+        bare_table.resize((limit + 1) * 4, 0xff);
+        for (body, content_type) in [
+            (serde_json::to_vec(&past_limit).unwrap(), json),
+            (past_limit.to_ssz(), ssz),
+            (bare_table, ssz),
+        ] {
+            let request = post_json(body, Some("gloas"), content_type);
+            let app = app(Default::default(), egress(true, Vec::new()));
+            let (status, answer) = respond(app, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{content_type}");
+            let message = answer["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!("at most {limit} are taken")),
+                "{content_type}: {message}"
+            );
+        }
+        assert_eq!(builder.seen().len(), 2 * limit, "nothing more forwarded");
     }
 
     /// A body that never ends: a handler that tried to read it would never

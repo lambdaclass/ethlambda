@@ -20,7 +20,9 @@
 //! request's `BuilderConfig`). A bid-won block comes back bare: the builder
 //! reveals the payload, so nothing is cached here and this node never signs or
 //! publishes an envelope for it. The `builders` entries of the config (bid
-//! requests to a builder's URL) are decoded and not consulted.
+//! requests to a builder's URL, each with the proposer's signed
+//! `BuilderRequestAuth`) are decoded and left alone: this node does not yet ask
+//! builders for bids over HTTP (`docs/spec_deviations.md`).
 //!
 //! A self-built payload's fee recipient and gas target come from the signed
 //! proposer preferences for the slot when this node holds them.
@@ -31,16 +33,20 @@
 //! sending them back (`Eth-Blob-Data-Included: false`). The cache is bounded
 //! by entries and by bytes as well ([`MAX_CACHED_PAYLOADS`],
 //! [`MAX_CACHED_PAYLOAD_BYTES`]), since a caller can ask for any number of
-//! productions within one slot. A production whose RANDAO reveal was verified
-//! against the proposer's key is never evicted while its slot is live; each
-//! slot holds at most [`MAX_VERIFIED_PAYLOADS_PER_SLOT`] of them and
-//! [`MAX_VERIFIED_BYTES_PER_SLOT`], and one past either is answered `503`.
+//! productions within one slot. Cache pressure never fails a production: one
+//! the cache cannot hold is still answered `200`, only not cached (a warning
+//! is logged), and its envelope must then come back with its blobs
+//! (`include_payload=true`, `Eth-Blob-Data-Included: true`).
+//!
 //! Productions made with `skip_randao_verification`, which anyone may ask for,
-//! evict each other oldest first, and are evicted first to make room for a
-//! verified one. Neither a flood of unverified requests nor a replay of a
-//! reveal made public by a gossiped block can therefore drop a held proposal
-//! before its envelope is fetched or published, or keep the next slot's
-//! proposer out. Entries are shared rather than copied when read.
+//! evict each other oldest first and never evict or downgrade one whose
+//! RANDAO reveal was verified against the proposer's key; they are
+//! evicted first to make room for a verified one. A verified production that
+//! still finds no room evicts the oldest verified ones, earlier slot first.
+//! A reveal is only per proposer and epoch, and public once the proposer's
+//! first block of the epoch is gossiped, so replaying it can still rotate a
+//! held verified production out; it can never make `produceBlockV4` fail.
+//! Entries are shared rather than copied when read.
 
 use std::{
     collections::BTreeMap,
@@ -160,16 +166,6 @@ const MAX_CACHED_PAYLOADS: usize = 16;
 /// tens of MiB (see `MAX_PUBLISH_BODY_BYTES`), so this keeps several.
 const MAX_CACHED_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 
-/// The most verified productions [`PayloadCache`] holds for one slot. With at
-/// most two slots live, the verified productions of both fit
-/// [`MAX_CACHED_PAYLOADS`] together, so evicting unverified ones always makes
-/// room for a verified one within its slot's budget.
-const MAX_VERIFIED_PAYLOADS_PER_SLOT: usize = MAX_CACHED_PAYLOADS / 2;
-
-/// The most bytes of verified productions [`PayloadCache`] holds for one
-/// slot, half of [`MAX_CACHED_PAYLOAD_BYTES`] for the same reason.
-const MAX_VERIFIED_BYTES_PER_SLOT: usize = MAX_CACHED_PAYLOAD_BYTES / 2;
-
 /// What `produceBlockV4` built for one block, kept for the envelope endpoints.
 #[derive(Debug, Clone)]
 struct CachedPayload {
@@ -194,7 +190,7 @@ struct CacheEntry {
     size: usize,
     /// Whether the production's RANDAO reveal was verified against the
     /// proposer's key, rather than skipped (`skip_randao_verification`). A
-    /// verified entry is never evicted while its slot is live.
+    /// verified entry is evicted only to make room for another verified one.
     verified: bool,
     /// When the entry was held, among every entry the cache ever held: the
     /// order evictions take the oldest first in, which the `(slot, root)` key
@@ -236,60 +232,49 @@ impl CacheEntries {
     }
 }
 
-/// Why [`PayloadCache::insert`] did not hold a production: its slot is older
-/// than the two live ones; it is verified and its slot already holds
-/// [`MAX_VERIFIED_PAYLOADS_PER_SLOT`] verified productions or would pass
-/// [`MAX_VERIFIED_BYTES_PER_SLOT`] with it; or it is unverified and either
-/// larger than the cache on its own or left no room by the verified
-/// productions held.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CacheFull;
-
 /// The current and previous slots' productions, by `(slot, block root)`,
 /// bounded by [`MAX_CACHED_PAYLOADS`] entries and [`MAX_CACHED_PAYLOAD_BYTES`]
-/// bytes. Verified productions are never evicted while their slot is live,
-/// and each slot holds at most [`MAX_VERIFIED_PAYLOADS_PER_SLOT`] of them and
-/// [`MAX_VERIFIED_BYTES_PER_SLOT`]: neither `skip_randao_verification` traffic
-/// nor a replay of a reveal made public by a gossiped block can evict a held
-/// proposal or starve the next slot's proposer. Unverified productions rotate
-/// oldest first among themselves, and are evicted first to make room for a
-/// verified one. Entries are shared: reading one copies no blob.
+/// bytes. `skip_randao_verification` productions rotate oldest first among
+/// themselves and never evict or downgrade a verified one; a verified one
+/// evicts unverified ones first, then the oldest verified ones. A production
+/// the cache cannot hold is simply not held: block production never fails
+/// for want of room. Entries are shared: reading one copies no blob.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PayloadCache(Arc<Mutex<CacheEntries>>);
 
 impl PayloadCache {
     /// Hold `payload` for `(slot, block_root)`, replacing what was held for
-    /// that pair. `verified` says whether the production's RANDAO reveal was
-    /// verified against the proposer's key.
+    /// that pair, and say whether it is held. `verified` says whether the
+    /// production's RANDAO reveal was verified against the proposer's key.
     ///
     /// Only the highest slot held and the one before it are live: a slot
-    /// older than both is refused without touching the cache, and a newer one
-    /// drops every slot before the one preceding it.
+    /// older than both is not held and leaves the cache as it was, and a newer
+    /// one drops every slot before the one preceding it. A production larger
+    /// than [`MAX_CACHED_PAYLOAD_BYTES`] on its own is not held either, and
+    /// evicts nothing.
     ///
-    /// A verified production is refused when its slot already holds
-    /// [`MAX_VERIFIED_PAYLOADS_PER_SLOT`] other verified productions or would
-    /// pass [`MAX_VERIFIED_BYTES_PER_SLOT`] with it, since verified ones are
-    /// never evicted. Within that budget it always fits: when holding it too
-    /// would exceed [`MAX_CACHED_PAYLOADS`] or [`MAX_CACHED_PAYLOAD_BYTES`],
-    /// the oldest unverified productions are evicted to make room, and the two
-    /// live slots' verified budgets add up to the cache's bounds.
-    ///
-    /// An unverified production evicts the oldest unverified ones only.
-    /// Unverified requests cost nothing to make, so they may only displace
-    /// each other. When that does not make enough room, or it is larger than
-    /// the cache on its own, nothing is evicted and the answer is
-    /// [`CacheFull`].
+    /// When holding it would pass [`MAX_CACHED_PAYLOADS`] or
+    /// [`MAX_CACHED_PAYLOAD_BYTES`], the oldest unverified productions are
+    /// evicted first, earlier slot first and then in the order they were held.
+    /// An unverified production evicts nothing else: unverified requests cost
+    /// nothing to make, so they may only displace each other, and when that
+    /// does not make room it is not held and nothing is evicted. A verified
+    /// one goes on to evict the oldest verified productions, in the same
+    /// order, so it is always held. The evictions are planned in full before
+    /// any is made.
     ///
     /// Replacing a pair never downgrades it: a verified entry stays verified
-    /// whatever the replacement was, and is counted against its slot's
-    /// verified budget once.
+    /// whatever the replacement was. The room it makes is still the request's
+    /// own: an unverified replacement evicts no verified production either,
+    /// and when it would have to, it is not held and the entry stays as it
+    /// was.
     fn insert(
         &self,
         slot: Slot,
         block_root: H256,
         payload: Arc<CachedPayload>,
         verified: bool,
-    ) -> Result<(), CacheFull> {
+    ) -> bool {
         let mut cache = self
             .0
             .lock()
@@ -298,7 +283,7 @@ impl PayloadCache {
         let keep_from = highest_slot.saturating_sub(1);
         // Holding it would make a third live slot.
         if slot < keep_from {
-            return Err(CacheFull);
+            return false;
         }
         cache.highest_slot = highest_slot;
         let stale: Vec<(Slot, H256)> = cache
@@ -312,44 +297,30 @@ impl PayloadCache {
         }
 
         let size = payload.size();
+        if size > MAX_CACHED_PAYLOAD_BYTES {
+            // No eviction could make room for it, so none is made.
+            return false;
+        }
         let key = (slot, block_root);
         let replaced = cache.by_key.get(&key);
-        let verified = verified || replaced.is_some_and(|entry| entry.verified);
-        if verified {
-            // The slot's other verified productions; a replaced pair is
-            // counted as the new production only.
-            let (slot_verified_entries, slot_verified_bytes) = cache
-                .by_key
-                .iter()
-                .filter(|(held_key, entry)| {
-                    held_key.0 == slot && **held_key != key && entry.verified
-                })
-                .fold((0usize, 0usize), |(entries, bytes), (_, entry)| {
-                    (entries + 1, bytes.saturating_add(entry.size))
-                });
-            if slot_verified_entries + 1 > MAX_VERIFIED_PAYLOADS_PER_SLOT
-                || slot_verified_bytes.saturating_add(size) > MAX_VERIFIED_BYTES_PER_SLOT
-            {
-                return Err(CacheFull);
-            }
-        } else if size > MAX_CACHED_PAYLOAD_BYTES {
-            // No eviction could make room for it, so none is made.
-            return Err(CacheFull);
-        }
+        let stays_verified = verified || replaced.is_some_and(|entry| entry.verified);
         // A replacement takes the room of the entry it replaces.
         let (replaced_entries, replaced_bytes) = replaced.map_or((0, 0), |entry| (1, entry.size));
         let mut entries = cache.by_key.len() - replaced_entries + 1;
         let mut bytes = cache.bytes - replaced_bytes + size;
 
         // The evictions are planned in full before any is made, so a
-        // production refused for want of room leaves the cache as it was.
-        // Only unverified productions are ever evicted.
+        // production left without room leaves the cache as it was.
         let fits = |entries: usize, bytes: usize| {
             entries <= MAX_CACHED_PAYLOADS && bytes <= MAX_CACHED_PAYLOAD_BYTES
         };
         let mut evictions = Vec::new();
         if !fits(entries, bytes) {
-            for candidate in cache.eviction_order(&key, false) {
+            let mut candidates = cache.eviction_order(&key, false);
+            if verified {
+                candidates.extend(cache.eviction_order(&key, true));
+            }
+            for candidate in candidates {
                 if fits(entries, bytes) {
                     break;
                 }
@@ -361,7 +332,7 @@ impl PayloadCache {
                 evictions.push(candidate);
             }
             if !fits(entries, bytes) {
-                return Err(CacheFull);
+                return false;
             }
         }
         for evicted in &evictions {
@@ -375,12 +346,12 @@ impl PayloadCache {
             key,
             CacheEntry {
                 size,
-                verified,
+                verified: stays_verified,
                 seq,
                 payload,
             },
         );
-        Ok(())
+        true
     }
 
     fn get(&self, slot: Slot, block_root: H256) -> Option<Arc<CachedPayload>> {
@@ -569,23 +540,18 @@ async fn post_produce_block(
                 blobs: built.blobs_bundle.blobs,
                 cell_proofs: built.blobs_bundle.proofs,
             });
-            // A production whose reveal was verified is never evicted, within
-            // its slot's budget; an unverified one only displaces other
-            // unverified ones (see `PayloadCache::insert`).
+            // An unverified production only displaces other unverified ones
+            // (see `PayloadCache::insert`). One the cache cannot hold is still
+            // served: the caller then has the envelope and blobs only if it
+            // asked for them, and must send them back with the envelope.
             let verified = matches!(randao, RandaoVerification::Verify);
-            if cache
-                .insert(slot, block_root, cached.clone(), verified)
-                .is_err()
-            {
+            if !cache.insert(slot, block_root, cached.clone(), verified) {
                 warn!(
                     %slot,
                     verified,
-                    "Payload cache has no room for this production; refusing it"
+                    include_payload = query.include_payload,
+                    "Payload cache has no room for this production; serving it uncached"
                 );
-                return ApiError::ServiceUnavailable(
-                    "the payload cache is full for the current slot; retry shortly",
-                )
-                .into_response();
             }
             let included = query.include_payload;
             let response = if included {
@@ -2012,9 +1978,8 @@ mod tests {
             cell_proofs: Vec::new(),
         });
         for slot in [10, 11, 12] {
-            cache
-                .insert(slot, H256::repeat_byte(slot as u8), entry.clone(), true)
-                .expect("room in the cache");
+            let held = cache.insert(slot, H256::repeat_byte(slot as u8), entry.clone(), true);
+            assert!(held, "room in the cache");
         }
         assert!(cache.get(10, H256::repeat_byte(10)).is_none());
         assert!(cache.get(11, H256::repeat_byte(11)).is_some());
@@ -2032,26 +1997,19 @@ mod tests {
     }
 
     /// Once a slot is held, a production for a slot before the one preceding
-    /// it is refused, verified or not, without touching the cache: it cannot
-    /// make a third live slot, nor drop the two live ones' productions.
+    /// it is not held, verified or not, and leaves the cache as it was: it
+    /// cannot make a third live slot, nor drop the two live ones' productions.
     #[test]
-    fn a_slot_older_than_the_two_live_ones_is_refused() {
+    fn a_slot_older_than_the_two_live_ones_is_not_held() {
         let cache = PayloadCache::default();
         let entry = cached_payload(0);
-        assert_eq!(
-            cache.insert(12, honest_root(1), entry.clone(), true),
-            Ok(())
-        );
-        assert_eq!(
-            cache.insert(11, honest_root(2), entry.clone(), true),
-            Ok(())
-        );
+        assert!(cache.insert(12, honest_root(1), entry.clone(), true));
+        assert!(cache.insert(11, honest_root(2), entry.clone(), true));
         let before = held(&cache);
         for slot in [0, 9, 10] {
             for verified in [true, false] {
-                assert_eq!(
-                    cache.insert(slot, honest_root(3), entry.clone(), verified),
-                    Err(CacheFull),
+                assert!(
+                    !cache.insert(slot, honest_root(3), entry.clone(), verified),
                     "{slot} {verified}"
                 );
             }
@@ -2062,24 +2020,15 @@ mod tests {
         assert!(cache.get(12, honest_root(1)).is_some());
 
         // The previous slot is still live, for verified and unverified ones.
-        assert_eq!(cache.insert(11, nth_root(0), entry.clone(), false), Ok(()));
-        assert_eq!(
-            cache.insert(11, honest_root(4), entry.clone(), true),
-            Ok(())
-        );
+        assert!(cache.insert(11, nth_root(0), entry.clone(), false));
+        assert!(cache.insert(11, honest_root(4), entry.clone(), true));
         assert_eq!(held_slots(&cache), vec![11, 12]);
 
         // A later slot moves the window: slot 11 drops, 12 stays, and 11 is
         // then the stale one.
-        assert_eq!(
-            cache.insert(13, honest_root(5), entry.clone(), true),
-            Ok(())
-        );
+        assert!(cache.insert(13, honest_root(5), entry.clone(), true));
         assert_eq!(held_slots(&cache), vec![12, 13]);
-        assert_eq!(
-            cache.insert(11, honest_root(6), entry.clone(), true),
-            Err(CacheFull)
-        );
+        assert!(!cache.insert(11, honest_root(6), entry.clone(), true));
         assert_eq!(held_slots(&cache), vec![12, 13]);
     }
 
@@ -2147,10 +2096,10 @@ mod tests {
         let cache = PayloadCache::default();
         let entry = cached_payload(0);
         for i in 0..MAX_CACHED_PAYLOADS {
-            assert_eq!(cache.insert(10, nth_root(i), entry.clone(), false), Ok(()));
+            assert!(cache.insert(10, nth_root(i), entry.clone(), false));
         }
         for i in MAX_CACHED_PAYLOADS..3 * MAX_CACHED_PAYLOADS {
-            assert_eq!(cache.insert(10, nth_root(i), entry.clone(), false), Ok(()));
+            assert!(cache.insert(10, nth_root(i), entry.clone(), false));
             assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
             let oldest_kept = i + 1 - MAX_CACHED_PAYLOADS;
             assert!(cache.get(10, nth_root(oldest_kept - 1)).is_none(), "{i}");
@@ -2162,16 +2111,10 @@ mod tests {
         let third = MAX_CACHED_PAYLOAD_BYTES / 3 + 1;
         let bytes = PayloadCache::default();
         for i in 0..2 {
-            assert_eq!(
-                bytes.insert(10, nth_root(i), resized(&entry, third), false),
-                Ok(())
-            );
+            assert!(bytes.insert(10, nth_root(i), resized(&entry, third), false));
         }
         for i in 2..5 {
-            assert_eq!(
-                bytes.insert(10, nth_root(i), resized(&entry, third), false),
-                Ok(())
-            );
+            assert!(bytes.insert(10, nth_root(i), resized(&entry, third), false));
             let (count, held_bytes) = held(&bytes);
             assert_eq!(count, 2, "{i}");
             assert!(held_bytes <= MAX_CACHED_PAYLOAD_BYTES);
@@ -2189,23 +2132,17 @@ mod tests {
         let cache = PayloadCache::default();
         let entry = cached_payload(0);
         for i in 0..MAX_CACHED_PAYLOADS {
-            assert_eq!(cache.insert(10, nth_root(i), entry.clone(), false), Ok(()));
+            assert!(cache.insert(10, nth_root(i), entry.clone(), false));
         }
 
-        assert_eq!(
-            cache.insert(10, honest_root(1), entry.clone(), true),
-            Ok(())
-        );
+        assert!(cache.insert(10, honest_root(1), entry.clone(), true));
         assert_eq!(held_verified(&cache, 10, honest_root(1)), Some(true));
         assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
         assert!(cache.get(10, nth_root(0)).is_none(), "the oldest made room");
         assert!(cache.get(10, nth_root(1)).is_some());
 
         // Slot 10 is the previous slot now, so its productions are still live.
-        assert_eq!(
-            cache.insert(11, honest_root(2), entry.clone(), true),
-            Ok(())
-        );
+        assert!(cache.insert(11, honest_root(2), entry.clone(), true));
         assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
         assert!(cache.get(11, honest_root(2)).is_some());
         assert!(cache.get(10, honest_root(1)).is_some(), "verified, so kept");
@@ -2218,13 +2155,10 @@ mod tests {
         let third = MAX_CACHED_PAYLOAD_BYTES / 3 + 1;
         let bytes = PayloadCache::default();
         for i in 0..2 {
-            assert_eq!(
-                bytes.insert(10, nth_root(i), resized(&entry, third), false),
-                Ok(())
-            );
+            assert!(bytes.insert(10, nth_root(i), resized(&entry, third), false));
         }
         let honest = resized(&entry, third);
-        assert_eq!(bytes.insert(10, honest_root(1), honest, true), Ok(()));
+        assert!(bytes.insert(10, honest_root(1), honest, true));
         assert!(bytes.get(10, nth_root(0)).is_none());
         assert!(bytes.get(10, nth_root(1)).is_some());
         assert!(bytes.get(10, honest_root(1)).is_some());
@@ -2233,18 +2167,16 @@ mod tests {
 
     /// However many unverified productions follow a verified one, entry by
     /// entry or byte by byte, none evicts it, and an unverified replacement
-    /// of its pair leaves it verified. Verified productions alone filling the
-    /// cache leave an unverified one no room.
+    /// of its pair leaves it verified. When evicting every unverified
+    /// production would still leave no room, an unverified one is not held
+    /// and evicts nothing, verified productions alone at the bound included.
     #[test]
     fn unverified_productions_never_evict_or_downgrade_a_verified_one() {
         let cache = PayloadCache::default();
         let entry = cached_payload(0);
-        assert_eq!(
-            cache.insert(10, honest_root(1), entry.clone(), true),
-            Ok(())
-        );
+        assert!(cache.insert(10, honest_root(1), entry.clone(), true));
         for i in 0..2 * MAX_CACHED_PAYLOADS {
-            assert_eq!(cache.insert(10, nth_root(i), entry.clone(), false), Ok(()));
+            assert!(cache.insert(10, nth_root(i), entry.clone(), false));
             assert!(cache.get(10, honest_root(1)).is_some(), "{i}");
         }
         assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
@@ -2252,206 +2184,294 @@ mod tests {
         // The same pair again replaces and takes no new room, and what is
         // read back is the entry held, shared rather than copied.
         let replacement = cached_payload(0);
-        assert_eq!(
-            cache.insert(10, honest_root(1), replacement.clone(), false),
-            Ok(())
-        );
+        assert!(cache.insert(10, honest_root(1), replacement.clone(), false));
         assert_eq!(held_verified(&cache, 10, honest_root(1)), Some(true));
         let read = cache.get(10, honest_root(1)).expect("held");
         assert!(Arc::ptr_eq(&read, &replacement), "shared, not copied");
         assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
         for i in 2 * MAX_CACHED_PAYLOADS..3 * MAX_CACHED_PAYLOADS {
-            assert_eq!(cache.insert(10, nth_root(i), entry.clone(), false), Ok(()));
-            assert!(cache.get(10, honest_root(1)).is_some(), "{i}");
+            assert!(cache.insert(10, nth_root(i), entry.clone(), false));
+            assert_eq!(held_verified(&cache, 10, honest_root(1)), Some(true), "{i}");
         }
+
+        // An unverified replacement of a verified pair evicts no other
+        // verified production to make room: one that would have to is not
+        // held, and the pair keeps what it held.
+        let half_bytes = MAX_CACHED_PAYLOAD_BYTES / 2 - entry.size();
+        let pair = PayloadCache::default();
+        let first = resized(&entry, half_bytes);
+        assert!(pair.insert(10, honest_root(1), first.clone(), true));
+        assert!(pair.insert(10, honest_root(2), resized(&entry, half_bytes), true));
+        let before = held(&pair);
+        let larger = resized(&entry, half_bytes + 1);
+        assert!(!pair.insert(10, honest_root(1), larger, false));
+        assert_eq!(held(&pair), before);
+        let read = pair.get(10, honest_root(1)).expect("held");
+        assert!(Arc::ptr_eq(&read, &first), "the pair keeps what it held");
+        assert!(pair.get(10, honest_root(2)).is_some());
 
         // Near the byte bound: the unverified productions rotate past the
         // verified one.
         let third = MAX_CACHED_PAYLOAD_BYTES / 3 + 1;
         let bytes = PayloadCache::default();
         let honest = resized(&entry, third);
-        assert_eq!(bytes.insert(10, honest_root(1), honest, true), Ok(()));
+        assert!(bytes.insert(10, honest_root(1), honest, true));
         for i in 0..4 {
-            assert_eq!(
-                bytes.insert(10, nth_root(i), resized(&entry, third), false),
-                Ok(())
-            );
+            assert!(bytes.insert(10, nth_root(i), resized(&entry, third), false));
             assert!(bytes.get(10, honest_root(1)).is_some(), "{i}");
             assert!(bytes.get(10, nth_root(i)).is_some(), "{i}");
             assert_eq!(held(&bytes).0, 2, "{i}");
         }
 
         // Evicting every unverified production would still not make room, so
-        // none is evicted and the new one is refused. One verified production
-        // per live slot, since a slot's verified budget is half the cache.
+        // none is evicted and the new one is not held.
         let planned = PayloadCache::default();
         for (slot, i) in [(10, 1), (11, 2)] {
             let verified = resized(&entry, third);
-            assert_eq!(planned.insert(slot, honest_root(i), verified, true), Ok(()));
+            assert!(planned.insert(slot, honest_root(i), verified, true));
         }
-        assert_eq!(
-            planned.insert(11, nth_root(0), entry.clone(), false),
-            Ok(())
-        );
+        assert!(planned.insert(11, nth_root(0), entry.clone(), false));
         let before = held(&planned);
-        assert_eq!(
-            planned.insert(11, nth_root(1), resized(&entry, third), false),
-            Err(CacheFull)
-        );
+        assert!(!planned.insert(11, nth_root(1), resized(&entry, third), false));
         assert_eq!(held(&planned), before);
         assert!(planned.get(11, nth_root(0)).is_some());
 
-        // Verified productions alone at the entry bound, each live slot at
-        // its verified budget.
+        // Verified productions alone at the entry bound, across both live
+        // slots, leave an unverified one no room at all.
         let full = PayloadCache::default();
+        let slot_of = |i: usize| if i < MAX_CACHED_PAYLOADS / 2 { 10 } else { 11 };
         for i in 0..MAX_CACHED_PAYLOADS {
-            let slot = if i < MAX_VERIFIED_PAYLOADS_PER_SLOT {
-                10
-            } else {
-                11
-            };
-            assert_eq!(full.insert(slot, nth_root(i), entry.clone(), true), Ok(()));
+            assert!(full.insert(slot_of(i), nth_root(i), entry.clone(), true));
         }
         let extra = nth_root(MAX_CACHED_PAYLOADS);
-        assert_eq!(full.insert(10, extra, entry.clone(), false), Err(CacheFull));
-        assert_eq!(full.insert(11, extra, entry.clone(), false), Err(CacheFull));
-        assert_eq!(held(&full).0, MAX_CACHED_PAYLOADS);
+        let before = held(&full);
+        assert!(!full.insert(10, extra, entry.clone(), false));
+        assert!(!full.insert(11, extra, entry.clone(), false));
+        assert_eq!(held(&full), before);
         for i in 0..MAX_CACHED_PAYLOADS {
-            let slot = if i < MAX_VERIFIED_PAYLOADS_PER_SLOT {
-                10
-            } else {
-                11
-            };
-            assert!(full.get(slot, nth_root(i)).is_some(), "{i}");
+            let verified = held_verified(&full, slot_of(i), nth_root(i));
+            assert_eq!(verified, Some(true), "{i}");
         }
     }
 
-    /// A replayed reveal (public once its block is gossiped) gets its slot's
-    /// verified budget and no more: past [`MAX_VERIFIED_PAYLOADS_PER_SLOT`]
-    /// the next production is refused rather than evicting the first, the
-    /// next slot's proposer still gets its own budget with unverified
-    /// productions filling the rest of the cache, and replacing a held pair
-    /// at the budget still works. The same in bytes, against
-    /// [`MAX_VERIFIED_BYTES_PER_SLOT`].
+    /// A verified production that finds no room once every unverified one is
+    /// gone evicts the oldest verified ones, earlier slot first and then in
+    /// the order they were held, so it is always held: a cache filled with
+    /// productions made with a replayed reveal (public once the proposer's
+    /// first block of the epoch is gossiped) cannot keep the proposer out.
+    /// Unverified ones still go first, however new; the bounds hold
+    /// throughout; and replacing a held pair takes no new room.
     #[test]
-    fn verified_productions_are_never_evicted_and_each_slot_holds_its_budget() {
-        let cache = PayloadCache::default();
+    fn a_verified_production_past_the_bounds_evicts_the_oldest_verified_one() {
         let entry = cached_payload(0);
-        let filler = |i: usize| nth_root(64 + i);
-        // The first proposal and its replays, up to the budget.
-        for i in 0..MAX_VERIFIED_PAYLOADS_PER_SLOT {
-            assert_eq!(cache.insert(10, nth_root(i), entry.clone(), true), Ok(()));
+
+        // Entry bound: verified productions rotate oldest first.
+        let cache = PayloadCache::default();
+        for i in 0..MAX_CACHED_PAYLOADS {
+            assert!(cache.insert(10, nth_root(i), entry.clone(), true));
         }
-        // Unverified productions fill the rest of the cache.
-        for i in 0..MAX_CACHED_PAYLOADS - MAX_VERIFIED_PAYLOADS_PER_SLOT {
-            assert_eq!(cache.insert(10, filler(i), entry.clone(), false), Ok(()));
-        }
-        assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
-
-        // One replay past the budget is refused and evicts nothing.
-        let before = held(&cache);
-        let past_budget = nth_root(MAX_VERIFIED_PAYLOADS_PER_SLOT);
-        assert_eq!(
-            cache.insert(10, past_budget, entry.clone(), true),
-            Err(CacheFull)
-        );
-        assert_eq!(held(&cache), before);
-        assert_eq!(held_verified(&cache, 10, nth_root(0)), Some(true));
-
-        // Replacing a held verified pair at the budget still works and takes
-        // no new room, an unverified replacement included (it stays verified).
-        let replacement = resized(&entry, 0);
-        assert_eq!(
-            cache.insert(10, nth_root(0), replacement.clone(), true),
-            Ok(())
-        );
-        let read = cache.get(10, nth_root(0)).expect("held");
-        assert!(Arc::ptr_eq(&read, &replacement));
-        assert_eq!(cache.insert(10, nth_root(1), entry.clone(), false), Ok(()));
-        assert_eq!(held_verified(&cache, 10, nth_root(1)), Some(true));
-        assert_eq!(held(&cache), before);
-
-        // The next slot's proposer gets its own budget: each of its
-        // productions evicts the oldest unverified one, never a verified one.
-        for i in 1..=MAX_VERIFIED_PAYLOADS_PER_SLOT {
-            let root = honest_root(u8::try_from(i).unwrap());
-            assert_eq!(cache.insert(11, root, entry.clone(), true), Ok(()));
+        for i in MAX_CACHED_PAYLOADS..2 * MAX_CACHED_PAYLOADS {
+            assert!(cache.insert(10, nth_root(i), entry.clone(), true), "{i}");
             assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
-            assert!(cache.get(10, filler(i - 1)).is_none(), "{i}");
+            let oldest_kept = i + 1 - MAX_CACHED_PAYLOADS;
+            assert!(cache.get(10, nth_root(oldest_kept - 1)).is_none(), "{i}");
+            for kept in oldest_kept..=i {
+                assert!(cache.get(10, nth_root(kept)).is_some(), "{i}: {kept}");
+            }
         }
-        for i in 0..MAX_VERIFIED_PAYLOADS_PER_SLOT {
-            assert_eq!(held_verified(&cache, 10, nth_root(i)), Some(true), "{i}");
-        }
-        // And no more than it. Every entry is verified now, so an unverified
-        // production finds no room either.
+        // Replacing a held pair at the bound evicts nothing.
         let before = held(&cache);
-        assert_eq!(
-            cache.insert(11, honest_root(100), entry.clone(), true),
-            Err(CacheFull)
-        );
-        assert_eq!(
-            cache.insert(11, filler(100), entry.clone(), false),
-            Err(CacheFull)
-        );
+        let oldest = nth_root(MAX_CACHED_PAYLOADS);
+        assert!(cache.insert(10, oldest, entry.clone(), true));
         assert_eq!(held(&cache), before);
+        for kept in MAX_CACHED_PAYLOADS..2 * MAX_CACHED_PAYLOADS {
+            assert!(cache.get(10, nth_root(kept)).is_some(), "{kept}");
+        }
 
-        // In bytes: two productions of half the budget fill a slot's; a third
-        // is refused, and a replacement counts its bytes once.
+        // Unverified productions go first, even ones newer than every
+        // verified one; only then the oldest verified one, from the earlier
+        // slot.
+        let half = MAX_CACHED_PAYLOADS / 2;
+        let honest = |i: usize| honest_root(u8::try_from(i + 1).unwrap());
+        let mixed = PayloadCache::default();
+        for i in 0..half {
+            assert!(mixed.insert(10, honest(i), entry.clone(), true));
+        }
+        for i in 0..half {
+            assert!(mixed.insert(10, nth_root(i), entry.clone(), false));
+        }
+        for i in 0..half {
+            assert!(mixed.insert(11, honest(half + i), entry.clone(), true));
+            assert!(mixed.get(10, nth_root(i)).is_none(), "{i}");
+            for j in 0..half {
+                assert_eq!(held_verified(&mixed, 10, honest(j)), Some(true), "{i}: {j}");
+            }
+        }
+        assert!(mixed.insert(11, honest(2 * half), entry.clone(), true));
+        assert!(
+            mixed.get(10, honest(0)).is_none(),
+            "the oldest verified one"
+        );
+        assert!(mixed.get(10, honest(1)).is_some());
+        assert_eq!(held(&mixed).0, MAX_CACHED_PAYLOADS);
+
+        // The earlier slot's go first, even when held after the later slot's.
+        let slots = PayloadCache::default();
+        for i in 0..half {
+            assert!(slots.insert(11, nth_root(i), entry.clone(), true));
+        }
+        for i in half..MAX_CACHED_PAYLOADS {
+            assert!(slots.insert(10, nth_root(i), entry.clone(), true));
+        }
+        assert!(slots.insert(11, honest_root(1), entry.clone(), true));
+        assert!(
+            slots.get(10, nth_root(half)).is_none(),
+            "the earlier slot's oldest"
+        );
+        for i in 0..half {
+            assert!(slots.get(11, nth_root(i)).is_some(), "{i}");
+        }
+
+        // Byte bound: two productions of half the cache fill it, and a third,
+        // however small, evicts the older. A replacement counts its bytes
+        // once.
         let envelope_size = entry.size();
-        let half = MAX_VERIFIED_BYTES_PER_SLOT / 2 - envelope_size;
+        let half_bytes = MAX_CACHED_PAYLOAD_BYTES / 2 - envelope_size;
         assert_eq!(
-            resized(&entry, half).size(),
-            MAX_VERIFIED_BYTES_PER_SLOT / 2
+            resized(&entry, half_bytes).size(),
+            MAX_CACHED_PAYLOAD_BYTES / 2
         );
         let bytes = PayloadCache::default();
         for i in 0..2 {
-            assert_eq!(
-                bytes.insert(10, nth_root(i), resized(&entry, half), true),
-                Ok(())
-            );
+            assert!(bytes.insert(10, nth_root(i), resized(&entry, half_bytes), true));
         }
-        let before = held(&bytes);
-        assert_eq!(
-            bytes.insert(10, nth_root(2), entry.clone(), true),
-            Err(CacheFull)
-        );
-        assert_eq!(held(&bytes), before);
-        assert_eq!(
-            bytes.insert(10, nth_root(0), resized(&entry, half), true),
-            Ok(())
-        );
-        assert_eq!(held(&bytes), before, "counted once");
-        assert_eq!(
-            bytes.insert(10, nth_root(0), resized(&entry, half + 1), true),
-            Err(CacheFull)
-        );
-        assert_eq!(held(&bytes), before);
-        // The next slot gets its own bytes, which fill the cache exactly.
-        for i in 1..=2 {
-            assert_eq!(
-                bytes.insert(11, honest_root(i), resized(&entry, half), true),
-                Ok(())
-            );
-        }
-        assert_eq!(held(&bytes), (4, MAX_CACHED_PAYLOAD_BYTES));
-        assert!(bytes.get(10, nth_root(0)).is_some());
+        assert_eq!(held(&bytes), (2, MAX_CACHED_PAYLOAD_BYTES));
+        assert!(bytes.insert(10, nth_root(2), entry.clone(), true));
+        assert!(bytes.get(10, nth_root(0)).is_none());
         assert!(bytes.get(10, nth_root(1)).is_some());
+        assert!(bytes.get(10, nth_root(2)).is_some());
+        let before = held(&bytes);
+        assert!(before.1 <= MAX_CACHED_PAYLOAD_BYTES);
+        assert!(bytes.insert(10, nth_root(1), resized(&entry, half_bytes), true));
+        assert_eq!(held(&bytes), before, "counted once");
+    }
 
-        // A production larger than its bound on its own is refused, even into
-        // an empty cache: a verified one past a slot's budget, an unverified
-        // one past the cache's.
-        let empty = PayloadCache::default();
-        let over_slot = resized(&entry, MAX_VERIFIED_BYTES_PER_SLOT + 1);
-        assert_eq!(
-            empty.insert(10, honest_root(1), over_slot, true),
-            Err(CacheFull)
-        );
-        let over_cache = resized(&entry, MAX_CACHED_PAYLOAD_BYTES + 1);
-        assert_eq!(
-            empty.insert(10, honest_root(1), over_cache, false),
-            Err(CacheFull)
-        );
-        assert_eq!(held(&empty), (0, 0));
+    /// A production larger than the cache on its own is not held, verified or
+    /// not, and evicts nothing. One exactly the cache's size fits: an
+    /// unverified one only where unverified ones are all that is held, a
+    /// verified one by evicting everything else.
+    #[test]
+    fn an_oversized_production_is_not_held_and_evicts_nothing() {
+        let entry = cached_payload(0);
+        let envelope_size = entry.size();
+        let cache = PayloadCache::default();
+        assert!(cache.insert(10, honest_root(1), entry.clone(), true));
+        assert!(cache.insert(10, nth_root(0), entry.clone(), false));
+        let before = held(&cache);
+        let over = resized(&entry, MAX_CACHED_PAYLOAD_BYTES + 1 - envelope_size);
+        assert_eq!(over.size(), MAX_CACHED_PAYLOAD_BYTES + 1);
+        for slot in [10, 11] {
+            for verified in [true, false] {
+                let held_now = cache.insert(slot, honest_root(2), over.clone(), verified);
+                assert!(!held_now, "{slot} {verified}");
+                assert_eq!(held(&cache), before);
+            }
+        }
+        assert!(cache.get(10, honest_root(1)).is_some());
+        assert!(cache.get(10, nth_root(0)).is_some());
+
+        let exact = resized(&entry, MAX_CACHED_PAYLOAD_BYTES - envelope_size);
+        assert_eq!(exact.size(), MAX_CACHED_PAYLOAD_BYTES);
+        assert!(!cache.insert(10, nth_root(1), exact.clone(), false));
+        assert_eq!(held(&cache), before);
+        assert!(cache.insert(10, honest_root(3), exact.clone(), true));
+        assert_eq!(held(&cache), (1, MAX_CACHED_PAYLOAD_BYTES));
+
+        let unverified = PayloadCache::default();
+        assert!(unverified.insert(10, nth_root(0), entry.clone(), false));
+        assert!(unverified.insert(10, nth_root(1), exact, false));
+        assert_eq!(held(&unverified), (1, MAX_CACHED_PAYLOAD_BYTES));
+    }
+
+    /// Any sequence of productions, verified or not, of any size, for live
+    /// and stale slots as the slot advances, keeps the cache within both
+    /// bounds with an exact byte count and only live slots held. A verified
+    /// production for a live slot that is not larger than the cache is always
+    /// held, and an unverified one never evicts or downgrades a verified one.
+    #[test]
+    fn the_cache_stays_within_its_bounds_whatever_arrives() {
+        let entry = cached_payload(0);
+        let envelope_size = entry.size();
+        let payloads: Vec<Arc<CachedPayload>> = [
+            0,
+            MAX_CACHED_PAYLOAD_BYTES / 7,
+            MAX_CACHED_PAYLOAD_BYTES / 3,
+            MAX_CACHED_PAYLOAD_BYTES / 2 - envelope_size,
+            MAX_CACHED_PAYLOAD_BYTES - envelope_size,
+            MAX_CACHED_PAYLOAD_BYTES,
+        ]
+        .into_iter()
+        .map(|blob_bytes| resized(&entry, blob_bytes))
+        .collect();
+        let cache = PayloadCache::default();
+        // xorshift64: a fixed, reproducible sequence.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut slot: Slot = 10;
+        for step in 0..3000 {
+            let draw = next();
+            if draw % 16 == 0 {
+                slot += 1;
+            }
+            let target = slot - (draw >> 8) % 3;
+            let verified = (draw >> 16) % 2 == 0;
+            let payload = payloads[((draw >> 24) % payloads.len() as u64) as usize].clone();
+            let root = H256::repeat_byte(((draw >> 32) % 24) as u8);
+
+            let (highest_before, verified_before) = {
+                let entries = cache.0.lock().unwrap();
+                let verified: Vec<(Slot, H256)> = entries
+                    .by_key
+                    .iter()
+                    .filter(|(_, entry)| entry.verified)
+                    .map(|(key, _)| *key)
+                    .collect();
+                (entries.highest_slot, verified)
+            };
+            let held_now = cache.insert(target, root, payload.clone(), verified);
+
+            let highest = highest_before.max(target);
+            let live = target + 1 >= highest;
+            let (entries, bytes) = held(&cache);
+            assert!(entries <= MAX_CACHED_PAYLOADS, "{step}");
+            assert!(bytes <= MAX_CACHED_PAYLOAD_BYTES, "{step}");
+            for held_slot in held_slots(&cache) {
+                assert!(held_slot + 1 >= highest, "{step}: {held_slot} is stale");
+            }
+            if verified && live && payload.size() <= MAX_CACHED_PAYLOAD_BYTES {
+                assert!(held_now, "{step}: a verified production is held");
+            }
+            if !live || payload.size() > MAX_CACHED_PAYLOAD_BYTES {
+                assert!(!held_now, "{step}");
+            }
+            if held_now {
+                let read = cache.get(target, root).expect("held");
+                assert!(Arc::ptr_eq(&read, &payload), "{step}");
+            }
+            if !verified {
+                for (held_slot, held_root) in verified_before {
+                    if held_slot + 1 >= highest {
+                        let kept = held_verified(&cache, held_slot, held_root);
+                        assert_eq!(kept, Some(true), "{step}");
+                    }
+                }
+            }
+        }
     }
 
     /// A node with a gloas head at slot 32 and an execution client, its clock
@@ -2508,14 +2528,16 @@ mod tests {
         }
 
         /// `produceBlockV4` for `slot` with `reveal`, or with the point at
-        /// infinity and `skip_randao_verification` for `None`, and `graffiti`,
-        /// which gives each production a block root of its own. The served
-        /// block's root on a `200`, the status and body otherwise.
+        /// infinity and `skip_randao_verification` for `None`, `graffiti`,
+        /// which gives each production a block root of its own, and
+        /// `include_payload`. The served block's root on a `200`, the status
+        /// and body otherwise.
         async fn produce(
             &self,
             slot: Slot,
             reveal: Option<BlsSignature>,
             graffiti: usize,
+            include_payload: bool,
         ) -> Result<H256, (StatusCode, serde_json::Value)> {
             let (reveal, flag) = match reveal {
                 Some(reveal) => (hex::encode(reveal.0), ""),
@@ -2525,7 +2547,7 @@ mod tests {
                 ),
             };
             let request = Request::post(format!(
-                "/eth/v4/validator/blocks/{slot}?randao_reveal=0x{reveal}&include_payload=true&graffiti=0x{graffiti:064x}{flag}"
+                "/eth/v4/validator/blocks/{slot}?randao_reveal=0x{reveal}&include_payload={include_payload}&graffiti=0x{graffiti:064x}{flag}"
             ))
             .header("eth-consensus-version", "gloas")
             .header(header::CONTENT_TYPE, "application/json")
@@ -2535,16 +2557,22 @@ mod tests {
             if status != StatusCode::OK {
                 return Err((status, json));
             }
-            let contents: GloasBlockContents =
-                serde_json::from_value(json["data"].clone()).expect("the block contents");
-            Ok(contents.block.hash_tree_root())
+            assert_eq!(json["execution_payload_included"], include_payload);
+            let block: BeaconBlock = if include_payload {
+                let contents: GloasBlockContents =
+                    serde_json::from_value(json["data"].clone()).expect("the block contents");
+                contents.block
+            } else {
+                serde_json::from_value(json["data"].clone()).expect("the block")
+            };
+            Ok(block.hash_tree_root())
         }
 
         /// [`MAX_CACHED_PAYLOADS`] `skip_randao_verification` productions
         /// for `slot`, with graffiti from `graffiti` on, each answered `200`.
         async fn flood(&self, slot: Slot, graffiti: usize) {
             for graffiti in graffiti..graffiti + MAX_CACHED_PAYLOADS {
-                let produced = self.produce(slot, None, graffiti).await;
+                let produced = self.produce(slot, None, graffiti, true).await;
                 produced.expect("unverified productions rotate");
                 assert!(held(&self.cache).0 <= MAX_CACHED_PAYLOADS);
             }
@@ -2561,77 +2589,86 @@ mod tests {
         }
     }
 
-    const CACHE_FULL_MESSAGE: &str =
-        "the payload cache is full for the current slot; retry shortly";
-
-    /// Over HTTP: a verified reveal replayed past its slot's budget (anyone
-    /// can, once the proposal's block is gossiped) is refused with `503`, the
-    /// first production is still served, and the next slot's proposer still
-    /// gets its own budget.
+    /// Over HTTP: [`MAX_CACHED_PAYLOADS`] productions made with a slot's
+    /// verified reveal before its proposer asks (anyone can replay it once
+    /// the proposer's first block of the epoch is gossiped) keep the proposer
+    /// out neither with `include_payload=true` nor with `false`: each of its
+    /// productions is a `200` and is cached, evicting the oldest replay, and
+    /// the cache stays within its bounds. In the next slot too, whose replays
+    /// evict the earlier slot's productions first. A `skip_randao_verification`
+    /// production finds no room among the replays and is still a `200`, only
+    /// not cached.
     #[tokio::test]
-    async fn a_replayed_reveal_cannot_evict_a_proposal_or_starve_the_next_slot() {
+    async fn replayed_reveals_filling_the_cache_cannot_keep_a_proposer_out() {
         let node = producing_node().await;
-        let slot = node.head.slot() + 1;
-        let reveal = node.reveal(slot);
-        let mut roots = Vec::new();
-        for graffiti in 0..MAX_VERIFIED_PAYLOADS_PER_SLOT {
-            let root = node.produce(slot, Some(reveal), graffiti).await;
-            roots.push(root.expect("within the slot's budget"));
-            assert_eq!(held(&node.cache).0, roots.len(), "a block of its own");
-        }
-        let past_budget = MAX_VERIFIED_PAYLOADS_PER_SLOT;
-        let (status, json) = node
-            .produce(slot, Some(reveal), past_budget)
-            .await
-            .expect_err("past the slot's budget");
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(json["message"], CACHE_FULL_MESSAGE);
-        assert!(
-            node.serves_envelope(slot, roots[0]).await,
-            "the first is kept"
-        );
-        // Asking for a held production again replaces it, at the budget too.
-        let again = node.produce(slot, Some(reveal), 0).await;
-        assert_eq!(again.expect("a replacement"), roots[0]);
-        assert_eq!(held(&node.cache).0, MAX_VERIFIED_PAYLOADS_PER_SLOT);
-
-        let next = slot + 1;
-        let next_reveal = node.reveal(next);
-        let mut next_roots = Vec::new();
-        for graffiti in 0..MAX_VERIFIED_PAYLOADS_PER_SLOT {
-            let root = node.produce(next, Some(next_reveal), graffiti).await;
-            next_roots.push(root.expect("the next slot's own budget"));
-        }
-        assert_eq!(held(&node.cache).0, MAX_CACHED_PAYLOADS);
-        for root in &roots {
-            assert!(node.serves_envelope(slot, *root).await);
-        }
-        for root in &next_roots {
-            assert!(node.serves_envelope(next, *root).await);
+        for slot in [node.head.slot() + 1, node.head.slot() + 2] {
+            let reveal = node.reveal(slot);
+            let mut replays = Vec::new();
+            for graffiti in 0..MAX_CACHED_PAYLOADS {
+                let root = node.produce(slot, Some(reveal), graffiti, true).await;
+                replays.push(root.expect("a replay is served too"));
+                assert!(held(&node.cache).0 <= MAX_CACHED_PAYLOADS);
+            }
+            assert_eq!(held_slots(&node.cache), vec![slot]);
+            // An unverified production finds no room among them: still a
+            // `200`, with its payload or without, only not cached, and it
+            // evicts nothing.
+            let before = held(&node.cache);
+            for (i, include_payload) in [true, false].into_iter().enumerate() {
+                let skipped = node.produce(slot, None, 500 + i, include_payload).await;
+                let skipped = skipped.expect("served though not cached");
+                assert!(!node.serves_envelope(slot, skipped).await, "not cached");
+                assert_eq!(held(&node.cache), before);
+            }
+            for replay in &replays {
+                assert!(node.serves_envelope(slot, *replay).await);
+            }
+            for (oldest, include_payload) in [true, false].into_iter().enumerate() {
+                let graffiti = 1000 + oldest;
+                let proposal = node
+                    .produce(slot, Some(reveal), graffiti, include_payload)
+                    .await
+                    .expect("the proposer is served");
+                assert!(
+                    node.serves_envelope(slot, proposal).await,
+                    "its payload is cached, include_payload={include_payload}"
+                );
+                assert_eq!(held_verified(&node.cache, slot, proposal), Some(true));
+                assert!(
+                    !node.serves_envelope(slot, replays[oldest]).await,
+                    "the oldest replay made room"
+                );
+                assert!(node.serves_envelope(slot, replays[oldest + 1]).await);
+                let (entries, bytes) = held(&node.cache);
+                assert_eq!(entries, MAX_CACHED_PAYLOADS);
+                assert!(bytes <= MAX_CACHED_PAYLOAD_BYTES);
+            }
         }
     }
 
     /// Over HTTP: [`MAX_CACHED_PAYLOADS`] `skip_randao_verification`
     /// productions, which anyone can ask for, keep a verified proposal out
-    /// neither in their slot nor in the next, and evict neither, whether they
-    /// come before or after it.
+    /// neither in their slot nor in the next, and evict or downgrade neither,
+    /// whether they come before or after it.
     #[tokio::test]
-    async fn skipped_reveals_cannot_block_or_evict_a_verified_proposal() {
+    async fn skipped_reveals_cannot_block_evict_or_downgrade_a_verified_proposal() {
         let node = producing_node().await;
         let slot = node.head.slot() + 1;
         let next = slot + 1;
         node.flood(slot, 0).await;
-        let proposal = node.produce(slot, Some(node.reveal(slot)), 0).await;
+        let proposal = node.produce(slot, Some(node.reveal(slot)), 0, true).await;
         let proposal = proposal.expect("room is made for a verified proposal");
         node.flood(slot, MAX_CACHED_PAYLOADS).await;
         assert!(node.serves_envelope(slot, proposal).await);
 
         node.flood(next, 2 * MAX_CACHED_PAYLOADS).await;
-        let next_proposal = node.produce(next, Some(node.reveal(next)), 0).await;
+        let next_proposal = node.produce(next, Some(node.reveal(next)), 0, false).await;
         let next_proposal = next_proposal.expect("room is made in the next slot too");
         node.flood(next, 3 * MAX_CACHED_PAYLOADS).await;
         assert!(node.serves_envelope(slot, proposal).await);
         assert!(node.serves_envelope(next, next_proposal).await);
+        assert_eq!(held_verified(&node.cache, slot, proposal), Some(true));
+        assert_eq!(held_verified(&node.cache, next, next_proposal), Some(true));
         assert_eq!(held(&node.cache).0, MAX_CACHED_PAYLOADS);
     }
 
@@ -3304,8 +3341,8 @@ mod tests {
         // The route layer's own cache cannot be reached from here, so the
         // handler is exercised directly through a router with a seeded one.
         let cache = PayloadCache::default();
-        cache
-            .insert(
+        assert!(
+            cache.insert(
                 slot,
                 root,
                 Arc::new(CachedPayload {
@@ -3314,8 +3351,9 @@ mod tests {
                     cell_proofs: Vec::new(),
                 }),
                 true,
-            )
-            .expect("room in the cache");
+            ),
+            "room in the cache"
+        );
         let seeded = Router::new()
             .route(
                 "/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}",
@@ -3568,8 +3606,8 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let cache = PayloadCache::default();
-        cache
-            .insert(
+        assert!(
+            cache.insert(
                 produced.block.slot,
                 root,
                 Arc::new(CachedPayload {
@@ -3578,8 +3616,9 @@ mod tests {
                     cell_proofs: proofs.clone(),
                 }),
                 true,
-            )
-            .expect("room in the cache");
+            ),
+            "room in the cache"
+        );
         let response = post_envelope_waiting(&store, &p2p, &cache, &headers, &body, wait).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(rejected.envelopes.lock().unwrap().len(), 1);
@@ -3589,8 +3628,8 @@ mod tests {
         let trusted = Arc::new(RecordingNetwork::default());
         let p2p: RpcToP2PRef = trusted.clone();
         let cache = PayloadCache::default();
-        cache
-            .insert(
+        assert!(
+            cache.insert(
                 produced.block.slot,
                 root,
                 Arc::new(CachedPayload {
@@ -3599,8 +3638,9 @@ mod tests {
                     cell_proofs: proofs,
                 }),
                 true,
-            )
-            .expect("room in the cache");
+            ),
+            "room in the cache"
+        );
         let response = post_envelope_waiting(&store, &p2p, &cache, &headers, &body, wait).await;
         assert_eq!(response.status(), StatusCode::OK);
         let published = trusted.envelopes.lock().unwrap();
