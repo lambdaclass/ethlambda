@@ -331,10 +331,69 @@ The block, aggregate and attestation parameters depend on the active
 validator count, so the p2p actor rebuilds them every slot from the head's
 pinned current-epoch shuffling (`CommitteeCache::head_current_committees`)
 and hands them to the swarm. The swarm starts on lighthouse's placeholder (32
-validators, P3 off) until the first refresh, which runs at startup. Every 10
-s the swarm task disconnects peers below the graylist. There is no ban list:
-a peer's negative score is kept for `retain_score` (100 epochs) after it
+validators, P3 off) until the first refresh, which runs at startup. The
+swarm task disconnects a peer below the graylist as the Reject that took it
+there is reported, and every 10 s any peer whose score fell there without one.
+A peer's negative score is kept for `retain_score` (100 epochs) after it
 leaves, so a peer that reconnects comes back graylisted and is dropped again.
+
+A score is kept by peer id, and a new id starts from zero, so each of those
+evictions is also counted against the IP the peer connected from (`IpBans` in
+`swarm_adapter.rs`). Three different peer ids evicted from one IP within ten
+minutes ban it for ten: every connection open from it is closed, and a
+connection from it is closed as it opens. One peer id never bans its IP,
+however often it is evicted, so a node this one scored badly by mistake costs
+its address nothing; three such nodes behind one address do, for the length
+of the ban. The ban is by address, not by prefix, so it does not hold back an
+IPv6 host with a routed prefix. What it bounds on the PQ fork: each invalid
+`attester_slashing` a peer sends makes this node verify a leanVM proof before
+the Reject counts, and it takes thirteen to graylist a peer id.
+
+Addresses are kept per connection, since a peer may hold two from different
+addresses: an eviction counts against every IP the peer has a connection
+from, and a ban closes the connections from the banned IP and leaves a peer's
+connection from another address alone. A closed connection's IP stays tied to
+its peer for two minutes, for the peer that leaves before its verdicts. Such a
+peer cannot be disconnected, but it is held to the budget of one that stays:
+its eviction is counted against its IP once its score is below the graylist,
+or once the Rejects reported since it left would have taken a score of zero
+there. The second count is the swarm task's own, because gossipsub drops a
+departing peer's counters unless its score is zero or less, and reports a
+score of zero for it from then on. Without it,
+sending invalid messages and disconnecting ahead of the verdicts would have
+any number of them checked and never reach the address. It is kept the way
+gossipsub keeps its own (`scoring::invalid_messages_penalty`): by topic, each
+topic's Rejects squared and weighed by the parameters the topic has now, and
+decayed at every score decay tick as gossipsub decays its count
+(`scoring::decayed_invalid_messages`). Gossipsub's ticks fall somewhere else
+in the interval, so the count is decayed once more than the ticks that
+passed since the peer left: never above what gossipsub would hold, and below
+it by one tick's decay at most (0.3% on mainnet's timing). So
+thirteen Rejects on one scored topic count the eviction, seven on one and six
+on another do not, and a Reject on a topic that is not scored (a data
+column's, a previous digest's) counts nothing, though it still finds a
+departed peer whose score was below the graylist already. Fewer Rejects cost a departed
+peer nothing, as they cost a connected one nothing: an honest peer can earn
+one. At most 4,096 peers' addresses are kept, the peer that left longest ago
+forgotten first.
+
+A peer id evicted that way is also refused for ten minutes: its connections
+are closed as they open, from any address. Gossipsub does this for a peer it
+graylisted while connected, whose score it keeps and whose messages it then
+ignores, but it holds nothing against one that left first. Since one id counts
+once against an IP, that id could otherwise return, send as much again and
+leave ahead of the verdicts, without end. At most 4,096 refused ids are kept.
+A peer id that stays under the budget is not held back by any of this, on one
+connection or over several: that is the same budget a fresh id gets.
+
+A connection closed as it opens, for its IP or for its peer id, is not a
+connection the peer had: nothing is recorded for it. What was counted against
+the peer stays counted, the Rejects reported since it left keep adding up, and
+the address it tried from is not tied to it. And nothing is counted against
+an IP while its ban runs. Nothing connects from it then, so an eviction that
+reaches it is of a connection from before the ban, which the ban already
+answers for: after the ban it takes three peer ids again to ban the address,
+not fewer.
 
 The same check also disconnects a peer gossipsub reported as slow (`SlowPeer`:
 its send queue refused a message, or a message expired in it) in each of the
@@ -998,6 +1057,10 @@ as a query filter, so a `quic`-only record is invisible to it.
 | `lean_beacon_aggregates_deferred` | Aggregates held until their own slot has passed |
 | `lean_gossipsub_peers_by_score{band}` | Gossipsub peers by score band; see [Peer scoring](#peer-scoring) |
 | `lean_gossipsub_score_disconnects_total` | Peers disconnected for a score below the graylist |
+| `lean_gossipsub_ip_bans_total` | IPs banned after three peer ids were evicted from them for their scores; see [Peer scoring](#peer-scoring) |
+| `lean_gossipsub_banned_ip_disconnects_total` | Connections closed for being opened from a banned IP |
+| `lean_gossipsub_departed_peer_evictions_total` | Peers whose eviction was counted against their IP after they left, for Rejects reported once they had gone; see [Peer scoring](#peer-scoring) |
+| `lean_gossipsub_refused_peer_disconnects_total` | Connections closed for being opened by a peer id evicted after it left |
 | `lean_gossipsub_slow_peer_disconnects_total` | Peers disconnected for persistently failing to take gossipsub messages; see [Peer scoring](#peer-scoring) |
 | `lean_gossipsub_mesh_delivery_scoring` | 1 while P3 is scored, 0 while the head lags or is warming up |
 | `lean_beacon_publish_data_columns_seconds` | Time to compute and verify a published block's cells and build its sidecars; see [metrics.md](./metrics.md) |

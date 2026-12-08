@@ -54,6 +54,10 @@ use crate::{P2PServer, metrics, p2p_protocol};
 pub(crate) struct GossipId {
     pub(crate) message_id: MessageId,
     pub(crate) propagation_source: PeerId,
+    /// The topic the message came on, which is what gossipsub scores a
+    /// Reject by. Reported with the verdict, since gossipsub drops a
+    /// rejected message and with it the only other record of its topic.
+    pub(crate) topic: libp2p::gossipsub::TopicHash,
     /// The payload came off the wire, before decompression.
     pub(crate) received_at: Instant,
     /// The topic kind, as a metric label. See [`crate::beacon::topics::metric_kind`].
@@ -966,6 +970,7 @@ pub(crate) fn report_cl(
         id.message_id,
         id.propagation_source,
         acceptance,
+        id.topic,
         id.kind,
     );
     (forward, cl)
@@ -2163,6 +2168,7 @@ mod tests {
         GossipId {
             message_id: MessageId::new(&[byte]),
             propagation_source: PeerId::random(),
+            topic: libp2p::gossipsub::TopicHash::from_raw(kind),
             received_at,
             kind,
             cl_tracked: false,
