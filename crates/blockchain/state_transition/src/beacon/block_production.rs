@@ -30,6 +30,7 @@ use ethlambda_types::beacon::{
     preset,
     primitives::{
         BlsSignature, Bytes32, ExecutionBlockHash, HashTreeRoot as _, KzgCommitment, Root, Slot,
+        ValidatorIndex,
     },
     signing::compute_epoch_at_slot,
 };
@@ -395,9 +396,23 @@ pub fn pack_operations(state: &BeaconState, candidates: Operations, config: &Con
     // starts an exit too): the scratch state is at the block's own slot, so
     // its total active balance cannot change between candidates.
     let active_balances = ActiveBalanceCache::default();
+    // The pool holds an operation until its inclusion is final, so what it
+    // offers starts with the ones the chain already carries. Those are left
+    // out here, on the registry alone, before `pack_each` counts what it
+    // tries: counted, a few dozen spent operations would use up its tries
+    // and hide every valid one behind them.
+    let epoch = get_current_epoch(&scratch);
+    let slashable_proposers: Vec<_> = candidates
+        .proposer_slashings
+        .into_iter()
+        .filter(|slashing| {
+            let proposer = slashing.signed_header_1.message.proposer_index;
+            is_slashable_on(&scratch, proposer, epoch)
+        })
+        .collect();
     let proposer_slashings = pack_each(
         &mut scratch,
-        candidates.proposer_slashings,
+        slashable_proposers,
         preset::MAX_PROPOSER_SLASHINGS,
         config,
         |state, slashing, config, signatures| {
@@ -411,11 +426,18 @@ pub fn pack_operations(state: &BeaconState, candidates: Operations, config: &Con
         },
     );
 
-    let epoch = get_current_epoch(&scratch);
     let mut ranked: Vec<(usize, electra::AttesterSlashing)> = candidates
         .attester_slashings
         .into_iter()
-        .map(|slashing| (would_slash(&scratch, &slashing, epoch), slashing))
+        .map(|slashing| {
+            let count = would_slash(
+                &scratch,
+                &slashing.attestation_1.attesting_indices,
+                &slashing.attestation_2.attesting_indices,
+                epoch,
+            );
+            (count, slashing)
+        })
         .filter(|(count, _)| *count > 0)
         .collect();
     // Stable, so equally damaging slashings keep the order the pool offered.
@@ -436,18 +458,38 @@ pub fn pack_operations(state: &BeaconState, candidates: Operations, config: &Con
         },
     );
 
+    // After the slashings, which start an exit too.
+    let not_exiting: Vec<_> = candidates
+        .voluntary_exits
+        .into_iter()
+        .filter(|exit| {
+            scratch
+                .validator(exit.message.validator_index)
+                .is_ok_and(|validator| validator.exit_epoch == constants::FAR_FUTURE_EPOCH)
+        })
+        .collect();
     let voluntary_exits = pack_each(
         &mut scratch,
-        candidates.voluntary_exits,
+        not_exiting,
         preset::MAX_VOLUNTARY_EXITS,
         config,
         |state, exit, config, signatures| {
             stf::electra::process_voluntary_exit(state, exit, config, &active_balances, signatures)
         },
     );
+    let unchanged = candidates.bls_to_execution_changes.into_iter();
+    let unchanged: Vec<_> = unchanged
+        .filter(|change| {
+            scratch
+                .validator(change.message.validator_index)
+                .is_ok_and(|validator| {
+                    validator.withdrawal_credentials.0[0] == constants::BLS_WITHDRAWAL_PREFIX
+                })
+        })
+        .collect();
     let bls_to_execution_changes = pack_each(
         &mut scratch,
-        candidates.bls_to_execution_changes,
+        unchanged,
         preset::MAX_BLS_TO_EXECUTION_CHANGES,
         config,
         stf::electra::process_bls_to_execution_change,
@@ -470,10 +512,11 @@ pub fn pack_operations(state: &BeaconState, candidates: Operations, config: &Con
 /// loop, and its final `slashed_any` check fails only if nothing was written;
 /// electra's `process_voluntary_exit` checks before `initiate_validator_exit`;
 /// `process_bls_to_execution_change` writes last. A rejected candidate
-/// therefore leaves the state untouched. Even a half-applied one could only
-/// cost the caller's fallback, since `assemble_block` re-runs `process_block`
-/// on a fresh copy of the state and never emits an invalid block.
-fn pack_each<T>(
+/// therefore leaves the state untouched. PQ's two slashings check before
+/// they write the same way. Even a half-applied one could only cost the
+/// caller's fallback, since `assemble_block` re-runs `process_block` on a
+/// fresh copy of the state and never emits an invalid block.
+pub(crate) fn pack_each<T>(
     scratch: &mut BeaconState,
     candidates: Vec<T>,
     max: usize,
@@ -481,7 +524,10 @@ fn pack_each<T>(
     apply: impl Fn(&mut BeaconState, &T, &Config, &mut SignatureBatch) -> Result<()>,
 ) -> Vec<T> {
     let mut packed = Vec::new();
-    // Bounds the work if the pool is full of stale entries.
+    // Bounds the work when candidates keep failing. The caller leaves out
+    // the ones the registry shows are spent, so what fails here fails on
+    // something else (a signature, an exit too young), and is not what the
+    // pool is expected to hold many of.
     for candidate in candidates.into_iter().take(4 * max) {
         if packed.len() == max {
             break;
@@ -497,25 +543,29 @@ fn pack_each<T>(
     packed
 }
 
-/// How many validators `slashing` would slash on `state` at `epoch`: those
-/// attesting in both of its attestations that are still slashable.
-fn would_slash(state: &BeaconState, slashing: &electra::AttesterSlashing, epoch: u64) -> usize {
-    let second: std::collections::HashSet<_> = slashing
-        .attestation_2
-        .attesting_indices
-        .iter()
-        .copied()
-        .collect();
-    slashing
-        .attestation_1
-        .attesting_indices
-        .iter()
+/// Whether `index` is a validator `state` could slash at `epoch`: the cheap
+/// part of every slashing's validity, and what an operation already on chain
+/// has lost.
+pub(crate) fn is_slashable_on(state: &BeaconState, index: ValidatorIndex, epoch: u64) -> bool {
+    state
+        .validator(index)
+        .is_ok_and(|validator| is_slashable_validator(validator, epoch))
+}
+
+/// How many validators an attester slashing would slash on `state` at
+/// `epoch`: those in both of its attestations' `first` and `second` attesting
+/// indices that are still slashable.
+pub(crate) fn would_slash<'a>(
+    state: &BeaconState,
+    first: impl IntoIterator<Item = &'a ValidatorIndex>,
+    second: impl IntoIterator<Item = &'a ValidatorIndex>,
+    epoch: u64,
+) -> usize {
+    let second: std::collections::HashSet<_> = second.into_iter().copied().collect();
+    first
+        .into_iter()
         .filter(|index| second.contains(*index))
-        .filter(|&&index| {
-            state
-                .validator(index)
-                .is_ok_and(|validator| is_slashable_validator(validator, epoch))
-        })
+        .filter(|&&index| is_slashable_on(state, index, epoch))
         .count()
 }
 
@@ -1314,6 +1364,46 @@ mod tests {
         };
         let packed = pack_operations(&state, candidates, &config_allowing_young_exits());
         assert_eq!(packed.voluntary_exits.len(), preset::MAX_VOLUNTARY_EXITS);
+    }
+
+    /// The pool keeps an operation until its inclusion is final, so it can
+    /// offer more spent ones than a list's scan tries. They are passed over
+    /// on the registry, and do not hide the valid ones behind them.
+    #[test]
+    fn spent_operations_do_not_hide_the_ones_behind_them() {
+        let mut state = state_to_build_on_with(80);
+        let spent = 4 * preset::MAX_VOLUNTARY_EXITS as u64;
+        assert_eq!(spent, 4 * preset::MAX_PROPOSER_SLASHINGS as u64);
+        for index in 0..spent {
+            let validator = state.validator_mut(index).unwrap();
+            validator.slashed = true;
+            validator.exit_epoch = 5;
+        }
+        state.apply_pending_mutations();
+        let (slashed_now, exiting_now) = (spent, spent + 1);
+        let candidates = Operations {
+            proposer_slashings: (0..=slashed_now)
+                .map(|index| proposer_slashing(&state, index))
+                .collect(),
+            voluntary_exits: (0..spent)
+                .chain([exiting_now])
+                .map(|index| signed_exit(&state, index, true))
+                .collect(),
+            ..Default::default()
+        };
+        let packed = pack_operations(&state, candidates, &config_allowing_young_exits());
+        let proposers: Vec<u64> = packed
+            .proposer_slashings
+            .iter()
+            .map(|slashing| slashing.signed_header_1.message.proposer_index)
+            .collect();
+        assert_eq!(proposers, vec![slashed_now]);
+        let exiting: Vec<u64> = packed
+            .voluntary_exits
+            .iter()
+            .map(|exit| exit.message.validator_index)
+            .collect();
+        assert_eq!(exiting, vec![exiting_now]);
     }
 
     #[test]

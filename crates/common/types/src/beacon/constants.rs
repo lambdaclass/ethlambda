@@ -350,12 +350,6 @@ pub const SAMPLES_PER_SLOT: u64 = 8;
 /// Peers may reject a peer advertising less.
 pub const CUSTODY_REQUIREMENT: u64 = 4;
 
-/// The epoch depth beyond which a node MAY refuse to serve data column
-/// sidecars, on the grounds that it may have pruned anything older. This node
-/// has no pruner, so the refusal never applies: it serves everything it has
-/// ever custodied, regardless of age.
-pub const MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: u64 = 4096;
-
 // ---------------------------------------------------------------------------
 // Gossip validation (phase0, p2p-interface)
 // ---------------------------------------------------------------------------
@@ -571,7 +565,6 @@ mod tests {
         assert_eq!(DATA_COLUMN_SIDECAR_SUBNET_COUNT, 128);
         assert_eq!(SAMPLES_PER_SLOT, 8);
         assert_eq!(CUSTODY_REQUIREMENT, 4);
-        assert_eq!(MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS, 4096);
     }
 
     #[test]

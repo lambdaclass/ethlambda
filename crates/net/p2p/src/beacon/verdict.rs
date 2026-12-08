@@ -3,10 +3,11 @@
 //! The rules live in `ethlambda_state_transition::beacon::gossip`; this module
 //! decides where each half runs and what happens to the result. Cheap checks
 //! run inline in the p2p actor. Stateful checks run on a `spawn_blocking`
-//! thread, bounded by one of three pools depending on the kind: a block or a
+//! thread, bounded by one of several pools depending on the kind: a block or a
 //! column draws from [`P2PServer::gossip_validation_permits`], an aggregate or
 //! a subnet attestation from [`P2PServer::attestation_validation_permits`] (see
-//! that field's own documentation for why they must not share one), a sync
+//! that field's own documentation for why they must not share one), an
+//! operation from [`P2PServer::operation_validation_permits`], a sync
 //! committee message or contribution from
 //! [`P2PServer::sync_validation_permits`]. Either way
 //! the blocking task sends a [`GossipVerdict`] back to the actor. Every beacon
@@ -53,6 +54,10 @@ use crate::{P2PServer, metrics, p2p_protocol};
 pub(crate) struct GossipId {
     pub(crate) message_id: MessageId,
     pub(crate) propagation_source: PeerId,
+    /// The topic the message came on, which is what gossipsub scores a
+    /// Reject by. Reported with the verdict, since gossipsub drops a
+    /// rejected message and with it the only other record of its topic.
+    pub(crate) topic: libp2p::gossipsub::TopicHash,
     /// The payload came off the wire, before decompression.
     pub(crate) received_at: Instant,
     /// The topic kind, as a metric label. See [`crate::beacon::topics::metric_kind`].
@@ -965,16 +970,17 @@ pub(crate) fn report_cl(
         id.message_id,
         id.propagation_source,
         acceptance,
+        id.topic,
         id.kind,
     );
     (forward, cl)
 }
 
 /// The permit pool `object`'s stateful checks draw from: blocks, columns and
-/// envelopes from the gossip pool, everything the attesters send (and the
-/// operation topics) from the attestation pool, and the sync committee's
-/// messages and contributions from a pool of their own, so no burst starves
-/// another.
+/// envelopes from the gossip pool, everything the attesters send from the
+/// attestation pool, and the operation topics, the builder's messages and the
+/// sync committee's messages and contributions each from a pool of their own,
+/// so no burst starves another.
 fn permits_for<'a>(
     server: &'a P2PServer,
     object: &Validated,
@@ -982,6 +988,7 @@ fn permits_for<'a>(
     match pool_of(object) {
         "gossip" => &server.gossip_validation_permits,
         "attestation" => &server.attestation_validation_permits,
+        "operation" => &server.operation_validation_permits,
         "builder" => &server.builder_validation_permits,
         _ => &server.sync_validation_permits,
     }
@@ -995,8 +1002,8 @@ fn pool_of(object: &Validated) -> &'static str {
         Validated::Block { .. } | Validated::Column(_) | Validated::Envelope(_) => "gossip",
         Validated::Aggregate { .. }
         | Validated::Attestation { .. }
-        | Validated::PayloadAttestation(_)
-        | Validated::Operation(_) => "attestation",
+        | Validated::PayloadAttestation(_) => "attestation",
+        Validated::Operation(_) => "operation",
         Validated::ExecutionPayloadBid { .. } | Validated::ProposerPreferences(_) => "builder",
         Validated::SyncCommitteeMessage { .. } | Validated::SyncContribution(_) => "sync",
         Validated::Pq(object) => object.pool(),
@@ -1006,11 +1013,8 @@ fn pool_of(object: &Validated) -> &'static str {
 /// Run `object`'s stateful checks on a blocking thread. The verdict comes back
 /// to the actor as a [`GossipVerdict`].
 ///
-/// A block or a column draws its permit from
-/// [`P2PServer::gossip_validation_permits`]; an aggregate or a subnet
-/// attestation from [`P2PServer::attestation_validation_permits`], a pool of
-/// its own so neither topic's per-slot burst can starve the other (see that
-/// field's documentation).
+/// Each kind draws its permit from the pool [`permits_for`] names, so no
+/// family's burst can starve another (see each pool's documentation).
 ///
 /// With every permit taken, the object is reported `Ignore(Overloaded)`
 /// instead of queued: queueing it would only make its verdict later than
@@ -1116,11 +1120,12 @@ mod tests {
     use ethlambda_types::attestation::{SignedAggregatedAttestation, SignedAttestation};
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::containers::{
-        AttestationData, Checkpoint, electra, gloas, phase0,
+        AttestationData, Checkpoint, electra, gloas, phase0, pq,
     };
     use spawned_concurrency::error::ActorError;
 
     use super::*;
+    use crate::OPERATION_VALIDATION_PERMITS;
     use crate::test_support::{
         RecordingChain, envelope, unconnected_beacon_server, valid_shaped_sidecar,
     };
@@ -1598,6 +1603,7 @@ mod tests {
         Envelope,
         PayloadAttestation,
         ProposerPreferences(u64),
+        AttesterSlashing(Vec<u64>),
     }
 
     /// A chain actor stand-in that reports only the gloas deliveries.
@@ -1656,6 +1662,13 @@ mod tests {
             _attesting_indices: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
             _arrival: AggregateArrival,
         ) -> Result<(), ActorError> {
+            Ok(())
+        }
+        fn new_attester_slashing(
+            &self,
+            slashed: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            let _ = self.0.send(Sent::AttesterSlashing(slashed));
             Ok(())
         }
         fn new_pq_payload_attestation_message(
@@ -2029,6 +2042,53 @@ mod tests {
         );
     }
 
+    /// Operations, PQ's slashings among them, draw from a small pool of their
+    /// own: a flood of slashings, each costing proof verifications, cannot
+    /// take the attestation pool's permits.
+    #[tokio::test]
+    async fn the_operation_permit_pool_is_independent_of_the_attestation_pool() {
+        let server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let indexed = || pq::IndexedAttestation {
+            attesting_indices: vec![1].into(),
+            data: Default::default(),
+            proof: Default::default(),
+        };
+        let operations = [
+            Validated::Operation(Box::new(BeaconOperation::ProposerSlashing(
+                Default::default(),
+            ))),
+            Validated::Pq(Box::new(PqValidated::ProposerSlashing(Box::default()))),
+            Validated::Pq(Box::new(PqValidated::AttesterSlashing {
+                slashing: Box::new(pq::AttesterSlashing {
+                    attestation_1: indexed(),
+                    attestation_2: indexed(),
+                }),
+                equivocators: Vec::new(),
+            })),
+        ];
+        for object in &operations {
+            assert!(Arc::ptr_eq(
+                permits_for(&server, object),
+                &server.operation_validation_permits
+            ));
+        }
+
+        let attestation_before = server.attestation_validation_permits.available_permits();
+        let mut held = Vec::new();
+        while let Ok(permit) = server
+            .operation_validation_permits
+            .clone()
+            .try_acquire_owned()
+        {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), OPERATION_VALIDATION_PERMITS);
+        assert_eq!(
+            server.attestation_validation_permits.available_permits(),
+            attestation_before
+        );
+    }
+
     /// An accepted envelope is a known payload for bid validation. Needs the
     /// real market (Agent A).
     #[tokio::test]
@@ -2108,6 +2168,7 @@ mod tests {
         GossipId {
             message_id: MessageId::new(&[byte]),
             propagation_source: PeerId::random(),
+            topic: libp2p::gossipsub::TopicHash::from_raw(kind),
             received_at,
             kind,
             cl_tracked: false,
@@ -2571,5 +2632,94 @@ mod tests {
             attestation_before
         );
         drop(held);
+    }
+
+    /// An accepted PQ slashing is held for block production, and the
+    /// validators its stateful checks found convicted on the justified state
+    /// reach the chain actor, whose fork choice stops counting their votes.
+    /// One that was not accepted does neither, and one accepted with nobody
+    /// convicted there is pooled without a word to fork choice.
+    #[tokio::test]
+    async fn an_accepted_pq_slashing_is_pooled_and_its_validators_reach_fork_choice() {
+        use ethlambda_types::beacon::containers::pq;
+
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(GloasRecorder(sender)));
+        let indexed = |indices: Vec<u64>| pq::IndexedAttestation {
+            attesting_indices: indices.into(),
+            data: Default::default(),
+            proof: Default::default(),
+        };
+        let slashing_of = |first: Vec<u64>, second: Vec<u64>, equivocators: Vec<u64>| {
+            Validated::Pq(Box::new(PqValidated::AttesterSlashing {
+                slashing: Box::new(pq::AttesterSlashing {
+                    attestation_1: indexed(first),
+                    attestation_2: indexed(second),
+                }),
+                equivocators,
+            }))
+        };
+        let attester = || slashing_of(vec![3, 5, 9], vec![5, 9, 12], vec![5, 9]);
+        let proposer = || Validated::Pq(Box::new(PqValidated::ProposerSlashing(Box::default())));
+
+        for outcome in [
+            Outcome::Ignore(IgnoreReason::Overloaded),
+            Outcome::Reject(RejectReason::InvalidOperation),
+        ] {
+            attester().forward(&server, Instant::now(), outcome, None);
+            proposer().forward(&server, Instant::now(), outcome, None);
+        }
+        assert!(received.try_recv().is_err());
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .pq_attester_slashings()
+                .is_empty()
+        );
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .pq_proposer_slashings()
+                .is_empty()
+        );
+
+        attester().forward(&server, Instant::now(), Outcome::Accept, None);
+        proposer().forward(&server, Instant::now(), Outcome::Accept, None);
+        assert_eq!(received.try_recv(), Ok(Sent::AttesterSlashing(vec![5, 9])));
+        assert!(
+            received.try_recv().is_err(),
+            "a proposer slashing has no fork-choice rule"
+        );
+        assert_eq!(
+            server.store.operation_pool().pq_attester_slashings().len(),
+            1
+        );
+        assert_eq!(
+            server.store.operation_pool().pq_proposer_slashings().len(),
+            1
+        );
+        // Accepted on the head state, and not valid on the justified one.
+        slashing_of(vec![20], vec![20], Vec::new()).forward(
+            &server,
+            Instant::now(),
+            Outcome::Accept,
+            None,
+        );
+        assert!(received.try_recv().is_err());
+        assert_eq!(
+            server.store.operation_pool().pq_attester_slashings().len(),
+            2
+        );
+        // The BLS forks' lists are another pool.
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .attester_slashings()
+                .is_empty()
+        );
     }
 }

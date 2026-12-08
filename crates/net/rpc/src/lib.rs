@@ -573,13 +573,15 @@ pub(crate) mod test_utils {
         >,
         pub(crate) operations:
             std::sync::Mutex<Vec<ethlambda_types::beacon::operation::BeaconOperation>>,
+        pub(crate) pq_gossip: std::sync::Mutex<Vec<ethlambda_network_api::PqGossipObject>>,
         pub(crate) subscriptions: std::sync::Mutex<Vec<(u64, u64)>>,
         pub(crate) pq_subscriptions: std::sync::Mutex<Vec<(u64, u64)>>,
         pub(crate) blocks:
             std::sync::Mutex<Vec<ethlambda_types::beacon::containers::SignedBeaconBlock>>,
         pub(crate) sidecars:
             std::sync::Mutex<Vec<ethlambda_types::beacon::containers::DataColumnSidecar>>,
-        /// When set, `publish_beacon_operation` fails as a stopped actor would.
+        /// When set, `publish_beacon_operation` and `publish_pq_gossip` fail as
+        /// a stopped actor would.
         pub(crate) fail_operations: std::sync::atomic::AtomicBool,
         pub(crate) envelopes: std::sync::Mutex<
             Vec<(
@@ -613,8 +615,15 @@ pub(crate) mod test_utils {
     impl ethlambda_network_api::RpcToP2P for RecordingNetwork {
         fn publish_pq_gossip(
             &self,
-            _object: ethlambda_network_api::PqGossipObject,
+            object: ethlambda_network_api::PqGossipObject,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            if self
+                .fail_operations
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(spawned_concurrency::error::ActorError::ActorStopped);
+            }
+            self.pq_gossip.lock().unwrap().push(object);
             Ok(())
         }
 

@@ -216,6 +216,7 @@ mod tests {
             id: GossipId {
                 message_id: MessageId::new(&attester.to_le_bytes()),
                 propagation_source: PeerId::random(),
+                topic: libp2p::gossipsub::TopicHash::from_raw("beacon_attestation"),
                 received_at,
                 kind: "beacon_attestation",
                 cl_tracked: false,
@@ -264,6 +265,7 @@ mod tests {
             id: GossipId {
                 message_id: MessageId::new(&aggregator.to_be_bytes()),
                 propagation_source: PeerId::random(),
+                topic: libp2p::gossipsub::TopicHash::from_raw("beacon_attestation"),
                 received_at,
                 kind: "beacon_aggregate_and_proof",
                 cl_tracked: false,

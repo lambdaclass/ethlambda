@@ -81,6 +81,7 @@ pub async fn handle_gossip_message(
     let mut beacon_id = beacon_topics::metric_kind(kind).map(|metric_kind| GossipId {
         message_id,
         propagation_source,
+        topic: message.topic.clone(),
         received_at: wire_at,
         kind: metric_kind,
         cl_tracked: false,
@@ -1442,17 +1443,17 @@ pub(crate) fn operation_kind(operation: &BeaconOperation) -> &'static str {
     }
 }
 
-/// Drop pooled operations the head state has already made pointless.
+/// Drop pooled operations the finalized state has made pointless for good
+/// (see [`ethlambda_storage::pools::OperationPool::prune`] for why not the
+/// head's, and for what it keeps).
 ///
-/// Beacon wire only. Returns silently while there is no head or no state for
-/// it, since the next sweep will find one.
+/// Beacon wire only. Returns silently while there is no state for the
+/// finalized block, since the next sweep will find one.
 pub fn prune_operation_pool(server: &P2PServer) {
     if server.wire.beacon().is_none() {
         return;
     }
-    let Some((_slot, root)) = server.store.beacon_head() else {
-        return;
-    };
+    let root = server.store.beacon_finalized_checkpoint().root;
     let Ok(Some(state)) = server.store.get_state(&root) else {
         return;
     };

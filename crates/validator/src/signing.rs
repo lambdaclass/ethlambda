@@ -90,7 +90,8 @@ pub struct SigningContext {
     /// One permit per remote signature being verified; see [`Self::verified`].
     verifications: Arc<Semaphore>,
     /// Which keys doppelganger protection lets sign an attestation, a block,
-    /// a RANDAO reveal or an aggregate, or `None` with the protection off.
+    /// a RANDAO reveal or an aggregate, and at PQ any leanXMSS signature
+    /// (see [`crate::pq`]), or `None` with the protection off.
     /// See [`Self::doppelganger_allows`].
     doppelganger: Option<Arc<Doppelganger>>,
 }
@@ -183,7 +184,8 @@ impl SigningContext {
         }
     }
 
-    /// Put the slashable signatures behind doppelganger protection.
+    /// Put the slashable signatures, and at PQ every leanXMSS signature,
+    /// behind doppelganger protection.
     pub fn with_doppelganger(mut self, doppelganger: Arc<Doppelganger>) -> Self {
         self.doppelganger = Some(doppelganger);
         self
@@ -196,12 +198,14 @@ impl SigningContext {
     }
 
     /// Whether `pubkey` may sign an attestation, a block, a RANDAO reveal or
-    /// an aggregate: always, with doppelganger protection off, and otherwise
-    /// once it has passed the check (see [`crate::doppelganger`]).
+    /// an aggregate, and at PQ any leanXMSS signature: always, with
+    /// doppelganger protection off, and otherwise once it has passed the
+    /// check (see [`crate::doppelganger`]).
     ///
     /// The duty loop asks this before a duty is recorded or the beacon node
-    /// asked anything for it; the four signing methods ask it again, so a
-    /// path that skipped the loop's filter still signs nothing.
+    /// asked anything for it; the four signing methods and [`crate::pq`] ask
+    /// it again, so a path that skipped the loop's filter still signs
+    /// nothing.
     pub fn doppelganger_allows(&self, pubkey: &BlsPubkey) -> bool {
         self.doppelganger
             .as_ref()

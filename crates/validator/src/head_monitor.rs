@@ -58,7 +58,10 @@
 //! attempt that got as far as recording is final for the slot whatever became
 //! of it, as [`AttestationService::attest`]'s rule against retrying requires.
 //! And no early request outlives the deadline, so an event can make a duty
-//! earlier but never later.
+//! earlier but never later. Nor do early payload votes still being signed or
+//! submitted at the deadline hold up the members they left out: the
+//! deadline's call runs beside them then, and the record keeps the two from
+//! signing for one member.
 //!
 //! # Every node's stream
 //!
@@ -591,6 +594,10 @@ impl DutyTriggers {
     }
 
     /// [`Self::attest_payload`], also saying what started it.
+    ///
+    /// A failure of either the early votes or the deadline's is the answer,
+    /// so the caller counts it: votes the other attempt published do not make
+    /// the duty a success.
     async fn payload_traced<B: BeaconNodeApi>(
         &self,
         service: &PayloadAttestationService<B>,
@@ -617,8 +624,38 @@ impl DutyTriggers {
                 {
                     debug!(%slot, block = %ShortRoot(&block.0), "Slot's payload is available; voting now");
                     metrics::inc_duty_trigger(Duty::PayloadAttestation, Fired::Event);
-                    let voted = service.attest_with(slot, committee, store, data).await;
-                    return (Fired::Event, voted);
+                    let early = service.attest_with(slot, committee, store, data);
+                    tokio::pin!(early);
+                    // The early votes are polled first, so the members they
+                    // are for are recorded before the deadline is looked at.
+                    let early_by_deadline = tokio::select! {
+                        biased;
+                        early = &mut early => Some(early),
+                        () = tokio::time::sleep_until(deadline) => None,
+                    };
+                    // A member the early vote left out is still owed its
+                    // vote at the deadline: at PQ, one doppelganger
+                    // protection clears in between signs then, and not
+                    // before, as it would have with no event at all. That
+                    // holds whether or not the early votes were published:
+                    // the members they were for are recorded either way, so
+                    // the deadline's call signs only for the ones left out.
+                    let Some(early) = early_by_deadline else {
+                        // The early votes are still being signed or
+                        // submitted, which a slow node can stretch to the
+                        // end of the slot. The deadline's call does not wait
+                        // for them: it runs beside them.
+                        debug!(%slot, "Early payload attestations still outstanding at the deadline; voting for the members they left out beside them");
+                        let late = service.attest(slot, committee, store);
+                        let (early, late) = tokio::join!(early, late);
+                        return (Fired::Event, both_attempts(slot, early, late));
+                    };
+                    if !service.has_unserved(slot, committee) {
+                        return (Fired::Event, early);
+                    }
+                    tokio::time::sleep_until(deadline).await;
+                    let late = service.attest(slot, committee, store).await;
+                    return (Fired::Event, both_attempts(slot, early, late));
                 }
                 Ok(Some(data)) => debug!(
                     %slot,
@@ -718,6 +755,21 @@ impl SlotReports {
             // a `None` there cannot happen; if it did, the deadline attempt
             // is the safe answer.)
             Ok(Ok(None)) | Err(_) => None,
+        }
+    }
+}
+
+/// What a slot's payload votes came to when the deadline's call followed the
+/// early one, for the members that one left out: the votes published, or the
+/// failure when either attempt failed. With both failed, the early failure
+/// is logged here and the deadline's is the answer.
+fn both_attempts(slot: Slot, early: Result<usize>, late: Result<usize>) -> Result<usize> {
+    match (early, late) {
+        (Ok(early), Ok(late)) => Ok(early + late),
+        (Ok(_), Err(err)) | (Err(err), Ok(_)) => Err(err),
+        (Err(early), Err(late)) => {
+            warn!(%slot, err = %early, "The early payload attestations failed, and so did the deadline's");
+            Err(late)
         }
     }
 }
@@ -1291,6 +1343,224 @@ mod tests {
             assert_eq!(sent.len(), 1);
             assert_eq!(sent[0].data, payload_data(present, blobs));
         }
+    }
+
+    /// At PQ a committee member doppelganger protection still withholds when
+    /// the payload event arrives is not given up for the slot: cleared
+    /// before the deadline, it votes at the deadline, as it would have with
+    /// no event. One still withheld then costs the node no second request.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_cleared_after_the_payload_event_votes_at_the_deadline() {
+        crate::pq::open_test_leaf_record();
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
+        for cleared_in_time in [true, false] {
+            // A key of its own per case: the PQ registry is the process's.
+            let secret = [0x5a + u8::from(cleared_in_time); 32];
+            let mut store = ValidatorStore::new();
+            let pubkey = store.insert_secret("pq", &secret).expect("inserts");
+            crate::pq::derive_and_register(pubkey, &secret, gloas_slot(), None);
+            let store = RwLock::new(store);
+            let doppelganger = Arc::new(crate::doppelganger::Doppelganger::new());
+            doppelganger.register(pubkey, 100);
+            let context = SigningContext::new(config.clone(), Root::ZERO)
+                .with_doppelganger(doppelganger.clone());
+            let node = Arc::new(
+                MockBeaconNode::new()
+                    .with_payload_attestation_data(payload_data(true, true))
+                    .with_topic_stream(
+                        Topic::ExecutionPayloadAvailable,
+                        vec![after(1_000), payload(gloas_slot(), block())],
+                        StreamEnd::Hang,
+                    ),
+            );
+            let (_monitor, triggers) = read_streams(std::slice::from_ref(&node), true);
+            let service = PayloadAttestationService::new(node.clone(), Arc::new(context));
+            let duty = PtcDutyDto {
+                pubkey: encode_hex(&pubkey.0),
+                validator_index: 1,
+                slot: gloas_slot(),
+            };
+            if cleared_in_time {
+                // Between the event and the deadline.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(2_000)).await;
+                    doppelganger.register(pubkey, 0);
+                });
+            }
+
+            let started = Instant::now();
+            let (fired, voted) = triggers
+                .payload_traced(&service, gloas_slot(), WAIT, &[duty], &store)
+                .await;
+            assert_eq!(fired, Fired::Event);
+            assert!(started.elapsed() >= WAIT, "waited for the deadline");
+            assert_eq!(voted.expect("votes"), usize::from(cleared_in_time));
+            let fetches = if cleared_in_time { 2 } else { 1 };
+            assert_eq!(node.payload_attestation_data_call_count(), fetches);
+        }
+    }
+
+    /// A PQ member doppelganger protection holds back, the payload event of
+    /// its slot one second in, and the signing context and node the vote
+    /// goes through. `clear` lets the member vote.
+    struct WithheldMember {
+        node: Arc<MockBeaconNode>,
+        triggers: DutyTriggers,
+        service: PayloadAttestationService<MockBeaconNode>,
+        store: RwLock<ValidatorStore>,
+        duties: Vec<PtcDutyDto>,
+        doppelganger: Arc<crate::doppelganger::Doppelganger>,
+        withheld: BlsPubkey,
+        _monitor: HeadMonitor,
+    }
+
+    impl WithheldMember {
+        /// `seed` makes the keys, which must be the test's own: the PQ
+        /// registry is the process's. With `beside_a_cleared_one`, a second
+        /// member (validator index 2) is not held back.
+        fn new(node: MockBeaconNode, seed: u8, beside_a_cleared_one: bool) -> Self {
+            crate::pq::open_test_leaf_record();
+            let config = Config::mainnet()
+                .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
+                .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+                .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
+            let mut store = ValidatorStore::new();
+            let mut member = |name: &str, secret: [u8; 32], validator_index: u64| {
+                let pubkey = store.insert_secret(name, &secret).expect("inserts");
+                crate::pq::derive_and_register(pubkey, &secret, gloas_slot(), None);
+                let duty = PtcDutyDto {
+                    pubkey: encode_hex(&pubkey.0),
+                    validator_index,
+                    slot: gloas_slot(),
+                };
+                (pubkey, duty)
+            };
+            let doppelganger = Arc::new(crate::doppelganger::Doppelganger::new());
+            let (withheld, duty) = member("withheld", [seed; 32], 1);
+            doppelganger.register(withheld, 100);
+            let mut duties = vec![duty];
+            if beside_a_cleared_one {
+                let (cleared, duty) = member("cleared", [seed + 1; 32], 2);
+                doppelganger.register(cleared, 0);
+                duties.push(duty);
+            }
+            let context =
+                SigningContext::new(config, Root::ZERO).with_doppelganger(doppelganger.clone());
+            let node = Arc::new(
+                node.with_payload_attestation_data(payload_data(true, true))
+                    .with_topic_stream(
+                        Topic::ExecutionPayloadAvailable,
+                        vec![after(1_000), payload(gloas_slot(), block())],
+                        StreamEnd::Hang,
+                    ),
+            );
+            let (monitor, triggers) = read_streams(std::slice::from_ref(&node), true);
+            Self {
+                service: PayloadAttestationService::new(node.clone(), Arc::new(context)),
+                node,
+                triggers,
+                store: RwLock::new(store),
+                duties,
+                doppelganger,
+                withheld,
+                _monitor: monitor,
+            }
+        }
+
+        /// Lets the withheld member vote from now on.
+        fn clear(&self) {
+            self.doppelganger.register(self.withheld, 0);
+        }
+
+        async fn vote(&self) -> (Fired, Result<usize>) {
+            let (service, store) = (&self.service, &self.store);
+            self.triggers
+                .payload_traced(service, gloas_slot(), WAIT, &self.duties, store)
+                .await
+        }
+    }
+
+    /// The early votes failing to publish does not cost a member they left
+    /// out its vote at the deadline: it is cleared and the node answers
+    /// again in between, so its vote goes out, and the early failure is still
+    /// what the duty reports.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_early_vote_does_not_cost_a_withheld_member_its_deadline_vote() {
+        const SUBMIT: &str = "submit_pq_payload_attestations";
+        let node = MockBeaconNode::new().failing_call(SUBMIT, "the node is down");
+        let case = Arc::new(WithheldMember::new(node, 0x6a, true));
+        let between = case.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2_000)).await;
+            between.node.stop_failing(SUBMIT);
+            between.clear();
+        });
+
+        let (fired, voted) = case.vote().await;
+        assert_eq!(fired, Fired::Event);
+        let err = voted.expect_err("the early votes failed").to_string();
+        assert!(err.contains("the node is down"), "got {err}");
+        // Only the member left out: the other was signed for at the event,
+        // and is not signed for twice.
+        assert_eq!(case.node.submitted_pq_payload_attesters(), vec![1]);
+    }
+
+    /// Early votes a slow node keeps outstanding past the deadline do not
+    /// hold up the deadline's: a member cleared in between is voted for at
+    /// the deadline, beside them, and nobody is signed for twice.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_early_vote_does_not_delay_a_withheld_members_deadline_vote() {
+        const STALL: Duration = Duration::from_secs(8);
+        let node = MockBeaconNode::new().with_slow_first_pq_payload_submission(STALL);
+        let case = Arc::new(WithheldMember::new(node, 0x6e, true));
+        let between = case.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2_000)).await;
+            between.clear();
+        });
+        let started = Instant::now();
+        let voting = tokio::spawn({
+            let case = case.clone();
+            async move { case.vote().await }
+        });
+
+        // Past the deadline, with the early submission still out: the member
+        // left out has its vote in already.
+        tokio::time::sleep(WAIT + Duration::from_millis(500)).await;
+        assert!(!voting.is_finished(), "the early votes are still out");
+        assert_eq!(case.node.submitted_pq_payload_attesters(), vec![1]);
+
+        let (fired, voted) = voting.await.expect("joins");
+        assert_eq!(fired, Fired::Event);
+        assert_eq!(voted.expect("both attempts published"), 2);
+        assert!(started.elapsed() >= STALL);
+        assert_eq!(case.node.submitted_pq_payload_attesters(), vec![1, 2]);
+    }
+
+    /// The deadline's votes failing is the duty failing, though the early
+    /// call, with nobody to sign for, did not.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_deadline_vote_after_the_event_is_reported() {
+        const SUBMIT: &str = "submit_pq_payload_attestations";
+        let node = MockBeaconNode::new().failing_call(SUBMIT, "the node is down");
+        let case = Arc::new(WithheldMember::new(node, 0x6c, false));
+        let between = case.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2_000)).await;
+            between.clear();
+        });
+
+        let (fired, voted) = case.vote().await;
+        assert_eq!(fired, Fired::Event);
+        let err = voted.expect_err("the deadline's votes failed").to_string();
+        assert!(err.contains("the node is down"), "got {err}");
+        assert_eq!(
+            case.node.submitted_pq_payload_attesters(),
+            Vec::<u64>::new()
+        );
     }
 
     /// Without gloas scheduled only `head` is asked for; with it, each topic
