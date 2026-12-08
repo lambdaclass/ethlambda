@@ -1898,6 +1898,124 @@ mod tests {
         assert_eq!(bans.evicted_from(peer_ip), 1);
     }
 
+    /// A peer that leaves with a score above zero is held to the same
+    /// budget. Gossipsub forgets such a peer outright and reports a score of
+    /// zero for it from then on, not none, so no Reject reported after it
+    /// left moves a score, and every one of them reaches this node's own
+    /// count: its eviction is counted at the Reject that would have
+    /// graylisted a peer starting from zero.
+    #[tokio::test]
+    async fn a_peer_that_left_with_a_positive_score_is_evicted_at_the_same_reject() {
+        use crate::BehaviourEvent;
+        use crate::swarm_adapter::{IpBans, after_reject, close_if_banned, ip_of};
+        use libp2p::gossipsub::{Event, MessageAcceptance};
+
+        let (mut node, mut peer, topic) = node_and_dialing_peer().await;
+        let (node_id, peer_id) = (node.local_peer_id, peer.local_peer_id);
+        let mut bans = IpBans::default();
+        let mut peer_ip = None;
+        let mut published = 0u8;
+        let mut accepted = false;
+        let mut score_on_leaving = None;
+        let mut awaiting_verdict = None;
+        let left = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                // A first message, and a second once the first was accepted.
+                let wanted = if accepted { 2 } else { 1 };
+                if published < wanted && sees_subscribed(&peer, node_id, &topic) {
+                    let gossipsub = &mut peer.swarm.behaviour_mut().gossipsub;
+                    let data = vec![published + 1; 8];
+                    if gossipsub.publish(topic.clone(), data).is_ok() {
+                        published += 1;
+                    }
+                }
+                tokio::select! {
+                    event = node.swarm.select_next_some() => match event {
+                        SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
+                            let ip = ip_of(endpoint.get_remote_address());
+                            close_if_banned(&mut node.swarm, &mut bans, peer_id, connection_id, ip);
+                            peer_ip = ip;
+                        }
+                        // The first message is valid, which earns the peer
+                        // its first delivery.
+                        SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(Event::Message {
+                            propagation_source,
+                            message_id,
+                            ..
+                        })) if !accepted => {
+                            let verdict = SwarmCommand::ReportValidation {
+                                message_id,
+                                propagation_source,
+                                acceptance: MessageAcceptance::Accept,
+                                topic: topic.hash(),
+                                kind: ATTESTER_SLASHING,
+                            };
+                            execute_command(&mut node.swarm, verdict);
+                            accepted = true;
+                        }
+                        // The second one's checks are still running when
+                        // the peer goes.
+                        SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(Event::Message {
+                            propagation_source,
+                            message_id,
+                            ..
+                        })) => {
+                            score_on_leaving = node.swarm.behaviour().gossipsub.peer_score(&peer_id);
+                            awaiting_verdict = Some((message_id, propagation_source));
+                            let _ = peer.swarm.disconnect_peer_id(node_id);
+                        }
+                        SwarmEvent::ConnectionClosed { peer_id: closed, connection_id, .. } => {
+                            bans.closed(&closed, connection_id, std::time::Instant::now());
+                            if closed == peer_id && awaiting_verdict.is_some() {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ = peer.swarm.select_next_some() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(left.is_ok(), "the peer sent its messages and left");
+        assert!(!node.swarm.is_connected(&peer_id));
+        let peer_ip = peer_ip.expect("the peer connected");
+        assert!(
+            score_on_leaving.is_some_and(|score| score > 0.0),
+            "the peer left with a positive score, not {score_on_leaving:?}"
+        );
+
+        // Gossipsub holds nothing for the peer now: its score reads zero,
+        // and the Reject of the message it left behind does not move it.
+        let score = |node: &BuiltSwarm| node.swarm.behaviour().gossipsub.peer_score(&peer_id);
+        assert_eq!(score(&node), Some(0.0));
+        let (message_id, propagation_source) = awaiting_verdict.expect("a message arrived");
+        assert_eq!(propagation_source, peer_id);
+        let verdict = SwarmCommand::ReportValidation {
+            message_id,
+            propagation_source,
+            acceptance: MessageAcceptance::Reject,
+            topic: topic.hash(),
+            kind: ATTESTER_SLASHING,
+        };
+        execute_command(&mut node.swarm, verdict);
+        assert_eq!(score(&node), Some(0.0));
+
+        // This node's own count is what holds it to the budget.
+        let topic = topic.hash();
+        for reject in 1..rejects_to_graylist() {
+            after_reject(&mut node.swarm, &mut bans, peer_id, &topic);
+            assert_eq!(bans.evicted_from(peer_ip), 0, "after {reject} Rejects");
+        }
+        let now = std::time::Instant::now();
+        assert!(!bans.refuses(&peer_id, now));
+        after_reject(&mut node.swarm, &mut bans, peer_id, &topic);
+        assert_eq!(bans.evicted_from(peer_ip), 1);
+        assert!(bans.refuses(&peer_id, now));
+        assert_eq!(score(&node), Some(0.0));
+    }
+
     /// The penalty this node counts for a peer that left is gossipsub's own
     /// for the same Rejects: by topic, squared, and nothing where the topic
     /// is unscored or its weight zeroed.

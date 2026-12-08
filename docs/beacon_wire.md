@@ -350,7 +350,8 @@ peer cannot be disconnected, but it is held to the budget of one that stays:
 its eviction is counted against its IP once its score is below the graylist,
 or once the Rejects reported since it left would have taken a score of zero
 there. The second count is the swarm task's own, because gossipsub drops a
-departing peer's counters unless its score is zero or less. Without it,
+departing peer's counters unless its score is zero or less, and reports a
+score of zero for it from then on. Without it,
 sending invalid messages and disconnecting ahead of the verdicts would have
 any number of them checked and never reach the address. It is kept the way
 gossipsub keeps its own (`scoring::invalid_messages_penalty`): by topic, each
@@ -376,6 +377,15 @@ once against an IP, that id could otherwise return, send as much again and
 leave ahead of the verdicts, without end. At most 4,096 refused ids are kept.
 A peer id that stays under the budget is not held back by any of this, on one
 connection or over several: that is the same budget a fresh id gets.
+
+A connection closed as it opens, for its IP or for its peer id, is not a
+connection the peer had: nothing is recorded for it. What was counted against
+the peer stays counted, the Rejects reported since it left keep adding up, and
+the address it tried from is not tied to it. And nothing is counted against
+an IP while its ban runs. Nothing connects from it then, so an eviction that
+reaches it is of a connection from before the ban, which the ban already
+answers for: after the ban it takes three peer ids again to ban the address,
+not fewer.
 
 The same check also disconnects a peer gossipsub reported as slow (`SlowPeer`:
 its send queue refused a message, or a message expired in it) in each of the
