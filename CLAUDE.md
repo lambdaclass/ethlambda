@@ -1070,7 +1070,9 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   until `/eth/v1/validator/liveness` shows `E + 1` clean at the last slot of
   `E + 2`, and stops the client if the key is seen live meanwhile; the duty
   loop drops those duties before slashing protection records anything, and
-  `SigningContext` refuses the four signatures on its own too. A key can live
+  `SigningContext` refuses the four signatures on its own too. At PQ
+  `pq::claim_batch` refuses every leanXMSS signature of a withheld key, since
+  each spends a one-time leaf. A key can live
   in a Web3Signer instead of the process (`SigningMethod::Web3Signer`,
   `keys/web3signer.rs`): every `SigningContext::sign_*` is async, resolves the
   signer under a read guard scoped to the lookup and signs after releasing it,

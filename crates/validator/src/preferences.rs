@@ -575,6 +575,13 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                     ..
                 }) if done >= round => continue,
                 Some(PqSent { signed, .. }) => (signed, false),
+                // Signed once the check clears the key, by a later round:
+                // on the PQ fork a preference spends its slot's leaf, and a
+                // second client with other settings would spend the same one
+                // on another message. `pq::sign` would refuse it too
+                // (`PqSignError::DoppelgangerProtected`); skipping here
+                // keeps a key under the check out of the failure log.
+                None if !self.context.doppelganger_allows(&pubkey) => continue,
                 None => {
                     // The gas limit for the proposal's epoch, `target`, as at
                     // a BLS epoch.
@@ -593,12 +600,13 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                     };
                     let root = self.context.proposer_preferences_signing_root(&message);
                     let leaf = crate::pq::slot_leaf(duty.slot, LEAF_OFFSET_PROPOSER_PREFERENCES);
-                    match crate::pq::sign(&pubkey, leaf, root).await {
+                    match crate::pq::sign(&self.context, &pubkey, leaf, root).await {
                         Ok(signature) => {
                             (pq::SignedProposerPreferences { message, signature }, true)
                         }
                         // Most often a reorg: the slot was signed for under
-                        // another dependent root, and its leaf takes one.
+                        // another dependent root, and its leaf takes one. Or
+                        // doppelganger protection has not cleared the key.
                         Err(err) => {
                             debug!(
                                 slot = duty.slot,
@@ -1097,6 +1105,7 @@ mod tests {
     /// takes one message.
     #[tokio::test]
     async fn a_pq_preference_is_signed_once_per_slot_at_its_leaf() {
+        crate::pq::open_test_leaf_record();
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         let slot = slot_in(GLOAS_EPOCH, 10);
@@ -1154,6 +1163,53 @@ mod tests {
         assert_eq!(node.submitted_pq_preferences.lock().expect("lock").len(), 1);
     }
 
+    /// A PQ preference spends its slot's leaf, which a second client running
+    /// the key with other settings would spend on another message. So a key
+    /// doppelganger protection has not cleared signs none, and a cleared one
+    /// does.
+    #[tokio::test]
+    async fn a_pq_preference_waits_for_doppelganger_protection() {
+        crate::pq::open_test_leaf_record();
+        use crate::doppelganger::Doppelganger;
+
+        let (store, pubkeys) = store_with_keys(1);
+        let store = Arc::new(RwLock::new(store));
+        // A slot no other test of this key signs for, and the secret they
+        // all register it with: the key registry and the leaf record are the
+        // process's.
+        let slot = slot_in(GLOAS_EPOCH, 14);
+        let current = slot_in(GLOAS_EPOCH, 1);
+        crate::pq::derive_and_register(pubkeys[0], &[21; 32], current, None);
+        let config = context()
+            .config
+            .clone()
+            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
+        let poll = async |registered_in| {
+            let doppelganger = Arc::new(Doppelganger::new());
+            doppelganger.register(pubkeys[0], registered_in);
+            let context = SigningContext::new(config.clone(), Root::repeat_byte(0x42))
+                .with_doppelganger(doppelganger);
+            let node = Arc::new(MockBeaconNode::new().with_proposers_v2(
+                GLOAS_EPOCH,
+                Root::repeat_byte(0x11),
+                vec![duty(&pubkeys[0], 3, slot)],
+            ));
+            let service = Arc::new(PreferencesService::new(
+                node.clone(),
+                Arc::new(context),
+                settings(Some(FEE_RECIPIENT)),
+            ));
+            service.poll(current, store.clone()).await;
+            node.submitted_pq_preferences.lock().expect("lock").len()
+        };
+
+        // Registered this epoch: still under the check.
+        assert_eq!(poll(GLOAS_EPOCH).await, 0);
+        // Registered at genesis: signs at once.
+        assert_eq!(poll(0).await, 1);
+    }
+
     /// A PQ preference carries the gas limit the schedule names for its
     /// proposal's epoch, as a BLS one does, rather than `DEFAULT_GAS_LIMIT`:
     /// pq-devnet-1 schedules 200M from epoch 0, and a validator left on the
@@ -1162,6 +1218,7 @@ mod tests {
     async fn a_pq_preference_carries_the_scheduled_gas_limit() {
         use ethlambda_types::beacon::config::GasLimitScheduleEntry;
 
+        crate::pq::open_test_leaf_record();
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         let slot = slot_in(GLOAS_EPOCH, 12);

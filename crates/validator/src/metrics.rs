@@ -438,7 +438,7 @@ static SYNC_DUTIES_HELD: LazyLock<IntGauge> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Keys doppelganger protection still withholds attestations and blocks for.
+/// Keys doppelganger protection still withholds signatures for.
 /// Zero with the protection off, and once every key has passed.
 static DOPPELGANGER_DETECTING: LazyLock<IntGauge> = LazyLock::new(|| {
     register_int_gauge!(

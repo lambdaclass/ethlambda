@@ -445,12 +445,29 @@ attestation at its target epoch's, the others at the slot's own offset. The
 client refuses to sign two different roots at one leaf, and keeps the record
 in `<validators-dir>/pq_signed_leaves.bin`, each leaf written and synced
 before its signature exists, so a restart cannot sign a leaf twice either.
+The record is opened at startup on every network that schedules PQ, before
+any key is registered and whether or not the directory holds a key yet, and
+again (a no-op for the same directory) before the keymanager API registers an
+imported key; with no record open no leaf is claimed and nothing is signed
+(`PqSignError::NoRecord`). A write to it that fails part-way is cut back to
+the last whole record, and that batch's leaves are not claimed. If the file
+cannot be cut back it may end in a fragment, and records appended behind a
+fragment would read back as other leaves, so the client claims no new leaf
+until a restart, which drops the torn tail. Until then the keymanager API
+refuses to import a PQ key, which could sign nothing new.
 A duty's keys sign as one batch: its leaves are written with one sync, then
 the keys sign in parallel on rayon's global pool (leanVM signs on one
 thread; a signature recomputes a 256th of its bottom tree, roughly 10 ms on
 a core), on tokio's blocking pool rather than the duty's task.
 A start drops the leaves of slots more than two epochs back, which nothing
 asks for again.
+
+That record is one client's. A second client running the same keys from its
+own directory keeps its own, and signs at the same leaves (the validators
+directory itself is locked, so two clients cannot share one). With
+`--enable-doppelganger-protection` a key therefore signs nothing on this fork
+until the check clears it, payload votes and proposer preferences included:
+see [Doppelganger protection](./cli.md#doppelganger-protection).
 
 - **Attesting**: a `SingleAttestation` signed at the target epoch's leaf,
   published on one of PQ's 16 subnets. Each one is published as soon as its

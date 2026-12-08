@@ -508,8 +508,11 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         // slot's envelope leaf, which no other message can use.
         let signing_root = self.context.block_signing_root(block_root, slot);
         let leaf = crate::pq::slot_leaf(slot, crate::pq::LEAF_OFFSET_BEACON_PROPOSER);
+        let context = self.context.clone();
         let block_signing =
-            tokio::spawn(async move { crate::pq::sign(&pubkey, leaf, signing_root).await });
+            tokio::spawn(
+                async move { crate::pq::sign(&context, &pubkey, leaf, signing_root).await },
+            );
         let envelope = contents.execution_payload_envelope;
         let domain = self.context.domain(
             ethlambda_types::beacon::constants::DOMAIN_BEACON_BUILDER,
@@ -521,10 +524,10 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         );
         let envelope_leaf =
             crate::pq::slot_leaf(slot, crate::pq::LEAF_OFFSET_EXECUTION_PAYLOAD_ENVELOPE);
-        let envelope_signing =
-            tokio::spawn(
-                async move { crate::pq::sign(&pubkey, envelope_leaf, envelope_root).await },
-            );
+        let context = self.context.clone();
+        let envelope_signing = tokio::spawn(async move {
+            crate::pq::sign(&context, &pubkey, envelope_leaf, envelope_root).await
+        });
 
         let signature = block_signing
             .await
