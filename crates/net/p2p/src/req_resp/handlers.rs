@@ -3636,7 +3636,7 @@ pub(crate) mod tests {
         .expect("swarm builds");
 
         let (swarm_stream, swarm_handle) =
-            crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new());
+            crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new(), None);
         crate::test_support::drain_swarm_events(swarm_stream);
 
         let discovery = crate::discovery::spawn_discovery(crate::discovery::DiscoverySpawnConfig {

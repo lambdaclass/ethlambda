@@ -403,9 +403,12 @@ impl SwarmHandle {
     }
 }
 
+/// `score_decay_interval` is how often the swarm's gossipsub decays its
+/// score counters, `None` when it runs unscored (lean).
 pub fn start_swarm_adapter(
     swarm: libp2p::Swarm<Behaviour>,
     node_names: HashMap<PeerId, String>,
+    score_decay_interval: Option<Duration>,
 ) -> (
     impl futures::Stream<Item = SwarmEvent<BehaviourEvent>>,
     SwarmHandle,
@@ -413,7 +416,8 @@ pub fn start_swarm_adapter(
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
-    tokio::spawn(swarm_loop(swarm, event_tx, cmd_rx, node_names));
+    let ip_bans = IpBans::decaying_every(score_decay_interval);
+    tokio::spawn(swarm_loop(swarm, event_tx, cmd_rx, node_names, ip_bans));
 
     let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(event_rx);
     let handle = SwarmHandle { cmd_tx };
@@ -425,6 +429,7 @@ async fn swarm_loop(
     event_tx: mpsc::UnboundedSender<SwarmEvent<BehaviourEvent>>,
     mut cmd_rx: mpsc::UnboundedReceiver<SwarmCommand>,
     node_names: HashMap<PeerId, String>,
+    mut ip_bans: IpBans,
 ) {
     let mut mesh_metric_tick = tokio::time::interval(MESH_METRIC_REFRESH_INTERVAL);
     mesh_metric_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -433,7 +438,6 @@ async fn swarm_loop(
     let mut pq_traffic: Option<std::sync::Arc<ethlambda_telemetry::pq_events::traffic::Collector>> =
         None;
     let mut slow_peers = SlowPeers::default();
-    let mut ip_bans = IpBans::default();
     let exit = loop {
         tokio::select! {
             event = swarm.next() => {
@@ -733,13 +737,18 @@ fn disconnect_graylisted_peers(swarm: &mut libp2p::Swarm<Behaviour>, ip_bans: &m
 ///
 /// The count is kept the way gossipsub keeps its own
 /// ([`scoring::invalid_messages_penalty`]): by topic, each topic's Rejects
-/// squared and weighed by the parameters gossipsub holds for it now. A Reject
-/// on a topic that is not scored (a data column's, a previous digest's)
-/// counts nothing, and Rejects spread over topics count less than as many on
-/// one, so nothing is charged to a peer that left that would not have
-/// graylisted it had it stayed. Fewer Rejects than that cost it nothing: an
-/// honest peer can earn one (a slashing valid on its state and already
+/// squared and weighed by the parameters gossipsub holds for it now, and
+/// decayed as gossipsub decays its count ([`IpBans::rejected_after_leaving`]).
+/// A Reject on a topic that is not scored (a data column's, a previous
+/// digest's) counts nothing, and Rejects spread over topics count less than
+/// as many on one, so nothing is charged to a peer that left that would not
+/// have graylisted it had it stayed. Fewer Rejects than that cost it nothing:
+/// an honest peer can earn one (a slashing valid on its state and already
 /// applied in this node's).
+///
+/// A Reject that counts nothing still finds a peer whose score is below the
+/// graylist already: it left before the periodic check reached it, and no
+/// other path counts a peer that is gone.
 ///
 /// The peer id evicted this way is then refused for
 /// [`DEPARTED_EVICTION_BAN`], which is this node's to do as well: gossipsub
@@ -762,23 +771,31 @@ pub(crate) fn after_reject(
         }
         return;
     }
-    let penalty_of = |topic: &TopicHash, rejects: u32| {
-        let params = gossipsub.get_topic_params(&IdentTopic::new(topic.as_str()));
-        scoring::invalid_messages_penalty(params, rejects)
+    let params_of =
+        |topic: &TopicHash| gossipsub.get_topic_params(&IdentTopic::new(topic.as_str()));
+    let penalty_of = |topic: &TopicHash, rejects: f64| {
+        scoring::invalid_messages_penalty(params_of(topic), rejects)
     };
-    // Not scored: nothing to count, and nothing the score could have moved
-    // by.
-    if penalty_of(topic, 1) == 0.0 {
-        return;
-    }
+    let decayed = |topic: &TopicHash, rejects: f64, ticks: u64| {
+        scoring::decayed_invalid_messages(params_of(topic), rejects, ticks)
+    };
     let now = Instant::now();
-    let Some(rejected) = ip_bans.rejected_after_leaving(&peer_id, topic, now) else {
-        return;
+    let penalty: f64 = if penalty_of(topic, 1.0) == 0.0 {
+        // Not scored: nothing to count, and nothing the score could have
+        // moved by. What it was already is still looked at below.
+        if !ip_bans.left_uncounted(&peer_id, now) {
+            return;
+        }
+        0.0
+    } else {
+        let Some(rejected) = ip_bans.rejected_after_leaving(&peer_id, topic, now, decayed) else {
+            return;
+        };
+        rejected
+            .iter()
+            .map(|(topic, rejects)| penalty_of(topic, *rejects))
+            .sum()
     };
-    let penalty: f64 = rejected
-        .iter()
-        .map(|(topic, rejects)| penalty_of(topic, *rejects))
-        .sum();
     if score >= scoring::GRAYLIST_THRESHOLD && penalty >= scoring::GRAYLIST_THRESHOLD {
         return;
     }
@@ -913,6 +930,9 @@ pub(crate) struct IpBans {
     /// The peer ids evicted after they left, and when each stops being
     /// refused. At most [`MAX_TRACKED_PEERS`].
     refused_peers: HashMap<PeerId, Instant>,
+    /// How often gossipsub decays its score counters, which is how often a
+    /// departed peer's Rejects are decayed here. `None` decays nothing.
+    score_decay_interval: Option<Duration>,
 }
 
 /// Where one peer is, and recently was, connected from.
@@ -928,10 +948,20 @@ struct PeerAddresses {
     /// opened. Several verdicts can be reported against a peer between its
     /// eviction and its last connection closing, and after it left.
     counted: bool,
-    /// How many Rejects were reported against the peer on each scored topic
-    /// while it had no connection, since its last one opened. A peer is
-    /// counted out long before it has one on every scored topic.
-    rejected_since_left: HashMap<TopicHash, u32>,
+    /// The Rejects reported against the peer on each scored topic while it
+    /// had no connection, since its last one opened. A peer is counted out
+    /// long before it has one on every scored topic.
+    rejected_since_left: HashMap<TopicHash, DecayedRejects>,
+}
+
+/// One topic's Rejects against a peer that left, decayed up to a tick.
+#[derive(Clone, Copy, Default)]
+struct DecayedRejects {
+    /// What the Rejects came to at `tick`.
+    count: f64,
+    /// The decay tick `count` was last brought up to, counted from when the
+    /// peer left.
+    tick: u64,
 }
 
 impl PeerAddresses {
@@ -952,6 +982,16 @@ struct NewIpBan {
 }
 
 impl IpBans {
+    /// Bans that decay a departed peer's Rejects every
+    /// `score_decay_interval`, as gossipsub does its own counters; with
+    /// `None` (a swarm that runs unscored) they do not decay.
+    pub(crate) fn decaying_every(score_decay_interval: Option<Duration>) -> Self {
+        Self {
+            score_decay_interval,
+            ..Self::default()
+        }
+    }
+
     /// Records that `peer_id` opened `connection_id` from `ip`. `Some` when
     /// the connection is to be closed, for its peer id or for its IP.
     fn connected(
@@ -1046,26 +1086,62 @@ impl IpBans {
             .is_some_and(|at| now.duration_since(at) < DEPARTED_PEER_MEMORY)
     }
 
+    /// Whether `peer_id` left inside [`DEPARTED_PEER_MEMORY`] and has had no
+    /// eviction counted since: the peer [`after_reject`] may still count.
+    fn left_uncounted(&self, peer_id: &PeerId, now: Instant) -> bool {
+        !self.counted(peer_id) && self.left_recently(peer_id, now)
+    }
+
     /// Counts a Reject reported against `peer_id`, for a message on `topic`,
-    /// after it left, and says how many that makes on each topic since it
-    /// did. `None`, counting nothing, when the peer has a connection, left
-    /// longer ago than [`DEPARTED_PEER_MEMORY`], or already had its eviction
-    /// counted.
+    /// after it left, and says what the Rejects on each topic since it did
+    /// come to now. `None`, counting nothing, when the peer has a connection,
+    /// left longer ago than [`DEPARTED_PEER_MEMORY`], or already had its
+    /// eviction counted.
+    ///
+    /// Gossipsub decays its count of a peer's invalid messages at every
+    /// decay tick, so a whole count kept here would charge a peer that left
+    /// for more than one that stayed. The counts are decayed the same way:
+    /// `decayed` says what a count on a topic becomes over a number of ticks
+    /// ([`scoring::decayed_invalid_messages`]), and a tick passes every
+    /// `score_decay_interval` from when the peer left.
+    ///
+    /// Gossipsub's own ticks fall somewhere else in that interval, and at
+    /// least an interval apart, so between any two moments it has decayed at
+    /// most once more than the ticks counted here. The counts returned are
+    /// decayed that once more: never above what gossipsub would hold, and
+    /// below it by one tick's decay at most.
     fn rejected_after_leaving(
         &mut self,
         peer_id: &PeerId,
         topic: &TopicHash,
         now: Instant,
-    ) -> Option<&HashMap<TopicHash, u32>> {
-        if self.counted(peer_id) || !self.left_recently(peer_id, now) {
+        decayed: impl Fn(&TopicHash, f64, u64) -> f64,
+    ) -> Option<Vec<(TopicHash, f64)>> {
+        if !self.left_uncounted(peer_id, now) {
             return None;
         }
+        let interval = self.score_decay_interval;
         let addresses = self.peers.get_mut(peer_id)?;
-        *addresses
+        let since_left = now.saturating_duration_since(addresses.left_at()?);
+        let tick = interval.map_or(0, |interval| {
+            u64::try_from(since_left.as_nanos() / interval.as_nanos().max(1)).unwrap_or(u64::MAX)
+        });
+        let rejects = addresses
             .rejected_since_left
             .entry(topic.clone())
-            .or_default() += 1;
-        Some(&addresses.rejected_since_left)
+            .or_default();
+        let elapsed = tick.saturating_sub(rejects.tick);
+        rejects.count = decayed(topic, rejects.count, elapsed) + 1.0;
+        rejects.tick = tick;
+        let counts = addresses.rejected_since_left.iter();
+        Some(
+            counts
+                .map(|(topic, rejects)| {
+                    let ticks = tick.saturating_sub(rejects.tick).saturating_add(1);
+                    (topic.clone(), decayed(topic, rejects.count, ticks))
+                })
+                .collect(),
+        )
     }
 
     /// Counts the eviction of `peer_id`, which has left, as [`Self::evicted`]
@@ -1665,10 +1741,14 @@ mod tests {
             TopicHash::from_raw("slashings"),
             TopicHash::from_raw("exits"),
         );
-        // The counts on the two topics after one more Reject on `topic`.
+        // The counts on the two topics after one more Reject on `topic`,
+        // with nothing decayed.
         let rejected = |bans: &mut IpBans, peer: &PeerId, topic: &TopicHash, now: Instant| {
-            let counts = bans.rejected_after_leaving(peer, topic, now)?;
-            let count = |topic| counts.get(topic).copied().unwrap_or(0);
+            let counts = bans.rejected_after_leaving(peer, topic, now, |_, count, _| count)?;
+            let count = |topic: &TopicHash| {
+                let on_topic = counts.iter().find(|(counted, _)| counted == topic);
+                on_topic.map_or(0, |(_, count)| *count as u32)
+            };
             Some((count(&slashings), count(&exits)))
         };
         let (peer, first) = peers_from(&mut bans, ip(1), 1, start)[0];
@@ -1702,6 +1782,55 @@ mod tests {
         assert_eq!(rejected(&mut bans, &peer, &exits, start), None);
     }
 
+    /// A departed peer's Rejects are decayed at every score decay tick from
+    /// when it left, each topic by its own factor, and once more than the
+    /// ticks that passed: gossipsub's own ticks may fall anywhere in the
+    /// interval, and the count is never to be above the one it would hold.
+    #[test]
+    fn a_departed_peers_rejects_decay_with_the_score() {
+        let start = Instant::now();
+        let tick = Duration::from_secs(12);
+        let (halved, kept) = (TopicHash::from_raw("halved"), TopicHash::from_raw("kept"));
+        // A topic's count halves a tick; the other's does not decay.
+        let decayed = |topic: &TopicHash, count: f64, ticks: u64| match *topic == halved {
+            true => count * 0.5f64.powi(ticks as i32),
+            false => count,
+        };
+        let counts = |bans: &mut IpBans, peer: &PeerId, topic: &TopicHash, now: Instant| {
+            let counts = bans.rejected_after_leaving(peer, topic, now, decayed)?;
+            let count = |topic: &TopicHash| {
+                let on_topic = counts.iter().find(|(counted, _)| counted == topic);
+                on_topic.map_or(0.0, |(_, count)| *count)
+            };
+            Some((count(&halved), count(&kept)))
+        };
+
+        let mut bans = IpBans::decaying_every(Some(tick));
+        let (peer, connection) = peers_from(&mut bans, ip(1), 1, start)[0];
+        bans.closed(&peer, connection, start);
+        // Two at once: decayed the once more, and no further.
+        assert_eq!(counts(&mut bans, &peer, &halved, start), Some((0.5, 0.0)));
+        assert_eq!(counts(&mut bans, &peer, &halved, start), Some((1.0, 0.0)));
+        // Short of a tick nothing more is taken.
+        let within = start + tick - Duration::from_secs(1);
+        assert_eq!(counts(&mut bans, &peer, &kept, within), Some((1.0, 1.0)));
+        // A tick on: the two are one, and one more makes two, halved once
+        // more as before.
+        let next = start + tick;
+        assert_eq!(counts(&mut bans, &peer, &halved, next), Some((1.0, 1.0)));
+        // Two ticks after that the topic's count, untouched, has halved
+        // twice more.
+        let later = start + 3 * tick;
+        assert_eq!(counts(&mut bans, &peer, &kept, later), Some((0.25, 2.0)));
+
+        // With no interval (a swarm that runs unscored) no tick ever passes.
+        let mut bans = IpBans::default();
+        let (peer, connection) = peers_from(&mut bans, ip(2), 1, start)[0];
+        bans.closed(&peer, connection, start);
+        assert_eq!(counts(&mut bans, &peer, &halved, start), Some((0.5, 0.0)));
+        assert_eq!(counts(&mut bans, &peer, &halved, later), Some((1.0, 0.0)));
+    }
+
     /// A peer id evicted after it left is refused when it returns, from any
     /// address, until its ban ends, and what was counted against it stays
     /// counted meanwhile. Its one eviction bans no IP, so another peer from
@@ -1727,7 +1856,7 @@ mod tests {
         }
         let slashings = TopicHash::from_raw("slashings");
         assert!(
-            bans.rejected_after_leaving(&peer, &slashings, during)
+            bans.rejected_after_leaving(&peer, &slashings, during, |_, count, _| count)
                 .is_none()
         );
         let neighbour = PeerId::random();

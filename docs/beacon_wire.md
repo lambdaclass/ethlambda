@@ -354,10 +354,16 @@ departing peer's counters unless its score is zero or less. Without it,
 sending invalid messages and disconnecting ahead of the verdicts would have
 any number of them checked and never reach the address. It is kept the way
 gossipsub keeps its own (`scoring::invalid_messages_penalty`): by topic, each
-topic's Rejects squared and weighed by the parameters the topic has now. So
+topic's Rejects squared and weighed by the parameters the topic has now, and
+decayed at every score decay tick as gossipsub decays its count
+(`scoring::decayed_invalid_messages`). Gossipsub's ticks fall somewhere else
+in the interval, so the count is decayed once more than the ticks that
+passed since the peer left: never above what gossipsub would hold, and below
+it by one tick's decay at most (0.3% on mainnet's timing). So
 thirteen Rejects on one scored topic count the eviction, seven on one and six
 on another do not, and a Reject on a topic that is not scored (a data
-column's, a previous digest's) counts nothing. Fewer Rejects cost a departed
+column's, a previous digest's) counts nothing, though it still finds a
+departed peer whose score was below the graylist already. Fewer Rejects cost a departed
 peer nothing, as they cost a connected one nothing: an honest peer can earn
 one. At most 4,096 peers' addresses are kept, the peer that left longest ago
 forgotten first.

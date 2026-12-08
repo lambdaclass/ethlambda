@@ -259,20 +259,43 @@ pub(crate) fn rejects_to_graylist() -> u32 {
     below_the_graylist.floor() as u32 + 1
 }
 
-/// What `rejects` invalid messages on one topic take from a peer's score,
-/// zero or less: gossipsub's P4, their count squared times the topic's
-/// weights. `params` are the topic's, `None` for one that is not scored.
+/// What a count of `rejects` invalid messages on one topic takes from a
+/// peer's score, zero or less: gossipsub's P4, the count squared times the
+/// topic's weights. `params` are the topic's, `None` for one that is not
+/// scored. The count is a decayed one ([`decayed_invalid_messages`]), so it
+/// is not whole.
 ///
 /// Nothing on a topic without parameters (data columns, sync contributions)
 /// or with its weight zeroed (a previous digest's). The counts of different
 /// topics are squared apart, so seven Rejects on one and six on another cost
 /// far less than thirteen on either.
-pub(crate) fn invalid_messages_penalty(params: Option<&TopicScoreParams>, rejects: u32) -> f64 {
+pub(crate) fn invalid_messages_penalty(params: Option<&TopicScoreParams>, rejects: f64) -> f64 {
     let Some(params) = params else {
         return 0.0;
     };
-    let rejects = f64::from(rejects);
     rejects * rejects * params.invalid_message_deliveries_weight * params.topic_weight
+}
+
+/// What gossipsub makes of a count of `rejects` invalid messages on one
+/// topic over `ticks` of its decay ticks: multiplied by the topic's
+/// `invalid_message_deliveries_decay` at each, and dropped to zero once
+/// below `decay_to_zero`. `params` are the topic's, `None` for one that is
+/// not scored, whose count is nothing.
+pub(crate) fn decayed_invalid_messages(
+    params: Option<&TopicScoreParams>,
+    rejects: f64,
+    ticks: u64,
+) -> f64 {
+    let Some(params) = params else {
+        return 0.0;
+    };
+    let ticks = i32::try_from(ticks).unwrap_or(i32::MAX);
+    let decayed = rejects * params.invalid_message_deliveries_decay.powi(ticks);
+    if decayed < DECAY_TO_ZERO {
+        0.0
+    } else {
+        decayed
+    }
 }
 
 impl ScoreSettings {
@@ -290,6 +313,11 @@ impl ScoreSettings {
             attestation_subnet_weight,
             max_positive_score,
         }
+    }
+
+    /// How often gossipsub decays its counters.
+    pub(crate) fn decay_interval(&self) -> Duration {
+        self.decay_interval
     }
 
     /// The whole parameter set: the global terms, and every scored topic
@@ -1653,6 +1681,9 @@ mod tests {
         let (mut node, mut peer, topic) = node_and_dialing_peer().await;
         let (node_id, peer_id) = (node.local_peer_id, peer.local_peer_id);
         let mut bans = IpBans::default();
+        // The same connections, with no eviction ever counted: what the
+        // node holds for a peer that left before any check reached it.
+        let mut uncounted = IpBans::default();
         let mut peer_ip = None;
         let (mut published, mut rejected) = (0u64, 0u64);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -1676,6 +1707,7 @@ mod tests {
                     SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                         let ip = ip_of(endpoint.get_remote_address());
                         close_if_banned(&mut node.swarm, &mut bans, peer_id, connection_id, ip);
+                        close_if_banned(&mut node.swarm, &mut uncounted, peer_id, connection_id, ip);
                         peer_ip = ip;
                     }
                     SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(Event::Message {
@@ -1713,9 +1745,10 @@ mod tests {
             loop {
                 tokio::select! {
                     event = node.swarm.select_next_some() => {
-                        if let SwarmEvent::ConnectionClosed { peer_id: closed, .. } = event
+                        if let SwarmEvent::ConnectionClosed { peer_id: closed, connection_id, .. } = event
                             && closed == peer_id
                         {
+                            uncounted.closed(&closed, connection_id, std::time::Instant::now());
                             break;
                         }
                     }
@@ -1726,7 +1759,23 @@ mod tests {
         .await;
         assert!(closed.is_ok(), "the graylisted peer is disconnected");
         assert!(!node.swarm.is_connected(&peer_id));
-        assert_eq!(bans.evicted_from(peer_ip.expect("the peer connected")), 1);
+        let peer_ip = peer_ip.expect("the peer connected");
+        assert_eq!(bans.evicted_from(peer_ip), 1);
+
+        // Had the peer left with that score before anything counted its
+        // eviction, the next Reject reported against it counts it, on
+        // whatever topic: gossipsub keeps the score of a peer that left
+        // below zero, and one on a topic that is not scored moves no count
+        // of this node's own.
+        let score = node.swarm.behaviour().gossipsub.peer_score(&peer_id);
+        assert!(score.is_some_and(|score| score < GRAYLIST_THRESHOLD));
+        assert_eq!(uncounted.evicted_from(peer_ip), 0);
+        let unscored = libp2p::gossipsub::TopicHash::from_raw("a topic without parameters");
+        after_reject(&mut node.swarm, &mut uncounted, peer_id, &unscored);
+        assert_eq!(uncounted.evicted_from(peer_ip), 1);
+        assert!(uncounted.refuses(&peer_id, std::time::Instant::now()));
+        after_reject(&mut node.swarm, &mut uncounted, peer_id, &unscored);
+        assert_eq!(uncounted.evicted_from(peer_ip), 1, "counted once");
     }
 
     /// A peer that leaves before its verdicts is held to the budget of one
@@ -1816,12 +1865,13 @@ mod tests {
         // The Rejects of two scored topics are squared apart, as gossipsub
         // squares them: six on one and ten on the other are 136 units, short
         // of the 149 that graylist, where sixteen on one topic are 256. The
-        // eleventh on the second topic makes 157.
+        // eleventh on the second topic makes 157, which the one tick of
+        // decay the count allows for leaves past 149.
         let other = IdentTopic::new(topic_name([0xAB; 4], PROPOSER_SLASHING));
         let gossipsub = &node.swarm.behaviour().gossipsub;
         let scored = |topic: &IdentTopic| {
             let params = gossipsub.get_topic_params(topic);
-            params.is_some_and(|params| invalid_messages_penalty(Some(params), 1) < 0.0)
+            params.is_some_and(|params| invalid_messages_penalty(Some(params), 1.0) < 0.0)
         };
         assert!(scored(&topic) && scored(&other));
         let (other, topic) = (other.hash(), topic.hash());
@@ -1860,7 +1910,7 @@ mod tests {
         let previous =
             settings.digest_topic_params(digest, DigestRole::Previous, ScoreInputs::placeholder());
         let penalty = |params: &[(IdentTopic, TopicScoreParams)], kind: &str, rejects: u32| {
-            invalid_messages_penalty(Some(topic(params, kind)), rejects)
+            invalid_messages_penalty(Some(topic(params, kind)), f64::from(rejects))
         };
         for kind in [ATTESTER_SLASHING, PROPOSER_SLASHING, BEACON_BLOCK] {
             assert_close(penalty(&current, kind, 1), -max_positive_score(), kind);
@@ -1872,7 +1922,46 @@ mod tests {
             penalty(&current, ATTESTER_SLASHING, 7) + penalty(&current, PROPOSER_SLASHING, 6);
         assert_close(split, -85.0 * max_positive_score(), "seven and six");
         assert!(split > GRAYLIST_THRESHOLD);
-        assert_eq!(invalid_messages_penalty(None, 1000), 0.0);
+        assert_eq!(invalid_messages_penalty(None, 1000.0), 0.0);
+    }
+
+    /// A count of invalid messages decays as gossipsub decays its own, at
+    /// every tick, so Rejects either side of one cost less than as many
+    /// together: the review's case, ten on one topic before a tick and seven
+    /// on another after it, is above the graylist where seventeen undecayed
+    /// are below.
+    #[test]
+    fn a_count_of_invalid_messages_decays_as_gossipsubs() {
+        let settings = ScoreSettings::new(&rollover_config(), crate::MESH_N);
+        let current =
+            settings.digest_topic_params(DIGEST, DigestRole::Current, ScoreInputs::placeholder());
+        let (first, second) = (
+            topic(&current, ATTESTER_SLASHING),
+            topic(&current, PROPOSER_SLASHING),
+        );
+        let decay = first.invalid_message_deliveries_decay;
+        assert!(decay < 1.0 && decay > 0.99, "got {decay}");
+        assert_eq!(decayed_invalid_messages(Some(first), 10.0, 0), 10.0);
+        assert_close(
+            decayed_invalid_messages(Some(first), 10.0, 3),
+            10.0 * decay.powi(3),
+            "three ticks",
+        );
+
+        let penalty = |ticks: u64| {
+            let before = decayed_invalid_messages(Some(first), 10.0, ticks);
+            invalid_messages_penalty(Some(first), before)
+                + invalid_messages_penalty(Some(second), 7.0)
+        };
+        assert!(penalty(0) < GRAYLIST_THRESHOLD, "got {}", penalty(0));
+        assert!(penalty(1) > GRAYLIST_THRESHOLD, "got {}", penalty(1));
+
+        // Gone once below gossipsub's `decay_to_zero`, and nothing on a
+        // topic that is not scored.
+        let fifty_epochs = settings.epoch * 50;
+        let ticks = fifty_epochs.as_secs() / settings.decay_interval().as_secs() + 1;
+        assert_eq!(decayed_invalid_messages(Some(first), 1.0, ticks), 0.0);
+        assert_eq!(decayed_invalid_messages(None, 10.0, 0), 0.0);
     }
 
     /// The built beacon swarm scores peers and already has parameters for a
