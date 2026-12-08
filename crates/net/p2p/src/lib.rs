@@ -4055,6 +4055,12 @@ pub(crate) mod test_support {
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             Ok(())
         }
+        fn new_attester_slashing(
+            &self,
+            _slashed: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            Ok(())
+        }
         fn new_pq_payload_attestation_message(
             &self,
             _message: Box<ethlambda_types::beacon::containers::pq::PayloadAttestationMessage>,

@@ -4442,9 +4442,10 @@ impl BlockChainServer {
 // --- Manual Handler impls for network-api messages ---
 
 use ethlambda_network_api::p2p_to_block_chain::{
-    DataColumnSidecarsAwaitingParent, NewAggregatedAttestation, NewAttestation, NewBeaconAggregate,
-    NewBlock, NewDataColumnSidecars, NewExecutionPayloadEnvelope, NewPayloadAttestationMessage,
-    NewPqAggregate, NewPqPayloadAttestationMessage, NewProposerPreferences,
+    DataColumnSidecarsAwaitingParent, NewAggregatedAttestation, NewAttestation,
+    NewAttesterSlashing, NewBeaconAggregate, NewBlock, NewDataColumnSidecars,
+    NewExecutionPayloadEnvelope, NewPayloadAttestationMessage, NewPqAggregate,
+    NewPqPayloadAttestationMessage, NewProposerPreferences,
 };
 
 impl Handler<InitP2P> for BlockChainServer {
@@ -4642,6 +4643,44 @@ impl Handler<NewPqAggregate> for BlockChainServer {
         }
         let index = self.store.block_index();
         self.apply_pq_aggregate(msg.data, &msg.attesting_indices, &index);
+    }
+}
+
+impl Handler<NewAttesterSlashing> for BlockChainServer {
+    /// `on_attester_slashing` for a slashing gossip validated: its
+    /// validators' votes leave fork choice now, not when a block carries the
+    /// slashing (which runs [`fork_choice::on_attester_slashing`] itself, and
+    /// finds them already marked). The sender checked both attestations,
+    /// their proofs included, on the head state, and that the justified state
+    /// gives those proofs the same statement, which is the specification's
+    /// condition (`attester_slashing_equivocators`), so nothing is checked
+    /// again here; the head moves at the next recomputation.
+    async fn handle(&mut self, msg: NewAttesterSlashing, _ctx: &Context<Self>) {
+        let ChainDuties::Beacon = &self.duties else {
+            return;
+        };
+        let newly_marked = self.mark_equivocating(&msg.slashed);
+        if newly_marked > 0 {
+            info!(
+                validators = newly_marked,
+                "Attester slashing received: its validators' votes no longer count in fork choice"
+            );
+        }
+    }
+}
+
+impl BlockChainServer {
+    /// Marks every validator in `slashed` equivocating in fork choice, and
+    /// answers how many were not already.
+    fn mark_equivocating(&mut self, slashed: &[u64]) -> usize {
+        let mut newly_marked = 0;
+        for index in slashed {
+            if !self.store.is_equivocating(*index) {
+                newly_marked += 1;
+            }
+            self.store.insert_equivocating_index(*index);
+        }
+        newly_marked
     }
 }
 
@@ -5466,6 +5505,19 @@ mod tests {
             self.states_ready.lock().unwrap().push(block_root);
             Ok(())
         }
+    }
+
+    /// A gossiped attester slashing's validators are marked once, whatever
+    /// number of slashings names them.
+    #[test]
+    fn an_attester_slashings_validators_are_marked_equivocating_once() {
+        let mut server = beacon_server(beacon_store_at_slot_10());
+        assert_eq!(server.mark_equivocating(&[3, 7]), 2);
+        assert_eq!(server.mark_equivocating(&[7, 9, 9]), 1);
+        for index in [3, 7, 9] {
+            assert!(server.store.is_equivocating(index));
+        }
+        assert!(!server.store.is_equivocating(4));
     }
 
     /// `beacon_server(store)` with a [`RecordingP2P`] wired in as its p2p ref.

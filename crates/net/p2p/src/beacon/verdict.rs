@@ -1598,6 +1598,7 @@ mod tests {
         Envelope,
         PayloadAttestation,
         ProposerPreferences(u64),
+        AttesterSlashing(Vec<u64>),
     }
 
     /// A chain actor stand-in that reports only the gloas deliveries.
@@ -1656,6 +1657,13 @@ mod tests {
             _attesting_indices: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
             _arrival: AggregateArrival,
         ) -> Result<(), ActorError> {
+            Ok(())
+        }
+        fn new_attester_slashing(
+            &self,
+            slashed: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            let _ = self.0.send(Sent::AttesterSlashing(slashed));
             Ok(())
         }
         fn new_pq_payload_attestation_message(
@@ -2045,12 +2053,13 @@ mod tests {
                 Default::default(),
             ))),
             Validated::Pq(Box::new(PqValidated::ProposerSlashing(Box::default()))),
-            Validated::Pq(Box::new(PqValidated::AttesterSlashing(Box::new(
-                pq::AttesterSlashing {
+            Validated::Pq(Box::new(PqValidated::AttesterSlashing {
+                slashing: Box::new(pq::AttesterSlashing {
                     attestation_1: indexed(),
                     attestation_2: indexed(),
-                },
-            )))),
+                }),
+                equivocators: Vec::new(),
+            })),
         ];
         for object in &operations {
             assert!(Arc::ptr_eq(
@@ -2617,5 +2626,94 @@ mod tests {
             attestation_before
         );
         drop(held);
+    }
+
+    /// An accepted PQ slashing is held for block production, and the
+    /// validators its stateful checks found convicted on the justified state
+    /// reach the chain actor, whose fork choice stops counting their votes.
+    /// One that was not accepted does neither, and one accepted with nobody
+    /// convicted there is pooled without a word to fork choice.
+    #[tokio::test]
+    async fn an_accepted_pq_slashing_is_pooled_and_its_validators_reach_fork_choice() {
+        use ethlambda_types::beacon::containers::pq;
+
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(GloasRecorder(sender)));
+        let indexed = |indices: Vec<u64>| pq::IndexedAttestation {
+            attesting_indices: indices.into(),
+            data: Default::default(),
+            proof: Default::default(),
+        };
+        let slashing_of = |first: Vec<u64>, second: Vec<u64>, equivocators: Vec<u64>| {
+            Validated::Pq(Box::new(PqValidated::AttesterSlashing {
+                slashing: Box::new(pq::AttesterSlashing {
+                    attestation_1: indexed(first),
+                    attestation_2: indexed(second),
+                }),
+                equivocators,
+            }))
+        };
+        let attester = || slashing_of(vec![3, 5, 9], vec![5, 9, 12], vec![5, 9]);
+        let proposer = || Validated::Pq(Box::new(PqValidated::ProposerSlashing(Box::default())));
+
+        for outcome in [
+            Outcome::Ignore(IgnoreReason::Overloaded),
+            Outcome::Reject(RejectReason::InvalidOperation),
+        ] {
+            attester().forward(&server, Instant::now(), outcome, None);
+            proposer().forward(&server, Instant::now(), outcome, None);
+        }
+        assert!(received.try_recv().is_err());
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .pq_attester_slashings()
+                .is_empty()
+        );
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .pq_proposer_slashings()
+                .is_empty()
+        );
+
+        attester().forward(&server, Instant::now(), Outcome::Accept, None);
+        proposer().forward(&server, Instant::now(), Outcome::Accept, None);
+        assert_eq!(received.try_recv(), Ok(Sent::AttesterSlashing(vec![5, 9])));
+        assert!(
+            received.try_recv().is_err(),
+            "a proposer slashing has no fork-choice rule"
+        );
+        assert_eq!(
+            server.store.operation_pool().pq_attester_slashings().len(),
+            1
+        );
+        assert_eq!(
+            server.store.operation_pool().pq_proposer_slashings().len(),
+            1
+        );
+        // Accepted on the head state, and not valid on the justified one.
+        slashing_of(vec![20], vec![20], Vec::new()).forward(
+            &server,
+            Instant::now(),
+            Outcome::Accept,
+            None,
+        );
+        assert!(received.try_recv().is_err());
+        assert_eq!(
+            server.store.operation_pool().pq_attester_slashings().len(),
+            2
+        );
+        // The BLS forks' lists are another pool.
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .attester_slashings()
+                .is_empty()
+        );
     }
 }

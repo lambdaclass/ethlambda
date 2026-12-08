@@ -59,9 +59,10 @@ use crate::beacon::helpers::misc::{
     compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
 };
 use crate::beacon::helpers::pq::{
-    compute_xmss_attestation_leaf_index, compute_xmss_leaf_index, get_aggregation_committee,
-    get_attestation_statements, get_attesting_indices, get_committee_indices,
-    is_valid_indexed_attestation, verify_aggregates, xmss_verify,
+    attestation_message, compute_xmss_attestation_leaf_index, compute_xmss_leaf_index,
+    get_aggregation_committee, get_attestation_statements, get_attesting_indices,
+    get_committee_indices, is_valid_indexed_attestation, pubkeys_of, verify_aggregates,
+    xmss_verify,
 };
 use crate::beacon::helpers::predicates::{is_slashable_attestation_data, is_slashable_validator};
 use crate::beacon::lean_boundary::lean_block_unreachable;
@@ -584,10 +585,88 @@ pub fn attester_slashing_stateful_checks(
     store: &Store,
     slashing: &pq::AttesterSlashing,
 ) -> Outcome {
+    match pq_head_state(store) {
+        Ok(state) => attester_slashing_checks_on(&state, slashing),
+        Err(outcome) => outcome,
+    }
+}
+
+/// [`attester_slashing_stateful_checks`], and for an accepted slashing the
+/// validators fork choice is to stop counting
+/// ([`attester_slashing_equivocators`]), both read off one head state.
+pub fn attester_slashing_verdict(
+    store: &Store,
+    slashing: &pq::AttesterSlashing,
+) -> (Outcome, Vec<ValidatorIndex>) {
     let state = match pq_head_state(store) {
         Ok(state) => state,
-        Err(outcome) => return outcome,
+        Err(outcome) => return (outcome, Vec::new()),
     };
+    let outcome = attester_slashing_checks_on(&state, slashing);
+    let equivocators = if outcome == Outcome::Accept {
+        attester_slashing_equivocators(store, &state, slashing)
+    } else {
+        Vec::new()
+    };
+    (outcome, equivocators)
+}
+
+/// Holds `slashing`, which [`attester_slashing_verdict`] accepted, for block
+/// production. Returns whether the pool keeps it: see
+/// `OperationPool::insert_pq_attester_slashing`, which weighs it against the
+/// slashings held by the validators the head state can still slash. The head
+/// state is read before the pool is locked.
+pub fn pool_attester_slashing(store: &Store, slashing: pq::AttesterSlashing) -> bool {
+    let head = pq_head_state(store).ok();
+    store
+        .operation_pool()
+        .insert_pq_attester_slashing(slashing, head.as_deref())
+}
+
+/// The validators fork choice marks equivocating for `slashing`, which
+/// `validated_on` (the head state) has just accepted.
+///
+/// The gossip rules judge a slashing on the head state, and the
+/// specification's `on_attester_slashing` judges it again on the *justified*
+/// state: its attestations must be valid indexed attestations there. Checking
+/// that directly would verify both proofs a second time. A proof proves one
+/// statement, the attesters' keys over the vote's signing root, so it holds
+/// on the justified state exactly when that state gives the same statement:
+/// every attester there under the same key, and the same domain for the
+/// vote. When it does, the answer is the validators both attestations name;
+/// when it does not, or there is no justified PQ state to read, nobody, and
+/// the slashing is still relayed and pooled on the head state's verdict.
+pub fn attester_slashing_equivocators(
+    store: &Store,
+    validated_on: &BeaconState,
+    slashing: &pq::AttesterSlashing,
+) -> Vec<ValidatorIndex> {
+    let justified_root = store.beacon_justified_checkpoint().root;
+    let Ok(Some(justified)) = store.get_state(&justified_root) else {
+        return Vec::new();
+    };
+    if !matches!(*justified, BeaconState::Pq(_)) {
+        return Vec::new();
+    }
+    let same_statement = [&slashing.attestation_1, &slashing.attestation_2]
+        .into_iter()
+        .all(|attestation| {
+            let message = |state: &BeaconState| attestation_message(state, &attestation.data).ok();
+            let keys = |state: &BeaconState| pubkeys_of(state, &attestation.attesting_indices).ok();
+            let on_justified = (message(&justified), keys(&justified));
+            on_justified.0.is_some()
+                && on_justified.1.is_some()
+                && on_justified == (message(validated_on), keys(validated_on))
+        });
+    if same_statement {
+        slashed_indices(slashing)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The rules that read `state`, the head's.
+fn attester_slashing_checks_on(state: &BeaconState, slashing: &pq::AttesterSlashing) -> Outcome {
     let attestations = [&slashing.attestation_1, &slashing.attestation_2];
     let validator_count = state.validator_count() as u64;
     // [REJECT] Every index is a validator.
@@ -600,7 +679,7 @@ pub fn attester_slashing_stateful_checks(
         return Outcome::Reject(RejectReason::UnknownValidator);
     }
     // [REJECT] At least one overlapping validator is slashable.
-    let current_epoch = get_current_epoch(&state);
+    let current_epoch = get_current_epoch(state);
     let any_slashable = slashed_indices(slashing).into_iter().any(|index| {
         state
             .validator(index)
@@ -613,7 +692,7 @@ pub fn attester_slashing_stateful_checks(
     // and unique, and its proof proves its attesters' signatures.
     if !attestations
         .iter()
-        .all(|attestation| matches!(is_valid_indexed_attestation(&state, attestation), Ok(true)))
+        .all(|attestation| matches!(is_valid_indexed_attestation(state, attestation), Ok(true)))
     {
         return Outcome::Reject(RejectReason::InvalidOperation);
     }
@@ -1355,6 +1434,176 @@ mod tests {
         assert_eq!(
             attester_slashing_stateful_checks(&store, &slashing(false)),
             Outcome::Reject(RejectReason::InvalidOperation)
+        );
+    }
+
+    /// Fork choice is told of an accepted slashing's validators only when
+    /// the justified state gives the proofs the statement the head state
+    /// did, which is when `on_attester_slashing` would accept them there.
+    #[test]
+    fn a_pq_attester_slashings_equivocators_are_judged_on_the_justified_state() {
+        let config = config();
+        let mut state = pq_state(&config);
+        let slashed = 5;
+        let epoch = compute_epoch_at_slot(state.slot());
+        let leaf = compute_xmss_attestation_leaf_index(epoch).unwrap();
+        let secret = key(slashed, leaf, leaf);
+        set_key(&mut state, slashed, &secret);
+        state.apply_pending_mutations();
+        // The test store's head block is also its justified checkpoint's.
+        let store = store_with(&config, &state);
+        assert_eq!(store.beacon_justified_checkpoint().root, BLOCK);
+        let indexed = |root_byte: u8, proven: bool| {
+            let mut data = data(&state);
+            data.beacon_block_root = Root::repeat_byte(root_byte);
+            let domain = get_domain(&state, DOMAIN_BEACON_ATTESTER, Some(epoch));
+            let root = compute_signing_root(data.hash_tree_root(), domain);
+            let proof = if proven {
+                sign(&secret, root, leaf).0.to_vec()
+            } else {
+                Vec::new()
+            };
+            pq::IndexedAttestation {
+                attesting_indices: vec![slashed].into(),
+                data,
+                proof: proof.try_into().unwrap(),
+            }
+        };
+        let slashing = |proven| pq::AttesterSlashing {
+            attestation_1: indexed(1, true),
+            attestation_2: indexed(2, proven),
+        };
+
+        // The justified state knows the validator under the key that signed.
+        assert_eq!(
+            attester_slashing_verdict(&store, &slashing(true)),
+            (Outcome::Accept, vec![slashed])
+        );
+        // A slashing the head state refuses convicts nobody.
+        assert_eq!(
+            attester_slashing_verdict(&store, &slashing(false)),
+            (Outcome::Reject(RejectReason::InvalidOperation), Vec::new())
+        );
+
+        // Accepted on a state where the index is another key's: on the
+        // justified state the proofs would not verify, so nobody is marked.
+        let mut another_key = state.clone();
+        set_key(&mut another_key, slashed, &key(slashed + 1, leaf, leaf));
+        another_key.apply_pending_mutations();
+        assert!(attester_slashing_equivocators(&store, &another_key, &slashing(true)).is_empty());
+
+        // Accepted on a state that signs the vote under another fork version.
+        let mut another_fork = state.clone();
+        another_fork.fork_mut().current_version = config.eip8483_fork_version;
+        another_fork.apply_pending_mutations();
+        assert!(attester_slashing_equivocators(&store, &another_fork, &slashing(true)).is_empty());
+
+        // No justified state to read.
+        let stateless = store_with_config(0, config.clone());
+        assert!(attester_slashing_equivocators(&stateless, &state, &slashing(true)).is_empty());
+    }
+
+    /// A PQ attester slashing with real leanVM proofs, from the gossip rules
+    /// to the block: accepted with the validators fork choice stops counting,
+    /// packed by block production, and applied by the state transition; with
+    /// a proof that is not one, refused. The other slashing tests run on the
+    /// reference backend, whose proofs are the signatures themselves.
+    ///
+    /// Ignored by a plain `cargo test`: it installs leanVM as the process's
+    /// proof backend, which the other tests of this binary must not run on,
+    /// and takes minutes unoptimized. `make test-consensus` runs it by name,
+    /// alone in its process.
+    #[test]
+    #[ignore = "installs leanVM process-wide: `make test-consensus` runs it by name"]
+    fn leanvm_pq_attester_slashing_is_accepted_packed_and_processed() {
+        use crate::beacon::helpers::accessors::ActiveBalanceCache;
+        use crate::beacon::pq_block_production::{PqSlashings, pack_pq_slashings};
+
+        stark::install_leanvm(stark::leanvm::LeanVmConfig::default())
+            .expect("leanVM installs in a process that proved nothing yet");
+        assert_eq!(stark::backend_name(), "leanvm");
+
+        let config = config();
+        let mut state = pq_state(&config);
+        let equivocators: [ValidatorIndex; 2] = [5, 6];
+        let epoch = compute_epoch_at_slot(state.slot());
+        let leaf = compute_xmss_attestation_leaf_index(epoch).unwrap();
+        let secrets = equivocators.map(|index| key(index, leaf, leaf));
+        for (index, secret) in equivocators.iter().zip(&secrets) {
+            set_key(&mut state, *index, secret);
+        }
+        state.apply_pending_mutations();
+        let store = store_with(&config, &state);
+        let domain = get_domain(&state, DOMAIN_BEACON_ATTESTER, Some(epoch));
+        let indexed = |root_byte: u8| {
+            let mut data = data(&state);
+            data.beacon_block_root = Root::repeat_byte(root_byte);
+            let root = compute_signing_root(data.hash_tree_root(), domain);
+            let statement = stark::AggregateStatement {
+                pubkeys: secrets
+                    .iter()
+                    .map(|secret| secret.public_key().to_bytes())
+                    .collect(),
+                leaf_index: leaf,
+                message: root.0,
+            };
+            let signatures = secrets
+                .iter()
+                .map(|secret| sign(secret, root, leaf).0.to_vec())
+                .collect();
+            let proof = stark::prove_aggregates(&[statement], &[signatures])
+                .expect("leanVM proves two signatures");
+            pq::IndexedAttestation {
+                attesting_indices: equivocators.to_vec().into(),
+                data,
+                proof: proof
+                    .try_into()
+                    .expect("a proof within the container's bound"),
+            }
+        };
+        let slashing = pq::AttesterSlashing {
+            attestation_1: indexed(1),
+            attestation_2: indexed(2),
+        };
+
+        // Gossip, and the Beacon API's pool route, which runs the same rules.
+        let seen = SeenOperations::default();
+        assert_eq!(attester_slashing_cheap_checks(&seen, &slashing), Ok(()));
+        assert_eq!(
+            attester_slashing_verdict(&store, &slashing),
+            (Outcome::Accept, equivocators.to_vec())
+        );
+        // The second vote's proof standing in for the first's.
+        let mut swapped = slashing.clone();
+        swapped.attestation_1.proof = slashing.attestation_2.proof.clone();
+        assert_eq!(
+            attester_slashing_verdict(&store, &swapped),
+            (Outcome::Reject(RejectReason::InvalidOperation), Vec::new())
+        );
+
+        // Block production packs it, and the state transition applies it.
+        let pooled = PqSlashings {
+            proposer_slashings: Vec::new(),
+            attester_slashings: vec![swapped, slashing.clone()],
+        };
+        let packed = pack_pq_slashings(&state, pooled, &config);
+        assert_eq!(packed.attester_slashings, vec![slashing.clone()]);
+        let mut post = state.clone();
+        let balances = ActiveBalanceCache::default();
+        stf::pq::process_attester_slashing(&mut post, &slashing, &config, &balances)
+            .expect("a packed attester slashing is valid");
+        post.apply_pending_mutations();
+        for index in equivocators {
+            assert!(post.validator(index).unwrap().slashed);
+        }
+        // Slashed, they leave nothing to pack.
+        let again = PqSlashings {
+            proposer_slashings: Vec::new(),
+            attester_slashings: vec![slashing],
+        };
+        assert_eq!(
+            pack_pq_slashings(&post, again, &config),
+            PqSlashings::default()
         );
     }
 
