@@ -152,8 +152,8 @@ This branch is one arm of pq-devnet-2's transport comparison: three networks
 with the same validators and node layout that differ only in how an
 aggregate's proof travels. `pq-devnet-2` gossips aggregates,
 `pq-devnet-2-waggle` broadcasts them over Waggle (EIP-8529, "WOOF"), and
-`pq-devnet-2-waggle-announce-pull` does the same with pushing left to the
-aggregator. The transport is the branch's, not a flag's: an image built from
+`pq-devnet-2-wap` (Waggle, announce and pull) does the same with pushing left
+to the aggregator. The transport is the branch's, not a flag's: an image built from
 it broadcasts aggregates this way and no other.
 
 A PQ digest therefore has no gossipsub `beacon_aggregate_and_proof` topic
@@ -216,7 +216,7 @@ What the two Waggle branches differ in is two constants in
 | Branch | `PUSH_PHASE` | `REQUEST_DELAY` |
 | --- | --- | --- |
 | `pq-devnet-2-waggle` | 250 ms | 100 ms |
-| `pq-devnet-2-waggle-announce-pull` | 0 | 0 |
+| `pq-devnet-2-wap` | 0 | 0 |
 
 For `PUSH_PHASE` after an aggregate's first chunk arrived, a node pushes the
 chunks it gets on to two peers; after it, chunks are only announced and
