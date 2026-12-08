@@ -167,10 +167,10 @@ pub(crate) struct ValidatorOptions {
     #[arg(long, default_value = "false")]
     pub(crate) init_slashing_protection: bool,
 
-    /// Doppelganger protection: sign no attestation or block for a validator
-    /// until the beacon node has seen it stay silent for a full epoch, and
-    /// stop if it sees one of them act meanwhile, since that is another
-    /// client running the same key.
+    /// Doppelganger protection: sign no attestation or block (at PQ, no
+    /// message at all) for a validator until the beacon node has seen it stay
+    /// silent for a full epoch, and stop if it sees one of them act
+    /// meanwhile, since that is another client running the same key.
     ///
     /// Applies at every start and to every key the keymanager API imports.
     /// The price is two to three epochs of missed attestations each time; at

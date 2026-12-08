@@ -537,7 +537,10 @@ via `BlockRoots`, so a losing sibling's columns are stored but never served.
 not even the finalized-window pruning `LiveChain` and `BlockProof` get: every
 sidecar this node has ever custodied is kept forever, by design, until a
 pruner is written (`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS` is the
-epoch depth spec gives a future one permission to prune below). That makes it
+epoch depth spec gives a future one permission to prune below; the node
+already reads it from the network's config for the availability boundary, so
+a network that shortens it, as pq-devnet-2 does to 256, is no longer held
+for columns below it, but still keeps every column it stored). That makes it
 the one table whose size a long-running node must actually watch rather than
 assume bounded: at the blob cap this is roughly 360 KB per slot across the
 columns this node custodies, nearer 1 GB per day at current mainnet blob

@@ -47,7 +47,10 @@ use ethlambda_engine::{EngineClient, types::ClientVersionV1};
 use ethlambda_state_transition::beacon::{
     builder_market::SharedPqBuilderMarket,
     helpers::pq::is_valid_vrf_proof,
-    pq_block_production::{PqBlockInputs, assemble_pq_block, parse_pq_execution_requests},
+    pq_block_production::{
+        PqBlockInputs, PqProduced, PqSlashings, assemble_pq_block, pack_pq_slashings,
+        parse_pq_execution_requests,
+    },
 };
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::{
@@ -301,54 +304,138 @@ async fn produce(
     };
     let execution_requests = parse_pq_execution_requests(&built.execution_requests)
         .map_err(|_| ApiError::Internal("the execution client's request list is malformed"))?;
-    let inputs = PqBlockInputs {
-        randao_reveal,
-        graffiti,
-        attestations,
-        proof,
-        parent_execution_requests: parent_requests,
-        execution_payload: built.execution_payload,
-        blob_kzg_commitments: built.blobs_bundle.commitments,
-        execution_requests,
+    // Packing the slashings and assembling the block verify proofs (each
+    // packed attester slashing's two, once to choose it and once in
+    // `process_block`, and the merged attestation proof), so both run off
+    // the async threads.
+    let assembly = {
+        let store = store.clone();
+        let execution_payload = built.execution_payload;
+        let blob_kzg_commitments = built.blobs_bundle.commitments;
+        tokio::task::spawn_blocking(move || {
+            let slashings = slashings_for_block(&store, &state, &config);
+            let inputs = PqBlockInputs {
+                randao_reveal,
+                graffiti,
+                slashings,
+                attestations,
+                proof,
+                parent_execution_requests: parent_requests,
+                execution_payload,
+                blob_kzg_commitments,
+                execution_requests,
+            };
+            assemble_with_fallbacks(&state, inputs, &config)
+        })
+        .await
     };
-    // `process_block` runs `process_stark` on the merged proof: one that does
-    // not prove the packed attestations fails here, and the block is built
-    // again without them.
-    let fallback = (!inputs.attestations.is_empty()).then(|| PqBlockInputs {
-        attestations: Vec::new(),
-        proof: Vec::new(),
-        ..inputs.clone()
-    });
-    let produced = match assemble_pq_block(&state, inputs, &config, Default::default()) {
-        Ok(produced) => {
-            // The block carries what was selected.
-            record_proposal_selection(slot, selection);
-            produced
+    let (produced, as_selected) = match assembly {
+        Ok(Ok(assembled)) => assembled,
+        Ok(Err(err)) => {
+            warn!(%slot, %err, "The PQ block failed to build");
+            return Err(ApiError::Internal("the block failed to build"));
         }
         Err(err) => {
-            let Some(fallback) = fallback else {
-                warn!(%slot, %err, "The PQ block failed to build");
-                return Err(ApiError::Internal("the block failed to build"));
-            };
-            warn!(%slot, %err, "The PQ block failed to build with its attestations; building it without");
-            let produced = assemble_pq_block(&state, fallback, &config, Default::default())
-                .map_err(|err| {
-                    warn!(%slot, %err, "The PQ block failed to build");
-                    ApiError::Internal("the block failed to build")
-                })?;
-            // The block carries none of the selection.
-            record_proposal_selection(slot, proposal_selection(head_root, &[], &[]));
-            produced
+            warn!(%slot, %err, "The PQ block's assembly did not complete");
+            return Err(ApiError::Internal("the block failed to build"));
         }
     };
+    if as_selected {
+        // The block carries what was selected.
+        record_proposal_selection(slot, selection);
+    } else {
+        // The block carries none of the selection.
+        record_proposal_selection(slot, proposal_selection(head_root, &[], &[]));
+    }
     let attestations = produced.block.body.attestations.len();
+    let proposer_slashings = produced.block.body.proposer_slashings.len();
+    let attester_slashings = produced.block.body.attester_slashings.len();
     let graffiti = graffiti::display(&produced.block.body.graffiti);
-    info!(%slot, proposer, build_on_full, attestations, %graffiti, "Produced a PQ block");
+    info!(
+        %slot,
+        proposer,
+        build_on_full,
+        attestations,
+        proposer_slashings,
+        attester_slashings,
+        %graffiti,
+        "Produced a PQ block"
+    );
     let contents = pq::BlockContents {
         block: produced.block,
         execution_payload_envelope: produced.envelope,
     };
     Ok((contents, blobs))
+}
+
+/// The pooled slashings a PQ block at `state`'s slot carries
+/// ([`pack_pq_slashings`]), or none once the slot's merge budget has run out
+/// (`merge_budget`: three quarters of the attestation deadline). A packed
+/// attester slashing has both its proofs verified twice on the way into the
+/// block, and a block already that late must not be later for it: the
+/// slashings stay pooled for the next proposal.
+fn slashings_for_block(store: &Store, state: &BeaconState, config: &Config) -> PqSlashings {
+    let slot = state.slot();
+    let candidates = {
+        let pool = store.operation_pool();
+        PqSlashings {
+            proposer_slashings: pool.pq_proposer_slashings(),
+            attester_slashings: pool.pq_attester_slashings(),
+        }
+    };
+    if candidates == PqSlashings::default() {
+        return candidates;
+    }
+    if merge_budget(config, slot).is_none() {
+        warn!(%slot, "The PQ block is late; leaving the pooled slashings for a later one");
+        return PqSlashings::default();
+    }
+    pack_pq_slashings(state, candidates, config)
+}
+
+/// [`assemble_pq_block`], and whether the block carries the attestations
+/// that were selected for it.
+///
+/// `process_block` runs `process_stark` on the merged proof: one that does
+/// not prove the packed attestations fails there, and the block is built
+/// again without them. Should that fail too, it is built without its
+/// slashings as well: they were checked on the state before the block's own
+/// processing, so the block is the first place one can still fail.
+fn assemble_with_fallbacks(
+    state: &BeaconState,
+    inputs: PqBlockInputs,
+    config: &Config,
+) -> Result<(PqProduced, bool), ethlambda_state_transition::beacon::Error> {
+    let slot = state.slot();
+    let without_attestations = (!inputs.attestations.is_empty()).then(|| PqBlockInputs {
+        attestations: Vec::new(),
+        proof: Vec::new(),
+        ..inputs.clone()
+    });
+    let without_slashings = (inputs.slashings != PqSlashings::default()).then(|| PqBlockInputs {
+        attestations: Vec::new(),
+        proof: Vec::new(),
+        slashings: PqSlashings::default(),
+        ..inputs.clone()
+    });
+    let mut last = match assemble_pq_block(state, inputs, config, Default::default()) {
+        Ok(produced) => return Ok((produced, true)),
+        Err(err) => err,
+    };
+    for (fallback, without) in [
+        (without_attestations, "its attestations"),
+        (without_slashings, "its attestations and slashings"),
+    ] {
+        let Some(fallback) = fallback else {
+            continue;
+        };
+        warn!(%slot, err = %last, "The PQ block failed to build; building it without {without}");
+        match assemble_pq_block(state, fallback, config, Default::default()) {
+            Ok(produced) => return Ok((produced, false)),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
 }
 
 /// The attestations a PQ block at `state`'s slot packs and the merged proof

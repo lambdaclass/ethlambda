@@ -3636,7 +3636,7 @@ pub(crate) mod tests {
         .expect("swarm builds");
 
         let (swarm_stream, swarm_handle) =
-            crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new());
+            crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new(), None);
         crate::test_support::drain_swarm_events(swarm_stream);
 
         let discovery = crate::discovery::spawn_discovery(crate::discovery::DiscoverySpawnConfig {
@@ -3751,6 +3751,9 @@ pub(crate) mod tests {
             pq_builder_market: Default::default(),
             builder_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BUILDER_VALIDATION_PERMITS,
+            )),
+            operation_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::OPERATION_VALIDATION_PERMITS,
             )),
             sync_committee_pool: Default::default(),
             gossip_events: None,
