@@ -64,6 +64,7 @@ use crate::beacon::{
 use crate::shared::content::with_consensus_version;
 
 pub(crate) fn routes() -> Router<Store> {
+    let places = PqSlashingPlaces(Arc::new(Semaphore::new(PQ_SLASHING_SUBMISSIONS)));
     Router::new()
         .route(
             "/eth/v1/beacon/pool/proposer_slashings",
@@ -83,6 +84,7 @@ pub(crate) fn routes() -> Router<Store> {
             "/eth/v1/beacon/pool/bls_to_execution_changes",
             get(get_bls_to_execution_changes).post(post_bls_to_execution_changes),
         )
+        .layer(Extension(places))
 }
 
 /// The fork of the wall clock's current epoch, the Beacon API's "active
@@ -157,13 +159,29 @@ static PQ_ATTESTER_SLASHING_LIST: tokio::sync::Mutex<PqAttesterSlashingList> =
 /// handles, not copied under its lock, and written straight into the body on
 /// the blocking pool, one writer at a time.
 async fn pq_attester_slashing_list(store: &Store) -> Option<Bytes> {
+    pq_attester_slashing_list_in(&PQ_ATTESTER_SLASHING_LIST, store).await
+}
+
+/// [`pq_attester_slashing_list`], with the last list written kept in
+/// `written`.
+///
+/// The writer takes the lock on `written` with it and stores the body
+/// itself. A request can be dropped while its body is being written (the
+/// caller hung up); were the lock the request's, it would be released then
+/// with the writer still running and its body going nowhere, and the next
+/// request would start a second writer beside it. As it is, the next request
+/// waits for that writer and is served what it wrote.
+async fn pq_attester_slashing_list_in(
+    written: &'static tokio::sync::Mutex<PqAttesterSlashingList>,
+    store: &Store,
+) -> Option<Bytes> {
     #[derive(serde::Serialize)]
     struct List<'a> {
         version: &'static str,
         data: Vec<&'a pq::AttesterSlashing>,
     }
 
-    let mut written = PQ_ATTESTER_SLASHING_LIST.lock().await;
+    let mut written = written.lock().await;
     let held = store.operation_pool().shared_pq_attester_slashings();
     let roots: Vec<Root> = held.iter().map(|(root, _)| *root).collect();
     if let Some((listed, body)) = written.as_ref()
@@ -176,21 +194,21 @@ async fn pq_attester_slashing_list(store: &Store) -> Option<Bytes> {
             version: ForkName::Pq.as_str(),
             data: held.iter().map(|(_, slashing)| &**slashing).collect(),
         };
-        serde_json::to_vec(&list)
+        let body = Bytes::from(serde_json::to_vec(&list)?);
+        *written = Some((roots, body.clone()));
+        Ok::<_, serde_json::Error>(body)
     });
-    let body = match write.await {
-        Ok(Ok(body)) => Bytes::from(body),
+    match write.await {
+        Ok(Ok(body)) => Some(body),
         Ok(Err(err)) => {
             error!(%err, "Failed to write the PQ attester slashing list");
-            return None;
+            None
         }
         Err(err) => {
             error!(%err, "The task writing the PQ attester slashing list failed");
-            return None;
+            None
         }
-    };
-    *written = Some((roots, body.clone()));
-    Some(body)
+    }
 }
 
 async fn get_voluntary_exits(State(store): State<Store>) -> Response {
@@ -206,11 +224,12 @@ async fn get_bls_to_execution_changes(State(store): State<Store>) -> Response {
 async fn post_proposer_slashing(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
+    Extension(places): Extension<PqSlashingPlaces>,
     body: Bytes,
 ) -> Response {
     if active_fork(&store) == ForkName::Pq {
         let wrap = |slashing| PqSlashing::Proposer(Box::new(slashing));
-        return submit_pq::<pq::ProposerSlashing>(&store, &p2p, &body, wrap).await;
+        return submit_pq::<pq::ProposerSlashing>(&store, &p2p, &body, wrap, &places.0).await;
     }
     submit::<shared::ProposerSlashing>(&store, &p2p, &body, "proposer slashing", |op| {
         BeaconOperation::ProposerSlashing(op)
@@ -221,11 +240,12 @@ async fn post_proposer_slashing(
 async fn post_attester_slashing(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
+    Extension(places): Extension<PqSlashingPlaces>,
     body: Bytes,
 ) -> Response {
     if active_fork(&store) == ForkName::Pq {
         let wrap = |slashing| PqSlashing::Attester(Box::new(slashing));
-        return submit_pq::<pq::AttesterSlashing>(&store, &p2p, &body, wrap).await;
+        return submit_pq::<pq::AttesterSlashing>(&store, &p2p, &body, wrap, &places.0).await;
     }
     submit::<electra::AttesterSlashing>(&store, &p2p, &body, "attester slashing", |op| {
         BeaconOperation::AttesterSlashing(op)
@@ -343,6 +363,20 @@ const PQ_SLASHING_CHECK_WAIT: Duration = Duration::from_secs(10);
 static PQ_SLASHING_PERMITS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(PQ_SLASHING_CHECKS)));
 
+/// How many submitted PQ slashings the node holds at once, the one being
+/// validated and those waiting their turn.
+///
+/// A waiting submission keeps its request body and the slashing read from
+/// it, megabytes for an attester slashing, for up to
+/// [`PQ_SLASHING_CHECK_WAIT`]. Nothing else bounds how many wait, so one
+/// past this many is answered 503 at once, before its body is parsed. The
+/// bodies still arriving are the server's to bound, as for every route.
+const PQ_SLASHING_SUBMISSIONS: usize = 4;
+
+/// The places [`PQ_SLASHING_SUBMISSIONS`] counts, one set per router.
+#[derive(Clone)]
+struct PqSlashingPlaces(Arc<Semaphore>);
+
 /// Validates `operation` under the gossip rules, then pools and publishes it.
 async fn accept(
     store: &Store,
@@ -421,9 +455,10 @@ impl PqSlashing {
     }
 
     /// Whether the pool holds it already: this attester slashing, or a
-    /// slashing of this proposer. Such a submission was validated, pooled and
-    /// published once, and is answered without doing any of it again, so
-    /// repeating a request does not repeat its proof verification.
+    /// slashing of this proposer. Such a submission was validated, and
+    /// pooled after gossip delivered it or the p2p actor took it to publish,
+    /// and is answered without doing any of it again, so repeating a request
+    /// does not repeat its proof verification.
     fn is_pooled(&self, store: &Store) -> bool {
         let pool = store.operation_pool();
         match self {
@@ -435,13 +470,21 @@ impl PqSlashing {
     }
 }
 
-/// [`submit`] for one PQ slashing of type `T`.
+/// [`submit`] for one PQ slashing of type `T`, holding one of `places` from
+/// before the body is parsed until the answer, and answering 503 when none
+/// is free.
 async fn submit_pq<T: DeserializeOwned>(
     store: &Store,
     p2p: &RpcToP2PRef,
     body: &[u8],
     wrap: fn(T) -> PqSlashing,
+    places: &Semaphore,
 ) -> Response {
+    let Ok(_place) = places.try_acquire() else {
+        warn!("Too many submitted PQ slashings are held; refusing another");
+        let busy = "the node is holding as many PQ slashings as it validates; try again";
+        return ApiError::ServiceUnavailable(busy).into_response();
+    };
     let Ok(slashing) = serde_json::from_slice::<T>(body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
@@ -518,30 +561,28 @@ async fn accept_pq_within(
             "{kind} refused: {verdict}: {reason}"
         )));
     }
-    // Pooled as well as published, for the same reason as `accept`. A valid
-    // slashing the pool does not keep (it convicts nobody new, or the pool
-    // is full of slashings convicting more) is published all the same: other
-    // nodes' proposers may have room for it, and fork choice hears of it.
-    let (object, pooled) = match slashing {
-        PqSlashing::Proposer(slashing) => {
-            let pooled = store
-                .operation_pool()
-                .insert_pq_proposer_slashing((*slashing).clone());
-            (PqGossipObject::ProposerSlashing(slashing), pooled)
-        }
-        PqSlashing::Attester(slashing) => {
-            let pooled = store
-                .operation_pool()
-                .insert_pq_attester_slashing((*slashing).clone());
-            let object = PqGossipObject::AttesterSlashing {
-                slashing,
-                equivocators,
-            };
-            (object, pooled)
-        }
+    // Pooled as well as published, for the same reason as `accept`, and
+    // only once the p2p actor has it to publish: a slashing pooled ahead of a
+    // publish that failed would be answered as already pooled when the
+    // caller tried again, and never be published. A valid slashing the pool
+    // does not keep (it convicts nobody new, or the pool is full of
+    // slashings convicting more) is published all the same: other nodes'
+    // proposers may have room for it, and fork choice hears of it.
+    let object = match &slashing {
+        PqSlashing::Proposer(slashing) => PqGossipObject::ProposerSlashing(slashing.clone()),
+        PqSlashing::Attester(slashing) => PqGossipObject::AttesterSlashing {
+            slashing: slashing.clone(),
+            equivocators,
+        },
     };
     p2p.publish_pq_gossip(object)
         .map_err(|_| Rejection::Internal("the network actor is not running"))?;
+    let pooled = match slashing {
+        PqSlashing::Proposer(slashing) => store
+            .operation_pool()
+            .insert_pq_proposer_slashing(*slashing),
+        PqSlashing::Attester(slashing) => gossip::pq::pool_attester_slashing(store, *slashing),
+    };
     debug!(kind, pooled, "Accepted operation for gossip");
     Ok(())
 }
@@ -941,10 +982,13 @@ mod tests {
         let fixture = pq_fixture();
         let proposer = pq_proposer_slashing(3, false);
         let attester = pq_attester_slashing(&[4, 5], [2, 2]);
+        assert!(gossip::pq::pool_attester_slashing(
+            &fixture.store,
+            attester.clone()
+        ));
         {
             let mut pool = fixture.store.operation_pool();
             assert!(pool.insert_pq_proposer_slashing(proposer.clone()));
-            assert!(pool.insert_pq_attester_slashing(attester.clone()));
             assert!(pool.insert_proposer_slashing(Default::default()));
         }
 
@@ -963,10 +1007,7 @@ mod tests {
         let (_, _, again) = get(&fixture, ATTESTER_SLASHINGS).await;
         assert_eq!(again, json);
         let another = pq_attester_slashing(&[6], [3, 3]);
-        let added = fixture
-            .store
-            .operation_pool()
-            .insert_pq_attester_slashing(another.clone());
+        let added = gossip::pq::pool_attester_slashing(&fixture.store, another.clone());
         assert!(added);
         let (_, _, json) = get(&fixture, ATTESTER_SLASHINGS).await;
         let listed = json["data"].as_array().expect("a list");
@@ -1057,6 +1098,59 @@ mod tests {
             accept_pq_within(&fixture.store, &network, slashing(), permits.clone(), wait).await;
         assert!(matches!(judged, Err(Rejection::Refused(_))));
         assert_eq!(permits.available_permits(), 1, "the check gave it back");
+    }
+
+    /// The node holds a bounded number of submitted PQ slashings at once.
+    /// One more is answered 503 before its body is parsed, where with a
+    /// place free the same body is read and refused for what it is.
+    #[tokio::test]
+    async fn a_pq_slashing_submitted_with_no_place_free_is_turned_away_unread() {
+        let fixture = pq_fixture();
+        let network: RpcToP2PRef = fixture.network.clone();
+        let wrap = |slashing| PqSlashing::Attester(Box::new(slashing));
+        let submit = |places: Arc<Semaphore>| {
+            let (store, network) = (fixture.store.clone(), network.clone());
+            async move {
+                let body = b"not a slashing";
+                submit_pq::<pq::AttesterSlashing>(&store, &network, body, wrap, &places).await
+            }
+        };
+        let places = Arc::new(Semaphore::new(1));
+
+        let held = places.clone().acquire_owned().await.unwrap();
+        let turned_away = submit(places.clone()).await;
+        assert_eq!(turned_away.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        drop(held);
+        let read = submit(places.clone()).await;
+        assert_eq!(read.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(places.available_permits(), 1, "the answer gave it back");
+    }
+
+    /// A list request dropped while its body is being written (the caller
+    /// hung up) leaves the lock with the writer, which stores what it wrote:
+    /// the next request waits for it and starts no second writer.
+    #[tokio::test]
+    async fn a_dropped_list_request_leaves_the_lock_and_the_list_to_its_writer() {
+        let fixture = pq_fixture();
+        let slashing = pq_attester_slashing(&[4, 5], [2, 2]);
+        let root = slashing.hash_tree_root();
+        assert!(gossip::pq::pool_attester_slashing(&fixture.store, slashing));
+        let written: &'static tokio::sync::Mutex<PqAttesterSlashingList> =
+            Box::leak(Box::new(tokio::sync::Mutex::new(None)));
+        {
+            let request = pq_attester_slashing_list_in(written, &fixture.store);
+            tokio::pin!(request);
+            // Polled once, which starts the writer, and dropped.
+            tokio::select! {
+                biased;
+                _ = &mut request => {}
+                () = std::future::ready(()) => {}
+            }
+        }
+        let listed = written.lock().await;
+        let (roots, _) = listed.as_ref().expect("the writer stored its list");
+        assert_eq!(*roots, vec![root]);
     }
 
     /// The other forks' slashing has a BLS signature where PQ's has a proof,
@@ -1166,7 +1260,23 @@ mod tests {
         );
         assert!(fixture.network.pq_gossip.lock().unwrap().is_empty());
 
+        // With the p2p actor stopped a valid one is not published, and so
+        // not pooled either: pooled, the retry would be answered from the
+        // pool and the slashing never published.
         let body = serde_json::to_vec(&slashing(true)).unwrap();
+        let stopped = &fixture.network.fail_operations;
+        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (status, _) = post(&fixture, ATTESTER_SLASHINGS, body.clone()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            fixture
+                .store
+                .operation_pool()
+                .pq_attester_slashings()
+                .is_empty()
+        );
+        stopped.store(false, std::sync::atomic::Ordering::Relaxed);
+
         let (status, _) = post(&fixture, ATTESTER_SLASHINGS, body.clone()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(

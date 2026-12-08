@@ -135,9 +135,24 @@ impl OperationPool {
     ///   repeating validators already convicted push out the only evidence
     ///   against others.
     ///
+    /// An exchange counts only the validators `head`, the head state the
+    /// gossip rules accepted the slashing on, can still slash. The rules ask
+    /// for one such validator, so a slashing may name any number that are
+    /// slashed already, or withdrawable: counted, those would let a slashing
+    /// convicting one new validator push out the only evidence against
+    /// several. A validator `head` does not know counts, and so does every
+    /// validator when there is no head state to ask. While there is room the
+    /// head is not asked: a slashing whose validators a head block has
+    /// already slashed is back in demand when that block is reorged out. A
+    /// full pool gives that up, for what the head has a use for.
+    ///
     /// Gossip's seen record keeps a peer from sending either again, so what
     /// is refused or pushed out here is not offered a second time.
-    pub fn insert_pq_attester_slashing(&mut self, slashing: pq::AttesterSlashing) -> bool {
+    pub fn insert_pq_attester_slashing(
+        &mut self,
+        slashing: pq::AttesterSlashing,
+        head: Option<&BeaconState>,
+    ) -> bool {
         let key = slashing.hash_tree_root();
         if self.pq_attester_slashings.contains_key(&key) {
             return false;
@@ -150,14 +165,23 @@ impl OperationPool {
             }
         }
         let convicts: HashSet<ValidatorIndex> = pq_slashed_indices(&slashing).collect();
-        let gained = convicts
-            .iter()
-            .filter(|index| !convicted_by.contains_key(index))
-            .count();
-        if gained == 0 {
+        let new_convictions = || {
+            convicts
+                .iter()
+                .filter(|index| !convicted_by.contains_key(index))
+        };
+        if new_convictions().next().is_none() {
             return false;
         }
         if self.pq_attester_slashings.len() >= MAX_PQ_ATTESTER_SLASHINGS {
+            let slashable = |index: ValidatorIndex| {
+                !head.is_some_and(|head| {
+                    let epoch = compute_epoch_at_slot(head.slot());
+                    head.validator(index)
+                        .is_ok_and(|validator| is_past_slashing(validator, epoch))
+                })
+            };
+            let gained = new_convictions().filter(|index| slashable(**index)).count();
             // What losing each slashing held would cost, the least first,
             // and among equals the lowest root.
             let cheapest = self
@@ -165,7 +189,11 @@ impl OperationPool {
                 .iter()
                 .map(|(root, held)| {
                     let lost = pq_slashed_indices(held)
-                        .filter(|index| convicted_by[index] == 1 && !convicts.contains(index))
+                        .filter(|index| {
+                            convicted_by[index] == 1
+                                && !convicts.contains(index)
+                                && slashable(*index)
+                        })
                         .count();
                     (lost, *root)
                 })
@@ -478,8 +506,8 @@ mod tests {
             pool.insert_pq_proposer_slashing(pq_proposer_slashing(index, 1));
             pool.insert_attester_slashing(attester_slashing(&[index], &[index], 1));
         }
-        pool.insert_pq_attester_slashing(pq_attester_slashing(&[0], &[0], 1));
-        pool.insert_pq_attester_slashing(pq_attester_slashing(&[5], &[5], 1));
+        hold(&mut pool, pq_attester_slashing(&[0], &[0], 1));
+        hold(&mut pool, pq_attester_slashing(&[5], &[5], 1));
 
         pool.prune(&state_with(vec![pending]));
         assert_eq!(pool.voluntary_exits().len(), 2);
@@ -580,9 +608,15 @@ mod tests {
         assert!(pool.insert_pq_proposer_slashing(pq_proposer_slashing(0, 1)));
         assert!(!pool.insert_pq_proposer_slashing(pq_proposer_slashing(0, 2)));
         assert!(pool.insert_pq_proposer_slashing(pq_proposer_slashing(1, 1)));
-        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[1], &[1], 1)));
-        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[0, 1, 2], &[1, 2], 1)));
-        assert!(!pool.insert_pq_attester_slashing(pq_attester_slashing(&[0, 1, 2], &[1, 2], 1)));
+        assert!(hold(&mut pool, pq_attester_slashing(&[1], &[1], 1)));
+        assert!(hold(
+            &mut pool,
+            pq_attester_slashing(&[0, 1, 2], &[1, 2], 1)
+        ));
+        assert!(!hold(
+            &mut pool,
+            pq_attester_slashing(&[0, 1, 2], &[1, 2], 1)
+        ));
         assert!(pool.proposer_slashings().is_empty());
         assert!(pool.attester_slashings().is_empty());
 
@@ -606,12 +640,18 @@ mod tests {
         );
     }
 
+    /// Pools `slashing` with no head state to ask, so every validator it
+    /// names counts.
+    fn hold(pool: &mut OperationPool, slashing: pq::AttesterSlashing) -> bool {
+        pool.insert_pq_attester_slashing(slashing, None)
+    }
+
     /// `pairs` slashings, each convicting two validators of its own (`2 *
     /// pair` and the next), from `first_pair` on.
     fn fill_with_pairs(pool: &mut OperationPool, first_pair: u64, pairs: usize) {
         for pair in first_pair..first_pair + pairs as u64 {
             let indices = [2 * pair, 2 * pair + 1];
-            assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&indices, &indices, 0)));
+            assert!(hold(pool, pq_attester_slashing(&indices, &indices, 0)));
         }
     }
 
@@ -631,7 +671,7 @@ mod tests {
         let mut pool = OperationPool::default();
         // One convicting a single validator, the rest two each.
         let single = pq_attester_slashing(&[1000], &[1000], 0);
-        assert!(pool.insert_pq_attester_slashing(single.clone()));
+        assert!(hold(&mut pool, single.clone()));
         fill_with_pairs(&mut pool, 1, MAX_PQ_ATTESTER_SLASHINGS - 1);
         assert_eq!(
             pool.pq_attester_slashings().len(),
@@ -639,12 +679,12 @@ mod tests {
         );
 
         // One conviction gained for the one the cheapest loss costs: not kept.
-        assert!(!pool.insert_pq_attester_slashing(pq_attester_slashing(&[2000], &[2000], 0)));
+        assert!(!hold(&mut pool, pq_attester_slashing(&[2000], &[2000], 0)));
         assert!(pool.pq_attester_slashings().contains(&single));
 
         // Three gained for one lost: it takes that slashing's place.
         let wider = pq_attester_slashing(&[3000, 3001, 3002], &[3000, 3001, 3002], 0);
-        assert!(pool.insert_pq_attester_slashing(wider.clone()));
+        assert!(hold(&mut pool, wider.clone()));
         let held = pool.pq_attester_slashings();
         assert_eq!(held.len(), MAX_PQ_ATTESTER_SLASHINGS);
         assert!(held.contains(&wider));
@@ -660,21 +700,24 @@ mod tests {
     fn a_full_pq_attester_slashing_pool_never_convicts_fewer_validators() {
         let mut pool = OperationPool::default();
         // The review's case: {1, 2} and {3, 4, 7} held, {3, 4, 6} arriving.
-        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[1, 2], &[1, 2], 0)));
+        assert!(hold(&mut pool, pq_attester_slashing(&[1, 2], &[1, 2], 0)));
         let overlapped = pq_attester_slashing(&[3, 4, 7], &[3, 4, 7], 0);
-        assert!(pool.insert_pq_attester_slashing(overlapped));
+        assert!(hold(&mut pool, overlapped));
         fill_with_pairs(&mut pool, 100, MAX_PQ_ATTESTER_SLASHINGS - 2);
         let before = pq_convicted(&pool);
 
         // Gains validator 6. The cheapest loss is {3, 4, 7}, which costs
         // validator 7 alone, so there is nothing to win: every other
         // slashing held costs two.
-        assert!(!pool.insert_pq_attester_slashing(pq_attester_slashing(&[3, 4, 6], &[3, 4, 6], 0)));
+        assert!(!hold(
+            &mut pool,
+            pq_attester_slashing(&[3, 4, 6], &[3, 4, 6], 0)
+        ));
         assert_eq!(pq_convicted(&pool), before);
 
         // Gains 6 and 8 for the loss of 7: taken, in place of {3, 4, 7}.
         let better = pq_attester_slashing(&[3, 4, 6, 8], &[3, 4, 6, 8], 0);
-        assert!(pool.insert_pq_attester_slashing(better));
+        assert!(hold(&mut pool, better));
         let after = pq_convicted(&pool);
         assert_eq!(after.len(), before.len() + 1);
         assert!(after.is_superset(&HashSet::from([1, 2, 3, 4, 6, 8])));
@@ -683,11 +726,11 @@ mod tests {
         // A slashing all of whose validators others also convict costs
         // nothing to lose: one new validator is enough to take its place.
         let mut pool = OperationPool::default();
-        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[1], &[1], 0)));
-        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[1, 2], &[1, 2], 0)));
+        assert!(hold(&mut pool, pq_attester_slashing(&[1], &[1], 0)));
+        assert!(hold(&mut pool, pq_attester_slashing(&[1, 2], &[1, 2], 0)));
         fill_with_pairs(&mut pool, 100, MAX_PQ_ATTESTER_SLASHINGS - 2);
         let before = pq_convicted(&pool);
-        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[9], &[9], 0)));
+        assert!(hold(&mut pool, pq_attester_slashing(&[9], &[9], 0)));
         assert_eq!(pq_convicted(&pool).len(), before.len() + 1);
         assert_eq!(
             pool.pq_attester_slashings().len(),
@@ -695,18 +738,64 @@ mod tests {
         );
     }
 
+    /// The gossip rules ask a slashing for one validator still slashable, so
+    /// it may name any number that are slashed already. In a full pool those
+    /// win it nothing, and cost nothing to lose.
+    #[test]
+    fn a_full_pq_attester_slashing_pool_counts_only_validators_still_slashable() {
+        // Validators 1 to 5 are slashed on the head; the rest are not.
+        let slashed = Validator {
+            slashed: true,
+            ..active_validator()
+        };
+        let mut validators = vec![active_validator()];
+        validators.extend(std::iter::repeat_n(slashed, 5));
+        let head = state_with(validators);
+        let head = Some(&head);
+
+        let mut pool = OperationPool::default();
+        fill_with_pairs(&mut pool, 100, MAX_PQ_ATTESTER_SLASHINGS);
+        let before = pq_convicted(&pool);
+        // Six validators nothing held convicts, one of them slashable: no
+        // match for the two any slashing held would cost.
+        let padded = pq_attester_slashing(&[1, 2, 3, 4, 5, 60], &[1, 2, 3, 4, 5, 60], 0);
+        assert!(!pool.insert_pq_attester_slashing(padded, head));
+        assert_eq!(pq_convicted(&pool), before);
+        // Three that are slashable are.
+        let wider = pq_attester_slashing(&[60, 61, 62], &[60, 61, 62], 0);
+        assert!(pool.insert_pq_attester_slashing(wider, head));
+
+        // A slashing held whose validators the head has all slashed costs
+        // nothing to lose: one slashable validator takes its place.
+        let mut pool = OperationPool::default();
+        let spent = pq_attester_slashing(&[1, 2, 3], &[1, 2, 3], 0);
+        let spent_root = spent.hash_tree_root();
+        assert!(pool.insert_pq_attester_slashing(spent, head));
+        fill_with_pairs(&mut pool, 100, MAX_PQ_ATTESTER_SLASHINGS - 1);
+        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[70], &[70], 0), head));
+        assert!(!pool.holds_pq_attester_slashing(&spent_root));
+        assert_eq!(
+            pool.pq_attester_slashings().len(),
+            MAX_PQ_ATTESTER_SLASHINGS
+        );
+
+        // With room, the head is not asked: its block may be reorged out.
+        let mut pool = OperationPool::default();
+        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[1, 2], &[1, 2], 0), head));
+    }
+
     /// A slashing whose validators the pool's slashings already convict adds
     /// nothing a block could use, whatever votes it shows.
     #[test]
     fn a_pq_attester_slashing_convicting_nobody_new_is_not_held() {
         let mut pool = OperationPool::default();
-        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[1, 2], &[1, 2], 0)));
-        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[3], &[3], 0)));
+        assert!(hold(&mut pool, pq_attester_slashing(&[1, 2], &[1, 2], 0)));
+        assert!(hold(&mut pool, pq_attester_slashing(&[3], &[3], 0)));
         // Other votes, the same validators.
-        assert!(!pool.insert_pq_attester_slashing(pq_attester_slashing(&[1], &[1], 5)));
-        assert!(!pool.insert_pq_attester_slashing(pq_attester_slashing(&[2, 3], &[2, 3], 5)));
+        assert!(!hold(&mut pool, pq_attester_slashing(&[1], &[1], 5)));
+        assert!(!hold(&mut pool, pq_attester_slashing(&[2, 3], &[2, 3], 5)));
         // One validator more.
-        assert!(pool.insert_pq_attester_slashing(pq_attester_slashing(&[3, 4], &[3, 4], 5)));
+        assert!(hold(&mut pool, pq_attester_slashing(&[3, 4], &[3, 4], 5)));
         assert_eq!(pool.pq_attester_slashings().len(), 3);
     }
 

@@ -580,7 +580,8 @@ pub(crate) mod test_utils {
             std::sync::Mutex<Vec<ethlambda_types::beacon::containers::SignedBeaconBlock>>,
         pub(crate) sidecars:
             std::sync::Mutex<Vec<ethlambda_types::beacon::containers::DataColumnSidecar>>,
-        /// When set, `publish_beacon_operation` fails as a stopped actor would.
+        /// When set, `publish_beacon_operation` and `publish_pq_gossip` fail as
+        /// a stopped actor would.
         pub(crate) fail_operations: std::sync::atomic::AtomicBool,
         pub(crate) envelopes: std::sync::Mutex<
             Vec<(
@@ -616,6 +617,12 @@ pub(crate) mod test_utils {
             &self,
             object: ethlambda_network_api::PqGossipObject,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            if self
+                .fail_operations
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(spawned_concurrency::error::ActorError::ActorStopped);
+            }
             self.pq_gossip.lock().unwrap().push(object);
             Ok(())
         }

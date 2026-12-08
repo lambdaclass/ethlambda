@@ -335,9 +335,7 @@ impl PqValidated {
             ),
             Self::AttesterSlashing { slashing, .. } => (
                 beacon_topics::ATTESTER_SLASHING,
-                store
-                    .operation_pool()
-                    .insert_pq_attester_slashing((**slashing).clone()),
+                gossip::pq::pool_attester_slashing(store, (**slashing).clone()),
             ),
             _ => return,
         };

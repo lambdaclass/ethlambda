@@ -611,6 +611,18 @@ pub fn attester_slashing_verdict(
     (outcome, equivocators)
 }
 
+/// Holds `slashing`, which [`attester_slashing_verdict`] accepted, for block
+/// production. Returns whether the pool keeps it: see
+/// `OperationPool::insert_pq_attester_slashing`, which weighs it against the
+/// slashings held by the validators the head state can still slash. The head
+/// state is read before the pool is locked.
+pub fn pool_attester_slashing(store: &Store, slashing: pq::AttesterSlashing) -> bool {
+    let head = pq_head_state(store).ok();
+    store
+        .operation_pool()
+        .insert_pq_attester_slashing(slashing, head.as_deref())
+}
+
 /// The validators fork choice marks equivocating for `slashing`, which
 /// `validated_on` (the head state) has just accepted.
 ///

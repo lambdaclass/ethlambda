@@ -122,7 +122,12 @@ which PQ block production packs from. The attester slashings are capped at
 the held ones do not is not kept, and a full pool never comes to convict
 fewer: the newcomer replaces the held slashing the pool loses the fewest
 validators without (those only it convicts, and the newcomer does not), and
-only when the newcomer adds more validators than that. An attester slashing's validators are also reported to the
+only when the newcomer adds more validators than that. That exchange counts
+only validators the head state can still slash: the gossip rules ask a
+slashing for one, so it may name any number already slashed, which would
+otherwise let it push out the only evidence against others. While there is
+room the head is not asked, since a slashing whose validators a head block
+slashed is wanted again if that block is reorged out. An attester slashing's validators are also reported to the
 chain actor (`new_attester_slashing`), which marks them equivocating in fork
 choice, as `on_attester_slashing` does for one a block carries. That rule
 judges the slashing on the justified state where gossip judges it on the
