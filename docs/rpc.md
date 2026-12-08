@@ -668,9 +668,14 @@ the chain actor writes, so no request waits on the actor.
   BLS changes (one per validator), first one wins. Entries come from the four
   `pool/*` POST routes and from gossip P2P accepts, so each has passed the
   topic's gossip rules; the pool never checks a signature. Entries the
-  finalized state has made pointless are pruned (not the head's: an operation
-  a reorged-out block carried is wanted again, and gossip does not deliver
-  one twice); block production packs only what its own pre-state accepts.
+  finalized state has made pointless for good are pruned (not the head's: an
+  operation a reorged-out block carried is wanted again, and gossip does not
+  deliver one twice). One naming a validator the finalized state does not
+  hold yet, or one not active there yet, is kept, since the head judged it
+  and finality has only to catch up. Block production packs only what its
+  own pre-state accepts, and sets aside what that state already spent before
+  it bounds its scan, so spent entries waiting for finality do not hide the
+  ones behind them.
 - **`pool/proposer_slashings`, `pool/attester_slashings`, `pool/voluntary_exits`
   and `pool/bls_to_execution_changes`**: `GET` lists the pool. `POST` runs the
   specification's `validate_*_gossip` rule for the topic against the head's
@@ -679,7 +684,10 @@ the chain actor writes, so no request waits on the actor.
   before its BLS checks), pools the operation and gossips it on the topic. A
   rejected operation is a `400`. While the wall clock is in a PQ epoch the two
   slashing routes speak the PQ fork's containers on both verbs: `GET` lists the
-  pool's PQ slashings (`attester_slashings` under version `pq`), and `POST`
+  pool's PQ slashings (`attester_slashings` under version `pq`; that body,
+  over 100 MB when the pool is full of the largest slashings, is written
+  once per pool content, off the async threads, and shared by every request
+  until the pool changes), and `POST`
   reads a PQ `ProposerSlashing` or `AttesterSlashing`, runs PQ's gossip rules
   for it (its leanXMSS signatures or its two proofs are verified, off the
   async threads, one submission at a time: the others wait, and one that

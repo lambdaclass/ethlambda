@@ -118,10 +118,11 @@ the PQ builder market, which PQ block production does not read yet (it
 self-builds). A slashing goes into the operation pool, held apart from the
 other forks' (`OperationPool::pq_proposer_slashings`, `pq_attester_slashings`),
 which PQ block production packs from. The attester slashings are capped at
-`MAX_PQ_ATTESTER_SLASHINGS` (32, each up to 2.6 MiB): one that convicts nobody
-the held ones do not is not kept, and a full pool keeps the slashings
-convicting the most validators, the newcomer replacing the weakest held when
-it convicts more. An attester slashing's validators are also reported to the
+`MAX_PQ_ATTESTER_SLASHINGS` (32, each up to 2.5 MiB): one that convicts nobody
+the held ones do not is not kept, and a full pool never comes to convict
+fewer: the newcomer replaces the held slashing the pool loses the fewest
+validators without (those only it convicts, and the newcomer does not), and
+only when the newcomer adds more validators than that. An attester slashing's validators are also reported to the
 chain actor (`new_attester_slashing`), which marks them equivocating in fork
 choice, as `on_attester_slashing` does for one a block carries. That rule
 judges the slashing on the justified state where gossip judges it on the

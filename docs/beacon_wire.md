@@ -244,7 +244,10 @@ BLS checks. What Accepts goes into `Store::operation_pool`, which block
 production packs from (see [rpc.md](./rpc.md#validator-endpoints)). The pool
 is pruned against the finalized state, not the head's: an operation a head
 block carried is wanted again if that block is reorged out, and the seen
-record keeps peers from sending it twice. Fork choice hears of these forks'
+record keeps peers from sending it twice. Only what that state rules out for
+good is dropped (an exit already initiated, credentials already changed, a
+validator slashed or past its withdrawable epoch), never an operation for a
+validator it does not hold yet or that is not active in it yet. Fork choice hears of these forks'
 attester slashings only from blocks (PQ's reach it on gossip, see
 [beacon_pq.md](./beacon_pq.md)). The rules
 are electra's shapes against an electra or fulu head: under a gloas head every

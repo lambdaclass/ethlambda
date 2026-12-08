@@ -49,7 +49,7 @@ use ethlambda_types::beacon::{
     containers::{capella::SignedBLSToExecutionChange, electra, pq, shared},
     fork::ForkName,
     operation::BeaconOperation,
-    primitives::ValidatorIndex,
+    primitives::{Root, ValidatorIndex},
     signing::compute_epoch_at_slot,
 };
 use ethlambda_types::primitives::HashTreeRoot as _;
@@ -111,19 +111,86 @@ async fn get_proposer_slashings(State(store): State<Store>) -> Response {
 /// The pool holds electra-shaped slashings. Their JSON is the same for every
 /// fork (the containers differ only in the SSZ list bound of the attesting
 /// indices), so no conversion is needed for the version to be honest. The PQ
-/// fork's are another container, held apart, and listed at a PQ epoch.
+/// fork's are another container, held apart, and listed at a PQ epoch
+/// ([`pq_attester_slashing_list`]).
 async fn get_attester_slashings(State(store): State<Store>) -> Response {
     let fork = active_fork(&store);
-    let data = if fork == ForkName::Pq {
-        serde_json::json!(store.operation_pool().pq_attester_slashings())
+    let response = if fork == ForkName::Pq {
+        match pq_attester_slashing_list(&store).await {
+            Some(body) => {
+                let mut response = body.into_response();
+                let json = axum::http::HeaderValue::from_static(crate::JSON_CONTENT_TYPE);
+                let headers = response.headers_mut();
+                headers.insert(axum::http::header::CONTENT_TYPE, json);
+                response
+            }
+            None => return ApiError::Internal("Could not list the pool").into_response(),
+        }
     } else {
-        serde_json::json!(store.operation_pool().attester_slashings())
+        let data = store.operation_pool().attester_slashings();
+        crate::json_response(serde_json::json!({
+            "version": fork.as_str(),
+            "data": data,
+        }))
     };
-    let response = crate::json_response(serde_json::json!({
-        "version": fork.as_str(),
-        "data": data,
-    }));
     with_consensus_version(response, fork)
+}
+
+/// The JSON body listing the PQ attester slashings the pool held when it was
+/// written, and which those were.
+type PqAttesterSlashingList = Option<(Vec<Root>, Bytes)>;
+
+/// The last PQ attester slashing list written. One per process is right: the
+/// body is a function of the slashings' roots alone.
+static PQ_ATTESTER_SLASHING_LIST: tokio::sync::Mutex<PqAttesterSlashingList> =
+    tokio::sync::Mutex::const_new(None);
+
+/// The response body listing the pool's PQ attester slashings, `None` if it
+/// could not be written.
+///
+/// A PQ attester slashing is up to 2.5 MiB, most of it proofs that JSON
+/// writes as two characters a byte, and the pool holds up to 32. Written per
+/// request, a handful of concurrent requests would each hold a copy of the
+/// pool and a body twice its size. So the body is written once for the
+/// slashings the pool holds and every request shares those bytes until the
+/// pool holds others. The slashings are read from the pool as shared
+/// handles, not copied under its lock, and written straight into the body on
+/// the blocking pool, one writer at a time.
+async fn pq_attester_slashing_list(store: &Store) -> Option<Bytes> {
+    #[derive(serde::Serialize)]
+    struct List<'a> {
+        version: &'static str,
+        data: Vec<&'a pq::AttesterSlashing>,
+    }
+
+    let mut written = PQ_ATTESTER_SLASHING_LIST.lock().await;
+    let held = store.operation_pool().shared_pq_attester_slashings();
+    let roots: Vec<Root> = held.iter().map(|(root, _)| *root).collect();
+    if let Some((listed, body)) = written.as_ref()
+        && *listed == roots
+    {
+        return Some(body.clone());
+    }
+    let write = tokio::task::spawn_blocking(move || {
+        let list = List {
+            version: ForkName::Pq.as_str(),
+            data: held.iter().map(|(_, slashing)| &**slashing).collect(),
+        };
+        serde_json::to_vec(&list)
+    });
+    let body = match write.await {
+        Ok(Ok(body)) => Bytes::from(body),
+        Ok(Err(err)) => {
+            error!(%err, "Failed to write the PQ attester slashing list");
+            return None;
+        }
+        Err(err) => {
+            error!(%err, "The task writing the PQ attester slashing list failed");
+            return None;
+        }
+    };
+    *written = Some((roots, body.clone()));
+    Some(body)
 }
 
 async fn get_voluntary_exits(State(store): State<Store>) -> Response {
@@ -249,7 +316,7 @@ impl Rejection {
 }
 
 /// The largest body the attester slashings route reads. A PQ attester
-/// slashing is up to `MAX_ATTESTER_SLASHING_SIZE_PQ` (2.6 MiB) of SSZ, most
+/// slashing is up to `MAX_ATTESTER_SLASHING_SIZE_PQ` (2.5 MiB) of SSZ, most
 /// of it its two proofs, and JSON spends two characters on each of their
 /// bytes and up to three per byte of a quoted index, so axum's 2 MiB default
 /// would answer a valid one with 413.
@@ -890,6 +957,23 @@ mod tests {
         assert_eq!(headers["eth-consensus-version"], "pq");
         assert_eq!(json["version"], "pq");
         assert_eq!(json["data"], serde_json::to_value([&attester]).unwrap());
+
+        // The list follows the pool: the body written for one set of
+        // slashings is not served for another.
+        let (_, _, again) = get(&fixture, ATTESTER_SLASHINGS).await;
+        assert_eq!(again, json);
+        let another = pq_attester_slashing(&[6], [3, 3]);
+        let added = fixture
+            .store
+            .operation_pool()
+            .insert_pq_attester_slashing(another.clone());
+        assert!(added);
+        let (_, _, json) = get(&fixture, ATTESTER_SLASHINGS).await;
+        let listed = json["data"].as_array().expect("a list");
+        assert_eq!(listed.len(), 2);
+        for slashing in [&attester, &another] {
+            assert!(listed.contains(&serde_json::to_value(slashing).unwrap()));
+        }
     }
 
     /// A PQ slashing posted at a PQ epoch is read as the PQ container and

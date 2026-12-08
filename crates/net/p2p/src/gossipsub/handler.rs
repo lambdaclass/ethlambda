@@ -1442,9 +1442,9 @@ pub(crate) fn operation_kind(operation: &BeaconOperation) -> &'static str {
     }
 }
 
-/// Drop pooled operations the finalized state has already made pointless
+/// Drop pooled operations the finalized state has made pointless for good
 /// (see [`ethlambda_storage::pools::OperationPool::prune`] for why not the
-/// head's).
+/// head's, and for what it keeps).
 ///
 /// Beacon wire only. Returns silently while there is no state for the
 /// finalized block, since the next sweep will find one.

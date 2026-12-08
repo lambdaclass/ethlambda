@@ -12,7 +12,7 @@ use std::sync::Arc;
 use ethlambda_crypto::stark;
 use ethlambda_storage::pools::PooledPqAggregate;
 
-use crate::beacon::block_production::{pack_each, would_slash};
+use crate::beacon::block_production::{is_slashable_on, pack_each, would_slash};
 use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::{BeaconState, gloas, pq};
@@ -157,9 +157,21 @@ pub fn pack_pq_slashings(
 ) -> PqSlashings {
     let mut scratch = state.clone();
     let active_balances = ActiveBalanceCache::default();
+    // The pool holds a slashing until its inclusion is final, so the ones
+    // the chain already carries are left out before `pack_each` counts what
+    // it tries, as `pack_operations` does.
+    let epoch = get_current_epoch(&scratch);
+    let slashable_proposers: Vec<_> = candidates
+        .proposer_slashings
+        .into_iter()
+        .filter(|slashing| {
+            let proposer = slashing.signed_header_1.message.proposer_index;
+            is_slashable_on(&scratch, proposer, epoch)
+        })
+        .collect();
     let proposer_slashings = pack_each(
         &mut scratch,
-        candidates.proposer_slashings,
+        slashable_proposers,
         preset::MAX_PROPOSER_SLASHINGS,
         config,
         |state, slashing, config, _| {
@@ -167,7 +179,6 @@ pub fn pack_pq_slashings(
         },
     );
 
-    let epoch = get_current_epoch(&scratch);
     let mut ranked: Vec<(usize, pq::AttesterSlashing)> = candidates
         .attester_slashings
         .into_iter()
