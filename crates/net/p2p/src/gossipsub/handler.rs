@@ -81,6 +81,7 @@ pub async fn handle_gossip_message(
     let mut beacon_id = beacon_topics::metric_kind(kind).map(|metric_kind| GossipId {
         message_id,
         propagation_source,
+        topic: message.topic.clone(),
         received_at: wire_at,
         kind: metric_kind,
         cl_tracked: false,

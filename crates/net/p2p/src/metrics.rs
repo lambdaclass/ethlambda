@@ -927,6 +927,20 @@ pub fn inc_gossipsub_banned_ip_disconnects() {
     LEAN_GOSSIPSUB_BANNED_IP_DISCONNECTS_TOTAL.inc();
 }
 
+/// Count a connection closed for being opened by a peer id evicted after it
+/// left.
+pub fn inc_gossipsub_refused_peer_disconnects() {
+    static LEAN_GOSSIPSUB_REFUSED_PEER_DISCONNECTS_TOTAL: LazyLock<IntCounter> =
+        LazyLock::new(|| {
+            register_int_counter!(
+                "lean_gossipsub_refused_peer_disconnects_total",
+                "Connections closed for being opened by a peer id evicted after it disconnected"
+            )
+            .unwrap()
+        });
+    LEAN_GOSSIPSUB_REFUSED_PEER_DISCONNECTS_TOTAL.inc();
+}
+
 /// Count a peer whose eviction was counted against its IP after it left:
 /// the Rejects that put it past the graylist were reported once it was gone.
 pub fn inc_gossipsub_departed_peer_evictions() {

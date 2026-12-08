@@ -348,14 +348,28 @@ connection from another address alone. A closed connection's IP stays tied to
 its peer for two minutes, for the peer that leaves before its verdicts. Such a
 peer cannot be disconnected, but it is held to the budget of one that stays:
 its eviction is counted against its IP once its score is below the graylist,
-or once thirteen Rejects were reported since it left, the number that takes a
-connected peer there. The second count is the swarm task's own, because
-gossipsub drops a departing peer's counters unless its score is zero or less.
-Without it, sending invalid messages and disconnecting ahead of the verdicts
-would have any number of them checked and never reach the address. Fewer
-Rejects cost a departed peer nothing, as they cost a connected one nothing: an
-honest peer can earn one. At most 4,096 peers' addresses are kept, the peer
-that left longest ago forgotten first.
+or once the Rejects reported since it left would have taken a score of zero
+there. The second count is the swarm task's own, because gossipsub drops a
+departing peer's counters unless its score is zero or less. Without it,
+sending invalid messages and disconnecting ahead of the verdicts would have
+any number of them checked and never reach the address. It is kept the way
+gossipsub keeps its own (`scoring::invalid_messages_penalty`): by topic, each
+topic's Rejects squared and weighed by the parameters the topic has now. So
+thirteen Rejects on one scored topic count the eviction, seven on one and six
+on another do not, and a Reject on a topic that is not scored (a data
+column's, a previous digest's) counts nothing. Fewer Rejects cost a departed
+peer nothing, as they cost a connected one nothing: an honest peer can earn
+one. At most 4,096 peers' addresses are kept, the peer that left longest ago
+forgotten first.
+
+A peer id evicted that way is also refused for ten minutes: its connections
+are closed as they open, from any address. Gossipsub does this for a peer it
+graylisted while connected, whose score it keeps and whose messages it then
+ignores, but it holds nothing against one that left first. Since one id counts
+once against an IP, that id could otherwise return, send as much again and
+leave ahead of the verdicts, without end. At most 4,096 refused ids are kept.
+A peer id that stays under the budget is not held back by any of this, on one
+connection or over several: that is the same budget a fresh id gets.
 
 The same check also disconnects a peer gossipsub reported as slow (`SlowPeer`:
 its send queue refused a message, or a message expired in it) in each of the
@@ -1022,6 +1036,7 @@ as a query filter, so a `quic`-only record is invisible to it.
 | `lean_gossipsub_ip_bans_total` | IPs banned after three peer ids were evicted from them for their scores; see [Peer scoring](#peer-scoring) |
 | `lean_gossipsub_banned_ip_disconnects_total` | Connections closed for being opened from a banned IP |
 | `lean_gossipsub_departed_peer_evictions_total` | Peers whose eviction was counted against their IP after they left, for Rejects reported once they had gone; see [Peer scoring](#peer-scoring) |
+| `lean_gossipsub_refused_peer_disconnects_total` | Connections closed for being opened by a peer id evicted after it left |
 | `lean_gossipsub_slow_peer_disconnects_total` | Peers disconnected for persistently failing to take gossipsub messages; see [Peer scoring](#peer-scoring) |
 | `lean_gossipsub_mesh_delivery_scoring` | 1 while P3 is scored, 0 while the head lags or is warming up |
 | `lean_beacon_publish_data_columns_seconds` | Time to compute and verify a published block's cells and build its sidecars; see [metrics.md](./metrics.md) |

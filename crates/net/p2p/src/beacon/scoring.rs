@@ -249,13 +249,30 @@ fn max_positive_score() -> f64 {
             + ATTESTER_SLASHING_WEIGHT)
 }
 
-/// How many invalid messages on one topic take a peer from a score of zero
-/// to below the graylist. The penalty is their count squared times
+/// How many invalid messages on one scored topic take a peer from a score of
+/// zero to below the graylist. The penalty is their count squared times
 /// [`max_positive_score`], whatever the topic, and decays over fifty epochs,
 /// so within minutes this is the count.
+#[cfg(test)]
 pub(crate) fn rejects_to_graylist() -> u32 {
     let below_the_graylist = (-GRAYLIST_THRESHOLD / max_positive_score()).sqrt();
     below_the_graylist.floor() as u32 + 1
+}
+
+/// What `rejects` invalid messages on one topic take from a peer's score,
+/// zero or less: gossipsub's P4, their count squared times the topic's
+/// weights. `params` are the topic's, `None` for one that is not scored.
+///
+/// Nothing on a topic without parameters (data columns, sync contributions)
+/// or with its weight zeroed (a previous digest's). The counts of different
+/// topics are squared apart, so seven Rejects on one and six on another cost
+/// far less than thirteen on either.
+pub(crate) fn invalid_messages_penalty(params: Option<&TopicScoreParams>, rejects: u32) -> f64 {
+    let Some(params) = params else {
+        return 0.0;
+    };
+    let rejects = f64::from(rejects);
+    rejects * rejects * params.invalid_message_deliveries_weight * params.topic_weight
 }
 
 impl ScoreSettings {
@@ -1670,11 +1687,12 @@ mod tests {
                             message_id,
                             propagation_source,
                             acceptance: MessageAcceptance::Reject,
+                            topic: topic.hash(),
                             kind: ATTESTER_SLASHING,
                         };
                         execute_command(&mut node.swarm, verdict);
                         rejected += 1;
-                        after_reject(&mut node.swarm, &mut bans, propagation_source);
+                        after_reject(&mut node.swarm, &mut bans, propagation_source, &topic.hash());
                         let score = node.swarm.behaviour().gossipsub.peer_score(&peer_id);
                         if score.is_some_and(|score| score < GRAYLIST_THRESHOLD) {
                             break rejected;
@@ -1715,7 +1733,10 @@ mod tests {
     /// that stays: its eviction is counted against its IP at the Reject that
     /// would have graylisted it, though there is no connection left to close,
     /// and not at one before. The count is this node's own, since gossipsub
-    /// scores only the Rejects of messages it still holds.
+    /// scores only the Rejects of messages it still holds, and it is kept by
+    /// topic as gossipsub's is: Rejects on a topic that is not scored count
+    /// nothing, and those on two scored topics are squared apart. The peer id
+    /// is then refused, which gossipsub, having forgotten it, would not do.
     #[tokio::test]
     async fn a_peer_that_left_is_evicted_at_the_reject_that_would_graylist_it() {
         use crate::BehaviourEvent;
@@ -1779,21 +1800,79 @@ mod tests {
             message_id,
             propagation_source,
             acceptance: MessageAcceptance::Reject,
+            topic: topic.hash(),
             kind: ATTESTER_SLASHING,
         };
         execute_command(&mut node.swarm, verdict);
-        for reject in 1..rejects_to_graylist() {
-            after_reject(&mut node.swarm, &mut bans, propagation_source);
+
+        // Any number of Rejects on a topic that is not scored cost a peer
+        // that stays nothing, and so nothing here.
+        let unscored = libp2p::gossipsub::TopicHash::from_raw("a topic without parameters");
+        for _ in 0..3 * rejects_to_graylist() {
+            after_reject(&mut node.swarm, &mut bans, propagation_source, &unscored);
+        }
+        assert_eq!(bans.evicted_from(peer_ip), 0);
+
+        // The Rejects of two scored topics are squared apart, as gossipsub
+        // squares them: six on one and ten on the other are 136 units, short
+        // of the 149 that graylist, where sixteen on one topic are 256. The
+        // eleventh on the second topic makes 157.
+        let other = IdentTopic::new(topic_name([0xAB; 4], PROPOSER_SLASHING));
+        let gossipsub = &node.swarm.behaviour().gossipsub;
+        let scored = |topic: &IdentTopic| {
+            let params = gossipsub.get_topic_params(topic);
+            params.is_some_and(|params| invalid_messages_penalty(Some(params), 1) < 0.0)
+        };
+        assert!(scored(&topic) && scored(&other));
+        let (other, topic) = (other.hash(), topic.hash());
+        for _ in 0..6 {
+            after_reject(&mut node.swarm, &mut bans, propagation_source, &other);
+        }
+        for reject in 1..=10 {
+            after_reject(&mut node.swarm, &mut bans, propagation_source, &topic);
             assert_eq!(bans.evicted_from(peer_ip), 0, "after {reject} Rejects");
         }
         let score = node.swarm.behaviour().gossipsub.peer_score(&peer_id);
         assert!(score.is_some_and(|score| score > GRAYLIST_THRESHOLD));
-        after_reject(&mut node.swarm, &mut bans, propagation_source);
+        let now = std::time::Instant::now();
+        assert!(!bans.refuses(&peer_id, now));
+        after_reject(&mut node.swarm, &mut bans, propagation_source, &topic);
         assert_eq!(bans.evicted_from(peer_ip), 1);
+        assert!(
+            bans.refuses(&peer_id, now),
+            "the id is refused when it returns"
+        );
 
         // A verdict more against it counts nothing more.
-        after_reject(&mut node.swarm, &mut bans, propagation_source);
+        after_reject(&mut node.swarm, &mut bans, propagation_source, &topic);
         assert_eq!(bans.evicted_from(peer_ip), 1);
+    }
+
+    /// The penalty this node counts for a peer that left is gossipsub's own
+    /// for the same Rejects: by topic, squared, and nothing where the topic
+    /// is unscored or its weight zeroed.
+    #[test]
+    fn the_penalty_of_invalid_messages_is_gossipsubs() {
+        let digest = DIGEST;
+        let settings = ScoreSettings::new(&rollover_config(), crate::MESH_N);
+        let current =
+            settings.digest_topic_params(digest, DigestRole::Current, ScoreInputs::placeholder());
+        let previous =
+            settings.digest_topic_params(digest, DigestRole::Previous, ScoreInputs::placeholder());
+        let penalty = |params: &[(IdentTopic, TopicScoreParams)], kind: &str, rejects: u32| {
+            invalid_messages_penalty(Some(topic(params, kind)), rejects)
+        };
+        for kind in [ATTESTER_SLASHING, PROPOSER_SLASHING, BEACON_BLOCK] {
+            assert_close(penalty(&current, kind, 1), -max_positive_score(), kind);
+            assert!(penalty(&current, kind, rejects_to_graylist() - 1) > GRAYLIST_THRESHOLD);
+            assert!(penalty(&current, kind, rejects_to_graylist()) < GRAYLIST_THRESHOLD);
+            assert_eq!(penalty(&previous, kind, 1000), 0.0, "{kind}");
+        }
+        let split =
+            penalty(&current, ATTESTER_SLASHING, 7) + penalty(&current, PROPOSER_SLASHING, 6);
+        assert_close(split, -85.0 * max_positive_score(), "seven and six");
+        assert!(split > GRAYLIST_THRESHOLD);
+        assert_eq!(invalid_messages_penalty(None, 1000), 0.0);
     }
 
     /// The built beacon swarm scores peers and already has parameters for a
