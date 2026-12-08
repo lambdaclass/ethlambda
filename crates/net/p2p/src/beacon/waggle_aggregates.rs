@@ -29,7 +29,7 @@
 //!
 //! [`PUSH_PHASE`] and [`REQUEST_DELAY`] are what the two Waggle devnets
 //! differ in: `pq-devnet-2-waggle` pushes for 250 ms and waits 100 ms before
-//! requesting, `pq-devnet-2-waggle-announce-pull` sets both to zero, so that
+//! requesting, `pq-devnet-2-wap` sets both to zero, so that
 //! only the aggregator pushes and every other node announces and is asked.
 
 use std::cmp::Ordering;
