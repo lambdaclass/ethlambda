@@ -429,7 +429,7 @@ fn normalize_password(password: &str) -> Zeroizing<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The password from the EIP-2335 and ERC-8519 test vectors.
@@ -531,7 +531,7 @@ mod tests {
         "version": 5
     }"#;
 
-    const ERC8519_PBKDF2: &str = r#"{
+    pub(crate) const ERC8519_PBKDF2: &str = r#"{
         "crypto": {
             "kdf": {
                 "function": "pbkdf2",

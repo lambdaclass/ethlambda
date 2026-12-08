@@ -504,10 +504,11 @@ pub fn observe_beacon_gossip_verdict(
 /// `column_check` is [`P2PServer::column_check_permits`](crate::P2PServer),
 /// shared by the fetched-column and fetched-envelope checks; `recheck` is
 /// [`P2PServer::recheck_permits`](crate::P2PServer), for parked votes checked
-/// again; the rest are the four gossip pools.
+/// again; the rest are the five gossip pools.
 pub(crate) const VALIDATION_POOLS: &[&str] = &[
     "gossip",
     "attestation",
+    "operation",
     "builder",
     "sync",
     "column_check",
@@ -900,6 +901,60 @@ pub fn inc_gossipsub_score_disconnects() {
         .unwrap()
     });
     LEAN_GOSSIPSUB_SCORE_DISCONNECTS_TOTAL.inc();
+}
+
+/// Count an IP banned after several peers were evicted from it for their
+/// gossipsub scores.
+pub fn inc_gossipsub_ip_bans() {
+    static LEAN_GOSSIPSUB_IP_BANS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+        register_int_counter!(
+            "lean_gossipsub_ip_bans_total",
+            "IPs banned after several peers were evicted from them for gossipsub scores below the graylist threshold"
+        )
+        .unwrap()
+    });
+    LEAN_GOSSIPSUB_IP_BANS_TOTAL.inc();
+}
+
+/// Count a connection closed for being opened from a banned IP.
+pub fn inc_gossipsub_banned_ip_disconnects() {
+    static LEAN_GOSSIPSUB_BANNED_IP_DISCONNECTS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+        register_int_counter!(
+            "lean_gossipsub_banned_ip_disconnects_total",
+            "Connections closed for being opened from a banned IP"
+        )
+        .unwrap()
+    });
+    LEAN_GOSSIPSUB_BANNED_IP_DISCONNECTS_TOTAL.inc();
+}
+
+/// Count a connection closed for being opened by a peer id evicted after it
+/// left.
+pub fn inc_gossipsub_refused_peer_disconnects() {
+    static LEAN_GOSSIPSUB_REFUSED_PEER_DISCONNECTS_TOTAL: LazyLock<IntCounter> =
+        LazyLock::new(|| {
+            register_int_counter!(
+                "lean_gossipsub_refused_peer_disconnects_total",
+                "Connections closed for being opened by a peer id evicted after it disconnected"
+            )
+            .unwrap()
+        });
+    LEAN_GOSSIPSUB_REFUSED_PEER_DISCONNECTS_TOTAL.inc();
+}
+
+/// Count a peer whose eviction was counted against its IP after it left:
+/// the Rejects that put it past the graylist were reported once it was gone.
+pub fn inc_gossipsub_departed_peer_evictions() {
+    static LEAN_GOSSIPSUB_DEPARTED_PEER_EVICTIONS_TOTAL: LazyLock<IntCounter> = LazyLock::new(
+        || {
+            register_int_counter!(
+                "lean_gossipsub_departed_peer_evictions_total",
+                "Peers whose eviction was counted against their IP after they disconnected, for Rejects reported once they had left"
+            )
+            .unwrap()
+        },
+    );
+    LEAN_GOSSIPSUB_DEPARTED_PEER_EVICTIONS_TOTAL.inc();
 }
 
 /// Count a peer disconnected for persistently failing to take gossipsub
