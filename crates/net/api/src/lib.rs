@@ -13,7 +13,9 @@ use ethlambda_types::{
         electra::SingleAttestation,
         gloas::{PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences},
         pq::{
+            AttesterSlashing as PqAttesterSlashing,
             PayloadAttestationMessage as PqPayloadAttestationMessage,
+            ProposerSlashing as PqProposerSlashing,
             SignedAggregateAndProof as PqSignedAggregateAndProof, SignedPqAggregate,
             SignedProposerPreferences as PqSignedProposerPreferences,
             SingleAttestation as PqSingleAttestation,
@@ -397,6 +399,14 @@ pub trait P2PToBlockChain: Send + Sync {
         message: Box<PqPayloadAttestationMessage>,
         arrival: BlockArrival,
     ) -> Result<(), ActorError>;
+    /// The validators an attester slashing convicts for fork choice, once
+    /// the slashing passed gossip validation (a peer's, or one the Beacon
+    /// API's pool took): fork choice counts an equivocator's vote for neither
+    /// side from then on, as `on_attester_slashing` has it for a slashing
+    /// "received directly on the wire". The sender has checked that the
+    /// slashing holds on the justified state, as `on_attester_slashing`
+    /// requires, and sends nobody when it does not.
+    fn new_attester_slashing(&self, slashed: Vec<ValidatorIndex>) -> Result<(), ActorError>;
 }
 
 /// When an aggregate reached this node, for the one metric that cannot be
@@ -470,6 +480,17 @@ pub enum PqGossipObject {
     /// For `proposer_preferences`, already recorded in the node's PQ builder
     /// market.
     ProposerPreferences(Box<PqSignedProposerPreferences>),
+    /// For `proposer_slashing`, already in the operation pool.
+    ProposerSlashing(Box<PqProposerSlashing>),
+    /// For `attester_slashing`, already in the operation pool. It names no
+    /// slot, so it goes out under the digest of the wall clock's slot.
+    AttesterSlashing {
+        slashing: Box<PqAttesterSlashing>,
+        /// The validators fork choice is to stop counting: the ones the
+        /// slashing convicts when it also holds on the justified state,
+        /// nobody otherwise.
+        equivocators: Vec<ValidatorIndex>,
+    },
 }
 
 #[protocol]

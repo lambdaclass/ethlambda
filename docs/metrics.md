@@ -489,15 +489,16 @@ build has no gossip rules for, so an honest peer past the fork epoch is not
 scored as a bad decoder. Gloas blocks, data columns, aggregates and attestations
 are validated, so they carry their own verdict reasons instead.
 
-Three permit pools bound the blocking-thread half of validation:
+Four permit pools bound the blocking-thread half of validation:
 `gossip_validation_permits` for blocks, columns and envelopes,
 `attestation_validation_permits` for aggregates, subnet attestations and
-payload votes, and `builder_validation_permits` for bids and proposer
+payload votes, `operation_validation_permits` for the slashing, exit and BLS
+change topics, and `builder_validation_permits` for bids and proposer
 preferences. They are deliberately separate: a mainnet slot's worth of aggregates and backbone
 attestations arrives every slot, not only during a range sync, and sharing one
 pool would let that burst answer `Ignore(Overloaded)` for a block or a column
 instead. `sync_validation_permits` (sync committee messages and contributions)
-is a fourth, and `column_check_permits` bounds the checks on fetched columns and
+is a fifth, and `column_check_permits` bounds the checks on fetched columns and
 envelopes, which await a permit instead of failing. A permit exhausted on a
 gossip pool shows up as `outcome="ignore",reason="overloaded"` on
 `lean_beacon_gossip_validation_total` and, per pool, on
@@ -511,8 +512,8 @@ ethlambda-specific, not part of the leanMetrics spec.
 
 | Name | Type | Usage | Sample collection event | Labels | Buckets |
 |------|------|-------|-------------------------|--------|---------|
-| `lean_beacon_validation_permits_in_use` | Gauge | Permits held per pool: blocking tasks queued or running | A permit is acquired / released | pool=gossip,attestation,builder,sync,column_check,recheck | |
-| `lean_beacon_validation_permit_exhausted_total` | Counter | Objects reported `Ignore(Overloaded)` because their pool had no free permit | On each failed `try_acquire` | pool=gossip,attestation,builder,sync | |
+| `lean_beacon_validation_permits_in_use` | Gauge | Permits held per pool: blocking tasks queued or running | A permit is acquired / released | pool=gossip,attestation,operation,builder,sync,column_check,recheck | |
+| `lean_beacon_validation_permit_exhausted_total` | Counter | Objects reported `Ignore(Overloaded)` because their pool had no free permit | On each failed `try_acquire` | pool=gossip,attestation,operation,builder,sync | |
 | `lean_beacon_validation_queue_seconds` | Histogram | Time from `spawn_blocking` being called to the closure starting (tokio blocking-pool queueing) | When the closure starts | kind | 0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4 |
 | `lean_beacon_validation_run_seconds` | Histogram | Run time of the closure itself | When the closure ends (panic included) | kind | same as above |
 | `lean_beacon_column_check_permit_wait_seconds` | Histogram | Time a block's fetched or replayed columns (their prechecks, or a further KZG sub-batch) or a fetched envelope waited for a `column_check` permit | When the permit is granted | kind=column_check,envelope_check | same as above |
@@ -576,7 +577,11 @@ spec.
 | Name | Type | Usage | Sample collection event | Labels | Buckets |
 |------|------|-------|-------------------------|--------|---------|
 | `lean_gossipsub_peers_by_score` | Gauge | Gossipsub peers by score band | Every 10 s, in the swarm task | band=non_negative,negative,below_gossip,below_publish,below_graylist | |
-| `lean_gossipsub_score_disconnects_total` | Counter | Peers disconnected for a gossipsub score below the graylist (-16000) | When the 10 s check disconnects one | | |
+| `lean_gossipsub_score_disconnects_total` | Counter | Peers disconnected for a gossipsub score below the graylist (-16000) | When a Reject takes a peer there, or the 10 s check finds one | | |
+| `lean_gossipsub_ip_bans_total` | Counter | IPs banned for ten minutes after three different peer ids were evicted from them, within ten minutes, for scores below the graylist | When the third eviction is counted | | |
+| `lean_gossipsub_banned_ip_disconnects_total` | Counter | Connections closed for being opened from a banned IP | When such a connection is established | | |
+| `lean_gossipsub_departed_peer_evictions_total` | Counter | Peers whose eviction was counted against their IP after their last connection closed, for Rejects reported once they had left | When a departed peer's score falls below the graylist, or the Rejects reported since it left add up to the graylist's penalty (thirteen on one scored topic) | | |
+| `lean_gossipsub_refused_peer_disconnects_total` | Counter | Connections closed for being opened by a peer id whose eviction was counted after it left, inside its ten-minute ban | When such a connection is established | | |
 | `lean_gossipsub_slow_peer_disconnects_total` | Counter | Peers disconnected for failing to take gossipsub messages in every 10 s check for a minute (a dead gossipsub stream pins its send queue in memory). A report counts only above `SLOW_PEER_REPORT_THRESHOLD` failures, and one check disconnects at most `MAX_SLOW_PEER_DISCONNECTS_PER_CHECK` peers | When the 10 s check disconnects one | | |
 | `lean_gossipsub_mesh_delivery_scoring` | Gauge | 1 while mesh message deliveries (P3) are scored, 0 while the head lags the wall clock or is warming up after catching up | Every slot, on the scoring refresh | | |
 
@@ -1037,7 +1042,7 @@ and absent is not the same as zero.
 | `ethlambda_validator_sync_contributions_published_total` | Counter | Sync committee contributions this client published as an aggregator. Bursty, like `aggregates_published_total` |
 | `ethlambda_validator_sync_contribution_failures_total` | Counter | Sync aggregation duties that ended in an error or ran past their slot. A subnet with no contribution to fetch is skipped and not counted |
 | `ethlambda_validator_sync_duties_held` | Gauge | Sync committee duties held for the current period |
-| `ethlambda_validator_doppelganger_detecting` | Gauge | Keys doppelganger protection still withholds attestations and blocks for (`--enable-doppelganger-protection`). Non-zero for two to three epochs after a start or an import, then zero; a key that stays here has no validator index yet, or its beacon nodes keep failing the liveness query. Always zero with the protection off |
+| `ethlambda_validator_doppelganger_detecting` | Gauge | Keys doppelganger protection still withholds signatures for (`--enable-doppelganger-protection`). Non-zero for two to three epochs after a start or an import, then zero; a key that stays here has no validator index yet, or its beacon nodes keep failing the liveness query. Always zero with the protection off |
 | `ethlambda_validator_doppelganger_check_failures_total` | Counter | Doppelganger checks (one a slot while any key is withheld) that got no liveness answer, because a query failed or every beacon node was syncing. Only a failure at an epoch's last slot costs anything: it pushes the withheld keys' first signature back an epoch, and is logged at error. A count that climbs every slot is a beacon node that does not serve `/eth/v1/validator/liveness`, or one that is down |
 | `ethlambda_validator_aggregates_published_total` | Counter | Aggregates accepted by a beacon node. Bursty rather than steady: a validator is selected a few times a day, so hours at zero are normal for a small deployment |
 | `ethlambda_validator_aggregation_failures_total` | Counter | Aggregation duties that ended in no published aggregate, including ones abandoned for overrunning the slot |
