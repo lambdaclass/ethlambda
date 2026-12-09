@@ -16,7 +16,7 @@ use std::{
 };
 
 use ethlambda_crypto::{
-    AggregationError, SignerSet, aggregate_proofs, aggregate_signatures, merge_type_1s_into_type_2,
+    AggregationError, RawXmssClaim, SignerSet, aggregate_proofs, merge_type_1s_and_raw_into_type_2,
     signature::{SignatureParseError, ValidatorPublicKey, ValidatorSignature},
 };
 use ethlambda_state_transition::{
@@ -1244,8 +1244,6 @@ pub enum SealError {
     },
     #[error("attestation slot {0} out of range")]
     AttestationSlotOutOfRange(u64),
-    #[error("failed to wrap proposer signature as single-message aggregate: {0}")]
-    Wrap(AggregationError),
     #[error("failed to merge single-message aggregates into a multi-message aggregate: {0}")]
     Merge(AggregationError),
     #[error("failed to build multi-message aggregate: {0}")]
@@ -1253,9 +1251,9 @@ pub enum SealError {
 }
 
 /// Seal a built block into a `SignedBlock`: sign the block root with the
-/// proposer's proposal key, wrap that raw XMSS signature into a singleton
-/// single-message aggregate SNARK, then merge it with every attestation
-/// single-message aggregate into the block's single multi-message aggregate.
+/// proposer's proposal key, then merge the raw proposer XMSS signature together
+/// with every attestation single-message aggregate into the block's single
+/// multi-message aggregate in one SNARK call.
 ///
 /// `single_message_aggregates` are the proofs `build_block` returned alongside
 /// `block`, in the same order as `block.body.attestations`; they are consumed
@@ -1285,23 +1283,10 @@ pub fn seal_block(
         .get(proposer_index as usize)
         .ok_or(SealError::ProposerOutOfRange(proposer_index))?;
 
-    // Decode the proposer's proposal pubkey once and reuse it both for the
-    // singleton single-message aggregate wrap and for the multi-message
-    // aggregate merge inputs.
     let proposer_pubkey = ValidatorPublicKey::from_bytes(&proposer_validator.proposal_pubkey)
         .map_err(SealError::ProposerPubkey)?;
     let proposer_validator_signature = ValidatorSignature::from_bytes(&proposer_signature)
         .map_err(SealError::ProposerSignature)?;
-
-    let wrap_start = Instant::now();
-    let proposer_proof_bytes = aggregate_signatures(
-        vec![proposer_pubkey.clone()],
-        vec![proposer_validator_signature],
-        &block_root,
-        slot,
-    )
-    .map_err(SealError::Wrap)?;
-    metrics::observe_block_proposal_phase("wrap_proposer", wrap_start.elapsed());
 
     // Each merge input pairs the proof bytes with the claim its Type-1 binds:
     // the message, the slot, and the participants' keys. Nothing of that is on
@@ -1318,7 +1303,7 @@ pub fn seal_block(
         });
     }
 
-    let mut merge_inputs = Vec::with_capacity(single_message_aggregates.len() + 1);
+    let mut merge_inputs = Vec::with_capacity(single_message_aggregates.len());
     for (attestation, sma) in attestations.iter().zip(single_message_aggregates) {
         let pubkeys = resolve_attestation_pubkeys(validators, &sma)?;
         let attestation_slot = u32::try_from(attestation.data.slot)
@@ -1326,13 +1311,16 @@ pub fn seal_block(
         let claim = SignerSet::new(attestation.data.hash_tree_root(), attestation_slot, pubkeys);
         merge_inputs.push((claim, sma.proof));
     }
-    merge_inputs.push((
-        SignerSet::new(block_root, slot, vec![proposer_pubkey]),
-        proposer_proof_bytes,
-    ));
+    let proposer_claim = RawXmssClaim::new(
+        block_root,
+        slot,
+        proposer_pubkey,
+        proposer_validator_signature,
+    );
 
     let merge_start = Instant::now();
-    let merged_bytes = merge_type_1s_into_type_2(merge_inputs).map_err(SealError::Merge)?;
+    let merged_bytes = merge_type_1s_and_raw_into_type_2(merge_inputs, vec![proposer_claim])
+        .map_err(SealError::Merge)?;
     let proof = MultiMessageAggregate::from_bytes(merged_bytes.iter().as_slice())?;
     metrics::observe_block_proposal_phase("merge_type2", merge_start.elapsed());
 
