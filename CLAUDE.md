@@ -586,12 +586,15 @@ their payload envelopes, the p2p layer delivers both and the payload votes, and
 the follower crosses `GLOAS_FORK_EPOCH` without a restart (fork-digest
 rollover, see Networking). `refuse_unfollowable_fork` in `main.rs` and
 `network::warn_if_unfollowed_fork_scheduled` (shared by
-`BuiltInNetwork::resolve` and a loaded `NetworkDir`) are now inert guards for
-the next fork the node cannot follow: the first refuses such an anchor with
+`BuiltInNetwork::resolve` and a loaded `NetworkDir`) are inert guards for the
+next fork the node cannot follow (every modelled fork, heze included, is
+followed): the first refuses such an anchor with
 `UnsupportedFork`, the second warns once per scheduled fork for which
 `ForkName::is_followed` answers no (the one place that says which forks the
-node follows). The ignored-keys warning only ever names heze's keys and
-`INCLUSION_LIST_DUE_BPS`. `GAS_LIMIT_SCHEDULE` (EIP-8261) is a `Config` field
+node follows). `HEZE_FORK_VERSION`/`HEZE_FORK_EPOCH` are claimed, each in a
+`Metadata` row of its own like `GAS_LIMIT_SCHEDULE` below, so claiming them
+bumped no `DB_VERSION`. The ignored-keys warning names what no modelled fork
+carries: `INCLUSION_LIST_DUE_BPS` and EIP-7805's other keys. `GAS_LIMIT_SCHEDULE` (EIP-8261) is a `Config` field
 served on `/eth/v1/config/spec` and stored in a `Metadata` row of its own
 (`config_gas_limit_schedule`), not in `Metadata["config"]`'s encoding, where it
 takes zero bytes. `MIN_TRANSACTION_GAS` (consensus-specs v1.7.0-beta.5) is
@@ -722,7 +725,7 @@ recomputation), and p2p's column rows: `column_checks::column_rows` (after the c
 ## Beacon Chain types (`crates/common/types/src/beacon/`)
 
 `ethlambda-types` carries the **Ethereum Beacon Chain** containers (phase0
-through gloas) alongside lean's own types. The Beacon Chain is a different
+through heze) alongside lean's own types. The Beacon Chain is a different
 protocol from the Lean consensus this repo implements; the types share a crate
 so that one `BlockChainServer` can dispatch on a single state type instead of
 existing once per chain.
@@ -735,10 +738,57 @@ existing once per chain.
   silent wrong answer.
 - **`ForkName::Lean` is deliberately absent from `ForkName::ALL`.** `ALL` is
   what `parse`, `previous` and `next` search, so its absence keeps
-  `parse("lean")` at `None` and `Gloas.next()` at `None`, meaning a fork upgrade
+  `parse("lean")` at `None` and `Heze.next()` at `None`, meaning a fork upgrade
   cannot walk off the end into lean. Lean is not a point on the Beacon Chain's
   fork timeline. `Lean` is declared *last* so the derived `Ord` puts it after
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
+- **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
+  `containers/heze.rs` has its containers at consensus-specs `5b3e787519`
+  (EIP-8015, EIP-8365, EIP-8483): the state and block body without the eth1
+  bridge's fields, which keep their positions as inactive `active_fields` bits,
+  and the post-quantum registration containers with the wider
+  `ExecutionRequests` and payload envelope. Its state transition is written
+  (`stf/heze.rs`, `upgrade_to_heze`; see the **Heze** bullet under Beacon
+  Chain STF), and the node follows a heze chain: gossip, fork choice, the
+  chain actor, storage, req/resp and the engine request take a heze block and
+  its envelope. It proposes on one too: `produceBlockV4`, the block and
+  envelope publish endpoints, the duties and vote endpoints and the validator
+  client serve a heze slot with heze's containers. Things to know when
+  touching it:
+  - **The payload envelope is fork-tagged**:
+    `containers::SignedExecutionPayloadEnvelope` is `Gloas(..)` or `Heze(..)`,
+    since heze's `ExecutionRequests` is wider and the two containers share no
+    encoding. Nothing in the bytes says which one they are, so the fork comes
+    from context: a gossip topic's digest, a response chunk's context bytes,
+    the anchor block's fork, and in storage the fork tag of the block the row
+    is keyed by. An envelope is only valid for a block of its own fork
+    (`verify_execution_payload_envelope` and the gossip rule both say so; the
+    bid's commitment to the requests root would tell them apart anyway).
+  - **So is what a proposer signs** (`containers::proposal`): `ProposedBlock`
+    (the unsigned block) and the unsigned `ExecutionPayloadEnvelope`. Block
+    production (`gloas_block_production.rs`) builds whichever the state's
+    fork is, from one code path: the requests travel as `ProposalRequests`
+    (heze's container, which gloas's widens into losslessly), and the body
+    and envelope are the fork's own. On the Beacon API the fork is the
+    slot's, named in `Eth-Consensus-Version` both ways; the validator client
+    decodes, signs and publishes as the fork the node names, which must be
+    the slot's (`ProducedBlock::from_gloas_ssz`, `EnvelopeBody`).
+  - The eth1 accessors (`eth1_data`, `eth1_data_votes`, `eth1_deposit_index`
+    and their `_mut`s) return `Result`, and are `UnsupportedForFork` at heze.
+  - `BeaconState::gloas_family`/`gloas_family_mut` (`containers/gloas_family.rs`)
+    borrow the fields gloas and heze share at one type, and
+    `SignedBeaconBlock::execution_payload_bid` the bid both carry. Code that
+    still pattern-matches `BeaconState::Gloas(..)` or compares
+    `== ForkName::Gloas` does not see a heze value; the compiler only flags
+    the exhaustive matches. Ask `fork.has_payload_envelopes()` for "gloas or
+    later". One known leftover: the `execution_payload_bid`,
+    `payload_attestation_message` and `proposer_preferences` event streams
+    are tagged `gloas` at a heze slot too (`Versioned::gloas`; the event bus
+    has no schedule to ask).
+  - `beacon::heze_test_chain` (`test-utils` feature) builds a signed heze
+    chain by hand: an anchor, blocks and their envelopes, real signatures
+    and block hashes. It is what the gossip, fork choice and chain actor
+    tests use while the specification has no vectors for today's heze.
 - **The preset is a runtime choice, one per process** (`beacon::preset`), like
   Lighthouse's or Teku's: one binary and one image run mainnet and a
   minimal-preset devnet alike. `ethlambda beacon` selects its network's
@@ -943,7 +993,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   `IndexMut` for `ProgressiveList` (#37, an unmerged PR branch head for now).
   This module needs the `SszList` commit (#33) for the same reason, and gloas's
   progressive lists need #37.
-- **Status:** all eight forks (phase0 through gloas) have containers, fork
+- **Status:** all eight forks phase0 through gloas have containers, fork
   upgrades, state transitions, and epoch processing, and every fixture case
   that is not ignored passes on both presets at the pinned consensus-specs
   release. The counts live in the Status section of
@@ -951,6 +1001,36 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   Fork choice is fixture-verified too, including bellatrix's terminal-PoW
   validation, deneb's and fulu's data availability, and gloas's payload-aware
   suites.
+- **Heze** is gloas with three EIPs, and its state transition is the gloas
+  code plus what they change, in `stf/heze.rs` and `upgrade_to_heze`. It is
+  covered by unit tests only: the pinned release's `heze` fixtures are an
+  older heze, so `HIGHEST_IMPLEMENTED_FORK` stays at gloas. Gossip runs gloas's
+  rules on a heze block and envelope (heze modifies none), plus the two
+  registration request lists' limits; the engine is asked about a heze payload
+  with `engine_newPayloadV5` and request types `0x05`/`0x06` in the list.
+  - The gloas block and epoch code runs on both forks' states through
+    `helpers::gloas::gloas_state`/`gloas_state_ref`, which hand out the
+    gloas-family view (`containers::GloasFamily`), not a `gloas::BeaconState`.
+    `PendingQueueFields::Gloas` and `ChurnCursorsMut::Gloas` hold that view
+    too, and serve a heze state.
+  - EIP-8015: `stf::heze::process_block` has no `process_eth1_data`,
+    `process_operations` takes the body's lists as `stf::gloas::Operations`
+    (no `deposits` for heze), and the shared epoch driver
+    (`stf::epoch::gloas::process_epoch`) skips `process_eth1_data_reset` at
+    heze.
+  - EIP-8365: `apply_pending_deposit` creates no validator with `0x00`
+    credentials at heze, ahead of the signature check.
+  - EIP-8483: the parent payload's two registration lists are bounded and
+    processed in `stf::heze::apply_parent_execution_payload`. A full parent
+    from before the fork is verified against gloas's `ExecutionRequests`
+    (`process_parent_execution_payload`). A registration is removed where an
+    exit starts: at the end of `helpers::electra::initiate_validator_exit`,
+    in `process_consolidation_request`, and in `process_builder_exit_request`
+    (`helpers::mutators::remove_{validator,builder}_pq_registration`, which do
+    nothing before heze).
+  - The rules follow consensus-specs `master` at `bfc0d92d6f`: a validator
+    with `0x01` credentials may register (#5975), and may replace the rest of
+    its material under its own key (#5956).
 - **Gloas** lives in `stf/gloas.rs`, `stf/epoch/gloas.rs`, `helpers/gloas.rs`,
   the gloas section of `fork_choice.rs`, and `containers/gloas.rs` in
   `ethlambda-types`. **The live follower follows gloas.** The chain actor's
@@ -1173,9 +1253,10 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   in `SKIPPED`, which assume a bad-block cache), cases generated with BLS
   ignored (`bls_setting: 2`, every `fast_confirmation` case at
   v1.7.0-beta.5; see the signature-checks bullet above), and the `heze`
-  fixture tree. `heze` does
-  not parse as a `ForkName`, so `collect` would skip it silently;
-  `UNMODELED_FORKS` names it and
+  fixture tree. `heze` parses as a `ForkName` and is past
+  `HIGHEST_IMPLEMENTED_FORK`, so each of its cases is reported as ignored;
+  the tree at v1.7.0-beta.5 is also an older heze than `containers/heze.rs`
+  follows. `UNMODELED_FORKS` is empty, and
   `fixture_forks/every_directory_is_accounted_for` fails on any fork directory
   that is neither parseable nor listed, so a new fork forces a decision.
 - A fixture case with no `post` state asserts the input must be **rejected**. That

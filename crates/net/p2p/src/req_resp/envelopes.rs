@@ -493,8 +493,8 @@ mod tests {
         root: H256,
         hash: H256,
     ) -> gloas::SignedExecutionPayloadEnvelope {
-        let envelope = test_support::envelope(root, slot, hash);
-        store.insert_verified_payload(slot, &envelope);
+        let envelope = test_support::gloas_envelope(root, slot, hash);
+        store.insert_verified_payload(slot, &envelope.clone().into());
         envelope
     }
 
@@ -742,7 +742,7 @@ mod tests {
         // its chunk is due. Same payload, so the chain still builds on it.
         let mut rewritten = envelopes[1].clone();
         rewritten.message.builder_index = 7;
-        store.insert_verified_payload(2, &rewritten);
+        store.insert_verified_payload(2, &rewritten.clone().into());
 
         let second = answer.next_envelope().expect("the second envelope");
         assert_eq!(second.ssz, rewritten.to_ssz());
@@ -786,10 +786,10 @@ mod tests {
         let root_1 = extend_chain(&mut store, gloas_block(1, H256::ZERO, hash(0)));
         let root_2 = extend_chain(&mut store, gloas_block(2, root_1, hash(1)));
         let root_3 = extend_chain(&mut store, gloas_block(3, root_2, hash(2)));
-        let mut oversized = test_support::envelope(root_1, 1, hash(1));
+        let mut oversized = test_support::gloas_envelope(root_1, 1, hash(1));
         oversized.message.payload.transactions = vec![vec![0u8; MAX_PAYLOAD_SIZE].into()].into();
         assert!(!fits_one_chunk(oversized.to_ssz().len()));
-        store.insert_verified_payload(1, &oversized);
+        store.insert_verified_payload(1, &oversized.into());
         let sendable = vec![
             reveal(&mut store, 2, root_2, hash(2)),
             reveal(&mut store, 3, root_3, hash(3)),

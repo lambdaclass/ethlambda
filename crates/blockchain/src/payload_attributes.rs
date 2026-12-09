@@ -44,7 +44,7 @@ use ethlambda_state_transition::beacon::fork_choice::{
     advance_to_epoch_start, get_head_node, should_build_on_full,
 };
 use ethlambda_state_transition::beacon::gloas_block_production::{
-    GloasPayloadInputs, gloas_payload_inputs,
+    GloasPayloadInputs, ProposalRequests, gloas_payload_inputs,
 };
 use ethlambda_state_transition::beacon::gossip::proposer_preferences::dependent_root_at;
 use ethlambda_state_transition::beacon::helpers::accessors::get_beacon_proposer_index;
@@ -54,8 +54,7 @@ use ethlambda_storage::{CacheKey, Chain, PubkeyIndexCache, Store};
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{
-    BeaconState, SignedBeaconBlock,
-    gloas::{ExecutionRequests, SignedProposerPreferences},
+    BeaconState, SignedExecutionPayloadEnvelope, gloas::SignedProposerPreferences,
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::fork_choice::{ForkChoiceNode, PayloadStatus};
@@ -354,8 +353,8 @@ pub struct GloasProposal {
     pub head_root: H256,
     pub head_slot: Slot,
     /// The parent envelope's requests when building on its full payload and
-    /// the parent is gloas; empty otherwise.
-    pub parent_requests: ExecutionRequests,
+    /// the parent is gloas or later; empty otherwise.
+    pub parent_requests: ProposalRequests,
     /// The proposer's signed preferences for the slot, when this node holds
     /// them under the slot's dependent root.
     pub preferences: Option<SignedProposerPreferences>,
@@ -499,19 +498,28 @@ fn prepare_gloas_proposal_on(
         return Err(ProposalError::NotAfterHead);
     }
 
-    let head_is_gloas = matches!(
+    // A gloas or heze head's payload is in its envelope; an earlier head's
+    // ran inside the block, and has no requests for this block to carry.
+    let head_has_envelope = matches!(
         store.get_signed_block(&head_root),
-        Ok(Some(SignedBeaconBlock::Gloas(_)))
+        Ok(Some(block)) if block.execution_payload_bid().is_some()
     );
-    let parent_requests = if build_on_full && head_is_gloas {
-        store
+    let parent_requests: ProposalRequests = if build_on_full && head_has_envelope {
+        let envelope = store
             .get_execution_payload_envelope(&head_root)
             .map_err(|_| ProposalError::Internal("store read failed"))?
-            .ok_or(ProposalError::ParentEnvelopeMissing)?
-            .message
-            .execution_requests
+            .ok_or(ProposalError::ParentEnvelopeMissing)?;
+        // The store keeps each envelope as its block's fork's container. A
+        // gloas parent's requests widen losslessly into heze's, which is
+        // what the first heze block's body carries them in.
+        match envelope {
+            SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+                envelope.message.execution_requests.into()
+            }
+            SignedExecutionPayloadEnvelope::Heze(envelope) => envelope.message.execution_requests,
+        }
     } else {
-        ExecutionRequests::default()
+        ProposalRequests::default()
     };
 
     let state =
@@ -647,7 +655,9 @@ pub(crate) fn next_payload(
             };
             (data, build)
         }
-        ForkName::Gloas => {
+        // Heze prepares its payload the way gloas does: the same attributes,
+        // on the parent payload branch the same rule picks.
+        ForkName::Gloas | ForkName::Heze => {
             let build_on_full = match build_on_full {
                 Some(build_on_full) => build_on_full,
                 None => parent_builds_on_full(store, head_root, proposal_slot)
@@ -762,7 +772,7 @@ pub(crate) fn attributes_key(
     let fork = store
         .config()
         .fork_at_epoch(compute_epoch_at_slot(proposal_slot));
-    let (build_on_full, preferences) = if fork == ForkName::Gloas {
+    let (build_on_full, preferences) = if fork.has_payload_envelopes() {
         // No walk here when the status is missing (see the field).
         let build_on_full = store
             .head_payload_status()

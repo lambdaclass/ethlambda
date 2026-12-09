@@ -35,7 +35,7 @@ use crate::beacon::stf::signatures::SignatureBatch;
 
 use crate::metrics::{StfPhase, timed};
 
-use super::{BlockCaches, ExecutionEngine, bellatrix, capella, deneb, electra, fulu, gloas};
+use super::{BlockCaches, ExecutionEngine, bellatrix, capella, deneb, electra, fulu, gloas, heze};
 
 /// Dispatches on the block's fork and runs that fork's own block processing,
 /// then verifies every signature the processing deferred.
@@ -150,6 +150,12 @@ fn process_block_with_signatures(
         // payload for `engine` to answer for, so this arm never reaches it.
         containers::SignedBeaconBlock::Gloas(signed) => {
             gloas::process_block(state, &signed.message, config, caches, options, signatures)
+        }
+        // Heze's own driver: gloas's without the eth1 vote (EIP-8015), and
+        // with the post-quantum registration requests in the parent payload
+        // (EIP-8483).
+        containers::SignedBeaconBlock::Heze(signed) => {
+            heze::process_block(state, &signed.message, config, caches, options, signatures)
         }
         containers::SignedBeaconBlock::Lean(_) => {
             crate::beacon::lean_block_unreachable("process_block")
@@ -399,16 +405,16 @@ pub fn process_eth1_data(state: &mut BeaconState, eth1_data: &Eth1Data) -> Resul
 }
 
 fn apply_eth1_data(state: &mut BeaconState, eth1_data: &Eth1Data) -> Result<()> {
-    state.eth1_data_votes_mut().push(eth1_data.clone())?;
+    state.eth1_data_votes_mut()?.push(eth1_data.clone())?;
 
     let matching_votes = state
-        .eth1_data_votes()
+        .eth1_data_votes()?
         .iter()
         .filter(|vote| *vote == eth1_data)
         .count() as u64;
     let voting_period_slots = preset::epochs_per_eth1_voting_period() * preset::slots_per_epoch();
     if matching_votes * 2 > voting_period_slots {
-        *state.eth1_data_mut() = eth1_data.clone();
+        *state.eth1_data_mut()? = eth1_data.clone();
     }
     Ok(())
 }

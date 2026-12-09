@@ -86,7 +86,8 @@ async fn post_bid(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = require_version(&headers, &[ForkName::Gloas]) {
+    // Heze keeps gloas's bid container.
+    if let Err(err) = require_version(&headers, &[ForkName::Gloas, ForkName::Heze]) {
         return err.into_response();
     }
     let encoding = match BodyEncoding::from_headers(&headers) {

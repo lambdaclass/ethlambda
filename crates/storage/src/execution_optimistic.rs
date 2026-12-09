@@ -99,30 +99,17 @@ impl Store {
             | SignedBeaconBlock::Deneb(_)
             | SignedBeaconBlock::Electra(_)
             | SignedBeaconBlock::Fulu(_) => Some(BlockPayloadLink::PreGloas),
-            SignedBeaconBlock::Gloas(block) => {
-                let parent_status = match self.get_signed_block(&block.message.parent_root).ok()? {
-                    None => None,
-                    Some(SignedBeaconBlock::Gloas(parent)) => {
-                        let wanted = block
-                            .message
-                            .body
-                            .signed_execution_payload_bid
-                            .message
-                            .parent_block_hash;
-                        let held = parent
-                            .message
-                            .body
-                            .signed_execution_payload_bid
-                            .message
-                            .block_hash;
-                        Some(if wanted == held {
-                            PayloadStatus::Full
-                        } else {
-                            PayloadStatus::Empty
-                        })
-                    }
-                    Some(_) => Some(PayloadStatus::Full),
-                };
+            // Heze keeps gloas's bid, so its link is derived the same way.
+            block @ (SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_)) => {
+                let wanted = block.execution_payload_bid()?.parent_block_hash;
+                // `None` when the parent is not stored, which is the anchor.
+                let parent = self.get_signed_block(&block.parent_root()).ok()?;
+                let parent_status = parent.map(|parent| match parent.execution_payload_bid() {
+                    Some(held) if wanted == held.block_hash => PayloadStatus::Full,
+                    Some(_) => PayloadStatus::Empty,
+                    // A parent from before gloas carries its payload.
+                    None => PayloadStatus::Full,
+                });
                 Some(BlockPayloadLink::Gloas { parent_status })
             }
             // A lean block is never in a beacon store.

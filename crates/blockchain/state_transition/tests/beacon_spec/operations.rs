@@ -146,7 +146,7 @@ use ethlambda_state_transition::beacon::stf::signatures::SignatureBatch;
 use ethlambda_state_transition::beacon::stf::{ExecutionEngine, block, operations};
 use libtest_mimic::{Failed, Trial};
 
-use super::{Case, collect_all_handlers, lean_is_not_a_fixture_fork, preset};
+use super::{Case, collect_all_handlers, heze_is_out_of_scope, lean_is_not_a_fixture_fork, preset};
 
 /// The `{execution_valid: bool}` an `execution_payload` case ships alongside
 /// its block, standing in for whatever a real execution client would have
@@ -302,6 +302,7 @@ fn run(
             // there is, so a catch-all here would be dead code rather than a
             // safety net. `Lean` is covered by name for the same reason, rather
             // than swept into one; see `lean_is_not_a_fixture_fork`.
+            ForkName::Heze => heze_is_out_of_scope("block_header"),
             ForkName::Lean => lean_is_not_a_fixture_fork("block_header"),
         },
         // Through fulu, `process_attestation` is handed the proposer its
@@ -393,6 +394,7 @@ fn run(
                     signatures,
                 )
             }
+            ForkName::Heze => heze_is_out_of_scope("attestation"),
             ForkName::Lean => lean_is_not_a_fixture_fork("attestation"),
         },
         "attester_slashing" => match case.fork {
@@ -438,6 +440,7 @@ fn run(
                     signatures,
                 )
             }
+            ForkName::Heze => heze_is_out_of_scope("attester_slashing"),
             ForkName::Lean => lean_is_not_a_fixture_fork("attester_slashing"),
         },
         // `ProposerSlashing` never changes shape, container included, gloas's
@@ -487,6 +490,7 @@ fn run(
                     fork: ForkName::Gloas,
                 },
             ),
+            ForkName::Heze => heze_is_out_of_scope("deposit"),
             ForkName::Lean => lean_is_not_a_fixture_fork("deposit"),
         },
         // `voluntary_exit_churn` is a second gloas-only fixture handler
@@ -523,6 +527,7 @@ fn run(
                     signatures,
                 )
             }
+            ForkName::Heze => heze_is_out_of_scope("voluntary_exit"),
             ForkName::Lean => lean_is_not_a_fixture_fork("voluntary_exit"),
         },
         // New in altair, and never listed as modified again, so this needs no
@@ -610,6 +615,7 @@ fn run(
                         fork: ForkName::Gloas,
                     },
                 ),
+                ForkName::Heze => heze_is_out_of_scope("execution_payload"),
                 ForkName::Lean => lean_is_not_a_fixture_fork("execution_payload"),
             }
         }
@@ -655,6 +661,7 @@ fn run(
             // deterministic from the state alone. This is the one fork whose
             // arm reads no operation file at all.
             ForkName::Gloas => gloas_stf::process_withdrawals(state),
+            ForkName::Heze => heze_is_out_of_scope("withdrawals"),
             ForkName::Lean => lean_is_not_a_fixture_fork("withdrawals"),
         },
         // New in gloas (EIP-7732): the block's binding commitment to a
@@ -722,6 +729,7 @@ fn run(
                 let request: electra::DepositRequest = case.ssz("deposit_request");
                 electra_stf::process_deposit_request(state, &request)
             }
+            ForkName::Heze => heze_is_out_of_scope("deposit_request"),
             ForkName::Lean => lean_is_not_a_fixture_fork("deposit_request"),
         },
         "withdrawal_request" => {

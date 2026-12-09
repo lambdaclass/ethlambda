@@ -105,6 +105,11 @@ pub fn payload_inputs(state: &BeaconState, config: &Config) -> Result<PayloadInp
         BeaconState::Gloas(_) => {
             return Err(Error::SpecAssert("block production does not support gloas"));
         }
+        // Heze keeps gloas's bid-centred block, so this function builds one
+        // no more than it builds gloas's.
+        BeaconState::Heze(_) => {
+            return Err(Error::SpecAssert("block production does not support heze"));
+        }
         BeaconState::Lean(_) => lean_state_unreachable("payload_inputs"),
     };
     Ok(PayloadInputs {
@@ -604,7 +609,7 @@ pub fn assemble_block(
 fn full_body(state: &BeaconState, inputs: BlockInputs) -> Result<BeaconBlockBody> {
     Ok(BeaconBlockBody {
         randao_reveal: inputs.randao_reveal,
-        eth1_data: state.eth1_data().clone(),
+        eth1_data: state.eth1_data()?.clone(),
         graffiti: inputs.graffiti,
         attestations: inputs
             .attestations
@@ -686,6 +691,9 @@ fn post_state(
         }
         BeaconState::Gloas(_) => {
             return Err(Error::SpecAssert("block production does not support gloas"));
+        }
+        BeaconState::Heze(_) => {
+            return Err(Error::SpecAssert("block production does not support heze"));
         }
         BeaconState::Lean(_) => lean_state_unreachable("post_state"),
     };

@@ -53,7 +53,7 @@ use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::SszList;
 use libtest_mimic::Trial;
 
-use super::{collect_all_handlers, lean_is_not_a_fixture_fork, preset};
+use super::{collect_all_handlers, heze_is_out_of_scope, lean_is_not_a_fixture_fork, preset};
 
 /// One component's reward and penalty per validator, as the fixtures encode it.
 ///
@@ -161,6 +161,7 @@ fn components(
                 altair_helpers::get_inactivity_penalty_deltas(state, config),
             ),
         ],
+        ForkName::Heze => heze_is_out_of_scope("rewards"),
         ForkName::Lean => lean_is_not_a_fixture_fork("rewards"),
     };
 

@@ -52,7 +52,7 @@ use ethlambda_state_transition::beacon::containers::BeaconState;
 use ethlambda_state_transition::beacon::stf::epoch;
 use libtest_mimic::{Failed, Trial};
 
-use super::{Case, collect_all_handlers, lean_is_not_a_fixture_fork, preset};
+use super::{Case, collect_all_handlers, heze_is_out_of_scope, lean_is_not_a_fixture_fork, preset};
 
 /// Runs the single epoch-processing step the handler names.
 fn apply(
@@ -93,6 +93,7 @@ fn apply(
             | ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas => epoch::altair::process_rewards_and_penalties(state, config),
+            ForkName::Heze => heze_is_out_of_scope("rewards_and_penalties"),
             ForkName::Lean => lean_is_not_a_fixture_fork("rewards_and_penalties"),
         },
         // Deneb's own change (EIP-7514's activation-churn cap) is selected
@@ -119,6 +120,7 @@ fn apply(
             | ForkName::Bellatrix
             | ForkName::Capella
             | ForkName::Deneb => epoch::registry::process_registry_updates(state, config),
+            ForkName::Heze => heze_is_out_of_scope("registry_updates"),
             ForkName::Lean => lean_is_not_a_fixture_fork("registry_updates"),
         },
         // Altair's and bellatrix's own changes here are scoped to the
@@ -142,6 +144,7 @@ fn apply(
             | ForkName::Bellatrix
             | ForkName::Capella
             | ForkName::Deneb => epoch::registry::process_slashings(state, config),
+            ForkName::Heze => heze_is_out_of_scope("slashings"),
             ForkName::Lean => lean_is_not_a_fixture_fork("slashings"),
         },
         "eth1_data_reset" => epoch::process_eth1_data_reset(state),
@@ -161,6 +164,7 @@ fn apply(
             | ForkName::Bellatrix
             | ForkName::Capella
             | ForkName::Deneb => epoch::process_effective_balance_updates(state),
+            ForkName::Heze => heze_is_out_of_scope("effective_balance_updates"),
             ForkName::Lean => lean_is_not_a_fixture_fork("effective_balance_updates"),
         },
         "slashings_reset" => epoch::process_slashings_reset(state),
@@ -210,6 +214,7 @@ fn apply(
                     fork: ForkName::Phase0,
                 },
             ),
+            ForkName::Heze => heze_is_out_of_scope("inactivity_updates"),
             ForkName::Lean => lean_is_not_a_fixture_fork("inactivity_updates"),
         },
         "participation_flag_updates" => match fork {
@@ -226,6 +231,7 @@ fn apply(
                     fork: ForkName::Phase0,
                 },
             ),
+            ForkName::Heze => heze_is_out_of_scope("participation_flag_updates"),
             ForkName::Lean => lean_is_not_a_fixture_fork("participation_flag_updates"),
         },
         // Unmodified in gloas (both sync committees are fork-invariant
@@ -251,6 +257,7 @@ fn apply(
             | ForkName::Capella
             | ForkName::Deneb
             | ForkName::Electra => epoch::electra::process_pending_deposits(state, config),
+            ForkName::Heze => heze_is_out_of_scope("pending_deposits"),
             ForkName::Lean => lean_is_not_a_fixture_fork("pending_deposits"),
         },
         // Gloas-only: a second handler over the very same `process_pending_deposits`
@@ -279,6 +286,7 @@ fn apply(
                     fork,
                 },
             ),
+            ForkName::Heze => heze_is_out_of_scope("pending_consolidations"),
             ForkName::Lean => lean_is_not_a_fixture_fork("pending_consolidations"),
         },
         // New in fulu (EIP-7917). Gloas keeps `proposer_lookahead` itself
@@ -299,6 +307,7 @@ fn apply(
                     fork,
                 },
             ),
+            ForkName::Heze => heze_is_out_of_scope("proposer_lookahead"),
             ForkName::Lean => lean_is_not_a_fixture_fork("proposer_lookahead"),
         },
         // New in gloas (EIP-7732); no earlier fork has either handler at all.

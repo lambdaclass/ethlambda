@@ -29,7 +29,7 @@ use ethlambda_state_transition::beacon::gossip::envelope::{
     SeenEnvelopes, cheap_checks, stateful_checks,
 };
 use ethlambda_storage::Store;
-use ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope;
+use ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope;
 use tracing::{debug, error, warn};
 
 use crate::{P2PServer, metrics};
@@ -132,7 +132,7 @@ pub(crate) fn check_and_forward_then(
                 }
             };
             if !forwards(&outcome) {
-                let block_root = envelope.message.beacon_block_root;
+                let block_root = envelope.beacon_block_root();
                 let (_, reason) = outcome.labels();
                 debug!(
                     block_root = %ethlambda_types::ShortRoot(&block_root.0),
@@ -226,8 +226,8 @@ pub(crate) mod tests {
             _: BlockArrival,
         ) -> Result<(), ActorError> {
             let _ = self.0.send(Seen::Envelope(
-                envelope.message.beacon_block_root,
-                envelope.message.payload.slot_number,
+                envelope.beacon_block_root(),
+                envelope.payload().slot_number,
             ));
             Ok(())
         }

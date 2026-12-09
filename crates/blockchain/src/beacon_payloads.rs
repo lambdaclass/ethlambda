@@ -43,21 +43,11 @@ use tracing::{debug, error, warn};
 
 use crate::BlockChainServer;
 
-/// The bid a gloas block carries, or `None` for any other fork.
+/// The bid a block carries: `Some` from gloas on, `None` for an earlier fork.
+/// Heze keeps gloas's bid, so both answer through the one accessor that names
+/// every fork.
 pub(crate) fn bid_of(block: &SignedBeaconBlock) -> Option<&gloas::ExecutionPayloadBid> {
-    match block {
-        SignedBeaconBlock::Gloas(inner) => {
-            Some(&inner.message.body.signed_execution_payload_bid.message)
-        }
-        SignedBeaconBlock::Phase0(_)
-        | SignedBeaconBlock::Altair(_)
-        | SignedBeaconBlock::Bellatrix(_)
-        | SignedBeaconBlock::Capella(_)
-        | SignedBeaconBlock::Deneb(_)
-        | SignedBeaconBlock::Electra(_)
-        | SignedBeaconBlock::Fulu(_)
-        | SignedBeaconBlock::Lean(_) => None,
-    }
+    block.execution_payload_bid()
 }
 
 /// The execution hash of the payload `root` carries on the chain, or `None` if

@@ -149,8 +149,8 @@ pub fn process_proposer_lookahead(state: &mut BeaconState) -> Result<()> {
         // EIP-8045: gloas's own draw excludes slashed validators before
         // sampling; see `crate::beacon::helpers::gloas::get_beacon_proposer_indices`'s
         // own doc. This is the one part of the step gloas cannot share
-        // unchanged; see this module's own module doc.
-        ForkName::Gloas => {
+        // unchanged; see this module's own module doc. Heze keeps gloas's.
+        ForkName::Gloas | ForkName::Heze => {
             crate::beacon::helpers::gloas::get_beacon_proposer_indices(state, new_epoch)?
         }
         fork @ (ForkName::Phase0
@@ -300,7 +300,7 @@ mod tests {
             pending_queue_fields(&mut state, "test assertion")
                 .unwrap()
                 .deposit_requests_start_index(),
-            constants::UNSET_DEPOSIT_REQUESTS_START_INDEX
+            Some(constants::UNSET_DEPOSIT_REQUESTS_START_INDEX)
         );
     }
 

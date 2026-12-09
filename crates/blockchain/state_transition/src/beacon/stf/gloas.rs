@@ -51,7 +51,9 @@ use crate::beacon::bls::{self, SignatureSet};
 use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::shared::DepositMessage;
-use crate::beacon::containers::{BeaconState, capella, gloas};
+use crate::beacon::containers::{
+    BeaconState, SignedExecutionPayloadEnvelope, capella, gloas, heze,
+};
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::helpers::accessors::{
     ActiveBalanceCache, ActiveBalanceCacheExt, CommitteeCache, CommitteeCacheExt, PubkeyIndexCache,
@@ -75,7 +77,7 @@ use crate::beacon::helpers::predicates::is_slashable_attestation_data;
 use crate::beacon::helpers::target_balances::TargetBalanceDelta;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    Bytes32, ExecutionAddress, Gwei, HashTreeRoot as _, ParticipationFlags, Root, Slot,
+    Bytes32, Epoch, ExecutionAddress, Gwei, HashTreeRoot as _, ParticipationFlags, Root, Slot,
     ValidatorIndex, WithdrawalIndex,
 };
 use crate::beacon::stf::signatures::SignatureBatch;
@@ -304,7 +306,7 @@ pub fn get_builders_sweep_withdrawals(
 
     let mut processed_count: u64 = 0;
     let mut withdrawals = Vec::new();
-    let mut builder_index = inner.next_withdrawal_builder_index;
+    let mut builder_index = *inner.next_withdrawal_builder_index;
     for _ in 0..builders_limit {
         if prior_withdrawals.len() + withdrawals.len() >= withdrawals_limit {
             break;
@@ -443,7 +445,7 @@ pub fn update_payload_expected_withdrawals(
     state: &mut BeaconState,
     withdrawals: &[capella::Withdrawal],
 ) -> Result<()> {
-    gloas_state(state, "update_payload_expected_withdrawals")?.payload_expected_withdrawals =
+    *gloas_state(state, "update_payload_expected_withdrawals")?.payload_expected_withdrawals =
         gloas::Withdrawals::from(withdrawals.to_vec());
     Ok(())
 }
@@ -466,9 +468,9 @@ pub fn update_builder_pending_withdrawals(
         return Ok(());
     }
     let inner = gloas_state(state, "update_builder_pending_withdrawals")?;
-    let mut owned = core::mem::take(&mut inner.builder_pending_withdrawals).into_inner();
+    let mut owned = core::mem::take(&mut *inner.builder_pending_withdrawals).into_inner();
     let remaining = owned.split_off(processed_builder_withdrawals_count as usize);
-    inner.builder_pending_withdrawals = gloas::BuilderPendingWithdrawals::from(remaining);
+    *inner.builder_pending_withdrawals = gloas::BuilderPendingWithdrawals::from(remaining);
     Ok(())
 }
 
@@ -485,9 +487,9 @@ pub fn update_pending_partial_withdrawals(
         return Ok(());
     }
     let inner = gloas_state(state, "update_pending_partial_withdrawals")?;
-    let mut owned = core::mem::take(&mut inner.pending_partial_withdrawals).into_inner();
+    let mut owned = core::mem::take(&mut *inner.pending_partial_withdrawals).into_inner();
     let remaining = owned.split_off(processed_partial_withdrawals_count as usize);
-    inner.pending_partial_withdrawals = gloas::PendingPartialWithdrawals::from(remaining);
+    *inner.pending_partial_withdrawals = gloas::PendingPartialWithdrawals::from(remaining);
     Ok(())
 }
 
@@ -511,7 +513,7 @@ pub fn update_next_withdrawal_builder_index(
             .ok_or(Error::ArithmeticOverflow(
                 "update_next_withdrawal_builder_index: next_withdrawal_builder_index + processed_builders_sweep_count",
             ))?;
-        inner.next_withdrawal_builder_index = next_index % builders_len;
+        *inner.next_withdrawal_builder_index = next_index % builders_len;
     }
     Ok(())
 }
@@ -581,7 +583,7 @@ fn update_next_withdrawal_validator_index(
 /// correctly names what the *next* revealed payload owes.
 pub fn process_withdrawals(state: &mut BeaconState) -> Result<()> {
     let inner = gloas_state_ref(state, "process_withdrawals")?;
-    if inner.latest_block_hash != inner.latest_execution_payload_bid.block_hash {
+    if *inner.latest_block_hash != inner.latest_execution_payload_bid.block_hash {
         return Ok(());
     }
 
@@ -674,9 +676,9 @@ pub fn get_execution_requests_list(requests: &gloas::ExecutionRequests) -> Vec<V
 /// which this reports rather than folding into "signature invalid".
 pub fn verify_execution_payload_envelope_signature(
     state: &BeaconState,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
 ) -> Result<bool> {
-    let builder_index = signed_envelope.message.builder_index;
+    let builder_index = signed_envelope.builder_index();
     let pubkey = if builder_index == constants::BUILDER_INDEX_SELF_BUILD {
         let validator_index = state.latest_block_header().proposer_index;
         state.validator(validator_index)?.pubkey
@@ -693,11 +695,11 @@ pub fn verify_execution_payload_envelope_signature(
     };
 
     let domain = get_domain(state, constants::DOMAIN_BEACON_BUILDER, None);
-    let signing_root = compute_signing_root(signed_envelope.message.hash_tree_root(), domain);
+    let signing_root = compute_signing_root(signed_envelope.message_root(), domain);
     Ok(bls::verify(
         &pubkey,
         signing_root,
-        &signed_envelope.signature,
+        &signed_envelope.signature(),
     ))
 }
 
@@ -718,12 +720,21 @@ pub fn verify_execution_payload_envelope_signature(
 /// engine's own opaque verdict.
 pub fn verify_execution_payload_envelope(
     state: &BeaconState,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
     config: &Config,
     engine: &ExecutionEngine,
 ) -> Result<()> {
-    let envelope = &signed_envelope.message;
-    let payload = &envelope.payload;
+    let payload = signed_envelope.payload();
+
+    // The envelope is its block's fork's container. Heze's differs from
+    // gloas's only in its requests, and the bid's commitment to them would
+    // tell the two apart on its own (the containers have different roots
+    // even when empty); this says so before any other check reads the
+    // message.
+    verify(
+        signed_envelope.fork() == state.fork_name(),
+        "verify_execution_payload_envelope: the envelope is the state's fork's container",
+    )?;
 
     // Verify signature.
     verify(
@@ -751,11 +762,11 @@ pub fn verify_execution_payload_envelope(
     let mut header = state.latest_block_header().clone();
     header.state_root = state.compute_state_root();
     verify(
-        envelope.beacon_block_root == header.hash_tree_root(),
+        signed_envelope.beacon_block_root() == header.hash_tree_root(),
         "verify_execution_payload_envelope: envelope.beacon_block_root == hash_tree_root(header)",
     )?;
     verify(
-        envelope.parent_beacon_block_root == state.latest_block_header().parent_root,
+        signed_envelope.parent_beacon_block_root() == state.latest_block_header().parent_root,
         "verify_execution_payload_envelope: envelope.parent_beacon_block_root == state.latest_block_header.parent_root",
     )?;
 
@@ -763,7 +774,7 @@ pub fn verify_execution_payload_envelope(
     let inner = gloas_state_ref(state, "verify_execution_payload_envelope")?;
     let bid = &inner.latest_execution_payload_bid;
     verify(
-        envelope.builder_index == bid.builder_index,
+        signed_envelope.builder_index() == bid.builder_index,
         "verify_execution_payload_envelope: envelope.builder_index == bid.builder_index",
     )?;
     verify(
@@ -779,7 +790,7 @@ pub fn verify_execution_payload_envelope(
         "verify_execution_payload_envelope: payload.block_hash == bid.block_hash",
     )?;
     verify(
-        envelope.execution_requests.hash_tree_root() == bid.execution_requests_root,
+        signed_envelope.execution_requests_root() == bid.execution_requests_root,
         "verify_execution_payload_envelope: hash_tree_root(envelope.execution_requests) == bid.execution_requests_root",
     )?;
 
@@ -789,7 +800,7 @@ pub fn verify_execution_payload_envelope(
         "verify_execution_payload_envelope: payload.slot_number == state.slot",
     )?;
     verify(
-        payload.parent_hash == inner.latest_block_hash,
+        payload.parent_hash == *inner.latest_block_hash,
         "verify_execution_payload_envelope: payload.parent_hash == state.latest_block_hash",
     )?;
     verify(
@@ -888,7 +899,7 @@ pub fn process_execution_payload_bid(
         // Verify that the builder is active.
         verify(
             is_active_builder(
-                gloas_state_ref(state, "process_execution_payload_bid")?,
+                &gloas_state_ref(state, "process_execution_payload_bid")?,
                 builder_index,
             )?,
             "process_execution_payload_bid: is_active_builder(state, builder_index)",
@@ -912,7 +923,7 @@ pub fn process_execution_payload_bid(
         // Verify that the builder has funds to cover the bid.
         verify(
             can_builder_cover_bid(
-                gloas_state_ref(state, "process_execution_payload_bid")?,
+                &gloas_state_ref(state, "process_execution_payload_bid")?,
                 builder_index,
                 amount,
             )?,
@@ -944,7 +955,7 @@ pub fn process_execution_payload_bid(
     // Verify that the bid is for the right parent block.
     verify(
         bid.parent_block_hash
-            == gloas_state_ref(state, "process_execution_payload_bid")?.latest_block_hash,
+            == *gloas_state_ref(state, "process_execution_payload_bid")?.latest_block_hash,
         "process_execution_payload_bid: bid.parent_block_hash == state.latest_block_hash",
     )?;
     // Verify that the bid's block hash differs from its parent block hash.
@@ -987,9 +998,23 @@ pub fn process_execution_payload_bid(
     }
 
     // Cache the signed execution payload bid.
-    gloas_state(state, "process_execution_payload_bid")?.latest_execution_payload_bid = bid;
+    *gloas_state(state, "process_execution_payload_bid")?.latest_execution_payload_bid = bid;
 
     Ok(())
+}
+
+/// `get_execution_requests_list` of an envelope's requests, by its own fork's
+/// function: heze's list carries the two registration request types gloas's
+/// has no field for.
+pub fn envelope_execution_requests_list(envelope: &SignedExecutionPayloadEnvelope) -> Vec<Vec<u8>> {
+    match envelope {
+        SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+            get_execution_requests_list(&envelope.message.execution_requests)
+        }
+        SignedExecutionPayloadEnvelope::Heze(envelope) => {
+            super::heze::get_execution_requests_list(&envelope.message.execution_requests)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1010,16 +1035,77 @@ pub fn apply_parent_execution_payload(
     active_balances: &ActiveBalanceCache,
     pubkey_indices: &PubkeyIndexCache,
 ) -> Result<()> {
-    let (parent_bid, parent_slot, parent_epoch) = {
-        let inner = gloas_state_ref(state, "apply_parent_execution_payload")?;
-        let parent_slot = inner.latest_block_header.slot;
-        (
-            inner.latest_execution_payload_bid.clone(),
-            parent_slot,
-            compute_epoch_at_slot(parent_slot),
-        )
-    };
+    let (parent_bid, parent_slot, parent_epoch) = parent_payload_context(state)?;
 
+    verify_gloas_execution_request_limits(&requests.into())?;
+
+    // Settle the builder payment before the requests, so that a builder exit
+    // request is rejected while the payment is pending (consensus-specs
+    // #5695; before v1.7.0-beta.3 the requests came first).
+    settle_parent_builder_payment(state, &parent_bid, parent_slot, parent_epoch)?;
+
+    process_gloas_execution_requests(
+        state,
+        requests.into(),
+        config,
+        active_balances,
+        pubkey_indices,
+    )?;
+
+    mark_parent_payload_available(state, &parent_bid, parent_slot)
+}
+
+/// Gloas's five execution-layer request lists, borrowed from whichever fork's
+/// `ExecutionRequests` carries them: gloas's own, or heze's wider one.
+pub struct GloasRequests<'a> {
+    pub deposits: &'a gloas::DepositRequests,
+    pub withdrawals: &'a gloas::WithdrawalRequests,
+    pub consolidations: &'a gloas::ConsolidationRequests,
+    pub builder_deposits: &'a gloas::BuilderDepositRequests,
+    pub builder_exits: &'a gloas::BuilderExitRequests,
+}
+
+impl<'a> From<&'a gloas::ExecutionRequests> for GloasRequests<'a> {
+    fn from(requests: &'a gloas::ExecutionRequests) -> Self {
+        GloasRequests {
+            deposits: &requests.deposits,
+            withdrawals: &requests.withdrawals,
+            consolidations: &requests.consolidations,
+            builder_deposits: &requests.builder_deposits,
+            builder_exits: &requests.builder_exits,
+        }
+    }
+}
+
+impl<'a> From<&'a heze::ExecutionRequests> for GloasRequests<'a> {
+    fn from(requests: &'a heze::ExecutionRequests) -> Self {
+        GloasRequests {
+            deposits: &requests.deposits,
+            withdrawals: &requests.withdrawals,
+            consolidations: &requests.consolidations,
+            builder_deposits: &requests.builder_deposits,
+            builder_exits: &requests.builder_exits,
+        }
+    }
+}
+
+/// The parent's bid, slot and epoch, as `apply_parent_execution_payload`
+/// reads them before touching anything.
+pub(crate) fn parent_payload_context(
+    state: &BeaconState,
+) -> Result<(gloas::ExecutionPayloadBid, Slot, Epoch)> {
+    let inner = gloas_state_ref(state, "apply_parent_execution_payload")?;
+    let parent_slot = inner.latest_block_header.slot;
+    Ok((
+        inner.latest_execution_payload_bid.clone(),
+        parent_slot,
+        compute_epoch_at_slot(parent_slot),
+    ))
+}
+
+/// The bounds `apply_parent_execution_payload` asserts on the request lists
+/// gloas carries. The lists are progressive, so no container enforces them.
+pub(crate) fn verify_gloas_execution_request_limits(requests: &GloasRequests<'_>) -> Result<()> {
     verify(
         requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD,
         "apply_parent_execution_payload: len(requests.withdrawals) <= MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD",
@@ -1035,11 +1121,17 @@ pub fn apply_parent_execution_payload(
     verify(
         requests.builder_exits.len() as u64 <= preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
         "apply_parent_execution_payload: len(requests.builder_exits) <= MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD",
-    )?;
+    )
+}
 
-    // Settle the builder payment before the requests, so that a builder exit
-    // request is rejected while the payment is pending (consensus-specs
-    // #5695; before v1.7.0-beta.3 the requests came first).
+/// Settles the parent's builder payment, or queues its withdrawal directly
+/// when the payment has already left the two-epoch window.
+pub(crate) fn settle_parent_builder_payment(
+    state: &mut BeaconState,
+    parent_bid: &gloas::ExecutionPayloadBid,
+    parent_slot: Slot,
+    parent_epoch: Epoch,
+) -> Result<()> {
     let current_epoch = get_current_epoch(state);
     if parent_epoch == current_epoch {
         let payment_index = preset::slots_per_epoch()
@@ -1048,13 +1140,13 @@ pub fn apply_parent_execution_payload(
                 "apply_parent_execution_payload: SLOTS_PER_EPOCH + parent_slot % SLOTS_PER_EPOCH",
             ))?;
         settle_builder_payment(
-            gloas_state(state, "apply_parent_execution_payload")?,
+            &mut gloas_state(state, "apply_parent_execution_payload")?,
             payment_index,
         )?;
     } else if parent_epoch == get_previous_epoch(state) {
         let payment_index = parent_slot % preset::slots_per_epoch();
         settle_builder_payment(
-            gloas_state(state, "apply_parent_execution_payload")?,
+            &mut gloas_state(state, "apply_parent_execution_payload")?,
             payment_index,
         )?;
     } else if parent_bid.value > 0 {
@@ -1069,14 +1161,22 @@ pub fn apply_parent_execution_payload(
                 builder_index: parent_bid.builder_index,
             });
     }
+    Ok(())
+}
 
-    // Process execution requests from the parent's payload. The execution
-    // requests are processed at state.slot (child's slot), not the parent's
-    // slot.
-    //
-    // Deposits, withdrawals, and consolidations are unmodified since electra
-    // (fulu, for deposits): see this module's own doc for why these three
-    // are shared calls into `stf::fulu`/`stf::electra` rather than copies.
+/// Gloas's five execution-layer request lists, in the specification's order,
+/// processed at `state.slot` (the child's slot), not the parent's.
+///
+/// Deposits, withdrawals, and consolidations are unmodified since electra
+/// (fulu, for deposits): see this module's own doc for why these three are
+/// shared calls into `stf::fulu`/`stf::electra` rather than copies.
+pub(crate) fn process_gloas_execution_requests(
+    state: &mut BeaconState,
+    requests: GloasRequests<'_>,
+    config: &Config,
+    active_balances: &ActiveBalanceCache,
+    pubkey_indices: &PubkeyIndexCache,
+) -> Result<()> {
     for deposit in requests.deposits.iter() {
         crate::beacon::stf::fulu::process_deposit_request(state, deposit)?;
     }
@@ -1104,8 +1204,16 @@ pub fn apply_parent_execution_payload(
     for builder_exit in requests.builder_exits.iter() {
         process_builder_exit_request(state, builder_exit, config)?;
     }
+    Ok(())
+}
 
-    // Update parent payload availability and latest block hash.
+/// Marks the parent's payload available and makes its hash the latest block
+/// hash: `apply_parent_execution_payload`'s last step at every fork.
+pub(crate) fn mark_parent_payload_available(
+    state: &mut BeaconState,
+    parent_bid: &gloas::ExecutionPayloadBid,
+    parent_slot: Slot,
+) -> Result<()> {
     let slot_index = (parent_slot as usize) % preset::slots_per_historical_root();
     let inner = gloas_state(state, "apply_parent_execution_payload")?;
     inner
@@ -1115,7 +1223,7 @@ pub fn apply_parent_execution_payload(
             index: err.index,
             len: err.len,
         })?;
-    inner.latest_block_hash = parent_bid.block_hash;
+    *inner.latest_block_hash = parent_bid.block_hash;
 
     Ok(())
 }
@@ -1209,7 +1317,7 @@ pub fn process_builder_deposit_request(
         return Ok(());
     }
 
-    let inner = gloas_state(state, "process_builder_deposit_request")?;
+    let mut inner = gloas_state(state, "process_builder_deposit_request")?;
     let existing = inner
         .builders
         .iter()
@@ -1218,9 +1326,9 @@ pub fn process_builder_deposit_request(
     match existing {
         None => {
             if is_valid_builder_deposit_signature(request, config) {
-                let slot = inner.slot;
+                let slot = *inner.slot;
                 add_builder_to_registry(
-                    inner,
+                    &mut inner,
                     request.pubkey,
                     constants::PAYLOAD_BUILDER_VERSION,
                     ExecutionAddress::from_slice(&request.withdrawal_credentials.0[12..]),
@@ -1230,7 +1338,7 @@ pub fn process_builder_deposit_request(
             }
         }
         Some(builder_index) => {
-            let epoch = compute_epoch_at_slot(inner.slot);
+            let epoch = compute_epoch_at_slot(*inner.slot);
             let builder = &mut inner.builders[builder_index];
 
             // If exited and swept, reset the withdrawable epoch.
@@ -1257,12 +1365,16 @@ pub fn process_builder_deposit_request(
 }
 
 /// `process_builder_exit_request` (gloas `beacon-chain.md`).
+///
+/// Heze does not modify this function, but it does modify the
+/// `initiate_builder_exit` it ends in: an exiting builder's post-quantum
+/// registration is removed (EIP-8483). That half is the last line here.
 pub fn process_builder_exit_request(
     state: &mut BeaconState,
     request: &gloas::BuilderExitRequest,
     config: &Config,
 ) -> Result<()> {
-    let inner = gloas_state(state, "process_builder_exit_request")?;
+    let mut inner = gloas_state(state, "process_builder_exit_request")?;
     let Some(builder_index) = inner
         .builders
         .iter()
@@ -1272,21 +1384,25 @@ pub fn process_builder_exit_request(
     };
     let builder_index = builder_index as gloas::BuilderIndex;
 
-    if !is_active_builder(inner, builder_index)? {
+    if !is_active_builder(&inner.as_ref(), builder_index)? {
         return Ok(());
     }
     if inner.builders[builder_index as usize].execution_address != request.source_address {
         return Ok(());
     }
     if crate::beacon::helpers::gloas::get_pending_balance_to_withdraw_for_builder(
-        inner,
+        &inner.as_ref(),
         builder_index,
     )? != 0
     {
         return Ok(());
     }
 
-    initiate_builder_exit(inner, builder_index, config)
+    initiate_builder_exit(&mut inner, builder_index, config)?;
+    // [New in Heze:EIP8483] The builder was found by this key, so it is the
+    // builder's own.
+    crate::beacon::helpers::mutators::remove_builder_pq_registration(state, &request.pubkey);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1661,6 +1777,50 @@ pub fn process_payload_attestation(
     Ok(())
 }
 
+/// The operation lists of a gloas-family block body.
+///
+/// Heze's body carries gloas's lists except `deposits`, which EIP-8015
+/// removes, so [`process_operations`] reads them through this rather than
+/// through one body type.
+pub struct Operations<'a> {
+    /// `None` for a heze body, which has no such field.
+    pub deposits: Option<&'a gloas::Deposits>,
+    pub proposer_slashings: &'a gloas::ProposerSlashings,
+    pub attester_slashings: &'a gloas::AttesterSlashings,
+    pub attestations: &'a gloas::Attestations,
+    pub voluntary_exits: &'a gloas::VoluntaryExits,
+    pub bls_to_execution_changes: &'a gloas::BlsToExecutionChanges,
+    pub payload_attestations: &'a gloas::PayloadAttestations,
+}
+
+impl<'a> From<&'a gloas::BeaconBlockBody> for Operations<'a> {
+    fn from(body: &'a gloas::BeaconBlockBody) -> Self {
+        Operations {
+            deposits: Some(&body.deposits),
+            proposer_slashings: &body.proposer_slashings,
+            attester_slashings: &body.attester_slashings,
+            attestations: &body.attestations,
+            voluntary_exits: &body.voluntary_exits,
+            bls_to_execution_changes: &body.bls_to_execution_changes,
+            payload_attestations: &body.payload_attestations,
+        }
+    }
+}
+
+impl<'a> From<&'a heze::BeaconBlockBody> for Operations<'a> {
+    fn from(body: &'a heze::BeaconBlockBody) -> Self {
+        Operations {
+            deposits: None,
+            proposer_slashings: &body.proposer_slashings,
+            attester_slashings: &body.attester_slashings,
+            attestations: &body.attestations,
+            voluntary_exits: &body.voluntary_exits,
+            bls_to_execution_changes: &body.bls_to_execution_changes,
+            payload_attestations: &body.payload_attestations,
+        }
+    }
+}
+
 /// `process_operations` (modified, EIP-7732 and EIP-7688): removes the calls
 /// to `process_deposit_request`, `process_withdrawal_request`, and
 /// `process_consolidation_request` (see this module's own doc for where the
@@ -1674,10 +1834,14 @@ pub fn process_payload_attestation(
 /// `assert len(body.deposits) == 0` unconditionally, with no `process_deposit`
 /// call at all: like fulu, gloas has no eth1-bridge deposit path left to
 /// drain (`crate::beacon::stf::fulu::process_operations`'s own doc explains why).
+///
+/// Heze's `process_operations` is this one without that assertion, since its
+/// body has no `deposits` field left to check (EIP-8015). So this takes the
+/// operation lists as [`Operations`], which either fork's body converts into.
 #[allow(clippy::too_many_arguments)]
-pub fn process_operations(
+pub fn process_operations<'a>(
     state: &mut BeaconState,
-    body: &gloas::BeaconBlockBody,
+    body: impl Into<Operations<'a>>,
     parent_slot: Slot,
     config: &Config,
     committees: &CommitteeCache,
@@ -1685,10 +1849,14 @@ pub fn process_operations(
     target_delta: Option<&TargetBalanceDelta>,
     signatures: &mut SignatureBatch,
 ) -> Result<()> {
-    verify(
-        body.deposits.is_empty(),
-        "process_operations: len(body.deposits) == 0",
-    )?;
+    let body: Operations<'a> = body.into();
+    // [Modified in Heze:EIP8015] The check goes with the field.
+    if let Some(deposits) = body.deposits {
+        verify(
+            deposits.is_empty(),
+            "process_operations: len(body.deposits) == 0",
+        )?;
+    }
 
     // [New in Gloas:EIP7688]
     verify(
@@ -1813,7 +1981,7 @@ mod tests {
                 builder_index: constants::BUILDER_INDEX_SELF_BUILD,
                 slot: state.slot(),
                 value: 0,
-                parent_block_hash: gloas_state_ref(&state, "test").unwrap().latest_block_hash,
+                parent_block_hash: *gloas_state_ref(&state, "test").unwrap().latest_block_hash,
                 parent_block_root: get_block_root_at_slot(&state, state.slot() - 1).unwrap(),
                 prev_randao: get_randao_mix(&state, get_current_epoch(&state)),
                 block_hash: crate::beacon::primitives::ExecutionBlockHash::repeat_byte(1),
@@ -1842,7 +2010,7 @@ mod tests {
                 builder_index: constants::BUILDER_INDEX_SELF_BUILD,
                 slot: state.slot(),
                 value: 1,
-                parent_block_hash: gloas_state_ref(&state, "test").unwrap().latest_block_hash,
+                parent_block_hash: *gloas_state_ref(&state, "test").unwrap().latest_block_hash,
                 parent_block_root: get_block_root_at_slot(&state, state.slot() - 1).unwrap(),
                 prev_randao: get_randao_mix(&state, get_current_epoch(&state)),
                 block_hash: crate::beacon::primitives::ExecutionBlockHash::repeat_byte(1),
@@ -2180,9 +2348,9 @@ mod tests {
 
         {
             let inner = gloas_state(&mut state, "test").unwrap();
-            inner.latest_block_hash = parent_hash;
-            inner.latest_execution_payload_bid = bid.clone();
-            inner.payload_expected_withdrawals = gloas::Withdrawals::default();
+            *inner.latest_block_hash = parent_hash;
+            *inner.latest_execution_payload_bid = bid.clone();
+            *inner.payload_expected_withdrawals = gloas::Withdrawals::default();
         }
         // `validators` is the tree-backed field `validator_mut` above
         // buffered a write against; flush it before `state.compute_state_root()`
@@ -2246,7 +2414,7 @@ mod tests {
         state: &BeaconState,
         secret: &blst::min_pk::SecretKey,
         message: gloas::ExecutionPayloadEnvelope,
-    ) -> gloas::SignedExecutionPayloadEnvelope {
+    ) -> SignedExecutionPayloadEnvelope {
         let domain = get_domain(state, constants::DOMAIN_BEACON_BUILDER, None);
         let signing_root = compute_signing_root(message.hash_tree_root(), domain);
         let signature = BlsSignature(
@@ -2254,7 +2422,7 @@ mod tests {
                 .sign(signing_root.as_slice(), bls::DST, &[])
                 .to_bytes(),
         );
-        gloas::SignedExecutionPayloadEnvelope { message, signature }
+        gloas::SignedExecutionPayloadEnvelope { message, signature }.into()
     }
 
     #[test]

@@ -168,15 +168,16 @@ async fn post_block(
         .get("eth-consensus-version")
         .and_then(|value| value.to_str().ok())
         .and_then(ForkName::parse);
-    if !matches!(fork, Some(ForkName::Fulu | ForkName::Gloas)) {
-        return ApiError::BadRequest("Eth-Consensus-Version must be fulu or gloas").into_response();
-    }
+    let Some(fork @ (ForkName::Fulu | ForkName::Gloas | ForkName::Heze)) = fork else {
+        return ApiError::BadRequest("Eth-Consensus-Version must be fulu, gloas or heze")
+            .into_response();
+    };
     let encoding = match BodyEncoding::from_headers(&headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
-    if fork == Some(ForkName::Gloas) {
-        return post_gloas_block(&store, &p2p, &published, encoding, &body).await;
+    if fork != ForkName::Fulu {
+        return post_gloas_block(&store, &p2p, &published, encoding, fork, &body).await;
     }
     let Some(contents) = encoding.decode::<FuluSignedBlockContents>(&body) else {
         return ApiError::BadRequest("the body is not fulu SignedBlockContents").into_response();
@@ -287,7 +288,10 @@ async fn post_block(
 
 /// The gloas half of `publishBlockV2`: a bare `SignedBeaconBlock`, since a
 /// gloas block carries no payload and no blobs of its own (the envelope and
-/// the data columns follow through `publishExecutionPayloadEnvelope`).
+/// the data columns follow through `publishExecutionPayloadEnvelope`). A heze
+/// block is published the same way, as heze's own container: `fork` is the
+/// request's `Eth-Consensus-Version`, which says which of the two the body
+/// is, and must be the fork of the block's slot.
 ///
 /// Checked as the fulu one is, before it goes anywhere: the parent is held
 /// and can descend from the finalized checkpoint, the slot is after the
@@ -300,17 +304,30 @@ async fn post_gloas_block(
     p2p: &RpcToP2PRef,
     published: &PublishedProposals,
     encoding: BodyEncoding,
+    fork: ForkName,
     body: &[u8],
 ) -> Response {
-    let Some(signed) = encoding.decode::<containers::gloas::SignedBeaconBlock>(body) else {
-        return ApiError::BadRequest("the body is not a gloas SignedBeaconBlock").into_response();
+    let block = match fork {
+        ForkName::Heze => encoding
+            .decode::<containers::heze::SignedBeaconBlock>(body)
+            .map(containers::SignedBeaconBlock::Heze),
+        _ => encoding
+            .decode::<containers::gloas::SignedBeaconBlock>(body)
+            .map(containers::SignedBeaconBlock::Gloas),
     };
-    let block = containers::SignedBeaconBlock::Gloas(signed);
+    let Some(block) = block else {
+        return ApiError::BadRequest("the body is not the fork's SignedBeaconBlock")
+            .into_response();
+    };
     let config = store.config();
+    if config.fork_at_epoch(compute_epoch_at_slot(block.slot())) != fork {
+        return ApiError::BadRequest("the block's slot is not in Eth-Consensus-Version's fork")
+            .into_response();
+    }
     if let Err(err) = require_gloas_slot(
         &config,
         block.slot(),
-        "blocks are accepted for gloas slots only",
+        "blocks are accepted for gloas and heze slots only",
     )
     .and_then(|()| refuse_future_slot(&config, block.slot()))
     .and_then(|()| refuse_finalized_slot(store, block.slot()))
@@ -374,14 +391,17 @@ async fn post_gloas_block(
     StatusCode::OK.into_response()
 }
 
-/// Refuses a slot the schedule does not place at gloas.
+/// Refuses a slot the schedule does not place at gloas or heze, the forks
+/// whose blocks commit to a bid and whose payload travels in an envelope.
+/// The endpoints behind this serve both: each handles the slot's own fork's
+/// containers.
 pub(crate) fn require_gloas_slot(
     config: &Config,
     slot: Slot,
     message: &'static str,
 ) -> Result<(), ApiError> {
     match config.fork_at_epoch(compute_epoch_at_slot(slot)) {
-        ForkName::Gloas => Ok(()),
+        ForkName::Gloas | ForkName::Heze => Ok(()),
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -454,6 +474,7 @@ pub(super) fn require_fulu_slot(
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Gloas
+        | ForkName::Heze
         | ForkName::Lean => Err(ApiError::BadRequest(message)),
     }
 }

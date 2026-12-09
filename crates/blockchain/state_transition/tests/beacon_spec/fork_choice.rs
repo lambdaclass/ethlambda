@@ -123,8 +123,8 @@ use std::sync::Arc;
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
-    BeaconState, Checkpoint, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, fulu,
-    gloas, phase0,
+    BeaconState, Checkpoint, SignedBeaconBlock, SignedExecutionPayloadEnvelope, altair, bellatrix,
+    capella, deneb, electra, fulu, gloas, phase0,
 };
 use ethlambda_state_transition::beacon::fast_confirmation::{
     self, FastConfirmationStore, FastConfirmationVariables,
@@ -140,7 +140,7 @@ use libssz::SszDecode;
 use libssz_types::SszList;
 use libtest_mimic::Trial;
 
-use super::{Case, collect_all_handlers, lean_is_not_a_fixture_fork, preset};
+use super::{Case, collect_all_handlers, heze_is_out_of_scope, lean_is_not_a_fixture_fork, preset};
 
 // ---------------------------------------------------------------------------
 // `steps.yaml` deserialization
@@ -369,6 +369,7 @@ pub(super) fn decode_anchor_block(case: &Case) -> Result<SignedBeaconBlock, Stri
             message: decode(case, "anchor_block")?,
             signature: Default::default(),
         })),
+        ForkName::Heze => heze_is_out_of_scope("fork_choice"),
         ForkName::Lean => lean_is_not_a_fixture_fork("fork_choice"),
     }
 }
@@ -397,6 +398,7 @@ fn decode_attestation(case: &Case, name: &str) -> Result<fork_choice::Attestatio
         | ForkName::Capella
         | ForkName::Deneb => Ok(fork_choice::Attestation::Phase0(decode(case, name)?)),
         ForkName::Gloas => Ok(fork_choice::Attestation::Gloas(decode(case, name)?)),
+        ForkName::Heze => heze_is_out_of_scope("fork_choice"),
         ForkName::Lean => lean_is_not_a_fixture_fork("fork_choice"),
     }
 }
@@ -417,6 +419,7 @@ fn decode_attester_slashing(
         | ForkName::Capella
         | ForkName::Deneb => Ok(fork_choice::AttesterSlashing::Phase0(decode(case, name)?)),
         ForkName::Gloas => Ok(fork_choice::AttesterSlashing::Gloas(decode(case, name)?)),
+        ForkName::Heze => heze_is_out_of_scope("fork_choice"),
         ForkName::Lean => lean_is_not_a_fixture_fork("fork_choice"),
     }
 }
@@ -629,7 +632,10 @@ fn apply_execution_step(
     }
 
     if let Some(name) = &step.execution_payload {
-        let signed_envelope: gloas::SignedExecutionPayloadEnvelope = decode(case, name)?;
+        // The envelope is the case's fork's container, like its blocks.
+        let signed_envelope =
+            SignedExecutionPayloadEnvelope::from_ssz(case.fork, &case.ssz_bytes(name))
+                .map_err(|err| format!("decoding {name}: {err:?}"))?;
         // The format names no sampled columns for this step, so the evidence
         // is the empty retrieval, which reads as available.
         return expect_outcome(

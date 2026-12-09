@@ -6,12 +6,10 @@ use ethlambda_types::{
     attestation::{SignedAggregatedAttestation, SignedAttestation},
     beacon::containers::{
         DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
+        SignedExecutionPayloadEnvelope,
         altair::{SignedContributionAndProof, SyncCommitteeMessage},
         electra::SingleAttestation,
-        gloas::{
-            PayloadAttestationMessage, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-            SignedProposerPreferences,
-        },
+        gloas::{PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences},
     },
     beacon::operation::BeaconOperation,
     beacon::primitives::{Epoch, ValidatorIndex},
@@ -340,9 +338,11 @@ pub trait P2PToBlockChain: Send + Sync {
         attesting_indices: Vec<ValidatorIndex>,
         arrival: AggregateArrival,
     ) -> Result<(), ActorError>;
-    /// A gloas execution payload envelope that passed gossip validation (or
-    /// was fetched), for the chain actor to verify against its block's
-    /// post-state and apply to fork choice.
+    /// A gloas or heze execution payload envelope that passed gossip
+    /// validation (or was fetched), for the chain actor to verify against its
+    /// block's post-state and apply to fork choice. The envelope is tagged
+    /// with the fork it was decoded as (the topic's digest, or a response
+    /// chunk's context bytes).
     ///
     /// Boxed for the reason [`Self::new_beacon_aggregate`] is: the envelope
     /// carries a whole execution payload. `arrival` is the same shape a block

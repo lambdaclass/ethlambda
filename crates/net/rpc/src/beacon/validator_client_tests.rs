@@ -664,6 +664,28 @@ async fn fake_execution_client_with(
     should_override_builder: bool,
     forkchoice_delay: std::time::Duration,
 ) -> ethlambda_engine::EngineClient {
+    fake_execution_client_returning(
+        blob_count,
+        blob,
+        block_value,
+        should_override_builder,
+        forkchoice_delay,
+        Vec::new(),
+    )
+    .await
+}
+
+/// [`fake_execution_client_with`], whose `engine_getPayloadV6` answers with
+/// `execution_requests` (each an EIP-7685 element, hex) as the payload's
+/// request list.
+async fn fake_execution_client_returning(
+    blob_count: usize,
+    blob: Option<Vec<u8>>,
+    block_value: &'static str,
+    should_override_builder: bool,
+    forkchoice_delay: std::time::Duration,
+    execution_requests: Vec<String>,
+) -> ethlambda_engine::EngineClient {
     use axum::{Json, routing::post};
     use ethlambda_state_transition::beacon::kzg;
     use std::sync::Mutex;
@@ -706,6 +728,7 @@ async fn fake_execution_client_with(
         let (commitments, proofs, blobs) = (commitments.clone(), proofs.clone(), blobs.clone());
         let blob_gas_used = blob_gas_used.clone();
         let bundle = bundle.clone();
+        let execution_requests = execution_requests.clone();
         async move {
             let payload = |attributes: &serde_json::Value, gas_limit: serde_json::Value| {
                 serde_json::json!({
@@ -765,7 +788,7 @@ async fn fake_execution_client_with(
                         "blockValue": "0x2a",
                         "blobsBundle": bundle,
                         "shouldOverrideBuilder": false,
-                        "executionRequests": [],
+                        "executionRequests": execution_requests,
                     })
                 }
                 Some("engine_getClientVersionV1") => serde_json::json!([{
@@ -1951,6 +1974,7 @@ mod gloas {
         let envelopes = network.envelopes.lock().unwrap().clone();
         assert_eq!(envelopes.len(), 1, "the envelope reached the network");
         let (signed_envelope, sidecars) = &envelopes[0];
+        let signed_envelope = signed_envelope.as_gloas().expect("a gloas envelope");
         let envelope = &signed_envelope.message;
         let bid = &block.body.signed_execution_payload_bid.message;
         assert_eq!(bid.builder_index, BUILDER_INDEX_SELF_BUILD);
@@ -1991,6 +2015,184 @@ mod gloas {
     #[tokio::test]
     async fn the_validator_client_can_propose_and_reveal_a_gloas_block() {
         propose_through_the_service(None).await;
+    }
+
+    /// The same proposer's slot at heze, end to end: this node's Beacon API
+    /// over a heze head, the real validator client, and an execution client
+    /// whose payload carries a post-quantum registration request (EIP-8483).
+    ///
+    /// The block and the envelope come out as heze's containers under the
+    /// heze header, signed with the proposer's key over their own roots, and
+    /// the envelope carries the request and passes the import-side checks
+    /// against the block's post-state.
+    #[tokio::test]
+    async fn the_validator_client_can_propose_and_reveal_a_heze_block() {
+        use ethlambda_state_transition::beacon::heze_test_chain as chain;
+        use ethlambda_state_transition::beacon::stf::{self, ExecutionEngine, OwnedBlockCaches};
+        use ethlambda_types::beacon::containers::{SignedExecutionPayloadEnvelope, heze};
+
+        let anchor = chain::anchor();
+        let schedule = chain::config();
+        let state = anchor.state.clone();
+        let mut requests = heze::ExecutionRequests::default();
+        requests
+            .validator_pq_registrations
+            .push(chain::registration_request(&state, 0xa4));
+        let request_list = stf::heze::get_execution_requests_list(&requests)
+            .iter()
+            .map(|element| encode_hex(element))
+            .collect();
+        let engine = fake_execution_client_returning(
+            0,
+            None,
+            "0x2a",
+            false,
+            std::time::Duration::ZERO,
+            request_list,
+        )
+        .await;
+
+        let slot = state.slot() + 1;
+        let store = beacon_store_with_head_block(
+            state.clone(),
+            schedule.clone(),
+            anchor.block.clone(),
+            anchor.root,
+            slot,
+        );
+        let (client, network, _payload_pool, _address) =
+            spawn_server(store.clone(), Some(engine), None).await;
+        let genesis = client.genesis().await.expect("genesis");
+        let spec = client
+            .spec()
+            .await
+            .expect("the client reads this node's spec");
+        assert_eq!(
+            spec.fork_at_epoch(compute_epoch_at_slot(slot)),
+            ForkName::Heze,
+            "the client reads heze off this node's schedule"
+        );
+        let context = Arc::new(SigningContext::new(spec, genesis.genesis_validators_root));
+
+        let epoch = compute_epoch_at_slot(slot);
+        let advanced = advance_to_slot(&state, slot, &schedule).unwrap();
+        let proposer = get_beacon_proposer_index(&advanced).unwrap();
+        let keys = keys_for(&state, &[proposer]);
+        let pubkey = state.validator(proposer).unwrap().pubkey;
+
+        // The chain actor's part: import the block the network is handed, so
+        // the envelope's POST finds it.
+        tokio::spawn({
+            let (mut store, network, parent, schedule) = (
+                store.clone(),
+                network.clone(),
+                advanced.clone(),
+                schedule.clone(),
+            );
+            async move {
+                loop {
+                    let published = network.blocks.lock().unwrap().first().cloned();
+                    if let Some(SignedBeaconBlock::Heze(signed)) = published {
+                        let root = signed.message.hash_tree_root();
+                        let mut post = parent.clone();
+                        stf::heze::process_block_and_verify(
+                            &mut post,
+                            &signed.message,
+                            &schedule,
+                            OwnedBlockCaches::default().caches(),
+                            Default::default(),
+                        )
+                        .expect("the published block is valid");
+                        post.apply_pending_mutations();
+                        store
+                            .insert_signed_block(root, SignedBeaconBlock::Heze(signed))
+                            .unwrap();
+                        store.insert_state(root, post).unwrap();
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        });
+
+        let service = ProposalService::new(
+            Arc::new(client),
+            context,
+            Arc::new(
+                ethlambda_validator::proposer_settings::ProposerSettings::new(
+                    Bytes32::repeat_byte(0xab),
+                    None,
+                ),
+            ),
+            ethlambda_validator::slashing_protection::SlashingProtection::in_memory(),
+            None,
+        );
+        let duty = ProposerDutyDto {
+            pubkey: encode_hex(&pubkey.0),
+            validator_index: proposer,
+            slot,
+        };
+        service
+            .propose(slot, &duty, &keys)
+            .await
+            .expect("the heze proposal goes through this node");
+
+        // The block: heze's container, the proposer's, signed under the
+        // state's proposer domain.
+        let blocks = network.blocks.lock().unwrap().clone();
+        assert_eq!(blocks.len(), 1);
+        let SignedBeaconBlock::Heze(signed_block) = &blocks[0] else {
+            panic!("a heze slot publishes a heze block");
+        };
+        let block = &signed_block.message;
+        assert_eq!(block.slot, slot);
+        assert_eq!(block.proposer_index, proposer);
+        let block_root = block.hash_tree_root();
+        let block_domain = get_domain(&advanced, DOMAIN_BEACON_PROPOSER, Some(epoch));
+        assert!(bls::verify(
+            &pubkey,
+            compute_signing_root(block_root, block_domain),
+            &signed_block.signature
+        ));
+
+        // The envelope: heze's container, carrying the registration request
+        // the execution client returned, committed to by the bid.
+        let envelopes = network.envelopes.lock().unwrap().clone();
+        assert_eq!(envelopes.len(), 1, "the envelope reached the network");
+        let (signed_envelope, sidecars) = &envelopes[0];
+        assert!(sidecars.is_empty());
+        let SignedExecutionPayloadEnvelope::Heze(heze_envelope) = signed_envelope else {
+            panic!("a heze block's envelope is heze's container");
+        };
+        let envelope = &heze_envelope.message;
+        let bid = &block.body.signed_execution_payload_bid.message;
+        assert_eq!(bid.builder_index, BUILDER_INDEX_SELF_BUILD);
+        assert_eq!(envelope.beacon_block_root, block_root);
+        assert_eq!(envelope.payload.block_hash, bid.block_hash);
+        assert_eq!(envelope.execution_requests, requests);
+        assert_eq!(
+            envelope.execution_requests.hash_tree_root(),
+            bid.execution_requests_root
+        );
+        let builder_domain = get_domain(&advanced, DOMAIN_BEACON_BUILDER, Some(epoch));
+        assert!(bls::verify(
+            &pubkey,
+            compute_signing_root(envelope.hash_tree_root(), builder_domain),
+            &heze_envelope.signature
+        ));
+
+        // And it is the envelope an importing node accepts for that block.
+        let post = store
+            .get_state(&block_root)
+            .unwrap()
+            .expect("the block was imported");
+        stf::gloas::verify_execution_payload_envelope(
+            &post,
+            signed_envelope,
+            &schedule,
+            &ExecutionEngine::valid(),
+        )
+        .expect("the published envelope verifies against the block's post-state");
     }
 
     #[tokio::test]

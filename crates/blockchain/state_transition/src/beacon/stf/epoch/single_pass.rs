@@ -406,7 +406,7 @@ impl DepositPlan {
             let eth1_bridge_gate = match &fields {
                 PendingQueueFields::Electra(electra_state) => Some((
                     electra_state.eth1_deposit_index,
-                    fields.deposit_requests_start_index(),
+                    electra_state.deposit_requests_start_index,
                 )),
                 PendingQueueFields::Fulu(_) | PendingQueueFields::Gloas(_) => None,
             };

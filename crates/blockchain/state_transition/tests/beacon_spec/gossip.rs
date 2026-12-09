@@ -17,8 +17,8 @@ use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::builder_market::BuilderMarket;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
-    BeaconState, Checkpoint, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, altair,
-    electra, gloas, phase0,
+    BeaconState, Checkpoint, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope, altair, electra, gloas, phase0,
 };
 use ethlambda_state_transition::beacon::fork_choice::{
     self, DataAvailability, PayloadStatusEnum, PayloadValidity, Store,
@@ -107,7 +107,17 @@ fn validated_forks(handler: &str) -> &'static [ForkName] {
 /// Gloas's own topics (EIP-7732 ePBS) are all in [`HANDLERS`] now: the
 /// envelope, the payload attestation, the builder's bid and the proposer's
 /// preferences.
-const IGNORED_HANDLERS: &[&str] = &["gossip_blob_sidecar", "gossip_partial_data_column_sidecar"];
+///
+/// `gossip_inclusion_list` is EIP-7805's topic. The `heze` tree of the pinned
+/// release still ships it: heze carried inclusion lists until consensus-specs
+/// #5927 moved them back to a feature fork, and no fork this crate models has
+/// the topic. The handler came into view when `heze` became a fork name the
+/// harness parses.
+const IGNORED_HANDLERS: &[&str] = &[
+    "gossip_blob_sidecar",
+    "gossip_partial_data_column_sidecar",
+    "gossip_inclusion_list",
+];
 
 /// The topics whose vectors need [`rebase_stale_header`].
 const OPERATION_TOPICS: &[&str] = &[
@@ -251,7 +261,8 @@ fn decode_signed_aggregate(case: &Case, name: &str) -> Result<SignedAggregateAnd
             electra::SignedAggregateAndProof::from_ssz_bytes(&bytes)
                 .map_err(|err| format!("decoding {name}: {err:?}"))?,
         )),
-        ForkName::Gloas => Ok(SignedAggregateAndProof::Gloas(
+        // Heze keeps gloas's container.
+        ForkName::Gloas | ForkName::Heze => Ok(SignedAggregateAndProof::Gloas(
             gloas::SignedAggregateAndProof::from_ssz_bytes(&bytes)
                 .map_err(|err| format!("decoding {name}: {err:?}"))?,
         )),
@@ -294,7 +305,7 @@ fn deliver_payload(
     let Some(name) = &entry.payload else {
         return Ok(());
     };
-    let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&case.ssz_bytes(name))
+    let envelope = SignedExecutionPayloadEnvelope::from_ssz(case.fork, &case.ssz_bytes(name))
         .map_err(|err| format!("decoding {name}: {err:?}"))?;
     if trusted {
         fork_choice::accept_execution_payload_envelope(store, &envelope);
@@ -691,16 +702,14 @@ fn run_case(case: &Case) -> Result<(), String> {
                 outcome
             }
             "execution_payload" => {
-                let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(
+                let envelope = SignedExecutionPayloadEnvelope::from_ssz(
+                    case.fork,
                     &case.ssz_bytes(&message.message),
                 )
                 .map_err(|err| format!("decoding {}: {err:?}", message.message))?;
                 let outcome = rules::envelope::validate(&seen_envelopes, &store, &envelope);
                 if outcome == Outcome::Accept {
-                    seen_envelopes.record(
-                        envelope.message.beacon_block_root,
-                        envelope.message.builder_index,
-                    );
+                    seen_envelopes.record(envelope.beacon_block_root(), envelope.builder_index());
                 }
                 outcome
             }
@@ -859,15 +868,12 @@ fn run_builder_market_message(
         }
         Ok(outcome)
     } else if message.message.starts_with("execution_payload_envelope_") {
-        let envelope =
-            gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes).map_err(decode_err)?;
+        let envelope = SignedExecutionPayloadEnvelope::from_ssz(case.fork, &bytes)
+            .map_err(|err| format!("decoding {}: {err:?}", message.message))?;
         let outcome = rules::envelope::validate(seen_envelopes, store, &envelope);
         if outcome == Outcome::Accept {
-            seen_envelopes.record(
-                envelope.message.beacon_block_root,
-                envelope.message.builder_index,
-            );
-            market.record_execution_payload(&envelope.message);
+            seen_envelopes.record(envelope.beacon_block_root(), envelope.builder_index());
+            market.record_signed_envelope(&envelope);
         }
         Ok(outcome)
     } else if message.message.starts_with("execution_payload_bid_") {

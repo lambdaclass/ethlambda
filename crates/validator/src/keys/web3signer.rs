@@ -16,12 +16,11 @@
 use std::time::Duration;
 
 use ethlambda_types::beacon::builder::ValidatorRegistrationV1;
+use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
 use ethlambda_types::beacon::containers::altair::{
     ContributionAndProof, SyncAggregatorSelectionData,
 };
-use ethlambda_types::beacon::containers::gloas::{
-    ExecutionPayloadEnvelope, PayloadAttestationData, ProposerPreferences,
-};
+use ethlambda_types::beacon::containers::gloas::{PayloadAttestationData, ProposerPreferences};
 use ethlambda_types::beacon::containers::shared::{
     AttestationData, BeaconBlockHeader, Fork, VoluntaryExit,
 };

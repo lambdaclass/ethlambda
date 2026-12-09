@@ -760,6 +760,14 @@ fn gloas_block(store: &Store, root: &Root) -> Result<GloasBlock, Outcome> {
             .message
             .blob_kzg_commitments
             .to_vec()),
+        // Heze keeps gloas's bid, and its sidecars are gloas's.
+        SignedBeaconBlock::Heze(block) => Ok(block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .blob_kzg_commitments
+            .to_vec()),
         // A block of any other fork has no bid to read commitments from, so
         // no sidecar of this shape can be valid for it.
         SignedBeaconBlock::Phase0(_)

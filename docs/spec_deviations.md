@@ -1016,3 +1016,31 @@ signature, whichever way the node answered. Three departures:
 - **Until:** Lighthouse's `ValidatorAttestationDataQuery` makes
   `committee_index` optional. The gloas query can then omit it again, as the
   Beacon API asks.
+
+## The gossip event streams are tagged `gloas` at a heze slot
+
+- **Beacon API:** the `execution_payload_bid`, `payload_attestation_message`
+  and `proposer_preferences` events are `{version, data}`, with the fork of the
+  message's slot.
+- **ethlambda:** all three are tagged `gloas` at every slot, a heze one too
+  (`Versioned::gloas` in `crates/blockchain/src/events.rs`). The `data` is
+  right either way: heze keeps the three containers unchanged.
+- **Why:** the event bus is handed the message alone, with no fork schedule
+  to place its slot in. The request and response paths, which have the store,
+  tag these containers with the slot's fork (`envelope_era_fork`).
+- **Until:** the event bus is given the schedule, or the p2p and API sides
+  pass the fork with the event.
+
+## A heze payload goes through the Amsterdam Engine API methods
+
+- **Specification:** heze pairs with the Bogotá execution fork, whose Engine
+  API methods execution-apis has not settled.
+- **ethlambda:** a heze payload is built with `engine_forkchoiceUpdatedV4` and
+  `engine_getPayloadV6` and judged with `engine_newPayloadV5`, the methods
+  gloas uses. What heze adds travels inside them: request types `0x05` and
+  `0x06` (EIP-8483) in the `executionRequests` list.
+- **Why:** the payload is gloas's own container and the requests are an opaque
+  typed list to these methods, so nothing in their shape has to change for
+  heze. It is what hegota-devnet-0's clients are expected to speak.
+- **Until:** execution-apis names Bogotá's methods. If they differ, the three
+  calls take the new versions for a heze slot.

@@ -334,11 +334,11 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `POST` | `/eth/v1/validator/contribution_and_proofs` | *(status only)* | Validate, pool and gossip `SignedContributionAndProof`s |
 | `POST` | `/eth/v1/validator/sync_committee_subscriptions` | *(status only)* | Join sync committee subnets until an epoch |
 | `GET` | `/eth/v3/validator/blocks/{slot}` | SSZ or JSON | An unsigned fulu block built on the head, or, with `--builder`, the blinded block around a winning bid (`produceBlockV3`) |
-| `POST` | `/eth/v4/validator/blocks/{slot}` | SSZ or JSON | An unsigned gloas block: self-built, with its envelope and blobs when asked, or on a pooled builder bid (`produceBlockV4`) |
-| `GET` | `/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}` | SSZ or JSON | The unsigned envelope `produceBlockV4` built (gloas) |
-| `POST` | `/eth/v2/beacon/blocks` | *(status only)* | Gossip and import a signed fulu or gloas block (`publishBlockV2`; JSON or SSZ body) |
+| `POST` | `/eth/v4/validator/blocks/{slot}` | SSZ or JSON | An unsigned gloas or heze block (the slot's fork's container): self-built, with its envelope and blobs when asked, or on a pooled builder bid (`produceBlockV4`) |
+| `GET` | `/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}` | SSZ or JSON | The unsigned envelope `produceBlockV4` built (gloas, heze) |
+| `POST` | `/eth/v2/beacon/blocks` | *(status only)* | Gossip and import a signed fulu, gloas or heze block (`publishBlockV2`; JSON or SSZ body) |
 | `POST` | `/eth/v2/beacon/blinded_blocks` | *(status only)* | Hand a signed fulu blinded block to the builder to reveal (`publishBlindedBlockV2`; JSON or SSZ body) |
-| `POST` | `/eth/v1/beacon/execution_payload_envelopes` | *(status only)* | Gossip a signed envelope and its data columns (gloas; JSON or SSZ body) |
+| `POST` | `/eth/v1/beacon/execution_payload_envelopes` | *(status only)* | Gossip a signed envelope and its data columns (gloas, heze; JSON or SSZ body) |
 | `POST` | `/eth/v1/beacon/execution_payload_bids` | *(status only)* | Validate, pool and gossip a builder's `SignedExecutionPayloadBid` (gloas; JSON or SSZ body) |
 | `POST` | `/eth/v1/validator/proposer_preferences` | *(status only)* | Validate, cache and gossip `SignedProposerPreferences` (gloas; JSON or SSZ body) |
 | `GET` | `/eth/v1/beacon/proposer_preferences` | JSON / SSZ | The signed preferences the node holds for proposal slots not yet past (from gossip and the POST above), narrowed by `?slot` and `?dependent_root`, versioned `gloas` |
@@ -603,7 +603,8 @@ the chain actor writes, so no request waits on the actor.
   `LA` is ethlambda's own code: `identification.md` reserves none for it and
   lets an unlisted client pick any two letters no listed client uses.
 - **`POST beacon/blocks`** takes JSON or SSZ, by `Content-Type` as above, and
-  the `Eth-Consensus-Version` header (`fulu` or `gloas`, else `400`; any other
+  the `Eth-Consensus-Version` header (`fulu`, `gloas` or `heze`, which must be
+  the fork of the block's slot, else `400`; any other
   content type is a `415`). The JSON is the specification's: lodestar's and
   nimbus's validator clients post it, teku's falls back to it, and lighthouse
   and prysm post SSZ. Both reach the same checks after decoding. Fulu: a
@@ -691,12 +692,12 @@ entries are decoded and not consulted.
 | | |
 |---|---|
 | Query | `randao_reveal` (required), `include_payload` (required, `true` or `false`), `graffiti` (optional, 32-byte hex), `skip_randao_verification` (accepted, ignored) |
-| Request headers | `Eth-Consensus-Version` is optional but must be `gloas` when present. `Accept: application/octet-stream` for SSZ, JSON otherwise |
+| Request headers | `Eth-Consensus-Version` is optional but must be the slot's fork (`gloas` or `heze`) when present. `Accept: application/octet-stream` for SSZ, JSON otherwise |
 | Body | A `BuilderConfig`, JSON or SSZ with `Content-Type: application/octet-stream`: `min_bid` and `builder_boost_factor` (govern the bids seen over p2p) and `builders` (up to 64 entries, decoded and ignored). Integers are quoted strings, as everywhere in the Beacon API. A missing or undecodable one is a `400` |
-| `200` SSZ | Self-built with `include_payload=true`: `BlockContents` (`block`, `execution_payload_envelope`, `kzg_proofs`, `blobs`). Otherwise, and for every bid-won block, the bare `gloas::BeaconBlock` |
-| `200` JSON | `{version: "gloas", consensus_block_value, execution_payload_value, execution_payload_included, data}`, where `data` is the same container as the SSZ body |
-| Response headers | `Eth-Consensus-Version: gloas`, `Eth-Execution-Payload-Included` (`true` or `false`; always `false` for a bid-won block), `Eth-Execution-Payload-Value` (wei, decimal; a bid's value times `10^9` when it won), `Eth-Consensus-Block-Value` (always `0`: the comparison is of execution payload values only). No `Eth-Builder-Url`: that is for builder-API bids |
-| `400` | A slot the schedule does not place at gloas or that has not started yet (more than 500 ms ahead of this node's clock, as for `produceBlockV3`), a missing or malformed query, a wrong `Eth-Consensus-Version`, a bad body, a slot not after the head block, or a `randao_reveal` that does not verify against the slot's proposer. The slot check precedes the execution-client check, so it is a `400` on any node |
+| `200` SSZ | Self-built with `include_payload=true`: `BlockContents` (`block`, `execution_payload_envelope`, `kzg_proofs`, `blobs`). Otherwise, and for every bid-won block, the bare `BeaconBlock`. Both as the slot's fork's containers: heze's block has no `eth1_data` or `deposits`, and its envelope's execution requests carry the two registration lists |
+| `200` JSON | `{version, consensus_block_value, execution_payload_value, execution_payload_included, data}`, where `version` is the slot's fork (`gloas` or `heze`) and `data` is the same container as the SSZ body |
+| Response headers | `Eth-Consensus-Version` (the slot's fork), `Eth-Execution-Payload-Included` (`true` or `false`; always `false` for a bid-won block), `Eth-Execution-Payload-Value` (wei, decimal; a bid's value times `10^9` when it won), `Eth-Consensus-Block-Value` (always `0`: the comparison is of execution payload values only). No `Eth-Builder-Url`: that is for builder-API bids |
+| `400` | A slot the schedule does not place at gloas or heze, or that has not started yet (more than 500 ms ahead of this node's clock, as for `produceBlockV3`), a missing or malformed query, a wrong `Eth-Consensus-Version`, a bad body, a slot not after the head block, or a `randao_reveal` that does not verify against the slot's proposer. The slot check precedes the execution-client check, so it is a `400` on any node |
 | `503` | The node is syncing (checked before the head is read), no execution client and no viable pooled bid for the slot, the execution client did not start or return a build (and no bid took its place), the node is building on a FULL parent whose envelope it does not hold, or the winning bid failed to build and there is no local payload to fall back on |
 
 The node advances the head state to the slot, and decides which parent payload
@@ -739,9 +740,10 @@ block.
 
 **`GET /eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}`**
 serves the cached unsigned envelope, for a client that asked for the block with
-`include_payload=false`: `{version: "gloas", data}` as JSON, or the SSZ
+`include_payload=false`: `{version, data}` as JSON, or the SSZ
 `ExecutionPayloadEnvelope` on `Accept: application/octet-stream`, with
-`Eth-Consensus-Version: gloas`. `404` when nothing is cached for the pair
+`Eth-Consensus-Version`, both naming the envelope's fork (`gloas` or `heze`),
+whose container it is. `404` when nothing is cached for the pair
 (unknown, or older than the previous slot); `400` for an unparseable slot or
 root.
 
@@ -749,8 +751,9 @@ root.
 as JSON or SSZ by `Content-Type` (any other is a `415`; teku's validator client
 posts JSON, nimbus posts the bare envelope as JSON and the contents as SSZ,
 lighthouse posts SSZ, prysm posts SSZ and retries as JSON on a `415`), with
-`Eth-Consensus-Version: gloas` and `Eth-Blob-Data-Included` (both required, else
-`400`):
+`Eth-Consensus-Version` (`gloas` or `heze`: it says which fork's container the
+body is, and must be the fork of the envelope's block) and
+`Eth-Blob-Data-Included` (both required, else `400`):
 
 - `true`: the body is `SignedExecutionPayloadEnvelopeContents` (the signed
   envelope, `kzg_proofs`, `blobs`).

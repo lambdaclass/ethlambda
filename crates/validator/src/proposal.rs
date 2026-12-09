@@ -122,7 +122,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::beacon_node::block_contents::{GloasPayload, Producer, signed_envelope_ssz};
 use crate::beacon_node::dto::{ProposerDutyDto, encode_hex, parse_pubkey};
-use crate::beacon_node::{BeaconNodeApi, BlockRequest, Published, validate_produced_block};
+use crate::beacon_node::{
+    BeaconNodeApi, BlockRequest, EnvelopeBody, Published, validate_produced_block,
+};
 use crate::error::{Error, Result};
 use crate::keys::ValidatorStore;
 use crate::performance::{CHECK_DELAY_SLOTS, Duty, Outcome, Performance, check_proposal_at};
@@ -870,20 +872,23 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
                     .await?
             }
         };
-        if envelope.beacon_block_root != block_root {
+        if envelope.beacon_block_root() != block_root {
             return Err(Error::InconsistentResponse(format!(
                 "envelope for slot {slot} reveals the payload of block {}, not of the block \
                  this client proposed ({})",
-                encode_hex(&envelope.beacon_block_root.0),
+                encode_hex(&envelope.beacon_block_root().0),
                 encode_hex(&block_root.0)
             )));
         }
-        if envelope.builder_index != BUILDER_INDEX_SELF_BUILD {
+        if envelope.builder_index() != BUILDER_INDEX_SELF_BUILD {
             return Err(Error::InconsistentResponse(format!(
                 "envelope for slot {slot} names builder {}, but the bid was a self-build",
-                envelope.builder_index
+                envelope.builder_index()
             )));
         }
+        // The fork whose container the envelope is, which the node is told
+        // when it is published: the bytes do not say.
+        let fork = envelope.fork();
 
         let signature = self
             .context
@@ -895,8 +900,9 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         };
         // Signed once, above; under `--broadcast blocks` the same body goes to
         // every node, the block's producer first.
+        let envelope_body = EnvelopeBody { fork, ssz: &body };
         self.beacon_node
-            .publish_execution_payload_envelope_produced_by(producer, &body, included)
+            .publish_execution_payload_envelope_produced_by(producer, envelope_body, included)
             .await?;
         info!(%slot, validator, bytes = body.len(), blob_data_included = included, "Envelope published");
         Ok(())
@@ -2376,6 +2382,85 @@ mod gloas_tests {
         sig.verify(true, root.as_slice(), DST, &[], &pk, true) == blst::BLST_ERROR::BLST_SUCCESS
     }
 
+    /// At a heze slot the same proposal goes out as heze's containers: the
+    /// block is asked for, signed and published under the heze header and
+    /// decodes as a heze block, and the envelope is heze's, signed over its
+    /// own root under the builder domain at heze's fork version.
+    #[tokio::test]
+    async fn a_heze_proposal_is_signed_and_published_as_hezes_containers() {
+        use crate::beacon_node::block_contents::HezeSignedExecutionPayloadEnvelopeContents;
+        use ethlambda_types::beacon::containers::heze;
+
+        let heze_slot = (GLOAS_EPOCH + 1) * slots_per_epoch() + 3;
+        let context = Arc::new(SigningContext::new(
+            Config::mainnet()
+                .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
+                .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH + 1),
+            Root::ZERO,
+        ));
+        let (store, pubkey) = store();
+        let node = Arc::new(MockBeaconNode::new().with_gloas_block(
+            heze_slot,
+            7,
+            BUILDER_INDEX_SELF_BUILD,
+            true,
+        ));
+        let settings = ProposerSettings::new(
+            ethlambda_types::beacon::primitives::Bytes32::repeat_byte(0xab),
+            None,
+        );
+        let service = ProposalService::new(
+            node.clone(),
+            context.clone(),
+            Arc::new(settings),
+            SlashingProtection::in_memory(),
+            None,
+        );
+        let duty = ProposerDutyDto {
+            pubkey: encode_hex(&pubkey.0),
+            validator_index: 7,
+            slot: heze_slot,
+        };
+
+        let published = service
+            .propose(heze_slot, &duty, &store)
+            .await
+            .expect("proposes");
+        assert_eq!(published, Proposed::Full(Published::Imported));
+        assert_eq!(node.block_requests().remove(0).fork, ForkName::Heze);
+
+        let blocks = node.published_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].0, ForkName::Heze);
+        let signed = heze::SignedBeaconBlock::from_ssz_bytes(&blocks[0].1)
+            .expect("the body is a bare heze signed block");
+        let block_root = signed.message.hash_tree_root();
+        assert!(verifies(
+            &pubkey,
+            &signed.signature.0,
+            context.block_signing_root(block_root, heze_slot)
+        ));
+
+        let envelopes = node.published_envelopes();
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(
+            *node.published_envelope_forks.lock().expect("lock"),
+            vec![ForkName::Heze]
+        );
+        let contents = HezeSignedExecutionPayloadEnvelopeContents::from_ssz_bytes(&envelopes[0].0)
+            .expect("the body is heze's signed envelope contents");
+        let envelope = contents.signed_execution_payload_envelope;
+        assert_eq!(envelope.message.beacon_block_root, block_root);
+        assert!(
+            verifies(
+                &pubkey,
+                &envelope.signature.0,
+                context.envelope_signing_root(&envelope.message.clone().into(), heze_slot)
+            ),
+            "the envelope must be signed over heze's container under the builder domain"
+        );
+    }
+
     /// The block goes out bare, under the gloas header, signed over the gloas
     /// block's root, and then the envelope follows with the blobs, signed under
     /// the builder domain by the proposer's own key.
@@ -2419,7 +2504,7 @@ mod gloas_tests {
             verifies(
                 &pubkey,
                 &envelope.signature.0,
-                context().envelope_signing_root(&envelope.message, slot())
+                context().envelope_signing_root(&envelope.message.clone().into(), slot())
             ),
             "the envelope must be signed under the builder domain"
         );
@@ -2546,7 +2631,7 @@ mod gloas_tests {
         assert!(verifies(
             &pubkey,
             &envelope.signature.0,
-            context().envelope_signing_root(&envelope.message, slot())
+            context().envelope_signing_root(&envelope.message.clone().into(), slot())
         ));
     }
 
