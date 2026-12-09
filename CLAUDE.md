@@ -742,7 +742,7 @@ existing once per chain.
   cannot walk off the end into lean. Lean is not a point on the Beacon Chain's
   fork timeline. `Lean` is declared *last* so the derived `Ord` puts it after
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
-- **Heze is followed, not produced** (`ForkName::Heze.is_followed()`).
+- **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
   `containers/heze.rs` has its containers at consensus-specs `5b3e787519`
   (EIP-8015, EIP-8365, EIP-8483): the state and block body without the eth1
   bridge's fields, which keep their positions as inactive `active_fields` bits,
@@ -751,8 +751,10 @@ existing once per chain.
   (`stf/heze.rs`, `upgrade_to_heze`; see the **Heze** bullet under Beacon
   Chain STF), and the node follows a heze chain: gossip, fork choice, the
   chain actor, storage, req/resp and the engine request take a heze block and
-  its envelope. Block production, the Beacon API's submissions and the
-  validator client still refuse heze. Things to know when touching it:
+  its envelope. It proposes on one too: `produceBlockV4`, the block and
+  envelope publish endpoints, the duties and vote endpoints and the validator
+  client serve a heze slot with heze's containers. Things to know when
+  touching it:
   - **The payload envelope is fork-tagged**:
     `containers::SignedExecutionPayloadEnvelope` is `Gloas(..)` or `Heze(..)`,
     since heze's `ExecutionRequests` is wider and the two containers share no
@@ -762,6 +764,15 @@ existing once per chain.
     is keyed by. An envelope is only valid for a block of its own fork
     (`verify_execution_payload_envelope` and the gossip rule both say so; the
     bid's commitment to the requests root would tell them apart anyway).
+  - **So is what a proposer signs** (`containers::proposal`): `ProposedBlock`
+    (the unsigned block) and the unsigned `ExecutionPayloadEnvelope`. Block
+    production (`gloas_block_production.rs`) builds whichever the state's
+    fork is, from one code path: the requests travel as `ProposalRequests`
+    (heze's container, which gloas's widens into losslessly), and the body
+    and envelope are the fork's own. On the Beacon API the fork is the
+    slot's, named in `Eth-Consensus-Version` both ways; the validator client
+    decodes, signs and publishes as the fork the node names, which must be
+    the slot's (`ProducedBlock::from_gloas_ssz`, `EnvelopeBody`).
   - The eth1 accessors (`eth1_data`, `eth1_data_votes`, `eth1_deposit_index`
     and their `_mut`s) return `Result`, and are `UnsupportedForFork` at heze.
   - `BeaconState::gloas_family`/`gloas_family_mut` (`containers/gloas_family.rs`)
@@ -769,8 +780,11 @@ existing once per chain.
     `SignedBeaconBlock::execution_payload_bid` the bid both carry. Code that
     still pattern-matches `BeaconState::Gloas(..)` or compares
     `== ForkName::Gloas` does not see a heze value; the compiler only flags
-    the exhaustive matches. What is left of those is production, the Beacon
-    API and the validator client.
+    the exhaustive matches. Ask `fork.has_payload_envelopes()` for "gloas or
+    later". One known leftover: the `execution_payload_bid`,
+    `payload_attestation_message` and `proposer_preferences` event streams
+    are tagged `gloas` at a heze slot too (`Versioned::gloas`; the event bus
+    has no schedule to ask).
   - `beacon::heze_test_chain` (`test-utils` feature) builds a signed heze
     chain by hand: an anchor, blocks and their envelopes, real signatures
     and block hashes. It is what the gossip, fork choice and chain actor

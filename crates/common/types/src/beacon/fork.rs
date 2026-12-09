@@ -133,11 +133,9 @@ impl ForkName {
     /// gloas gossip topics, and fork choice keeps the head's payload status.
     /// Heze is followed the same way, with its own block and envelope
     /// containers: the envelope is decoded by the fork its topic's digest or
-    /// its response chunk's context names. Following is not producing: this
-    /// build proposes no heze block and its Beacon API still refuses heze
-    /// submissions. The question stays a function so a fork this node cannot
-    /// follow has one place to say so; every site whose rule is "does this
-    /// node follow the fork" calls it.
+    /// its response chunk's context names. The question stays a function so a
+    /// fork this node cannot follow has one place to say so; every site whose
+    /// rule is "does this node follow the fork" calls it.
     ///
     /// # Panics
     ///

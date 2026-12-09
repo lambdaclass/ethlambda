@@ -230,8 +230,9 @@ fn ptc_duties(
         ));
     }
 
-    let readable_from_head = matches!(*head_state, BeaconState::Gloas(_))
-        && epoch <= state_epoch + preset::MIN_SEED_LOOKAHEAD;
+    // A gloas or heze head carries the committee window.
+    let readable_from_head =
+        head_state.gloas_family().is_some() && epoch <= state_epoch + preset::MIN_SEED_LOOKAHEAD;
     let state: Arc<BeaconState> = if readable_from_head {
         head_state
     } else {
@@ -309,31 +310,23 @@ async fn get_payload_attestation_data(
     if let Err(err) = require_validated(&store, data.beacon_block_root) {
         return err.into_response();
     }
+    let fork = super::envelope_era_fork(&store.config(), query.slot);
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let response = match Encoding::from_accept(accept) {
         Encoding::Ssz => ssz_response(data.to_ssz()),
         Encoding::Json => crate::json_response(serde_json::json!({
-            "version": ForkName::Gloas.as_str(),
+            "version": fork.as_str(),
             "data": data,
         })),
     };
-    with_consensus_version(response, ForkName::Gloas)
+    with_consensus_version(response, fork)
 }
 
-/// The number of blob commitments in a gloas block's bid.
+/// The number of blob commitments in a gloas or heze block's bid.
 fn bid_commitment_count(block: &SignedBeaconBlock) -> Option<usize> {
-    match block {
-        SignedBeaconBlock::Gloas(inner) => Some(
-            inner
-                .message
-                .body
-                .signed_execution_payload_bid
-                .message
-                .blob_kzg_commitments
-                .len(),
-        ),
-        _ => None,
-    }
+    block
+        .execution_payload_bid()
+        .map(|bid| bid.blob_kzg_commitments.len())
 }
 
 /// The block of `slot` on the head's chain, if there is one.
@@ -502,16 +495,16 @@ async fn post_pool_payload_attestations(
     response
 }
 
-/// `Eth-Consensus-Version` is optional here, and must name gloas when given:
-/// the container exists from that fork alone.
+/// `Eth-Consensus-Version` is optional here, and must name gloas or heze when
+/// given: the container exists from gloas on, and heze keeps it.
 fn require_gloas_or_absent(headers: &HeaderMap) -> Result<(), ApiError> {
     let Some(value) = headers.get("eth-consensus-version") else {
         return Ok(());
     };
     match value.to_str().ok().and_then(ForkName::parse) {
-        Some(ForkName::Gloas) => Ok(()),
+        Some(ForkName::Gloas | ForkName::Heze) => Ok(()),
         _ => Err(ApiError::BadRequest(
-            "Eth-Consensus-Version must name gloas",
+            "Eth-Consensus-Version must name gloas or heze",
         )),
     }
 }
@@ -546,6 +539,13 @@ async fn get_pool_payload_attestations(
         .lock()
         .expect("payload attestation pool lock poisoned")
         .all(query.slot);
+    // Tagged with the fork of the slot asked for, or of the wall clock's.
+    let fork = super::envelope_era_fork(
+        &store.config(),
+        query
+            .slot
+            .unwrap_or_else(|| crate::beacon::node::wall_slot(&store)),
+    );
     let aggregated = tokio::task::spawn_blocking(move || aggregate_pool(&store, held)).await;
     let data = match aggregated {
         Ok(Ok(data)) => data,
@@ -556,11 +556,11 @@ async fn get_pool_payload_attestations(
     let response = match Encoding::from_accept(accept) {
         Encoding::Ssz => ssz_response(gloas::PayloadAttestations::from(data).to_ssz()),
         Encoding::Json => crate::json_response(serde_json::json!({
-            "version": ForkName::Gloas.as_str(),
+            "version": fork.as_str(),
             "data": data,
         })),
     };
-    with_consensus_version(response, ForkName::Gloas)
+    with_consensus_version(response, fork)
 }
 
 /// Group `held` by slot and aggregate each slot's votes against the head state.

@@ -69,8 +69,8 @@ struct PreferencesQuery {
 /// narrowed by `?slot` and `?dependent_root`, in `(proposal_slot,
 /// dependent_root)` order. "Upcoming" is the wall clock's slot or later: the
 /// market prunes past slots only when it records new preferences, so it can
-/// still hold some. Always versioned `gloas`, the one fork whose preferences
-/// exist. The SSZ form is `ProgressiveList[SignedProposerPreferences]`, whose
+/// still hold some. Versioned `gloas`, or `heze` from that fork on, which
+/// keeps the container. The SSZ form is `ProgressiveList[SignedProposerPreferences]`, whose
 /// bytes are the fixed-size entries in order.
 async fn get_proposer_preferences(
     Query(query): Query<PreferencesQuery>,
@@ -93,15 +93,18 @@ async fn get_proposer_preferences(
     let mut held = market.preferences_matching(slot, dependent_root);
     let wall_slot = crate::beacon::node::wall_slot(&store);
     held.retain(|signed| signed.message.proposal_slot >= wall_slot);
+    // Tagged with the fork of the slot asked for, or of the wall clock's:
+    // gloas, or heze, which keeps the container.
+    let fork = super::envelope_era_fork(&store.config(), slot.unwrap_or(wall_slot));
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let response = match Encoding::from_accept(accept) {
         Encoding::Ssz => ssz_response(held.iter().flat_map(|signed| signed.to_ssz()).collect()),
         Encoding::Json => crate::json_response(serde_json::json!({
-            "version": ForkName::Gloas.as_str(),
+            "version": fork.as_str(),
             "data": held,
         })),
     };
-    with_consensus_version(response, ForkName::Gloas)
+    with_consensus_version(response, fork)
 }
 
 /// One refused entry, in the Beacon API's `IndexedErrorMessage` shape.
@@ -132,7 +135,8 @@ async fn post_proposer_preferences(
     // Prysm hardcodes it, the others (this one's too) take the fork of the
     // preference's slot. Fulu is still accepted, as leniency towards a client
     // that names the fork of its wall clock instead.
-    if let Err(err) = require_version(&headers, &[ForkName::Fulu, ForkName::Gloas]) {
+    if let Err(err) = require_version(&headers, &[ForkName::Fulu, ForkName::Gloas, ForkName::Heze])
+    {
         return err.into_response();
     }
     let preferences = match decode_list::<SignedProposerPreferences>(&headers, &body) {

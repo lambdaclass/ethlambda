@@ -13,6 +13,7 @@ use ethlambda_types::beacon::containers::gloas;
 use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::containers::shared::Checkpoint;
 use ethlambda_types::beacon::containers::shared::SignedVoluntaryExit;
+use ethlambda_types::beacon::containers::{ExecutionPayloadEnvelope, ProposedBlock};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{
     BlsPubkey, BlsSignature, Epoch, Root, Slot, ValidatorIndex,
@@ -21,7 +22,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::beacon_node::block_contents::{
     Contents, GloasPayload, ProducedBlock, Producer, empty_block_for, empty_gloas_block_for,
-    empty_gloas_envelope_for,
+    empty_gloas_envelope_for, heze_block_from, heze_envelope_from,
 };
 use crate::beacon_node::dto::{
     AttesterDutyDto, CommitteeSubscriptionDto, ProposerDutyDto, ProposerPreparationDto, PtcDutyDto,
@@ -31,7 +32,7 @@ use crate::beacon_node::events::{EventSource, EventStream, NodeEvent, Topic};
 use crate::beacon_node::health::SyncStatus;
 use crate::beacon_node::{
     AggregateAttestation, AggregateKind, AttesterDuties, BeaconCommitteeSelection, BeaconNodeApi,
-    BlockRequest, Delivery, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
+    BlockRequest, Delivery, EnvelopeBody, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
     SignedAggregates, SyncCommitteeSelection, ValidatorDetails, ValidatorEntry,
     validate_sync_contribution,
 };
@@ -130,6 +131,8 @@ pub struct MockBeaconNode {
     pub envelope_root_override: Option<Root>,
     /// Every envelope body published, with `Eth-Blob-Data-Included`.
     pub published_envelopes: Mutex<Vec<(Vec<u8>, bool)>>,
+    /// The fork each published envelope was sent as, in call order.
+    pub published_envelope_forks: Mutex<Vec<ForkName>>,
     /// Every `execution_payload_envelope` request, as (slot, block root).
     pub envelope_requests: Mutex<Vec<(Slot, Root)>>,
     /// What `publish_block` reports. Defaults to `Imported`; a test that cares
@@ -223,6 +226,8 @@ pub struct MockBeaconNode {
     pub payload_attestation_data: Option<gloas::PayloadAttestationData>,
     pub payload_attestation_data_calls: Mutex<usize>,
     pub submitted_payload_attestations: Mutex<Vec<gloas::PayloadAttestationMessage>>,
+    /// The fork each `submit_payload_attestations` call named, in call order.
+    pub payload_attestation_forks: Mutex<Vec<ForkName>>,
     /// The fork each `attestation_data` call named, in call order.
     pub attestation_data_forks: Mutex<Vec<ForkName>>,
     pub duties_calls: Mutex<usize>,
@@ -1323,17 +1328,27 @@ impl BeaconNodeApi for MockBeaconNode {
                 failure: BeaconNodeFailure::Request,
                 detail: "no gloas block set".into(),
             })?;
+            // The block is the request's fork's container, gloas's or heze's,
+            // and the envelope with it.
             let block = empty_gloas_block_for(spec.slot, spec.proposer_index, spec.builder_index);
+            let block: ProposedBlock = match request.fork {
+                ForkName::Heze => heze_block_from(block).into(),
+                _ => block.into(),
+            };
+            let envelope = empty_gloas_envelope_for(block.block_root(), spec.builder_index);
+            let envelope: ExecutionPayloadEnvelope = match request.fork {
+                ForkName::Heze => heze_envelope_from(envelope).into(),
+                _ => envelope.into(),
+            };
             let payload = spec.include_payload.then(|| {
-                use ethlambda_types::beacon::primitives::HashTreeRoot as _;
                 Box::new(GloasPayload {
-                    envelope: empty_gloas_envelope_for(block.hash_tree_root(), spec.builder_index),
+                    envelope,
                     kzg_proofs: Default::default(),
                     blobs: Default::default(),
                 })
             });
             let block = ProducedBlock {
-                fork: ForkName::Gloas,
+                fork: block.fork(),
                 contents: Contents::Gloas { block, payload },
                 producer: Default::default(),
             };
@@ -1480,7 +1495,7 @@ impl BeaconNodeApi for MockBeaconNode {
         &self,
         slot: Slot,
         block_root: Root,
-    ) -> Result<gloas::ExecutionPayloadEnvelope> {
+    ) -> Result<ExecutionPayloadEnvelope> {
         self.guard("execution_payload_envelope")?;
         self.envelope_requests
             .lock()
@@ -1500,12 +1515,12 @@ impl BeaconNodeApi for MockBeaconNode {
                 "the envelope is for another block".to_string(),
             ));
         }
-        Ok(envelope)
+        Ok(envelope.into())
     }
 
     async fn publish_execution_payload_envelope(
         &self,
-        body: &[u8],
+        body: EnvelopeBody<'_>,
         blob_data_included: bool,
     ) -> Result<()> {
         self.stall("publish_execution_payload_envelope").await?;
@@ -1520,7 +1535,11 @@ impl BeaconNodeApi for MockBeaconNode {
         self.published_envelopes
             .lock()
             .expect("lock")
-            .push((body.to_vec(), blob_data_included));
+            .push((body.ssz.to_vec(), blob_data_included));
+        self.published_envelope_forks
+            .lock()
+            .expect("lock")
+            .push(body.fork);
         Ok(())
     }
 
@@ -1561,9 +1580,14 @@ impl BeaconNodeApi for MockBeaconNode {
 
     async fn submit_payload_attestations(
         &self,
+        fork: ForkName,
         messages: &[gloas::PayloadAttestationMessage],
     ) -> Result<usize> {
         self.guard("submit_payload_attestations")?;
+        self.payload_attestation_forks
+            .lock()
+            .expect("lock")
+            .push(fork);
         self.submitted_payload_attestations
             .lock()
             .expect("lock")

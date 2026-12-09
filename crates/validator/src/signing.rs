@@ -14,12 +14,11 @@ use ethlambda_types::beacon::constants::{
     DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO, DOMAIN_SELECTION_PROOF, DOMAIN_SYNC_COMMITTEE,
     DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF, DOMAIN_VOLUNTARY_EXIT,
 };
+use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
 use ethlambda_types::beacon::containers::altair::{
     ContributionAndProof, SyncAggregatorSelectionData,
 };
-use ethlambda_types::beacon::containers::gloas::{
-    ExecutionPayloadEnvelope, PayloadAttestationData, ProposerPreferences,
-};
+use ethlambda_types::beacon::containers::gloas::{PayloadAttestationData, ProposerPreferences};
 use ethlambda_types::beacon::containers::shared::{
     AttestationData, BeaconBlockHeader, Fork, VoluntaryExit,
 };
@@ -472,7 +471,7 @@ impl SigningContext {
     /// `process_execution_payload`, where the state is the block's own).
     pub fn envelope_signing_root(&self, envelope: &ExecutionPayloadEnvelope, slot: Slot) -> Root {
         let domain = self.domain(DOMAIN_BEACON_BUILDER, compute_epoch_at_slot(slot));
-        compute_signing_root(envelope.hash_tree_root(), domain)
+        compute_signing_root(envelope.message_root(), domain)
     }
 
     /// The root a payload timeliness committee member's vote is computed over.
@@ -555,6 +554,21 @@ impl SigningContext {
     /// lowercase name in capitals (`ELECTRA`, `GLOAS`).
     fn fork_label(&self, epoch: Epoch) -> String {
         self.config().fork_at_epoch(epoch).as_str().to_uppercase()
+    }
+
+    /// [`Self::fork_label`] for a container that exists from gloas on (a
+    /// gloas aggregate, a payload attestation, proposer preferences): the
+    /// fork at `epoch` once that is gloas or later, since heze keeps these
+    /// containers, and `GLOAS` before, which is when preferences for the
+    /// first gloas epoch are signed.
+    fn envelope_era_label(&self, epoch: Epoch) -> String {
+        let fork = self.config().fork_at_epoch(epoch);
+        let fork = if fork.has_payload_envelopes() {
+            fork
+        } else {
+            ForkName::Gloas
+        };
+        fork.as_str().to_uppercase()
     }
 
     /// The root a voluntary exit's signature is computed over.
@@ -981,7 +995,7 @@ impl SigningContext {
         let slot = message.slot();
         let epoch = compute_epoch_at_slot(slot);
         let version = match message {
-            AggregateAndProofRef::Gloas(_) => ForkName::Gloas.as_str().to_uppercase(),
+            AggregateAndProofRef::Gloas(_) => self.envelope_era_label(epoch),
             AggregateAndProofRef::Electra(_) => self.fork_label(epoch),
         };
         self.sign(
@@ -1019,11 +1033,13 @@ impl SigningContext {
             store,
             pubkey,
             DOMAIN_BEACON_BUILDER,
-            envelope.hash_tree_root(),
+            // The root of the envelope as its own fork's container, gloas's
+            // or heze's, and the signer is told which.
+            envelope.message_root(),
             compute_epoch_at_slot(slot),
             SigningBody::ExecutionPayloadEnvelope {
                 execution_payload_envelope: Versioned {
-                    version: ForkName::Gloas.as_str().to_uppercase(),
+                    version: envelope.fork().as_str().to_uppercase(),
                     data: envelope,
                 },
             },
@@ -1100,7 +1116,7 @@ impl SigningContext {
             proposal_epoch,
             SigningBody::ProposerPreferences {
                 proposer_preferences: Versioned {
-                    version: ForkName::Gloas.as_str().to_uppercase(),
+                    version: self.envelope_era_label(proposal_epoch),
                     data: preferences,
                 },
             },
@@ -1127,7 +1143,7 @@ impl SigningContext {
             compute_epoch_at_slot(data.slot),
             SigningBody::PayloadAttestationMessage {
                 payload_attestation_message: Versioned {
-                    version: ForkName::Gloas.as_str().to_uppercase(),
+                    version: self.envelope_era_label(compute_epoch_at_slot(data.slot)),
                     data,
                 },
             },

@@ -497,6 +497,92 @@ mod tests {
         );
     }
 
+    /// Block production, given the payload a hand-built block reveals, puts
+    /// together that same block and envelope: two constructions that share
+    /// no code (this module builds field by field, production from the
+    /// state's fork) agree on a block on the empty node and on its child on
+    /// the full one.
+    #[test]
+    fn block_production_assembles_the_blocks_this_chain_builds_by_hand() {
+        use crate::beacon::gloas_block_production::{
+            GloasBlockInputs, ProposalRequests, assemble_gloas_block, gloas_payload_inputs,
+        };
+        use crate::beacon::helpers::accessors::PubkeyIndexCache;
+
+        let anchor = anchor();
+        let config = config();
+        let mut requests = ProposalRequests::default();
+        requests
+            .validator_pq_registrations
+            .push(registration_request(&anchor.state, 0xa4));
+        let first = build_on(&anchor.state, Parent::Empty, requests);
+        let child = build_on(
+            &first.post,
+            Parent::Full(first.requests()),
+            Default::default(),
+        );
+
+        let cases = [
+            (&anchor.state, false, ProposalRequests::default(), &first),
+            (&first.post, true, first.requests().clone(), &child),
+        ];
+        for (parent_post, build_on_full, parent_requests, expected) in cases {
+            let slot = parent_post.slot() + 1;
+            let state = advance_to_slot(parent_post, slot, &config).unwrap();
+            let SignedBeaconBlock::Heze(expected_block) = &expected.block else {
+                panic!("built as heze");
+            };
+            let expected_envelope = &expected.envelope.as_heze().unwrap().message;
+
+            // What production asks the execution client for is what the
+            // hand-built payload carries.
+            let pubkey_indices = PubkeyIndexCache::default();
+            let inputs = gloas_payload_inputs(
+                &state,
+                build_on_full,
+                &parent_requests,
+                &config,
+                &pubkey_indices,
+            )
+            .unwrap();
+            let payload = &expected_envelope.payload;
+            assert_eq!(inputs.head_block_hash, payload.parent_hash);
+            assert_eq!(inputs.prev_randao, payload.prev_randao);
+            assert_eq!(inputs.timestamp, payload.timestamp);
+            assert_eq!(inputs.slot_number, payload.slot_number);
+            assert_eq!(
+                inputs.withdrawals,
+                payload.withdrawals.iter().cloned().collect::<Vec<_>>()
+            );
+
+            let produced = assemble_gloas_block(
+                &state,
+                GloasBlockInputs {
+                    randao_reveal: expected_block.message.body.randao_reveal,
+                    graffiti: Bytes32::ZERO,
+                    attestations: Vec::new(),
+                    operations: Default::default(),
+                    payload_attestations: Vec::new(),
+                    parent_execution_requests: parent_requests,
+                    execution_payload: payload.clone(),
+                    blob_kzg_commitments: Vec::new(),
+                    execution_requests: expected_envelope.execution_requests.clone(),
+                    sync_aggregate: empty_sync_aggregate(),
+                },
+                &config,
+                &pubkey_indices,
+                BlockProcessingOptions::default(),
+            )
+            .expect("production builds the heze block");
+            assert_eq!(produced.block.fork(), ForkName::Heze);
+            assert_eq!(produced.block.as_heze(), Some(&expected_block.message));
+            assert_eq!(
+                produced.envelope,
+                containers::ExecutionPayloadEnvelope::Heze(expected_envelope.clone())
+            );
+        }
+    }
+
     /// Gossip accepts a heze block and its envelope: gloas's rules, read
     /// through the accessors both forks answer.
     #[test]

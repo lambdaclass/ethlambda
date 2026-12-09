@@ -49,9 +49,11 @@ pub mod gloas;
 pub mod gloas_family;
 pub mod heze;
 pub mod phase0;
+pub mod proposal;
 pub mod shared;
 
 pub use gloas_family::{GloasFamily, GloasFamilyMut};
+pub use proposal::{ExecutionPayloadEnvelope, ProposedBlock};
 pub use shared::*;
 
 use libssz::{SszDecode as _, SszEncode as _};

@@ -949,8 +949,8 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
         let (epoch_key, version_key) = (fork_epoch_key(fork), fork_version_key(fork));
         let epoch = spec_u64(value, &epoch_key)?;
         let version = spec_version(value, &version_key)?;
-        if fork == ForkName::Gloas {
-            // The one fork a node may not know yet. Unscheduled is stated, not
+        if matches!(fork, ForkName::Gloas | ForkName::Heze) {
+            // The forks a node may not know yet. Unscheduled is stated, not
             // inherited from the defaults, so a default that changes cannot
             // schedule a fork the node never named.
             config = config.with_fork_epoch(fork, epoch.unwrap_or(FAR_FUTURE_EPOCH));
@@ -1105,7 +1105,7 @@ pub(crate) fn spec_json_of(config: &Config) -> serde_json::Value {
             continue;
         }
         let epoch = config.fork_epoch(fork);
-        if fork == ForkName::Gloas && epoch == FAR_FUTURE_EPOCH {
+        if matches!(fork, ForkName::Gloas | ForkName::Heze) && epoch == FAR_FUTURE_EPOCH {
             continue;
         }
         put(fork_epoch_key(fork), epoch.to_string());
@@ -1611,8 +1611,10 @@ mod tests {
     #[test]
     fn every_required_key_is_named_when_absent() {
         let mut required = vec!["GENESIS_FORK_VERSION".to_string()];
+        // Gloas and heze are the forks a node may not know yet: their keys
+        // are optional (see the tests below).
         for fork in ForkName::ALL {
-            if fork != ForkName::Phase0 && fork != ForkName::Gloas {
+            if !matches!(fork, ForkName::Phase0 | ForkName::Gloas | ForkName::Heze) {
                 required.push(fork_epoch_key(fork));
                 required.push(fork_version_key(fork));
             }
@@ -1644,6 +1646,34 @@ mod tests {
         let no_version = complete_spec(&[("GLOAS_FORK_EPOCH", "500000")]);
         let err = config_from_spec_response(&no_version).expect_err("must reject");
         assert!(err.to_string().contains("GLOAS_FORK_VERSION"), "got {err}");
+    }
+
+    /// Heze is optional the same way: a node that does not know the fork
+    /// (another client, or one that predates it) leaves its keys out, and this
+    /// client must still be able to use it.
+    #[test]
+    fn heze_is_optional_but_its_epoch_needs_its_version() {
+        let config = config_from_spec_response(&complete_spec(&[])).expect("builds");
+        assert_eq!(config.fork_epoch(ForkName::Heze), FAR_FUTURE_EPOCH);
+
+        let scheduled = complete_spec(&[
+            ("GLOAS_FORK_EPOCH", "0"),
+            ("GLOAS_FORK_VERSION", "0x07000000"),
+            ("HEZE_FORK_EPOCH", "1"),
+            ("HEZE_FORK_VERSION", "0x08000000"),
+        ]);
+        let config = config_from_spec_response(&scheduled).expect("builds");
+        assert_eq!(config.fork_epoch(ForkName::Heze), 1);
+        assert_eq!(config.fork_version(ForkName::Heze), [8, 0, 0, 0]);
+        assert_eq!(config.fork_at_epoch(1), ForkName::Heze);
+        // And it round-trips through the encoding a node serves.
+        let served = spec_json_of(&config);
+        assert_eq!(served["HEZE_FORK_EPOCH"], "1");
+        assert_eq!(config_from_spec_response(&served).expect("builds"), config);
+
+        let no_version = complete_spec(&[("HEZE_FORK_EPOCH", "1")]);
+        let err = config_from_spec_response(&no_version).expect_err("must reject");
+        assert!(err.to_string().contains("HEZE_FORK_VERSION"), "got {err}");
     }
 
     /// A node on the minimal preset parses on its own terms: the base is that
