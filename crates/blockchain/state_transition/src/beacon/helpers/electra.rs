@@ -842,7 +842,8 @@ pub fn compute_exit_epoch_and_update_churn(
     let current_epoch = get_current_epoch(state);
     let churn_limit_for: fn(Gwei, &Config) -> Gwei = match state.fork_name() {
         ForkName::Electra | ForkName::Fulu => activation_exit_churn_limit_for,
-        ForkName::Gloas => crate::beacon::helpers::gloas::exit_churn_limit_for,
+        // Heze keeps gloas's churn.
+        ForkName::Gloas | ForkName::Heze => crate::beacon::helpers::gloas::exit_churn_limit_for,
         fork @ (ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -985,7 +986,10 @@ pub fn get_consolidation_churn_limit_for_fork(
 ) -> Result<Gwei> {
     let churn_limit_for: fn(Gwei, &Config) -> Gwei = match state.fork_name() {
         ForkName::Electra | ForkName::Fulu => consolidation_churn_limit_for,
-        ForkName::Gloas => crate::beacon::helpers::gloas::consolidation_churn_limit_for,
+        // Heze keeps gloas's churn.
+        ForkName::Gloas | ForkName::Heze => {
+            crate::beacon::helpers::gloas::consolidation_churn_limit_for
+        }
         fork @ (ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix

@@ -877,8 +877,11 @@ ignored runs. The ignored cases are deliberate exclusions:
   gloas for every validated topic except the four gloas-only ones, and
   electra too for the four operation topics, whose rules take an electra
   head), and the vectors in `SKIPPED`, which assume a bad-block cache.
-- The `heze` fixture tree, one ignored entry. See "Accounting for every fork
-  directory" below.
+- The `heze` fixture tree, every case ignored: `ForkName` models heze, so its
+  directory parses, but heze is past `HIGHEST_IMPLEMENTED_FORK`. The tree at
+  v1.7.0-beta.5 is also an older heze than the containers here follow (it
+  still carried EIP-7805's inclusion lists and had no EIP-8483). See
+  "Accounting for every fork directory" below.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
   are not curve points: every `fast_confirmation` case at v1.7.0-beta.5.
   Signature checks are never switched off to run them, since a switch like
@@ -892,14 +895,15 @@ a name that does not parse is skipped. That skip is silent in a way the
 not counted as ignored either, and nothing in the output says they exist.
 
 `gloas` does not take this silent path: `ForkName::parse("gloas")` succeeds, so
-its cases become ordinary tests, individually named and run. `heze`, the one
-fork after gloas, is still unparseable and would be silently skipped without
-this section's own accounting.
+its cases become ordinary tests, individually named and run. `heze` parses too,
+and its cases are named and reported as ignored by the `HIGHEST_IMPLEMENTED_FORK`
+gate until its state transition is written.
 
-So `UNMODELED_FORKS` names `heze` alone, it reports as one ignored test, and
+So `UNMODELED_FORKS` is empty at the pinned release, and
 `fixture_forks/every_directory_is_accounted_for` fails if the tree holds a fork
 directory that is neither parseable nor listed. A release that adds a fork
-forces a decision instead of quietly widening the gap.
+(after consensus-specs #5927, `eip7805` again) forces a decision instead of
+quietly widening the gap.
 
 | Suite | Covers |
 |-------|--------|

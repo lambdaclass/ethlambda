@@ -106,6 +106,14 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
         // lists need their own copies of several more (see `gloas`'s own
         // module doc for which), so gloas gets its own driver too.
         ForkName::Gloas => gloas::process_epoch(state, config),
+        // Heze's driver is gloas's without `process_eth1_data_reset`
+        // (EIP-8015) and with EIP-8365's rule in the pending deposits. It is
+        // not written yet, and gloas's would reset a vote list a heze state
+        // does not have, so the state is refused.
+        fork @ ForkName::Heze => Err(Error::UnsupportedForFork {
+            function: "process_epoch",
+            fork,
+        }),
         ForkName::Lean => lean_state_unreachable("process_epoch"),
     }
 }
@@ -140,7 +148,8 @@ pub fn process_justification_and_finalization(
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Fulu
-        | ForkName::Gloas => altair::process_justification_and_finalization(state),
+        | ForkName::Gloas
+        | ForkName::Heze => altair::process_justification_and_finalization(state),
         ForkName::Lean => lean_state_unreachable("process_justification_and_finalization"),
     }
 }
@@ -278,7 +287,7 @@ pub fn get_attesting_balance(
 pub fn process_eth1_data_reset(state: &mut BeaconState) -> Result<()> {
     let next_epoch = get_current_epoch(state) + 1;
     if next_epoch.is_multiple_of(preset::epochs_per_eth1_voting_period()) {
-        *state.eth1_data_votes_mut() = Default::default();
+        *state.eth1_data_votes_mut()? = Default::default();
     }
     Ok(())
 }

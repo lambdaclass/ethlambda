@@ -688,6 +688,9 @@ pub(crate) fn next_payload(
             };
             (data, build)
         }
+        // This build prepares no heze proposal yet: its payload carries the
+        // two post-quantum request types, which nothing here parses.
+        ForkName::Heze => return Ok(None),
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix

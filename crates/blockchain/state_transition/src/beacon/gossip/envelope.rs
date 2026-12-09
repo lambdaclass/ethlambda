@@ -186,7 +186,8 @@ fn pre_gloas_payload_gas_limit(block: &SignedBeaconBlock) -> Option<u64> {
         }
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
-        | SignedBeaconBlock::Gloas(_) => None,
+        | SignedBeaconBlock::Gloas(_)
+        | SignedBeaconBlock::Heze(_) => None,
         SignedBeaconBlock::Lean(_) => {
             lean_block_unreachable("envelope::pre_gloas_payload_gas_limit")
         }
@@ -232,6 +233,10 @@ pub fn stateful_checks(store: &Store, envelope: &gloas::SignedExecutionPayloadEn
     };
     let block = match &block {
         SignedBeaconBlock::Gloas(block) => &block.message,
+        // A heze block's envelope is heze's own container, wider than the
+        // gloas one this function was handed, and its rules are not
+        // validated by this build yet: this build's gap, so `IGNORE`.
+        SignedBeaconBlock::Heze(_) => return Outcome::Ignore(IgnoreReason::UnsupportedFork),
         // A block of any other fork carries no bid, so no envelope is valid
         // for it.
         SignedBeaconBlock::Phase0(_)

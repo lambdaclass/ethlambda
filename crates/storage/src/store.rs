@@ -25,7 +25,7 @@ use ethlambda_types::{
         bits_is_subset, validator_indices,
     },
     beacon::{
-        config::{Config, GasLimitSchedule, MinTransactionGas},
+        config::{Config, GasLimitSchedule, HezeForkEpoch, HezeForkVersion, MinTransactionGas},
         constants::NUM_BLOCK_TIMELINESS_DEADLINES,
         containers::{
             BeaconState, Checkpoint as BeaconCheckpoint, DataColumnSidecar, SignedBeaconBlock,
@@ -202,6 +202,26 @@ const CONFIG_ROWS: &[ConfigRow] = &[
         },
         copy: |from, into| into.min_transaction_gas = from.min_transaction_gas,
     },
+    ConfigRow {
+        name: "HEZE_FORK_VERSION",
+        key: b"config_heze_fork_version",
+        encode: |config| config.heze_fork_version.to_row_ssz(),
+        decode: |bytes, config| {
+            config.heze_fork_version = HezeForkVersion::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.heze_fork_version = from.heze_fork_version,
+    },
+    ConfigRow {
+        name: "HEZE_FORK_EPOCH",
+        key: b"config_heze_fork_epoch",
+        encode: |config| config.heze_fork_epoch.to_row_ssz(),
+        decode: |bytes, config| {
+            config.heze_fork_epoch = HezeForkEpoch::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.heze_fork_epoch = from.heze_fork_epoch,
+    },
 ];
 
 /// The `Metadata` entries that store `config`: [`KEY_CONFIG`] and every
@@ -337,7 +357,8 @@ const KEY_CUSTODY_SINCE_SLOT: &[u8] = b"custody_since_slot";
 /// same policy every previous change followed.
 ///
 /// A `Config` key added since 7 needs no bump: it gets a row of its own (see
-/// `ConfigRow`), which a directory written before it simply lacks.
+/// `ConfigRow`), which a directory written before it simply lacks. Heze's fork
+/// version and epoch were added that way.
 pub const DB_VERSION: u64 = 7;
 
 /// The consensus protocol a data directory holds.
@@ -1213,14 +1234,9 @@ fn decode_beacon_block_value(bytes: &[u8]) -> SignedBeaconBlock {
 /// part of the chain. `None` before gloas, where no block follows a gloas one.
 fn bid_parent_block_hash(block: &SignedBeaconBlock) -> Option<ExecutionBlockHash> {
     match block {
-        SignedBeaconBlock::Gloas(block) => Some(
-            block
-                .message
-                .body
-                .signed_execution_payload_bid
-                .message
-                .parent_block_hash,
-        ),
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) => block
+            .execution_payload_bid()
+            .map(|bid| bid.parent_block_hash),
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
         | SignedBeaconBlock::Bellatrix(_)
@@ -4836,7 +4852,8 @@ impl Store {
                 .and_then(|bytes| bytes.first().copied())
                 .and_then(ForkName::from_selector);
             let is_gloas = match fork {
-                Some(ForkName::Gloas) => true,
+                // Heze's blocks have envelopes and payload votes like gloas's.
+                Some(ForkName::Gloas | ForkName::Heze) => true,
                 Some(
                     ForkName::Phase0
                     | ForkName::Altair
@@ -8551,7 +8568,12 @@ mod tests {
                 .historical_roots()
                 .ptr_eq(resident.historical_roots())
         );
-        assert!(decoded.eth1_data_votes().ptr_eq(resident.eth1_data_votes()));
+        assert!(
+            decoded
+                .eth1_data_votes()
+                .unwrap()
+                .ptr_eq(resident.eth1_data_votes().unwrap())
+        );
         let (BeaconState::Electra(decoded_electra), BeaconState::Electra(resident_electra)) =
             (decoded.as_ref(), resident.as_ref())
         else {
@@ -9875,7 +9897,15 @@ mod tests {
         let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
         assert!(store.config().gas_limit_schedule.is_empty());
         let (filled, missing) = store.fill_missing_config_keys(&scheduled);
-        assert_eq!(missing, ["GAS_LIMIT_SCHEDULE", "MIN_TRANSACTION_GAS"]);
+        assert_eq!(
+            missing,
+            [
+                "GAS_LIMIT_SCHEDULE",
+                "MIN_TRANSACTION_GAS",
+                "HEZE_FORK_VERSION",
+                "HEZE_FORK_EPOCH"
+            ]
+        );
         assert_eq!(filled, scheduled);
 
         // What a resume does next: the file's config, rows included.
@@ -11862,7 +11892,7 @@ mod tests {
     /// slot a full decode yields, for every fork shape the table can hold.
     #[test]
     fn peeking_a_beacon_block_slot_equals_decoding_it() {
-        use ethlambda_types::beacon::containers::{altair, electra, gloas};
+        use ethlambda_types::beacon::containers::{altair, electra, gloas, heze};
 
         let altair_block = SignedBeaconBlock::Altair(altair::SignedBeaconBlock {
             message: altair::BeaconBlock {
@@ -11900,10 +11930,20 @@ mod tests {
                 },
                 signature: Default::default(),
             }),
+            SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+                message: heze::BeaconBlock {
+                    slot: 0x0e0f_1011,
+                    proposer_index: 6,
+                    parent_root: root(8),
+                    state_root: root(9),
+                    body: heze::BeaconBlockBody::empty(),
+                },
+                signature: Default::default(),
+            }),
         ];
         // The fork tag is part of the value; the newest fork in `ALL` is among
         // the blocks above.
-        assert_eq!(blocks[5].fork_name(), *ForkName::ALL.last().unwrap());
+        assert_eq!(blocks[6].fork_name(), *ForkName::ALL.last().unwrap());
         for block in blocks {
             let value = encode_beacon_block_value(&block);
             assert_eq!(

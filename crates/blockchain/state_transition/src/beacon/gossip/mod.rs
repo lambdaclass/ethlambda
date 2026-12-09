@@ -634,14 +634,15 @@ pub(crate) fn is_current_or_previous_epoch(config: &Config, epoch: Epoch, now_ms
     is_within_epoch(config, epoch, now_ms) || is_within_epoch(config, epoch + 1, now_ms)
 }
 
-/// Whether `slot` falls in gloas.
+/// Whether `slot` falls in gloas or a later fork, which keep gloas's
+/// attestation rules.
 ///
 /// A gloas subnet attestation is the same `SingleAttestation` as electra's, so
 /// the message's shape cannot say which rules apply; its slot's fork does.
 /// (A gloas aggregate has its own container, which says so itself.)
 pub(crate) fn is_gloas_slot(config: &Config, slot: Slot) -> bool {
     match config.fork_at_epoch(compute_epoch_at_slot(slot)) {
-        ForkName::Gloas => true,
+        ForkName::Gloas | ForkName::Heze => true,
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix

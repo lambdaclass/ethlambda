@@ -28,7 +28,7 @@ pub fn cheap_checks(
     block: &SignedBeaconBlock,
     now_ms: u64,
 ) -> Result<(), Outcome> {
-    if let Some(gloas_block) = as_gloas(block, "block::cheap_checks") {
+    if let Some(gloas_block) = as_gloas(block, "block::cheap_checks")? {
         return cheap_checks_gloas(seen, store, gloas_block, now_ms);
     }
     let config = store.config();
@@ -58,19 +58,25 @@ pub fn cheap_checks(
 ///
 /// Spelled out arm by arm so that a new fork breaks this match rather than
 /// silently taking fulu's rules.
+///
+/// A heze block is an `Err`, the verdict to give it: its rules are gloas's
+/// over heze's own body, which this build does not validate yet (see
+/// [`crate::beacon::fork::ForkName::is_followed`]). That is this build's gap
+/// and not the sender's fault, so the verdict is `IGNORE`.
 fn as_gloas<'a>(
     block: &'a SignedBeaconBlock,
     function: &str,
-) -> Option<&'a gloas::SignedBeaconBlock> {
+) -> Result<Option<&'a gloas::SignedBeaconBlock>, Outcome> {
     match block {
-        SignedBeaconBlock::Gloas(block) => Some(block),
+        SignedBeaconBlock::Gloas(block) => Ok(Some(block)),
+        SignedBeaconBlock::Heze(_) => Err(Outcome::Ignore(IgnoreReason::UnsupportedFork)),
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
         | SignedBeaconBlock::Bellatrix(_)
         | SignedBeaconBlock::Capella(_)
         | SignedBeaconBlock::Deneb(_)
         | SignedBeaconBlock::Electra(_)
-        | SignedBeaconBlock::Fulu(_) => None,
+        | SignedBeaconBlock::Fulu(_) => Ok(None),
         SignedBeaconBlock::Lean(_) => lean_block_unreachable(function),
     }
 }
@@ -140,7 +146,10 @@ fn body_operations_within_limits(body: &gloas::BeaconBlockBody) -> bool {
 /// rebuild the state from diffs, which is far too slow for a verdict that
 /// gossipsub waits on. A miss queues the block instead.
 pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Root) -> Outcome {
-    let gloas_block = as_gloas(block, "block::stateful_checks");
+    let gloas_block = match as_gloas(block, "block::stateful_checks") {
+        Ok(gloas_block) => gloas_block,
+        Err(outcome) => return outcome,
+    };
     let config = store.config();
     let parent_root = block.parent_root();
     let parent_known = store.has_block(&parent_root);
@@ -262,6 +271,7 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
 fn latest_block_hash(state: &BeaconState) -> Option<ExecutionBlockHash> {
     match state {
         BeaconState::Gloas(state) => Some(state.latest_block_hash),
+        BeaconState::Heze(state) => Some(state.latest_block_hash),
         BeaconState::Phase0(_)
         | BeaconState::Altair(_)
         | BeaconState::Bellatrix(_)

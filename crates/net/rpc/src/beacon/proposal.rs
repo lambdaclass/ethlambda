@@ -382,6 +382,8 @@ pub(crate) fn require_gloas_slot(
 ) -> Result<(), ApiError> {
     match config.fork_at_epoch(compute_epoch_at_slot(slot)) {
         ForkName::Gloas => Ok(()),
+        // A heze slot is refused with the rest: the containers behind these
+        // endpoints are gloas's, and heze's block and envelope are its own.
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -389,6 +391,7 @@ pub(crate) fn require_gloas_slot(
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Fulu
+        | ForkName::Heze
         | ForkName::Lean => Err(ApiError::BadRequest(message)),
     }
 }
@@ -454,6 +457,7 @@ pub(super) fn require_fulu_slot(
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Gloas
+        | ForkName::Heze
         | ForkName::Lean => Err(ApiError::BadRequest(message)),
     }
 }

@@ -558,6 +558,15 @@ pub mod mainnet {
     /// (`List<BuilderExitRequest, MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD>`).
     pub const MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
 
+    /// Heze (EIP-8483): how many validator PQ registration requests one
+    /// execution payload may carry. The list itself is progressive, so this
+    /// is checked where the requests are read, not by the type.
+    pub const MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
+
+    /// Heze (EIP-8483): the builder counterpart of
+    /// [`MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`].
+    pub const MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
+
     // --- Withdrawals processing ---
 
     /// Cap on how many builders the withdrawal sweep scans per slot. A loop
@@ -1083,6 +1092,15 @@ pub mod minimal {
     /// (`List<BuilderExitRequest, MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD>`).
     pub const MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
 
+    /// Heze (EIP-8483): how many validator PQ registration requests one
+    /// execution payload may carry. The list itself is progressive, so this
+    /// is checked where the requests are read, not by the type.
+    pub const MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
+
+    /// Heze (EIP-8483): the builder counterpart of
+    /// [`MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`].
+    pub const MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
+
     // --- Withdrawals processing ---
 
     /// Cap on how many builders the withdrawal sweep scans per slot.
@@ -1405,6 +1423,8 @@ shared! {
     MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD: u64,
     MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD: u64,
     MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize,
+    MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
+    MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
 }
 
 // ================================================================
@@ -1579,7 +1599,8 @@ pub mod retuned {
             | ForkName::Deneb
             | ForkName::Electra
             | ForkName::Fulu
-            | ForkName::Gloas => super::PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX,
+            | ForkName::Gloas
+            | ForkName::Heze => super::PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX,
             ForkName::Lean => lean_fork_unreachable("proportional_slashing_multiplier"),
         }
     }
@@ -1601,7 +1622,7 @@ pub mod retuned {
             ForkName::Bellatrix | ForkName::Capella | ForkName::Deneb => {
                 super::MIN_SLASHING_PENALTY_QUOTIENT_BELLATRIX
             }
-            ForkName::Electra | ForkName::Fulu | ForkName::Gloas => {
+            ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
                 super::MIN_SLASHING_PENALTY_QUOTIENT_ELECTRA
             }
             ForkName::Lean => lean_fork_unreachable("min_slashing_penalty_quotient"),
@@ -1617,7 +1638,7 @@ pub mod retuned {
     /// small one.
     pub fn whistleblower_reward_quotient(fork: ForkName) -> u64 {
         match fork {
-            ForkName::Electra | ForkName::Fulu | ForkName::Gloas => {
+            ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
                 super::WHISTLEBLOWER_REWARD_QUOTIENT_ELECTRA
             }
             ForkName::Phase0
@@ -1645,7 +1666,8 @@ pub mod retuned {
             | ForkName::Deneb
             | ForkName::Electra
             | ForkName::Fulu
-            | ForkName::Gloas => super::INACTIVITY_PENALTY_QUOTIENT_BELLATRIX,
+            | ForkName::Gloas
+            | ForkName::Heze => super::INACTIVITY_PENALTY_QUOTIENT_BELLATRIX,
             ForkName::Lean => lean_fork_unreachable("inactivity_penalty_quotient"),
         }
     }
@@ -2066,6 +2088,10 @@ mod tests {
             MAX_PAYLOAD_ATTESTATIONS, MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
             MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD, MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,
             PAYLOAD_TIMELY_THRESHOLD, DATA_AVAILABILITY_TIMELY_THRESHOLD,
+        );
+        in_both!(u64:
+            MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
+            MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         );
     }
 }

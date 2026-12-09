@@ -46,9 +46,12 @@ pub mod deneb;
 pub mod electra;
 pub mod fulu;
 pub mod gloas;
+pub mod gloas_family;
+pub mod heze;
 pub mod phase0;
 pub mod shared;
 
+pub use gloas_family::{GloasFamily, GloasFamilyMut};
 pub use shared::*;
 
 use libssz::{SszDecode as _, SszEncode as _};
@@ -78,6 +81,7 @@ macro_rules! dispatch_state {
             BeaconState::Electra($state) => $body,
             BeaconState::Fulu($state) => $body,
             BeaconState::Gloas($state) => $body,
+            BeaconState::Heze($state) => $body,
             BeaconState::Lean(_) => lean_state_unreachable($function),
         }
     };
@@ -108,6 +112,7 @@ macro_rules! dispatch_state_including_lean {
             BeaconState::Electra($state) => $body,
             BeaconState::Fulu($state) => $body,
             BeaconState::Gloas($state) => $body,
+            BeaconState::Heze($state) => $body,
             BeaconState::Lean($state) => $body,
         }
     };
@@ -153,6 +158,7 @@ macro_rules! dispatch_block {
             SignedBeaconBlock::Electra($block) => $body,
             SignedBeaconBlock::Fulu($block) => $body,
             SignedBeaconBlock::Gloas($block) => $body,
+            SignedBeaconBlock::Heze($block) => $body,
             SignedBeaconBlock::Lean(_) => lean_block_unreachable($function),
         }
     };
@@ -178,6 +184,7 @@ macro_rules! dispatch_block_including_lean {
             SignedBeaconBlock::Electra($block) => $body,
             SignedBeaconBlock::Fulu($block) => $body,
             SignedBeaconBlock::Gloas($block) => $body,
+            SignedBeaconBlock::Heze($block) => $body,
             SignedBeaconBlock::Lean($block) => $body,
         }
     };
@@ -204,6 +211,9 @@ pub enum BeaconState {
     Electra(electra::BeaconState),
     Fulu(fulu::BeaconState),
     Gloas(gloas::BeaconState),
+    /// Heze: gloas's state without the eth1 bridge's four fields (EIP-8015),
+    /// plus the post-quantum registrations (EIP-8483). See [`heze`].
+    Heze(heze::BeaconState),
     Lean(crate::state::State),
 }
 
@@ -248,6 +258,7 @@ impl serde::Serialize for BeaconState {
             BeaconState::Electra(state) => state.serialize(serializer),
             BeaconState::Fulu(state) => state.serialize(serializer),
             BeaconState::Gloas(state) => state.serialize(serializer),
+            BeaconState::Heze(state) => state.serialize(serializer),
             BeaconState::Lean(_) => Err(serde::ser::Error::custom(
                 "a lean state has no JSON encoding: /lean/v0/states/finalized serves SSZ only",
             )),
@@ -289,6 +300,7 @@ impl BeaconState {
             BeaconState::Electra(_) => ForkName::Electra,
             BeaconState::Fulu(_) => ForkName::Fulu,
             BeaconState::Gloas(_) => ForkName::Gloas,
+            BeaconState::Heze(_) => ForkName::Heze,
             BeaconState::Lean(_) => ForkName::Lean,
         }
     }
@@ -354,6 +366,7 @@ impl BeaconState {
             ForkName::Gloas => Ok(BeaconState::Gloas(gloas::BeaconState::from_ssz_bytes(
                 bytes,
             )?)),
+            ForkName::Heze => Ok(BeaconState::Heze(heze::BeaconState::from_ssz_bytes(bytes)?)),
             ForkName::Lean => Ok(BeaconState::Lean(crate::state::State::from_ssz_bytes(
                 bytes,
             )?)),
@@ -536,6 +549,12 @@ tree_fields!(
     gloas::BeaconState => validators, balances, block_roots, state_roots, historical_roots, eth1_data_votes, randao_mixes, slashings,
     historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
 );
+// Heze has no `eth1_data_votes` (EIP-8015). Its two registration lists are
+// flat progressive lists, which buffer nothing, like gloas's scores.
+tree_fields!(
+    heze::BeaconState => validators, balances, block_roots, state_roots, historical_roots, randao_mixes, slashings,
+    historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
+);
 
 /// Generates read and write accessors for state fields that every fork shares.
 ///
@@ -590,7 +609,6 @@ macro_rules! shared_state_accessors {
 shared_state_accessors!(
     copy: [
         (slot, slot_mut, Slot),
-        (eth1_deposit_index, eth1_deposit_index_mut, u64),
         (previous_justified_checkpoint, previous_justified_checkpoint_mut, Checkpoint),
         (current_justified_checkpoint, current_justified_checkpoint_mut, Checkpoint),
         (finalized_checkpoint, finalized_checkpoint_mut, Checkpoint),
@@ -601,11 +619,79 @@ shared_state_accessors!(
         (block_roots, block_roots_mut, BlockRoots),
         (state_roots, state_roots_mut, StateRoots),
         (historical_roots, historical_roots_mut, HistoricalRoots),
-        (eth1_data, eth1_data_mut, Eth1Data),
-        (eth1_data_votes, eth1_data_votes_mut, Eth1DataVotes),
         (randao_mixes, randao_mixes_mut, RandaoMixes),
         (slashings, slashings_mut, Slashings),
         (justification_bits, justification_bits_mut, JustificationBits),
+    ],
+);
+
+/// Generates accessors for the eth1 bridge's state fields, which every fork
+/// carries until heze removes them (EIP-8015).
+///
+/// They were in `shared_state_accessors!`'s fork-invariant lists until heze,
+/// and left them the way that macro's own doc says a field does when a fork
+/// changes it. Each answers [`Error::UnsupportedForFork`] for a heze state
+/// rather than a placeholder: nothing at heze reads the eth1 bridge, so a
+/// caller that reaches one is a rule heze removed still running, and should
+/// stop there instead of voting on, or resetting, a field that does not exist.
+macro_rules! eth1_state_accessors {
+    (
+        copy: [$(($field:ident, $field_mut:ident, $ty:ty)),* $(,)?],
+        reference: [$(($ref_field:ident, $ref_field_mut:ident, $ref_ty:ty)),* $(,)?],
+    ) => {
+        impl BeaconState {
+            $(
+                pub fn $field(&self) -> Result<$ty> {
+                    dispatch_state_from!(
+                        self,
+                        concat!("BeaconState::", stringify!($field)),
+                        |state| state.$field,
+                        carried_by: [Phase0, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
+                        absent_from: [Heze],
+                    )
+                }
+
+                pub fn $field_mut(&mut self) -> Result<&mut $ty> {
+                    dispatch_state_from!(
+                        self,
+                        concat!("BeaconState::", stringify!($field_mut)),
+                        |state| &mut state.$field,
+                        carried_by: [Phase0, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
+                        absent_from: [Heze],
+                    )
+                }
+            )*
+
+            $(
+                pub fn $ref_field(&self) -> Result<&$ref_ty> {
+                    dispatch_state_from!(
+                        self,
+                        concat!("BeaconState::", stringify!($ref_field)),
+                        |state| &state.$ref_field,
+                        carried_by: [Phase0, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
+                        absent_from: [Heze],
+                    )
+                }
+
+                pub fn $ref_field_mut(&mut self) -> Result<&mut $ref_ty> {
+                    dispatch_state_from!(
+                        self,
+                        concat!("BeaconState::", stringify!($ref_field_mut)),
+                        |state| &mut state.$ref_field,
+                        carried_by: [Phase0, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
+                        absent_from: [Heze],
+                    )
+                }
+            )*
+        }
+    };
+}
+
+eth1_state_accessors!(
+    copy: [(eth1_deposit_index, eth1_deposit_index_mut, u64)],
+    reference: [
+        (eth1_data, eth1_data_mut, Eth1Data),
+        (eth1_data_votes, eth1_data_votes_mut, Eth1DataVotes),
     ],
 );
 
@@ -1193,6 +1279,7 @@ impl BeaconState {
             BeaconState::Electra(s) => Some(Registry::Bounded(&s.validators, &s.balances)),
             BeaconState::Fulu(s) => Some(Registry::Bounded(&s.validators, &s.balances)),
             BeaconState::Gloas(s) => Some(Registry::Progressive(&s.validators, &s.balances)),
+            BeaconState::Heze(s) => Some(Registry::Progressive(&s.validators, &s.balances)),
             BeaconState::Lean(_) => None,
         }
     }
@@ -1220,6 +1307,9 @@ impl BeaconState {
             }
             BeaconState::Fulu(s) => Some(RegistryMut::Bounded(&mut s.validators, &mut s.balances)),
             BeaconState::Gloas(s) => {
+                Some(RegistryMut::Progressive(&mut s.validators, &mut s.balances))
+            }
+            BeaconState::Heze(s) => {
                 Some(RegistryMut::Progressive(&mut s.validators, &mut s.balances))
             }
             BeaconState::Lean(_) => None,
@@ -1300,7 +1390,11 @@ impl BeaconState {
         self.state_roots_mut().rebase_on(base.state_roots());
         self.historical_roots_mut()
             .rebase_on(base.historical_roots());
-        self.eth1_data_votes_mut().rebase_on(base.eth1_data_votes());
+        // Both sides carry the votes, or (heze, either side) there is no
+        // list to share.
+        if let (Ok(votes), Ok(base_votes)) = (self.eth1_data_votes_mut(), base.eth1_data_votes()) {
+            votes.rebase_on(base_votes);
+        }
         self.randao_mixes_mut().rebase_on(base.randao_mixes());
         self.slashings_mut().rebase_on(base.slashings());
         self.rebase_inactivity_scores_on(base);
@@ -1343,17 +1437,18 @@ impl BeaconState {
     /// current one) it finds little to share; the lists are rebuilt wholesale
     /// there anyway.
     ///
-    /// Gloas is matched first, by name. `altair_validator_lists_mut` answers
-    /// only for altair through fulu, so the second arm sees only bounded
-    /// lists, and a pair straddling the gloas upgrade matches neither.
+    /// The gloas family (gloas and heze, which keep the same progressive
+    /// lists) is matched first. `altair_validator_lists_mut` answers only for
+    /// altair through fulu, so the second arm sees only bounded lists, and a
+    /// pair straddling the gloas upgrade matches neither.
     fn rebase_participation_on(&mut self, base: &BeaconState) {
-        if let (BeaconState::Gloas(state), BeaconState::Gloas(base)) = (&mut *self, base) {
+        if let (Some(state), Some(base)) = (self.gloas_family_mut(), base.gloas_family()) {
             state
                 .previous_epoch_participation
-                .rebase_on(&base.previous_epoch_participation);
+                .rebase_on(base.previous_epoch_participation);
             state
                 .current_epoch_participation
-                .rebase_on(&base.current_epoch_participation);
+                .rebase_on(base.current_epoch_participation);
         } else if let (
             Ok((previous, current, _)),
             Ok((
@@ -1371,17 +1466,15 @@ impl BeaconState {
     }
 
     /// Shares `pending_deposits` with `base`'s where both keep the same list
-    /// kind (electra and fulu, or both gloas).
+    /// kind (electra and fulu, or both in the gloas family).
     fn rebase_pending_deposits_on(&mut self, base: &BeaconState) {
+        if let (Some(state), Some(base)) = (self.gloas_family_mut(), base.gloas_family()) {
+            state.pending_deposits.rebase_on(base.pending_deposits);
+            return;
+        }
         let base_deposits = match base {
             BeaconState::Electra(state) => &state.pending_deposits,
             BeaconState::Fulu(state) => &state.pending_deposits,
-            BeaconState::Gloas(base) => {
-                if let BeaconState::Gloas(state) = self {
-                    state.pending_deposits.rebase_on(&base.pending_deposits);
-                }
-                return;
-            }
             _ => return,
         };
         match self {
@@ -1401,6 +1494,7 @@ impl BeaconState {
             BeaconState::Electra(state) => &state.historical_summaries,
             BeaconState::Fulu(state) => &state.historical_summaries,
             BeaconState::Gloas(state) => &state.historical_summaries,
+            BeaconState::Heze(state) => &state.historical_summaries,
             BeaconState::Phase0(_)
             | BeaconState::Altair(_)
             | BeaconState::Bellatrix(_)
@@ -1412,6 +1506,7 @@ impl BeaconState {
             BeaconState::Electra(state) => &mut state.historical_summaries,
             BeaconState::Fulu(state) => &mut state.historical_summaries,
             BeaconState::Gloas(state) => &mut state.historical_summaries,
+            BeaconState::Heze(state) => &mut state.historical_summaries,
             BeaconState::Phase0(_)
             | BeaconState::Altair(_)
             | BeaconState::Bellatrix(_)
@@ -1499,7 +1594,7 @@ impl BeaconState {
                 state.next_withdrawal_index,
                 state.next_withdrawal_validator_index,
             ),
-            carried_by: [Capella, Deneb, Electra, Fulu, Gloas],
+            carried_by: [Capella, Deneb, Electra, Fulu, Gloas, Heze],
             absent_from: [Phase0, Altair, Bellatrix],
         )
     }
@@ -1513,7 +1608,7 @@ impl BeaconState {
                 &mut state.next_withdrawal_index,
                 &mut state.next_withdrawal_validator_index,
             ),
-            carried_by: [Capella, Deneb, Electra, Fulu, Gloas],
+            carried_by: [Capella, Deneb, Electra, Fulu, Gloas, Heze],
             absent_from: [Phase0, Altair, Bellatrix],
         )
     }
@@ -1563,7 +1658,7 @@ impl BeaconState {
                 ParticipationRef::from(&state.current_epoch_participation),
                 InactivityScoresRef::from(&state.inactivity_scores),
             ),
-            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
+            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze],
             absent_from: [Phase0],
         )
     }
@@ -1617,7 +1712,7 @@ impl BeaconState {
                 &mut state.inactivity_scores,
             ),
             carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu],
-            absent_from: [Phase0, Gloas],
+            absent_from: [Phase0, Gloas, Heze],
         )
     }
 
@@ -1649,7 +1744,7 @@ impl BeaconState {
                     .get_mut(index)
                     .ok_or(Error::IndexOutOfBounds { index, len })?
             },
-            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
+            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze],
             absent_from: [Phase0],
         )
     }
@@ -1676,7 +1771,7 @@ impl BeaconState {
             } else {
                 &mut state.previous_epoch_participation
             }),
-            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
+            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze],
             absent_from: [Phase0],
         )
     }
@@ -1697,7 +1792,7 @@ impl BeaconState {
             self,
             "BeaconState::sync_committees",
             |state| (&state.current_sync_committee, &state.next_sync_committee),
-            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
+            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze],
             absent_from: [Phase0],
         )
     }
@@ -1720,7 +1815,7 @@ impl BeaconState {
                 &mut state.current_sync_committee,
                 &mut state.next_sync_committee,
             ),
-            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
+            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze],
             absent_from: [Phase0],
         )
     }
@@ -1940,6 +2035,9 @@ pub enum SignedBeaconBlock {
     /// [`electra::SignedBeaconBlock`] instead of a `fulu` type.
     Fulu(electra::SignedBeaconBlock),
     Gloas(gloas::SignedBeaconBlock),
+    /// Heze's block: gloas's without `eth1_data` and `deposits` in the body
+    /// (EIP-8015), and with the wider `parent_execution_requests` (EIP-8483).
+    Heze(heze::SignedBeaconBlock),
 
     /// The Lean consensus protocol's block.
     ///
@@ -1995,7 +2093,9 @@ impl SignedBeaconBlock {
     /// (`is_payload_verified(store, root)`) rather than this accessor.
     pub fn execution_block_hash(&self) -> Option<ExecutionBlockHash> {
         match self {
-            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Lean(_) => None,
+            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Heze(_) | Self::Lean(_) => {
+                None
+            }
             Self::Bellatrix(block) => Some(block.message.body.execution_payload.block_hash),
             Self::Capella(block) => Some(block.message.body.execution_payload.block_hash),
             Self::Deneb(block) => Some(block.message.body.execution_payload.block_hash),
@@ -2050,6 +2150,13 @@ impl SignedBeaconBlock {
                 .message
                 .blob_kzg_commitments
                 .len(),
+            Self::Heze(block) => block
+                .message
+                .body
+                .signed_execution_payload_bid
+                .message
+                .blob_kzg_commitments
+                .len(),
         }
     }
 
@@ -2063,7 +2170,9 @@ impl SignedBeaconBlock {
     /// would describe.
     pub fn execution_payload_timestamp(&self) -> Option<u64> {
         match self {
-            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Lean(_) => None,
+            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Heze(_) | Self::Lean(_) => {
+                None
+            }
             Self::Bellatrix(block) => Some(block.message.body.execution_payload.timestamp),
             Self::Capella(block) => Some(block.message.body.execution_payload.timestamp),
             Self::Deneb(block) => Some(block.message.body.execution_payload.timestamp),
@@ -2071,6 +2180,37 @@ impl SignedBeaconBlock {
                 Some(block.message.body.execution_payload.timestamp)
             }
         }
+    }
+
+    /// The builder's bid this block commits to, with the builder's signature:
+    /// `Some` from gloas on, where the body carries a bid in place of the
+    /// payload (EIP-7732).
+    ///
+    /// Gloas and heze keep the bid in different body structs, at the same
+    /// type. This is the one place that says so, for the readers that only
+    /// want the bid (its hashes, its commitments, its builder) and would
+    /// otherwise write the same arm once per fork.
+    ///
+    /// Named arms rather than a catch-all, so a fork added after heze has to
+    /// say here whether its body carries a bid.
+    pub fn signed_execution_payload_bid(&self) -> Option<&gloas::SignedExecutionPayloadBid> {
+        match self {
+            Self::Gloas(block) => Some(&block.message.body.signed_execution_payload_bid),
+            Self::Heze(block) => Some(&block.message.body.signed_execution_payload_bid),
+            Self::Phase0(_)
+            | Self::Altair(_)
+            | Self::Bellatrix(_)
+            | Self::Capella(_)
+            | Self::Deneb(_)
+            | Self::Electra(_)
+            | Self::Fulu(_)
+            | Self::Lean(_) => None,
+        }
+    }
+
+    /// [`Self::signed_execution_payload_bid`]'s message: the bid itself.
+    pub fn execution_payload_bid(&self) -> Option<&gloas::ExecutionPayloadBid> {
+        self.signed_execution_payload_bid().map(|bid| &bid.message)
     }
 
     /// The fork whose rules apply to this block.
@@ -2089,6 +2229,7 @@ impl SignedBeaconBlock {
             SignedBeaconBlock::Electra(_) => ForkName::Electra,
             SignedBeaconBlock::Fulu(_) => ForkName::Fulu,
             SignedBeaconBlock::Gloas(_) => ForkName::Gloas,
+            SignedBeaconBlock::Heze(_) => ForkName::Heze,
             SignedBeaconBlock::Lean(_) => ForkName::Lean,
         }
     }
@@ -2124,6 +2265,9 @@ impl SignedBeaconBlock {
             )),
             ForkName::Gloas => Ok(SignedBeaconBlock::Gloas(
                 gloas::SignedBeaconBlock::from_ssz_bytes(bytes)?,
+            )),
+            ForkName::Heze => Ok(SignedBeaconBlock::Heze(
+                heze::SignedBeaconBlock::from_ssz_bytes(bytes)?,
             )),
             ForkName::Lean => Ok(SignedBeaconBlock::Lean(
                 crate::block::SignedBlock::from_ssz_bytes(bytes)?,
@@ -2284,9 +2428,10 @@ impl DataColumnSidecar {
     pub fn from_ssz(fork: ForkName, bytes: &[u8]) -> Result<Self> {
         match fork {
             ForkName::Fulu => Ok(Self::Fulu(fulu::DataColumnSidecar::from_ssz_bytes(bytes)?)),
-            ForkName::Gloas => Ok(Self::Gloas(gloas::DataColumnSidecar::from_ssz_bytes(
-                bytes,
-            )?)),
+            // Heze changes nothing about a sidecar, so its columns are gloas's.
+            ForkName::Gloas | ForkName::Heze => Ok(Self::Gloas(
+                gloas::DataColumnSidecar::from_ssz_bytes(bytes)?,
+            )),
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix

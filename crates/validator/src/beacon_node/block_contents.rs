@@ -418,6 +418,15 @@ impl ProducedBlock {
                 "a gloas block cannot be decoded without Eth-Execution-Payload-Included"
                     .to_string(),
             )),
+            // Heze's block is its own container (no `eth1_data` or `deposits`,
+            // wider execution requests), which this client does not decode or
+            // sign yet. Refused by name rather than read as a gloas block,
+            // which would sign a root the network does not expect.
+            ForkName::Heze => Err(Error::InconsistentResponse(
+                "beacon node produced a block for fork heze, which this client does not propose \
+                 under yet"
+                    .to_string(),
+            )),
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix
@@ -466,6 +475,7 @@ impl ProducedBlock {
             | ForkName::Capella
             | ForkName::Deneb
             | ForkName::Gloas
+            | ForkName::Heze
             | ForkName::Lean => Err(Error::InconsistentResponse(format!(
                 "beacon node produced a blinded block for fork {}; blinded blocks exist for \
                  electra and fulu only",

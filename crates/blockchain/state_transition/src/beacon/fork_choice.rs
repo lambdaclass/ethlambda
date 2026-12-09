@@ -277,7 +277,10 @@ impl ForkRules {
             | ForkName::Deneb
             | ForkName::Electra
             | ForkName::Fulu => ForkRules::PreGloas,
-            ForkName::Gloas => ForkRules::Gloas,
+            // Heze has no fork-choice document of its own (the inclusion
+            // lists it once added went back to a feature fork), so a heze
+            // block is handled under gloas's rules.
+            ForkName::Gloas | ForkName::Heze => ForkRules::Gloas,
             ForkName::Lean => lean_fork_unreachable("ForkRules::of"),
         }
     }
@@ -574,6 +577,13 @@ pub fn block_operations(block: &SignedBeaconBlock) -> (Vec<Attestation>, Vec<Att
             AttesterSlashing::Electra,
         ),
         SignedBeaconBlock::Gloas(block) => wrap_operations(
+            block.message.body.attestations.iter(),
+            block.message.body.attester_slashings.iter(),
+            Attestation::Gloas,
+            AttesterSlashing::Gloas,
+        ),
+        // Heze's body keeps gloas's attestation and slashing containers.
+        SignedBeaconBlock::Heze(block) => wrap_operations(
             block.message.body.attestations.iter(),
             block.message.body.attester_slashings.iter(),
             Attestation::Gloas,
@@ -5900,6 +5910,8 @@ pub fn on_block_speculative(
         // imported, and its full payload branch stays unreachable, since
         // building on it requires `is_payload_verified` above.
         SignedBeaconBlock::Gloas(block) => Some(&block.message.body.payload_attestations),
+        // Heze changes nothing here: the same gate, the same votes.
+        SignedBeaconBlock::Heze(block) => Some(&block.message.body.payload_attestations),
         SignedBeaconBlock::Lean(_) => lean_block_unreachable("fork_choice::on_block"),
     };
 

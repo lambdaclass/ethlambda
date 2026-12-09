@@ -1296,6 +1296,13 @@ pub fn upgrade_state(state: &BeaconState, to: ForkName, config: &Config) -> Resu
         ForkName::Electra => upgrade_to_electra(state, config),
         ForkName::Fulu => upgrade_to_fulu(state, config),
         ForkName::Gloas => upgrade_to_gloas(state, config),
+        // `upgrade_to_heze` is not written yet: the node does not follow
+        // heze (see `ForkName::is_followed`), so a chain reaching
+        // `HEZE_FORK_EPOCH` stops here instead of carrying on as gloas.
+        ForkName::Heze => Err(Error::UnsupportedForFork {
+            function: "upgrade_state",
+            fork: to,
+        }),
         // The `fork:` form, not `state:`: this dispatches on the requested
         // target, so it is the argument that is wrong, not what `state` holds.
         ForkName::Lean => lean_fork_unreachable("upgrade_state"),

@@ -440,7 +440,7 @@ pub fn assemble_gloas_block_on_bid(
         inputs.operations.into_gloas_lists();
     let body = BeaconBlockBody {
         randao_reveal: inputs.randao_reveal,
-        eth1_data: state.eth1_data().clone(),
+        eth1_data: state.eth1_data()?.clone(),
         graffiti: inputs.graffiti,
         proposer_slashings,
         attester_slashings,
@@ -569,7 +569,7 @@ pub fn assemble_gloas_block(
         inputs.operations.into_gloas_lists();
     let body = BeaconBlockBody {
         randao_reveal: inputs.randao_reveal,
-        eth1_data: state.eth1_data().clone(),
+        eth1_data: state.eth1_data()?.clone(),
         graffiti: inputs.graffiti,
         proposer_slashings,
         attester_slashings,

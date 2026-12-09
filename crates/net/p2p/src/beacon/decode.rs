@@ -197,7 +197,8 @@ pub fn decode_attester_slashing(
         ForkName::Electra | ForkName::Fulu => {
             electra::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Electra)
         }
-        ForkName::Gloas => {
+        // Heze keeps gloas's container.
+        ForkName::Gloas | ForkName::Heze => {
             gloas::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Gloas)
         }
         ForkName::Phase0
@@ -319,7 +320,8 @@ pub fn decode_aggregate_and_proof(
         }
         // Electra's bytes, but a progressive `Attestation` (EIP-7688), so the
         // root the aggregator signs differs; `data.index` is the payload flag.
-        ForkName::Gloas => gloas::SignedAggregateAndProof::from_ssz_bytes(bytes)
+        // Heze keeps gloas's container.
+        ForkName::Gloas | ForkName::Heze => gloas::SignedAggregateAndProof::from_ssz_bytes(bytes)
             .map(SignedAggregateAndProof::Gloas),
         ForkName::Phase0
         | ForkName::Altair
@@ -371,8 +373,9 @@ impl Attestation {
 pub fn decode_attestation(fork: ForkName, bytes: &[u8]) -> Result<Attestation, DecodeError> {
     match fork {
         // Gloas's `SingleAttestation` has electra's bytes; its `data.index`
-        // carries the payload flag, which the gossip rules read.
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas => {
+        // carries the payload flag, which the gossip rules read. Heze's is
+        // gloas's.
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
             electra::SingleAttestation::from_ssz_bytes(bytes).map(Attestation::Electra)
         }
         ForkName::Phase0

@@ -65,7 +65,8 @@ use ethlambda_types::{
     aggregator::AggregatorController,
     beacon::config::Config,
     beacon::containers::{
-        BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas, phase0,
+        BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas, heze,
+        phase0,
     },
     beacon::fork::ForkName,
     beacon::primitives::{Epoch, ExecutionAddress},
@@ -2148,6 +2149,8 @@ fn first_config_difference(
         fulu_fork_epoch: _,
         gloas_fork_version: _,
         gloas_fork_epoch: _,
+        heze_fork_version: _,
+        heze_fork_epoch: _,
 
         // Time parameters: `seconds_per_slot`/`slot_duration_ms` (compared
         // below) move every slot boundary. The rest are operator-visible
@@ -2363,11 +2366,12 @@ fn first_config_difference(
 
 /// Refuses an anchor state in `fork` if this node cannot follow that fork.
 ///
-/// Every fork is followed today, gloas included, so this lets every anchor
-/// through. A gloas anchor starts with no payload known (`payloads` is empty
-/// in `fork_choice::get_forkchoice_store`), so its head is EMPTY and the
-/// first FULL child is held until the actor fetches the parent's envelope.
-/// The guard stays for the next fork the node cannot follow: checked ahead of
+/// Every fork through gloas is followed, so this lets those anchors through.
+/// A gloas anchor starts with no payload known (`payloads` is empty in
+/// `fork_choice::get_forkchoice_store`), so its head is EMPTY and the first
+/// FULL child is held until the actor fetches the parent's envelope. Heze is
+/// the fork the node cannot follow today, and the one this refuses: this
+/// build has its containers and not its state transition. Checked ahead of
 /// any store construction, on both anchor sources (a loaded network's genesis
 /// state and a checkpoint provider's finalized state), so a rejected anchor
 /// writes nothing to the data directory.
@@ -2736,6 +2740,16 @@ fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
             },
             signature: Default::default(),
         }),
+        ForkName::Heze => SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+            message: heze::BeaconBlock {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root,
+                body: heze::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        }),
         // Never reached: this is only called on a network's own genesis
         // state, and every `NetworkSource` decodes a beacon fork there
         // (`NetworkDir::load` resolves the fork from `Config::fork_at_epoch`,
@@ -3004,14 +3018,27 @@ mod tests {
     }
 
     /// Gloas is followed: the envelopes and payload attestations a gloas chain
-    /// needs are delivered, so no fork is refused as an anchor.
+    /// needs are delivered, so no fork through gloas is refused as an anchor.
+    /// Heze is refused, by name: its containers are modelled and its state
+    /// transition is not, so a heze anchor is a chain this build cannot
+    /// advance.
     #[test]
-    fn startup_accepts_an_anchor_at_every_beacon_fork() {
+    fn startup_accepts_an_anchor_at_every_followed_fork_and_refuses_heze() {
         for fork in ForkName::ALL {
-            assert!(
-                refuse_unfollowable_fork(fork).is_ok(),
-                "{fork} must be followable"
-            );
+            let verdict = refuse_unfollowable_fork(fork);
+            if fork == ForkName::Heze {
+                assert!(
+                    matches!(
+                        verdict,
+                        Err(checkpoint_sync::CheckpointSyncError::UnsupportedFork {
+                            fork: ForkName::Heze
+                        })
+                    ),
+                    "a heze anchor must be refused as an unsupported fork"
+                );
+            } else {
+                assert!(verdict.is_ok(), "{fork} must be followable");
+            }
         }
     }
 
@@ -3994,13 +4021,15 @@ validators:
     ///
     /// Chains all the way through gloas: `upgrade_state` handles every fork
     /// from altair to gloas, so this loop exercises `genesis_anchor_block`'s
-    /// gloas arm the same way it does every earlier fork's.
+    /// gloas arm the same way it does every earlier fork's. It stops where
+    /// the node stops following: a fork with no upgrade yet (heze) has no
+    /// state to chain to, and its anchor is refused before this is reached.
     #[test]
     fn a_genesis_anchor_block_hashes_to_the_states_own_header_at_every_fork() {
         let config = Config::mainnet();
         let mut state = beacon::mainnet_genesis_state().unwrap();
 
-        for fork in ForkName::ALL {
+        for fork in ForkName::ALL.into_iter().filter(|fork| fork.is_followed()) {
             if fork != ForkName::Phase0 {
                 state = ethlambda_state_transition::beacon::upgrade::upgrade_state(
                     &state, fork, &config,
@@ -4018,6 +4047,7 @@ validators:
                     electra::BeaconBlockBody::empty().hash_tree_root()
                 }
                 ForkName::Gloas => gloas::BeaconBlockBody::empty().hash_tree_root(),
+                ForkName::Heze => heze::BeaconBlockBody::empty().hash_tree_root(),
                 ForkName::Lean => unreachable!("ForkName::ALL excludes Lean"),
             };
             state.latest_block_header_mut().body_root = empty_body_root;

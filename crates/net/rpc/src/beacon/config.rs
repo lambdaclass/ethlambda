@@ -35,7 +35,9 @@
 
 use axum::{Router, extract::State, response::Response, routing::get};
 use ethlambda_storage::Store;
-use ethlambda_types::beacon::{config::Config, constants, preset, serde_helpers::HexPrefixed};
+use ethlambda_types::beacon::{
+    config::Config, constants, fork::ForkName, preset, serde_helpers::HexPrefixed,
+};
 use serde_json::{Map, Value};
 
 pub(crate) fn routes() -> Router<Store> {
@@ -69,6 +71,10 @@ fn fork_schedule(config: &Config) -> Vec<Value> {
         (config.electra_fork_version, config.electra_fork_epoch),
         (config.fulu_fork_version, config.fulu_fork_epoch),
         (config.gloas_fork_version, config.gloas_fork_epoch),
+        (
+            config.fork_version(ForkName::Heze),
+            config.fork_epoch(ForkName::Heze),
+        ),
     ];
     let fork = |previous: [u8; 4], current: [u8; 4], epoch: u64| {
         serde_json::json!({
@@ -597,6 +603,33 @@ mod tests {
             last["previous_version"],
             hex_string(config.electra_fork_version)
         );
+    }
+
+    #[test]
+    fn a_scheduled_heze_closes_the_schedule() {
+        let mut config = Config::mainnet();
+        config.gloas_fork_epoch = 100;
+        let config = config.with_fork_epoch(ForkName::Heze, 200);
+        let schedule = fork_schedule(&config);
+        let last = schedule.last().unwrap();
+        assert_eq!(last["epoch"], "200");
+        assert_eq!(
+            last["current_version"],
+            hex_string(config.fork_version(ForkName::Heze))
+        );
+        assert_eq!(
+            last["previous_version"],
+            hex_string(config.gloas_fork_version)
+        );
+
+        // Unscheduled, as on every built-in network today, it is left out.
+        let schedule = fork_schedule(&Config::mainnet());
+        for fork in schedule {
+            assert_ne!(
+                fork["current_version"],
+                hex_string(Config::mainnet().fork_version(ForkName::Heze))
+            );
+        }
     }
 
     #[test]

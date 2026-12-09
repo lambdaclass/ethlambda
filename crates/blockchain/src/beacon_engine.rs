@@ -75,6 +75,13 @@ pub fn gloas_new_payload_request<'a>(
     let mismatch = |reason: &str| Err(EngineError::EnvelopeMismatch(reason.to_string()));
     let inner = match block {
         SignedBeaconBlock::Gloas(inner) => inner,
+        // A heze block's envelope is heze's own container, with the two
+        // post-quantum request lists, so the gloas envelope in hand cannot
+        // be its payload. This build does not ask the engine about a heze
+        // payload yet.
+        SignedBeaconBlock::Heze(_) => {
+            return mismatch("the block is a heze block and the envelope a gloas one");
+        }
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
         | SignedBeaconBlock::Bellatrix(_)
@@ -134,6 +141,7 @@ pub fn new_payload_request(block: &SignedBeaconBlock) -> Option<NewPayloadReques
         | SignedBeaconBlock::Capella(_)
         | SignedBeaconBlock::Deneb(_)
         | SignedBeaconBlock::Gloas(_)
+        | SignedBeaconBlock::Heze(_)
         | SignedBeaconBlock::Lean(_) => return None,
     };
 

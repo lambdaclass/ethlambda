@@ -30,7 +30,7 @@ use crate::beacon::containers::shared::{
 };
 use crate::beacon::containers::{
     BeaconState, BlockRoots, RandaoMixes, Slashings, altair, bellatrix, capella, deneb, electra,
-    fulu, gloas, phase0,
+    fulu, gloas, heze, phase0,
 };
 use crate::beacon::fork::ForkName;
 use crate::beacon::preset;
@@ -141,6 +141,7 @@ pub fn with_validators_at(fork: ForkName, count: usize) -> BeaconState {
         ForkName::Electra => BeaconState::Electra(electra_state(count)),
         ForkName::Fulu => BeaconState::Fulu(fulu_state(count)),
         ForkName::Gloas => BeaconState::Gloas(gloas_state(count)),
+        ForkName::Heze => BeaconState::Heze(heze_state(count)),
         // A test asking for a lean state from a beacon builder, which no fixture
         // fork name can produce; the `fork:` form, since the argument is the
         // whole input.
@@ -170,6 +171,7 @@ pub fn replace_balances(state: &mut BeaconState, balances: Vec<Gwei>) {
         BeaconState::Electra(state) => state.balances = bounded(balances),
         BeaconState::Fulu(state) => state.balances = bounded(balances),
         BeaconState::Gloas(state) => state.balances = balances.into(),
+        BeaconState::Heze(state) => state.balances = balances.into(),
         BeaconState::Lean(_) => lean_state_unreachable("replace_balances"),
     }
 }
@@ -650,6 +652,111 @@ fn gloas_state(count: usize) -> gloas::BeaconState {
         ptc_window: vec![empty_ptc; preset::ptc_window_length()]
             .try_into()
             .expect("the vector is built at its exact length"),
+    }
+}
+
+/// The [`with_validators_at`] counterpart for heze: [`gloas_state`]'s, without
+/// the four fields EIP-8015 removes and with no post-quantum registration
+/// (EIP-8483).
+///
+/// Built by taking the gloas literal apart field by field rather than as a
+/// literal of its own, so a field gloas gains has to be placed here before
+/// this compiles.
+fn heze_state(count: usize) -> heze::BeaconState {
+    let gloas::BeaconState {
+        genesis_time,
+        genesis_validators_root,
+        slot,
+        fork,
+        latest_block_header,
+        block_roots,
+        state_roots,
+        historical_roots,
+        eth1_data: _,
+        eth1_data_votes: _,
+        eth1_deposit_index: _,
+        validators,
+        balances,
+        randao_mixes,
+        slashings,
+        previous_epoch_participation,
+        current_epoch_participation,
+        justification_bits,
+        previous_justified_checkpoint,
+        current_justified_checkpoint,
+        finalized_checkpoint,
+        inactivity_scores,
+        current_sync_committee,
+        next_sync_committee,
+        latest_block_hash,
+        next_withdrawal_index,
+        next_withdrawal_validator_index,
+        historical_summaries,
+        deposit_requests_start_index: _,
+        deposit_balance_to_consume,
+        exit_balance_to_consume,
+        earliest_exit_epoch,
+        consolidation_balance_to_consume,
+        earliest_consolidation_epoch,
+        pending_deposits,
+        pending_partial_withdrawals,
+        pending_consolidations,
+        proposer_lookahead,
+        builders,
+        next_withdrawal_builder_index,
+        execution_payload_availability,
+        builder_pending_payments,
+        builder_pending_withdrawals,
+        latest_execution_payload_bid,
+        payload_expected_withdrawals,
+        ptc_window,
+    } = gloas_state(count);
+
+    heze::BeaconState {
+        genesis_time,
+        genesis_validators_root,
+        slot,
+        fork,
+        latest_block_header,
+        block_roots,
+        state_roots,
+        historical_roots,
+        validators,
+        balances,
+        randao_mixes,
+        slashings,
+        previous_epoch_participation,
+        current_epoch_participation,
+        justification_bits,
+        previous_justified_checkpoint,
+        current_justified_checkpoint,
+        finalized_checkpoint,
+        inactivity_scores,
+        current_sync_committee,
+        next_sync_committee,
+        latest_block_hash,
+        next_withdrawal_index,
+        next_withdrawal_validator_index,
+        historical_summaries,
+        deposit_balance_to_consume,
+        exit_balance_to_consume,
+        earliest_exit_epoch,
+        consolidation_balance_to_consume,
+        earliest_consolidation_epoch,
+        pending_deposits,
+        pending_partial_withdrawals,
+        pending_consolidations,
+        proposer_lookahead,
+        builders,
+        next_withdrawal_builder_index,
+        execution_payload_availability,
+        builder_pending_payments,
+        builder_pending_withdrawals,
+        latest_execution_payload_bid,
+        payload_expected_withdrawals,
+        ptc_window,
+        validator_pq_registrations: Default::default(),
+        builder_pq_registrations: Default::default(),
     }
 }
 

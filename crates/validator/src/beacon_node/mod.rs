@@ -134,8 +134,8 @@ fn highest_attestation_index(fork: ForkName) -> u64 {
         // The payload signal: 0 for a same-slot block or an empty one, 1 for
         // a block whose payload was seen. Which of the two is right depends
         // on the node's view of the block, which this client does not have,
-        // so only the range is checked.
-        ForkName::Gloas => 1,
+        // so only the range is checked. Heze keeps gloas's meaning.
+        ForkName::Gloas | ForkName::Heze => 1,
         // Not a Beacon Chain fork: `Config::fork_at_epoch` never names it, so
         // a caller that does has a bug of its own. A panic rather than an
         // `Err`, because this runs after the node has answered: an `Err`

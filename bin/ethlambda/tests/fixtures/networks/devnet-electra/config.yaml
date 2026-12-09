@@ -210,8 +210,9 @@ BLOB_SCHEDULE:
     MAX_BLOBS_PER_BLOCK: 21
 
 # Keys a kurtosis-generated config carries that mainnet's does not. The gloas
-# and heze entries are deliberately present: this build cannot process either
-# fork, so they must land in the ignored-key warning rather than in Config.
+# and heze entries are deliberately present, both unscheduled, and `Config`
+# claims them; INCLUSION_LIST_DUE_BPS is EIP-7805's and lands in the
+# ignored-key warning.
 MAX_REQUEST_PAYLOADS: 128
 CONSOLIDATION_CHURN_LIMIT_QUOTIENT: 65536
 GAS_LIMIT_SCHEDULE: []

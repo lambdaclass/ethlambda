@@ -171,6 +171,14 @@ fn initiate_validator_exit_for_fork(
                 active_balances,
             )
         }
+        // Heze does redefine `initiate_validator_exit`: an exiting validator's
+        // post-quantum registration is removed (EIP-8483). That rule is not
+        // written yet, so a heze state is refused rather than exited under
+        // gloas's rule, which would leave the registration behind.
+        fork @ ForkName::Heze => Err(Error::UnsupportedForFork {
+            function: "initiate_validator_exit",
+            fork,
+        }),
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix

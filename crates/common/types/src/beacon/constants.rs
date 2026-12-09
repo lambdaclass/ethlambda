@@ -410,6 +410,12 @@ pub const BUILDER_DEPOSIT_REQUEST_TYPE: u8 = 0x03;
 /// The first byte identifying an execution layer request as a builder exit
 /// request.
 pub const BUILDER_EXIT_REQUEST_TYPE: u8 = 0x04;
+/// The first byte identifying an execution layer request as a validator PQ
+/// registration request (heze, EIP-8483).
+pub const VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: u8 = 0x05;
+/// The first byte identifying an execution layer request as a builder PQ
+/// registration request (heze, EIP-8483).
+pub const BUILDER_PQ_REGISTRATION_REQUEST_TYPE: u8 = 0x06;
 
 /// Index into `store.block_timeliness[root]` for whether the block itself
 /// arrived before the (ordinary) attestation deadline: the one deadline every

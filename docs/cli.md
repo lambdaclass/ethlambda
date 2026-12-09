@@ -217,8 +217,8 @@ to the network's list (see [Bootnodes on `beacon`](#bootnodes-on-beacon)). A
 `config.yaml` (a directory's, or a built-in network's embedded one) is read
 permissively: absent keys fall back to mainnet's values,
 numbers are accepted quoted or bare, and unrecognised keys (on a current
-config, the heze schedule this build does not claim) are dropped
-with one warning line naming each. Its `PRESET_BASE` (`mainnet` or `minimal`)
+config, EIP-7805's inclusion-list values, which no fork this build models
+carries) are dropped with one warning line naming each. Its `PRESET_BASE` (`mainnet` or `minimal`)
 selects the preset the process runs, before anything is decoded against it; a
 missing or unknown one is a hard startup error. The validator client adopts
 the preset its beacon node's `/eth/v1/config/spec` reports. With its optional

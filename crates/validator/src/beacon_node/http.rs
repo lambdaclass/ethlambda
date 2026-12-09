@@ -1535,8 +1535,9 @@ impl BeaconNodeApi for HttpBeaconNode {
                 AggregateKind::Electra(Attestation::try_from(&dto)?)
             }
             // Gloas's attestation is its own container, with its own hash tree
-            // root, so it is decoded as one and signed over as one.
-            ForkName::Gloas => {
+            // root, so it is decoded as one and signed over as one. Heze keeps
+            // that container.
+            ForkName::Gloas | ForkName::Heze => {
                 let attestation: gloas::Attestation = serde_json::from_value(response.data)
                     .map_err(|err| {
                         Error::Decode(format!("gloas aggregate: {}", decode_text(&err)))
