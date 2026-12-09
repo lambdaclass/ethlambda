@@ -224,6 +224,16 @@ peers ask for them. With zero, only the aggregator's own node pushes.
 `REQUEST_DELAY` is how long a node waits, after it first hears of an
 aggregate, before it asks for the chunks it lacks.
 
+A node announces what it holds of an aggregate to every peer whenever that
+changed, except to a peer that told it it holds all 64 chunks (EIP-8529, "Why
+an announcement may be omitted only for a peer that holds every chunk"). An
+announcement tells a peer what it can ask for and what not to push, and such
+a peer has nothing left to ask for or to push. A peer that holds the same
+chunks as the node and no more is still told: it is still pushing, and would
+otherwise push the node a chunk it has. Only the peer's own `have` counts,
+not what the node sent it. `lean_beacon_aggregate_dissemination_announcements_omitted_total`
+counts the announcements left out, next to `..._announcements_sent_total`.
+
 Telemetry is wire 0.6 (`ethlambda_telemetry::pq_events::waggle`), and
 `pq.context` declares Waggle as the one transport of this node's aggregates
 (`aggregate_transports.waggle`), with the two settings above as numbers under

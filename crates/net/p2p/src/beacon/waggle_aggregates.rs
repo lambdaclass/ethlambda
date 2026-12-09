@@ -193,6 +193,11 @@ impl ChunkSet {
         Ok(())
     }
 
+    /// Whether every one of the `TOTAL_PROOF_CHUNKS` chunks is in the set.
+    pub(crate) fn is_full(&self) -> bool {
+        self.0 == u64::MAX
+    }
+
     pub(crate) fn is_zero(&self) -> bool {
         self.0 == 0
     }
@@ -339,6 +344,14 @@ mod metrics {
             register_int_counter!(
                 "lean_beacon_aggregate_dissemination_announcements_sent_total",
                 "Metadata-only announcements queued for peers"
+            )
+            .unwrap()
+        });
+    pub(super) static AGGREGATE_DISSEMINATION_ANNOUNCEMENTS_OMITTED: LazyLock<IntCounter> =
+        LazyLock::new(|| {
+            register_int_counter!(
+                "lean_beacon_aggregate_dissemination_announcements_omitted_total",
+                "Metadata-only announcements not sent, their peer having told us it holds every chunk"
             )
             .unwrap()
         });
@@ -826,6 +839,12 @@ impl AggregatePeer {
             Some(has) => known.union(has),
             None => known,
         }
+    }
+
+    /// Whether the peer told us it holds every chunk. What we sent it does not count: a chunk
+    /// in its send queue is not one it holds yet.
+    fn holds_every_chunk(&self) -> bool {
+        self.has.as_ref().is_some_and(ChunkSet::is_full)
     }
 
     /// Whether the peer sent us the chunk at `index`, or the index is out of bounds.
@@ -2750,14 +2769,26 @@ impl Aggregate {
     /// Sends our metadata to `peer_id`, unless it knows already that we have `have`, which is what
     /// we have now, or we have nothing. It carries no requests, those are made by
     /// `request_missing_chunks`. Returns whether the peer knows what it is to know by now.
+    ///
+    /// A peer that told us it holds every chunk is not sent one either (EIP-8529, "Why an
+    /// announcement may be omitted only for a peer that holds every chunk"): an announcement
+    /// tells a peer what it can request of us and what not to push us, and that peer has nothing
+    /// left to request, nor to push, each of its chunks having become valid already. A peer that
+    /// holds what we hold and no more is still told, since it is still pushing, and would
+    /// otherwise push us a chunk we have. A request we make of the peer carries what we have
+    /// all the same.
     fn announce_to(&mut self, peer_id: PeerId, sender: &PieceSender, have: &ChunkSet) -> bool {
         if self.invalid || have.is_zero() {
             return true;
         }
-        if self.peers.get(&peer_id).is_some_and(|aggregate_peer| {
-            aggregate_peer.banned || aggregate_peer.announced.as_ref() == Some(have)
-        }) {
-            return true;
+        if let Some(aggregate_peer) = self.peers.get(&peer_id) {
+            if aggregate_peer.banned || aggregate_peer.announced.as_ref() == Some(have) {
+                return true;
+            }
+            if aggregate_peer.holds_every_chunk() {
+                metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_ANNOUNCEMENTS_OMITTED);
+                return true;
+            }
         }
 
         // On error: if closed, the peer is cleaned up. If full, the peer is told later.
@@ -3688,6 +3719,75 @@ mod tests {
         aggregate.chunks[4] = Chunk::valid(test.chunks[4].clone());
         aggregate.announce(&peers, Instant::now());
         assert_eq!(sent(&receiver)[0].metadata, Some(metadata(&[3, 4], &[])));
+    }
+
+    /// A peer that told us it holds every chunk is announced nothing: it has nothing left to
+    /// request, and nothing left to push. A peer that holds the chunks we hold and no more, or
+    /// all but one, is still told, and so is one we merely sent every chunk to.
+    #[test]
+    fn a_peer_that_holds_every_chunk_is_announced_nothing() {
+        let test = test_aggregate(7, &[0], 0);
+        let mut peers = TopicPeers::new();
+        let (complete, to_complete) = add_peer(&mut peers);
+        let (same, to_same) = add_peer(&mut peers);
+        let (all_but_one, to_all_but_one) = add_peer(&mut peers);
+        let (sent_everything, to_sent_everything) = add_peer(&mut peers);
+        // A peer that told us nothing yet.
+        let (_, to_silent) = add_peer(&mut peers);
+        let every: Vec<usize> = (0..TOTAL_PROOF_CHUNKS).collect();
+
+        let mut aggregate = test.tracked(&[3]);
+        announced(&mut aggregate, complete, &every);
+        announced(&mut aggregate, same, &[3]);
+        announced(&mut aggregate, all_but_one, &every[1..]);
+        aggregate.peers.entry(sent_everything).or_default().sent_to = bitmap(&every);
+        assert!(aggregate.peers[&complete].holds_every_chunk());
+        for peer in [same, all_but_one, sent_everything] {
+            assert!(!aggregate.peers[&peer].holds_every_chunk());
+        }
+
+        // Nothing is owed to the peer left out: the announcement is not kept pending for it.
+        assert!(aggregate.announce(&peers, Instant::now()));
+        assert!(sent(&to_complete).is_empty());
+        for receiver in [&to_same, &to_all_but_one, &to_sent_everything, &to_silent] {
+            let messages = sent(receiver);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].metadata, Some(metadata(&[3], &[])));
+        }
+
+        // Nor when what we have changes again, up to every chunk.
+        for index in &every {
+            aggregate.chunks[*index] = Chunk::valid(test.chunks[*index].clone());
+        }
+        aggregate.complete = true;
+        assert!(aggregate.announce(&peers, Instant::now()));
+        assert!(sent(&to_complete).is_empty());
+        for receiver in [&to_same, &to_all_but_one, &to_sent_everything, &to_silent] {
+            let messages = sent(receiver);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].metadata, Some(metadata(&every, &[])));
+        }
+
+        // A peer that completes later is left out from then on.
+        let mut aggregate = test.tracked(&[3]);
+        announced(&mut aggregate, complete, &every);
+        announced(&mut aggregate, all_but_one, &every[1..]);
+        aggregate.announce(&peers, Instant::now());
+        assert_eq!(sent(&to_all_but_one).len(), 1);
+        announced(&mut aggregate, all_but_one, &every);
+        aggregate.chunks[4] = Chunk::valid(test.chunks[4].clone());
+        assert!(aggregate.announce(&peers, Instant::now()));
+        assert!(sent(&to_all_but_one).is_empty());
+
+        // A request we make of such a peer still carries what we have.
+        let sender = peers[&complete].sender().unwrap();
+        let have = aggregate.have();
+        let request = bitmap(&[5]);
+        assert!(aggregate.send(complete, sender, &have, Some(&request), None, "request"));
+        assert_eq!(
+            sent(&to_complete)[0].metadata,
+            Some(metadata(&[3, 4], &[5]))
+        );
     }
 
     /// News that could not be queued for a peer, as its send queue was full, is still owed to
