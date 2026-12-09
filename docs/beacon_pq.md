@@ -234,6 +234,12 @@ otherwise push the node a chunk it has. Only the peer's own `have` counts,
 not what the node sent it. `lean_beacon_aggregate_dissemination_announcements_omitted_total`
 counts the announcements left out, next to `..._announcements_sent_total`.
 
+The service requests chunks, announces and drops aggregates past their window
+once it has no message left to handle, which announces a burst of chunks at
+once. A peer can send messages faster than they are handled, also ones that
+are ignored without a penalty, so after 128 messages handled in a row
+(`MAX_HANDLED_IN_A_ROW`) the service does that work anyway.
+
 Telemetry is wire 0.6 (`ethlambda_telemetry::pq_events::waggle`), and
 `pq.context` declares Waggle as the one transport of this node's aggregates
 (`aggregate_transports.waggle`), with the two settings above as numbers under
