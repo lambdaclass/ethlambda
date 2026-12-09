@@ -2150,7 +2150,17 @@ mod tests {
 
     #[test]
     fn pq_expected_aggregators_rotate_with_x_committee_counts() {
-        ethlambda_types::beacon::config::set_x_committee_counts_for_test(&[16, 8, 4, 2, 1]);
+        use ethlambda_types::beacon::config::{
+            in_own_process_for_test, set_x_committee_counts_for_test,
+        };
+
+        // The schedule is one per process: beside the other tests, each of them would compute
+        // its committees with it from here on.
+        let name = "beacon::scoring::tests::pq_expected_aggregators_rotate_with_x_committee_counts";
+        if !in_own_process_for_test(name) {
+            return;
+        }
+        set_x_committee_counts_for_test(&[16, 8, 4, 2, 1]);
         let active = 32_768;
         let per = AGGREGATORS_PER_COMMITTEE as f64;
         assert_eq!(

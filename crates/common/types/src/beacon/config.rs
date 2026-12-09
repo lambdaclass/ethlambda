@@ -1214,9 +1214,51 @@ fn store_x_committee_counts(entries: &[u64]) {
     X_COMMITTEE_COUNTS_LEN.store(entries.len(), std::sync::atomic::Ordering::Release);
 }
 
+/// Marks the process a test started to run alone in, see
+/// [`in_own_process_for_test`].
+const OWN_PROCESS_FOR_TEST: &str = "ETHLAMBDA_TEST_IN_ITS_OWN_PROCESS";
+
+/// For a test that changes what is one per process, as `X_COMMITTEE_COUNTS`
+/// is: runs the test `name`, its path as the test harness prints it, alone in
+/// a child process, and returns whether the caller is that child. The test
+/// returns at once if it is not, and runs its body if it is.
+///
+/// The tests of a binary run side by side in one process. One that installs
+/// a committee schedule changes the committees every other test computes
+/// while it runs, so a test that builds an aggregate for one committee has it
+/// checked against another now and then.
+pub fn in_own_process_for_test(name: &str) -> bool {
+    if std::env::var_os(OWN_PROCESS_FOR_TEST).is_some() {
+        return true;
+    }
+    let test_binary = std::env::current_exe().expect("a test binary has a path");
+    let output = std::process::Command::new(test_binary)
+        .args(["--exact", name, "--nocapture"])
+        .env(OWN_PROCESS_FOR_TEST, "1")
+        .output()
+        .expect("the test binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // A name that matches no test runs none, and that succeeds.
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name} did not pass in its own process:\n{stdout}\n{stderr}"
+    );
+    false
+}
+
 /// Install an explicit `X_COMMITTEE_COUNTS` stage list in tests; pass `&[]` to
 /// restore static cap behavior.
+///
+/// Only in a process the test has to itself, see [`in_own_process_for_test`]:
+/// anywhere else it panics.
 pub fn set_x_committee_counts_for_test(entries: &[u64]) {
+    assert!(
+        std::env::var_os(OWN_PROCESS_FOR_TEST).is_some(),
+        "X_COMMITTEE_COUNTS is one per process, so a test that sets it changes the committees \
+         of every test running beside it: run it in a process of its own, see \
+         `in_own_process_for_test`"
+    );
     let validated = CommitteeCounts::try_new(entries.to_vec())
         .expect("test X_COMMITTEE_COUNTS must be distinct positive powers of two");
     store_x_committee_counts(validated.entries());
@@ -2589,6 +2631,14 @@ mod tests {
         assert_eq!(entry["MAX_BLOBS_PER_BLOCK"], "9");
     }
 
+    /// A test beside others cannot install a committee schedule: it would change the
+    /// committees the others compute.
+    #[test]
+    #[should_panic(expected = "run it in a process of its own")]
+    fn a_committee_schedule_is_not_installed_beside_other_tests() {
+        set_x_committee_counts_for_test(&[2, 1]);
+    }
+
     #[test]
     fn x_committee_counts_parses_preserves_order_rotates_and_rejects_invalid() {
         let yaml = "PQ_FORK_EPOCH: 0\nX_MAX_COMMITTEE_COUNT_PER_SLOT: 16\nX_COMMITTEE_COUNTS: [16, 1, 8, 2, 4]\n";
@@ -2657,6 +2707,8 @@ mod tests {
             select_pq_committee_config(&over_cap).unwrap_err(),
             PqCommitteeConfigError::CountExceedsCap { count: 4, cap: 2 }
         );
-        set_x_committee_counts_for_test(&[]);
+        // A configuration that is refused installs nothing, so this test changes nothing for
+        // the ones running beside it.
+        assert!(!x_committee_counts_enabled());
     }
 }

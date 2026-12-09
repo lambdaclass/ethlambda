@@ -701,8 +701,17 @@ mod tests {
             build_epoch_committees, get_beacon_committee, get_committee_count_per_slot,
         };
         use ethlambda_types::beacon::config::{
-            CommitteeCounts, Config, PqCommitteeConfigError, set_x_committee_counts_for_test,
+            CommitteeCounts, Config, PqCommitteeConfigError, in_own_process_for_test,
+            set_x_committee_counts_for_test,
         };
+
+        // The schedule installed below is one per process: beside the other tests, each of
+        // them would compute its committees with it for as long as this one runs.
+        let name = "beacon::helpers::pq::tests::\
+                    rotating_committee_geometry_rotates_every_eight_epochs_and_validates_genesis";
+        if !in_own_process_for_test(name) {
+            return;
+        }
 
         let spe = preset::slots_per_epoch();
         let target = preset::target_committee_size();
@@ -744,7 +753,5 @@ mod tests {
             validate_pq_rotation_genesis(&infeasible, &state),
             Err(PqCommitteeConfigError::InfeasibleStage { count: 4, .. })
         ));
-
-        set_x_committee_counts_for_test(&[]);
     }
 }
