@@ -1254,11 +1254,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// The mainnet preset with every fork active from genesis, as the fork
-    /// choice fixtures that carry no `config.yaml` of their own are run.
+    /// The mainnet preset with every fork through gloas active from genesis,
+    /// as the gloas fork choice fixtures that carry no `config.yaml` of their
+    /// own are run. Never a later fork: with heze pulled back to genesis too,
+    /// every slot of these cases would be a heze slot, which the node does not
+    /// follow and the fixtures do not claim to be.
     fn fixture_config() -> Config {
         ForkName::ALL
             .into_iter()
+            .take_while(|fork| *fork <= ForkName::Gloas)
             .fold(Config::mainnet(), |config, fork| {
                 config.with_fork_epoch(fork, 0)
             })

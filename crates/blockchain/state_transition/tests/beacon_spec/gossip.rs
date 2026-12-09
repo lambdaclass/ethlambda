@@ -107,7 +107,17 @@ fn validated_forks(handler: &str) -> &'static [ForkName] {
 /// Gloas's own topics (EIP-7732 ePBS) are all in [`HANDLERS`] now: the
 /// envelope, the payload attestation, the builder's bid and the proposer's
 /// preferences.
-const IGNORED_HANDLERS: &[&str] = &["gossip_blob_sidecar", "gossip_partial_data_column_sidecar"];
+///
+/// `gossip_inclusion_list` is EIP-7805's topic. The `heze` tree of the pinned
+/// release still ships it: heze carried inclusion lists until consensus-specs
+/// #5927 moved them back to a feature fork, and no fork this crate models has
+/// the topic. The handler came into view when `heze` became a fork name the
+/// harness parses.
+const IGNORED_HANDLERS: &[&str] = &[
+    "gossip_blob_sidecar",
+    "gossip_partial_data_column_sidecar",
+    "gossip_inclusion_list",
+];
 
 /// The topics whose vectors need [`rebase_stale_header`].
 const OPERATION_TOPICS: &[&str] = &[
