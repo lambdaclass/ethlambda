@@ -388,6 +388,17 @@ mod metrics {
             )
             .unwrap()
         });
+    /// Not one of Lighthouse's: its `bytes_sent_total` above counts neither the object ID nor
+    /// what a message is for, so it can't tell what announcing costs.
+    pub(super) static AGGREGATE_DISSEMINATION_MESSAGE_BYTES_SENT: LazyLock<IntCounterVec> =
+        LazyLock::new(|| {
+            register_int_counter_vec!(
+                "lean_beacon_aggregate_dissemination_message_bytes_sent_total",
+                "Bytes of Waggle messages queued for peers, object ID included, by kind",
+                &["kind"]
+            )
+            .unwrap()
+        });
     pub(super) static AGGREGATE_DISSEMINATION_BYTES_RECEIVED: LazyLock<IntCounter> =
         LazyLock::new(|| {
             register_int_counter!(
@@ -407,6 +418,10 @@ mod metrics {
 
     pub(super) fn inc_counter_vec(counter: &IntCounterVec, labels: &[&str]) {
         counter.with_label_values(labels).inc();
+    }
+
+    pub(super) fn inc_counter_vec_by(counter: &IntCounterVec, labels: &[&str], by: u64) {
+        counter.with_label_values(labels).inc_by(by);
     }
 
     pub(super) fn observe_duration(histogram: &Histogram, duration: Duration) {
@@ -2595,7 +2610,7 @@ impl Aggregate {
             metrics::inc_counter_vec(&metrics::AGGREGATE_DISSEMINATION_SEND_ERRORS, &[kind]);
             return false;
         }
-        count_sent_bytes(sent_bytes);
+        count_sent_bytes(kind, sent_bytes, self.object_id.len());
         // The first thing of an aggregate we publish that a peer's send queue takes is its
         // dispatch, which is all its publication record was kept for.
         if let Some(mut publication) = self.publication.take() {
@@ -3013,9 +3028,20 @@ fn count_received_chunk(result: &str) {
     metrics::inc_counter_vec(&metrics::AGGREGATE_DISSEMINATION_CHUNKS_RECEIVED, &[result]);
 }
 
-/// Counts the bytes of a message queued for a peer.
-fn count_sent_bytes(bytes: usize) {
+/// Counts the bytes of a message queued for a peer: `bytes` of metadata and chunk, and
+/// `object_id_bytes` of object ID. `kind` is what the message is for.
+///
+/// The object ID is only counted by kind. It is most of an announcement, which is 16 bytes of
+/// metadata under a 48 byte ID, so leaving it out there would understate what announcing costs
+/// next to sending chunks.
+fn count_sent_bytes(kind: &'static str, bytes: usize, object_id_bytes: usize) {
     metrics::inc_counter_by(&metrics::AGGREGATE_DISSEMINATION_BYTES_SENT, bytes as u64);
+    let message_bytes = bytes.saturating_add(object_id_bytes);
+    metrics::inc_counter_vec_by(
+        &metrics::AGGREGATE_DISSEMINATION_MESSAGE_BYTES_SENT,
+        &[kind],
+        message_bytes as u64,
+    );
 }
 
 /// This is just named error as it is private to this module.
@@ -3829,6 +3855,50 @@ mod tests {
         );
     }
 
+    /// The bytes queued for peers are counted by what the message is for, each message with its
+    /// object ID. Other tests send too, so the counters are only known to have grown by at
+    /// least what this one sent.
+    #[test]
+    fn sent_bytes_are_counted_by_kind_with_the_object_id() {
+        let sent_by_kind = |kind: &str| {
+            metrics::AGGREGATE_DISSEMINATION_MESSAGE_BYTES_SENT
+                .with_label_values(&[kind])
+                .get()
+        };
+        let message_bytes = |receiver: &async_channel::Receiver<ObjectPieces>| {
+            let message = receiver.try_recv().unwrap();
+            let parts = [message.metadata, message.pieces];
+            let bytes: usize = parts.iter().flatten().map(Bytes::len).sum();
+            (message.object_id.len(), bytes as u64)
+        };
+        let test = test_aggregate(7, &[0], 0);
+        let mut peers = TopicPeers::new();
+        let (peer_id, receiver) = add_peer(&mut peers);
+        let sender = peers[&peer_id].sender().unwrap();
+        let mut aggregate = test.tracked(&[3]);
+        let have = aggregate.have();
+        let id_bytes = test.id.to_ssz().len();
+
+        // An announcement is the object ID and our metadata, and the ID is most of it.
+        let before = sent_by_kind("announcement");
+        assert!(aggregate.announce_to(peer_id, sender, &have));
+        let (object_id_bytes, bytes) = message_bytes(&receiver);
+        assert_eq!(object_id_bytes, id_bytes);
+        assert!(bytes < id_bytes as u64);
+        assert!(sent_by_kind("announcement") >= before + bytes + id_bytes as u64);
+
+        let before = sent_by_kind("request");
+        let request = bitmap(&[5]);
+        assert!(aggregate.send(peer_id, sender, &have, Some(&request), None, "request"));
+        let (_, bytes) = message_bytes(&receiver);
+        assert!(sent_by_kind("request") >= before + bytes + id_bytes as u64);
+
+        let before = sent_by_kind("chunk");
+        assert!(aggregate.send_chunk(3, peer_id, sender, &have));
+        let (_, bytes) = message_bytes(&receiver);
+        assert!(sent_by_kind("chunk") >= before + bytes + id_bytes as u64);
+    }
+
     /// News that could not be queued for a peer, as its send queue was full, is still owed to
     /// it: the caller keeps the announcement pending, and the next one tells the peer.
     #[test]
@@ -4624,6 +4694,7 @@ mod tests {
         a_peer_that_lost_a_chunk_is_penalized(rig());
         requested_chunks_are_served_once_with_the_header(rig());
         requests_for_held_chunks_are_penalized(rig());
+        a_peer_that_announces_every_chunk_is_not_answered(rig());
         an_invalid_aggregate_is_no_longer_disseminated(rig());
         covered_aggregates_are_no_longer_requested(rig());
         one_header_is_held_per_slot_and_aggregator(rig());
@@ -4934,6 +5005,45 @@ mod tests {
         rig.receive(&test, pushed_to, Some(metadata(&[], &[1])), None);
         assert!(sent_chunks(&pushed_to_receiver).is_empty());
         assert!(rig.reports().is_empty());
+    }
+
+    /// A peer that tells us what it holds is told right away what we hold, unless it holds every
+    /// chunk: then it is told neither right away nor when what we hold changes.
+    fn a_peer_that_announces_every_chunk_is_not_answered(mut rig: Rig) {
+        let test = test_aggregate(7, &[0], 0);
+        rig.hold(&test, &[1, 2]);
+        let every: Vec<usize> = (0..TOTAL_PROOF_CHUNKS).collect();
+
+        let (partial, to_partial) = rig.add_peer();
+        rig.receive(&test, partial, Some(metadata(&[3], &[])), None);
+        let messages = sent(&to_partial);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].metadata, Some(metadata(&[1, 2], &[])));
+        assert!(messages[0].piece.is_none());
+
+        let (complete, to_complete) = rig.add_peer();
+        rig.receive(&test, complete, Some(metadata(&every, &[])), None);
+        assert!(sent(&to_complete).is_empty());
+
+        // What we hold changes. The news goes to the one peer, and none is owed to the other.
+        let aggregate = rig.aggregate(&test);
+        aggregate.chunks[4] = Chunk::valid(test.chunks[4].clone());
+        aggregate.announcement_pending = true;
+        aggregate.last_announced = None;
+        rig.service.flush_announcements();
+        let messages = sent(&to_partial);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].metadata, Some(metadata(&[1, 2, 4], &[])));
+        assert!(sent(&to_complete).is_empty());
+        assert!(!rig.aggregate(&test).announcement_pending);
+
+        // It has nothing left to request: a request of it is one for a chunk it holds.
+        rig.receive(&test, complete, Some(metadata(&every, &[1])), None);
+        assert_eq!(
+            rig.reports(),
+            vec![(complete, "waggle_request_for_held_chunk")]
+        );
+        assert!(sent(&to_complete).is_empty());
     }
 
     fn requests_for_held_chunks_are_penalized(mut rig: Rig) {
