@@ -441,7 +441,7 @@ pub(crate) fn drain_pending_deposits(
         let eth1_bridge_gate = match &fields {
             PendingQueueFields::Electra(electra_state) => Some((
                 electra_state.eth1_deposit_index,
-                fields.deposit_requests_start_index(),
+                electra_state.deposit_requests_start_index,
             )),
             PendingQueueFields::Fulu(_) | PendingQueueFields::Gloas(_) => None,
         };
@@ -572,6 +572,15 @@ pub(crate) fn apply_pending_deposit(
 
     match existing_index {
         Some(index) => increase_balance(state, index as ValidatorIndex, deposit.amount),
+        // [New in Heze:EIP8365] No new validator with BLS withdrawal
+        // credentials: the deposit is skipped without a refund, whenever it
+        // was submitted. Ahead of the signature check, as in the
+        // specification, so it costs no verification.
+        None if creates_no_bls_credential_validator(state.fork_name())
+            && deposit.withdrawal_credentials.0[0] == constants::BLS_WITHDRAWAL_PREFIX =>
+        {
+            Ok(())
+        }
         None if is_valid_deposit_signature(
             deposit.pubkey,
             deposit.withdrawal_credentials,
@@ -592,6 +601,29 @@ pub(crate) fn apply_pending_deposit(
         // `crate::beacon::stf::operations::apply_deposit` documents for its own,
         // block-processing deposit path.
         None => Ok(()),
+    }
+}
+
+/// Whether a pending deposit for an unknown key is dropped when it names BLS
+/// (`0x00`) withdrawal credentials (heze, EIP-8365), rather than creating a
+/// validator that can never be withdrawn or exited from the execution layer.
+///
+/// Every fork that reaches [`apply_pending_deposit`] is named, so the fork
+/// after heze has to say whether it keeps the rule.
+fn creates_no_bls_credential_validator(fork: ForkName) -> bool {
+    match fork {
+        ForkName::Heze => true,
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Gloas => false,
+        ForkName::Lean => crate::beacon::lean_boundary::lean_fork_unreachable(
+            "creates_no_bls_credential_validator",
+        ),
     }
 }
 
@@ -846,7 +878,7 @@ mod tests {
         let mut fields = pending_queue_fields(&mut state, "test setup").unwrap();
         assert_eq!(
             fields.deposit_requests_start_index(),
-            constants::UNSET_DEPOSIT_REQUESTS_START_INDEX
+            Some(constants::UNSET_DEPOSIT_REQUESTS_START_INDEX)
         );
         fields.push_pending_deposit(deposit.clone()).unwrap();
 

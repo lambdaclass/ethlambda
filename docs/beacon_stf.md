@@ -897,7 +897,8 @@ not counted as ignored either, and nothing in the output says they exist.
 `gloas` does not take this silent path: `ForkName::parse("gloas")` succeeds, so
 its cases become ordinary tests, individually named and run. `heze` parses too,
 and its cases are named and reported as ignored by the `HIGHEST_IMPLEMENTED_FORK`
-gate until its state transition is written.
+gate until a release ships today's heze: the state transition is written, the
+tree at v1.7.0-beta.5 is the older fork.
 
 So `UNMODELED_FORKS` is empty at the pinned release, and
 `fixture_forks/every_directory_is_accounted_for` fails if the tree holds a fork

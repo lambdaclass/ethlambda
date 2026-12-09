@@ -35,7 +35,7 @@ use super::{
 use crate::beacon::builder_market::{BuilderMarket, KnownPayload};
 use crate::beacon::config::Config;
 use crate::beacon::constants::PAYLOAD_BUILDER_VERSION;
-use crate::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
+use crate::beacon::containers::{BeaconState, GloasFamily, SignedBeaconBlock, gloas};
 use crate::beacon::fork_choice::{self, ForkChoiceNode, PayloadStatus, Store};
 use crate::beacon::helpers::accessors::{get_current_epoch, get_randao_mix};
 use crate::beacon::helpers::gloas::{
@@ -63,7 +63,9 @@ pub fn get_builder_bid_limit(
     builder_index: gloas::BuilderIndex,
 ) -> Option<u64> {
     let balance = state.builders.get(builder_index as usize)?.balance;
-    let pending = get_pending_balance_to_withdraw_for_builder(state, builder_index).ok()?;
+    let pending =
+        get_pending_balance_to_withdraw_for_builder(&GloasFamily::from(state), builder_index)
+            .ok()?;
     Some(balance.saturating_sub(pending) / ETH_TO_GWEI)
 }
 
@@ -494,7 +496,7 @@ fn stateful_rules(
     if builder.version != PAYLOAD_BUILDER_VERSION {
         return Err(reject(RejectReason::NotPayloadBuilder));
     }
-    if !is_active_builder(inner, bid.builder_index).unwrap_or(false) {
+    if !is_active_builder(&GloasFamily::from(inner), bid.builder_index).unwrap_or(false) {
         return Err(reject(RejectReason::InactiveBuilder));
     }
     // [IGNORE] The builder has not reached its bid limit for this slot and
@@ -505,7 +507,9 @@ fn stateful_rules(
         return Err(ignore(IgnoreReason::BidLimitReached));
     }
     // [IGNORE] The builder can cover the bid.
-    if !can_builder_cover_bid(inner, bid.builder_index, bid.value).unwrap_or(false) {
+    if !can_builder_cover_bid(&GloasFamily::from(inner), bid.builder_index, bid.value)
+        .unwrap_or(false)
+    {
         return Err(ignore(IgnoreReason::BuilderCannotCover));
     }
     // [IGNORE] The parent's payload does not try to exit the builder. Only a

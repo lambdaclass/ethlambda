@@ -2371,7 +2371,8 @@ fn first_config_difference(
 /// `fork_choice::get_forkchoice_store`), so its head is EMPTY and the first
 /// FULL child is held until the actor fetches the parent's envelope. Heze is
 /// the fork the node cannot follow today, and the one this refuses: this
-/// build has its containers and not its state transition. Checked ahead of
+/// build has its containers and its state transition, and not its block and
+/// envelope gossip or its engine requests. Checked ahead of
 /// any store construction, on both anchor sources (a loaded network's genesis
 /// state and a checkpoint provider's finalized state), so a rejected anchor
 /// writes nothing to the data directory.
@@ -4019,17 +4020,15 @@ validators:
     /// to each new fork's own empty body below, exactly as a genesis
     /// generator targeting that fork directly would have to.
     ///
-    /// Chains all the way through gloas: `upgrade_state` handles every fork
-    /// from altair to gloas, so this loop exercises `genesis_anchor_block`'s
-    /// gloas arm the same way it does every earlier fork's. It stops where
-    /// the node stops following: a fork with no upgrade yet (heze) has no
-    /// state to chain to, and its anchor is refused before this is reached.
+    /// Chains all the way through heze: `upgrade_state` handles every fork
+    /// from altair to heze, so this loop exercises `genesis_anchor_block`'s
+    /// gloas and heze arms the same way it does every earlier fork's.
     #[test]
     fn a_genesis_anchor_block_hashes_to_the_states_own_header_at_every_fork() {
         let config = Config::mainnet();
         let mut state = beacon::mainnet_genesis_state().unwrap();
 
-        for fork in ForkName::ALL.into_iter().filter(|fork| fork.is_followed()) {
+        for fork in ForkName::ALL {
             if fork != ForkName::Phase0 {
                 state = ethlambda_state_transition::beacon::upgrade::upgrade_state(
                     &state, fork, &config,

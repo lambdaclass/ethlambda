@@ -105,15 +105,9 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
         // EIP-7688's progressive participation, inactivity, and pending-queue
         // lists need their own copies of several more (see `gloas`'s own
         // module doc for which), so gloas gets its own driver too.
-        ForkName::Gloas => gloas::process_epoch(state, config),
-        // Heze's driver is gloas's without `process_eth1_data_reset`
-        // (EIP-8015) and with EIP-8365's rule in the pending deposits. It is
-        // not written yet, and gloas's would reset a vote list a heze state
-        // does not have, so the state is refused.
-        fork @ ForkName::Heze => Err(Error::UnsupportedForFork {
-            function: "process_epoch",
-            fork,
-        }),
+        // Heze shares gloas's driver, which leaves out the one step heze
+        // removes (see `gloas::process_epoch`).
+        ForkName::Gloas | ForkName::Heze => gloas::process_epoch(state, config),
         ForkName::Lean => lean_state_unreachable("process_epoch"),
     }
 }

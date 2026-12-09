@@ -10,7 +10,7 @@ use crate::beacon::containers::BeaconState;
 use crate::beacon::error::{Error, Result};
 use crate::beacon::lean_state_unreachable;
 use crate::beacon::preset;
-use crate::beacon::primitives::{Epoch, Gwei, ValidatorIndex};
+use crate::beacon::primitives::{BlsPubkey, Epoch, Gwei, ValidatorIndex};
 
 use super::accessors::{
     ActiveBalanceCache, get_beacon_proposer_index, get_current_epoch, get_validator_churn_limit,
@@ -163,7 +163,11 @@ fn initiate_validator_exit_for_fork(
         // `initiate_validator_exit` does on a gloas state: the churn it
         // draws through `compute_exit_epoch_and_update_churn` is already
         // gloas's own by the time it gets here.
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas => {
+        //
+        // Heze does redefine it, by one line: the exiting validator's
+        // post-quantum registration is removed (EIP-8483). That line is the
+        // last one of electra's copy, where it does nothing before heze.
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
             crate::beacon::helpers::electra::initiate_validator_exit(
                 state,
                 index,
@@ -171,20 +175,78 @@ fn initiate_validator_exit_for_fork(
                 active_balances,
             )
         }
-        // Heze does redefine `initiate_validator_exit`: an exiting validator's
-        // post-quantum registration is removed (EIP-8483). That rule is not
-        // written yet, so a heze state is refused rather than exited under
-        // gloas's rule, which would leave the registration behind.
-        fork @ ForkName::Heze => Err(Error::UnsupportedForFork {
-            function: "initiate_validator_exit",
-            fork,
-        }),
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
         | ForkName::Capella
         | ForkName::Deneb => initiate_validator_exit(state, index, config),
         ForkName::Lean => lean_state_unreachable("initiate_validator_exit_for_fork"),
+    }
+}
+
+/// `remove_validator_pq_registration` (heze, EIP-8483): drops the post-quantum
+/// material `validator_index` registered, if any.
+///
+/// Called wherever a validator starts leaving the registry (an exit, or a
+/// consolidation into another validator): from then on it cannot register
+/// again either. A state before heze has no registrations, so this does
+/// nothing there, which lets the callers that every fork from electra on
+/// shares call it unconditionally.
+///
+/// The list keeps at most one entry per validator and its order is part of the
+/// state root, so the others keep theirs.
+pub fn remove_validator_pq_registration(state: &mut BeaconState, validator_index: ValidatorIndex) {
+    match state {
+        BeaconState::Heze(state) => {
+            let registrations = &mut state.validator_pq_registrations;
+            let registered = registrations
+                .iter()
+                .any(|registration| registration.validator_index == validator_index);
+            // Rebuilt only when there is an entry to drop: most exits are of
+            // validators that never registered.
+            if registered {
+                let mut kept = core::mem::take(registrations).into_inner();
+                kept.retain(|registration| registration.validator_index != validator_index);
+                *registrations = kept.into();
+            }
+        }
+        BeaconState::Phase0(_)
+        | BeaconState::Altair(_)
+        | BeaconState::Bellatrix(_)
+        | BeaconState::Capella(_)
+        | BeaconState::Deneb(_)
+        | BeaconState::Electra(_)
+        | BeaconState::Fulu(_)
+        | BeaconState::Gloas(_) => {}
+        BeaconState::Lean(_) => lean_state_unreachable("remove_validator_pq_registration"),
+    }
+}
+
+/// `remove_builder_pq_registration` (heze, EIP-8483): the builder counterpart
+/// of [`remove_validator_pq_registration`], by public key, since a builder
+/// index is reused once its builder has withdrawn.
+pub fn remove_builder_pq_registration(state: &mut BeaconState, builder_pubkey: &BlsPubkey) {
+    match state {
+        BeaconState::Heze(state) => {
+            let registrations = &mut state.builder_pq_registrations;
+            let registered = registrations
+                .iter()
+                .any(|registration| registration.builder_pubkey == *builder_pubkey);
+            if registered {
+                let mut kept = core::mem::take(registrations).into_inner();
+                kept.retain(|registration| registration.builder_pubkey != *builder_pubkey);
+                *registrations = kept.into();
+            }
+        }
+        BeaconState::Phase0(_)
+        | BeaconState::Altair(_)
+        | BeaconState::Bellatrix(_)
+        | BeaconState::Capella(_)
+        | BeaconState::Deneb(_)
+        | BeaconState::Electra(_)
+        | BeaconState::Fulu(_)
+        | BeaconState::Gloas(_) => {}
+        BeaconState::Lean(_) => lean_state_unreachable("remove_builder_pq_registration"),
     }
 }
 
@@ -265,8 +327,8 @@ pub fn slash_validator(
     )?;
 
     // [New in Gloas:EIP7732] Remove pending builder payments for blocks
-    // proposed by the slashed validator.
-    if let BeaconState::Gloas(inner) = state {
+    // proposed by the slashed validator. A gloas-family rule: heze keeps it.
+    if let Some(inner) = state.gloas_family_mut() {
         for index in 0..inner.builder_pending_payments.len() {
             if inner.builder_pending_payments[index].proposer_index == slashed_index {
                 inner.builder_pending_payments[index] = Default::default();

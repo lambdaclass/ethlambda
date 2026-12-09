@@ -746,11 +746,12 @@ existing once per chain.
   (EIP-8015, EIP-8365, EIP-8483): the state and block body without the eth1
   bridge's fields, which keep their positions as inactive `active_fields` bits,
   and the post-quantum registration containers with the wider
-  `ExecutionRequests` and payload envelope. There is no state transition,
-  upgrade, gossip or engine support for it yet: those entry points answer
-  `UnsupportedForFork` (gossip: `IGNORE`, `UnsupportedFork`) rather than run
-  gloas's rules on a heze value. Two things follow for anyone touching fork
-  matches:
+  `ExecutionRequests` and payload envelope. Its state transition is written
+  (`stf/heze.rs`, `upgrade_to_heze`; see the **Heze** bullet under Beacon
+  Chain STF). There is no gossip, envelope import, engine, block production
+  or validator-client support for it yet: those entry points refuse a heze
+  value (gossip: `IGNORE`, `UnsupportedFork`) rather than run gloas's rules
+  on it. Two things follow for anyone touching fork matches:
   - The eth1 accessors (`eth1_data`, `eth1_data_votes`, `eth1_deposit_index`
     and their `_mut`s) return `Result`, and are `UnsupportedForFork` at heze.
   - `BeaconState::gloas_family`/`gloas_family_mut` (`containers/gloas_family.rs`)
@@ -964,14 +965,40 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   This module needs the `SszList` commit (#33) for the same reason, and gloas's
   progressive lists need #37.
 - **Status:** all eight forks phase0 through gloas have containers, fork
-  upgrades, state transitions, and epoch processing (heze has containers
-  only, see "Beacon Chain types"), and every fixture case
+  upgrades, state transitions, and epoch processing, and every fixture case
   that is not ignored passes on both presets at the pinned consensus-specs
   release. The counts live in the Status section of
   [`docs/beacon_stf.md`](docs/beacon_stf.md), so they are kept in one place.
   Fork choice is fixture-verified too, including bellatrix's terminal-PoW
   validation, deneb's and fulu's data availability, and gloas's payload-aware
   suites.
+- **Heze** is gloas with three EIPs, and its state transition is the gloas
+  code plus what they change, in `stf/heze.rs` and `upgrade_to_heze`. It is
+  covered by unit tests only: the pinned release's `heze` fixtures are an
+  older heze, so `HIGHEST_IMPLEMENTED_FORK` stays at gloas.
+  - The gloas block and epoch code runs on both forks' states through
+    `helpers::gloas::gloas_state`/`gloas_state_ref`, which hand out the
+    gloas-family view (`containers::GloasFamily`), not a `gloas::BeaconState`.
+    `PendingQueueFields::Gloas` and `ChurnCursorsMut::Gloas` hold that view
+    too, and serve a heze state.
+  - EIP-8015: `stf::heze::process_block` has no `process_eth1_data`,
+    `process_operations` takes the body's lists as `stf::gloas::Operations`
+    (no `deposits` for heze), and the shared epoch driver
+    (`stf::epoch::gloas::process_epoch`) skips `process_eth1_data_reset` at
+    heze.
+  - EIP-8365: `apply_pending_deposit` creates no validator with `0x00`
+    credentials at heze, ahead of the signature check.
+  - EIP-8483: the parent payload's two registration lists are bounded and
+    processed in `stf::heze::apply_parent_execution_payload`. A full parent
+    from before the fork is verified against gloas's `ExecutionRequests`
+    (`process_parent_execution_payload`). A registration is removed where an
+    exit starts: at the end of `helpers::electra::initiate_validator_exit`,
+    in `process_consolidation_request`, and in `process_builder_exit_request`
+    (`helpers::mutators::remove_{validator,builder}_pq_registration`, which do
+    nothing before heze).
+  - The rules follow consensus-specs `master` at `bfc0d92d6f`: a validator
+    with `0x01` credentials may register (#5975), and may replace the rest of
+    its material under its own key (#5956).
 - **Gloas** lives in `stf/gloas.rs`, `stf/epoch/gloas.rs`, `helpers/gloas.rs`,
   the gloas section of `fork_choice.rs`, and `containers/gloas.rs` in
   `ethlambda-types`. **The live follower follows gloas.** The chain actor's

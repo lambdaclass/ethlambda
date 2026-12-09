@@ -160,12 +160,14 @@ pub fn case_config(case: &Case) -> Config {
 /// right function, since that mapping is specific to each runner; only the gate
 /// is one line.
 ///
-/// Heze is past it: [`ForkName`] models the fork, so its directory parses and
-/// its cases are reported as ignored, but its state transition is not written.
-/// The `heze` tree of the pinned release (`v1.7.0-beta.5`) is also not the
-/// heze this crate's containers follow: at that release heze still carried
-/// EIP-7805's inclusion lists and had no EIP-8483, so moving this constant
-/// needs a release that ships today's heze as well as the transition.
+/// Heze is past it although its state transition is written
+/// (`stf::heze`): [`ForkName`] models the fork, so its directory parses and
+/// its cases are reported as ignored. What keeps the gate at gloas is the
+/// fixtures. The `heze` tree of the pinned release (`v1.7.0-beta.5`) is not
+/// the heze this crate follows: at that release heze still carried EIP-7805's
+/// inclusion lists and had no EIP-8483, so its states and blocks do not even
+/// decode as today's containers. Moving this constant needs a release that
+/// ships today's heze, and each runner's heze mapping with it.
 pub const HIGHEST_IMPLEMENTED_FORK: ForkName = ForkName::Gloas;
 
 /// The root of the extracted fixture tree.

@@ -127,7 +127,7 @@ use crate::beacon::bls::{AggregatePubkey, IndexedPubkey, SignatureSet};
 use crate::beacon::config::Config;
 use crate::beacon::constants::{self, FAR_FUTURE_EPOCH};
 use crate::beacon::containers::shared::{AttestationData, Validator};
-use crate::beacon::containers::{BeaconState, electra, fulu, gloas};
+use crate::beacon::containers::{BeaconState, GloasFamilyMut, electra, fulu, gloas};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
 use crate::beacon::hash::hash;
@@ -794,6 +794,11 @@ pub fn initiate_validator_exit(
     let validator = state.validator_mut(index)?;
     validator.exit_epoch = exit_queue_epoch;
     validator.withdrawable_epoch = withdrawable;
+
+    // [New in Heze:EIP8483] An exiting validator's post-quantum registration
+    // goes with it. Nothing to do on a state before heze, which is what lets
+    // this one copy keep serving electra, fulu and gloas unchanged.
+    super::mutators::remove_validator_pq_registration(state, index);
     Ok(())
 }
 
@@ -1224,7 +1229,40 @@ fn placeholder_pending_deposit(validator: &Validator, amount: Gwei) -> electra::
 pub(crate) enum PendingQueueFields<'a> {
     Electra(&'a mut electra::BeaconState),
     Fulu(&'a mut fulu::BeaconState),
-    Gloas(&'a mut gloas::BeaconState),
+    /// A gloas or a heze state: the queues are gloas-family fields, which
+    /// heze keeps unchanged.
+    Gloas(GloasPendingQueues<'a>),
+}
+
+/// The gloas-family fields [`PendingQueueFields`] reaches, borrowed from a
+/// gloas or a heze state.
+///
+/// The seven it needs rather than the whole [`GloasFamilyMut`]: the
+/// projection is built once per request and per queue drain, and a view of
+/// forty references beside two one-pointer variants would make every one of
+/// those builds pay for fields it never touches.
+pub(crate) struct GloasPendingQueues<'a> {
+    deposit_balance_to_consume: &'a mut Gwei,
+    pending_deposits: &'a mut gloas::PendingDeposits,
+    pending_partial_withdrawals: &'a mut gloas::PendingPartialWithdrawals,
+    pending_consolidations: &'a mut gloas::PendingConsolidations,
+    previous_epoch_participation: &'a mut gloas::EpochParticipation,
+    current_epoch_participation: &'a mut gloas::EpochParticipation,
+    inactivity_scores: &'a mut gloas::InactivityScores,
+}
+
+impl<'a> From<GloasFamilyMut<'a>> for GloasPendingQueues<'a> {
+    fn from(family: GloasFamilyMut<'a>) -> Self {
+        Self {
+            deposit_balance_to_consume: family.deposit_balance_to_consume,
+            pending_deposits: family.pending_deposits,
+            pending_partial_withdrawals: family.pending_partial_withdrawals,
+            pending_consolidations: family.pending_consolidations,
+            previous_epoch_participation: family.previous_epoch_participation,
+            current_epoch_participation: family.current_epoch_participation,
+            inactivity_scores: family.inactivity_scores,
+        }
+    }
 }
 
 impl<'a> PendingQueueFields<'a> {
@@ -1238,11 +1276,16 @@ impl<'a> PendingQueueFields<'a> {
     /// with it at [`crate::beacon::constants::UNSET_DEPOSIT_REQUESTS_START_INDEX`].
     /// Fulu's and gloas's `process_pending_deposits` retire the gate that
     /// uses it, so the drain reads it only for electra.
-    pub(crate) fn deposit_requests_start_index(&self) -> u64 {
+    ///
+    /// `None` for the gloas family: nothing reads the index from gloas on,
+    /// and a heze state no longer has the field (EIP-8015), so it is not
+    /// among the fields the two forks' states share.
+    #[cfg(test)]
+    pub(crate) fn deposit_requests_start_index(&self) -> Option<u64> {
         match self {
-            PendingQueueFields::Electra(state) => state.deposit_requests_start_index,
-            PendingQueueFields::Fulu(state) => state.deposit_requests_start_index,
-            PendingQueueFields::Gloas(state) => state.deposit_requests_start_index,
+            PendingQueueFields::Electra(state) => Some(state.deposit_requests_start_index),
+            PendingQueueFields::Fulu(state) => Some(state.deposit_requests_start_index),
+            PendingQueueFields::Gloas(_) => None,
         }
     }
 
@@ -1251,7 +1294,7 @@ impl<'a> PendingQueueFields<'a> {
         match self {
             PendingQueueFields::Electra(state) => state.deposit_balance_to_consume,
             PendingQueueFields::Fulu(state) => state.deposit_balance_to_consume,
-            PendingQueueFields::Gloas(state) => state.deposit_balance_to_consume,
+            PendingQueueFields::Gloas(state) => *state.deposit_balance_to_consume,
         }
     }
 
@@ -1259,7 +1302,7 @@ impl<'a> PendingQueueFields<'a> {
         match self {
             PendingQueueFields::Electra(state) => &mut state.deposit_balance_to_consume,
             PendingQueueFields::Fulu(state) => &mut state.deposit_balance_to_consume,
-            PendingQueueFields::Gloas(state) => &mut state.deposit_balance_to_consume,
+            PendingQueueFields::Gloas(state) => &mut *state.deposit_balance_to_consume,
         }
     }
 
@@ -1294,7 +1337,7 @@ impl<'a> PendingQueueFields<'a> {
                 core::mem::take(&mut state.pending_deposits).to_vec()
             }
             PendingQueueFields::Gloas(state) => {
-                core::mem::take(&mut state.pending_deposits).to_vec()
+                core::mem::take(&mut *state.pending_deposits).to_vec()
             }
         }
     }
@@ -1314,7 +1357,7 @@ impl<'a> PendingQueueFields<'a> {
                 state.pending_deposits = electra::PendingDeposits::try_from(deposits)?;
             }
             PendingQueueFields::Gloas(state) => {
-                state.pending_deposits = gloas::PendingDeposits::from(deposits);
+                *state.pending_deposits = gloas::PendingDeposits::from(deposits);
             }
         }
         Ok(())
@@ -1328,7 +1371,7 @@ impl<'a> PendingQueueFields<'a> {
         match self {
             PendingQueueFields::Electra(state) => &state.pending_partial_withdrawals,
             PendingQueueFields::Fulu(state) => &state.pending_partial_withdrawals,
-            PendingQueueFields::Gloas(state) => &state.pending_partial_withdrawals,
+            PendingQueueFields::Gloas(state) => &state.pending_partial_withdrawals[..],
         }
     }
 
@@ -1357,7 +1400,7 @@ impl<'a> PendingQueueFields<'a> {
         match self {
             PendingQueueFields::Electra(state) => &state.pending_consolidations,
             PendingQueueFields::Fulu(state) => &state.pending_consolidations,
-            PendingQueueFields::Gloas(state) => &state.pending_consolidations,
+            PendingQueueFields::Gloas(state) => &state.pending_consolidations[..],
         }
     }
 
@@ -1393,7 +1436,7 @@ impl<'a> PendingQueueFields<'a> {
                 core::mem::take(&mut state.pending_consolidations).into_inner()
             }
             PendingQueueFields::Gloas(state) => {
-                core::mem::take(&mut state.pending_consolidations).into_inner()
+                core::mem::take(&mut *state.pending_consolidations).into_inner()
             }
         }
     }
@@ -1415,7 +1458,7 @@ impl<'a> PendingQueueFields<'a> {
                     electra::PendingConsolidations::try_from(consolidations)?;
             }
             PendingQueueFields::Gloas(state) => {
-                state.pending_consolidations = gloas::PendingConsolidations::from(consolidations);
+                *state.pending_consolidations = gloas::PendingConsolidations::from(consolidations);
             }
         }
         Ok(())
@@ -1459,7 +1502,12 @@ pub(crate) fn pending_queue_fields<'a>(
     match state {
         BeaconState::Electra(state) => Ok(PendingQueueFields::Electra(state)),
         BeaconState::Fulu(state) => Ok(PendingQueueFields::Fulu(state)),
-        BeaconState::Gloas(state) => Ok(PendingQueueFields::Gloas(state)),
+        BeaconState::Gloas(state) => Ok(PendingQueueFields::Gloas(
+            GloasFamilyMut::from(state).into(),
+        )),
+        BeaconState::Heze(state) => Ok(PendingQueueFields::Gloas(
+            GloasFamilyMut::from(state).into(),
+        )),
         other => Err(Error::UnsupportedForFork {
             function,
             fork: other.fork_name(),
@@ -1473,7 +1521,9 @@ pub(crate) fn pending_queue_fields<'a>(
 pub(crate) enum PendingQueueFieldsRef<'a> {
     Electra(&'a electra::BeaconState),
     Fulu(&'a fulu::BeaconState),
-    Gloas(&'a gloas::BeaconState),
+    /// A gloas or a heze state's queue, the one field this reads. See
+    /// [`PendingQueueFields::Gloas`].
+    Gloas(&'a gloas::PendingPartialWithdrawals),
 }
 
 impl<'a> PendingQueueFieldsRef<'a> {
@@ -1481,7 +1531,7 @@ impl<'a> PendingQueueFieldsRef<'a> {
         match self {
             PendingQueueFieldsRef::Electra(state) => &state.pending_partial_withdrawals,
             PendingQueueFieldsRef::Fulu(state) => &state.pending_partial_withdrawals,
-            PendingQueueFieldsRef::Gloas(state) => &state.pending_partial_withdrawals,
+            PendingQueueFieldsRef::Gloas(withdrawals) => &withdrawals[..],
         }
     }
 }
@@ -1494,7 +1544,12 @@ pub(crate) fn pending_queue_fields_ref<'a>(
     match state {
         BeaconState::Electra(state) => Ok(PendingQueueFieldsRef::Electra(state)),
         BeaconState::Fulu(state) => Ok(PendingQueueFieldsRef::Fulu(state)),
-        BeaconState::Gloas(state) => Ok(PendingQueueFieldsRef::Gloas(state)),
+        BeaconState::Gloas(state) => Ok(PendingQueueFieldsRef::Gloas(
+            &state.pending_partial_withdrawals,
+        )),
+        BeaconState::Heze(state) => Ok(PendingQueueFieldsRef::Gloas(
+            &state.pending_partial_withdrawals,
+        )),
         other => Err(Error::UnsupportedForFork {
             function,
             fork: other.fork_name(),
@@ -1518,7 +1573,28 @@ pub(crate) fn pending_queue_fields_ref<'a>(
 pub(crate) enum ChurnCursorsMut<'a> {
     Electra(&'a mut electra::BeaconState),
     Fulu(&'a mut fulu::BeaconState),
-    Gloas(&'a mut gloas::BeaconState),
+    /// A gloas or a heze state: heze keeps the four cursors unchanged.
+    Gloas(GloasChurnCursors<'a>),
+}
+
+/// The four cursors [`ChurnCursorsMut`] reaches, borrowed from a gloas or a
+/// heze state. A view of its own for the reason [`GloasPendingQueues`] gives.
+pub(crate) struct GloasChurnCursors<'a> {
+    earliest_exit_epoch: &'a mut Epoch,
+    exit_balance_to_consume: &'a mut Gwei,
+    earliest_consolidation_epoch: &'a mut Epoch,
+    consolidation_balance_to_consume: &'a mut Gwei,
+}
+
+impl<'a> From<GloasFamilyMut<'a>> for GloasChurnCursors<'a> {
+    fn from(family: GloasFamilyMut<'a>) -> Self {
+        Self {
+            earliest_exit_epoch: family.earliest_exit_epoch,
+            exit_balance_to_consume: family.exit_balance_to_consume,
+            earliest_consolidation_epoch: family.earliest_consolidation_epoch,
+            consolidation_balance_to_consume: family.consolidation_balance_to_consume,
+        }
+    }
 }
 
 impl<'a> ChurnCursorsMut<'a> {
@@ -1526,7 +1602,7 @@ impl<'a> ChurnCursorsMut<'a> {
         match self {
             ChurnCursorsMut::Electra(state) => state.earliest_exit_epoch,
             ChurnCursorsMut::Fulu(state) => state.earliest_exit_epoch,
-            ChurnCursorsMut::Gloas(state) => state.earliest_exit_epoch,
+            ChurnCursorsMut::Gloas(state) => *state.earliest_exit_epoch,
         }
     }
 
@@ -1534,7 +1610,7 @@ impl<'a> ChurnCursorsMut<'a> {
         match self {
             ChurnCursorsMut::Electra(state) => &mut state.earliest_exit_epoch,
             ChurnCursorsMut::Fulu(state) => &mut state.earliest_exit_epoch,
-            ChurnCursorsMut::Gloas(state) => &mut state.earliest_exit_epoch,
+            ChurnCursorsMut::Gloas(state) => &mut *state.earliest_exit_epoch,
         }
     }
 
@@ -1542,7 +1618,7 @@ impl<'a> ChurnCursorsMut<'a> {
         match self {
             ChurnCursorsMut::Electra(state) => state.exit_balance_to_consume,
             ChurnCursorsMut::Fulu(state) => state.exit_balance_to_consume,
-            ChurnCursorsMut::Gloas(state) => state.exit_balance_to_consume,
+            ChurnCursorsMut::Gloas(state) => *state.exit_balance_to_consume,
         }
     }
 
@@ -1550,7 +1626,7 @@ impl<'a> ChurnCursorsMut<'a> {
         match self {
             ChurnCursorsMut::Electra(state) => &mut state.exit_balance_to_consume,
             ChurnCursorsMut::Fulu(state) => &mut state.exit_balance_to_consume,
-            ChurnCursorsMut::Gloas(state) => &mut state.exit_balance_to_consume,
+            ChurnCursorsMut::Gloas(state) => &mut *state.exit_balance_to_consume,
         }
     }
 
@@ -1558,7 +1634,7 @@ impl<'a> ChurnCursorsMut<'a> {
         match self {
             ChurnCursorsMut::Electra(state) => state.earliest_consolidation_epoch,
             ChurnCursorsMut::Fulu(state) => state.earliest_consolidation_epoch,
-            ChurnCursorsMut::Gloas(state) => state.earliest_consolidation_epoch,
+            ChurnCursorsMut::Gloas(state) => *state.earliest_consolidation_epoch,
         }
     }
 
@@ -1566,7 +1642,7 @@ impl<'a> ChurnCursorsMut<'a> {
         match self {
             ChurnCursorsMut::Electra(state) => &mut state.earliest_consolidation_epoch,
             ChurnCursorsMut::Fulu(state) => &mut state.earliest_consolidation_epoch,
-            ChurnCursorsMut::Gloas(state) => &mut state.earliest_consolidation_epoch,
+            ChurnCursorsMut::Gloas(state) => &mut *state.earliest_consolidation_epoch,
         }
     }
 
@@ -1574,7 +1650,7 @@ impl<'a> ChurnCursorsMut<'a> {
         match self {
             ChurnCursorsMut::Electra(state) => state.consolidation_balance_to_consume,
             ChurnCursorsMut::Fulu(state) => state.consolidation_balance_to_consume,
-            ChurnCursorsMut::Gloas(state) => state.consolidation_balance_to_consume,
+            ChurnCursorsMut::Gloas(state) => *state.consolidation_balance_to_consume,
         }
     }
 
@@ -1582,7 +1658,7 @@ impl<'a> ChurnCursorsMut<'a> {
         match self {
             ChurnCursorsMut::Electra(state) => &mut state.consolidation_balance_to_consume,
             ChurnCursorsMut::Fulu(state) => &mut state.consolidation_balance_to_consume,
-            ChurnCursorsMut::Gloas(state) => &mut state.consolidation_balance_to_consume,
+            ChurnCursorsMut::Gloas(state) => &mut *state.consolidation_balance_to_consume,
         }
     }
 }
@@ -1596,7 +1672,8 @@ pub(crate) fn churn_cursors_mut<'a>(
     match state {
         BeaconState::Electra(state) => Ok(ChurnCursorsMut::Electra(state)),
         BeaconState::Fulu(state) => Ok(ChurnCursorsMut::Fulu(state)),
-        BeaconState::Gloas(state) => Ok(ChurnCursorsMut::Gloas(state)),
+        BeaconState::Gloas(state) => Ok(ChurnCursorsMut::Gloas(GloasFamilyMut::from(state).into())),
+        BeaconState::Heze(state) => Ok(ChurnCursorsMut::Gloas(GloasFamilyMut::from(state).into())),
         other => Err(Error::UnsupportedForFork {
             function,
             fork: other.fork_name(),

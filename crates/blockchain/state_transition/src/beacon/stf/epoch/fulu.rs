@@ -300,7 +300,7 @@ mod tests {
             pending_queue_fields(&mut state, "test assertion")
                 .unwrap()
                 .deposit_requests_start_index(),
-            constants::UNSET_DEPOSIT_REQUESTS_START_INDEX
+            Some(constants::UNSET_DEPOSIT_REQUESTS_START_INDEX)
         );
     }
 

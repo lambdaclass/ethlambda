@@ -62,6 +62,7 @@ pub mod electra;
 pub mod epoch;
 pub mod fulu;
 pub mod gloas;
+pub mod heze;
 pub mod operations;
 pub mod signatures;
 
@@ -898,29 +899,5 @@ mod tests {
             inner.execution_payload_availability.get(next_position),
             Some(false)
         );
-    }
-
-    /// Heze's own rules are not written yet, so the state transition stops at
-    /// the fork instead of carrying on under gloas's: no upgrade, no epoch
-    /// processing of a heze state. A gloas chain that reaches
-    /// `HEZE_FORK_EPOCH` therefore fails its next slot and stays gloas.
-    #[test]
-    fn the_state_transition_stops_at_heze() {
-        let mut gloas = test_state::with_validators_at(ForkName::Gloas, 4);
-        let boundary_epoch = gloas.slot() / preset::slots_per_epoch();
-        let config = Config::mainnet().with_fork_epoch(ForkName::Heze, boundary_epoch);
-
-        unsupported_at_heze(
-            crate::beacon::upgrade::upgrade_state(&gloas, ForkName::Heze, &config),
-            "upgrade_state",
-        );
-        unsupported_at_heze(
-            upgrade_at_fork_boundary(&mut gloas, &config),
-            "upgrade_state",
-        );
-        assert_eq!(gloas.fork_name(), ForkName::Gloas);
-
-        let mut heze = test_state::with_validators_at(ForkName::Heze, 4);
-        unsupported_at_heze(epoch::process_epoch(&mut heze, &config), "process_epoch");
     }
 }

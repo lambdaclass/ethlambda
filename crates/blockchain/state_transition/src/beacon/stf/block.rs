@@ -35,7 +35,7 @@ use crate::beacon::stf::signatures::SignatureBatch;
 
 use crate::metrics::{StfPhase, timed};
 
-use super::{BlockCaches, ExecutionEngine, bellatrix, capella, deneb, electra, fulu, gloas};
+use super::{BlockCaches, ExecutionEngine, bellatrix, capella, deneb, electra, fulu, gloas, heze};
 
 /// Dispatches on the block's fork and runs that fork's own block processing,
 /// then verifies every signature the processing deferred.
@@ -151,15 +151,11 @@ fn process_block_with_signatures(
         containers::SignedBeaconBlock::Gloas(signed) => {
             gloas::process_block(state, &signed.message, config, caches, options, signatures)
         }
-        // Heze's `process_block` is gloas's without the eth1 vote (EIP-8015)
-        // and with the post-quantum registration requests (EIP-8483). It is
-        // not written yet, and running gloas's on a heze block would apply
-        // the wrong rules, so the block is refused.
-        containers::SignedBeaconBlock::Heze(_) => {
-            Err(crate::beacon::error::Error::UnsupportedForFork {
-                function: "process_block",
-                fork: crate::beacon::fork::ForkName::Heze,
-            })
+        // Heze's own driver: gloas's without the eth1 vote (EIP-8015), and
+        // with the post-quantum registration requests in the parent payload
+        // (EIP-8483).
+        containers::SignedBeaconBlock::Heze(signed) => {
+            heze::process_block(state, &signed.message, config, caches, options, signatures)
         }
         containers::SignedBeaconBlock::Lean(_) => {
             crate::beacon::lean_block_unreachable("process_block")

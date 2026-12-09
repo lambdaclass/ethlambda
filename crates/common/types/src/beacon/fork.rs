@@ -131,9 +131,10 @@ impl ForkName {
     /// envelopes and payload attestations that phase0 through fulu do not: the
     /// chain actor imports the envelopes, the network side delivers them and
     /// the two gloas gossip topics, and fork choice keeps the head's payload
-    /// status. Heze is not followed yet: this build has its containers and its
-    /// place in the schedule, but not its state transition, its block and
-    /// envelope gossip, or its engine requests. The question stays a function
+    /// status. Heze is not followed yet: this build has its containers, its
+    /// place in the schedule and its state transition, but not its block and
+    /// envelope gossip, its envelope import, or its engine requests. The
+    /// question stays a function
     /// so a fork this node cannot follow has one place to say so; every site
     /// whose rule is "does this node follow the fork" calls it.
     ///

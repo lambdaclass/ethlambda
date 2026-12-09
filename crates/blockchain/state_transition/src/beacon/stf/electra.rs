@@ -1627,6 +1627,10 @@ pub fn process_consolidation_request(
         source_validator.exit_epoch = exit_epoch;
         source_validator.withdrawable_epoch = withdrawable_epoch;
     }
+    // [New in Heze:EIP8483] `initiate_validator_consolidation` drops the
+    // source's post-quantum registration: it is leaving the registry. Does
+    // nothing on a state before heze.
+    crate::beacon::helpers::mutators::remove_validator_pq_registration(state, source_index);
 
     let consolidation = electra::PendingConsolidation {
         source_index,
