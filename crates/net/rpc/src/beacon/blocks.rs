@@ -19,7 +19,7 @@ use serde::{Serialize, ser::Error as _};
 
 use crate::{
     beacon::{
-        ApiError, Envelope, accepted_encoding, admission::RpcAdmission, encoded_response,
+        ApiError, Envelope, Flagged, accepted_encoding, admission::RpcAdmission, encoded_response,
         to_json_bytes,
     },
     shared::{
@@ -78,9 +78,10 @@ impl Serialize for BlockAttestations<'_> {
     }
 }
 
-/// Run `answer`, which reads and decodes a block, on the blocking pool under
-/// the API's job gate: every route here decodes the whole block, which can
-/// run to megabytes, and none of it runs on the async runtime.
+/// Run `answer`, which reads a block, on the blocking pool under the API's
+/// job gate: every route here but `/root` decodes the whole block, which can
+/// run to megabytes, and `/root` does too for a block the summary index does
+/// not cover yet, so none of it runs on the async runtime.
 async fn on_blocking_pool<F>(admission: Option<Extension<RpcAdmission>>, answer: F) -> Response
 where
     F: FnOnce() -> Response + Send + 'static,
@@ -174,8 +175,8 @@ fn blinded_block_body(
 
 /// Resolve `block_id` and load the block it names.
 ///
-/// Shared by both handlers here and by `headers.rs`, so the id semantics are
-/// written once.
+/// Shared by every handler here that needs the whole block, so the id
+/// semantics are written once.
 pub(crate) fn load(store: &Store, block_id: &str) -> Result<(H256, SignedBeaconBlock), ApiError> {
     let id = BlockId::parse(block_id)?;
     let root = id.resolve_beacon(store)?;
@@ -239,21 +240,45 @@ async fn get_block_root(
     on_blocking_pool(admission, move || block_root_response(&store, &block_id)).await
 }
 
-fn block_root_response(store: &Store, block_id: &str) -> Response {
-    let (root, block) = match load(store, block_id) {
-        Ok(found) => found,
-        Err(err) => return err.into_response(),
-    };
-    let finalized = match is_finalized(store, root, block.slot()) {
-        Ok(finalized) => finalized,
-        Err(err) => return err.into_response(),
-    };
+/// The `data` of `GET /eth/v1/beacon/blocks/{block_id}/root`.
+#[derive(Serialize)]
+struct RootData {
+    root: H256,
+}
 
-    crate::json_response(serde_json::json!({
-        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, root),
-        "finalized": finalized,
-        "data": { "root": root },
-    }))
+fn block_root_response(store: &Store, block_id: &str) -> Response {
+    match block_root_body(store, block_id) {
+        Ok(body) => crate::beacon::body_response(body.into(), crate::JSON_CONTENT_TYPE),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// The root's answer needs nothing of the block but its slot (for
+/// `finalized`), so it is read off the block's summary row, ~200 bytes, and
+/// the block is decoded only when the index does not cover it yet. A root
+/// that names no stored block is a `404` either way.
+fn block_root_body(store: &Store, block_id: &str) -> Result<Vec<u8>, ApiError> {
+    let root = BlockId::parse(block_id)?.resolve_beacon(store)?;
+    let read_failed = |err: ethlambda_storage::Error| {
+        tracing::warn!(%err, %root, "Reading a block for the Beacon API failed");
+        ApiError::Internal("store read failed")
+    };
+    let slot = match store
+        .api_indexed_block_summary(&root)
+        .map_err(read_failed)?
+    {
+        Some(summary) => summary.slot,
+        None => store
+            .get_signed_block(&root)
+            .map_err(read_failed)?
+            .ok_or(ApiError::NotFound("block not found"))?
+            .slot(),
+    };
+    to_json_bytes(&Flagged {
+        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, root),
+        finalized: is_finalized(store, root, slot)?,
+        data: RootData { root },
+    })
 }
 
 /// Whether the block `root` at `slot` is finalized: at or below the finalized

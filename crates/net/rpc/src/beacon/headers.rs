@@ -1,9 +1,9 @@
 //! `/eth/v1/beacon/headers/{block_id}` and `/eth/v1/beacon/headers`.
 //!
-//! The one endpoint here that is genuinely shared with lean: every field of
-//! the message comes from `SignedBeaconBlock`'s accessors, which dispatch
-//! including lean, plus `body_root()`. Only the envelope and the signature
-//! are beacon-specific.
+//! Both answer from the Beacon API's block summary rows
+//! (`ethlambda_storage::beacon_api_index`), which carry every field of a
+//! signed header, so neither decodes a block or hashes its body for a block
+//! the index covers.
 
 use axum::{
     Extension, Router,
@@ -15,11 +15,12 @@ use ethlambda_storage::{Store, beacon_api_index::BlockSummary};
 use ethlambda_types::{beacon::primitives::BlsSignature, primitives::H256};
 use serde::Serialize;
 
-use crate::beacon::{
-    ApiError, Flagged,
-    admission::RpcAdmission,
-    blocks::{is_finalized, load},
-    body_response, query_u64, query_values, to_json_bytes,
+use crate::{
+    beacon::{
+        ApiError, Flagged, admission::RpcAdmission, blocks::is_finalized, body_response, query_u64,
+        query_values, to_json_bytes,
+    },
+    shared::block_id::BlockId,
 };
 
 pub(crate) fn routes() -> Router<Store> {
@@ -200,8 +201,10 @@ fn parse_root(pairs: &[(String, String)], name: &str) -> Result<Option<H256>, Ap
         .ok_or_else(|| ApiError::BadRequestDetail(format!("invalid {name}: {raw}")))
 }
 
-/// The block is read (a decode) and its body hashed on the blocking pool
-/// under the API's job gate.
+/// Answered from the block's summary row (`beacon_api_index`), so the usual
+/// read is ~200 bytes with no block decode and no body hashing. Only a block
+/// the index does not cover yet is decoded and its body hashed. Either way it
+/// runs on the blocking pool under the API's job gate.
 async fn get_header(
     Path(block_id): Path<String>,
     State(store): State<Store>,
@@ -212,57 +215,43 @@ async fn get_header(
         .run_blocking(move || header(&store, &block_id))
         .await;
     match answered {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
+        Ok(Ok(body)) => body_response(body.into(), crate::JSON_CONTENT_TYPE),
+        Ok(Err(err)) | Err(err) => err.into_response(),
     }
 }
 
-fn header(store: &Store, block_id: &str) -> Response {
-    let (root, block) = match load(store, block_id) {
-        Ok(found) => found,
-        Err(err) => return err.into_response(),
-    };
-
-    let message = HeaderMessage {
-        slot: block.slot(),
-        proposer_index: block.proposer_index(),
-        parent_root: block.parent_root(),
-        state_root: block.state_root(),
-        body_root: block.body_root(),
-    };
+fn header(store: &Store, block_id: &str) -> Result<Vec<u8>, ApiError> {
+    let root = BlockId::parse(block_id)?.resolve_beacon(store)?;
+    // `api_block_summary` reads the summary row and, for a block the index
+    // does not cover yet, derives the same summary from the block row (a
+    // decode and the body's hash, what this route always cost before).
+    // `None` there means no block is stored under `root` at all.
+    let summary = store
+        .api_block_summary(&root)
+        .map_err(storage_failed)?
+        .ok_or(ApiError::NotFound("block not found"))?;
 
     // Asked of the index rather than assumed, even for a block reached by
     // root: `BlockRoots` holds one root per slot on the branch ending at the
     // head, so a sibling, or a block at a slot the index does not cover,
     // answers `false` rather than being taken on trust. A failed read is a
     // 500, not a `false`.
-    let canonical = match store.canonical_root_at_slot(block.slot()) {
-        Ok(canonical) => canonical == Some(root),
-        Err(err) => {
-            tracing::warn!(%err, "Reading the canonical index failed");
-            return crate::beacon::ApiError::Internal("store read failed").into_response();
-        }
-    };
-    let finalized = match is_finalized(store, root, block.slot()) {
-        Ok(finalized) => finalized,
-        Err(err) => return err.into_response(),
-    };
+    let canonical_root = store.canonical_root_at_slot(summary.slot).map_err(|err| {
+        tracing::warn!(%err, "Reading the canonical index failed");
+        ApiError::Internal("store read failed")
+    })?;
+    let canonical = canonical_root == Some(root);
+    let finalized = is_finalized(store, root, summary.slot)?;
 
-    // `signature()` panics on a lean block by design (`dispatch_block!`),
-    // which is unreachable here: this router is only ever mounted on a beacon
-    // store.
-    crate::json_response(serde_json::json!({
-        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, root),
-        "finalized": finalized,
-        "data": {
-            "root": root,
-            "canonical": canonical,
-            "header": {
-                "message": message,
-                "signature": block.signature(),
-            }
-        }
-    }))
+    to_json_bytes(&Flagged {
+        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, root),
+        finalized,
+        data: HeaderEntry {
+            root,
+            canonical,
+            header: signed_header(&summary),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -412,6 +401,187 @@ mod tests {
         assert_eq!(finalized(fixture.head_root).await, true);
         assert_eq!(finalized(fixture.anchor_root).await, true);
         assert_eq!(finalized(sibling_root).await, false);
+    }
+
+    /// What `headers/{id}` and `blocks/{id}/root` answer for each of `ids`:
+    /// the status and parsed body of each, in order.
+    async fn header_and_root_answers(
+        app: &Router,
+        ids: &[String],
+    ) -> Vec<(StatusCode, serde_json::Value, StatusCode, serde_json::Value)> {
+        let mut answers = Vec::new();
+        for id in ids {
+            let mut pair = Vec::new();
+            for uri in [
+                format!("/eth/v1/beacon/headers/{id}"),
+                format!("/eth/v1/beacon/blocks/{id}/root"),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                assert_eq!(
+                    response.headers().get("content-type").unwrap(),
+                    crate::JSON_CONTENT_TYPE
+                );
+                pair.push((status, body_json(response).await));
+            }
+            let (root, header) = (pair.pop().unwrap(), pair.pop().unwrap());
+            answers.push((header.0, header.1, root.0, root.1));
+        }
+        answers
+    }
+
+    /// The signed header the route answered before it read summaries: the
+    /// block's own accessors, its body hashed, through `serde_json::json!`.
+    fn header_of(block: &SignedBeaconBlock) -> serde_json::Value {
+        serde_json::json!({
+            "message": HeaderMessage {
+                slot: block.slot(),
+                proposer_index: block.proposer_index(),
+                parent_root: block.parent_root(),
+                state_root: block.state_root(),
+                body_root: block.body_root(),
+            },
+            "signature": block.signature(),
+        })
+    }
+
+    /// `headers/{id}` and `blocks/{id}/root` answer the same JSON whether the
+    /// block's summary row is there or not (the block row is then decoded,
+    /// and its body hashed), every header field is the block's own, an
+    /// unknown root is a `404` both ways, and `head` follows the head when it
+    /// moves rather than answering from what was read for the old one.
+    #[tokio::test]
+    async fn the_summary_row_and_the_block_row_answer_alike() {
+        use crate::test_utils::{beacon_fixture_on, forget_block_summaries};
+        use ethlambda_storage::{ForkCheckpoints, StorageBackend, backend::InMemoryBackend};
+        use std::sync::Arc;
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::default());
+        let fixture = beacon_fixture_on(Arc::clone(&backend), ANCHOR_SLOT);
+        let mut store = fixture.store.clone();
+        let app = routes()
+            .merge(super::super::blocks::routes())
+            .with_state(store.clone());
+        let unknown = format!("0x{}", "ee".repeat(32));
+        let ids: Vec<String> = [
+            "head".to_owned(),
+            "finalized".to_owned(),
+            ANCHOR_SLOT.to_string(),
+            fixture.head_slot.to_string(),
+            format!("0x{:x}", fixture.anchor_root),
+            format!("0x{:x}", fixture.head_root),
+            unknown,
+        ]
+        .into();
+        let expected_roots = [
+            fixture.head_root,
+            fixture.anchor_root,
+            fixture.anchor_root,
+            fixture.head_root,
+            fixture.anchor_root,
+            fixture.head_root,
+        ];
+
+        let indexed = header_and_root_answers(&app, &ids).await;
+        for ((header_status, header, root_status, root), expected) in
+            indexed.iter().zip(expected_roots)
+        {
+            assert_eq!(*header_status, StatusCode::OK);
+            assert_eq!(*root_status, StatusCode::OK);
+            let block = store.get_signed_block(&expected).unwrap().unwrap();
+            assert_eq!(header["data"]["header"], header_of(&block));
+            assert_eq!(header["data"]["root"], format!("0x{expected:x}"));
+            assert_eq!(root["data"], serde_json::json!({ "root": expected }));
+            for flag in ["execution_optimistic", "finalized"] {
+                assert!(header[flag].is_boolean(), "{flag}");
+                assert_eq!(header[flag], root[flag], "{flag}");
+            }
+        }
+        let (header_status, _, root_status, _) = indexed.last().unwrap();
+        assert_eq!(*header_status, StatusCode::NOT_FOUND, "an unknown root");
+        assert_eq!(*root_status, StatusCode::NOT_FOUND, "an unknown root");
+
+        forget_block_summaries(backend.as_ref());
+        for root in [fixture.anchor_root, fixture.head_root] {
+            assert_eq!(store.api_indexed_block_summary(&root).unwrap(), None);
+        }
+        assert_eq!(header_and_root_answers(&app, &ids).await, indexed);
+
+        let child = phase0_beacon_block(fixture.head_slot + 1, fixture.head_root);
+        let child_root = child.message_hash_tree_root();
+        store
+            .insert_signed_block(child_root, child.clone())
+            .unwrap();
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(child_root))
+            .unwrap();
+        let moved = header_and_root_answers(&app, &["head".to_owned()]).await;
+        let (status, header, _, root) = &moved[0];
+        assert_eq!(*status, StatusCode::OK);
+        assert_eq!(header["data"]["header"], header_of(&child));
+        assert_eq!(root["data"]["root"], format!("0x{child_root:x}"));
+    }
+
+    /// With what a node's own imports leave behind (each block's summary row
+    /// and its payload link), neither route reads a block row at all: both
+    /// rows replaced with bytes no block decodes from, every id still answers
+    /// `200` with the same JSON. A block read anywhere on the path would fail
+    /// there: a `500`, or a flag answered differently.
+    #[tokio::test]
+    async fn an_indexed_imported_block_is_answered_without_its_block_row() {
+        use crate::test_utils::beacon_fixture_on;
+        use ethlambda_storage::{StorageBackend, Table, backend::InMemoryBackend};
+        use ethlambda_types::beacon::fork_choice::BlockPayloadLink;
+        use libssz::SszEncode as _;
+        use std::sync::Arc;
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::default());
+        let fixture = beacon_fixture_on(Arc::clone(&backend), ANCHOR_SLOT);
+        let store = fixture.store.clone();
+        // `on_block` records each imported block's link; a pre-gloas block's
+        // is `PreGloas`, which is what `execution_optimistic` reads first.
+        store.set_payload_link(fixture.anchor_root, ANCHOR_SLOT, BlockPayloadLink::PreGloas);
+        store.set_payload_link(
+            fixture.head_root,
+            fixture.head_slot,
+            BlockPayloadLink::PreGloas,
+        );
+        let app = routes()
+            .merge(super::super::blocks::routes())
+            .with_state(store.clone());
+        let ids: Vec<String> = [
+            "head".to_owned(),
+            "finalized".to_owned(),
+            ANCHOR_SLOT.to_string(),
+            fixture.head_slot.to_string(),
+            format!("0x{:x}", fixture.anchor_root),
+            format!("0x{:x}", fixture.head_root),
+        ]
+        .into();
+        let before = header_and_root_answers(&app, &ids).await;
+
+        let spoiled = [fixture.anchor_root, fixture.head_root]
+            .iter()
+            .map(|root| (root.to_ssz(), vec![0xff; 4]))
+            .collect();
+        let mut batch = backend.begin_write().unwrap();
+        batch.put_batch(Table::BlockHeaders, spoiled).unwrap();
+        batch.commit().unwrap();
+        assert!(
+            store.get_signed_block(&fixture.head_root).is_err(),
+            "the block row no longer decodes"
+        );
+
+        let after = header_and_root_answers(&app, &ids).await;
+        for (id, answer) in ids.iter().zip(&after) {
+            assert_eq!(answer.0, StatusCode::OK, "headers/{id}: {}", answer.1);
+            assert_eq!(answer.2, StatusCode::OK, "blocks/{id}/root: {}", answer.3);
+        }
+        assert_eq!(after, before);
     }
 
     #[tokio::test]

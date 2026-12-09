@@ -23,6 +23,12 @@ carry. Roots are serialized as `0x`-prefixed hex strings on both.
 
 If `--api-port` and `--metrics-port` are equal, all routers are merged onto a single port.
 
+Both servers speak HTTP/1.1, and HTTP/2 over cleartext (`h2c`) to a client
+that opens with HTTP/2's preface (prior knowledge, e.g. `curl
+--http2-prior-knowledge`); there is no TLS and no `Upgrade: h2c`. Every
+accepted connection has `TCP_NODELAY` set, so a small answer is not held back
+by Nagle's algorithm waiting for the client's delayed ACK.
+
 ### What the servers trust
 
 Neither server authenticates its callers. Anyone who can open a connection to
@@ -1264,6 +1270,10 @@ a state the shared resolver names, with its flags:
 
 ### Headers, block attestations and blinded blocks
 
+`GET /eth/v1/beacon/headers/{block_id}` and `GET
+/eth/v1/beacon/blocks/{block_id}/root` read the block's summary row (its
+header fields and signature, ~200 bytes) rather than the whole block, which
+they decode only for a block the index does not cover yet.
 `GET /eth/v1/beacon/headers` reads the all-branch slot and parent index
 ([Data Storage](./data_storage.md#beacon-api-indexes)), so blocks on branches
 that lost are listed too, each with `canonical` (whether the canonical index
@@ -1419,13 +1429,19 @@ finality with no record is optimistic only when it is off the finalized chain.
 
 Heavy work is admitted through bounded gates (`beacon/admission.rs`), before
 it allocates or reaches the blocking pool, and a request that finds its gate
-saturated, with a short queue full or waited out, is a `503`:
+saturated, with a short queue full or waited out, is a `503`. The two read
+gates (blocking jobs and validator duties) queue up to 128 requests, each for
+up to 10 s, so a burst of millisecond reads from a busy client pool waits its
+turn rather than being refused; the memory-heavy gates (state exports, blob
+reconstructions, registry-sized bodies) keep a queue of 4. Each read gate
+alone leaves half the cores free; both full at once can use every core:
 
 | Work | Concurrent |
 |---|---|
 | State rebuilds and slot advances | 2 |
 | Full state exports (`debug/beacon/states`), held until the body is sent | 1 |
-| Blocking jobs: registry scans, large encodings, block and blob reads | `min(4, cores)` |
+| Blocking jobs: registry scans, large encodings, block and blob reads | half the cores, rounded up, 1 to 6 |
+| Validator duties (proposer v1 and v2, attester, sync committee) | half the cores, rounded up, 1 to 6 |
 | Block, blinded block and execution payload envelope publishes | 2 |
 | Submission checks, signatures included: attestations, aggregates, payload attestations, pool operations, execution payload bids | `min(4, cores)` |
 | `/eth/v1/events` subscribers, held for the stream's life | 64 |
@@ -1441,9 +1457,12 @@ flood of publishes is still refused. Validator duty and pool submissions
 (attestation batches, aggregates, payload attestations, operations and
 execution payload bids) run their checks, signatures included, under a
 submission gate of their own, so heavy reads saturating the job gate cannot
-delay or `503` a duty either. The block, blinded block, header, blob and data
-column reads, the fork-choice debug routes' block reads, and the parsing of a
-`POST` body of ids run on the blocking pool under the job gate. A state's root is computed only for
+delay or `503` a duty either. Validator duties run under their own duty gate
+for the same reason: registry reads filling the job gate cannot hold back or
+refuse a validator client's duties, and a flood of duty requests is still
+bounded. The block, blinded block, header, blob and data column reads, the
+fork-choice debug routes' block reads, and the parsing of a `POST` body of ids
+run on the blocking pool under the job gate. A state's root is computed only for
 `.../root` and a `0x` state id, and then on the blocking pool too. A job
 permit is released once its body is encoded, so slow readers cannot hold the
 job gate; a body that may cover the whole registry is held under its own

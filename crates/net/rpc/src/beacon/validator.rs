@@ -44,7 +44,7 @@ use ethlambda_state_transition::beacon::{
     helpers::altair::compute_sync_committee_period,
 };
 
-use crate::beacon::ApiError;
+use crate::beacon::{ApiError, admission::RpcAdmission, body_response, to_json_bytes};
 
 pub(crate) fn routes() -> Router<Store> {
     Router::new()
@@ -127,6 +127,13 @@ struct SyncDuty {
     validator_sync_committee_indices: Vec<String>,
 }
 
+/// `POST /eth/v1/validator/duties/sync/{epoch}`'s answer.
+#[derive(Debug, Serialize)]
+struct SyncDutiesResponse {
+    execution_optimistic: bool,
+    data: Vec<SyncDuty>,
+}
+
 /// `POST /eth/v1/validator/duties/sync/{epoch}`.
 ///
 /// Answered from the head state: its `current_sync_committee` for an epoch in
@@ -142,24 +149,22 @@ struct SyncDuty {
 /// A requested validator that holds no seat is left out of `data`. The
 /// answer is `503` while the node is syncing: the head state's committees are
 /// not yet the chain's.
+///
+/// Computed and encoded under the API's duty gate (see [`duties_response`]).
 async fn post_sync_duties(
     Path(epoch): Path<String>,
     State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
     Extension(sync_status): Extension<SyncStatusController>,
     Json(indices): Json<Vec<String>>,
 ) -> Response {
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
-    let computed = tokio::task::spawn_blocking(move || sync_duties(&store, &epoch, &indices)).await;
-    duties_response(computed)
+    duties_response(admission, move || sync_duties(&store, &epoch, &indices)).await
 }
 
-fn sync_duties(
-    store: &Store,
-    epoch: &str,
-    indices: &[String],
-) -> Result<serde_json::Value, ApiError> {
+fn sync_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec<u8>, ApiError> {
     let epoch = parse_epoch(epoch)?;
     let indices = indices
         .iter()
@@ -233,10 +238,10 @@ fn sync_duties(
         }
     }
 
-    Ok(serde_json::json!({
-        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, head_root),
-        "data": duties,
-    }))
+    to_json_bytes(&SyncDutiesResponse {
+        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, head_root),
+        data: duties,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -602,14 +607,26 @@ pub(crate) fn state_for_epoch(
         .map_err(|_| ApiError::Internal("advancing the head state failed"))
 }
 
-/// Turns a duties computation run on a blocking thread into a response.
-fn duties_response(
-    computed: Result<Result<serde_json::Value, ApiError>, tokio::task::JoinError>,
-) -> Response {
-    match computed {
-        Ok(Ok(body)) => crate::json_response(body),
-        Ok(Err(err)) => err.into_response(),
-        Err(_) => ApiError::Internal("computing the duties failed").into_response(),
+/// Runs `compute`, which computes duties and encodes them as JSON, on the
+/// blocking pool under the API's duty gate (`RpcAdmission::duty_jobs`), and
+/// answers with its body.
+///
+/// The duty gate rather than `jobs`, so registry reads saturating `jobs`
+/// never hold back or refuse a validator client's duties; bounded all the
+/// same, so a flood of duty requests is a `503` rather than an unbounded pile
+/// of blocking tasks, each of which may advance a state. The encoding happens
+/// inside `compute` too, off the async runtime.
+async fn duties_response<F>(admission: Option<Extension<RpcAdmission>>, compute: F) -> Response
+where
+    F: FnOnce() -> Result<Vec<u8>, ApiError> + Send + 'static,
+{
+    match RpcAdmission::of(admission)
+        .duty_jobs
+        .run_blocking(compute)
+        .await
+    {
+        Ok(Ok(body)) => body_response(body.into(), crate::JSON_CONTENT_TYPE),
+        Ok(Err(err)) | Err(err) => err.into_response(),
     }
 }
 
@@ -646,16 +663,28 @@ struct ProposerDuty {
     slot: Slot,
 }
 
+/// Both proposer duties endpoints' answer.
+#[derive(Debug, Serialize)]
+struct ProposerDutiesResponse {
+    dependent_root: H256,
+    execution_optimistic: bool,
+    data: Vec<ProposerDuty>,
+}
+
 /// `GET /eth/v1/validator/duties/proposer/{epoch}`.
 ///
 /// `dependent_root` is v1's definition, the block root at
 /// `compute_start_slot_at_epoch(epoch) - 1` (the genesis block's at epoch 0).
 /// It is what `ethlambda validator` compares across fetches to notice a reorg.
-async fn get_proposer_duties(Path(epoch): Path<String>, State(store): State<Store>) -> Response {
-    let computed =
-        tokio::task::spawn_blocking(move || proposer_duties(&store, &epoch, DependentRoot::V1))
-            .await;
-    duties_response(computed)
+async fn get_proposer_duties(
+    Path(epoch): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+) -> Response {
+    duties_response(admission, move || {
+        proposer_duties(&store, &epoch, DependentRoot::V1)
+    })
+    .await
 }
 
 /// `GET /eth/v2/validator/duties/proposer/{epoch}`: the same duties as v1,
@@ -669,15 +698,16 @@ async fn get_proposer_duties(Path(epoch): Path<String>, State(store): State<Stor
 async fn get_proposer_duties_v2(
     Path(epoch): Path<String>,
     State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
     Extension(sync_status): Extension<SyncStatusController>,
 ) -> Response {
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
-    let computed =
-        tokio::task::spawn_blocking(move || proposer_duties(&store, &epoch, DependentRoot::V2))
-            .await;
-    duties_response(computed)
+    duties_response(admission, move || {
+        proposer_duties(&store, &epoch, DependentRoot::V2)
+    })
+    .await
 }
 
 /// Which definition of a proposer duty's `dependent_root` to answer with.
@@ -716,7 +746,7 @@ fn proposer_duties(
     store: &Store,
     epoch: &str,
     dependent: DependentRoot,
-) -> Result<serde_json::Value, ApiError> {
+) -> Result<Vec<u8>, ApiError> {
     let epoch = parse_epoch(epoch)?;
     let (head_root, head_state) = head(store)?;
     let head_epoch = compute_epoch_at_slot(head_state.slot());
@@ -771,11 +801,11 @@ fn proposer_duties(
         .collect::<Result<Vec<_>, ApiError>>()?;
 
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent.slot(epoch))?;
-    Ok(serde_json::json!({
-        "dependent_root": dependent_root,
-        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, head_root),
-        "data": duties,
-    }))
+    to_json_bytes(&ProposerDutiesResponse {
+        dependent_root,
+        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, head_root),
+        data: duties,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -793,6 +823,14 @@ struct AttesterDuty {
     validator_committee_index: u64,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
     slot: Slot,
+}
+
+/// `POST /eth/v1/validator/duties/attester/{epoch}`'s answer.
+#[derive(Debug, Serialize)]
+struct AttesterDutiesResponse {
+    dependent_root: H256,
+    execution_optimistic: bool,
+    data: Vec<AttesterDuty>,
 }
 
 /// `POST /eth/v1/validator/duties/attester/{epoch}`, with the validator
@@ -821,18 +859,13 @@ struct AttesterDuty {
 async fn post_attester_duties(
     Path(epoch): Path<String>,
     State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
     Json(indices): Json<Vec<String>>,
 ) -> Response {
-    let computed =
-        tokio::task::spawn_blocking(move || attester_duties(&store, &epoch, &indices)).await;
-    duties_response(computed)
+    duties_response(admission, move || attester_duties(&store, &epoch, &indices)).await
 }
 
-fn attester_duties(
-    store: &Store,
-    epoch: &str,
-    indices: &[String],
-) -> Result<serde_json::Value, ApiError> {
+fn attester_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec<u8>, ApiError> {
     let epoch = parse_epoch(epoch)?;
     let wanted = indices
         .iter()
@@ -887,11 +920,11 @@ fn attester_duties(
 
     let dependent_slot = compute_start_slot_at_epoch(epoch.saturating_sub(1)).saturating_sub(1);
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent_slot)?;
-    Ok(serde_json::json!({
-        "dependent_root": dependent_root,
-        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, head_root),
-        "data": duties,
-    }))
+    to_json_bytes(&AttesterDutiesResponse {
+        dependent_root,
+        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, head_root),
+        data: duties,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -3203,6 +3236,92 @@ mod tests {
             let (status, _) = post_sync(state, epoch, &["3"], syncing).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         }
+    }
+
+    // --- duty admission --------------------------------------------------
+
+    /// Every duty route runs under the duty gate and nothing else: with
+    /// `duty_jobs` full each is a `503`, and with `jobs` full instead (what
+    /// registry reads saturate) each still answers, with exactly the
+    /// top-level fields its endpoint defines.
+    #[tokio::test]
+    async fn duties_are_admitted_through_their_own_gate() {
+        use crate::beacon::admission::Gate;
+        let state = fulu_state();
+        let epoch = compute_epoch_at_slot(state.slot());
+        let (store, _root) = beacon_store_at(state);
+        let routes_and_fields: [(&str, &str, &[&str]); 4] = [
+            (
+                "GET",
+                "/eth/v1/validator/duties/proposer",
+                &["data", "dependent_root", "execution_optimistic"],
+            ),
+            (
+                "GET",
+                "/eth/v2/validator/duties/proposer",
+                &["data", "dependent_root", "execution_optimistic"],
+            ),
+            (
+                "POST",
+                "/eth/v1/validator/duties/attester",
+                &["data", "dependent_root", "execution_optimistic"],
+            ),
+            (
+                "POST",
+                "/eth/v1/validator/duties/sync",
+                &["data", "execution_optimistic"],
+            ),
+        ];
+        let full = || Gate::new("full", 1, 0, Duration::ZERO);
+        let duties_full = RpcAdmission {
+            duty_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let jobs_full = RpcAdmission {
+            jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let _duty = duties_full.duty_jobs.try_enter().unwrap();
+        let _job = jobs_full.jobs.try_enter().unwrap();
+
+        let send = |admission: RpcAdmission, method: &str, path: &str| {
+            let app = routes()
+                .with_state(store.clone())
+                .layer(Extension(SyncStatusController::default()))
+                .layer(Extension(admission));
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("{path}/{epoch}"))
+                .header("content-type", "application/json")
+                .body(Body::from(if method == "POST" { "[\"0\"]" } else { "" }))
+                .unwrap();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let content_type = response.headers().get("content-type").cloned();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                (status, content_type, json)
+            }
+        };
+        for (method, path, fields) in routes_and_fields {
+            let (status, _, _) = send(duties_full.clone(), method, path).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+
+            let (status, content_type, json) = send(jobs_full.clone(), method, path).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {json}");
+            assert_eq!(content_type.unwrap(), crate::JSON_CONTENT_TYPE, "{path}");
+            let mut keys: Vec<&str> = json
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, fields, "{path}");
+            assert!(json["execution_optimistic"].is_boolean(), "{path}");
+        }
+        assert_eq!(jobs_full.jobs.available(), 0, "jobs stayed full throughout");
     }
 
     // --- liveness --------------------------------------------------------

@@ -447,6 +447,25 @@ fn storage(err: crate::api::Error) -> Error {
     Error::Storage(err)
 }
 
+/// The summary row indexed for the block at `root`, read through `view`;
+/// `None` when no row is indexed for it, whether or not the block is stored.
+/// Never derived from the block row, so this costs one ~200-byte read.
+///
+/// Read failures and rows that do not decode are errors, never a `None`.
+pub(crate) fn indexed_block_summary_in(
+    view: &dyn StorageReadView,
+    root: &H256,
+) -> Result<Option<BlockSummary>, Error> {
+    match view
+        .read_with(Table::Metadata, &block_key(root), BlockSummary::decode)
+        .map_err(storage)?
+    {
+        Some(Some(summary)) => Ok(Some(summary)),
+        Some(None) => Err(Error::CorruptIndex(format!("block summary {root}"))),
+        None => Ok(None),
+    }
+}
+
 impl Store {
     /// The summary of the block at `root`: its index row, or, for a block
     /// written before the index existed (or by a build without it), derived
@@ -454,19 +473,25 @@ impl Store {
     ///
     /// Read failures and rows that do not decode are errors, never a `None`.
     pub fn api_block_summary(&self, root: &H256) -> Result<Option<BlockSummary>, Error> {
-        let view = self.backend_ref().begin_read().map_err(storage)?;
-        let indexed = view
-            .read_with(Table::Metadata, &block_key(root), BlockSummary::decode)
-            .map_err(storage)?;
-        match indexed {
-            Some(Some(summary)) => return Ok(Some(summary)),
-            Some(None) => return Err(Error::CorruptIndex(format!("block summary {root}"))),
-            None => {}
+        if let Some(summary) = self.api_indexed_block_summary(root)? {
+            return Ok(Some(summary));
         }
-        drop(view);
         Ok(self
             .get_signed_block(root)?
             .map(|block| BlockSummary::of(&block)))
+    }
+
+    /// The summary row indexed for the block at `root` alone, never derived
+    /// from the block: `None` when no row is indexed for it, which a block
+    /// written before the index existed still is until the backfill reaches
+    /// it. For a caller that needs only a few of the summary's fields and has
+    /// a cheaper way to them than [`Store::api_block_summary`]'s fallback,
+    /// which decodes the whole block and hashes its body.
+    ///
+    /// Read failures and rows that do not decode are errors, never a `None`.
+    pub fn api_indexed_block_summary(&self, root: &H256) -> Result<Option<BlockSummary>, Error> {
+        let view = self.backend_ref().begin_read().map_err(storage)?;
+        indexed_block_summary_in(view.as_ref(), root)
     }
 
     /// Every indexed block root at `slot`, on any branch, in root order.

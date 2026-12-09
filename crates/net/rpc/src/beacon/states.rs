@@ -28,12 +28,15 @@ use ethlambda_types::beacon::{
     primitives::{BlsPubkey, Epoch, Gwei, ValidatorIndex},
     signing::compute_epoch_at_slot,
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    ser::{Error as _, SerializeSeq as _},
+};
 
 use crate::{
     beacon::{
-        ApiError, Envelope, accepted_encoding, admission::RpcAdmission, body_response,
-        to_json_bytes,
+        ApiError, Envelope, Flagged, accepted_encoding, admission::RpcAdmission, body_response,
+        to_json_bytes, to_json_bytes_with_capacity,
     },
     shared::{
         content::{Encoding, with_consensus_version},
@@ -365,6 +368,81 @@ struct ValidatorEntry<'a> {
     validator: &'a Validator,
 }
 
+/// About the JSON size of one mainnet [`ValidatorEntry`] (~490 bytes: two
+/// hex keys, four epochs, two gwei amounts), what a validators body is
+/// pre-sized by.
+const VALIDATOR_ENTRY_JSON_BYTES: usize = 512;
+
+/// The most entries a validators body is pre-sized for (16 MiB). The real
+/// count is not known before the status filter runs, so a larger body grows
+/// past this as it is written rather than reserving the whole registry's
+/// size for a filter that may keep a handful.
+const PRESIZED_VALIDATOR_ENTRIES: usize = 32_768;
+
+/// The `data` list of a validators response: the entries at `indices`
+/// (ascending, or every validator when `None`) whose status `statuses`
+/// selects, each serialized straight from the state as it is found.
+///
+/// Nothing is collected first: the whole registry on mainnet is millions of
+/// entries, and building them as a list (or, worse, a `serde_json::Value`
+/// tree) before encoding cost far more than the encoding itself.
+struct ValidatorsView<'a> {
+    state: &'a BeaconState,
+    indices: Option<&'a BTreeSet<u64>>,
+    statuses: StatusFilter,
+    epoch: Epoch,
+}
+
+impl<'a> ValidatorsView<'a> {
+    /// The entry for the validator at `index`, if the filter keeps it.
+    fn entry(
+        &self,
+        index: ValidatorIndex,
+        validator: &'a Validator,
+        balance: Gwei,
+    ) -> Option<ValidatorEntry<'a>> {
+        let status = ValidatorStatus::of(validator, balance, self.epoch);
+        self.statuses.selects(status).then_some(ValidatorEntry {
+            index,
+            balance,
+            status: status.name(),
+            validator,
+        })
+    }
+}
+
+impl Serialize for ValidatorsView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(indices) = self.indices else {
+            let every = self
+                .state
+                .iter_validators()
+                .zip(self.state.iter_balances())
+                .enumerate();
+            return serializer.collect_seq(every.filter_map(|(index, (validator, balance))| {
+                self.entry(index as ValidatorIndex, validator, balance)
+            }));
+        };
+        let mut seq = serializer.serialize_seq(None)?;
+        for &index in indices {
+            // `validators_body` checks the two lengths agree before encoding,
+            // and every index here is below the registry's length, so this
+            // only fires on a state that breaks both.
+            let (Ok(validator), Ok(balance)) =
+                (self.state.validator(index), self.state.balance(index))
+            else {
+                return Err(S::Error::custom(
+                    "the registry and balances disagree in length",
+                ));
+            };
+            if let Some(entry) = self.entry(index, validator, balance) {
+                seq.serialize_element(&entry)?;
+            }
+        }
+        seq.end()
+    }
+}
+
 /// `GET .../validators?id=…&status=…`. Each parameter may repeat, and each
 /// value may itself be a comma-separated list. More than
 /// [`MAX_GET_VALIDATOR_IDS`] ids is a `414`, as the Beacon API specifies; the
@@ -516,49 +594,31 @@ async fn validators_body(
     let whole_registry = super::admission::may_cover_registry(ids.len());
     let encode = move || {
         let state = resolved.state.as_ref();
-        let epoch = compute_epoch_at_slot(state.slot());
-        let keep = |status: ValidatorStatus| statuses.selects(status);
-        let mut entries = Vec::new();
-        if ids.is_empty() {
-            for (index, (validator, balance)) in state
-                .iter_validators()
-                .zip(state.iter_balances())
-                .enumerate()
-            {
-                let status = ValidatorStatus::of(validator, balance, epoch);
-                if keep(status) {
-                    entries.push(ValidatorEntry {
-                        index: index as ValidatorIndex,
-                        balance,
-                        status: status.name(),
-                        validator,
-                    });
-                }
-            }
-        } else {
-            for index in selected_indices(&store, state, &ids) {
-                let (Ok(validator), Ok(balance)) = (state.validator(index), state.balance(index))
-                else {
-                    return Err(ApiError::Internal(
-                        "the registry and balances disagree in length",
-                    ));
-                };
-                let status = ValidatorStatus::of(validator, balance, epoch);
-                if keep(status) {
-                    entries.push(ValidatorEntry {
-                        index,
-                        balance,
-                        status: status.name(),
-                        validator,
-                    });
-                }
-            }
+        // Checked before anything is encoded, so a mismatch is this `500`
+        // and never a body cut short or a registry silently truncated.
+        if state.validator_count() != state.iter_balances().len() {
+            return Err(ApiError::Internal(
+                "the registry and balances disagree in length",
+            ));
         }
-        to_json_bytes(&serde_json::json!({
-            "execution_optimistic": resolved.execution_optimistic,
-            "finalized": resolved.finalized,
-            "data": entries,
-        }))
+        let selected = (!ids.is_empty()).then(|| selected_indices(&store, state, &ids));
+        let expected = selected
+            .as_ref()
+            .map_or(state.validator_count(), BTreeSet::len);
+        let capacity = expected.min(PRESIZED_VALIDATOR_ENTRIES) * VALIDATOR_ENTRY_JSON_BYTES;
+        to_json_bytes_with_capacity(
+            &Flagged {
+                execution_optimistic: resolved.execution_optimistic,
+                finalized: resolved.finalized,
+                data: ValidatorsView {
+                    state,
+                    indices: selected.as_ref(),
+                    statuses,
+                    epoch: compute_epoch_at_slot(state.slot()),
+                },
+            },
+            capacity,
+        )
     };
     // The job permit is released once the body is encoded: a client that
     // reads it slowly must not hold one of the gate's few permits, which the
@@ -1151,6 +1211,176 @@ mod tests {
             assert_eq!(active["data"].as_array().unwrap().len(), COUNT);
             let exited = body_json(post(serde_json::json!({ "statuses": ["exited"] })).await).await;
             assert!(exited["data"].as_array().unwrap().is_empty());
+        }
+
+        /// A state whose validators span the lifecycle: one each pending
+        /// (twice), exiting, slashed while active, exited (twice) and
+        /// withdrawn, around ones still active.
+        fn state_with_every_status() -> BeaconState {
+            let mut state = with_signing_validators_at(ForkName::Fulu, COUNT);
+            let later = compute_epoch_at_slot(state.slot()) + 10;
+            let now = compute_epoch_at_slot(state.slot());
+            let mut set = |index: u64, edit: &dyn Fn(&mut Validator)| {
+                edit(state.validator_mut(index).unwrap());
+            };
+            set(1, &|v| {
+                v.activation_epoch = later;
+                v.activation_eligibility_epoch = FAR_FUTURE_EPOCH;
+            });
+            set(2, &|v| {
+                v.activation_epoch = later;
+                v.activation_eligibility_epoch = now;
+            });
+            set(3, &|v| v.exit_epoch = later);
+            set(4, &|v| {
+                v.exit_epoch = later;
+                v.slashed = true;
+            });
+            set(5, &|v| {
+                v.exit_epoch = now;
+                v.withdrawable_epoch = later;
+            });
+            set(6, &|v| {
+                v.exit_epoch = now;
+                v.withdrawable_epoch = later;
+                v.slashed = true;
+            });
+            set(7, &|v| {
+                v.exit_epoch = now;
+                v.withdrawable_epoch = now;
+            });
+            *state.balance_mut(7).unwrap() = 0;
+            state
+        }
+
+        /// What the list endpoint answered before it streamed: the matching
+        /// entries collected, then encoded through a `serde_json::json!`
+        /// tree. Kept as the reference the streamed body must parse equal to.
+        fn collected(
+            state: &BeaconState,
+            ids: Option<&[u64]>,
+            statuses: &[&str],
+            flags: &serde_json::Value,
+        ) -> serde_json::Value {
+            let statuses = statuses
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>();
+            let filter = StatusFilter::parse(&statuses).unwrap();
+            let epoch = compute_epoch_at_slot(state.slot());
+            // An id past the registry names no validator and is left out.
+            let count = state.validator_count() as u64;
+            let indices: Vec<u64> = match ids {
+                Some(ids) => ids
+                    .iter()
+                    .copied()
+                    .filter(|index| *index < count)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                None => (0..count).collect(),
+            };
+            let entries: Vec<ValidatorEntry> = indices
+                .into_iter()
+                .filter_map(|index| {
+                    let validator = state.validator(index).unwrap();
+                    let balance = state.balance(index).unwrap();
+                    let status = ValidatorStatus::of(validator, balance, epoch);
+                    filter.selects(status).then_some(ValidatorEntry {
+                        index,
+                        balance,
+                        status: status.name(),
+                        validator,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "execution_optimistic": flags["execution_optimistic"],
+                "finalized": flags["finalized"],
+                "data": entries,
+            })
+        }
+
+        /// The streamed list parses to exactly what the collected encoding
+        /// gave, for the whole registry and for named ids, filtered and not.
+        /// Only the order of an object's keys differs: the typed encoding
+        /// writes them as declared, the `json!` tree sorted them.
+        #[tokio::test]
+        async fn the_streamed_list_is_the_json_the_collected_one_was() {
+            let state = state_with_every_status();
+            let (store, _root) = beacon_store_at(state.clone());
+            let app = routes().with_state(store);
+            let cases: [(Option<&[u64]>, &[&str]); 6] = [
+                (None, &[]),
+                (None, &["pending"]),
+                (None, &["active_exiting", "withdrawal"]),
+                (None, &["exited_slashed"]),
+                (Some(&[7, 1, 3, 1, 99]), &[]),
+                (Some(&[0, 2, 4, 6]), &["active"]),
+            ];
+            let mut statuses_seen = HashSet::new();
+            for (ids, statuses) in cases {
+                let mut body = serde_json::Map::new();
+                if let Some(ids) = ids {
+                    let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+                    body.insert("ids".into(), serde_json::json!(ids));
+                }
+                body.insert("statuses".into(), serde_json::json!(statuses));
+                let request = Request::post("/eth/v1/beacon/states/head/validators")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::Value::Object(body).to_string()))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{ids:?} {statuses:?}");
+                assert_eq!(
+                    response.headers().get("content-type").unwrap(),
+                    crate::JSON_CONTENT_TYPE
+                );
+                let json = body_json(response).await;
+                assert_eq!(
+                    json,
+                    collected(&state, ids, statuses, &json),
+                    "{ids:?} {statuses:?}"
+                );
+                for entry in json["data"].as_array().unwrap() {
+                    statuses_seen.insert(entry["status"].as_str().unwrap().to_owned());
+                }
+            }
+            assert_eq!(statuses_seen.len(), 8, "the cases cover {statuses_seen:?}");
+        }
+
+        /// A registry and a balance list of different lengths is a `500`
+        /// naming the disagreement, for the whole registry and for named ids
+        /// alike, never a list cut at the shorter of the two.
+        #[tokio::test]
+        async fn a_registry_and_balances_of_different_lengths_is_a_500() {
+            let mut state = with_signing_validators_at(ForkName::Fulu, COUNT);
+            let BeaconState::Fulu(fulu) = &mut state else {
+                unreachable!("built as fulu")
+            };
+            fulu.balances.push(1).unwrap();
+            let (store, _root) = beacon_store_at(state);
+            let app = routes().with_state(store);
+            for body in [serde_json::json!({}), serde_json::json!({ "ids": ["1"] })] {
+                let request = Request::post("/eth/v1/beacon/states/head/validators")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "{body}"
+                );
+                let json = body_json(response).await;
+                assert!(
+                    json["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("the registry and balances disagree in length"),
+                    "{json}"
+                );
+            }
         }
 
         #[tokio::test]

@@ -337,10 +337,24 @@ pub(crate) fn body_response(body: axum::body::Body, content_type: &'static str) 
 
 /// `value` as JSON bytes, or a `500` naming nothing about it.
 pub(crate) fn to_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, ApiError> {
-    serde_json::to_vec(value).map_err(|err| {
-        tracing::error!(%err, "Encoding a Beacon API response failed");
-        ApiError::Internal("encoding the response failed")
-    })
+    serde_json::to_vec(value).map_err(encoding_failed)
+}
+
+/// [`to_json_bytes`] into a buffer that starts with room for `capacity`
+/// bytes, for a body whose size is known roughly beforehand, so it is not
+/// grown (and copied) one doubling at a time from empty.
+pub(crate) fn to_json_bytes_with_capacity<T: Serialize>(
+    value: &T,
+    capacity: usize,
+) -> Result<Vec<u8>, ApiError> {
+    let mut bytes = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut bytes, value).map_err(encoding_failed)?;
+    Ok(bytes)
+}
+
+fn encoding_failed(err: serde_json::Error) -> ApiError {
+    tracing::error!(%err, "Encoding a Beacon API response failed");
+    ApiError::Internal("encoding the response failed")
 }
 
 /// Report an object the API accepted on the event stream, when the node has an

@@ -44,6 +44,12 @@
 //! operation or execution payload bid run under a `submission_jobs` permit,
 //! never a `jobs` one, so heavy reads saturating `jobs` cannot delay a duty
 //! or answer it `503`. Bounded with the same queue and deadline.
+//!
+//! Validator duties are admitted apart too. Proposer, attester and sync
+//! committee duties (which can advance a state or derive every committee of
+//! an epoch) run under a `duty_jobs` permit, so a validator client asking for
+//! its duties never queues behind registry reads filling `jobs`, and a flood
+//! of duty requests is still bounded and refused like the rest.
 
 use std::{
     convert::Infallible,
@@ -182,6 +188,9 @@ pub(crate) struct AdmissionLimits {
     /// Concurrent blocking API jobs: registry scans, large serializations,
     /// block reads.
     pub(crate) jobs: usize,
+    /// Concurrent validator duty computations (proposer, attester and sync
+    /// committee duties).
+    pub(crate) duty_jobs: usize,
     /// Concurrent block, blinded block and execution payload envelope
     /// publishes, from the body's decode to the last check.
     pub(crate) publish_jobs: usize,
@@ -210,7 +219,8 @@ impl Default for AdmissionLimits {
         Self {
             state_reconstructions: 2,
             state_exports: 1,
-            jobs: parallelism.clamp(1, 4),
+            jobs: half_the_cores(parallelism),
+            duty_jobs: half_the_cores(parallelism),
             publish_jobs: 2,
             submission_jobs: parallelism.clamp(1, 4),
             event_subscribers: 64,
@@ -218,6 +228,17 @@ impl Default for AdmissionLimits {
             large_responses: 2,
         }
     }
+}
+
+/// Half of `parallelism`, rounded up, between 1 and 6: what each of the API's
+/// two read gates (`jobs` and `duty_jobs`) may run at once. Either gate alone
+/// leaves half the cores to the chain actor and p2p; both full at once can
+/// take every core of a host with twelve or fewer, which needs registry reads
+/// and a duty flood together. A single core still serves one of each at a
+/// time, and past twelve cores more readers would only contend for the same
+/// store.
+fn half_the_cores(parallelism: usize) -> usize {
+    parallelism.div_ceil(2).clamp(1, 6)
 }
 
 /// The most validators a request may name and still have its body encoded
@@ -234,6 +255,14 @@ pub(crate) fn may_cover_registry(ids: usize) -> bool {
 
 /// How many requests may queue behind a busy gate.
 const MAX_WAITING: usize = 32;
+/// How many requests may queue behind the two read gates, `jobs` and
+/// `duty_jobs`. Most `jobs` reads (headers, roots, blocks, balances) take
+/// milliseconds, so a burst of them drains well inside `MAX_WAIT`, and the
+/// queue is deeper than the connections a busy client pool keeps open, so
+/// such a burst waits its turn rather than being refused. Slower work (a
+/// whole-registry encoding, a duty request that advances a state or derives
+/// an epoch's committees) still waits at most `MAX_WAIT` before its `503`.
+const MAX_READ_WAITING: usize = 128;
 /// How long a queued request waits before it is a `503`.
 const MAX_WAIT: Duration = Duration::from_secs(10);
 /// How long a queued state export waits: one export can take seconds to
@@ -247,6 +276,7 @@ pub(crate) struct RpcAdmission {
     pub(crate) state_reconstructions: Gate,
     pub(crate) state_exports: Gate,
     pub(crate) jobs: Gate,
+    pub(crate) duty_jobs: Gate,
     pub(crate) publish_jobs: Gate,
     pub(crate) submission_jobs: Gate,
     pub(crate) event_subscribers: Gate,
@@ -264,7 +294,8 @@ impl RpcAdmission {
                 MAX_WAIT,
             ),
             state_exports: Gate::new("state_exports", limits.state_exports, 4, MAX_EXPORT_WAIT),
-            jobs: Gate::new("jobs", limits.jobs, MAX_WAITING, MAX_WAIT),
+            jobs: Gate::new("jobs", limits.jobs, MAX_READ_WAITING, MAX_WAIT),
+            duty_jobs: Gate::new("duty_jobs", limits.duty_jobs, MAX_READ_WAITING, MAX_WAIT),
             publish_jobs: Gate::new("publish_jobs", limits.publish_jobs, MAX_WAITING, MAX_WAIT),
             submission_jobs: Gate::new(
                 "submission_jobs",
@@ -628,6 +659,29 @@ mod tests {
         assert!(saturated.publish_jobs.try_enter().is_err());
         drop(job);
         assert_eq!(saturated.jobs.run_blocking(|| 1).await.unwrap(), 1);
+    }
+
+    /// Half the cores, rounded up, never none and never more than six.
+    #[test]
+    fn the_read_gates_take_half_the_cores() {
+        for (parallelism, permits) in [(1, 1), (2, 1), (3, 2), (4, 2), (8, 4), (12, 6), (64, 6)] {
+            assert_eq!(half_the_cores(parallelism), permits, "{parallelism} cores");
+        }
+        assert_eq!(half_the_cores(0), 1, "an unknown count still admits one");
+    }
+
+    /// The read gates queue `MAX_READ_WAITING` requests; the gates for
+    /// memory-heavy work keep their short queues.
+    #[test]
+    fn only_the_read_gates_queue_deep() {
+        let admission = RpcAdmission::default();
+        assert_eq!(admission.jobs.max_waiting, MAX_READ_WAITING);
+        assert_eq!(admission.duty_jobs.max_waiting, MAX_READ_WAITING);
+        assert_eq!(admission.state_exports.max_waiting, 4);
+        assert_eq!(admission.large_responses.max_waiting, 4);
+        assert_eq!(admission.blob_reconstructions.max_waiting, 4);
+        assert_eq!(admission.publish_jobs.max_waiting, MAX_WAITING);
+        assert_eq!(admission.state_reconstructions.max_waiting, MAX_WAITING);
     }
 
     /// The body holds its permit until it has been read to the end.
