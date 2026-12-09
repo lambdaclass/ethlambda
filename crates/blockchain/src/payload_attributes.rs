@@ -54,7 +54,7 @@ use ethlambda_storage::{CacheKey, Chain, PubkeyIndexCache, Store};
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{
-    BeaconState, SignedBeaconBlock,
+    BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
     gloas::{ExecutionRequests, SignedProposerPreferences},
 };
 use ethlambda_types::beacon::fork::ForkName;
@@ -504,12 +504,20 @@ fn prepare_gloas_proposal_on(
         Ok(Some(SignedBeaconBlock::Gloas(_)))
     );
     let parent_requests = if build_on_full && head_is_gloas {
-        store
+        let envelope = store
             .get_execution_payload_envelope(&head_root)
             .map_err(|_| ProposalError::Internal("store read failed"))?
-            .ok_or(ProposalError::ParentEnvelopeMissing)?
-            .message
-            .execution_requests
+            .ok_or(ProposalError::ParentEnvelopeMissing)?;
+        // A gloas block's stored envelope is gloas's container: the store
+        // keeps each as its block's fork's.
+        match envelope {
+            SignedExecutionPayloadEnvelope::Gloas(envelope) => envelope.message.execution_requests,
+            SignedExecutionPayloadEnvelope::Heze(_) => {
+                return Err(ProposalError::Internal(
+                    "a gloas head's envelope is not a gloas envelope",
+                ));
+            }
+        }
     } else {
         ExecutionRequests::default()
     };

@@ -83,7 +83,8 @@ A gloas block's execution payload is not in the block, so a node anchored on
 one holds the block and state but not the payload its children may build on.
 Once the chain actor is running, a node that anchored on a gloas block with no
 stored envelope asks the checkpoint URLs for it, in order:
-`GET /eth/v1/beacon/execution_payload_envelopes/{anchor_root}` as SSZ. A
+`GET /eth/v1/beacon/execution_payload_envelopes/{anchor_root}` as SSZ, decoded
+as the anchor block's fork's container (gloas's envelope or heze's). A
 success is handed to the chain actor as `new_execution_payload_envelope`, the
 same entry a gossiped envelope takes, so the bid check, the column check and
 the verification all apply. The fetch runs in the background and never delays

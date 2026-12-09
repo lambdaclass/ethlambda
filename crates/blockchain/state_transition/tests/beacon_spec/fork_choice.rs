@@ -123,8 +123,8 @@ use std::sync::Arc;
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
-    BeaconState, Checkpoint, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, fulu,
-    gloas, phase0,
+    BeaconState, Checkpoint, SignedBeaconBlock, SignedExecutionPayloadEnvelope, altair, bellatrix,
+    capella, deneb, electra, fulu, gloas, phase0,
 };
 use ethlambda_state_transition::beacon::fast_confirmation::{
     self, FastConfirmationStore, FastConfirmationVariables,
@@ -632,7 +632,10 @@ fn apply_execution_step(
     }
 
     if let Some(name) = &step.execution_payload {
-        let signed_envelope: gloas::SignedExecutionPayloadEnvelope = decode(case, name)?;
+        // The envelope is the case's fork's container, like its blocks.
+        let signed_envelope =
+            SignedExecutionPayloadEnvelope::from_ssz(case.fork, &case.ssz_bytes(name))
+                .map_err(|err| format!("decoding {name}: {err:?}"))?;
         // The format names no sampled columns for this step, so the evidence
         // is the empty retrieval, which reads as available.
         return expect_outcome(

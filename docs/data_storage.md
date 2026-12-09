@@ -134,7 +134,7 @@ The thirteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
 | `LiveChain`        | slot ‖ root                 | `parent_root`                             | yes: below finalized             |
 | `DataColumns`      | slot ‖ root ‖ column_index  | `DataColumnSidecar` (SSZ-encoded)         | no (see [DataColumns](#datacolumns) below) |
 | `PendingDataColumns` | slot ‖ root ‖ column_index | `DataColumnSidecar` (SSZ-encoded), unverified | yes: on replay, below finalized, and wholly at startup |
-| `ExecutionPayloadEnvelopes` | slot ‖ root          | gloas `SignedExecutionPayloadEnvelope` (SSZ), verified only | no: beacon block rows are kept too |
+| `ExecutionPayloadEnvelopes` | slot ‖ root          | `SignedExecutionPayloadEnvelope` (SSZ) as its block's fork's container (gloas or heze), verified only | no: beacon block rows are kept too |
 | `BlockTimeliness`  | root                        | one byte per timeliness deadline (0 or 1), gloas blocks only | no |
 | `BeaconUnrealizedJustifications` | root | `(slot, Checkpoint)` (beacon only) | yes: below the finalized block's own slot (see [below](#beaconunrealizedjustifications)) |
 
@@ -528,9 +528,12 @@ the node runs unattended before a pruner exists.
 
 ### ExecutionPayloadEnvelopes and BlockTimeliness
 
-Gloas only. A row in `ExecutionPayloadEnvelopes` exists for an envelope that
+Gloas and later. A row in `ExecutionPayloadEnvelopes` exists for an envelope that
 passed verification, keyed by the slot of the block it fulfills (the envelope
-has no slot of its own) so a by-range handler can scan a slot window. The
+has no slot of its own) so a by-range handler can scan a slot window. The row
+has no fork tag: gloas's and heze's envelopes are different containers, and a
+reader takes the fork from the tag of the block's own `BlockHeaders` row, since
+an envelope is only ever stored for a block of its fork. The
 table is the durable form of the store's `verified_payloads` set. Losing that
 set on restart would silently drop every full payload branch from fork choice.
 `BlockTimeliness` is the durable form of the gloas part of `block_timeliness`.

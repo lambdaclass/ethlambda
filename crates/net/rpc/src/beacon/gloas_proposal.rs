@@ -1329,7 +1329,9 @@ async fn post_envelope_emitting(
 
     // Signature and the columns' proofs are CPU-bound; off the runtime.
     let commitments: Vec<_> = bid.blob_kzg_commitments.iter().copied().collect();
-    let envelope_for_check = signed.clone();
+    // The gloas envelope this endpoint decodes, as the fork-tagged type the
+    // checks and the network take.
+    let envelope_for_check = containers::SignedExecutionPayloadEnvelope::Gloas(signed.clone());
     let (store_for_check, config) = (store.clone(), store.config());
     let checked = tokio::task::spawn_blocking(move || {
         if !verify_execution_payload_envelope_signature(&post_state, &envelope_for_check)
@@ -1407,7 +1409,7 @@ async fn post_envelope_emitting(
         block_root,
     };
     if p2p
-        .publish_execution_payload_envelope(Box::new(signed), sidecars)
+        .publish_execution_payload_envelope(Box::new(signed.into()), sidecars)
         .is_err()
     {
         return ApiError::Internal("the network actor is not running").into_response();

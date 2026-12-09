@@ -51,7 +51,9 @@ use crate::beacon::bls::{self, SignatureSet};
 use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::shared::DepositMessage;
-use crate::beacon::containers::{BeaconState, capella, gloas, heze};
+use crate::beacon::containers::{
+    BeaconState, SignedExecutionPayloadEnvelope, capella, gloas, heze,
+};
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::helpers::accessors::{
     ActiveBalanceCache, ActiveBalanceCacheExt, CommitteeCache, CommitteeCacheExt, PubkeyIndexCache,
@@ -674,9 +676,9 @@ pub fn get_execution_requests_list(requests: &gloas::ExecutionRequests) -> Vec<V
 /// which this reports rather than folding into "signature invalid".
 pub fn verify_execution_payload_envelope_signature(
     state: &BeaconState,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
 ) -> Result<bool> {
-    let builder_index = signed_envelope.message.builder_index;
+    let builder_index = signed_envelope.builder_index();
     let pubkey = if builder_index == constants::BUILDER_INDEX_SELF_BUILD {
         let validator_index = state.latest_block_header().proposer_index;
         state.validator(validator_index)?.pubkey
@@ -693,11 +695,11 @@ pub fn verify_execution_payload_envelope_signature(
     };
 
     let domain = get_domain(state, constants::DOMAIN_BEACON_BUILDER, None);
-    let signing_root = compute_signing_root(signed_envelope.message.hash_tree_root(), domain);
+    let signing_root = compute_signing_root(signed_envelope.message_root(), domain);
     Ok(bls::verify(
         &pubkey,
         signing_root,
-        &signed_envelope.signature,
+        &signed_envelope.signature(),
     ))
 }
 
@@ -718,12 +720,21 @@ pub fn verify_execution_payload_envelope_signature(
 /// engine's own opaque verdict.
 pub fn verify_execution_payload_envelope(
     state: &BeaconState,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
     config: &Config,
     engine: &ExecutionEngine,
 ) -> Result<()> {
-    let envelope = &signed_envelope.message;
-    let payload = &envelope.payload;
+    let payload = signed_envelope.payload();
+
+    // The envelope is its block's fork's container. Heze's differs from
+    // gloas's only in its requests, and the bid's commitment to them would
+    // tell the two apart on its own (the containers have different roots
+    // even when empty); this says so before any other check reads the
+    // message.
+    verify(
+        signed_envelope.fork() == state.fork_name(),
+        "verify_execution_payload_envelope: the envelope is the state's fork's container",
+    )?;
 
     // Verify signature.
     verify(
@@ -751,11 +762,11 @@ pub fn verify_execution_payload_envelope(
     let mut header = state.latest_block_header().clone();
     header.state_root = state.compute_state_root();
     verify(
-        envelope.beacon_block_root == header.hash_tree_root(),
+        signed_envelope.beacon_block_root() == header.hash_tree_root(),
         "verify_execution_payload_envelope: envelope.beacon_block_root == hash_tree_root(header)",
     )?;
     verify(
-        envelope.parent_beacon_block_root == state.latest_block_header().parent_root,
+        signed_envelope.parent_beacon_block_root() == state.latest_block_header().parent_root,
         "verify_execution_payload_envelope: envelope.parent_beacon_block_root == state.latest_block_header.parent_root",
     )?;
 
@@ -763,7 +774,7 @@ pub fn verify_execution_payload_envelope(
     let inner = gloas_state_ref(state, "verify_execution_payload_envelope")?;
     let bid = &inner.latest_execution_payload_bid;
     verify(
-        envelope.builder_index == bid.builder_index,
+        signed_envelope.builder_index() == bid.builder_index,
         "verify_execution_payload_envelope: envelope.builder_index == bid.builder_index",
     )?;
     verify(
@@ -779,7 +790,7 @@ pub fn verify_execution_payload_envelope(
         "verify_execution_payload_envelope: payload.block_hash == bid.block_hash",
     )?;
     verify(
-        envelope.execution_requests.hash_tree_root() == bid.execution_requests_root,
+        signed_envelope.execution_requests_root() == bid.execution_requests_root,
         "verify_execution_payload_envelope: hash_tree_root(envelope.execution_requests) == bid.execution_requests_root",
     )?;
 
@@ -990,6 +1001,20 @@ pub fn process_execution_payload_bid(
     *gloas_state(state, "process_execution_payload_bid")?.latest_execution_payload_bid = bid;
 
     Ok(())
+}
+
+/// `get_execution_requests_list` of an envelope's requests, by its own fork's
+/// function: heze's list carries the two registration request types gloas's
+/// has no field for.
+pub fn envelope_execution_requests_list(envelope: &SignedExecutionPayloadEnvelope) -> Vec<Vec<u8>> {
+    match envelope {
+        SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+            get_execution_requests_list(&envelope.message.execution_requests)
+        }
+        SignedExecutionPayloadEnvelope::Heze(envelope) => {
+            super::heze::get_execution_requests_list(&envelope.message.execution_requests)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2389,7 +2414,7 @@ mod tests {
         state: &BeaconState,
         secret: &blst::min_pk::SecretKey,
         message: gloas::ExecutionPayloadEnvelope,
-    ) -> gloas::SignedExecutionPayloadEnvelope {
+    ) -> SignedExecutionPayloadEnvelope {
         let domain = get_domain(state, constants::DOMAIN_BEACON_BUILDER, None);
         let signing_root = compute_signing_root(message.hash_tree_root(), domain);
         let signature = BlsSignature(
@@ -2397,7 +2422,7 @@ mod tests {
                 .sign(signing_root.as_slice(), bls::DST, &[])
                 .to_bytes(),
         );
-        gloas::SignedExecutionPayloadEnvelope { message, signature }
+        gloas::SignedExecutionPayloadEnvelope { message, signature }.into()
     }
 
     #[test]

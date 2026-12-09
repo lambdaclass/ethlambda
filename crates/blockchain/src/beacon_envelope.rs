@@ -58,9 +58,12 @@ use ethlambda_state_transition::beacon::fork_choice::{
 use ethlambda_state_transition::beacon::stf::ExecutionEngine;
 use ethlambda_state_transition::beacon::stf::gloas as stf_gloas;
 use ethlambda_types::ShortRoot;
-use ethlambda_types::beacon::containers::{SignedBeaconBlock, gloas};
+use ethlambda_types::beacon::containers::{
+    SignedBeaconBlock, SignedExecutionPayloadEnvelope, gloas,
+};
+use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::KzgCommitment;
-use ethlambda_types::primitives::{H256, HashTreeRoot as _};
+use ethlambda_types::primitives::H256;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::import_timing::ImportTimings;
@@ -146,7 +149,7 @@ pub(crate) const MAX_REJECTED_ENVELOPES: usize = 64;
 
 /// An envelope the actor is holding until it can be verified.
 pub(crate) struct HeldEnvelope {
-    envelope: gloas::SignedExecutionPayloadEnvelope,
+    envelope: SignedExecutionPayloadEnvelope,
     /// The envelope's own root, which tells a re-delivery from a different
     /// envelope for the same block.
     envelope_root: H256,
@@ -161,13 +164,15 @@ pub(crate) struct HeldEnvelope {
 }
 
 impl HeldEnvelope {
+    /// `envelope` is either fork's container, or the fork-tagged type.
     pub(crate) fn new(
-        envelope: gloas::SignedExecutionPayloadEnvelope,
+        envelope: impl Into<SignedExecutionPayloadEnvelope>,
         slot: u64,
         event_ms: u64,
     ) -> Self {
+        let envelope = envelope.into();
         Self {
-            envelope_root: envelope.hash_tree_root(),
+            envelope_root: envelope.signed_root(),
             envelope,
             slot,
             event_ms,
@@ -302,17 +307,24 @@ pub(crate) fn missing_columns_for_envelope(
 
 /// The checks of `verify_execution_payload_envelope` that need only the block's
 /// bid, not its post-state: the envelope is the one the bid promised.
+///
+/// `block_fork` is the block's own fork, whose envelope container the
+/// envelope has to be: a heze block's envelope carries heze's wider requests,
+/// and the bid commits to their root as that container.
 fn envelope_matches_bid(
-    envelope: &gloas::ExecutionPayloadEnvelope,
+    envelope: &SignedExecutionPayloadEnvelope,
     bid: &gloas::ExecutionPayloadBid,
+    block_fork: ForkName,
     block_slot: u64,
 ) -> bool {
-    envelope.builder_index == bid.builder_index
-        && envelope.payload.block_hash == bid.block_hash
-        && envelope.payload.prev_randao == bid.prev_randao
-        && envelope.payload.gas_limit == bid.gas_limit
-        && envelope.execution_requests.hash_tree_root() == bid.execution_requests_root
-        && envelope.payload.slot_number == block_slot
+    let payload = envelope.payload();
+    envelope.fork() == block_fork
+        && envelope.builder_index() == bid.builder_index
+        && payload.block_hash == bid.block_hash
+        && payload.prev_randao == bid.prev_randao
+        && payload.gas_limit == bid.gas_limit
+        && envelope.execution_requests_root() == bid.execution_requests_root
+        && payload.slot_number == block_slot
 }
 
 impl BlockChainServer {
@@ -322,7 +334,7 @@ impl BlockChainServer {
     /// caller then settles the queues.
     pub(crate) async fn receive_envelope(
         &mut self,
-        envelope: gloas::SignedExecutionPayloadEnvelope,
+        envelope: impl Into<SignedExecutionPayloadEnvelope>,
         event_ms: u64,
     ) {
         let config = self.store.config();
@@ -334,7 +346,7 @@ impl BlockChainServer {
     /// Verify `held` against its block, or put it back in the queue for what it
     /// is waiting on. `true` when the envelope was verified and recorded.
     async fn apply_or_hold_envelope(&mut self, held: HeldEnvelope) -> bool {
-        let root = held.envelope.message.beacon_block_root;
+        let root = held.envelope.beacon_block_root();
         if self
             .store
             .beacon_block_payload_status(root)
@@ -413,7 +425,7 @@ impl BlockChainServer {
         // envelope is parked (see `Self::hold_envelope_awaiting_columns`), or
         // by `on_execution_payload_envelope` when it is applied: gossip
         // validation does not reach it for an envelope it queued.
-        if !envelope_matches_bid(&held.envelope.message, bid, slot) {
+        if !envelope_matches_bid(&held.envelope, bid, block.fork_name(), slot) {
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),
@@ -573,17 +585,14 @@ impl BlockChainServer {
         let seen_ms = held.event_ms.saturating_sub(config.genesis_time_ms());
         self.store.insert_beacon_envelope_seen(root, slot, seen_ms);
         // Lets `latestValidHash` find this FULL node.
-        self.store.insert_beacon_el_block_hash(
-            root,
-            slot,
-            held.envelope.message.payload.block_hash,
-        );
+        let block_hash = held.envelope.payload().block_hash;
+        self.store
+            .insert_beacon_el_block_hash(root, slot, block_hash);
         self.envelopes.verified.push_back(root);
-        let message = &held.envelope.message;
         self.events.publish_envelope_imported(
             slot,
-            message.builder_index,
-            message.payload.block_hash,
+            held.envelope.builder_index(),
+            block_hash,
             root,
             status,
         );
@@ -660,7 +669,7 @@ impl BlockChainServer {
             );
             return None;
         };
-        if !envelope_matches_bid(&held.envelope.message, bid, slot) {
+        if !envelope_matches_bid(&held.envelope, bid, block.fork_name(), slot) {
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),
@@ -732,7 +741,7 @@ impl BlockChainServer {
     fn envelope_signature_holds(
         &self,
         root: H256,
-        envelope: &gloas::SignedExecutionPayloadEnvelope,
+        envelope: &SignedExecutionPayloadEnvelope,
     ) -> bool {
         let Some(state) = self.store.get_state(&root).ok().flatten() else {
             return false;
@@ -1245,6 +1254,7 @@ pub(crate) mod tests {
     use crate::tests::{GENESIS_TIME, beacon_server, beacon_store};
     use ethlambda_network_api::BlockSource;
     use ethlambda_state_transition::beacon::fork::ForkName;
+    use ethlambda_types::primitives::HashTreeRoot as _;
 
     /// A held child at `slot`, proposed by validator 0.
     fn held_child(slot: u64) -> HeldChild {
@@ -1335,6 +1345,124 @@ pub(crate) mod tests {
     fn head(server: &BlockChainServer) -> (H256, PayloadStatus) {
         let node = fork_choice::get_head_node(&server.store, &fixture_config()).expect("head");
         (node.root, node.payload_status)
+    }
+
+    /// A heze chain through the actor, on blocks built by hand (the
+    /// specification has no vectors for today's heze): a block, a child on its
+    /// payload that is held until the envelope arrives, and the envelope,
+    /// which is heze's container and carries a registration request. The
+    /// child's state is where the request takes effect.
+    #[tokio::test]
+    async fn a_heze_chain_imports_through_the_actor() {
+        use ethlambda_state_transition::beacon::heze_test_chain::{self as chain, Parent};
+        use ethlambda_types::beacon::containers::heze;
+
+        let anchor = chain::anchor();
+        let config = chain::config();
+        let now = anchor.state.genesis_time() + (anchor.state.slot() + 2) * config.seconds_per_slot;
+        let mut requests = heze::ExecutionRequests::default();
+        requests
+            .validator_pq_registrations
+            .push(chain::registration_request(&anchor.state, 0xa4));
+        let first = chain::build_on(&anchor.state, Parent::Empty, requests);
+        let child = chain::build_on(
+            &first.post,
+            Parent::Full(first.requests()),
+            Default::default(),
+        );
+
+        let backend = Arc::new(InMemoryBackend::new());
+        let store = fork_choice::get_forkchoice_store(backend, anchor.state, anchor.block, &config)
+            .expect("an anchor store");
+        let mut server = beacon_server(store);
+        fork_choice::on_tick(&mut server.store, now, &config);
+
+        server
+            .on_block(first.block.clone(), ImportTimings::default())
+            .await;
+        assert!(server.store.has_state(&first.root).unwrap());
+
+        // The child builds on a payload this node has not verified: held.
+        server
+            .on_block(child.block.clone(), ImportTimings::default())
+            .await;
+        assert!(!server.store.has_state(&child.root).unwrap());
+        assert!(server.envelopes.is_block_held(&child.root));
+
+        server.receive_envelope(first.envelope.clone(), 0).await;
+        server.settle_envelopes().await;
+
+        assert!(server.store.has_verified_payload(&first.root));
+        assert_eq!(
+            server
+                .store
+                .get_execution_payload_envelope(&first.root)
+                .unwrap(),
+            Some(first.envelope.clone())
+        );
+        assert!(server.store.has_state(&child.root).unwrap());
+        assert!(server.envelopes.blocks_awaiting_parent_payload.is_empty());
+        let post = server
+            .store
+            .get_state(&child.root)
+            .unwrap()
+            .expect("the child's post-state");
+        let BeaconState::Heze(post) = &*post else {
+            panic!("a heze block's post-state is heze");
+        };
+        let registered: Vec<u64> = post
+            .validator_pq_registrations
+            .iter()
+            .map(|registration| registration.validator_index)
+            .collect();
+        assert_eq!(registered, vec![chain::REGISTRANT]);
+        let head = fork_choice::get_head_node(&server.store, &config).expect("head");
+        assert_eq!(head.root, child.root);
+    }
+
+    /// The gloas container is not a heze block's envelope: the actor drops
+    /// it against the block's bid, before it can occupy a hold.
+    #[tokio::test]
+    async fn a_gloas_envelope_for_a_heze_block_is_dropped() {
+        use ethlambda_state_transition::beacon::heze_test_chain::{self as chain, Parent};
+
+        let anchor = chain::anchor();
+        let config = chain::config();
+        let now = anchor.state.genesis_time() + (anchor.state.slot() + 1) * config.seconds_per_slot;
+        let first = chain::build_on(&anchor.state, Parent::Empty, Default::default());
+        let backend = Arc::new(InMemoryBackend::new());
+        let store = fork_choice::get_forkchoice_store(backend, anchor.state, anchor.block, &config)
+            .expect("an anchor store");
+        let mut server = beacon_server(store);
+        fork_choice::on_tick(&mut server.store, now, &config);
+        server
+            .on_block(first.block.clone(), ImportTimings::default())
+            .await;
+
+        let heze = first.envelope.as_heze().expect("built as heze");
+        let as_gloas = gloas::SignedExecutionPayloadEnvelope {
+            message: gloas::ExecutionPayloadEnvelope {
+                payload: heze.message.payload.clone(),
+                execution_requests: heze
+                    .message
+                    .execution_requests
+                    .to_gloas()
+                    .expect("no registration requests"),
+                builder_index: heze.message.builder_index,
+                beacon_block_root: heze.message.beacon_block_root,
+                parent_beacon_block_root: heze.message.parent_beacon_block_root,
+            },
+            signature: heze.signature,
+        };
+        server.receive_envelope(as_gloas, 0).await;
+        server.settle_envelopes().await;
+        assert!(!server.store.has_verified_payload(&first.root));
+        assert!(server.envelopes.awaiting_columns.is_empty());
+        assert!(server.envelopes.awaiting_engine.is_empty());
+
+        server.receive_envelope(first.envelope.clone(), 0).await;
+        server.settle_envelopes().await;
+        assert!(server.store.has_verified_payload(&first.root));
     }
 
     #[tokio::test]
@@ -3051,7 +3179,7 @@ pub(crate) mod tests {
                 .insert_live_chain_entry(slot, roots[i], links[i].0);
             let mut envelope = valid_envelope_for_full_parent();
             envelope.message.beacon_block_root = roots[i];
-            server.store.insert_verified_payload(slot, &envelope);
+            server.store.insert_verified_payload(slot, &envelope.into());
             server
                 .store
                 .insert_beacon_el_block_hash(roots[i], slot, hashes[i]);

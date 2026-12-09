@@ -173,7 +173,9 @@ use tracing::{debug, error, warn};
 use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::shared::Validator;
-use crate::beacon::containers::{AttestationData, BeaconState, Checkpoint, SignedBeaconBlock};
+use crate::beacon::containers::{
+    AttestationData, BeaconState, Checkpoint, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+};
 use crate::beacon::containers::{bellatrix, deneb, electra, fulu, gloas, phase0};
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::fork::ForkName;
@@ -3540,15 +3542,13 @@ pub fn get_proposer_head(
 /// is therefore a caller bug, reported by name rather than assumed away, the
 /// same projection `helpers::gloas::gloas_state_ref` gives a state.
 fn gloas_bid(block: &SignedBeaconBlock) -> Result<&gloas::ExecutionPayloadBid> {
-    match block {
-        SignedBeaconBlock::Gloas(inner) => {
-            Ok(&inner.message.body.signed_execution_payload_bid.message)
-        }
-        other => Err(Error::UnsupportedForFork {
+    // Heze keeps gloas's bid, so a heze block answers too.
+    block
+        .execution_payload_bid()
+        .ok_or_else(|| Error::UnsupportedForFork {
             function: "gloas_bid",
-            fork: other.fork_name(),
-        }),
-    }
+            fork: block.fork_name(),
+        })
 }
 
 /// Whether `root` names a block this store holds and that block is
@@ -6422,7 +6422,7 @@ fn apply_payload_attestation_message(
 /// verified is checked again and recorded again, which is idempotent.
 pub fn on_execution_payload_envelope(
     store: &mut Store,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
     config: &Config,
     sidecars: &[gloas::DataColumnSidecar],
     engine: &stf::ExecutionEngine,
@@ -6450,7 +6450,7 @@ pub fn on_execution_payload_envelope(
 /// the fixture runner hands [`on_execution_payload_envelope`].
 pub fn check_execution_payload_envelope(
     store: &Store,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
     config: &Config,
     sidecars: &[gloas::DataColumnSidecar],
     engine: &stf::ExecutionEngine,
@@ -6469,7 +6469,7 @@ pub fn check_execution_payload_envelope(
 /// taken on trust, so the KZG batch is not repeated on every envelope.
 pub fn check_execution_payload_envelope_columns_verified(
     store: &Store,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
     config: &Config,
     engine: &stf::ExecutionEngine,
 ) -> Result<()> {
@@ -6480,13 +6480,12 @@ pub fn check_execution_payload_envelope_columns_verified(
 /// vouched for every sampled column, which skips only the availability step.
 fn check_envelope(
     store: &Store,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
     config: &Config,
     sidecars: Option<&[gloas::DataColumnSidecar]>,
     engine: &stf::ExecutionEngine,
 ) -> Result<()> {
-    let envelope = &signed_envelope.message;
-    let block_root = envelope.beacon_block_root;
+    let block_root = signed_envelope.beacon_block_root();
 
     // The corresponding beacon block root needs to be known.
     let state = store
@@ -6527,9 +6526,9 @@ fn check_envelope(
 /// a block the store does not hold is the only case this refuses.
 pub fn accept_execution_payload_envelope(
     store: &mut Store,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
 ) {
-    let block_root = signed_envelope.message.beacon_block_root;
+    let block_root = signed_envelope.beacon_block_root();
     let Some((slot, _parent)) = store.block_entry(&block_root) else {
         return;
     };
@@ -6868,7 +6867,7 @@ mod tests {
             .expect("get")
             .expect("the block is in the store")
             .slot();
-        store.insert_verified_payload(slot, &envelope);
+        store.insert_verified_payload(slot, &envelope.into());
     }
 
     /// A fulu signed block with an empty body and a zero signature, for the

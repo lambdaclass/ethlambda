@@ -58,14 +58,14 @@ const ETH_TO_GWEI: u64 = 1_000_000_000;
 /// The spec's `get_builder_bid_limit` (consensus-specs #5805, #5843): how many
 /// bids `builder_index` may have accepted per slot and parent, one per whole
 /// ETH of its balance net of the withdrawals already queued against it.
+///
+/// Takes the gloas-family view, so a gloas and a heze state both answer.
 pub fn get_builder_bid_limit(
-    state: &gloas::BeaconState,
+    state: &GloasFamily<'_>,
     builder_index: gloas::BuilderIndex,
 ) -> Option<u64> {
     let balance = state.builders.get(builder_index as usize)?.balance;
-    let pending =
-        get_pending_balance_to_withdraw_for_builder(&GloasFamily::from(state), builder_index)
-            .ok()?;
+    let pending = get_pending_balance_to_withdraw_for_builder(state, builder_index).ok()?;
     Some(balance.saturating_sub(pending) / ETH_TO_GWEI)
 }
 
@@ -368,9 +368,7 @@ fn parent_payload_exits(
         .ok()??;
     Some(
         envelope
-            .message
-            .execution_requests
-            .builder_exits
+            .builder_exits()
             .iter()
             .map(|exit| (exit.pubkey, exit.source_address))
             .collect(),
@@ -481,7 +479,8 @@ fn stateful_rules(
         cached_checkpoint_state(store, proposal_epoch, bid.parent_block_root)
             .ok_or(ignore(IgnoreReason::StateUnavailable))?
     };
-    let BeaconState::Gloas(inner) = &*state else {
+    // Gloas or heze: heze changes none of the builder registry's fields.
+    let Some(inner) = state.gloas_family() else {
         // A bid in a gloas epoch is advanced into gloas by the epoch
         // transition; anything else is a state this cannot judge.
         return Err(ignore(IgnoreReason::StateUnavailable));
@@ -496,26 +495,25 @@ fn stateful_rules(
     if builder.version != PAYLOAD_BUILDER_VERSION {
         return Err(reject(RejectReason::NotPayloadBuilder));
     }
-    if !is_active_builder(&GloasFamily::from(inner), bid.builder_index).unwrap_or(false) {
+    if !is_active_builder(&inner, bid.builder_index).unwrap_or(false) {
         return Err(reject(RejectReason::InactiveBuilder));
     }
     // [IGNORE] The builder has not reached its bid limit for this slot and
     // parent (consensus-specs #5805, #5843).
     let bid_limit =
-        get_builder_bid_limit(inner, bid.builder_index).ok_or(ignore(IgnoreReason::Internal))?;
+        get_builder_bid_limit(&inner, bid.builder_index).ok_or(ignore(IgnoreReason::Internal))?;
     if market.bid_count(bid) >= bid_limit {
         return Err(ignore(IgnoreReason::BidLimitReached));
     }
     // [IGNORE] The builder can cover the bid.
-    if !can_builder_cover_bid(&GloasFamily::from(inner), bid.builder_index, bid.value)
-        .unwrap_or(false)
-    {
+    if !can_builder_cover_bid(&inner, bid.builder_index, bid.value).unwrap_or(false) {
         return Err(ignore(IgnoreReason::BuilderCannotCover));
     }
     // [IGNORE] The parent's payload does not try to exit the builder. Only a
-    // gloas parent has an envelope to carry the request.
-    let parent_is_gloas = matches!(&*parent_state, BeaconState::Gloas(_));
-    if parent_is_gloas && bid.parent_block_hash == inner.latest_execution_payload_bid.block_hash {
+    // gloas-or-later parent has an envelope to carry the request.
+    let parent_has_envelope = parent_state.gloas_family().is_some();
+    if parent_has_envelope && bid.parent_block_hash == inner.latest_execution_payload_bid.block_hash
+    {
         let exits = parent_payload_exits(store, market, bid)
             .ok_or(ignore(IgnoreReason::ParentPayloadUnverified))?;
         if exits.iter().any(|(pubkey, source)| {
@@ -1001,9 +999,18 @@ mod tests {
             message: envelope_with_gas_limit(parent_block_hash(), PARENT_GAS_LIMIT, PARENT, exits),
             signature: Default::default(),
         };
+        // The scene's parent is a fulu-shaped block, which is all the other
+        // rules read of it. A stored envelope is its block's fork's
+        // container, so the parent that has one is a gloas block.
+        let mut parent = gloas::SignedBeaconBlock::default();
+        parent.message.slot = scene_parent_slot();
         scene
             .store
-            .insert_verified_payload(scene_parent_slot(), &envelope);
+            .insert_pending_block(PARENT, SignedBeaconBlock::Gloas(parent))
+            .expect("replace the parent");
+        scene
+            .store
+            .insert_verified_payload(scene_parent_slot(), &envelope.into());
         assert_eq!(
             stateful(&scene, &scene.bid),
             ignore(IgnoreReason::BuilderMayExit)

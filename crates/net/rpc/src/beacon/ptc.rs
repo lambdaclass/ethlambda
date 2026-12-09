@@ -1139,7 +1139,7 @@ mod tests {
         // A verified payload had its data, whatever columns are stored.
         let (mut store, root) = store_with_head(gloas_state(), gloas_config(), 1);
         let envelope = crate::test_utils::gloas_envelope(root, slot);
-        store.insert_verified_payload(slot, &envelope);
+        store.insert_verified_payload(slot, &envelope.into());
         assert_eq!(ask(store).await, true);
     }
 

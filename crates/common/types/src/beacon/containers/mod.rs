@@ -2454,6 +2454,169 @@ impl DataColumnSidecar {
     }
 }
 
+/// A signed execution payload envelope (EIP-7732) of either fork that reveals
+/// payloads in one: gloas's, or heze's, which is gloas's with the wider
+/// execution requests (EIP-8483).
+///
+/// The two share every message field but the requests, and the payload is
+/// gloas's in both, so the accessors below answer for either; the bytes, the
+/// roots and the requests stay the fork's own. Like a data column sidecar's,
+/// the fork comes from context: a topic's digest, a chunk's context bytes, or
+/// the slot of the block the envelope names.
+///
+/// `#[serde(untagged)]` for the reason [`SignedBeaconBlock`] gives: the Beacon
+/// API names the fork in the response envelope, not inside the object.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub enum SignedExecutionPayloadEnvelope {
+    Gloas(gloas::SignedExecutionPayloadEnvelope),
+    Heze(heze::SignedExecutionPayloadEnvelope),
+}
+
+macro_rules! dispatch_envelope {
+    ($envelope:expr, |$inner:ident| $body:expr) => {
+        match $envelope {
+            SignedExecutionPayloadEnvelope::Gloas($inner) => $body,
+            SignedExecutionPayloadEnvelope::Heze($inner) => $body,
+        }
+    };
+}
+
+impl SignedExecutionPayloadEnvelope {
+    /// The fork whose container this is.
+    pub fn fork(&self) -> ForkName {
+        match self {
+            Self::Gloas(_) => ForkName::Gloas,
+            Self::Heze(_) => ForkName::Heze,
+        }
+    }
+
+    /// Decodes an envelope of a known fork. A fork without envelopes answers
+    /// with an error rather than a panic, since the fork comes off the wire.
+    pub fn from_ssz(fork: ForkName, bytes: &[u8]) -> Result<Self> {
+        match fork {
+            ForkName::Gloas => Ok(Self::Gloas(
+                gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(bytes)?,
+            )),
+            ForkName::Heze => Ok(Self::Heze(
+                heze::SignedExecutionPayloadEnvelope::from_ssz_bytes(bytes)?,
+            )),
+            ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Lean => Err(Error::UnsupportedForFork {
+                function: "SignedExecutionPayloadEnvelope",
+                fork,
+            }),
+        }
+    }
+
+    /// Encodes the envelope, as its own fork's container.
+    pub fn to_ssz(&self) -> Vec<u8> {
+        dispatch_envelope!(self, |inner| inner.to_ssz())
+    }
+
+    /// The root of the block whose payload this reveals.
+    pub fn beacon_block_root(&self) -> Root {
+        dispatch_envelope!(self, |inner| inner.message.beacon_block_root)
+    }
+
+    pub fn parent_beacon_block_root(&self) -> Root {
+        dispatch_envelope!(self, |inner| inner.message.parent_beacon_block_root)
+    }
+
+    pub fn builder_index(&self) -> gloas::BuilderIndex {
+        dispatch_envelope!(self, |inner| inner.message.builder_index)
+    }
+
+    /// The builder's (or, for a self-build, the proposer's) signature over
+    /// the message.
+    pub fn signature(&self) -> BlsSignature {
+        dispatch_envelope!(self, |inner| inner.signature)
+    }
+
+    /// The execution payload, gloas's at every fork that has envelopes.
+    pub fn payload(&self) -> &gloas::ExecutionPayload {
+        dispatch_envelope!(self, |inner| &inner.message.payload)
+    }
+
+    /// The hash tree root of the unsigned message, which the signature is
+    /// over.
+    pub fn message_root(&self) -> Root {
+        dispatch_envelope!(self, |inner| inner.message.hash_tree_root())
+    }
+
+    /// The hash tree root of the whole signed envelope, which tells two
+    /// envelopes for one block apart.
+    pub fn signed_root(&self) -> Root {
+        dispatch_envelope!(self, |inner| inner.hash_tree_root())
+    }
+
+    /// The hash tree root of the fork's own execution requests, which the
+    /// block's bid commits to.
+    pub fn execution_requests_root(&self) -> Root {
+        dispatch_envelope!(self, |inner| inner
+            .message
+            .execution_requests
+            .hash_tree_root())
+    }
+
+    /// The builder exit requests, which both forks' requests carry.
+    pub fn builder_exits(&self) -> &gloas::BuilderExitRequests {
+        dispatch_envelope!(self, |inner| &inner
+            .message
+            .execution_requests
+            .builder_exits)
+    }
+
+    /// How many deposit requests the payload carries.
+    pub fn deposit_count(&self) -> usize {
+        dispatch_envelope!(self, |inner| inner
+            .message
+            .execution_requests
+            .deposits
+            .len())
+    }
+
+    /// The gloas envelope this is, if it is one.
+    pub fn as_gloas(&self) -> Option<&gloas::SignedExecutionPayloadEnvelope> {
+        match self {
+            Self::Gloas(inner) => Some(inner),
+            Self::Heze(_) => None,
+        }
+    }
+
+    /// The heze envelope this is, if it is one.
+    pub fn as_heze(&self) -> Option<&heze::SignedExecutionPayloadEnvelope> {
+        match self {
+            Self::Heze(inner) => Some(inner),
+            Self::Gloas(_) => None,
+        }
+    }
+}
+
+impl PartialEq<gloas::SignedExecutionPayloadEnvelope> for SignedExecutionPayloadEnvelope {
+    fn eq(&self, other: &gloas::SignedExecutionPayloadEnvelope) -> bool {
+        self.as_gloas() == Some(other)
+    }
+}
+
+impl From<gloas::SignedExecutionPayloadEnvelope> for SignedExecutionPayloadEnvelope {
+    fn from(envelope: gloas::SignedExecutionPayloadEnvelope) -> Self {
+        Self::Gloas(envelope)
+    }
+}
+
+impl From<heze::SignedExecutionPayloadEnvelope> for SignedExecutionPayloadEnvelope {
+    fn from(envelope: heze::SignedExecutionPayloadEnvelope) -> Self {
+        Self::Heze(envelope)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod json_tests;
 

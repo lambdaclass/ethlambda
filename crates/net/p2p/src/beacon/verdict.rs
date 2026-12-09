@@ -32,11 +32,10 @@ use ethlambda_types::beacon::containers::altair::{
 };
 use ethlambda_types::beacon::containers::electra::{self, SingleAttestation};
 use ethlambda_types::beacon::containers::gloas::{
-    PayloadAttestationMessage, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences,
+    PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences,
 };
 use ethlambda_types::beacon::containers::{
-    DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
+    DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
 use ethlambda_types::beacon::operation::BeaconOperation;
 use ethlambda_types::beacon::primitives::{Root, ValidatorIndex};
@@ -231,16 +230,13 @@ impl Validated {
             Self::Aggregate { aggregate, .. } => server.seen_aggregates.record(aggregate),
             Self::Attestation { attestation, .. } => server.seen_attestations.record(attestation),
             Self::Envelope(envelope) => {
-                let recorded = server.seen_envelopes.record(
-                    envelope.message.beacon_block_root,
-                    envelope.message.builder_index,
-                );
+                let recorded = server
+                    .seen_envelopes
+                    .record(envelope.beacon_block_root(), envelope.builder_index());
                 if recorded {
                     // A bid's parent payload is known once its envelope passed
                     // gossip; the builder market judges bids against this.
-                    server
-                        .builder_market
-                        .record_execution_payload(&envelope.message);
+                    server.builder_market.record_signed_envelope(envelope);
                 }
                 recorded
             }
@@ -489,10 +485,10 @@ fn publish_gossip_event(server: &P2PServer, object: &Validated) {
     };
     let event = match object {
         Validated::Envelope(envelope) => GossipEvent::ExecutionPayloadGossip {
-            slot: envelope.message.payload.slot_number,
-            builder_index: envelope.message.builder_index,
-            block_hash: envelope.message.payload.block_hash,
-            block_root: envelope.message.beacon_block_root,
+            slot: envelope.payload().slot_number,
+            builder_index: envelope.builder_index(),
+            block_hash: envelope.payload().block_hash,
+            block_root: envelope.beacon_block_root(),
         },
         Validated::ExecutionPayloadBid { bid, .. } if sink.has_subscribers() => {
             GossipEvent::ExecutionPayloadBid(bid.clone())
@@ -2071,7 +2067,7 @@ mod tests {
     async fn an_accepted_envelope_becomes_a_known_payload() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let signed = envelope(1, 3);
-        let hash = signed.message.payload.block_hash;
+        let hash = signed.payload().block_hash;
         assert!(server.builder_market.known_payload(hash).is_none());
         let object = Validated::Envelope(Box::new(signed));
 
@@ -2093,7 +2089,7 @@ mod tests {
     async fn a_published_envelope_becomes_a_known_payload() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let signed = envelope(2, 3);
-        let hash = signed.message.payload.block_hash;
+        let hash = signed.payload().block_hash;
         assert!(server.builder_market.known_payload(hash).is_none());
 
         crate::gossipsub::publish_execution_payload_envelope(&mut server, signed, Vec::new()).await;

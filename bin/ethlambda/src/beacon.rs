@@ -301,9 +301,7 @@ pub fn wire_params(
     //
     // A fork the node does not follow keeps its own warning: crossing its
     // digest works like any other, but the node stops tracking the chain
-    // there regardless. Heze is in that state today: its containers,
-    // schedule and state transition are in, its gossip and envelope import
-    // are not.
+    // there regardless. No modelled fork is in that state today.
     let schedule = ForkSchedule::new(&chain, genesis.genesis_validators_root);
     match schedule.next_boundary_after(epoch) {
         Some(next) if !next.fork.is_followed() => warn!(

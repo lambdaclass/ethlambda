@@ -91,7 +91,10 @@ below. A gloas digest adds four more, `execution_payload`,
 `payload_attestation_message`, `execution_payload_bid` and
 `proposer_preferences`, which `BeaconTopics::for_fork` subscribes under gloas
 digests and not under earlier ones (so one epoch before the fork, when the
-digest is joined). An envelope is validated like a block
+digest is joined). A heze digest carries the same four; its
+`execution_payload` messages are heze's envelope container, which the
+handler decodes by the topic's digest's fork (the bytes do not say which fork's
+container they are). An envelope is validated like a block
 (its stateful half on the blocking pool) and goes to the chain actor on `Accept`
 and on `Queue`, since the actor holds an envelope whose block is not imported
 yet. A payload attestation is validated on the attestation permit pool and goes
@@ -161,7 +164,7 @@ Every other topic's publish failures are logged by the swarm adapter, at
 | `sync_committee_contribution_and_proof` | `SignedContributionAndProof` |
 | `sync_committee_{subnet_id}` | `SyncCommitteeMessage` (joined on request only) |
 | `beacon_attestation_{subnet_id}` | `Attestation`, phase0 or electra's `SingleAttestation` (gloas keeps the latter) |
-| `execution_payload` | `SignedExecutionPayloadEnvelope`, gloas digests only |
+| `execution_payload` | `SignedExecutionPayloadEnvelope` (gloas's container under a gloas digest, heze's under a heze digest), gloas digests on |
 | `payload_attestation_message` | `PayloadAttestationMessage`, gloas digests only |
 | `execution_payload_bid` | `SignedExecutionPayloadBid`, gloas digests only |
 | `proposer_preferences` | `SignedProposerPreferences`, gloas digests only |
@@ -842,7 +845,10 @@ The envelope has no slot of its own, so the epoch comes from
 `payload.slot_number`, which `verify_execution_payload_envelope` pins to the
 block's slot (a by-range answer takes it from the row's key, which is that
 block's slot). A chunk whose digest names no gloas-or-later scheduled fork, or
-not the digest its slot implies, ends the stream.
+not the digest its slot implies, ends the stream. The digest's fork also names
+the container: gloas's envelope or heze's, whose execution requests carry two
+more lists. A served row goes out as stored, checked by decoding it as its
+block's fork's container.
 
 | Protocol | Served from |
 | --- | --- |

@@ -806,9 +806,7 @@ pub(crate) mod tests {
         }
         fn new_execution_payload_envelope(
             &self,
-            _envelope: Box<
-                ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope,
-            >,
+            _envelope: Box<ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope>,
             _arrival: BlockArrival,
         ) -> Result<(), ActorError> {
             Ok(())

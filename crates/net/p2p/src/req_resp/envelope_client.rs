@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use ethlambda_types::beacon::config::Config;
-use ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope;
+use ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope;
 use ethlambda_types::primitives::H256;
 use libp2p::PeerId;
 use lru::LruCache;
@@ -173,7 +173,7 @@ pub(crate) struct UnansweredEnvelopes {
 /// asks as soon as the child of a block missing its payload is held, and every
 /// slot after that.
 fn unanswered_tail(envelopes: &[SignedExecutionPayloadEnvelope], end_slot: u64) -> Option<u64> {
-    let last_slot = envelopes.last()?.message.payload.slot_number;
+    let last_slot = envelopes.last()?.payload().slot_number;
     (last_slot < end_slot).then(|| last_slot + 1)
 }
 
@@ -193,7 +193,7 @@ fn unanswered_tail(envelopes: &[SignedExecutionPayloadEnvelope], end_slot: u64) 
 /// one whose slots simply held no payload.
 fn unlinked_neighbours(envelopes: &[SignedExecutionPayloadEnvelope]) -> Option<(u64, u64)> {
     envelopes.windows(2).find_map(|pair| {
-        let (earlier, later) = (&pair[0].message.payload, &pair[1].message.payload);
+        let (earlier, later) = (pair[0].payload(), pair[1].payload());
         (later.parent_hash != earlier.block_hash)
             .then_some((earlier.slot_number, later.slot_number))
     })
@@ -409,7 +409,7 @@ fn retain_requested_envelopes(
     let received = envelopes.len();
     let kept: Vec<_> = envelopes
         .into_iter()
-        .filter(|envelope| envelope.message.beacon_block_root == block_root)
+        .filter(|envelope| envelope.beacon_block_root() == block_root)
         .collect();
     let dropped = received - kept.len();
     (kept, dropped)
@@ -593,9 +593,9 @@ fn retain_envelopes_in_range(
     let received = envelopes.len();
     let mut kept: Vec<_> = envelopes
         .into_iter()
-        .filter(|envelope| (start_slot..=end_slot).contains(&envelope.message.payload.slot_number))
+        .filter(|envelope| (start_slot..=end_slot).contains(&envelope.payload().slot_number))
         .collect();
-    kept.sort_by_key(|envelope| envelope.message.payload.slot_number);
+    kept.sort_by_key(|envelope| envelope.payload().slot_number);
     let dropped = received - kept.len();
     (kept, dropped)
 }
@@ -728,7 +728,7 @@ mod tests {
 
         let slots: Vec<u64> = kept
             .iter()
-            .map(|envelope| envelope.message.payload.slot_number)
+            .map(|envelope| envelope.payload().slot_number)
             .collect();
         assert_eq!(slots, vec![10, 11]);
         assert_eq!(dropped, 2);
@@ -765,9 +765,9 @@ mod tests {
         // before; the slots between hold none.
         let payload = |slot: u64, built_on: u64| {
             let mut envelope =
-                crate::beacon::encoding::test_support::envelope(root, slot, hash(slot));
+                crate::beacon::encoding::test_support::gloas_envelope(root, slot, hash(slot));
             envelope.message.payload.parent_hash = hash(built_on);
-            envelope
+            SignedExecutionPayloadEnvelope::from(envelope)
         };
         let (first, second, third) = (payload(10, 9), payload(15, 10), payload(20, 15));
 

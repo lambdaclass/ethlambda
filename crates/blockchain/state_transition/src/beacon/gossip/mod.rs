@@ -34,7 +34,7 @@ use lru::LruCache;
 
 use crate::beacon::config::Config;
 use crate::beacon::constants::MAXIMUM_GOSSIP_CLOCK_DISPARITY;
-use crate::beacon::containers::{AttestationData, BeaconState, gloas};
+use crate::beacon::containers::{AttestationData, BeaconState, heze};
 use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{self, PayloadStatusEnum, Store};
 use crate::beacon::helpers::accessors::get_block_root_at_slot;
@@ -43,6 +43,7 @@ use crate::beacon::lean_boundary::lean_fork_unreachable;
 use crate::beacon::precheck::PrecheckError;
 use crate::beacon::preset;
 use crate::beacon::primitives::{Epoch, Root, Slot, ValidatorIndex};
+use crate::beacon::stf::gloas::GloasRequests;
 
 /// A gossip message's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,12 +560,26 @@ impl SeenBlockColumns {
 /// reject a block that import accepts.
 ///
 /// Shared by [`block`] (a block's parent execution requests) and [`envelope`].
-pub(crate) fn execution_requests_within_limits(requests: &gloas::ExecutionRequests) -> bool {
+///
+/// Takes gloas's five lists as [`GloasRequests`], which heze's wider
+/// container converts into too; heze's own two lists are bounded by
+/// [`pq_registration_requests_within_limits`].
+pub(crate) fn execution_requests_within_limits(requests: &GloasRequests<'_>) -> bool {
     requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
         && requests.consolidations.len() <= preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
         && requests.builder_deposits.len() as u64
             <= preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD
         && requests.builder_exits.len() as u64 <= preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
+}
+
+/// Heze's `verify_execution_requests_limits` (`specs/heze/p2p-interface.md`),
+/// the part it adds to gloas's: the two post-quantum registration request
+/// lists are within their per-payload limits (EIP-8483).
+pub(crate) fn pq_registration_requests_within_limits(requests: &heze::ExecutionRequests) -> bool {
+    requests.validator_pq_registrations.len() as u64
+        <= preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
+        && requests.builder_pq_registrations.len() as u64
+            <= preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
 }
 
 /// The specification's `compute_time_at_slot_ms`: the clock reading at the

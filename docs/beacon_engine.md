@@ -19,7 +19,7 @@ Seven:
 | Method | Introduced | Why |
 |---|---|---|
 | `engine_newPayloadV4` | prague | Validate one block's payload |
-| `engine_newPayloadV5` | amsterdam | Validate the payload a gloas envelope reveals |
+| `engine_newPayloadV5` | amsterdam | Validate the payload a gloas or heze envelope reveals |
 | `engine_forkchoiceUpdatedV3` | cancun | Say where the head, safe and finalized blocks are |
 | `engine_forkchoiceUpdatedV4` | amsterdam | The same, from a gloas head on; also carries the node's custody columns |
 | `engine_exchangeCapabilities` | common | Startup handshake |
@@ -301,7 +301,12 @@ something to resolve by emptying fork choice.
 
 A gloas block commits to a builder's bid and the payload arrives later in a
 `SignedExecutionPayloadEnvelope`, so the execution client judges the envelope,
-not the block. The order differs from the specification's, which asks the engine
+not the block. A heze block's payload is asked about the same way, with the same
+method: the payload is gloas's, and what heze adds is two request types in the
+`executionRequests` list (`0x05` validator and `0x06` builder post-quantum
+registrations, EIP-8483). Whether Bogotá, the execution fork heze pairs with,
+keeps `engine_newPayloadV5` is not settled in execution-apis yet; this follows
+the devnet's clients. The order differs from the specification's, which asks the engine
 last inside one boolean function: the follower runs the pure consensus checks
 first (signature, bid, state, data availability), and only an envelope that
 passed them is sent to `engine_newPayloadV5`. That way an unsigned copy with the

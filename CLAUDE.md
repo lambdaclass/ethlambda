@@ -586,8 +586,9 @@ their payload envelopes, the p2p layer delivers both and the payload votes, and
 the follower crosses `GLOAS_FORK_EPOCH` without a restart (fork-digest
 rollover, see Networking). `refuse_unfollowable_fork` in `main.rs` and
 `network::warn_if_unfollowed_fork_scheduled` (shared by
-`BuiltInNetwork::resolve` and a loaded `NetworkDir`) guard the fork the node
-cannot follow, which today is heze: the first refuses such an anchor with
+`BuiltInNetwork::resolve` and a loaded `NetworkDir`) are inert guards for the
+next fork the node cannot follow (every modelled fork, heze included, is
+followed): the first refuses such an anchor with
 `UnsupportedFork`, the second warns once per scheduled fork for which
 `ForkName::is_followed` answers no (the one place that says which forks the
 node follows). `HEZE_FORK_VERSION`/`HEZE_FORK_EPOCH` are claimed, each in a
@@ -741,17 +742,26 @@ existing once per chain.
   cannot walk off the end into lean. Lean is not a point on the Beacon Chain's
   fork timeline. `Lean` is declared *last* so the derived `Ord` puts it after
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
-- **Heze is modelled, not followed** (`ForkName::Heze.is_followed()` is false).
+- **Heze is followed, not produced** (`ForkName::Heze.is_followed()`).
   `containers/heze.rs` has its containers at consensus-specs `5b3e787519`
   (EIP-8015, EIP-8365, EIP-8483): the state and block body without the eth1
   bridge's fields, which keep their positions as inactive `active_fields` bits,
   and the post-quantum registration containers with the wider
   `ExecutionRequests` and payload envelope. Its state transition is written
   (`stf/heze.rs`, `upgrade_to_heze`; see the **Heze** bullet under Beacon
-  Chain STF). There is no gossip, envelope import, engine, block production
-  or validator-client support for it yet: those entry points refuse a heze
-  value (gossip: `IGNORE`, `UnsupportedFork`) rather than run gloas's rules
-  on it. Two things follow for anyone touching fork matches:
+  Chain STF), and the node follows a heze chain: gossip, fork choice, the
+  chain actor, storage, req/resp and the engine request take a heze block and
+  its envelope. Block production, the Beacon API's submissions and the
+  validator client still refuse heze. Things to know when touching it:
+  - **The payload envelope is fork-tagged**:
+    `containers::SignedExecutionPayloadEnvelope` is `Gloas(..)` or `Heze(..)`,
+    since heze's `ExecutionRequests` is wider and the two containers share no
+    encoding. Nothing in the bytes says which one they are, so the fork comes
+    from context: a gossip topic's digest, a response chunk's context bytes,
+    the anchor block's fork, and in storage the fork tag of the block the row
+    is keyed by. An envelope is only valid for a block of its own fork
+    (`verify_execution_payload_envelope` and the gossip rule both say so; the
+    bid's commitment to the requests root would tell them apart anyway).
   - The eth1 accessors (`eth1_data`, `eth1_data_votes`, `eth1_deposit_index`
     and their `_mut`s) return `Result`, and are `UnsupportedForFork` at heze.
   - `BeaconState::gloas_family`/`gloas_family_mut` (`containers/gloas_family.rs`)
@@ -759,7 +769,12 @@ existing once per chain.
     `SignedBeaconBlock::execution_payload_bid` the bid both carry. Code that
     still pattern-matches `BeaconState::Gloas(..)` or compares
     `== ForkName::Gloas` does not see a heze value; the compiler only flags
-    the exhaustive matches.
+    the exhaustive matches. What is left of those is production, the Beacon
+    API and the validator client.
+  - `beacon::heze_test_chain` (`test-utils` feature) builds a signed heze
+    chain by hand: an anchor, blocks and their envelopes, real signatures
+    and block hashes. It is what the gossip, fork choice and chain actor
+    tests use while the specification has no vectors for today's heze.
 - **The preset is a runtime choice, one per process** (`beacon::preset`), like
   Lighthouse's or Teku's: one binary and one image run mainnet and a
   minimal-preset devnet alike. `ethlambda beacon` selects its network's
@@ -975,7 +990,10 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
 - **Heze** is gloas with three EIPs, and its state transition is the gloas
   code plus what they change, in `stf/heze.rs` and `upgrade_to_heze`. It is
   covered by unit tests only: the pinned release's `heze` fixtures are an
-  older heze, so `HIGHEST_IMPLEMENTED_FORK` stays at gloas.
+  older heze, so `HIGHEST_IMPLEMENTED_FORK` stays at gloas. Gossip runs gloas's
+  rules on a heze block and envelope (heze modifies none), plus the two
+  registration request lists' limits; the engine is asked about a heze payload
+  with `engine_newPayloadV5` and request types `0x05`/`0x06` in the list.
   - The gloas block and epoch code runs on both forks' states through
     `helpers::gloas::gloas_state`/`gloas_state_ref`, which hand out the
     gloas-family view (`containers::GloasFamily`), not a `gloas::BeaconState`.

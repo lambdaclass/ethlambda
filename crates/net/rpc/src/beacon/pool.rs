@@ -316,8 +316,8 @@ fn submission_fork(headers: &HeaderMap) -> Result<ForkName, ApiError> {
     match fork {
         Some(fork @ (ForkName::Electra | ForkName::Fulu | ForkName::Gloas)) => Ok(fork),
         // `ForkName::parse` never returns Lean: it is absent from `ALL`.
-        // Heze's votes are gloas's containers, but this node does not follow
-        // heze yet, so it has no heze slot to accept one for.
+        // Heze's votes are gloas's containers, but the Beacon API's
+        // validator-facing endpoints do not serve heze slots yet.
         Some(
             ForkName::Phase0
             | ForkName::Altair

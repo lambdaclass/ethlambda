@@ -75,8 +75,8 @@ impl BuiltInNetwork {
         // A built-in config can carry keys this build does not claim (a
         // feature fork's schedule, EIP-7805's values), which the ignored-keys
         // warning below says. A fork whose keys it claims but whose rules it
-        // does not follow is `warn_if_unfollowed_fork_scheduled`'s to say:
-        // heze, today.
+        // does not follow is `warn_if_unfollowed_fork_scheduled`'s to say
+        // (none today).
         parsed.warn_about_ignored_keys();
 
         let genesis = chain.genesis();

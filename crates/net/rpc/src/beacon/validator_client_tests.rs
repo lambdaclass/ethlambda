@@ -1951,6 +1951,7 @@ mod gloas {
         let envelopes = network.envelopes.lock().unwrap().clone();
         assert_eq!(envelopes.len(), 1, "the envelope reached the network");
         let (signed_envelope, sidecars) = &envelopes[0];
+        let signed_envelope = signed_envelope.as_gloas().expect("a gloas envelope");
         let envelope = &signed_envelope.message;
         let bid = &block.body.signed_execution_payload_bid.message;
         assert_eq!(bid.builder_index, BUILDER_INDEX_SELF_BUILD);

@@ -105,8 +105,8 @@ pub fn payload_inputs(state: &BeaconState, config: &Config) -> Result<PayloadInp
         BeaconState::Gloas(_) => {
             return Err(Error::SpecAssert("block production does not support gloas"));
         }
-        // Heze keeps gloas's bid-centred block, so it is no more modelled
-        // here than gloas is.
+        // Heze keeps gloas's bid-centred block, so this function builds one
+        // no more than it builds gloas's.
         BeaconState::Heze(_) => {
             return Err(Error::SpecAssert("block production does not support heze"));
         }
