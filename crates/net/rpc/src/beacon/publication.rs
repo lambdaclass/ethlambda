@@ -51,15 +51,31 @@ pub(crate) struct BroadcastQuery {
 /// Whether `proposer` has a block at `slot` other than `root` that this node
 /// holds: an equivocation, if `root` went out too.
 ///
-/// Reads the fork choice's index for that one slot (`Store::block_index_at_slot`),
-/// so an unfinalized competitor is found without a scan of the whole index,
-/// and decodes only the handful of blocks at the slot.
+/// Asks both places a held block can be: the blocks parked before import
+/// (waiting for a parent or for custody columns), which the store indexes by
+/// slot and proposer (`Store::has_pending_competing_block`), and the fork
+/// choice's index for that one slot (`Store::block_index_at_slot`), so an
+/// unfinalized competitor is found without a scan of the whole index,
+/// decoding only the handful of blocks at the slot.
+///
+/// A `503` when neither holds a competitor but the parked-block index cannot
+/// vouch for the slot (its bound dropped keys at or above it, or a row did
+/// not read): the check fails closed rather than pass a block it could not
+/// check. A competitor found either way is still the definite answer.
 pub(crate) fn proposer_equivocates(
     store: &Store,
     slot: Slot,
     proposer: ValidatorIndex,
     root: H256,
 ) -> Result<bool, ApiError> {
+    let pending_unverifiable = match store.has_pending_competing_block(slot, proposer, root) {
+        Ok(true) => return Ok(true),
+        Ok(false) => false,
+        Err(err) => {
+            tracing::warn!(%err, slot, proposer, "Cannot rule out a parked competing block");
+            true
+        }
+    };
     for candidate in store.block_index_at_slot(slot).into_keys() {
         if candidate == root {
             continue;
@@ -71,6 +87,11 @@ pub(crate) fn proposer_equivocates(
         if block.is_some_and(|block| block.proposer_index() == proposer) {
             return Ok(true);
         }
+    }
+    if pending_unverifiable {
+        return Err(ApiError::ServiceUnavailable(
+            "cannot verify equivocation: the parked block index is incomplete for this slot",
+        ));
     }
     Ok(false)
 }
@@ -136,6 +157,97 @@ mod tests {
         }
         assert!(BroadcastValidation::parse(Some("full")).is_err());
         assert!(BroadcastValidation::parse(Some("")).is_err());
+    }
+
+    /// A competing block parked before import (no `LiveChain` entry) is an
+    /// equivocation as much as an admitted one: for its own proposer and
+    /// slot, under any root but its own.
+    #[test]
+    fn a_parked_competing_block_is_an_equivocation() {
+        use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
+        use ethlambda_types::beacon::{
+            containers::{SignedBeaconBlock, electra},
+            fork::ForkName,
+        };
+
+        let state = with_signing_validators_at(ForkName::Fulu, 64);
+        let slot = state.slot() + 1;
+        let (mut store, head_root) = crate::test_utils::beacon_store_at(state);
+        let proposer = 3;
+        let parked = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index: proposer,
+                parent_root: head_root,
+                state_root: H256::ZERO,
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        });
+        let parked_root = parked.message_hash_tree_root();
+        store.insert_pending_block(parked_root, parked).unwrap();
+        assert!(store.block_index_at_slot(slot).is_empty(), "never admitted");
+
+        let ours = H256::repeat_byte(1);
+        assert!(proposer_equivocates(&store, slot, proposer, ours).unwrap());
+        assert!(!proposer_equivocates(&store, slot, proposer, parked_root).unwrap());
+        assert!(!proposer_equivocates(&store, slot, proposer + 1, ours).unwrap());
+        assert!(!proposer_equivocates(&store, slot + 1, proposer, ours).unwrap());
+    }
+
+    /// Once the parked-block index has dropped a key at or above a slot, no
+    /// competitor found there is a `503`, not a pass; a competitor found in
+    /// the fork choice's index is still a definite equivocation, and a slot
+    /// above the loss still answers.
+    #[test]
+    fn an_incomplete_parked_index_fails_closed() {
+        use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
+        use ethlambda_types::beacon::{
+            containers::{SignedBeaconBlock, electra},
+            fork::ForkName,
+        };
+
+        let state = with_signing_validators_at(ForkName::Fulu, 64);
+        let first_slot = state.slot() + 1;
+        let (mut store, head_root) = crate::test_utils::beacon_store_at(state);
+        let proposer = 3;
+        let block_at = |slot: Slot| {
+            SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+                message: electra::BeaconBlock {
+                    slot,
+                    proposer_index: proposer,
+                    parent_root: head_root,
+                    state_root: H256::ZERO,
+                    body: electra::BeaconBlockBody::empty(),
+                },
+                signature: Default::default(),
+            })
+        };
+        // One key more than the store keeps in memory (8192): the lowest
+        // slot's gives way.
+        for offset in 0..=8192 {
+            let block = block_at(first_slot + offset);
+            store
+                .insert_pending_block(block.message_hash_tree_root(), block)
+                .unwrap();
+        }
+
+        let ours = H256::repeat_byte(1);
+        assert!(matches!(
+            proposer_equivocates(&store, first_slot, proposer, ours),
+            Err(ApiError::ServiceUnavailable(_))
+        ));
+        assert!(proposer_equivocates(&store, first_slot + 1, proposer, ours).unwrap());
+        assert!(!proposer_equivocates(&store, first_slot + 1, proposer + 1, ours).unwrap());
+
+        let admitted = block_at(first_slot);
+        store
+            .insert_signed_block(admitted.message_hash_tree_root(), admitted)
+            .unwrap();
+        assert!(
+            proposer_equivocates(&store, first_slot, proposer, ours).unwrap(),
+            "a competitor the fork choice holds answers before the 503"
+        );
     }
 
     #[tokio::test]

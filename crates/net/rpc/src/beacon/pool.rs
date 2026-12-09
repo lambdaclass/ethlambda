@@ -163,7 +163,7 @@ async fn post_pool_attestations(
     }
 
     // The checks against the voted block's state, signature first, on the
-    // blocking pool under the API's job gate.
+    // blocking pool under the API's submission gate.
     let checked = {
         let store = store.clone();
         let batch: Vec<_> = pending
@@ -171,7 +171,7 @@ async fn post_pool_attestations(
             .map(|(_, attestation, _, _)| attestation.clone())
             .collect();
         admission
-            .jobs
+            .submission_jobs
             .run_blocking(move || {
                 batch
                     .iter()
@@ -473,7 +473,7 @@ pub(crate) fn batch_response(failures: Vec<Failure>, message: &'static str) -> R
 /// aggregator for the same target epoch is refused before it goes out.
 ///
 /// The body is decoded and every aggregate checked (three signatures each)
-/// on the blocking pool under the API's job gate. Then, per aggregate,
+/// on the blocking pool under the API's submission gate. Then, per aggregate,
 /// claim, publish and only then accept (`beacon::submissions`): only once the
 /// publish was handed to the network actor is the claim committed, the
 /// aggregator and its attesters marked live and the aggregate pooled for
@@ -497,7 +497,7 @@ async fn post_aggregate_and_proofs(
     let ledger = SubmissionLedger::of(ledger);
     let checking = (store.clone(), ledger.clone());
     let checked = RpcAdmission::of(admission)
-        .jobs
+        .submission_jobs
         .run_blocking(move || {
             let (store, ledger) = checking;
             check_aggregates(&store, &ledger, header_fork, &headers, &body)

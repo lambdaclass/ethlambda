@@ -95,7 +95,7 @@ pub(crate) fn require_version(headers: &HeaderMap, allowed: &[ForkName]) -> Resu
 /// 2. An identical bid already pooled is a success without republishing, so a
 ///    builder that retries does not flood the topic.
 /// 3. The cheap rules run inline and the stateful ones (cached states, the
-///    signature) on the blocking pool under the API's job gate.
+///    signature) on the blocking pool under the API's submission gate.
 /// 4. An accepted bid is reserved in the market (`BuilderMarket::reserve_bid`),
 ///    which re-runs the best-value and bid-limit rules under its lock but
 ///    changes nothing a reader sees: the bid is not pooled, counted, made the
@@ -146,7 +146,7 @@ async fn post_bid(
         Ok(()) => {
             let (store, market, bid) = (store.clone(), market.clone(), bid.clone());
             let task = RpcAdmission::of(admission)
-                .jobs
+                .submission_jobs
                 .run_blocking(move || stateful_checks_with_limit(&store, &market, &bid))
                 .await;
             match task {

@@ -693,9 +693,11 @@ the chain actor writes, so no request waits on the actor.
   after the parent's, and the proposer and signature are checked against the
   parent's state advanced to the slot (all `400` otherwise), before the block is
   gossiped and handed to the chain actor. This node publishes one block per
-  slot: a second block for a slot whose root differs from the first, through
-  this endpoint or `blinded_blocks`, is a `400`, since a validator that signed
-  two would be slashed. The same block again is a retry and passes. A slot
+  slot: a block for a slot whose root differs from one published (or being
+  published) through this endpoint or `blinded_blocks` is a `400`, since a
+  validator that signed two would be slashed. The same block again is a retry
+  and passes. A block refused before it goes out (an equivocation) or whose
+  publish the network actor did not take leaves the slot free. A slot
   below the finalized one is refused too, since claims there are forgotten.
   `?broadcast_validation` (`gossip`, the default, `consensus` or
   `consensus_and_equivocation`; anything else is a `400`) adds checks before
@@ -706,7 +708,13 @@ the chain actor writes, so no request waits on the actor.
   `consensus_and_equivocation` a block whose proposer has another block for
   the slot in this node's store is refused, checked immediately before the
   broadcast. A failure at the requested level is a `400`, and nothing goes
-  out. The answer is `200` once this node has imported the block too (its
+  out. The equivocation check also reads the blocks parked before import (a
+  bounded index restored on restart); when that index dropped a key at or
+  above the slot, or could not read one, and no competitor turned up
+  anywhere, the answer is a `503` rather than a pass, until finality passes
+  the slots it lost (until a restart, when the index could not be read at
+  startup at all). `blinded_blocks` and the execution payload envelope
+  publish answer the same `503` at `consensus_and_equivocation`. The answer is `200` once this node has imported the block too (its
   post-state is stored), and `202` when the block was broadcast but not
   imported within two seconds, which a validator client reads as "broadcast,
   check the node's execution layer".
@@ -1417,28 +1425,34 @@ saturated, with a short queue full or waited out, is a `503`:
 |---|---|
 | State rebuilds and slot advances | 2 |
 | Full state exports (`debug/beacon/states`), held until the body is sent | 1 |
-| Blocking jobs: registry scans, signature checks, large encodings, block and blob reads, pool submissions | `min(4, cores)` |
+| Blocking jobs: registry scans, large encodings, block and blob reads | `min(4, cores)` |
 | Block, blinded block and execution payload envelope publishes | 2 |
+| Submission checks, signatures included: attestations, aggregates, payload attestations, pool operations, execution payload bids | `min(4, cores)` |
 | `/eth/v1/events` subscribers, held for the stream's life | 64 |
 | Blob reconstructions (`/eth/v1/beacon/blobs`) | 1 |
-| Registry-sized response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids or more than 1024; `committees` unless both `slot` and `index` pin one committee; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`; `GET headers`; `debug/beacon/data_column_sidecars`; `beacon/blobs` with any blob to serve), held until the body is sent | 2 |
+| Registry-sized response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids or more than 1024; `committees` unless both `slot` and `index` pin one committee; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`; `GET headers`; `debug/beacon/data_column_sidecars`; `beacon/blobs` with any blob to serve; `debug/beacon/heads` and both `debug/fork_choice` routes), held until the body is sent | 2 |
 
 Block, blinded block and envelope publishing (decoding, the parent's state,
 every check and the envelope's wait for its block) runs on the blocking pool
 under its own publish gate, never the job gate, so registry scans, attestation
 batches and block reads saturating the job gate can neither delay a proposal
 nor answer it `503`; the publish gate has the same queue and deadline, so a
-flood of publishes is still refused. The block, blinded block, header, blob
-and data column reads, the fork-choice debug routes' block reads, the pool
-submissions' signature checks, and the parsing of a `POST` body of ids run on
-the blocking pool under the job gate. A state's root is computed only for
+flood of publishes is still refused. Validator duty and pool submissions
+(attestation batches, aggregates, payload attestations, operations and
+execution payload bids) run their checks, signatures included, under a
+submission gate of their own, so heavy reads saturating the job gate cannot
+delay or `503` a duty either. The block, blinded block, header, blob and data
+column reads, the fork-choice debug routes' block reads, and the parsing of a
+`POST` body of ids run on the blocking pool under the job gate. A state's root is computed only for
 `.../root` and a `0x` state id, and then on the blocking pool too. A job
 permit is released once its body is encoded, so slow readers cannot hold the
-gate the submissions need; a body that may cover the whole registry is held
-under its own memory gate instead, taken before the encoding and released
-once the body has been sent. A blob recovery takes that memory permit before
-its own, and releases its own once the blobs are encoded, so a slow reader
-never holds back another caller's recovery.
+job gate; a body that may cover the whole registry is held under its own
+memory gate instead, taken before the encoding and released once the body has
+been sent. A blob recovery takes that memory permit before its own, and
+releases its own once the blobs are encoded, so a slow reader never holds back
+another caller's recovery. Both permits travel with the blocking task, so a
+client that hangs up mid-encoding or mid-recovery releases neither while that
+work still runs.
 Validator ids are found through the shared pubkey index and sets, never one
 registry pass per id; `statuses` filters are folded into one bit per status
 before the scan, so repeating a name costs nothing; an unknown `status`
@@ -1485,8 +1499,9 @@ slashings) is refused before it is published, as a failure entry for
 attestations and aggregates and a `503` for an attester slashing, and leaves
 nothing behind, so a retry once room frees up is published and pooled. If
 gossip fills the pool between that check and the insert, the submission is
-published but not pooled, which is logged; a retry of such an attestation or
-aggregate pools it without publishing it again.
+published but not pooled, which is logged; a retry of such an attestation,
+aggregate or operation pools it without publishing it again (an operation's
+retry is a `503` while the pool still has no room).
 `pool/attester_slashings`,
 `execution_payload_bids` and `pool/payload_attestations` require
 `Eth-Consensus-Version`, as the Beacon API specifies.

@@ -3968,6 +3968,9 @@ impl BlockChainServer {
             .prune_beacon_optimistic_roots(finalized_slot, finalized.root);
         self.store
             .prune_beacon_block_payload_statuses(finalized_slot);
+        // The parked blocks the Beacon API's equivocation check reads: no
+        // publish is accepted below the finalized slot.
+        self.store.prune_pending_block_proposers(finalized_slot);
 
         // Same horizon again: the states of finalized snapshot intervals. Beacon
         // only, since lean prunes them inside `Store::prune_old_data`, and doing

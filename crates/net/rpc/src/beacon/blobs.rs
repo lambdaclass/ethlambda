@@ -47,7 +47,7 @@ use serde::Serialize;
 use crate::{
     beacon::{
         ApiError, Envelope, Flagged, accepted_encoding,
-        admission::{RpcAdmission, permit_body},
+        admission::{RpcAdmission, permit_body, run_blocking_carrying},
         blocks::{is_finalized, load},
         encoded_body_response, encoded_response, query_values, to_json_bytes,
     },
@@ -395,28 +395,28 @@ async fn blobs(
     // until the client has read them: a large-response permit is taken
     // before the recovery and moves into the body. The recovery permit is
     // released once the blobs are encoded, so a slow reader never holds back
-    // another caller's recovery.
+    // another caller's recovery. Both travel with the blocking task, so a
+    // caller that hangs up mid-recovery releases neither while it runs.
     let held = admission.large_responses.enter().await?;
+    let recovery = admission.blob_reconstructions.enter().await?;
     let store = store.clone();
-    let bytes = admission
-        .blob_reconstructions
-        .run_blocking(move || {
-            let sidecars = held_sidecars(&store, slot, &root, None)?;
-            let blobs = recover_blobs(&sidecars, &commitments, &rows).map_err(|err| match err {
-                BlobRecoveryError::InsufficientColumns { .. } => {
-                    ApiError::NotFound("this node holds fewer than half the block's data columns")
-                }
-                BlobRecoveryError::MalformedColumn { .. }
-                | BlobRecoveryError::UnknownRow { .. }
-                | BlobRecoveryError::Corrupt { .. } => {
-                    tracing::error!(%root, ?err, "A stored data column did not rebuild its blob");
-                    ApiError::Internal("the stored data columns do not rebuild the blobs")
-                }
-            })?;
-            encode(&blobs)
-        })
-        .await??;
-    Ok(encoded_body_response(permit_body(bytes, held), encoding))
+    let (bytes, held) = run_blocking_carrying("blob_reconstructions", recovery, held, move || {
+        let sidecars = held_sidecars(&store, slot, &root, None)?;
+        let blobs = recover_blobs(&sidecars, &commitments, &rows).map_err(|err| match err {
+            BlobRecoveryError::InsufficientColumns { .. } => {
+                ApiError::NotFound("this node holds fewer than half the block's data columns")
+            }
+            BlobRecoveryError::MalformedColumn { .. }
+            | BlobRecoveryError::UnknownRow { .. }
+            | BlobRecoveryError::Corrupt { .. } => {
+                tracing::error!(%root, ?err, "A stored data column did not rebuild its blob");
+                ApiError::Internal("the stored data columns do not rebuild the blobs")
+            }
+        })?;
+        encode(&blobs)
+    })
+    .await?;
+    Ok(encoded_body_response(permit_body(bytes?, held), encoding))
 }
 
 #[cfg(test)]

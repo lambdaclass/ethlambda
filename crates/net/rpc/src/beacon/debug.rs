@@ -12,6 +12,13 @@
 //! longer than a pointer copy and never rebuilds anything. Before the first
 //! head computation there is no snapshot, and the routes answer `503`.
 //!
+//! Every answer runs to every node the snapshot holds, so each takes the
+//! API's large-response admission before anything is built from the snapshot
+//! (the fork-choice routes' description of every node included), is encoded
+//! on the blocking pool, and holds the permit until it has been sent
+//! (`RpcAdmission::run_held_large_body_with`): a `503` while that gate is
+//! full, with nothing read or allocated for the tree.
+//!
 //! Before gloas a block is one fork-choice node, `full`. From gloas a block is
 //! a `pending` node with an `empty` child and, once its payload envelope has
 //! been verified, a `full` one; a child block builds on whichever of those
@@ -41,8 +48,13 @@ use ethlambda_types::{
     primitives::H256,
 };
 use serde::Serialize;
+use tokio::sync::OwnedSemaphorePermit;
 
-use crate::beacon::{ApiError, admission::RpcAdmission, encoded_response, to_json_bytes};
+use crate::beacon::{
+    ApiError,
+    admission::{RpcAdmission, run_blocking_carrying},
+    encoded_body_response, to_json_bytes,
+};
 use crate::shared::content::Encoding;
 
 pub(crate) fn routes() -> Router<Store> {
@@ -124,11 +136,18 @@ const MAX_STATE_READS_PER_REQUEST: usize = 4;
 /// most [`MAX_STATE_READS_PER_REQUEST`] states are rebuilt per request: while
 /// blocks remain unfilled past that, the request is a `503` to retry, and each
 /// retry fills the next few, so no one request reads the whole window.
+///
+/// `held` is the large-response permit the answer is held under. It travels
+/// with every blocking task here and comes back beside the description, so a
+/// request dropped mid-read releases it only once the task, and what the
+/// task allocated, is done.
 async fn describe<'a>(
     store: &Store,
     admission: &RpcAdmission,
     snapshot: &'a ForkChoiceSnapshot,
-) -> Result<Vec<Described<'a>>, ApiError> {
+    held: OwnedSemaphorePermit,
+) -> Result<(Vec<Described<'a>>, OwnedSemaphorePermit), ApiError> {
+    let mut held = held;
     // The hashes the snapshot does not carry are read from the blocks
     // themselves, every one in one task on the blocking pool under the job
     // gate: each is a block decode.
@@ -142,22 +161,23 @@ async fn describe<'a>(
         HashMap::new()
     } else {
         let reader = store.clone();
-        admission
-            .jobs
-            .run_blocking(move || {
-                unrecorded
-                    .into_iter()
-                    .map(|root| {
-                        let hashes = reader
-                            .get_signed_block(&root)
-                            .map_err(storage_failed)?
-                            .map(|signed| NodeExecutionHashes::of(&signed))
-                            .ok_or(ApiError::Internal("a fork-choice block is not stored"))?;
-                        Ok((root, hashes))
-                    })
-                    .collect::<Result<HashMap<_, _>, ApiError>>()
-            })
-            .await??
+        let job = admission.jobs.enter().await?;
+        let (read, returned) = run_blocking_carrying("jobs", job, held, move || {
+            unrecorded
+                .into_iter()
+                .map(|root| {
+                    let hashes = reader
+                        .get_signed_block(&root)
+                        .map_err(storage_failed)?
+                        .map(|signed| NodeExecutionHashes::of(&signed))
+                        .ok_or(ApiError::Internal("a fork-choice block is not stored"))?;
+                    Ok((root, hashes))
+                })
+                .collect::<Result<HashMap<_, _>, ApiError>>()
+        })
+        .await?;
+        held = returned;
+        read?
     };
     let mut described = Vec::with_capacity(snapshot.blocks.len());
     let mut reads_left = MAX_STATE_READS_PER_REQUEST;
@@ -186,14 +206,18 @@ async fn describe<'a>(
                         reads_left -= 1;
                         let reader = store.clone();
                         let root = block.root;
-                        admission
-                            .state_reconstructions
-                            .run_blocking(move || reader.get_state(&root))
-                            .await?
-                            .map_err(storage_failed)?
-                            .ok_or(ApiError::Internal(
-                                "a fork-choice block's state is not stored",
-                            ))?
+                        let reconstruction = admission.state_reconstructions.enter().await?;
+                        let (read, returned) = run_blocking_carrying(
+                            "state_reconstructions",
+                            reconstruction,
+                            held,
+                            move || reader.get_state(&root),
+                        )
+                        .await?;
+                        held = returned;
+                        read.map_err(storage_failed)?.ok_or(ApiError::Internal(
+                            "a fork-choice block's state is not stored",
+                        ))?
                     }
                 };
                 let checkpoints = (
@@ -216,7 +240,7 @@ async fn describe<'a>(
             "fork choice checkpoints are still being read after a restart; retry",
         ));
     }
-    Ok(described)
+    Ok((described, held))
 }
 
 /// One fork-choice node of the v2 tree.
@@ -303,17 +327,22 @@ fn tree_nodes<'a>(described: &'a [Described<'a>]) -> Vec<TreeNode<'a>> {
     nodes
 }
 
-/// A JSON body for `value`, encoded on the blocking pool under the job gate.
-async fn json_job<T, F>(admission: &RpcAdmission, build: F) -> Result<Response, ApiError>
+/// A JSON body for `value`, built and encoded on the blocking pool under the
+/// job gate and held under the large-response gate (`held`, taken by the
+/// caller before it built anything) until it has been sent.
+async fn large_json<T, F>(
+    admission: &RpcAdmission,
+    held: OwnedSemaphorePermit,
+    build: F,
+) -> Result<Response, ApiError>
 where
     F: FnOnce() -> Result<T, ApiError> + Send + 'static,
     T: Serialize,
 {
-    let bytes = admission
-        .jobs
-        .run_blocking(move || to_json_bytes(&build()?))
-        .await??;
-    Ok(encoded_response(bytes, Encoding::Json))
+    let (body, ()) = admission
+        .run_held_large_body_with(held, move || Ok((to_json_bytes(&build()?)?, ())))
+        .await?;
+    Ok(encoded_body_response(body, Encoding::Json))
 }
 
 /// The described blocks of the snapshot, owned so they can leave for the
@@ -325,14 +354,22 @@ struct OwnedDescription {
 }
 
 impl OwnedDescription {
-    async fn load(store: &Store, admission: &RpcAdmission) -> Result<Self, ApiError> {
-        let snapshot = snapshot(store)?;
-        let extras = describe(store, admission, &snapshot)
-            .await?
+    /// Describes `snapshot`'s blocks. Called under the large-response permit
+    /// the answer will be held under (`held`), never before it: the
+    /// description is tree-sized. `held` travels with the blocking reads and
+    /// is handed back beside the description.
+    async fn load(
+        store: &Store,
+        admission: &RpcAdmission,
+        snapshot: Arc<ForkChoiceSnapshot>,
+        held: OwnedSemaphorePermit,
+    ) -> Result<(Self, OwnedSemaphorePermit), ApiError> {
+        let (described, held) = describe(store, admission, &snapshot, held).await?;
+        let extras = described
             .into_iter()
             .map(|described| (described.hashes, described.justified, described.finalized))
             .collect();
-        Ok(Self { snapshot, extras })
+        Ok((Self { snapshot, extras }, held))
     }
 
     fn described(&self) -> Vec<Described<'_>> {
@@ -414,13 +451,25 @@ fn leaves(snapshot: &ForkChoiceSnapshot) -> Vec<Head> {
 }
 
 /// `GET /eth/v2/debug/beacon/heads`.
-async fn get_heads(State(store): State<Store>) -> Response {
-    match snapshot(&store) {
-        Ok(snapshot) => crate::json_response(Data {
-            data: leaves(&snapshot),
-        }),
-        Err(err) => err.into_response(),
+async fn get_heads(
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+) -> Response {
+    let admission = RpcAdmission::of(admission);
+    let result = async {
+        // Before the permit: a store with no head yet is a `503` that takes
+        // none.
+        let snapshot = snapshot(&store)?;
+        let held = admission.large_responses.enter().await?;
+        large_json(&admission, held, move || {
+            Ok(Data {
+                data: leaves(&snapshot),
+            })
+        })
+        .await
     }
+    .await;
+    result.unwrap_or_else(IntoResponse::into_response)
 }
 
 // ---------------------------------------------------------------------------
@@ -497,17 +546,20 @@ async fn get_fork_choice_v2(
     admission: Option<Extension<RpcAdmission>>,
 ) -> Response {
     let admission = RpcAdmission::of(admission);
-    let result = match OwnedDescription::load(&store, &admission).await {
-        Ok(description) => {
-            json_job(&admission, move || {
-                Ok(Data {
-                    data: fork_choice_v2(&description),
-                })
+    let result = async {
+        let snapshot = snapshot(&store)?;
+        // Taken before the description, which is as large as the tree.
+        let held = admission.large_responses.enter().await?;
+        let (description, held) =
+            OwnedDescription::load(&store, &admission, snapshot, held).await?;
+        large_json(&admission, held, move || {
+            Ok(Data {
+                data: fork_choice_v2(&description),
             })
-            .await
-        }
-        Err(err) => Err(err),
-    };
+        })
+        .await
+    }
+    .await;
     result.unwrap_or_else(IntoResponse::into_response)
 }
 
@@ -588,10 +640,15 @@ async fn get_fork_choice_v1(
     admission: Option<Extension<RpcAdmission>>,
 ) -> Response {
     let admission = RpcAdmission::of(admission);
-    let result = match OwnedDescription::load(&store, &admission).await {
-        Ok(description) => json_job(&admission, move || Ok(fork_choice_v1(&description))).await,
-        Err(err) => Err(err),
-    };
+    let result = async {
+        let snapshot = snapshot(&store)?;
+        // Taken before the description, which is as large as the tree.
+        let held = admission.large_responses.enter().await?;
+        let (description, held) =
+            OwnedDescription::load(&store, &admission, snapshot, held).await?;
+        large_json(&admission, held, move || Ok(fork_choice_v1(&description))).await
+    }
+    .await;
     result.unwrap_or_else(IntoResponse::into_response)
 }
 
@@ -609,8 +666,19 @@ mod tests {
     use tower::ServiceExt as _;
 
     async fn get(store: &Store, uri: &str) -> (StatusCode, serde_json::Value) {
+        get_with(store, RpcAdmission::default(), uri).await
+    }
+
+    /// [`get`] under `admission`, rather than the shared default other
+    /// modules' tests also draw on.
+    async fn get_with(
+        store: &Store,
+        admission: RpcAdmission,
+        uri: &str,
+    ) -> (StatusCode, serde_json::Value) {
         let response = routes()
             .with_state(store.clone())
+            .layer(Extension(admission))
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -742,6 +810,84 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    /// Every route's answer needs memory admission: a `503` while that gate
+    /// is full, a `200` once it is free, and the permit is back once the
+    /// body has been read.
+    #[tokio::test]
+    async fn every_route_needs_memory_admission() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+        let store = store_with_snapshot();
+        let admission = RpcAdmission {
+            large_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let uris = [
+            "/eth/v2/debug/beacon/heads",
+            "/eth/v2/debug/fork_choice",
+            "/eth/v1/debug/fork_choice",
+        ];
+        let held = admission.large_responses.try_enter().unwrap();
+        for uri in uris {
+            let (status, _) = get_with(&store, admission.clone(), uri).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        }
+        drop(held);
+        for uri in uris {
+            let (status, _) = get_with(&store, admission.clone(), uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+        assert_eq!(admission.large_responses.available(), 1);
+    }
+
+    /// The large-response permit comes before the tree is described: while
+    /// that gate is full the fork-choice routes answer `503` having read and
+    /// recorded nothing (a block with no recorded checkpoints keeps none),
+    /// and once it frees the same request describes the block.
+    #[tokio::test]
+    async fn a_refused_fork_choice_request_describes_nothing() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+        let fixture = beacon_fixture(64);
+        let store = fixture.store;
+        let mut lone = snapshot().blocks[0].clone();
+        lone.root = fixture.head_root;
+        lone.record = None;
+        store.install_fork_choice_snapshot(ForkChoiceSnapshot {
+            version: 0,
+            justified: checkpoint(0, 0),
+            finalized: checkpoint(0, 0),
+            blocks: vec![lone],
+        });
+        let admission = RpcAdmission {
+            large_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let uris = ["/eth/v2/debug/fork_choice", "/eth/v1/debug/fork_choice"];
+
+        let held = admission.large_responses.try_enter().unwrap();
+        for uri in uris {
+            let (status, _) = get_with(&store, admission.clone(), uri).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert!(
+                store.fork_choice_record(&fixture.head_root).is_none(),
+                "{uri}: nothing was described before admission"
+            );
+        }
+        assert_eq!(admission.jobs.available(), AdmissionLimits::default().jobs);
+        assert_eq!(
+            admission.state_reconstructions.available(),
+            AdmissionLimits::default().state_reconstructions
+        );
+
+        drop(held);
+        for uri in uris {
+            let (status, _) = get_with(&store, admission.clone(), uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+        let recorded = store.fork_choice_record(&fixture.head_root).unwrap();
+        assert!(recorded.checkpoints.is_some(), "described once admitted");
+        assert_eq!(admission.large_responses.available(), 1);
     }
 
     /// A gloas block is a leaf twice when nothing builds on either branch.
@@ -951,6 +1097,135 @@ mod tests {
             json["data"]["fork_choice_nodes"].as_array().unwrap().len(),
             roots.len()
         );
+    }
+
+    /// A backend whose reads from any thread but the test's own stall until
+    /// released, once armed: the fork-choice description's block reads run on
+    /// the blocking pool, so the test can cancel the request while one is
+    /// stuck there, without ever blocking its own thread.
+    type StorageError = Box<dyn std::error::Error + Send + Sync>;
+
+    struct StallingBackend {
+        inner: ethlambda_storage::backend::InMemoryBackend,
+        test_thread: std::thread::ThreadId,
+        armed: std::sync::atomic::AtomicBool,
+        entered: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ethlambda_storage::StorageBackend for StallingBackend {
+        fn begin_read(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageReadView + '_>, StorageError> {
+            let off_the_test_thread = std::thread::current().id() != self.test_thread;
+            if off_the_test_thread && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.entered.lock().unwrap().send(()).unwrap();
+                // A dropped sender (a failed test) releases the read too.
+                let _ = self.release.lock().unwrap().recv();
+            }
+            self.inner.begin_read()
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageWriteBatch + 'static>, StorageError> {
+            self.inner.begin_write()
+        }
+    }
+
+    /// A client that hangs up while the description's block reads still run
+    /// on the blocking pool releases neither the large-response permit the
+    /// answer is held under nor the job permit those reads run under until
+    /// the reads return: the tree-sized map they build still exists until
+    /// then.
+    #[tokio::test]
+    async fn a_cancelled_fork_choice_request_holds_its_permits_until_its_reads_return() {
+        use crate::beacon::admission::AdmissionLimits;
+        use crate::test_utils::phase0_beacon_block;
+        use ethlambda_types::beacon::config::Config;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(StallingBackend {
+            inner: Default::default(),
+            test_thread: std::thread::current().id(),
+            armed: false.into(),
+            entered: entered_tx.into(),
+            release: release_rx.into(),
+        });
+        let anchor = phase0_beacon_block(64, H256::ZERO);
+        let anchor_root = anchor.message_hash_tree_root();
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            1_606_824_023,
+            Config::mainnet(),
+            anchor_root,
+            ethlambda_types::checkpoint::Checkpoint {
+                root: anchor_root,
+                slot: 64,
+            },
+            64,
+        );
+        store.insert_signed_block(anchor_root, anchor).unwrap();
+        let mut lone = snapshot().blocks[0].clone();
+        lone.root = anchor_root;
+        lone.record = None;
+        store.install_fork_choice_snapshot(ForkChoiceSnapshot {
+            version: 0,
+            justified: checkpoint(0, 0),
+            finalized: checkpoint(0, 0),
+            blocks: vec![lone],
+        });
+        let limits = AdmissionLimits::default();
+        let admission = RpcAdmission::new(limits);
+
+        for uri in ["/eth/v2/debug/fork_choice", "/eth/v1/debug/fork_choice"] {
+            backend
+                .armed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Boxed, so dropping it below drops the request itself.
+            let mut request = Box::pin(
+                routes()
+                    .with_state(store.clone())
+                    .layer(Extension(admission.clone()))
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()),
+            );
+            assert!(
+                futures_util::poll!(request.as_mut()).is_pending(),
+                "{uri}: waiting for the block reads"
+            );
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the block reads reach storage");
+
+            drop(request);
+            assert_eq!(
+                admission.large_responses.available(),
+                limits.large_responses - 1,
+                "{uri}: the large-response permit outlives the cancelled request"
+            );
+            assert_eq!(
+                admission.jobs.available(),
+                limits.jobs - 1,
+                "{uri}: the reads still run under their job permit"
+            );
+
+            release_tx.send(()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while admission.large_responses.available() < limits.large_responses
+                    || admission.jobs.available() < limits.jobs
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{uri}: both permits are released once the reads return ({} {})",
+                    admission.large_responses.available(),
+                    admission.jobs.available()
+                )
+            });
+        }
     }
 
     /// A block the snapshot knows no link for (imported before a restart)

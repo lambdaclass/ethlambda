@@ -462,6 +462,8 @@ directory and never reads them, and no existing row changes.
 | `beacon_api/v1/state/<state root>` | `StateLocation`: the block whose stored state it is (or is advanced from), the state's slot, block post-state or advanced | in the state writer's batch for that state; visible before the commit from an in-memory map |
 | `beacon_api/v1/execution/<root>` | `ExecutionVerdict`: not validated, valid, invalid | when the optimistic set or the gloas verdict map records one, and on validation, carried to the ancestors the validated payload builds on; a `VALID` is never downgraded to not validated |
 | `beacon_api/v1/execution_promotion_cursor` | the root an unfinished `valid` promotion resumes from (32 bytes); absent when none is unfinished | with the `valid` rows of the promotion that stopped, in one batch |
+| `beacon_api/v1/pending_proposer/<slot be><proposer be>` | the roots of the blocks parked before import for that slot and proposer, at most two (32 or 64 bytes); empty when an earlier row did not read, which reads as unknown | in `insert_pending_block`'s own batch, for a block at or above the finalized slot; range-deleted below it once finality moves |
+| `beacon_api/v1/pending_proposer_tracked` | `1` when the directory was created with the `pending_proposer` rows; otherwise the slot (8 bytes, big-endian) through which blocks an older build parked may have none | with the first metadata of a new beacon directory; at the first resume of a directory an older build wrote |
 | `beacon_api/v1/index_state` | revision, completeness, the backfill cursor, rows indexed | by the backfill |
 
 The state-root row is keyed by the state's **canonical** root
@@ -476,13 +478,13 @@ A directory written before the indexes is indexed by
 `Store::backfill_beacon_api_index`, which the RPC server drives from a
 background task, `BACKFILL_BATCH` block rows at a time, never from a request.
 The cursor commits with the rows it covers, so a restart resumes rather than
-repeats. A block row is indexed when the block is known to have been admitted:
-a `LiveChain` entry, a canonical `BlockRoots` row, a stored state, or, at or
-below the finalized slot, its parent's row stored. The last covers a block on
-a branch that lost, whose `LiveChain` entry and state finality pruned, so a
-complete index holds every branch. Left out is a row above finality that
-`LiveChain` does not hold, or one whose parent was never stored: a block
-parked for a missing parent. A reader of a block summary falls back to
+repeats. A block row is indexed only when the block is known to have been
+admitted: a `LiveChain` entry, a canonical `BlockRoots` row, or a stored
+state. A stored parent row is not enough: a block parked for its custody
+columns on a known parent has one and was never imported. Left out, then, is
+every parked block, and also a block on a branch that lost whose `LiveChain`
+entry and state finality pruned before the index existed; a block imported
+since is indexed by its import's own batch. A reader of a block summary falls back to
 decoding the block row when the summary is missing, so an unindexed block is
 never reported absent.
 
@@ -502,13 +504,18 @@ stored blocks: a pre-gloas payload's parent block, a gloas payload's ancestor
 whose payload hash its bid names, turning each `not validated` record into
 `valid` until it meets one that is not `not validated`. One walk promotes at
 most 8192 ancestors. A walk that stops there with more to promote writes its
-`valid` rows and `beacon_api/v1/execution_promotion_cursor` in one batch, so
+`valid` rows and `beacon_api/v1/execution_promotion_cursor` in one batch (as
+does a walk stopped by a read that fails, so a later one retries it), so
 a `valid` prefix is never left in front of a `not validated` suffix that
 later walks, which stop at the first `valid` record, would never reach; each
 later promotion resumes from the cursor first, and the chain actor keeps
 calling it while the cursor is present (`Store::durable_verdicts_may_lag`).
 There is one cursor: a second walk stopping at the bound while it is taken
-leaves its remaining ancestors `not validated`, read as optimistic. An
+leaves its remaining ancestors `not validated`, read as optimistic. A cursor
+row that does not read is kept as it is, never deleted or rewritten, since
+the promotion it records is unknown: walks meanwhile write their `valid` rows
+without it (it counts as the one unfinished promotion), the gate stays open,
+and the promotion resumes once the row reads again. An
 `invalid` record is read before the slot rule, so an invalidated block above
 finality is never reported validated.
 
@@ -517,6 +524,24 @@ finalized block included) whose record is still `not validated` goes back
 into the in-memory optimistic set, so a block imported on `SYNCING` stays
 optimistic across a restart, to fork choice and to the Beacon API alike,
 until a `VALID` verdict clears it.
+
+The `pending_proposer` rows are what lets the publish endpoints'
+`consensus_and_equivocation` check see a competing block parked before import
+(no `LiveChain` entry) after a restart: on resume, the rows at or above the
+finalized slot refill the in-memory index (8192 keys at most). A key that
+bound drops or turns away, a row that does not read, or a scan that fails
+marks the index incomplete through that slot (every slot, for a failed scan),
+and the check then answers `503` for a slot it cannot vouch for rather than
+"no competitor", until finality passes it.
+
+A directory an older build wrote has no `pending_proposer_tracked` row, and
+the blocks that build parked have no `pending_proposer` row. Their slots are
+not known without scanning every block, so the first resume marks the index
+incomplete through the head's slot plus one and records that slot in the
+tracking row, which every later resume marks again while finality is at or
+below it. A proposal above that slot is never held back. A block the older
+build parked above it (a block far ahead of the head, during a sync) is not
+covered.
 
 ### LiveChain
 

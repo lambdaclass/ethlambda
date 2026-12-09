@@ -87,7 +87,7 @@ use tracing::{debug, info, warn};
 
 use crate::beacon::admission::RpcAdmission;
 use crate::beacon::bid_selection::wei_u128;
-use crate::beacon::blinded_blocks::{self, PublishedProposals, finalized_slot};
+use crate::beacon::blinded_blocks::{self, ProposalClaim, PublishedProposals, finalized_slot};
 use crate::beacon::builder_client::VersionedBid;
 use crate::beacon::builder_flow::{
     Builder,
@@ -228,16 +228,19 @@ async fn post_block(
     };
     let root = signed_block.message.hash_tree_root();
     let slot = signed_block.message.slot;
-    if let Err(err) = published.claim(slot, root, finalized_slot(&store)) {
-        err.log(slot);
-        return err.into_api_error().into_response();
-    }
+    let claim = match published.claim(slot, root, finalized_slot(&store)) {
+        Ok(claim) => claim,
+        Err(err) => {
+            err.log(slot);
+            return err.into_api_error().into_response();
+        }
+    };
     let block = containers::SignedBeaconBlock::Fulu(signed_block);
     let sidecars = sidecars
         .into_iter()
         .map(containers::DataColumnSidecar::Fulu)
         .collect();
-    broadcast(&store, &p2p, block, sidecars, validation).await
+    broadcast(&store, &p2p, claim, block, sidecars, validation).await
 }
 
 /// A fulu block's checks, on the blocking pool: the body decodes as
@@ -340,9 +343,15 @@ fn check_fulu_block(
 /// Broadcast a block that passed every check its `validation` level asks
 /// for, the equivocation check last, immediately before it goes out, then
 /// answer by whether this node imported it.
+///
+/// `claim` holds the slot for the block from before those last checks; it is
+/// committed once the network actor took the block, with no `.await` in
+/// between, and given back (dropped) on a refusal or a failed publish, so a
+/// block that never went out leaves the slot free for another.
 async fn broadcast(
     store: &Store,
     p2p: &RpcToP2PRef,
+    claim: ProposalClaim,
     block: containers::SignedBeaconBlock,
     sidecars: Vec<containers::DataColumnSidecar>,
     validation: BroadcastValidation,
@@ -360,6 +369,7 @@ async fn broadcast(
     if p2p.publish_beacon_block(block, sidecars).is_err() {
         return ApiError::Internal("the network actor is not running").into_response();
     }
+    claim.commit();
     import_status(|| block_imported(store, root))
         .await
         .into_response()
@@ -425,14 +435,17 @@ async fn post_gloas_block(
     };
     let slot = block.slot();
     let root = block.message_hash_tree_root();
-    if let Err(err) = published.claim(slot, root, finalized_slot(store)) {
-        err.log(slot);
-        return err.into_api_error().into_response();
-    }
+    let claim = match published.claim(slot, root, finalized_slot(store)) {
+        Ok(claim) => claim,
+        Err(err) => {
+            err.log(slot);
+            return err.into_api_error().into_response();
+        }
+    };
     // A gloas block carries no blobs of its own: its data columns travel with
     // the execution payload envelope, published separately, so there are no
     // sidecars to gossip with the block.
-    broadcast(store, p2p, block, Vec::new(), validation).await
+    broadcast(store, p2p, claim, block, Vec::new(), validation).await
 }
 
 /// A gloas block's checks, on the blocking pool: the body decodes, the slot
@@ -2141,6 +2154,202 @@ mod tests {
             "this node already published a different block for the slot"
         );
         assert_eq!(network.blocks.lock().unwrap().len(), 2);
+    }
+
+    /// A gloas store with the produced block's parent finalized, the block's
+    /// proposer-signed copy, and a second block the same proposer signed for
+    /// the slot (another graffiti).
+    fn gloas_publish_world() -> (
+        Store,
+        containers::gloas::SignedBeaconBlock,
+        containers::gloas::SignedBeaconBlock,
+    ) {
+        use ethlambda_state_transition::beacon::gloas_block_production::test_support::{
+            config, parent_state, produce, sign_block, state_to_build_on,
+        };
+        let parent = parent_state();
+        let state = state_to_build_on();
+        let produced = produce(&state, true, Vec::new()).unwrap();
+        let parent_slot = parent.slot();
+        let (mut store, anchor) = beacon_store_with_config(parent.clone(), config());
+        store
+            .insert_state(produced.block.parent_root, parent)
+            .unwrap();
+        let parent_root = produced.block.parent_root;
+        crate::test_utils::finalize_at(&mut store, anchor, parent_root, parent_slot);
+        let sign = |block: &containers::gloas::BeaconBlock| containers::gloas::SignedBeaconBlock {
+            signature: sign_block(&state, block),
+            message: block.clone(),
+        };
+        let mut other = produced.block.clone();
+        other.body.graffiti = Bytes32::repeat_byte(0x42);
+        (store, sign(&produced.block), sign(&other))
+    }
+
+    /// What a poster of blocks answers with.
+    type Posted =
+        std::pin::Pin<Box<dyn std::future::Future<Output = (StatusCode, serde_json::Value)>>>;
+
+    /// One router (so one slot guard) over `store`, gossiping into `network`,
+    /// and a poster of gloas blocks at a `broadcast_validation` level.
+    fn gloas_poster(
+        store: Store,
+        network: &Arc<RecordingNetwork>,
+    ) -> impl Fn(&containers::gloas::SignedBeaconBlock, &str) -> Posted {
+        let p2p: RpcToP2PRef = network.clone();
+        let app = routes().with_state(store).layer(Extension(p2p));
+        move |signed: &containers::gloas::SignedBeaconBlock, level: &str| {
+            let request = Request::post(format!(
+                "/eth/v2/beacon/blocks?broadcast_validation={level}"
+            ))
+            .header("eth-consensus-version", "gloas")
+            .header(header::CONTENT_TYPE, crate::SSZ_CONTENT_TYPE)
+            .body(Body::from(signed.to_ssz()))
+            .unwrap();
+            Box::pin(respond(app.clone(), request))
+        }
+    }
+
+    /// A competing block parked before import (held for its parent or its
+    /// columns, so `LiveChain` does not list it) is an equivocation at
+    /// `consensus_and_equivocation` as an admitted one is; and the refusal
+    /// gives the slot back, so the parked block itself can then go out.
+    #[tokio::test]
+    async fn a_parked_competitor_is_an_equivocation_and_the_refusal_frees_the_slot() {
+        let (mut store, valid, other) = gloas_publish_world();
+        let other_root = other.message.hash_tree_root();
+        store
+            .insert_pending_block(
+                other_root,
+                containers::SignedBeaconBlock::Gloas(other.clone()),
+            )
+            .unwrap();
+        assert!(store.block_index_at_slot(other.message.slot).is_empty());
+        let network = Arc::new(RecordingNetwork::default());
+        let post = gloas_poster(store, &network);
+
+        let (status, json) = post(&valid, "consensus_and_equivocation").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["message"], "the block is an equivocation");
+        assert!(network.blocks.lock().unwrap().is_empty());
+
+        let (status, json) = post(&other, "gossip").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(
+            *network.blocks.lock().unwrap(),
+            vec![containers::SignedBeaconBlock::Gloas(other)]
+        );
+    }
+
+    /// A block the network actor did not take never went out, so it leaves
+    /// the slot free: another block for it is published, and then holds it.
+    #[tokio::test]
+    async fn a_failed_publish_gives_the_slot_back() {
+        let (store, first, second) = gloas_publish_world();
+        let network = Arc::new(RecordingNetwork::default());
+        let post = gloas_poster(store, &network);
+
+        network
+            .fail_blocks
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (status, json) = post(&first, "gossip").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{json}");
+        network
+            .fail_blocks
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
+        let (status, json) = post(&second, "gossip").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        let (status, json) = post(&first, "gossip").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(
+            json["message"],
+            "this node already published a different block for the slot"
+        );
+        assert_eq!(
+            *network.blocks.lock().unwrap(),
+            vec![containers::SignedBeaconBlock::Gloas(second)]
+        );
+    }
+
+    /// The blinded route the same way: a competing block parked before
+    /// import refuses the blinded block at `consensus_and_equivocation`
+    /// before it reaches the builder, and the refusal gives the slot back,
+    /// so the parked block can then be handed to the builder.
+    #[tokio::test]
+    async fn a_blinded_equivocation_refusal_gives_the_slot_back() {
+        use crate::beacon::builder_client::mock_relay::MockRelay;
+        use ethlambda_state_transition::beacon::fork_choice::get_forkchoice_store;
+        use ethlambda_storage::backend::InMemoryBackend;
+
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let (anchor_state, anchor_block) = crate::test_utils::fulu_anchor();
+        let mut store = get_forkchoice_store(
+            Arc::new(InMemoryBackend::new()),
+            anchor_state.clone(),
+            anchor_block,
+            &config,
+        )
+        .unwrap();
+        let slot = anchor_state.slot() + 1;
+        let containers::SignedBeaconBlock::Fulu(valid) =
+            crate::test_utils::fulu_signed_block_on(&anchor_state, slot, &config)
+        else {
+            unreachable!("built as fulu")
+        };
+        let advanced = advance_to_slot(&anchor_state, slot, &config).unwrap();
+        let mut other = valid.message.clone();
+        other.body.graffiti = Bytes32::repeat_byte(0x42);
+        let domain = get_domain(&advanced, DOMAIN_BEACON_PROPOSER, None);
+        let signing_root = compute_signing_root(other.hash_tree_root(), domain);
+        let other = SignedBeaconBlock {
+            signature: sign_for(other.proposer_index as usize, signing_root),
+            message: other,
+        };
+        store
+            .insert_pending_block(
+                other.message.hash_tree_root(),
+                containers::SignedBeaconBlock::Fulu(other.clone()),
+            )
+            .unwrap();
+
+        let relay = MockRelay::start(config.genesis_fork_version).await;
+        let client =
+            BuilderClient::new(relay.url.clone(), Duration::from_secs(1), "ethlambda/test")
+                .unwrap();
+        let builder = Arc::new(Builder::new(
+            client,
+            NEVER_TRIP,
+            SyncStatusController::new(SyncStatus::Synced),
+        ));
+        let p2p: RpcToP2PRef = Arc::new(RecordingNetwork::default());
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(p2p))
+            .layer(Extension(builder));
+        let blinded = |signed: &SignedBeaconBlock| SignedBlindedBeaconBlock {
+            message: BlindedBeaconBlock::from(signed.message.clone()),
+            signature: signed.signature,
+        };
+        let post = |signed: SignedBlindedBeaconBlock, level: &str| {
+            let request = Request::post(format!(
+                "/eth/v2/beacon/blinded_blocks?broadcast_validation={level}"
+            ))
+            .header("eth-consensus-version", "fulu")
+            .header(header::CONTENT_TYPE, crate::SSZ_CONTENT_TYPE)
+            .body(Body::from(signed.to_ssz()))
+            .unwrap();
+            respond(app.clone(), request)
+        };
+
+        let (status, json) = post(blinded(&valid), "consensus_and_equivocation").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["message"], "the block is an equivocation");
+        assert!(relay.blinded_blocks().is_empty());
+
+        let (status, json) = post(blinded(&other), "gossip").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(relay.blinded_blocks(), [blinded(&other)]);
     }
 
     use crate::beacon::builder_client::BuilderClient;

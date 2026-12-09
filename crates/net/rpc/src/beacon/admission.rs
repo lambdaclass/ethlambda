@@ -14,20 +14,22 @@
 //! it while its task still runs. A full state export's permit moves on into
 //! the response body ([`permit_body`]), so the one export at a time holds it
 //! until it has been sent; the job gate's permits are released once a body
-//! is encoded, so slow readers cannot starve the submission endpoints that
-//! share them.
+//! is encoded, so slow readers cannot hold them.
 //!
 //! Memory is bounded apart from CPU. A body covering the whole registry
 //! (every validator, balance or identity) can run to hundreds of megabytes,
 //! and it stays in memory until the client has read it, which a slow client
-//! can make last; so can a block's data column sidecars or blobs, or a list
-//! of every branch's headers. Such a body is encoded under a `jobs` permit
-//! (a blob recovery's under a `blob_reconstructions` one), released once it
-//! is encoded, and held under a `large_responses` permit, taken before the
-//! encoding and released only once the body has been sent
-//! ([`RpcAdmission::run_large_body`]). The gates are separate, so slow
-//! readers of large bodies hold no `jobs` or `blob_reconstructions` permit
-//! and cannot starve the submissions or the recoveries that need one.
+//! can make last; so can a block's data column sidecars or blobs, a list of
+//! every branch's headers, or the fork-choice debug routes' tree. Such a body
+//! is encoded under a `jobs` permit (a blob recovery's under a
+//! `blob_reconstructions` one), released once it is encoded, and held under a
+//! `large_responses` permit, taken before the encoding and released only once
+//! the body has been sent ([`RpcAdmission::run_large_body`]). Both permits
+//! move into the blocking closure ([`run_blocking_carrying`]), so a client
+//! that hangs up mid-encoding releases neither while the encoding still runs.
+//! The gates are separate, so slow readers of large bodies hold no `jobs` or
+//! `blob_reconstructions` permit and cannot starve the recoveries or the
+//! reads that need one.
 //!
 //! Proposals are admitted apart from everything else. Publishing a block, a
 //! blinded block or an execution payload envelope (its decode, the parent's
@@ -36,6 +38,12 @@
 //! batches and block reads saturating `jobs` can neither delay nor `503` a
 //! proposal. The gate is still bounded, with the same queue, so a flood of
 //! publishes is refused like any other overload.
+//!
+//! Validator duty and pool submissions are admitted apart from reads too: the
+//! checks of a submitted attestation batch, aggregate, payload attestation,
+//! operation or execution payload bid run under a `submission_jobs` permit,
+//! never a `jobs` one, so heavy reads saturating `jobs` cannot delay a duty
+//! or answer it `503`. Bounded with the same queue and deadline.
 
 use std::{
     convert::Infallible,
@@ -171,12 +179,16 @@ pub(crate) struct AdmissionLimits {
     pub(crate) state_reconstructions: usize,
     /// Concurrent full state exports (`/eth/v2/debug/beacon/states`).
     pub(crate) state_exports: usize,
-    /// Concurrent blocking API jobs: registry scans, signature checks,
-    /// large serializations, block reads, pool submissions.
+    /// Concurrent blocking API jobs: registry scans, large serializations,
+    /// block reads.
     pub(crate) jobs: usize,
     /// Concurrent block, blinded block and execution payload envelope
     /// publishes, from the body's decode to the last check.
     pub(crate) publish_jobs: usize,
+    /// Concurrent submission checks: attestations, aggregates, payload
+    /// attestations, pool operations and execution payload bids, signature
+    /// checks included.
+    pub(crate) submission_jobs: usize,
     /// Concurrent event-stream subscribers.
     pub(crate) event_subscribers: usize,
     /// Concurrent blob reconstructions from data columns
@@ -200,6 +212,7 @@ impl Default for AdmissionLimits {
             state_exports: 1,
             jobs: parallelism.clamp(1, 4),
             publish_jobs: 2,
+            submission_jobs: parallelism.clamp(1, 4),
             event_subscribers: 64,
             blob_reconstructions: 1,
             large_responses: 2,
@@ -235,6 +248,7 @@ pub(crate) struct RpcAdmission {
     pub(crate) state_exports: Gate,
     pub(crate) jobs: Gate,
     pub(crate) publish_jobs: Gate,
+    pub(crate) submission_jobs: Gate,
     pub(crate) event_subscribers: Gate,
     pub(crate) blob_reconstructions: Gate,
     pub(crate) large_responses: Gate,
@@ -252,6 +266,12 @@ impl RpcAdmission {
             state_exports: Gate::new("state_exports", limits.state_exports, 4, MAX_EXPORT_WAIT),
             jobs: Gate::new("jobs", limits.jobs, MAX_WAITING, MAX_WAIT),
             publish_jobs: Gate::new("publish_jobs", limits.publish_jobs, MAX_WAITING, MAX_WAIT),
+            submission_jobs: Gate::new(
+                "submission_jobs",
+                limits.submission_jobs,
+                MAX_WAITING,
+                MAX_WAIT,
+            ),
             event_subscribers: Gate::new(
                 "event_subscribers",
                 limits.event_subscribers,
@@ -278,8 +298,9 @@ impl RpcAdmission {
     /// has been sent; the encoding runs on the blocking pool under a `jobs`
     /// permit, released as soon as the bytes exist. So at most
     /// `large_responses` such bodies are in memory at once however slowly
-    /// they are read, while the CPU gate the submissions share is free again
-    /// once encoding ends.
+    /// they are read, while the CPU gate is free again once encoding ends.
+    /// Both permits travel with the blocking task, so a request dropped
+    /// mid-encoding releases neither until the encoding is done.
     pub(crate) async fn run_large_body<F>(&self, work: F) -> Result<Body, ApiError>
     where
         F: FnOnce() -> Result<Vec<u8>, ApiError> + Send + 'static,
@@ -299,7 +320,26 @@ impl RpcAdmission {
         M: Send + 'static,
     {
         let held = self.large_responses.enter().await?;
-        let (bytes, meta) = self.jobs.run_blocking(work).await??;
+        self.run_held_large_body_with(held, work).await
+    }
+
+    /// [`Self::run_large_body_with`] under a `large_responses` permit the
+    /// caller took itself (`held`), before building what `work` encodes, so
+    /// the gate bounds that build as well and a request it refuses allocates
+    /// nothing. The encoding runs under a `jobs` permit, both permits travel
+    /// with the blocking task, and `held` moves on into the body.
+    pub(crate) async fn run_held_large_body_with<M, F>(
+        &self,
+        held: OwnedSemaphorePermit,
+        work: F,
+    ) -> Result<(Body, M), ApiError>
+    where
+        F: FnOnce() -> Result<(Vec<u8>, M), ApiError> + Send + 'static,
+        M: Send + 'static,
+    {
+        let job = self.jobs.enter().await?;
+        let (outcome, held) = run_blocking_carrying(self.jobs.name, job, held, work).await?;
+        let (bytes, meta) = outcome?;
         Ok((permit_body(bytes, held), meta))
     }
 
@@ -319,6 +359,37 @@ impl Default for RpcAdmission {
     fn default() -> Self {
         Self::new(AdmissionLimits::default())
     }
+}
+
+/// Run `work` on the blocking pool under `job`, released as soon as `work`
+/// returns, carrying `held` with it and handing it back beside the outcome.
+///
+/// Neither permit stays in the caller's future: a request dropped while
+/// `work` still runs (a client that hangs up mid-encoding) releases `job`
+/// only when `work` returns, and `held` only once the finished task's output
+/// is dropped, never while the allocation `held` stands for still exists.
+pub(crate) async fn run_blocking_carrying<T, F>(
+    gate: &'static str,
+    job: OwnedSemaphorePermit,
+    held: OwnedSemaphorePermit,
+    work: F,
+) -> Result<(T, OwnedSemaphorePermit), ApiError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let outcome = {
+            let _job = job;
+            work()
+        };
+        (outcome, held)
+    })
+    .await
+    .map_err(|err| {
+        tracing::error!(%err, gate, "A Beacon API blocking task failed");
+        ApiError::Internal("the request's work did not complete")
+    })
 }
 
 /// The size of the chunks [`permit_body`] hands the connection.
@@ -450,6 +521,79 @@ mod tests {
 
         body.collect().await.unwrap();
         assert_eq!(admission.large_responses.available(), 1);
+    }
+
+    /// A large body's request dropped while its encoding still runs holds
+    /// on to its memory admission, and its job permit, until the encoding
+    /// returns: the allocation the permit stands for is still being made.
+    #[tokio::test]
+    async fn a_cancelled_large_body_holds_its_permits_until_encoding_ends() {
+        let admission = RpcAdmission::new(AdmissionLimits {
+            jobs: 1,
+            large_responses: 1,
+            ..AdmissionLimits::default()
+        });
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let task = {
+            let admission = admission.clone();
+            tokio::spawn(async move {
+                admission
+                    .run_large_body(move || {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(vec![1u8; 8])
+                    })
+                    .await
+                    .map(drop)
+            })
+        };
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            admission.large_responses.available(),
+            0,
+            "the encoding still runs"
+        );
+        assert_eq!(admission.jobs.available(), 0);
+
+        release_tx.send(()).unwrap();
+        for _ in 0..100 {
+            if admission.large_responses.available() == 1 && admission.jobs.available() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the permits were never released");
+    }
+
+    /// A submission never waits on the job gate: with every `jobs` permit
+    /// held and its queue full, a submission's checks still get a
+    /// `submission_jobs` permit and run at once.
+    #[tokio::test]
+    async fn a_saturated_job_gate_does_not_hold_back_a_submission() {
+        let admission = RpcAdmission {
+            jobs: Gate::new("jobs", 1, 0, Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits {
+                submission_jobs: 1,
+                ..AdmissionLimits::default()
+            })
+        };
+        let _job = admission.jobs.try_enter().unwrap();
+        assert!(admission.jobs.enter().await.is_err(), "jobs is saturated");
+
+        let checked = tokio::time::timeout(
+            Duration::from_secs(1),
+            admission.submission_jobs.run_blocking(|| 7),
+        )
+        .await
+        .expect("a submission is not queued behind jobs");
+        assert_eq!(checked.unwrap(), 7);
+        assert_eq!(admission.jobs.available(), 0, "jobs is still held");
+        assert_eq!(admission.submission_jobs.available(), 1);
     }
 
     /// A proposal never waits on the job gate: with every `jobs` permit held

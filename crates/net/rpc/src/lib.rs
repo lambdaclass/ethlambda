@@ -687,6 +687,8 @@ pub(crate) mod test_utils {
         /// When set, the attestation, aggregate, bid and payload attestation
         /// publishes fail as a stopped actor would.
         pub(crate) fail_publishes: std::sync::atomic::AtomicBool,
+        /// When set, `publish_beacon_block` fails as a stopped actor would.
+        pub(crate) fail_blocks: std::sync::atomic::AtomicBool,
         pub(crate) envelopes: std::sync::Mutex<
             Vec<(
                 ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope,
@@ -783,6 +785,9 @@ pub(crate) mod test_utils {
             block: ethlambda_types::beacon::containers::SignedBeaconBlock,
             sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            if self.fail_blocks.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(spawned_concurrency::error::ActorError::ActorStopped);
+            }
             self.blocks.lock().unwrap().push(block);
             self.sidecars.lock().unwrap().extend(sidecars);
             Ok(())

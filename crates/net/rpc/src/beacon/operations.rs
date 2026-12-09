@@ -17,7 +17,7 @@
 //!
 //! A POSTed operation is checked with the same rules gossip applies to a
 //! peer's (`gossip::operations::validate`), on the blocking pool under the
-//! API's job gate. Gossip's first-per-validator rule holds across this API's
+//! API's submission gate. Gossip's first-per-validator rule holds across this API's
 //! own requests through the [`SubmissionLedger`] (the node's gossip seen set
 //! holds what peers sent, and a node never receives its own messages). An
 //! operation already in the pool is a success that publishes nothing. A valid
@@ -26,8 +26,11 @@
 //! `beacon::submissions`): a failed publish leaves nothing behind, so a retry
 //! is published afresh. An operation the pool has no room for (attester
 //! slashings have a byte budget) is a `503` before it is published, likewise
-//! leaving nothing behind. Validating first is not optional: a peer that relays
-//! invalid operations has its gossipsub score cut.
+//! leaving nothing behind. One published while the pool had room, but that
+//! gossip filled before it was pooled, stays published and unpooled; a retry
+//! of it is checked again and pooled, never republished, or a `503` while
+//! the pool is still full. Validating first is not optional: a peer that
+//! relays invalid operations has its gossipsub score cut.
 //!
 //! `POST /eth/v2/beacon/pool/attester_slashings` requires
 //! `Eth-Consensus-Version` (electra, fulu or gloas), as the Beacon API does.
@@ -62,7 +65,7 @@ use crate::beacon::{
     bids::require_consensus_version,
     emit_accepted,
     pool::{Failure, batch_response},
-    submissions::SubmissionLedger,
+    submissions::{OperationClaim, Reservation, SubmissionLedger},
 };
 use crate::shared::content::with_consensus_version;
 
@@ -301,7 +304,10 @@ impl Rejection {
 /// Validates `operation` under the gossip rules, publishes it, and only then
 /// pools it, records it and reports it on the event stream, as gossip's
 /// accepts are. A failure at any step before the publish is handed over
-/// leaves no record, so a retry is validated and published afresh.
+/// leaves no record, so a retry is validated and published afresh. A retry
+/// of an operation published here but not pooled is checked again and only
+/// pooled: a success that publishes nothing, or a `503` while the pool has no
+/// room for it.
 async fn accept(
     submission: &Submission<'_>,
     operation: BeaconOperation,
@@ -314,10 +320,17 @@ async fn accept(
         debug!(kind, "Operation already pooled; not republishing");
         return Ok(());
     }
-    submission
+    let reservation = submission
         .ledger
         .check_operation(&operation)
         .map_err(|reason| Rejection::Refused(format!("{kind} refused: {reason}")))?;
+    // Published through this API but not pooled (gossip filled the pool
+    // between the room check and the insert): this retry only pools it, and
+    // only once the pool has room again.
+    let published = matches!(reservation, Reservation::AlreadyPublished);
+    if published && !store.operation_pool().has_budget_for(&operation) {
+        return Err(pool_full(kind));
+    }
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -330,36 +343,49 @@ async fn accept(
         let operation = operation.clone();
         submission
             .admission
-            .jobs
+            .submission_jobs
             .run_blocking(move || validate(&SeenOperations::default(), &store, &operation, now_ms))
             .await
             .map_err(Rejection::Api)?
     };
     if outcome != Outcome::Accept {
         let (verdict, reason) = outcome.labels();
+        // A repeat of a published operation is a success, whatever its
+        // checks say now (it may be on chain already); it is only not pooled.
+        // Read again, not only from before the checks: an identical request
+        // may have published it while this one was being checked.
+        if published || submission.ledger.is_operation_published(&operation) {
+            debug!(
+                kind,
+                verdict, reason, "Published operation not pooled on retry"
+            );
+            return Ok(());
+        }
         return Err(Rejection::Refused(format!(
             "{kind} refused: {verdict}: {reason}"
         )));
     }
+    if published {
+        return pool_published(store, operation, kind);
+    }
     // Claim, check the pool has room, publish, commit, with no `.await` in
     // between: a failed publish or a full pool drops the claim, which records
     // nothing.
-    let claim = submission
+    let claim = match submission
         .ledger
         .claim_operation(&operation)
-        .map_err(|reason| Rejection::Refused(format!("{kind} refused: {reason}")))?;
-    // Published but never pooled, a block this node proposes would miss it,
-    // and the ledger would refuse every retry as already published: an
-    // operation the pool has no room for is refused before it goes out.
+        .map_err(|reason| Rejection::Refused(format!("{kind} refused: {reason}")))?
+    {
+        OperationClaim::Claimed(claim) => claim,
+        // An identical request published it while this one was being
+        // checked: this one only pools it, as a retry would.
+        OperationClaim::AlreadyPublished => return pool_published(store, operation, kind),
+    };
+    // Published but never pooled, a block this node proposes would miss it:
+    // an operation the pool has no room for is refused before it goes out.
     if !store.operation_pool().has_budget_for(&operation) {
         drop(claim);
-        warn!(
-            kind,
-            "Refused a submitted operation: the operation pool is full"
-        );
-        return Err(Rejection::Api(ApiError::ServiceUnavailable(
-            "the operation pool is full; retry later",
-        )));
+        return Err(pool_full(kind));
     }
     let for_event = submission
         .events
@@ -374,7 +400,7 @@ async fn accept(
     // messages, so without this a block this node proposes would miss it.
     // The pool's room was checked before the publish, so a pool with none
     // left now was filled by gossip in between: logged, as the operation is
-    // published but not pooled.
+    // published but not pooled until a retry finds room for it.
     {
         let mut pool = store.operation_pool();
         if pool.has_budget_for(&operation) {
@@ -383,7 +409,7 @@ async fn accept(
             drop(pool);
             warn!(
                 kind,
-                "A published operation was not pooled: the operation pool is full"
+                "A published operation was not pooled: the operation pool is full; a retry pools it"
             );
         }
     }
@@ -394,6 +420,34 @@ async fn accept(
     }
     debug!(kind, "Accepted operation for gossip");
     Ok(())
+}
+
+/// Pools an operation already published through this API, publishing
+/// nothing: a `503` while the pool has no room for it.
+fn pool_published(
+    store: &Store,
+    operation: BeaconOperation,
+    kind: &'static str,
+) -> Result<(), Rejection> {
+    let mut pool = store.operation_pool();
+    if !pool.has_budget_for(&operation) {
+        drop(pool);
+        return Err(pool_full(kind));
+    }
+    pool.insert(operation);
+    debug!(kind, "Operation already published; pooled it only");
+    Ok(())
+}
+
+/// The `503` for an operation the pool has no room for, logged.
+fn pool_full(kind: &'static str) -> Rejection {
+    warn!(
+        kind,
+        "Refused a submitted operation: the operation pool is full"
+    );
+    Rejection::Api(ApiError::ServiceUnavailable(
+        "the operation pool is full; retry later",
+    ))
 }
 
 /// The Beacon API's error body, with a message built at run time.
@@ -646,6 +700,32 @@ mod tests {
         );
     }
 
+    /// An operation's checks run under the submission gate: reads holding
+    /// every `jobs` permit, with its queue full, neither delay it nor answer
+    /// it `503`.
+    #[tokio::test]
+    async fn a_saturated_job_gate_does_not_refuse_a_submission() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+        let fixture = fixture();
+        let admission = RpcAdmission {
+            jobs: Gate::new("jobs", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let _read = admission.jobs.try_enter().unwrap();
+        let network: RpcToP2PRef = fixture.network.clone();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network))
+            .layer(Extension(admission));
+        let exit = signed_exit(&fixture, 3);
+        let request = Request::post(EXITS)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&exit).unwrap()))
+            .unwrap();
+        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(fixture.network.operations.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn a_down_network_actor_is_a_500() {
         let fixture = fixture();
@@ -717,17 +797,15 @@ mod tests {
     /// An attester slashing the pool has no room for is a `503` before it is
     /// published: nothing goes out, nothing is pooled, nothing is recorded
     /// as published, so once room frees up the retry is published and pooled.
-    #[tokio::test]
-    async fn a_full_pool_refuses_an_attester_slashing_before_publishing_it() {
-        use ethlambda_storage::pools::OperationPool;
+    /// Validator 3 voting twice for the fixture's epoch: a valid double-vote
+    /// slashing.
+    fn double_vote_slashing(fixture: &Fixture) -> electra::AttesterSlashing {
         use ethlambda_types::beacon::{
             constants::DOMAIN_BEACON_ATTESTER, containers::shared::Checkpoint, primitives::Root,
         };
-        let fixture = fixture();
         let slot = fixture.state.slot();
         let epoch = compute_epoch_at_slot(slot);
         let domain = get_domain(&fixture.state, DOMAIN_BEACON_ATTESTER, Some(epoch));
-        // Validator 3 votes twice for one target epoch: a double vote.
         let vote = |block: u8| {
             let data = shared::AttestationData {
                 slot,
@@ -745,27 +823,44 @@ mod tests {
                 signature,
             }
         };
-        let slashing = electra::AttesterSlashing {
+        electra::AttesterSlashing {
             attestation_1: vote(1),
             attestation_2: vote(2),
-        };
+        }
+    }
+
+    /// One router, with one ledger, over `fixture`, and a poster of
+    /// `slashing` that answers with the status.
+    fn slashing_poster(
+        fixture: &Fixture,
+        slashing: &electra::AttesterSlashing,
+    ) -> impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = StatusCode>>> {
         let network: RpcToP2PRef = fixture.network.clone();
         let app = routes()
             .with_state(fixture.store.clone())
             .layer(Extension(network))
             .layer(Extension(SubmissionLedger::default()));
-        let post_slashing = || {
+        let body = serde_json::to_vec(slashing).unwrap();
+        move || {
             let app = app.clone();
-            let body = serde_json::to_vec(&slashing).unwrap();
-            async move {
+            let body = body.clone();
+            Box::pin(async move {
                 let request = Request::post("/eth/v2/beacon/pool/attester_slashings")
                     .header("content-type", "application/json")
                     .header("eth-consensus-version", "fulu")
                     .body(Body::from(body))
                     .unwrap();
                 app.oneshot(request).await.unwrap().status()
-            }
-        };
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_pool_refuses_an_attester_slashing_before_publishing_it() {
+        use ethlambda_storage::pools::OperationPool;
+        let fixture = fixture();
+        let slashing = double_vote_slashing(&fixture);
+        let post_slashing = slashing_poster(&fixture, &slashing);
 
         *fixture.store.operation_pool() = OperationPool::with_attester_slashing_budget(0);
         assert_eq!(post_slashing().await, StatusCode::SERVICE_UNAVAILABLE);
@@ -789,6 +884,136 @@ mod tests {
             fixture.store.operation_pool().attester_slashings(),
             vec![slashing.clone()]
         );
+    }
+
+    /// An attester slashing published while the pool had room, which gossip
+    /// then filled before the slashing was pooled, is not refused as a
+    /// second slashing on retry: a retry while the pool is still full is a
+    /// `503`, and once room frees up it is checked again and pooled, never
+    /// published a second time.
+    #[tokio::test]
+    async fn a_published_but_unpooled_attester_slashing_is_pooled_on_retry() {
+        use ethlambda_storage::pools::OperationPool;
+        let fixture = fixture();
+        let slashing = double_vote_slashing(&fixture);
+        let post_slashing = slashing_poster(&fixture, &slashing);
+        let published = || fixture.network.operations.lock().unwrap().len();
+
+        assert_eq!(post_slashing().await, StatusCode::OK);
+        assert_eq!(published(), 1);
+        // The state a full pool leaves behind: published, not pooled.
+        *fixture.store.operation_pool() = OperationPool::with_attester_slashing_budget(0);
+
+        assert_eq!(post_slashing().await, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            fixture
+                .store
+                .operation_pool()
+                .attester_slashings()
+                .is_empty()
+        );
+
+        *fixture.store.operation_pool() = OperationPool::default();
+        assert_eq!(post_slashing().await, StatusCode::OK);
+        assert_eq!(
+            fixture.store.operation_pool().attester_slashings(),
+            vec![slashing.clone()]
+        );
+        assert_eq!(post_slashing().await, StatusCode::OK);
+        assert_eq!(published(), 1, "never published a second time");
+    }
+
+    /// Two identical submissions racing: this one passes its check, and
+    /// while it waits for its signature checks the other publishes the same
+    /// exit. Its claim then finds the exit published: a success that pools
+    /// it and publishes nothing more, not a refusal as a second exit for the
+    /// validator.
+    #[tokio::test]
+    async fn an_identical_operation_published_during_the_checks_is_pooled_not_refused() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+        let fixture = fixture();
+        let exit = BeaconOperation::VoluntaryExit(signed_exit(&fixture, 3));
+        let admission = RpcAdmission {
+            submission_jobs: Gate::new("submission_jobs", 1, 8, std::time::Duration::from_secs(10)),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let ledger = SubmissionLedger::default();
+        let network: RpcToP2PRef = fixture.network.clone();
+        let submission = Submission {
+            store: &fixture.store,
+            p2p: &network,
+            events: None,
+            ledger: ledger.clone(),
+            admission: admission.clone(),
+        };
+
+        let checks = admission.submission_jobs.try_enter().unwrap();
+        let accepted = accept(&submission, exit.clone(), "voluntary exit");
+        tokio::pin!(accepted);
+        assert!(
+            futures_util::poll!(accepted.as_mut()).is_pending(),
+            "checked, then waiting for the submission gate"
+        );
+        // The racing request's publish, committed on the shared ledger.
+        let OperationClaim::Claimed(claim) = ledger.claim_operation(&exit).unwrap() else {
+            panic!("the racing request claims it first");
+        };
+        claim.commit();
+        drop(checks);
+
+        assert!(accepted.await.is_ok(), "a success, not a refusal");
+        assert!(
+            fixture.network.operations.lock().unwrap().is_empty(),
+            "published once, by the racing request, never by this one"
+        );
+        assert!(fixture.store.operation_pool().contains(&exit));
+    }
+
+    /// Two identical exits race again, and this one's checks now fail
+    /// (here a bad signature stands in for an exit that went on chain while
+    /// it was checked). The racing request published it meanwhile, so this
+    /// one is a repeat of a published operation: a success that pools and
+    /// publishes nothing, not a `400`.
+    #[tokio::test]
+    async fn a_failed_check_after_an_identical_publish_is_a_success() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+        let fixture = fixture();
+        let mut exit = signed_exit(&fixture, 3);
+        exit.signature = sign_for(4, ethlambda_types::beacon::primitives::Root::ZERO);
+        let exit = BeaconOperation::VoluntaryExit(exit);
+        let admission = RpcAdmission {
+            submission_jobs: Gate::new("submission_jobs", 1, 8, std::time::Duration::from_secs(10)),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let ledger = SubmissionLedger::default();
+        let network: RpcToP2PRef = fixture.network.clone();
+        let submission = Submission {
+            store: &fixture.store,
+            p2p: &network,
+            events: None,
+            ledger: ledger.clone(),
+            admission: admission.clone(),
+        };
+
+        let checks = admission.submission_jobs.try_enter().unwrap();
+        let accepted = accept(&submission, exit.clone(), "voluntary exit");
+        tokio::pin!(accepted);
+        assert!(
+            futures_util::poll!(accepted.as_mut()).is_pending(),
+            "checked against the ledger, then waiting for the submission gate"
+        );
+        let OperationClaim::Claimed(claim) = ledger.claim_operation(&exit).unwrap() else {
+            panic!("the racing request claims it first");
+        };
+        claim.commit();
+        drop(checks);
+
+        assert!(
+            accepted.await.is_ok(),
+            "a repeat of a published operation, not a refusal"
+        );
+        assert!(fixture.network.operations.lock().unwrap().is_empty());
+        assert!(!fixture.store.operation_pool().contains(&exit));
     }
 
     /// The attester slashing route requires `Eth-Consensus-Version`, as the

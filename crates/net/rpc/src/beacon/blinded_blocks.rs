@@ -44,10 +44,37 @@ pub(crate) const NOT_202: &str =
     "the builder answered with a success other than 202 Accepted; it may still publish the block";
 
 /// The block root this node published or handed to the builder for each
-/// slot, so a second, different block for a slot is refused instead of
-/// broadcast. Pruned below the finalized slot.
+/// slot, or is about to, so a second, different block for a slot is refused
+/// instead of broadcast. Pruned below the finalized slot.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PublishedProposals(Arc<Mutex<BTreeMap<Slot, Root>>>);
+pub(crate) struct PublishedProposals(Arc<Mutex<ProposalLedger>>);
+
+/// What [`PublishedProposals`] holds, under its one lock.
+#[derive(Debug, Default)]
+struct ProposalLedger {
+    /// The highest finalized slot any claim has reported. Slots below it are
+    /// refused and forgotten; a caller reporting an older finalized slot
+    /// cannot lower it, so a slot already pruned is never claimed afresh.
+    finalized_watermark: Slot,
+    /// The generation the next new slot entry gets.
+    next_generation: u64,
+    claims: BTreeMap<Slot, SlotClaim>,
+}
+
+/// What [`PublishedProposals`] holds for one slot.
+#[derive(Debug, Clone, Copy)]
+struct SlotClaim {
+    root: Root,
+    /// Whether a request published the block (or handed it to the builder).
+    /// A committed claim is never given back.
+    committed: bool,
+    /// The requests holding a [`ProposalClaim`] on it right now. The last one
+    /// to give its claim back frees an uncommitted slot.
+    in_flight: usize,
+    /// Unique per entry: a [`ProposalClaim`] commits or gives back only the
+    /// entry it claimed, never a later one for the same slot.
+    generation: u64,
+}
 
 /// Why a slot could not be claimed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,29 +110,116 @@ impl ClaimError {
     }
 }
 
+/// A claim on a slot for one block, held from before the last checks to the
+/// publish (or the builder hand-off). Committed, the slot stays the block's;
+/// dropped uncommitted (an equivocation refusal, a failed read, a publish the
+/// network actor did not take, a request cancelled before the publish), it
+/// is given back, so a later valid publish of another block for the slot is
+/// not refused for a block that never went out. A slot another request
+/// committed, or still holds a claim on, is left as it is.
+///
+/// While any request holds one, a different block for the slot is refused.
+#[derive(Debug)]
+#[must_use = "a claim dropped uncommitted gives the slot back"]
+pub(crate) struct ProposalClaim {
+    published: PublishedProposals,
+    slot: Slot,
+    /// The generation of the entry claimed.
+    generation: u64,
+    committed: bool,
+}
+
+impl ProposalClaim {
+    /// Records the block as published: the slot is its own from now on.
+    /// Called with no `.await` since the publish or hand-off, so a request
+    /// cancelled after the block went out still leaves the slot claimed.
+    pub(crate) fn commit(mut self) {
+        let mut ledger = self.published.lock();
+        if let Some(claim) = ledger.own_entry(self.slot, self.generation) {
+            claim.committed = true;
+            claim.in_flight = claim.in_flight.saturating_sub(1);
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for ProposalClaim {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut ledger = self.published.lock();
+        let Some(claim) = ledger.own_entry(self.slot, self.generation) else {
+            // Pruned below finality meanwhile: nothing left to give back.
+            return;
+        };
+        claim.in_flight = claim.in_flight.saturating_sub(1);
+        if claim.in_flight == 0 && !claim.committed {
+            ledger.claims.remove(&self.slot);
+        }
+    }
+}
+
+impl ProposalLedger {
+    /// The entry for `slot`, if it is still the one of `generation`.
+    fn own_entry(&mut self, slot: Slot, generation: u64) -> Option<&mut SlotClaim> {
+        self.claims
+            .get_mut(&slot)
+            .filter(|claim| claim.generation == generation)
+    }
+}
+
 impl PublishedProposals {
-    /// Claims `slot` for `root`, or refuses: below `finalized_slot` (a slot
-    /// equal to it is still held, as `split_off` keeps it), or with the root
-    /// already claimed. The same root again is a retry, not an equivocation.
+    fn lock(&self) -> std::sync::MutexGuard<'_, ProposalLedger> {
+        self.0.lock().expect("published proposals lock poisoned")
+    }
+
+    /// Claims `slot` for `root`, or refuses: below the finalized watermark,
+    /// the highest of every `finalized_slot` reported (a slot equal to it is
+    /// still held, as `split_off` keeps it), or with another root claimed,
+    /// committed or in flight. The same root again is a retry, not an
+    /// equivocation, and shares the slot: the slot is freed only when no
+    /// claim on it committed and the last one is given back.
     pub(crate) fn claim(
         &self,
         slot: Slot,
         root: Root,
         finalized_slot: Slot,
-    ) -> Result<(), ClaimError> {
-        if slot < finalized_slot {
+    ) -> Result<ProposalClaim, ClaimError> {
+        let mut guard = self.lock();
+        let ledger = &mut *guard;
+        ledger.finalized_watermark = ledger.finalized_watermark.max(finalized_slot);
+        if slot < ledger.finalized_watermark {
             return Err(ClaimError::Finalized);
         }
-        let mut published = self.0.lock().expect("published proposals lock poisoned");
-        *published = published.split_off(&finalized_slot);
-        match published.get(&slot) {
-            Some(&claimed) if claimed != root => Err(ClaimError::Taken(claimed)),
-            Some(_) => Ok(()),
-            None => {
-                published.insert(slot, root);
-                Ok(())
+        ledger.claims = ledger.claims.split_off(&ledger.finalized_watermark);
+        let generation = match ledger.claims.get_mut(&slot) {
+            Some(claimed) if claimed.root != root => return Err(ClaimError::Taken(claimed.root)),
+            Some(claimed) => {
+                claimed.in_flight += 1;
+                claimed.generation
             }
-        }
+            None => {
+                let generation = ledger.next_generation;
+                ledger.next_generation = generation.wrapping_add(1);
+                ledger.claims.insert(
+                    slot,
+                    SlotClaim {
+                        root,
+                        committed: false,
+                        in_flight: 1,
+                        generation,
+                    },
+                );
+                generation
+            }
+        };
+        Ok(ProposalClaim {
+            published: self.clone(),
+            slot,
+            generation,
+            committed: false,
+        })
     }
 }
 
@@ -119,7 +233,9 @@ pub(crate) fn finalized_slot(store: &Store) -> Slot {
 /// from the finalized checkpoint, the block is after it, its proposer is the
 /// one the parent's state names for the slot, and the proposer's signature
 /// verifies.
-/// Then the slot is claimed, and the block goes to the builder.
+/// Then the slot is claimed, and the block goes to the builder. The claim is
+/// given back if the block is refused before the hand-off (an equivocation),
+/// and kept from the hand-off on.
 ///
 /// Admitted through the API's publish gate (`publish_jobs`, as `post_block`
 /// is) before anything expensive: the decode, the parent's state, its
@@ -188,10 +304,15 @@ pub(crate) async fn post_blinded_block(
         Ok(Err(err)) | Err(err) => return err.into_response(),
     };
     let slot = signed.message.slot;
-    if let Err(err) = published.claim(slot, root, finalized_slot(&store)) {
-        err.log(slot);
-        return err.into_api_error().into_response();
-    }
+    let claim = match published.claim(slot, root, finalized_slot(&store)) {
+        Ok(claim) => claim,
+        Err(err) => {
+            err.log(slot);
+            return err.into_api_error().into_response();
+        }
+    };
+    // A refusal here drops the claim, giving the slot back: the block never
+    // reaches the builder.
     if validation >= BroadcastValidation::ConsensusAndEquivocation {
         match proposer_equivocates(&store, slot, signed.message.proposer_index, root) {
             Ok(false) => {}
@@ -202,6 +323,10 @@ pub(crate) async fn post_blinded_block(
         }
     }
 
+    // Committed at the hand-off: once the builder may have the block, the
+    // slot stays its own whatever the builder answers (a 500 is ambiguous;
+    // it may still publish it), so a different block is never signed off.
+    claim.commit();
     // The outcome is logged inside the task: once the proposer has signed, a
     // validator client that hangs up drops this handler, and the reveal's
     // result would otherwise go unrecorded. A block the builder does not take
@@ -317,14 +442,27 @@ fn check_blinded(
 mod tests {
     use super::*;
 
+    /// Claims `slot` and commits the claim at once, as a publish that went
+    /// out does.
+    fn publish(
+        published: &PublishedProposals,
+        slot: Slot,
+        root: Root,
+        finalized_slot: Slot,
+    ) -> Result<(), ClaimError> {
+        published
+            .claim(slot, root, finalized_slot)
+            .map(ProposalClaim::commit)
+    }
+
     #[test]
     fn a_slot_is_claimed_once_and_a_retry_of_the_same_root_passes() {
         let published = PublishedProposals::default();
         let first = Root::repeat_byte(1);
-        assert_eq!(published.claim(10, first, 0), Ok(()));
-        assert_eq!(published.claim(10, first, 0), Ok(()));
+        assert_eq!(publish(&published, 10, first, 0), Ok(()));
+        assert_eq!(publish(&published, 10, first, 0), Ok(()));
         assert_eq!(
-            published.claim(10, Root::repeat_byte(2), 0),
+            publish(&published, 10, Root::repeat_byte(2), 0),
             Err(ClaimError::Taken(first))
         );
     }
@@ -332,13 +470,13 @@ mod tests {
     #[test]
     fn a_claim_below_the_finalized_slot_is_refused() {
         let published = PublishedProposals::default();
-        published.claim(10, Root::repeat_byte(1), 0).unwrap();
+        publish(&published, 10, Root::repeat_byte(1), 0).unwrap();
         assert_eq!(
-            published.claim(10, Root::repeat_byte(2), 11),
+            publish(&published, 10, Root::repeat_byte(2), 11),
             Err(ClaimError::Finalized)
         );
         assert_eq!(
-            published.claim(10, Root::repeat_byte(1), 11),
+            publish(&published, 10, Root::repeat_byte(1), 11),
             Err(ClaimError::Finalized)
         );
     }
@@ -346,10 +484,111 @@ mod tests {
     #[test]
     fn the_finalized_slot_itself_can_still_be_claimed() {
         let published = PublishedProposals::default();
-        assert_eq!(published.claim(11, Root::repeat_byte(1), 11), Ok(()));
+        assert_eq!(publish(&published, 11, Root::repeat_byte(1), 11), Ok(()));
         assert_eq!(
-            published.claim(11, Root::repeat_byte(2), 11),
+            publish(&published, 11, Root::repeat_byte(2), 11),
             Err(ClaimError::Taken(Root::repeat_byte(1)))
+        );
+    }
+
+    /// A claim held for a publish still under way refuses a different block,
+    /// and given back uncommitted (the block never went out) frees the slot.
+    #[test]
+    fn a_claim_given_back_frees_the_slot_and_a_held_one_refuses_others() {
+        let published = PublishedProposals::default();
+        let (first, second) = (Root::repeat_byte(1), Root::repeat_byte(2));
+        let held = published.claim(10, first, 0).unwrap();
+        assert_eq!(
+            published.claim(10, second, 0).unwrap_err(),
+            ClaimError::Taken(first)
+        );
+        drop(held);
+        assert_eq!(publish(&published, 10, second, 0), Ok(()));
+        assert_eq!(
+            publish(&published, 10, first, 0),
+            Err(ClaimError::Taken(second))
+        );
+    }
+
+    /// Two requests for the same block share the slot: the one that gives
+    /// its claim back leaves it to the other, and a retry given back leaves
+    /// a committed slot committed.
+    #[test]
+    fn a_retry_given_back_never_frees_a_slot_another_request_holds() {
+        let published = PublishedProposals::default();
+        let (first, second) = (Root::repeat_byte(1), Root::repeat_byte(2));
+        let failing = published.claim(10, first, 0).unwrap();
+        let succeeding = published.claim(10, first, 0).unwrap();
+        drop(failing);
+        assert_eq!(
+            published.claim(10, second, 0).unwrap_err(),
+            ClaimError::Taken(first),
+            "still held by the other request"
+        );
+        succeeding.commit();
+        drop(published.claim(10, first, 0).unwrap());
+        assert_eq!(
+            published.claim(10, second, 0).unwrap_err(),
+            ClaimError::Taken(first),
+            "a committed slot stays claimed"
+        );
+
+        let both_fail = PublishedProposals::default();
+        let one = both_fail.claim(10, first, 0).unwrap();
+        let two = both_fail.claim(10, first, 0).unwrap();
+        drop(one);
+        drop(two);
+        assert_eq!(publish(&both_fail, 10, second, 0), Ok(()));
+    }
+
+    /// Finality only moves forward: a request that read an older finalized
+    /// slot cannot claim a slot another request's newer one pruned, so a
+    /// second block for it is never let through.
+    #[test]
+    fn an_older_finalized_slot_cannot_bring_a_pruned_slot_back() {
+        let published = PublishedProposals::default();
+        let (first, second) = (Root::repeat_byte(1), Root::repeat_byte(2));
+        publish(&published, 10, first, 0).unwrap();
+        // Another request saw finality at 11, which prunes slot 10.
+        publish(&published, 12, first, 11).unwrap();
+        assert_eq!(
+            published.claim(10, second, 0).unwrap_err(),
+            ClaimError::Finalized,
+            "the watermark, not the caller's stale finalized slot, decides"
+        );
+        assert_eq!(
+            publish(&published, 11, second, 5),
+            Ok(()),
+            "the watermark slot itself is still claimable"
+        );
+    }
+
+    /// A claim commits or gives back only the entry it claimed: once that
+    /// entry is gone and another request claimed the slot afresh, the old
+    /// claim's drop or commit leaves the new entry as it is.
+    #[test]
+    fn a_stale_claim_leaves_a_newer_entry_for_its_slot_alone() {
+        let published = PublishedProposals::default();
+        let (first, second) = (Root::repeat_byte(1), Root::repeat_byte(2));
+        let stale_drop = published.claim(10, first, 0).unwrap();
+        let stale_commit = published.claim(10, first, 0).unwrap();
+        // The entry goes away while both claims are held (which only a prune
+        // does), and a new request claims the slot for another block.
+        published.lock().claims.remove(&10);
+        let current = published.claim(10, second, 0).unwrap();
+
+        drop(stale_drop);
+        assert_eq!(
+            published.claim(10, first, 0).unwrap_err(),
+            ClaimError::Taken(second),
+            "the stale drop did not give the newer claim back"
+        );
+        stale_commit.commit();
+        drop(current);
+        assert_eq!(
+            publish(&published, 10, first, 0),
+            Ok(()),
+            "the stale commit did not commit the newer entry, so its give-back freed the slot"
         );
     }
 }

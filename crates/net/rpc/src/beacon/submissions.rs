@@ -32,9 +32,10 @@
 //! payload attestation per validator and slot ([`Kind`]), and the first valid
 //! operation per validator (an attester slashing: per slashed validator). A
 //! repeat of something already published is a success that publishes
-//! nothing; a *different* message under a published key is refused, since
-//! gossip would ignore it and it may be slashable. Two copies racing in may
-//! both be validated; only one is published.
+//! nothing, though it may still be pooled, if a pool filled by gossip had no
+//! room for it when it went out; a *different* message under a published key
+//! is refused, since gossip would ignore it and it may be slashable. Two
+//! copies racing in may both be validated; only one is published.
 //!
 //! "Already published" is only ever said of a submission whose publish was
 //! handed over and committed. A request that finds the identical message
@@ -47,6 +48,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    mem::Discriminant,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -55,7 +57,7 @@ use axum::Extension;
 use ethlambda_state_transition::beacon::gossip::operations::SeenOperations;
 use ethlambda_types::beacon::{
     operation::BeaconOperation,
-    primitives::{Root, ValidatorIndex},
+    primitives::{HashTreeRoot as _, Root, ValidatorIndex},
 };
 use tokio::{sync::Notify, time::Instant};
 
@@ -150,6 +152,17 @@ pub(crate) enum Reservation {
     AlreadyPublished,
 }
 
+/// What [`SubmissionLedger::claim_operation`] found.
+#[derive(Debug)]
+pub(crate) enum OperationClaim {
+    /// The identical operation was already published through this API
+    /// (perhaps by a request that raced this one after its check): nothing
+    /// to claim, and nothing to publish again.
+    AlreadyPublished,
+    /// Publish under this claim.
+    Claimed(Claim),
+}
+
 /// One [`Kind`]'s records, by `(period, validator)`.
 #[derive(Default)]
 struct Claims {
@@ -192,6 +205,20 @@ fn new_operation_keys(seen: &SeenOperations, operation: &BeaconOperation) -> Vec
     seen.new_indices(operation).into_iter().map(key).collect()
 }
 
+/// An operation's identity: its kind and the root of its signed container,
+/// so the identical operation is recognized and nothing else is.
+type OperationId = (Discriminant<BeaconOperation>, Root);
+
+fn operation_id(operation: &BeaconOperation) -> OperationId {
+    let root = match operation {
+        BeaconOperation::ProposerSlashing(op) => op.hash_tree_root(),
+        BeaconOperation::AttesterSlashing(op) => op.hash_tree_root(),
+        BeaconOperation::VoluntaryExit(op) => op.hash_tree_root(),
+        BeaconOperation::BlsToExecutionChange(op) => op.hash_tree_root(),
+    };
+    (std::mem::discriminant(operation), root)
+}
+
 #[derive(Default)]
 struct Ledger {
     attestations: Claims,
@@ -199,6 +226,13 @@ struct Ledger {
     payload_attestations: Claims,
     /// Gossip's per-validator operation records, for the API's operations.
     operations: SeenOperations,
+    /// The operations published through this API, exactly: a retry of one
+    /// is answered as published (and only pooled, if the pool had no room
+    /// when it went out), where `operations` alone would refuse it as a
+    /// second operation for its validator. Bounded like `operations`: each
+    /// entry was the first for at least one validator key, of which the
+    /// registry has a fixed number per kind.
+    published_operations: HashSet<OperationId>,
     /// The keys of operations being published right now.
     operations_in_flight: HashSet<OperationKey>,
 }
@@ -294,6 +328,7 @@ impl Claim {
                     ledger.operations_in_flight.remove(key);
                 }
                 ledger.operations.record(operation);
+                ledger.published_operations.insert(operation_id(operation));
             }
         }
         self.committed = true;
@@ -431,13 +466,35 @@ impl SubmissionLedger {
     }
 
     /// Whether gossip's first-per-validator rule lets `operation` through,
-    /// read before validating. Takes no claim.
-    pub(crate) fn check_operation(&self, operation: &BeaconOperation) -> Result<(), String> {
-        if lock(&self.0.ledger).operations.is_new(operation) {
-            Ok(())
+    /// read before validating: `AlreadyPublished` for the identical
+    /// operation published through this API, a refusal for a different one
+    /// under a key a published one took, and `Fresh` otherwise. Takes no
+    /// claim.
+    pub(crate) fn check_operation(
+        &self,
+        operation: &BeaconOperation,
+    ) -> Result<Reservation, String> {
+        let ledger = lock(&self.0.ledger);
+        if ledger
+            .published_operations
+            .contains(&operation_id(operation))
+        {
+            Ok(Reservation::AlreadyPublished)
+        } else if ledger.operations.is_new(operation) {
+            Ok(Reservation::Fresh(None))
         } else {
             Err("an operation for this validator was already published".to_owned())
         }
+    }
+
+    /// Whether the identical `operation` has been published through this API,
+    /// read now: a request whose checks ran while an identical one published
+    /// it reads this after them rather than trusting its earlier
+    /// `check_operation`.
+    pub(crate) fn is_operation_published(&self, operation: &BeaconOperation) -> bool {
+        lock(&self.0.ledger)
+            .published_operations
+            .contains(&operation_id(operation))
     }
 
     /// Claim a validated `operation` about to be published, on every key it
@@ -447,8 +504,23 @@ impl SubmissionLedger {
     /// right now. So two different operations for one validator (two exits,
     /// two changes, two slashings of one proposer, two attester slashings
     /// slashing only the same validators) are never both published.
-    pub(crate) fn claim_operation(&self, operation: &BeaconOperation) -> Result<Claim, String> {
+    ///
+    /// The identical operation published since the check (an identical
+    /// request racing this one) is `AlreadyPublished`, read under the same
+    /// lock as the claim, not a refusal: the caller pools it as a retry's
+    /// would be. One still being published (claimed, not yet committed) is
+    /// refused like any operation holding its keys.
+    pub(crate) fn claim_operation(
+        &self,
+        operation: &BeaconOperation,
+    ) -> Result<OperationClaim, String> {
         let mut ledger = lock(&self.0.ledger);
+        if ledger
+            .published_operations
+            .contains(&operation_id(operation))
+        {
+            return Ok(OperationClaim::AlreadyPublished);
+        }
         let new_keys = new_operation_keys(&ledger.operations, operation);
         if new_keys.is_empty() {
             return Err("an operation for this validator was already published".to_owned());
@@ -461,14 +533,14 @@ impl SubmissionLedger {
             return Err("an operation for this validator is being published".to_owned());
         }
         ledger.operations_in_flight.extend(keys.iter().copied());
-        Ok(Claim {
+        Ok(OperationClaim::Claimed(Claim {
             shared: Arc::clone(&self.0),
             key: ClaimKey::Operation {
                 keys,
                 operation: Box::new(operation.clone()),
             },
             committed: false,
-        })
+        }))
     }
 }
 
@@ -708,13 +780,21 @@ mod tests {
         })
     }
 
+    /// The claim `claim_operation` hands out, panicking on anything else.
+    fn claimed(outcome: Result<OperationClaim, String>) -> Claim {
+        match outcome {
+            Ok(OperationClaim::Claimed(claim)) => claim,
+            other => panic!("expected a claim, got {other:?}"),
+        }
+    }
+
     /// Two different operations for one validator cannot hold claims at
     /// once: the second is refused while the first is being published, and
     /// after it commits too; a dropped claim lets the other through.
     #[test]
     fn two_operations_for_one_validator_cannot_both_be_claimed() {
         let ledger = SubmissionLedger::default();
-        let first = ledger.claim_operation(&exit(3, 10)).unwrap();
+        let first = claimed(ledger.claim_operation(&exit(3, 10)));
         assert_eq!(
             ledger.claim_operation(&exit(3, 11)).unwrap_err(),
             "an operation for this validator is being published"
@@ -724,10 +804,21 @@ mod tests {
             "another validator's exit is not held back"
         );
         drop(first);
-        let second = ledger.claim_operation(&exit(3, 11)).unwrap();
+        let second = claimed(ledger.claim_operation(&exit(3, 11)));
         second.commit();
         assert!(ledger.claim_operation(&exit(3, 10)).is_err());
         assert!(ledger.check_operation(&exit(3, 10)).is_err());
+        assert!(
+            matches!(
+                ledger.check_operation(&exit(3, 11)),
+                Ok(Reservation::AlreadyPublished)
+            ),
+            "the published operation itself is answered as published"
+        );
+        assert!(matches!(
+            ledger.check_operation(&exit(4, 11)),
+            Ok(Reservation::Fresh(None))
+        ));
     }
 
     /// An attester slashing claims the validators it is first to slash: one
@@ -736,14 +827,43 @@ mod tests {
     #[test]
     fn attester_slashings_are_claimed_per_slashed_validator() {
         let ledger = SubmissionLedger::default();
-        let first = ledger.claim_operation(&attester_slashing(&[1, 2])).unwrap();
+        let first = claimed(ledger.claim_operation(&attester_slashing(&[1, 2])));
         assert!(ledger.claim_operation(&attester_slashing(&[1, 2])).is_err());
         assert!(ledger.claim_operation(&attester_slashing(&[2])).is_err());
-        let wider = ledger
-            .claim_operation(&attester_slashing(&[2, 3]))
-            .expect("validator 3 is slashed by no other claim");
+        let wider = claimed(ledger.claim_operation(&attester_slashing(&[2, 3])));
         first.commit();
         wider.commit();
         assert!(ledger.claim_operation(&attester_slashing(&[1, 3])).is_err());
+    }
+
+    /// The identical operation committed since a request's check is
+    /// answered as published at claim time, not refused as a second
+    /// operation for its validator: what two identical requests racing each
+    /// other see. A different operation for the validator is still refused.
+    #[test]
+    fn a_claim_of_the_identical_published_operation_is_already_published() {
+        let ledger = SubmissionLedger::default();
+        let operation = exit(3, 10);
+        assert!(matches!(
+            ledger.check_operation(&operation),
+            Ok(Reservation::Fresh(None))
+        ));
+        claimed(ledger.claim_operation(&operation)).commit();
+        assert!(matches!(
+            ledger.claim_operation(&operation),
+            Ok(OperationClaim::AlreadyPublished)
+        ));
+        assert_eq!(
+            ledger.claim_operation(&exit(3, 11)).unwrap_err(),
+            "an operation for this validator was already published"
+        );
+
+        let slashing = attester_slashing(&[5, 6]);
+        claimed(ledger.claim_operation(&slashing)).commit();
+        assert!(matches!(
+            ledger.claim_operation(&slashing),
+            Ok(OperationClaim::AlreadyPublished)
+        ));
+        assert!(ledger.claim_operation(&attester_slashing(&[5])).is_err());
     }
 }

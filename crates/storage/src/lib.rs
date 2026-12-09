@@ -37,6 +37,6 @@ pub use target_balance_cache::{TargetBalanceCache, TargetBalances};
 pub use state_writer::CacheKey;
 pub use store::{
     CanonicalEnvelopes, Chain, CustodyRecord, DB_VERSION, EnvelopesOfBlocks, ForkCheckpoints,
-    GetForkchoiceStoreError, HeadVoteWindow, MAX_RESUMABLE_DB_STATE_AGE, NEW_PAYLOAD_CAP, Store,
-    StoredEnvelope,
+    GetForkchoiceStoreError, HeadVoteWindow, MAX_RESUMABLE_DB_STATE_AGE, NEW_PAYLOAD_CAP,
+    PendingProposersIncomplete, Store, StoredEnvelope,
 };

@@ -48,7 +48,12 @@ use ethlambda_types::{
     primitives::H256,
 };
 
-use crate::{Store, beacon_api_index::ExecutionVerdict, error::Error, store::Chain};
+use crate::{
+    Store,
+    beacon_api_index::{CursorUpdate, ExecutionVerdict},
+    error::Error,
+    store::Chain,
+};
 
 /// The most ancestors [`Store::promote_durable_ancestors`] promotes in one
 /// walk, and the most blocks one EL-parent search below finality reads: a
@@ -63,7 +68,7 @@ struct AncestorWalk {
     /// The ancestors to record `Valid`, nearest first.
     promoted: Vec<H256>,
     /// Where the walk resumes, when it stopped at the bound with more left
-    /// to promote.
+    /// to promote, or at a read that failed with more possibly left.
     resume_from: Option<H256>,
 }
 
@@ -244,9 +249,18 @@ impl Store {
     /// Reads the store only and writes only the Beacon API's verdict rows,
     /// which consensus never reads. Called by the chain actor alone, so the
     /// cursor's read and rewrite never race. A failed read ends a walk with
-    /// what it collected and a failed write is logged: the records are the
-    /// API's, and a missing promotion reads as optimistic, the cautious
-    /// answer.
+    /// what it collected and records where it stopped as the cursor, as the
+    /// bound does, so a later walk retries the read and finishes the
+    /// promotion; a row that never reads keeps the cursor, and so the
+    /// [`Self::durable_verdicts_may_lag`] gate, until it is rewritten. A
+    /// cursor row that does not read is never rewritten or deleted: the
+    /// promotion it records is unknown, and replacing it could strand that
+    /// promotion's `NotValidated` ancestors for good. The walk from `root`
+    /// still promotes what it reaches, written without touching the row,
+    /// which counts as an unfinished promotion (so the gate stays open), and
+    /// a later call resumes from it once it reads again. A failed write is
+    /// logged: the records are the API's, and a missing promotion reads as
+    /// optimistic, the cautious answer.
     pub fn promote_durable_ancestors(&self, root: H256) {
         self.promote_durable_ancestors_within(root, MAX_DURABLE_PROMOTION_HOPS);
     }
@@ -257,13 +271,15 @@ impl Store {
         if self.chain != Chain::Beacon {
             return;
         }
-        // A cursor row that does not read is replaced by what this call
-        // leaves, so it cannot hold the gate open for good.
-        let (pending, unreadable) = match self.api_promotion_cursor() {
-            Ok(pending) => (pending, false),
+        // A cursor row that does not read is kept as it is: whatever
+        // promotion it records is still unfinished, as far as this call can
+        // tell.
+        let cursor_row = self.api_promotion_cursor();
+        let pending = match &cursor_row {
+            Ok(pending) => *pending,
             Err(err) => {
-                tracing::warn!(%err, "Reading the execution promotion cursor failed; replacing it");
-                (None, true)
+                tracing::warn!(%err, "Reading the execution promotion cursor failed; keeping it");
+                None
             }
         };
         let mut cursor = None;
@@ -276,20 +292,27 @@ impl Store {
         if pending != Some(root) {
             let walk = self.unvalidated_ancestors(root, max_hops);
             promoted.extend(walk.promoted);
-            match (cursor, walk.resume_from) {
-                (None, resume_from) => cursor = resume_from,
-                (Some(_), Some(resume_from)) => tracing::warn!(
+            let another_unfinished = cursor.is_some() || cursor_row.is_err();
+            match (another_unfinished, walk.resume_from) {
+                (false, resume_from) => cursor = resume_from,
+                (true, Some(resume_from)) => tracing::warn!(
                     %resume_from,
                     "Another execution verdict promotion is unfinished; this one's older payloads stay optimistic"
                 ),
-                (Some(_), None) => {}
+                (true, None) => {}
             }
         }
 
-        if !unreadable && promoted.is_empty() && cursor == pending {
-            return;
-        }
-        if let Err(err) = self.write_promotions(&promoted, cursor) {
+        let update = match cursor_row {
+            Err(_) if promoted.is_empty() => return,
+            Err(_) => CursorUpdate::Keep,
+            Ok(pending) if promoted.is_empty() && cursor == pending => return,
+            Ok(_) => match cursor {
+                Some(resume_from) => CursorUpdate::Set(resume_from),
+                None => CursorUpdate::Clear,
+            },
+        };
+        if let Err(err) = self.write_promotions(&promoted, update) {
             tracing::warn!(%err, %root, "Persisting promoted execution verdicts failed");
         }
     }
@@ -298,7 +321,8 @@ impl Store {
     /// up to `max_hops` of them, and, when more are left past the bound,
     /// where to resume: the last one collected (or `from`, with none
     /// collected), whose ancestors come next. A failed read ends the walk
-    /// with what it collected.
+    /// with what it collected and resumes the same way, since what it could
+    /// not read may still be `NotValidated`.
     fn unvalidated_ancestors(&self, from: H256, max_hops: usize) -> AncestorWalk {
         let mut promoted = Vec::new();
         let mut cursor = from;
@@ -320,8 +344,8 @@ impl Store {
                 Ok(Some((_, Some(ExecutionVerdict::Valid | ExecutionVerdict::Invalid) | None)))
                 | Ok(None) => None,
                 Err(err) => {
-                    tracing::warn!(%err, %cursor, "Reading an ancestor to promote its execution verdict failed");
-                    None
+                    tracing::warn!(%err, %cursor, "Reading an ancestor to promote its execution verdict failed; resuming from it later");
+                    Some(cursor)
                 }
             };
             return AncestorWalk {

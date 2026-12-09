@@ -39,6 +39,8 @@
 //! | `beacon_api/v1/state/<state root>` | [`StateLocation`], 41 bytes |
 //! | `beacon_api/v1/execution/<root>` | [`ExecutionVerdict`], 1 byte |
 //! | `beacon_api/v1/execution_promotion_cursor` | a block root, 32 bytes |
+//! | `beacon_api/v1/pending_proposer/<slot be><proposer be>` | the roots of the blocks parked for that slot and proposer, 32 or 64 bytes |
+//! | `beacon_api/v1/pending_proposer_tracked` | [`ProposerTracking`]: `1` (every parked block has a row), or the slot through which an older build's parked blocks may have none, 8 bytes |
 //! | `beacon_api/v1/index_state` | [`IndexState`] |
 //!
 //! Slots are big-endian so a prefix scan returns them in slot order.
@@ -57,7 +59,7 @@ use crate::{
     StorageReadView, Store, Table,
     api::StorageReadViewExt as _,
     error::Error,
-    store::{Chain, encode_slot_root_key},
+    store::{Chain, MAX_PENDING_PROPOSER_ROOTS, encode_slot_root_key},
 };
 
 /// Every key this module writes starts with this.
@@ -72,6 +74,17 @@ const INDEX_STATE: &[u8] = b"beacon_api/v1/index_state";
 /// Where unfinished `VALID` promotions resume: see
 /// [`Store::promote_durable_ancestors`]. Absent when none is unfinished.
 const PROMOTION_CURSOR: &[u8] = b"beacon_api/v1/execution_promotion_cursor";
+/// The roots of the beacon blocks parked before import (waiting for a parent
+/// or for custody columns), by slot and proposer: see
+/// [`Store::has_pending_competing_block`]. Pruned below the finalized slot.
+const PENDING_PROPOSER: &[u8] = b"beacon_api/v1/pending_proposer/";
+/// Whether every parked block has a [`PENDING_PROPOSER`] row: see
+/// [`ProposerTracking`]. Outside [`PENDING_PROPOSER`]'s prefix (`_` is not
+/// `/`), so neither the row scan nor the prune reaches it.
+const PENDING_PROPOSER_TRACKED: &[u8] = b"beacon_api/v1/pending_proposer_tracked";
+/// [`PENDING_PROPOSER_TRACKED`]'s value for a directory whose every parked
+/// block has a row.
+const TRACKED_FROM_THE_START: [u8; 1] = [1];
 
 /// The encoding revision of every row above. A directory whose
 /// [`IndexState::revision`] differs is backfilled again from the start.
@@ -332,6 +345,77 @@ fn execution_key(root: &H256) -> Vec<u8> {
     [EXECUTION, &root.0].concat()
 }
 
+fn pending_proposer_key(slot: u64, proposer: u64) -> Vec<u8> {
+    [
+        PENDING_PROPOSER,
+        &slot.to_be_bytes(),
+        &proposer.to_be_bytes(),
+    ]
+    .concat()
+}
+
+/// The roots a parked-proposer row records: one or two. `None` for a row of
+/// any other length, which reads as unknown.
+fn decode_pending_proposer_roots(bytes: &[u8]) -> Option<Vec<H256>> {
+    let count = bytes.len() / 32;
+    if !bytes.len().is_multiple_of(32) || count == 0 || count > MAX_PENDING_PROPOSER_ROOTS {
+        return None;
+    }
+    Some(bytes.chunks_exact(32).map(H256::from_slice).collect())
+}
+
+/// What a newly parked block does to its parked-proposer row
+/// ([`Store::pending_proposer_row`]).
+pub(crate) struct PendingProposerRow {
+    /// The row to write in the block's own batch; `None` when the row already
+    /// records the root or holds as many roots as it keeps.
+    pub(crate) entry: Option<(Vec<u8>, Vec<u8>)>,
+    /// Whether the roots the row recorded could be read. One that could not
+    /// is rewritten empty, which reads as unknown, so the check fails closed
+    /// for its slot (now and after a restart) rather than miss a root the row
+    /// held.
+    pub(crate) known: bool,
+}
+
+/// What a directory's [`PENDING_PROPOSER_TRACKED`] row says about blocks
+/// parked with no parked-proposer row, which a build that predates those rows
+/// left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProposerTracking {
+    /// No row, or one that does not read: a directory an older build wrote,
+    /// opened for the first time by a build that writes the rows. Its parked
+    /// blocks have none.
+    Untracked,
+    /// Every parked block has a row: the directory was created by a build
+    /// that writes them.
+    FromTheStart,
+    /// Blocks an older build parked at or below this slot may have no row;
+    /// every block parked since has one.
+    OlderBuildThrough(u64),
+}
+
+/// The [`PENDING_PROPOSER_TRACKED`] row of a directory created by a build
+/// that writes the parked-proposer rows, written with its first metadata.
+pub(crate) fn pending_proposer_tracked_entry() -> (Vec<u8>, Vec<u8>) {
+    (
+        PENDING_PROPOSER_TRACKED.to_vec(),
+        TRACKED_FROM_THE_START.to_vec(),
+    )
+}
+
+/// What [`Store::write_promotions`] does with the promotion cursor row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorUpdate {
+    /// Leave the row as it is: it did not read, so the promotion it records
+    /// is unknown, and deleting it could strand that promotion's
+    /// `NotValidated` ancestors for good.
+    Keep,
+    /// Record where the unfinished promotion resumes.
+    Set(H256),
+    /// Remove the row: no promotion is unfinished.
+    Clear,
+}
+
 /// The three rows a beacon block contributes: its summary and its slot and
 /// parent entries. Written in the batch that writes the block itself.
 pub(crate) fn block_entries(root: &H256, block: &SignedBeaconBlock) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -509,13 +593,13 @@ impl Store {
         Ok(Some(H256::from_slice(&bytes)))
     }
 
-    /// Mark every root in `promoted` `Valid` and leave `cursor` as the
-    /// promotion still to finish (none: the row is removed), in one batch,
-    /// so a crash never keeps the one without the other.
+    /// Mark every root in `promoted` `Valid` and apply `cursor` to the
+    /// promotion cursor row, in one batch, so a crash never keeps the one
+    /// without the other.
     pub(crate) fn write_promotions(
         &self,
         promoted: &[H256],
-        cursor: Option<H256>,
+        cursor: CursorUpdate,
     ) -> Result<(), Error> {
         let valid = vec![ExecutionVerdict::Valid.encode()];
         let entries: Vec<_> = promoted
@@ -527,16 +611,160 @@ impl Store {
             batch.put_batch(Table::Metadata, entries).map_err(storage)?;
         }
         match cursor {
-            Some(root) => batch
+            CursorUpdate::Keep => {}
+            CursorUpdate::Set(root) => batch
                 .put_batch(
                     Table::Metadata,
                     vec![(PROMOTION_CURSOR.to_vec(), root.0.to_vec())],
                 )
                 .map_err(storage)?,
-            None => batch
+            CursorUpdate::Clear => batch
                 .delete_batch(Table::Metadata, vec![PROMOTION_CURSOR.to_vec()])
                 .map_err(storage)?,
         }
+        batch.commit().map_err(storage)
+    }
+
+    /// The row `root`, a block parked for `proposer` at `slot`, leaves: the
+    /// roots recorded there with `root` added, up to
+    /// [`MAX_PENDING_PROPOSER_ROOTS`] distinct ones, which answer "is a root
+    /// other than this one parked" exactly. Read before the batch that writes
+    /// the row opens, never while it is.
+    pub(crate) fn pending_proposer_row(
+        &self,
+        slot: u64,
+        proposer: u64,
+        root: H256,
+    ) -> PendingProposerRow {
+        let key = pending_proposer_key(slot, proposer);
+        let held = self
+            .backend_ref()
+            .begin_read()
+            .and_then(|view| view.read_with(Table::Metadata, &key, decode_pending_proposer_roots));
+        let roots = match held {
+            Ok(None) => Vec::new(),
+            Ok(Some(Some(roots))) => roots,
+            Ok(Some(None)) => {
+                tracing::warn!(
+                    slot,
+                    proposer,
+                    "A parked block proposer row does not decode; recording it as unknown"
+                );
+                return PendingProposerRow {
+                    entry: Some((key, Vec::new())),
+                    known: false,
+                };
+            }
+            Err(err) => {
+                tracing::warn!(slot, proposer, %err, "Reading a parked block proposer row failed; recording it as unknown");
+                return PendingProposerRow {
+                    entry: Some((key, Vec::new())),
+                    known: false,
+                };
+            }
+        };
+        if roots.contains(&root) || roots.len() >= MAX_PENDING_PROPOSER_ROOTS {
+            return PendingProposerRow {
+                entry: None,
+                known: true,
+            };
+        }
+        let value = roots
+            .iter()
+            .chain([&root])
+            .flat_map(|held| held.0)
+            .collect();
+        PendingProposerRow {
+            entry: Some((key, value)),
+            known: true,
+        }
+    }
+
+    /// Every parked-proposer row at or above `from_slot`, in slot and
+    /// proposer order, handed to `each` as `(slot, proposer, roots)`, with
+    /// `None` for a row whose roots do not read. A read that fails, or a key
+    /// of another shape, ends the scan with an error, the rows before it
+    /// already handed over.
+    pub(crate) fn for_each_pending_proposer_row(
+        &self,
+        from_slot: u64,
+        mut each: impl FnMut(u64, u64, Option<Vec<H256>>),
+    ) -> Result<(), Error> {
+        let view = self.backend_ref().begin_read().map_err(storage)?;
+        for entry in view
+            .prefix_iterator(Table::Metadata, PENDING_PROPOSER)
+            .map_err(storage)?
+        {
+            let (key, value) = entry.map_err(storage)?;
+            let rest = key
+                .get(PENDING_PROPOSER.len()..)
+                .filter(|rest| rest.len() == 16)
+                .ok_or_else(|| Error::CorruptIndex("pending proposer key".to_owned()))?;
+            let slot = u64::from_be_bytes(rest[..8].try_into().expect("8 bytes"));
+            if slot < from_slot {
+                continue;
+            }
+            let proposer = u64::from_be_bytes(rest[8..].try_into().expect("8 bytes"));
+            each(slot, proposer, decode_pending_proposer_roots(&value));
+        }
+        Ok(())
+    }
+
+    /// What the directory's [`PENDING_PROPOSER_TRACKED`] row says. A read
+    /// that fails, or a value of another shape, is [`ProposerTracking::Untracked`],
+    /// so the caller fails closed.
+    pub(crate) fn pending_proposer_tracking(&self) -> ProposerTracking {
+        let read = self.backend_ref().begin_read().and_then(|view| {
+            view.read_with(Table::Metadata, PENDING_PROPOSER_TRACKED, |bytes| {
+                if bytes == TRACKED_FROM_THE_START {
+                    Some(ProposerTracking::FromTheStart)
+                } else {
+                    let slot = <[u8; 8]>::try_from(bytes).ok()?;
+                    Some(ProposerTracking::OlderBuildThrough(u64::from_be_bytes(
+                        slot,
+                    )))
+                }
+            })
+        });
+        match read {
+            Ok(Some(Some(tracking))) => tracking,
+            Ok(None) => ProposerTracking::Untracked,
+            Ok(Some(None)) => {
+                tracing::warn!(
+                    "The parked block tracking row does not decode; treating it as absent"
+                );
+                ProposerTracking::Untracked
+            }
+            Err(err) => {
+                tracing::warn!(%err, "Reading the parked block tracking row failed; treating it as absent");
+                ProposerTracking::Untracked
+            }
+        }
+    }
+
+    /// Records that blocks an older build parked at or below `through` may
+    /// have no parked-proposer row, and that every block parked from now on
+    /// has one.
+    pub(crate) fn record_older_build_parked_through(&self, through: u64) -> Result<(), Error> {
+        let entry = (
+            PENDING_PROPOSER_TRACKED.to_vec(),
+            through.to_be_bytes().to_vec(),
+        );
+        let mut batch = self.backend_ref().begin_write().map_err(storage)?;
+        batch
+            .put_batch(Table::Metadata, vec![entry])
+            .map_err(storage)?;
+        batch.commit().map_err(storage)
+    }
+
+    /// Deletes every parked-proposer row below `finalized_slot`, in one range
+    /// delete: the keys lead with the big-endian slot.
+    pub(crate) fn prune_pending_proposer_rows(&self, finalized_slot: u64) -> Result<(), Error> {
+        let end = [PENDING_PROPOSER, &finalized_slot.to_be_bytes()].concat();
+        let mut batch = self.backend_ref().begin_write().map_err(storage)?;
+        batch
+            .delete_range(Table::Metadata, PENDING_PROPOSER, &end)
+            .map_err(storage)?;
         batch.commit().map_err(storage)
     }
 
@@ -603,13 +831,14 @@ impl Store {
     ///
     /// Every admitted block row is indexed, on every branch, so a complete
     /// index answers `/eth/v1/beacon/headers` for all of them. A row is
-    /// admitted when it has a `LiveChain` entry, the canonical index names
-    /// it, its state is stored, or it is at or below the finalized slot with
-    /// its parent's row stored: a block on a branch that lost keeps its row
-    /// after finality prunes its `LiveChain` entry and its state, and its
-    /// parent's row with it. What is left out is a row above finality that
-    /// `LiveChain` does not hold, or one whose parent was never stored: a
-    /// block parked for a missing parent, never imported. The state location
+    /// admitted only on evidence of an import: a `LiveChain` entry, the
+    /// canonical index naming it, or its stored state. A stored parent row is
+    /// no such evidence: a block parked for its custody columns on a known
+    /// parent has one, and was never imported. So a block on a branch that
+    /// lost, whose `LiveChain` entry and state finality pruned before this
+    /// index existed, is left out of a rescan too; one imported since was
+    /// indexed by its import's own batch (`insert_signed_block`), which no
+    /// rescan undoes. The state location
     /// of every indexed block with a stored state is recorded too: a diff is
     /// always a block's own post-state, and a snapshot is read for its slot so
     /// an advanced checkpoint anchor gets its own root rather than its block's.
@@ -624,9 +853,6 @@ impl Store {
             return Ok(BackfillProgress::Complete);
         }
         index.revision = INDEX_REVISION;
-        // Read before the batch's view opens, which every read below goes
-        // through.
-        let finalized_slot = self.latest_finalized()?.slot;
 
         let mut entries = Vec::new();
         let mut advanced = Vec::new();
@@ -665,11 +891,7 @@ impl Store {
                             bytes == root.0.as_slice()
                         })
                         .map_err(storage)?
-                        .unwrap_or(false)
-                    || (slot <= finalized_slot
-                        && view
-                            .contains(Table::BlockHeaders, &block.parent_root().0)
-                            .map_err(storage)?);
+                        .unwrap_or(false);
                 if !admitted {
                     continue;
                 }

@@ -436,7 +436,7 @@ struct Failure {
 /// goes through the checks gossip applies to a peer's
 /// (`validate_payload_attestation_message_gossip`: the current slot, a known
 /// block at the slot, committee membership, the signature), on the blocking
-/// pool under the API's job gate, since a vote that fails them is one every
+/// pool under the API's submission gate, since a vote that fails them is one every
 /// peer would score this node down for relaying.
 ///
 /// Gossip's "first valid payload attestation per validator and slot" holds
@@ -516,7 +516,7 @@ async fn post_pool_payload_attestations(
             .map(|(_, message, _)| message.clone())
             .collect();
         crate::beacon::admission::RpcAdmission::of(admission)
-            .jobs
+            .submission_jobs
             .run_blocking(move || {
                 let seen = SeenPayloadAttestations::new(std::num::NonZeroUsize::MIN);
                 batch
