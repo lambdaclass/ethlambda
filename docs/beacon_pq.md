@@ -234,6 +234,13 @@ otherwise push the node a chunk it has. Only the peer's own `have` counts,
 not what the node sent it. `lean_beacon_aggregate_dissemination_announcements_omitted_total`
 counts the announcements left out, next to `..._announcements_sent_total`.
 
+`lean_beacon_aggregate_dissemination_message_bytes_sent_total` splits the
+bytes the node queues for its peers by `kind` (`chunk`, `announcement`,
+`request`), each message with its 48-byte object ID. Lighthouse's
+`..._bytes_sent_total`, which this node also serves, leaves the ID out: there
+an announcement is 16 bytes, here 64, so only this one says what announcing
+costs next to sending chunks.
+
 The service requests chunks, announces and drops aggregates past their window
 once it has no message left to handle, which announces a burst of chunks at
 once. A peer can send messages faster than they are handled, also ones that
