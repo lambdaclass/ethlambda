@@ -47,9 +47,9 @@ use serde::Serialize;
 use crate::{
     beacon::{
         ApiError, Envelope, Flagged, accepted_encoding,
-        admission::RpcAdmission,
+        admission::{RpcAdmission, permit_body},
         blocks::{is_finalized, load},
-        encoded_response, query_values, to_json_bytes,
+        encoded_body_response, encoded_response, query_values, to_json_bytes,
     },
     shared::content::{Encoding, with_consensus_version},
 };
@@ -151,7 +151,9 @@ fn parse_indices(pairs: &[(String, String)]) -> Result<Option<BTreeSet<u64>>, Ap
 /// verified sidecars this node holds for the block, ascending by column,
 /// narrowed to `indices` (a column asked for but not held is left out). JSON
 /// (versioned) or SSZ `List[DataColumnSidecar, NUMBER_OF_COLUMNS]`, tagged
-/// with the block's fork. A block before fulu has no columns: a `400`.
+/// with the block's fork. A block before fulu has no columns: a `400`. Every
+/// request, filtered or not, needs a large-response permit, held until the
+/// body has been sent: a `503` when that gate is full.
 async fn get_data_column_sidecars(
     Path(block_id): Path<String>,
     State(store): State<Store>,
@@ -177,10 +179,13 @@ async fn data_column_sidecars(
     let store = store.clone();
     let block_id = block_id.to_owned();
     // The block is read (a decode of up to megabytes), the rows read and the
-    // answer encoded on the blocking pool under the API's job gate.
-    let (bytes, fork) = RpcAdmission::of(admission)
-        .jobs
-        .run_blocking(move || {
+    // answer encoded on the blocking pool under the API's job gate, released
+    // once the bytes exist. Every column of a block with many blobs runs to
+    // tens of megabytes, and a filter can name every column, so every request
+    // goes through the large-response gate, whose permit the body holds until
+    // it has been sent.
+    let (body, fork) = RpcAdmission::of(admission)
+        .run_large_body_with(move || {
             let (root, block) = load(&store, &block_id)?;
             let fork = block.fork_name();
             if fork < ForkName::Fulu || fork == ForkName::Lean {
@@ -209,9 +214,9 @@ async fn data_column_sidecars(
             };
             Ok((bytes, fork))
         })
-        .await??;
+        .await?;
     Ok(with_consensus_version(
-        encoded_response(bytes, encoding),
+        encoded_body_response(body, encoding),
         fork,
     ))
 }
@@ -315,10 +320,11 @@ impl Serialize for BlobHex<'_> {
 /// A block before deneb is a `400`. A block committing to no blobs, or to
 /// none of the hashes asked for, is an empty list. Otherwise the blobs are
 /// rebuilt from the verified columns held for the block, under the API's
-/// one-at-a-time blob gate: fewer than `NUMBER_OF_COLUMNS / 2` distinct
-/// columns (or a deneb or electra block, whose blobs are not retained) is a
-/// `404`; a column that recovers to a blob other than its commitment is a
-/// `500`.
+/// one-at-a-time blob gate and a large-response permit taken before it (a
+/// `503` when either is full), which the body holds until it has been sent:
+/// fewer than `NUMBER_OF_COLUMNS / 2` distinct columns (or a deneb or electra
+/// block, whose blobs are not retained) is a `404`; a column that recovers to
+/// a blob other than its commitment is a `500`.
 async fn get_blobs(
     Path(block_id): Path<String>,
     State(store): State<Store>,
@@ -385,6 +391,12 @@ async fn blobs(
             "blobs of blocks before Fulu are not retained",
         ));
     }
+    // The blobs are 128 KiB each, twice that as JSON hex, and stay in memory
+    // until the client has read them: a large-response permit is taken
+    // before the recovery and moves into the body. The recovery permit is
+    // released once the blobs are encoded, so a slow reader never holds back
+    // another caller's recovery.
+    let held = admission.large_responses.enter().await?;
     let store = store.clone();
     let bytes = admission
         .blob_reconstructions
@@ -404,7 +416,7 @@ async fn blobs(
             encode(&blobs)
         })
         .await??;
-    Ok(encoded_response(bytes, encoding))
+    Ok(encoded_body_response(permit_body(bytes, held), encoding))
 }
 
 #[cfg(test)]
@@ -532,8 +544,11 @@ mod tests {
         if let Some(accept) = accept {
             request = request.header("accept", accept);
         }
+        // Its own admission, so tests running in parallel never share (and
+        // fill) the fallback's gates.
         let response = routes()
             .with_state(store.clone())
+            .layer(Extension(RpcAdmission::default()))
             .oneshot(request.body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -881,5 +896,122 @@ mod tests {
         let (_, _, body) = get(&store, &columns, None).await;
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["execution_optimistic"], false);
+    }
+
+    const SSZ: &str = "application/octet-stream";
+
+    /// A fulu block with one blob and the first half of its columns kept, the
+    /// sidecars route and the blobs route for it, each in both encodings, and
+    /// the sidecars route filtered to two columns and to every column.
+    fn served_requests(store: &mut Store) -> Vec<(String, Option<&'static str>)> {
+        let (root, _, sidecars) = fulu_block_with(store, &[blob(11)], 0);
+        keep(store, root, &sidecars, 0..64);
+        let columns = format!("/eth/v1/debug/beacon/data_column_sidecars/0x{root:x}");
+        let every_column = (0..preset::NUMBER_OF_COLUMNS)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let blobs = format!("/eth/v1/beacon/blobs/0x{root:x}");
+        vec![
+            (columns.clone(), None),
+            (columns.clone(), Some(SSZ)),
+            (format!("{columns}?indices=0,1"), None),
+            (format!("{columns}?indices={every_column}"), Some(SSZ)),
+            (blobs.clone(), None),
+            (blobs, Some(SSZ)),
+        ]
+    }
+
+    async fn send_with(
+        store: &Store,
+        admission: &RpcAdmission,
+        uri: &str,
+        accept: Option<&str>,
+    ) -> Response {
+        let mut request = Request::builder().uri(uri);
+        if let Some(accept) = accept {
+            request = request.header("accept", accept);
+        }
+        routes()
+            .with_state(store.clone())
+            .layer(Extension(admission.clone()))
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    /// Both routes, in either encoding and whatever columns a filter names,
+    /// need a large-response permit: a `503` while that gate is full, the
+    /// same request a `200` once it is free.
+    #[tokio::test]
+    async fn every_sidecar_and_blob_request_needs_memory_admission() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+        let mut store = store();
+        let requests = served_requests(&mut store);
+        let admission = RpcAdmission {
+            large_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+
+        let held = admission.large_responses.try_enter().unwrap();
+        for (uri, accept) in &requests {
+            let response = send_with(&store, &admission, uri, *accept).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{uri} {accept:?}"
+            );
+        }
+        assert_eq!(
+            admission.blob_reconstructions.available(),
+            1,
+            "a blob request refused memory admission never took the recovery gate"
+        );
+
+        drop(held);
+        for (uri, accept) in &requests {
+            let response = send_with(&store, &admission, uri, *accept).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri} {accept:?}");
+        }
+    }
+
+    /// A served body keeps its large-response permit until it has been read
+    /// to the end, or dropped unread, while the job and recovery permits that
+    /// built it are free as soon as the response exists.
+    #[tokio::test]
+    async fn a_served_body_holds_memory_admission_until_read_or_dropped() {
+        use crate::beacon::admission::AdmissionLimits;
+        let mut store = store();
+        let requests = served_requests(&mut store);
+        let admission = RpcAdmission::new(AdmissionLimits {
+            jobs: 1,
+            blob_reconstructions: 1,
+            large_responses: 1,
+            ..AdmissionLimits::default()
+        });
+
+        for (uri, accept) in &requests {
+            let read = send_with(&store, &admission, uri, *accept).await;
+            assert_eq!(read.status(), StatusCode::OK, "{uri} {accept:?}");
+            assert_eq!(admission.large_responses.available(), 0, "{uri}");
+            assert_eq!(admission.jobs.available(), 1, "{uri}");
+            assert_eq!(admission.blob_reconstructions.available(), 1, "{uri}");
+            read.into_body().collect().await.unwrap();
+            assert_eq!(
+                admission.large_responses.available(),
+                1,
+                "released once read: {uri}"
+            );
+
+            let unread = send_with(&store, &admission, uri, *accept).await;
+            assert_eq!(unread.status(), StatusCode::OK, "{uri} {accept:?}");
+            assert_eq!(admission.large_responses.available(), 0, "{uri}");
+            drop(unread);
+            assert_eq!(
+                admission.large_responses.available(),
+                1,
+                "released once dropped: {uri}"
+            );
+        }
     }
 }

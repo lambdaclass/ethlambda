@@ -245,7 +245,7 @@ async fn locate(
                 expected_root: None,
             })
         }
-        StateId::Slot(slot) => slot_location(store, slot),
+        StateId::Slot(slot) => slot_location(store, admission, slot).await,
         StateId::Root(state_root) => {
             if let Some(location) = store
                 .api_state_location(&state_root)
@@ -262,7 +262,7 @@ async fn locate(
             let slot = canonical_slot_of_state_root(store, admission, state_root)
                 .await?
                 .ok_or(ApiError::NotFound("state not found"))?;
-            let mut location = slot_location(store, slot)?;
+            let mut location = slot_location(store, admission, slot).await?;
             location.expected_root = Some(state_root);
             Ok(location)
         }
@@ -271,18 +271,31 @@ async fn locate(
 
 /// The state at `slot` on the canonical chain: the latest canonical block at
 /// or before it, within [`max_advance_slots`], advanced to `slot`.
-fn slot_location(store: &Store, slot: u64) -> Result<Location, ApiError> {
+async fn slot_location(
+    store: &Store,
+    admission: &RpcAdmission,
+    slot: u64,
+) -> Result<Location, ApiError> {
     let (head_slot, head_root) = store
         .beacon_head()
         .ok_or(ApiError::NotFound("state not found"))?;
-    // The head's own state may sit past its block (an advanced anchor), so a
-    // request for that slot is the head state.
-    let head_state_slot = store
-        .cached_state(CacheKey::BlockState(head_root))
-        .map(|state| state.slot())
-        .unwrap_or(head_slot);
-    if slot > head_state_slot.max(head_slot) {
-        return Err(ApiError::NotFound("no state at a slot past the head"));
+    if slot > head_slot {
+        // The head's own state may sit past its block (an advanced anchor),
+        // so a request for a slot up to that state's is the head state. Its
+        // slot is read from memory when the state is resident, and otherwise
+        // from the stored state (rebuilt under the reconstruction gate), so
+        // a state evicted from the cache is still found; a slot further past
+        // the head block than any advanced state can sit reads nothing.
+        let head_state_slot = match store.cached_state(CacheKey::BlockState(head_root)) {
+            Some(state) => state.slot(),
+            None if slot - head_slot <= max_advance_slots() => {
+                base_state(store, admission, head_root).await?.slot()
+            }
+            None => head_slot,
+        };
+        if slot > head_state_slot {
+            return Err(ApiError::NotFound("no state at a slot past the head"));
+        }
     }
     let floor = slot.saturating_sub(max_advance_slots());
     for candidate in (floor..=slot).rev() {
@@ -559,6 +572,49 @@ mod tests {
         let refused = resolve_in(&store, &(head_slot - 1).to_string()).await;
         assert_eq!(
             status(refused.err().unwrap()),
+            axum::http::StatusCode::NOT_FOUND
+        );
+    }
+
+    /// A head whose stored state sits past its block (a checkpoint-synced
+    /// anchor whose boundary slot was empty) answers a slot up to that
+    /// state's, even once the state has left the in-memory cache, and a slot
+    /// past it is still a `404`.
+    #[tokio::test]
+    async fn an_advanced_head_state_resolves_after_leaving_the_cache() {
+        use ethlambda_storage::ForkCheckpoints;
+        let fixture = beacon_fixture(ANCHOR_SLOT);
+        let mut store = fixture.store;
+        let config = store.config();
+        let base = store.get_state(&fixture.head_root).unwrap().unwrap();
+        let block_slot = fixture.head_slot + 1;
+        let block = crate::test_utils::phase0_beacon_block(block_slot, fixture.head_root);
+        let root = block.message_hash_tree_root();
+        let mut post = advance_to_slot(&base, block_slot, &config).unwrap();
+        let header = post.latest_block_header_mut();
+        header.slot = block_slot;
+        header.parent_root = fixture.head_root;
+        header.state_root = H256::ZERO;
+        // The state is advanced past its block through empty slots.
+        let state_slot = block_slot + 5;
+        let advanced = advance_to_slot(&post, state_slot, &config).unwrap();
+        assert_eq!(advanced.latest_block_header().slot, block_slot);
+        store.insert_signed_block(root, block).unwrap();
+        store.insert_state(root, advanced).unwrap();
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(root))
+            .unwrap();
+        store.uncache_state(CacheKey::BlockState(root));
+        assert!(store.cached_state(CacheKey::BlockState(root)).is_none());
+
+        let resolved = resolve_in(&store, &state_slot.to_string()).await.unwrap();
+        assert_eq!(resolved.slot(), state_slot);
+        assert_eq!(resolved.block_root, root);
+
+        store.uncache_state(CacheKey::BlockState(root));
+        let past = resolve_in(&store, &(state_slot + 1).to_string()).await;
+        assert_eq!(
+            status(past.err().unwrap()),
             axum::http::StatusCode::NOT_FOUND
         );
     }

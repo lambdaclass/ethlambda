@@ -1292,7 +1292,10 @@ Both read only verified sidecars (`Table::DataColumns`); a parked, unverified
 one is never served or counted.
 `GET /eth/v1/debug/beacon/data_column_sidecars/{block_id}` lists the sidecars
 held for the block, ascending by column, narrowed by `indices` (each below
-`NUMBER_OF_COLUMNS`, else a `400`); a block before fulu is a `400`.
+`NUMBER_OF_COLUMNS`, else a `400`); a block before fulu is a `400`. Every
+request, filtered or not, is held under the large-response gate until its
+body has been sent, so a `503` when that gate is full (see
+[Admission and bounds](#admission-and-bounds)).
 
 `GET /eth/v1/beacon/blobs/{block_id}` rebuilds blobs: no blob is stored as
 such. Without `versioned_hashes`, every commitment position is served (a
@@ -1310,7 +1313,9 @@ blobs, or to none of the hashes asked for, is an empty list. Otherwise:
 | A column that rebuilds a blob other than its commitment | `500` |
 
 Every rebuilt blob is checked against the block's commitment before it is
-served. One reconstruction runs at a time (the blob gate above), and nothing is
+served. One reconstruction runs at a time (the blob gate above), under a
+large-response permit taken before it and held until the body has been sent
+(the blob gate's own is released once the blobs are encoded), and nothing is
 fetched from peers to answer. The `404` for too few columns is this node's
 policy; see [Spec Deviations](./spec_deviations.md).
 
@@ -1416,7 +1421,7 @@ saturated, with a short queue full or waited out, is a `503`:
 | Block, blinded block and execution payload envelope publishes | 2 |
 | `/eth/v1/events` subscribers, held for the stream's life | 64 |
 | Blob reconstructions (`/eth/v1/beacon/blobs`) | 1 |
-| Registry-sized response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids or more than 1024; `committees` with neither `slot` nor `index`; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`), held until the body is sent | 2 |
+| Registry-sized response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids or more than 1024; `committees` unless both `slot` and `index` pin one committee; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`; `GET headers`; `debug/beacon/data_column_sidecars`; `beacon/blobs` with any blob to serve), held until the body is sent | 2 |
 
 Block, blinded block and envelope publishing (decoding, the parent's state,
 every check and the envelope's wait for its block) runs on the blocking pool
@@ -1431,7 +1436,9 @@ the blocking pool under the job gate. A state's root is computed only for
 permit is released once its body is encoded, so slow readers cannot hold the
 gate the submissions need; a body that may cover the whole registry is held
 under its own memory gate instead, taken before the encoding and released
-once the body has been sent.
+once the body has been sent. A blob recovery takes that memory permit before
+its own, and releases its own once the blobs are encoded, so a slow reader
+never holds back another caller's recovery.
 Validator ids are found through the shared pubkey index and sets, never one
 registry pass per id; `statuses` filters are folded into one bit per status
 before the scan, so repeating a name costs nothing; an unknown `status`
@@ -1468,8 +1475,18 @@ before its publish, which changes nothing a reader sees (no pooling, count or
 eviction), and recorded only once the publish went out; a failed publish
 leaves the market as it was. The reservation holds its place among the
 `(parent, builder)` pairs a slot tracks, so a bid that would add one to a full
-slot is a `400` before it is published. An aggregate is pooled and marks its
-attesters live only once published.
+slot is a `400` before it is published, and counts against its builder's bid
+limit, for gossip's bids too, so a bid gossip delivers cannot take the last
+bid a builder has left while a reserved one is being published. An aggregate
+is pooled and marks its attesters live only once published.
+A submission the local pool has no room for (the attestation pool's byte
+budget for attestations and aggregates, the operation pool's for attester
+slashings) is refused before it is published, as a failure entry for
+attestations and aggregates and a `503` for an attester slashing, and leaves
+nothing behind, so a retry once room frees up is published and pooled. If
+gossip fills the pool between that check and the insert, the submission is
+published but not pooled, which is logged; a retry of such an attestation or
+aggregate pools it without publishing it again.
 `pool/attester_slashings`,
 `execution_payload_bids` and `pool/payload_attestations` require
 `Eth-Consensus-Version`, as the Beacon API specifies.

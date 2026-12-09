@@ -17,7 +17,10 @@
 //!    forged one never holds a validator's key, and it is a guard that gives
 //!    the key back when dropped uncommitted. A failed publish therefore
 //!    records nothing and a retry is published afresh, and a request cancelled
-//!    at any `.await` holds no claim to leak. The one `.await`, a wait for
+//!    at any `.await` holds no claim to leak. Between the claim and the
+//!    publish, the local pool is asked whether it has room for the
+//!    submission; one it has none for is refused the same way, dropping the
+//!    claim, so nothing is published that this node could not pool. The one `.await`, a wait for
 //!    another request's claim to settle, comes before this request's own
 //!    claim is taken.
 //! 4. **Accept** (pool, liveness, event) only once committed.

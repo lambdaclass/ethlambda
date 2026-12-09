@@ -19,7 +19,7 @@ use crate::beacon::{
     ApiError, Flagged,
     admission::RpcAdmission,
     blocks::{is_finalized, load},
-    query_u64, query_values,
+    body_response, query_u64, query_values, to_json_bytes,
 };
 
 pub(crate) fn routes() -> Router<Store> {
@@ -81,26 +81,43 @@ fn storage_failed<E: std::fmt::Display>(err: E) -> ApiError {
 /// every entry: optimistic when any entry is, finalized when every entry is
 /// (and so not when there are none).
 ///
-/// The index scans and the summary reads run on the blocking pool under the
-/// API's job gate.
+/// Every filter, and no filter (the head's slot), can list any number of
+/// branches' blocks, so the body goes through the large-response gate
+/// (`RpcAdmission::run_large_body`): a `503` when that gate is full, and held
+/// under it until it has been sent. The query is parsed before, so a
+/// malformed one is a `400` either way. The index scans, the summary reads
+/// and the encoding run on the blocking pool under the API's job gate,
+/// released once the body exists.
 async fn get_headers(
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
-    let answered = RpcAdmission::of(admission)
-        .jobs
-        .run_blocking(move || headers(&store, &pairs))
-        .await;
-    match answered {
-        Ok(Ok(response)) => response,
-        Ok(Err(err)) | Err(err) => err.into_response(),
+    match headers(store, admission, &pairs).await {
+        Ok(response) => response,
+        Err(err) => err.into_response(),
     }
 }
 
-fn headers(store: &Store, pairs: &[(String, String)]) -> Result<Response, ApiError> {
+async fn headers(
+    store: Store,
+    admission: Option<Extension<RpcAdmission>>,
+    pairs: &[(String, String)],
+) -> Result<Response, ApiError> {
     let slot = query_u64(pairs, "slot")?;
     let parent_root = parse_root(pairs, "parent_root")?;
+    let body = RpcAdmission::of(admission)
+        .run_large_body(move || headers_body(&store, slot, parent_root))
+        .await?;
+    Ok(body_response(body, crate::JSON_CONTENT_TYPE))
+}
+
+/// The encoded list [`get_headers`] answers with.
+fn headers_body(
+    store: &Store,
+    slot: Option<u64>,
+    parent_root: Option<H256>,
+) -> Result<Vec<u8>, ApiError> {
     if !store.api_index_state().map_err(storage_failed)?.complete {
         return Err(ApiError::ServiceUnavailable(
             "the block index is still being built; retry later",
@@ -144,11 +161,11 @@ fn headers(store: &Store, pairs: &[(String, String)]) -> Result<Response, ApiErr
             header: signed_header(&summary),
         });
     }
-    Ok(crate::json_response(Flagged {
+    to_json_bytes(&Flagged {
         execution_optimistic,
         finalized: finalized && !entries.is_empty(),
         data: entries,
-    }))
+    })
 }
 
 fn signed_header(summary: &BlockSummary) -> SignedHeader {
@@ -418,8 +435,11 @@ mod tests {
         query: &str,
     ) -> (StatusCode, serde_json::Value) {
         let uri = format!("/eth/v1/beacon/headers{query}");
+        // Its own admission, so tests running in parallel never share (and
+        // fill) the fallback's gates.
         let response = routes()
             .with_state(store.clone())
+            .layer(Extension(RpcAdmission::default()))
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -457,6 +477,56 @@ mod tests {
         fixture.store.backfill_beacon_api_index(usize::MAX).unwrap();
         let (status, _) = list(&fixture.store, "").await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Every list query, filtered or not, can name any number of branches'
+    /// blocks, so each needs memory admission: a `503` while that gate is
+    /// full, the same query a `200` once it is free, and a malformed query a
+    /// `400` either way.
+    #[tokio::test]
+    async fn the_list_needs_memory_admission() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+        let (store, fixture, _) = store_with_sibling();
+        store.backfill_beacon_api_index(usize::MAX).unwrap();
+        let admission = RpcAdmission {
+            large_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let get = |query: String| {
+            let app = routes()
+                .with_state(store.clone())
+                .layer(Extension(admission.clone()));
+            async move {
+                let uri = format!("/eth/v1/beacon/headers{query}");
+                app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        let anchor = format!("0x{:x}", fixture.anchor_root);
+        let queries = [
+            String::new(),
+            format!("?slot={}", fixture.head_slot),
+            format!("?parent_root={anchor}"),
+            format!("?slot={}&parent_root={anchor}", fixture.head_slot),
+        ];
+
+        let held = admission.large_responses.try_enter().unwrap();
+        for query in &queries {
+            assert_eq!(
+                get(query.clone()).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{query}"
+            );
+        }
+        assert_eq!(get("?slot=x".to_owned()).await, StatusCode::BAD_REQUEST);
+
+        drop(held);
+        for query in &queries {
+            assert_eq!(get(query.clone()).await, StatusCode::OK, "{query}");
+        }
+        assert_eq!(admission.large_responses.available(), 1);
     }
 
     /// Every branch is listed, each entry with its own `canonical`, filtered

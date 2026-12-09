@@ -124,13 +124,41 @@ impl OperationPool {
         if self.attester_slashings.contains_key(&key) {
             return false;
         }
-        let cost = attester_slashing_bytes(&slashing);
-        let after = self.attester_slashing_bytes.saturating_add(cost);
-        if after > self.attester_slashing_budget {
+        if !self.attester_slashing_fits(&slashing) {
             return false;
         }
-        self.attester_slashing_bytes = after;
+        self.attester_slashing_bytes = self
+            .attester_slashing_bytes
+            .saturating_add(attester_slashing_bytes(&slashing));
         insert_first(&mut self.attester_slashings, key, slashing)
+    }
+
+    /// Whether `slashing` fits in what the attester slashings' byte budget
+    /// has left.
+    fn attester_slashing_fits(&self, slashing: &AttesterSlashing) -> bool {
+        self.attester_slashing_bytes
+            .saturating_add(attester_slashing_bytes(slashing))
+            <= self.attester_slashing_budget
+    }
+
+    /// Whether [`Self::insert`] would have the room to hold `operation` now,
+    /// computed without changing the pool: `false` exactly when it would
+    /// refuse it for the byte budget, which only attester slashings have. An
+    /// operation refused for another reason (its key already held) has room
+    /// as far as this says, so a caller can tell a full pool from a repeat
+    /// before doing anything it cannot take back.
+    pub fn has_budget_for(&self, operation: &BeaconOperation) -> bool {
+        match operation {
+            BeaconOperation::AttesterSlashing(slashing) => {
+                self.attester_slashing_fits(slashing)
+                    || self
+                        .attester_slashings
+                        .contains_key(&slashing.hash_tree_root())
+            }
+            BeaconOperation::ProposerSlashing(_)
+            | BeaconOperation::VoluntaryExit(_)
+            | BeaconOperation::BlsToExecutionChange(_) => true,
+        }
     }
 
     /// Keeps the first exit per validator. Returns whether this one was new.
@@ -387,6 +415,38 @@ mod tests {
         pool.prune(&state_with(vec![active_validator(); 2]));
         assert!(pool.attester_slashings().is_empty());
         assert!(pool.insert_attester_slashing(second));
+    }
+
+    /// The budget check answers what an insert would do without changing the
+    /// pool: an attester slashing past the budget has no room, the one held
+    /// is refused as a repeat rather than for room, and the other kinds have
+    /// no budget.
+    #[test]
+    fn the_budget_check_answers_what_an_insert_would_do() {
+        let first = attester_slashing(&[1, 2], &[2, 3], 1);
+        let second = BeaconOperation::AttesterSlashing(attester_slashing(&[4, 5], &[5, 6], 1));
+        let mut pool =
+            OperationPool::with_attester_slashing_budget(attester_slashing_bytes(&first));
+        let first = BeaconOperation::AttesterSlashing(first);
+        assert!(pool.has_budget_for(&first));
+        assert!(pool.insert(first.clone()));
+        assert!(!pool.has_budget_for(&second));
+        assert!(!pool.insert(second.clone()), "refused, as checked");
+        assert!(
+            pool.has_budget_for(&first),
+            "a repeat is not a budget refusal"
+        );
+        for other in [
+            BeaconOperation::VoluntaryExit(exit(7, 1)),
+            BeaconOperation::BlsToExecutionChange(bls_change(7, 1)),
+        ] {
+            assert!(pool.has_budget_for(&other));
+        }
+        assert_eq!(
+            pool.attester_slashings().len(),
+            1,
+            "the checks change nothing"
+        );
     }
 
     #[test]

@@ -20,12 +20,14 @@
 //! Memory is bounded apart from CPU. A body covering the whole registry
 //! (every validator, balance or identity) can run to hundreds of megabytes,
 //! and it stays in memory until the client has read it, which a slow client
-//! can make last. Such a body is encoded under a `jobs` permit, released once
-//! it is encoded, and held under a `large_responses` permit, taken before the
+//! can make last; so can a block's data column sidecars or blobs, or a list
+//! of every branch's headers. Such a body is encoded under a `jobs` permit
+//! (a blob recovery's under a `blob_reconstructions` one), released once it
+//! is encoded, and held under a `large_responses` permit, taken before the
 //! encoding and released only once the body has been sent
-//! ([`RpcAdmission::run_large_body`]). The two gates are separate, so slow
-//! readers of large bodies hold no `jobs` permit and cannot starve the
-//! submissions that need one.
+//! ([`RpcAdmission::run_large_body`]). The gates are separate, so slow
+//! readers of large bodies hold no `jobs` or `blob_reconstructions` permit
+//! and cannot starve the submissions or the recoveries that need one.
 //!
 //! Proposals are admitted apart from everything else. Publishing a block, a
 //! blinded block or an execution payload envelope (its decode, the parent's
@@ -181,8 +183,10 @@ pub(crate) struct AdmissionLimits {
     /// (`/eth/v1/beacon/blobs`), each a Reed-Solomon recovery and a
     /// commitment per blob.
     pub(crate) blob_reconstructions: usize,
-    /// Whole-registry response bodies held in memory at once, from the start
-    /// of their encoding until they have been sent.
+    /// Response bodies that can run with the registry or a block's data
+    /// (whole-registry lists, committees, pending queues, the attestation
+    /// pool, header lists, data column sidecars, blobs) held in memory at
+    /// once, from the start of their encoding until they have been sent.
     pub(crate) large_responses: usize,
 }
 
@@ -280,9 +284,23 @@ impl RpcAdmission {
     where
         F: FnOnce() -> Result<Vec<u8>, ApiError> + Send + 'static,
     {
+        let (body, ()) = self
+            .run_large_body_with(move || work().map(|bytes| (bytes, ())))
+            .await?;
+        Ok(body)
+    }
+
+    /// [`Self::run_large_body`] for work that learns something the response
+    /// needs beside its bytes (the fork it is tagged with, say), handed back
+    /// with the body.
+    pub(crate) async fn run_large_body_with<M, F>(&self, work: F) -> Result<(Body, M), ApiError>
+    where
+        F: FnOnce() -> Result<(Vec<u8>, M), ApiError> + Send + 'static,
+        M: Send + 'static,
+    {
         let held = self.large_responses.enter().await?;
-        let bytes = self.jobs.run_blocking(work).await??;
-        Ok(permit_body(bytes, held))
+        let (bytes, meta) = self.jobs.run_blocking(work).await??;
+        Ok((permit_body(bytes, held), meta))
     }
 
     /// The router's admission, or, for a router built without one (a

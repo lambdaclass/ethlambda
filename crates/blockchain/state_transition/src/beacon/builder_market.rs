@@ -161,9 +161,17 @@ impl BidPool {
     }
 
     /// [`BuilderMarket::record_bid_within`] under a lock already held.
+    ///
+    /// The builder's reserved bids count against `bid_limit` as its recorded
+    /// ones do, so a bid gossip delivers cannot take the place a reserved bid
+    /// holds while it is being published. A reservation being committed is
+    /// released before it gets here, so it never counts against itself.
     fn record_within(&mut self, signed: gloas::SignedExecutionPayloadBid, bid_limit: u64) -> bool {
+        let held = self
+            .count(&signed.message)
+            .saturating_add(self.in_flight_count(&signed.message));
         if self.check(&signed.message).is_err()
-            || self.count(&signed.message) >= bid_limit
+            || held >= bid_limit
             || !self.key_fits(&signed.message)
         {
             return false;
@@ -310,7 +318,8 @@ impl BuilderMarket {
         self.record_bid_within(signed, u64::MAX)
     }
 
-    /// Re-runs [`Self::check_bid_seen`] and the bid-limit rule (count below
+    /// Re-runs [`Self::check_bid_seen`] and the bid-limit rule (the bids
+    /// recorded and reserved for the builder's slot and parent below
     /// `bid_limit`, the limit the bid's stateful checks read) under the lock.
     /// If both pass, counts the bid against its builder, raises the slot and
     /// parent's best value and pools the bid. `false` = not recorded (race,
@@ -361,7 +370,9 @@ impl BuilderMarket {
             return Err(BidRefusal::InFlight);
         }
         pool.check(&signed.message).map_err(BidRefusal::Ignore)?;
-        let held = pool.count(&signed.message) + pool.in_flight_count(&signed.message);
+        let held = pool
+            .count(&signed.message)
+            .saturating_add(pool.in_flight_count(&signed.message));
         if held >= bid_limit {
             return Err(BidRefusal::Ignore(IgnoreReason::BidLimitReached));
         }
@@ -755,6 +766,28 @@ mod tests {
         assert!(!reservation.commit());
         assert!(!market.contains_bid(&bid(5, 1, 10)));
         assert_eq!(market.bid_count(&bid(5, 1, 10).message), 0);
+    }
+
+    /// A builder with one bid left under its limit: an API bid reserves it,
+    /// a lower gossip bid from the same builder arriving while that publish
+    /// is under way is refused (the reserved bid holds the builder's last
+    /// place), and the reservation then commits and is pooled.
+    #[test]
+    fn a_reserved_bid_holds_its_builders_last_place_against_gossip() {
+        let market = Arc::new(BuilderMarket::default());
+        let reserved = bid(5, 1, 20);
+        let reservation = market.reserve_bid(&reserved, 1).unwrap();
+        assert!(
+            !market.record_bid_within(bid(5, 1, 10), 1),
+            "gossip cannot take the place a reserved bid holds"
+        );
+        assert_eq!(market.bid_count(&reserved.message), 0);
+        assert!(reservation.commit(), "the reservation is not counted twice");
+        assert!(market.contains_bid(&reserved));
+        assert_eq!(market.bid_count(&reserved.message), 1);
+        assert!(!market.contains_bid(&bid(5, 1, 10)));
+        // Another builder's limit is its own.
+        assert!(market.record_bid_within(bid(5, 2, 30), 1));
     }
 
     fn prefs(slot: Slot, dependent: u8, validator: u64) -> gloas::SignedProposerPreferences {

@@ -130,11 +130,20 @@ pub(crate) fn encoded_response(
     bytes: Vec<u8>,
     encoding: crate::shared::content::Encoding,
 ) -> Response {
+    encoded_body_response(axum::body::Body::from(bytes), encoding)
+}
+
+/// [`encoded_response`] for a body built elsewhere, such as one that holds
+/// an admission permit until it has been sent (`admission::permit_body`).
+pub(crate) fn encoded_body_response(
+    body: axum::body::Body,
+    encoding: crate::shared::content::Encoding,
+) -> Response {
     let content_type = match encoding {
         crate::shared::content::Encoding::Ssz => crate::SSZ_CONTENT_TYPE,
         crate::shared::content::Encoding::Json => crate::JSON_CONTENT_TYPE,
     };
-    body_response(axum::body::Body::from(bytes), content_type)
+    body_response(body, content_type)
 }
 
 /// A Beacon API error body.

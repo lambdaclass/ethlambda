@@ -19,7 +19,11 @@
 //! [`SubmissionLedger`]: a repeat of a published attestation is a success
 //! that publishes nothing, and a different one for the same epoch is refused.
 //! Nothing is pooled, marked live or reported before its publish was handed
-//! to the network actor (see `beacon::submissions`).
+//! to the network actor (see `beacon::submissions`). A submission the
+//! attestation pool has no room for is refused before it is published, so it
+//! is never published without being pooled; if gossip fills the pool between
+//! that check and the insert, a retry of the published submission pools it
+//! without publishing it again.
 
 use std::borrow::Cow;
 
@@ -138,7 +142,16 @@ async fn post_pool_attestations(
                 .map_err(Cow::Borrowed)
         });
         match held {
-            Ok(Reservation::Fresh(_)) => pending.push((index, attestation, data_root)),
+            Ok(Reservation::Fresh(_)) => pending.push((index, attestation, data_root, false)),
+            // Published by an earlier request but not pooled (the pool had no
+            // room then): checked again and pooled, never republished. The
+            // ledger knows the vote by its data alone, so the checks are what
+            // keep a different signature or committee out of the pool.
+            Ok(Reservation::AlreadyPublished)
+                if !store.attestation_pool().holds_vote(&attestation) =>
+            {
+                pending.push((index, attestation, data_root, true));
+            }
             Ok(Reservation::AlreadyPublished) => {
                 debug!(%slot, validator, "Attestation already published; not republishing");
             }
@@ -155,7 +168,7 @@ async fn post_pool_attestations(
         let store = store.clone();
         let batch: Vec<_> = pending
             .iter()
-            .map(|(_, attestation, _)| attestation.clone())
+            .map(|(_, attestation, _, _)| attestation.clone())
             .collect();
         admission
             .jobs
@@ -172,23 +185,35 @@ async fn post_pool_attestations(
         Err(err) => return err.into_response(),
     };
 
-    // Claim, publish, commit, with no `.await` once the claim exists, so
-    // neither a failed publish nor a cancelled request leaves a claim behind;
-    // only then is the attestation pooled, marked live and reported. Taking
-    // the claim may await another request's in-flight publish of the
-    // identical attestation, before this one holds anything.
-    for ((index, attestation, data_root), verdict) in pending.into_iter().zip(checked) {
+    // Claim, check the pool has room, publish, commit, with no `.await` once
+    // the claim exists, so neither a failed publish, a full pool nor a
+    // cancelled request leaves a claim behind; only then is the attestation
+    // pooled, marked live and reported. Taking the claim may await another
+    // request's in-flight publish of the identical attestation, before this
+    // one holds anything.
+    for ((index, attestation, data_root, published), verdict) in pending.into_iter().zip(checked) {
         let slot = attestation.data.slot;
         let validator = attestation.attester_index;
         let epoch = attestation.data.target.epoch;
         let checked = match verdict {
             Ok(checked) => checked,
+            // A repeat of a published attestation is a success, whatever its
+            // checks say now; it is only not pooled.
+            Err(message) if published => {
+                debug!(%slot, validator, reason = %message, "Published attestation not pooled on retry");
+                continue;
+            }
             Err(message) => {
                 warn!(%slot, validator, reason = %message, "Refused a submitted attestation");
                 failures.push(Failure { index, message });
                 continue;
             }
         };
+        if published {
+            debug!(%slot, validator, "Attestation already published; pooling it only");
+            pool_published_attestation(&store, &attestation, &checked);
+            continue;
+        }
         let claim = match ledger
             .claim(Kind::Attestation, epoch, validator, data_root)
             .await
@@ -196,6 +221,7 @@ async fn post_pool_attestations(
             Ok(Reservation::Fresh(Some(claim))) => claim,
             Ok(Reservation::Fresh(None) | Reservation::AlreadyPublished) => {
                 debug!(%slot, validator, "Attestation already published; not republishing");
+                pool_published_attestation(&store, &attestation, &checked);
                 continue;
             }
             Err(message) => {
@@ -206,6 +232,22 @@ async fn post_pool_attestations(
                 continue;
             }
         };
+        // A pool with no room for the vote refuses it before it goes out:
+        // published but never pooled, this node's aggregators and blocks
+        // would miss it, and the ledger would answer every retry as done.
+        // Dropping the claim gives the key back.
+        if !store
+            .attestation_pool()
+            .has_budget_for_attestation(&attestation, checked.committee_len)
+        {
+            drop(claim);
+            warn!(%slot, validator, "Refused a submitted attestation: the attestation pool is full");
+            failures.push(Failure {
+                index,
+                message: POOL_FULL.into(),
+            });
+            continue;
+        }
         if p2p
             .publish_beacon_attestation(checked.subnet_id, attestation.clone())
             .is_err()
@@ -222,11 +264,7 @@ async fn post_pool_attestations(
         store.observed_liveness().record(epoch, validator);
         // Pooled as well as published, for the same reason: without this an
         // aggregator served by this node would miss its own client's votes.
-        store.attestation_pool().insert(
-            &attestation,
-            checked.committee_position,
-            checked.committee_len,
-        );
+        pool_published_attestation(&store, &attestation, &checked);
         // The `(from P2P or API)` half of `single_attestation`.
         emit_accepted(events.as_deref(), || {
             GossipEvent::SingleAttestation(Box::new(attestation))
@@ -238,6 +276,41 @@ async fn post_pool_attestations(
         failures,
         "some attestations failed validation and were not published",
     )
+}
+
+/// The failure a submission gets when the attestation pool has no room for
+/// it: refused before it is published, so a retry once room frees up is
+/// published and pooled.
+const POOL_FULL: &str = "the attestation pool is full; retry later";
+
+/// Pool `attestation`, published by this request or an earlier one, at the
+/// committee position its checks resolved; a vote already held there stays.
+/// The pool's room was checked before the publish, so a pool with none left
+/// now was filled by gossip in between: the vote stays published but
+/// unpooled, which is logged, and a retry once room frees up pools it
+/// without publishing it again.
+fn pool_published_attestation(
+    store: &Store,
+    attestation: &SingleAttestation,
+    checked: &attestation::CheckedAttestation,
+) {
+    let mut pool = store.attestation_pool();
+    if !pool.has_budget_for_attestation(attestation, checked.committee_len) {
+        drop(pool);
+        let slot = attestation.data.slot;
+        let validator = attestation.attester_index;
+        warn!(
+            %slot,
+            validator,
+            "A published attestation was not pooled: the attestation pool is full"
+        );
+        return;
+    }
+    pool.insert(
+        attestation,
+        checked.committee_position,
+        checked.committee_len,
+    );
 }
 
 /// An empty seen cache for [`attestation::cheap_checks`]: the API applies
@@ -405,7 +478,10 @@ pub(crate) fn batch_response(failures: Vec<Failure>, message: &'static str) -> R
 /// publish was handed to the network actor is the claim committed, the
 /// aggregator and its attesters marked live and the aggregate pooled for
 /// block production, so a failed publish leaves nothing behind and a retry
-/// is published afresh.
+/// is published afresh. An aggregate the attestation pool has no room for is
+/// refused before it is published, likewise leaving nothing behind; one
+/// published that the pool could not take after all (gossip filled it in
+/// between) is pooled by a retry, which publishes nothing.
 async fn post_aggregate_and_proofs(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
@@ -438,8 +514,12 @@ async fn post_aggregate_and_proofs(
         let aggregator = aggregate.aggregator_index();
         let attesting_indices = match verdict {
             AggregateVerdict::Valid(attesting_indices) => attesting_indices,
+            // The ledger knows an aggregate by its signed container's root, so
+            // this is byte for byte the one validated and published: pooled
+            // if it is not yet (the pool had no room then), never republished.
             AggregateVerdict::AlreadyPublished => {
                 debug!(%slot, aggregator, "Aggregate already published; not republishing");
+                pool_published_aggregate(&store, &aggregate);
                 continue;
             }
             AggregateVerdict::Refused(message) => {
@@ -461,6 +541,7 @@ async fn post_aggregate_and_proofs(
             Ok(Reservation::Fresh(Some(claim))) => claim,
             Ok(Reservation::Fresh(None) | Reservation::AlreadyPublished) => {
                 debug!(%slot, aggregator, "Aggregate already published; not republishing");
+                pool_published_aggregate(&store, &aggregate);
                 continue;
             }
             Err(message) => {
@@ -474,13 +555,23 @@ async fn post_aggregate_and_proofs(
         };
         // The pool holds electra's shape, which a gloas aggregate converts
         // to. Taken before the publish, which consumes the aggregate.
-        let pooled = match &aggregate {
-            SignedAggregateAndProof::Electra(signed) => Some(signed.message.aggregate.clone()),
-            SignedAggregateAndProof::Gloas(signed) => {
-                electra::Attestation::try_from(&signed.message.aggregate).ok()
-            }
-            SignedAggregateAndProof::Phase0(_) => None,
-        };
+        let pooled = pooled_shape(&aggregate);
+        // A pool with no room for the aggregate refuses it before it goes
+        // out: published but never pooled, this node's blocks would miss it,
+        // and the ledger would answer every retry as done. Dropping the
+        // claim gives the key back.
+        if pooled
+            .as_ref()
+            .is_some_and(|pooled| !store.attestation_pool().has_budget_for_aggregate(pooled))
+        {
+            drop(claim);
+            warn!(%slot, aggregator, "Refused a submitted aggregate: the attestation pool is full");
+            failures.push(Failure {
+                index,
+                message: POOL_FULL.into(),
+            });
+            continue;
+        }
         // The chain actor applies the attesting indices the checks resolved,
         // once the network actor hands them over with the aggregate.
         if p2p
@@ -503,7 +594,7 @@ async fn post_aggregate_and_proofs(
         let live = std::iter::once(aggregator).chain(attesting_indices.iter().copied());
         store.observed_liveness().record_all(epoch, live);
         if let Some(pooled) = pooled {
-            store.attestation_pool().insert_aggregate(pooled);
+            pool_aggregate(&store, pooled, slot, aggregator);
         }
         debug!(%slot, aggregator, "Accepted aggregate for gossip");
     }
@@ -511,6 +602,50 @@ async fn post_aggregate_and_proofs(
         failures,
         "some aggregates failed validation and were not published",
     )
+}
+
+/// The electra-shaped attestation the pool holds for `aggregate`: its own
+/// from electra, gloas's converted. `None` for a shape the pool does not
+/// take.
+fn pooled_shape(aggregate: &SignedAggregateAndProof) -> Option<electra::Attestation> {
+    match aggregate {
+        SignedAggregateAndProof::Electra(signed) => Some(signed.message.aggregate.clone()),
+        SignedAggregateAndProof::Gloas(signed) => {
+            electra::Attestation::try_from(&signed.message.aggregate).ok()
+        }
+        SignedAggregateAndProof::Phase0(_) => None,
+    }
+}
+
+/// Pool `pooled`, a published aggregate's attestation, if it covers more than
+/// the one held. The pool's room was checked before the publish, so a pool
+/// with none left now was filled by gossip in between: the aggregate stays
+/// published but unpooled, which is logged, and a retry once room frees up
+/// pools it without publishing it again.
+fn pool_aggregate(store: &Store, pooled: electra::Attestation, slot: Slot, aggregator: u64) {
+    let mut pool = store.attestation_pool();
+    if !pool.has_budget_for_aggregate(&pooled) {
+        drop(pool);
+        warn!(
+            %slot,
+            aggregator,
+            "A published aggregate was not pooled: the attestation pool is full"
+        );
+        return;
+    }
+    pool.insert_aggregate(pooled);
+}
+
+/// [`pool_aggregate`] for an aggregate a retry finds already published.
+fn pool_published_aggregate(store: &Store, aggregate: &SignedAggregateAndProof) {
+    if let Some(pooled) = pooled_shape(aggregate) {
+        pool_aggregate(
+            store,
+            pooled,
+            aggregate.slot(),
+            aggregate.aggregator_index(),
+        );
+    }
 }
 
 /// What [`check_aggregates`] made of one submitted aggregate.
@@ -1772,6 +1907,148 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert!(observed.is_live(epoch, committee[0]));
         assert_eq!(fresh.store.attestation_pool().block_candidates().len(), 1);
+    }
+
+    /// A pool with no room for a vote refuses it before it is published:
+    /// nothing goes out, nothing is recorded as published, nobody is marked
+    /// live. Once room frees up the retry is published and pooled.
+    #[tokio::test]
+    async fn a_full_pool_refuses_an_attestation_before_publishing_it() {
+        use ethlambda_storage::pools::AttestationPool;
+        let fixture = fixture();
+        let vote = attestation(&fixture, 0, 0);
+        let epoch = vote.data.target.epoch;
+        let app = ledgered_app(&fixture, None);
+        *fixture.store.attestation_pool() = AttestationPool::with_byte_budget(0);
+
+        let (status, json) =
+            submit_through(&app, std::slice::from_ref(&vote), fixture.version).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["failures"][0]["message"], POOL_FULL);
+        assert!(fixture.network.published.lock().unwrap().is_empty());
+        assert!(
+            !fixture
+                .store
+                .observed_liveness()
+                .is_live(epoch, vote.attester_index)
+        );
+
+        *fixture.store.attestation_pool() = AttestationPool::default();
+        let (status, json) =
+            submit_through(&app, std::slice::from_ref(&vote), fixture.version).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            fixture.network.published.lock().unwrap().len(),
+            1,
+            "nothing was recorded as published, so the retry goes out"
+        );
+        assert!(fixture.store.attestation_pool().holds_vote(&vote));
+        assert!(
+            fixture
+                .store
+                .observed_liveness()
+                .is_live(epoch, vote.attester_index)
+        );
+    }
+
+    /// A published vote the pool lost (or never took) is pooled by a retry,
+    /// which publishes nothing; a retry of one still pooled changes nothing.
+    #[tokio::test]
+    async fn a_retry_pools_a_published_attestation_without_republishing_it() {
+        use ethlambda_storage::pools::AttestationPool;
+        let fixture = fixture();
+        let vote = attestation(&fixture, 0, 0);
+        let app = ledgered_app(&fixture, None);
+        let (status, _) = submit_through(&app, std::slice::from_ref(&vote), fixture.version).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(fixture.store.attestation_pool().holds_vote(&vote));
+
+        *fixture.store.attestation_pool() = AttestationPool::default();
+        let (status, json) =
+            submit_through(&app, std::slice::from_ref(&vote), fixture.version).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(fixture.store.attestation_pool().holds_vote(&vote));
+        let (status, _) = submit_through(&app, std::slice::from_ref(&vote), fixture.version).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            fixture.network.published.lock().unwrap().len(),
+            1,
+            "published once"
+        );
+
+        // A retry naming the published vote's data under another signature is
+        // checked before anything is pooled: a success, as a repeat is, that
+        // pools nothing.
+        *fixture.store.attestation_pool() = AttestationPool::default();
+        let mut forged = vote.clone();
+        forged.signature = attestation(&fixture, 0, 1).signature;
+        let (status, _) = submit_through(&app, &[forged.clone()], fixture.version).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!fixture.store.attestation_pool().holds_vote(&forged));
+        assert!(
+            fixture
+                .store
+                .attestation_pool()
+                .block_candidates()
+                .is_empty()
+        );
+        assert_eq!(fixture.network.published.lock().unwrap().len(), 1);
+    }
+
+    /// An aggregate the pool has no room for is refused before it is
+    /// published and leaves nothing behind; once room frees up the retry is
+    /// published and pooled, and a later retry after the pool lost it pools
+    /// it again without publishing it a second time.
+    #[tokio::test]
+    async fn a_full_pool_refuses_an_aggregate_before_publishing_it() {
+        use ethlambda_storage::pools::AttestationPool;
+        let builder = fixture();
+        let slot = builder.state.slot();
+        let committee = get_beacon_committee(&builder.state, slot, 0).unwrap();
+        let votes: Vec<SingleAttestation> = (0..committee.len())
+            .map(|position| attestation(&builder, 0, position))
+            .collect();
+        submit(&builder, &votes).await;
+        let aggregate = builder
+            .store
+            .attestation_pool()
+            .aggregate(votes[0].data.hash_tree_root(), slot, 0)
+            .unwrap();
+
+        let fresh = fixture();
+        let ledger = SubmissionLedger::default();
+        let signed = signed_aggregate(&fresh, committee[0], aggregate);
+        let epoch = compute_epoch_at_slot(slot);
+        *fresh.store.attestation_pool() = AttestationPool::with_byte_budget(0);
+        let (status, json) =
+            submit_aggregates_to(&fresh, &ledger, std::slice::from_ref(&signed)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["failures"][0]["message"], POOL_FULL);
+        assert!(fresh.network.aggregates.lock().unwrap().is_empty());
+        assert!(!fresh.store.observed_liveness().is_live(epoch, committee[0]));
+
+        *fresh.store.attestation_pool() = AttestationPool::default();
+        let (status, json) =
+            submit_aggregates_to(&fresh, &ledger, std::slice::from_ref(&signed)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(fresh.network.aggregates.lock().unwrap().len(), 1);
+        assert_eq!(fresh.store.attestation_pool().block_candidates().len(), 1);
+        assert!(fresh.store.observed_liveness().is_live(epoch, committee[0]));
+
+        *fresh.store.attestation_pool() = AttestationPool::default();
+        let (status, json) =
+            submit_aggregates_to(&fresh, &ledger, std::slice::from_ref(&signed)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            fresh.store.attestation_pool().block_candidates().len(),
+            1,
+            "pooled by the retry"
+        );
+        assert_eq!(
+            fresh.network.aggregates.lock().unwrap().len(),
+            1,
+            "and not published again"
+        );
     }
 
     #[tokio::test]

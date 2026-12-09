@@ -24,7 +24,9 @@
 //! one is published, and only once the publish was handed to the network actor
 //! is it pooled for block production, recorded and reported (see
 //! `beacon::submissions`): a failed publish leaves nothing behind, so a retry
-//! is published afresh. Validating first is not optional: a peer that relays
+//! is published afresh. An operation the pool has no room for (attester
+//! slashings have a byte budget) is a `503` before it is published, likewise
+//! leaving nothing behind. Validating first is not optional: a peer that relays
 //! invalid operations has its gossipsub score cut.
 //!
 //! `POST /eth/v2/beacon/pool/attester_slashings` requires
@@ -339,12 +341,26 @@ async fn accept(
             "{kind} refused: {verdict}: {reason}"
         )));
     }
-    // Claim, publish, commit, with no `.await` in between: a failed publish
-    // drops the claim, which records nothing.
+    // Claim, check the pool has room, publish, commit, with no `.await` in
+    // between: a failed publish or a full pool drops the claim, which records
+    // nothing.
     let claim = submission
         .ledger
         .claim_operation(&operation)
         .map_err(|reason| Rejection::Refused(format!("{kind} refused: {reason}")))?;
+    // Published but never pooled, a block this node proposes would miss it,
+    // and the ledger would refuse every retry as already published: an
+    // operation the pool has no room for is refused before it goes out.
+    if !store.operation_pool().has_budget_for(&operation) {
+        drop(claim);
+        warn!(
+            kind,
+            "Refused a submitted operation: the operation pool is full"
+        );
+        return Err(Rejection::Api(ApiError::ServiceUnavailable(
+            "the operation pool is full; retry later",
+        )));
+    }
     let for_event = submission
         .events
         .is_some_and(EventBus::has_subscribers)
@@ -356,7 +372,21 @@ async fn accept(
     claim.commit();
     // Pooled as well as published: gossip never delivers a node its own
     // messages, so without this a block this node proposes would miss it.
-    store.operation_pool().insert(operation);
+    // The pool's room was checked before the publish, so a pool with none
+    // left now was filled by gossip in between: logged, as the operation is
+    // published but not pooled.
+    {
+        let mut pool = store.operation_pool();
+        if pool.has_budget_for(&operation) {
+            pool.insert(operation);
+        } else {
+            drop(pool);
+            warn!(
+                kind,
+                "A published operation was not pooled: the operation pool is full"
+            );
+        }
+    }
     if let Some(operation) = for_event {
         emit_accepted(submission.events, || {
             GossipEvent::Operation(Box::new(operation))
@@ -681,6 +711,83 @@ mod tests {
             fixture.network.operations.lock().unwrap().len(),
             1,
             "and is not published again"
+        );
+    }
+
+    /// An attester slashing the pool has no room for is a `503` before it is
+    /// published: nothing goes out, nothing is pooled, nothing is recorded
+    /// as published, so once room frees up the retry is published and pooled.
+    #[tokio::test]
+    async fn a_full_pool_refuses_an_attester_slashing_before_publishing_it() {
+        use ethlambda_storage::pools::OperationPool;
+        use ethlambda_types::beacon::{
+            constants::DOMAIN_BEACON_ATTESTER, containers::shared::Checkpoint, primitives::Root,
+        };
+        let fixture = fixture();
+        let slot = fixture.state.slot();
+        let epoch = compute_epoch_at_slot(slot);
+        let domain = get_domain(&fixture.state, DOMAIN_BEACON_ATTESTER, Some(epoch));
+        // Validator 3 votes twice for one target epoch: a double vote.
+        let vote = |block: u8| {
+            let data = shared::AttestationData {
+                slot,
+                beacon_block_root: Root::repeat_byte(block),
+                target: Checkpoint {
+                    epoch,
+                    root: Root::ZERO,
+                },
+                ..Default::default()
+            };
+            let signature = sign_for(3, compute_signing_root(data.hash_tree_root(), domain));
+            electra::IndexedAttestation {
+                attesting_indices: vec![3u64].try_into().unwrap(),
+                data,
+                signature,
+            }
+        };
+        let slashing = electra::AttesterSlashing {
+            attestation_1: vote(1),
+            attestation_2: vote(2),
+        };
+        let network: RpcToP2PRef = fixture.network.clone();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network))
+            .layer(Extension(SubmissionLedger::default()));
+        let post_slashing = || {
+            let app = app.clone();
+            let body = serde_json::to_vec(&slashing).unwrap();
+            async move {
+                let request = Request::post("/eth/v2/beacon/pool/attester_slashings")
+                    .header("content-type", "application/json")
+                    .header("eth-consensus-version", "fulu")
+                    .body(Body::from(body))
+                    .unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+
+        *fixture.store.operation_pool() = OperationPool::with_attester_slashing_budget(0);
+        assert_eq!(post_slashing().await, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(fixture.network.operations.lock().unwrap().is_empty());
+        assert!(
+            fixture
+                .store
+                .operation_pool()
+                .attester_slashings()
+                .is_empty()
+        );
+
+        *fixture.store.operation_pool() = OperationPool::default();
+        assert_eq!(post_slashing().await, StatusCode::OK);
+        assert_eq!(
+            *fixture.network.operations.lock().unwrap(),
+            vec![BeaconOperation::AttesterSlashing(slashing.clone())],
+            "nothing was recorded as published, so the retry goes out"
+        );
+        assert_eq!(
+            fixture.store.operation_pool().attester_slashings(),
+            vec![slashing.clone()]
         );
     }
 

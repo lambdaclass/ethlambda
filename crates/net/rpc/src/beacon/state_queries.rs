@@ -219,9 +219,12 @@ async fn committees(
         return Err(ApiError::BadRequest("slot does not belong in epoch"));
     }
     let cache = store.committee_cache();
-    // Unfiltered, the body lists every committee of the epoch, so every
-    // active validator: a registry-sized body.
-    let large = slot.is_none() && index.is_none();
+    // Unless both filters pin one committee, the body lists every committee
+    // of a slot (a 32nd of the registry), one index's committee in every slot
+    // of the epoch (a `committees_per_slot`th of it) or every committee of
+    // the epoch (all of it): each runs with the registry, so only a single
+    // committee is answered without the large-response gate.
+    let large = slot.is_none() || index.is_none();
     let encode = move || {
         let committees = cache.committees(&resolved.state, epoch);
         let per_slot = committees.committees_per_slot();
@@ -670,8 +673,9 @@ async fn balances(
 
 /// A response whose body `encode` builds on the blocking pool under the job
 /// gate. With `large` the body can run as long as the registry (every
-/// validator: no ids, or more than `MAX_IDS_WITHOUT_MEMORY_GATE`; every
-/// committee of an epoch; a pending queue), so it is also held under the
+/// validator: no ids, or more than `MAX_IDS_WITHOUT_MEMORY_GATE`; committees
+/// not pinned to one by both `slot` and `index`; a pending queue), or a
+/// fixed share of it, so it is also held under the
 /// large-response gate until it has been sent
 /// (`RpcAdmission::run_large_body`); either way the job permit is released
 /// once the bytes exist.
@@ -1127,9 +1131,10 @@ mod tests {
         assert_eq!(post(ids(3)).await, StatusCode::OK);
     }
 
-    /// The unfiltered committees and every pending queue are bodies as long
-    /// as the registry, so they need memory admission; committees narrowed by
-    /// slot or index, and the proposer lookahead, do not.
+    /// Committees not pinned to one by both `slot` and `index` (unfiltered,
+    /// slot-only, index-only) and every pending queue are bodies that grow
+    /// with the registry, so they need memory admission; one committee, and
+    /// the proposer lookahead, do not.
     #[tokio::test]
     async fn committees_and_pending_queues_need_memory_admission() {
         use crate::beacon::admission::{AdmissionLimits, Gate, RpcAdmission};
@@ -1154,10 +1159,12 @@ mod tests {
         };
         let state_route = "/eth/v1/beacon/states/head";
         for path in [
-            "committees",
-            "pending_deposits",
-            "pending_partial_withdrawals",
-            "pending_consolidations",
+            "committees".to_owned(),
+            "committees?index=0".to_owned(),
+            format!("committees?slot={slot}"),
+            "pending_deposits".to_owned(),
+            "pending_partial_withdrawals".to_owned(),
+            "pending_consolidations".to_owned(),
         ] {
             let uri = format!("{state_route}/{path}");
             assert_eq!(
@@ -1167,8 +1174,7 @@ mod tests {
             );
         }
         for path in [
-            "committees?index=0".to_owned(),
-            format!("committees?slot={slot}"),
+            format!("committees?slot={slot}&index=0"),
             "proposer_lookahead".to_owned(),
         ] {
             let uri = format!("{state_route}/{path}");
@@ -1207,8 +1213,13 @@ mod tests {
         if let Some(accept) = accept {
             request = request.header("accept", accept);
         }
+        // Its own admission, so tests running in parallel never share (and
+        // fill) the fallback's gates.
         let response = routes()
             .with_state(store.clone())
+            .layer(axum::Extension(
+                crate::beacon::admission::RpcAdmission::default(),
+            ))
             .oneshot(request.body(Body::from(body.to_owned())).unwrap())
             .await
             .unwrap();
