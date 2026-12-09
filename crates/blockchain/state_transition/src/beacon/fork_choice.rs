@@ -10080,6 +10080,42 @@ mod tests {
         );
     }
 
+    /// A pre-gloas block imported on `SYNCING` is optimistic across a
+    /// restart, to consensus and to the Beacon API's flag alike, and a
+    /// `VALID` verdict after the restart clears it.
+    #[test]
+    fn an_optimistic_pre_gloas_block_stays_optimistic_across_a_restart() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let anchor = Root::repeat_byte(0xa0);
+        let child = Root::repeat_byte(0xa1);
+        let mut store = store_anchored_at_on(Arc::clone(&backend), anchor);
+        store
+            .insert_signed_block(anchor, fulu_block(0, Root::ZERO))
+            .unwrap();
+        store
+            .insert_signed_block(child, fulu_block(1, anchor))
+            .unwrap();
+        store.insert_beacon_optimistic_root(child, 1);
+        drop(store);
+
+        let mut reopened = Store::from_db_state(backend)
+            .expect("reopen")
+            .expect("a populated directory");
+        assert!(reopened.is_beacon_optimistic(child));
+        assert!(reopened.has_beacon_optimistic_roots());
+        assert!(reopened.is_beacon_block_optimistic(child));
+        assert_eq!(
+            block_payload_status(&reopened, child),
+            PayloadStatusEnum::Syncing
+        );
+        assert!(!reopened.is_beacon_optimistic(anchor));
+
+        mark_validated(&mut reopened, child);
+        assert!(!reopened.is_beacon_optimistic(child));
+        assert!(!reopened.has_beacon_optimistic_roots());
+        assert!(!reopened.is_beacon_block_optimistic(child));
+    }
+
     #[test]
     fn a_root_with_no_recorded_verdict_is_not_validated() {
         let store = empty_store();

@@ -1249,6 +1249,37 @@ async fn a_failed_bid_publish_into_a_full_pool_evicts_and_counts_nothing() {
     );
 }
 
+/// A bid adding a new `(parent, builder)` pair to a slot that already holds
+/// as many as the market tracks is refused before it is published: it could
+/// never be recorded.
+#[tokio::test]
+async fn a_bid_for_a_full_slot_is_refused_and_never_published() {
+    use ethlambda_state_transition::beacon::builder_market::MAX_SEEN_BID_KEYS_PER_SLOT;
+    let world = world_ready_for_bids();
+    let template = world.bid(1, address(0xaa));
+    for builder in 0..MAX_SEEN_BID_KEYS_PER_SLOT as u64 {
+        let mut held = template.clone();
+        held.message.builder_index = 1_000 + builder;
+        held.message.value = builder + 1;
+        world.prime_bid(&held);
+    }
+
+    let bid = world.bid(MAX_SEEN_BID_KEYS_PER_SLOT as u64 + 1, address(0xaa));
+    let reply = send(&world.app(None), bid_request(&bid)).await;
+
+    assert_eq!(
+        reply.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert!(
+        world.network.bids.lock().unwrap().is_empty(),
+        "not published"
+    );
+    assert!(!world.market.contains_bid(&bid));
+}
+
 #[tokio::test]
 async fn a_bid_with_a_bad_signature_is_a_400_naming_the_verdict() {
     let world = world_ready_for_bids();

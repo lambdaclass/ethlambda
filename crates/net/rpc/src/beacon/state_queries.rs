@@ -219,48 +219,48 @@ async fn committees(
         return Err(ApiError::BadRequest("slot does not belong in epoch"));
     }
     let cache = store.committee_cache();
-    let bytes = admission
-        .jobs
-        .run_blocking(move || {
-            let committees = cache.committees(&resolved.state, epoch);
-            let per_slot = committees.committees_per_slot();
-            if index.is_some_and(|index| index >= per_slot) {
-                return Err(ApiError::BadRequest(
-                    "index is not below the epoch's committees per slot",
-                ));
+    // Unfiltered, the body lists every committee of the epoch, so every
+    // active validator: a registry-sized body.
+    let large = slot.is_none() && index.is_none();
+    let encode = move || {
+        let committees = cache.committees(&resolved.state, epoch);
+        let per_slot = committees.committees_per_slot();
+        if index.is_some_and(|index| index >= per_slot) {
+            return Err(ApiError::BadRequest(
+                "index is not below the epoch's committees per slot",
+            ));
+        }
+        let first = compute_start_slot_at_epoch(epoch);
+        let slots: Vec<u64> = match slot {
+            Some(slot) => vec![slot],
+            None => (first..first + preset::slots_per_epoch()).collect(),
+        };
+        let indices: Vec<u64> = match index {
+            Some(index) => vec![index],
+            None => (0..per_slot).collect(),
+        };
+        // Every committee is a slice of the one cached shuffling, borrowed
+        // rather than copied.
+        let mut data: Vec<CommitteeEntry<'_>> = Vec::with_capacity(slots.len() * indices.len());
+        for &slot in &slots {
+            for &index in &indices {
+                let validators = committees
+                    .committee(slot, index)
+                    .map_err(|_| ApiError::Internal("a committee was out of range"))?;
+                data.push(CommitteeEntry {
+                    index,
+                    slot,
+                    validators: QuotedIndices(validators),
+                });
             }
-            let first = compute_start_slot_at_epoch(epoch);
-            let slots: Vec<u64> = match slot {
-                Some(slot) => vec![slot],
-                None => (first..first + preset::slots_per_epoch()).collect(),
-            };
-            let indices: Vec<u64> = match index {
-                Some(index) => vec![index],
-                None => (0..per_slot).collect(),
-            };
-            // Every committee is a slice of the one cached shuffling, borrowed
-            // rather than copied.
-            let mut data: Vec<CommitteeEntry<'_>> = Vec::with_capacity(slots.len() * indices.len());
-            for &slot in &slots {
-                for &index in &indices {
-                    let validators = committees
-                        .committee(slot, index)
-                        .map_err(|_| ApiError::Internal("a committee was out of range"))?;
-                    data.push(CommitteeEntry {
-                        index,
-                        slot,
-                        validators: QuotedIndices(validators),
-                    });
-                }
-            }
-            to_json_bytes(&Flagged {
-                execution_optimistic: resolved.execution_optimistic,
-                finalized: resolved.finalized,
-                data,
-            })
+        }
+        to_json_bytes(&Flagged {
+            execution_optimistic: resolved.execution_optimistic,
+            finalized: resolved.finalized,
+            data,
         })
-        .await??;
-    Ok(encoded_response(bytes, Encoding::Json))
+    };
+    registry_response(&admission, large, Encoding::Json, encode).await
 }
 
 // ---------------------------------------------------------------------------
@@ -669,21 +669,22 @@ async fn balances(
 }
 
 /// A response whose body `encode` builds on the blocking pool under the job
-/// gate. With `whole_registry` (no ids, or more than
-/// `MAX_IDS_WITHOUT_MEMORY_GATE`) the body can cover every validator, so it is
-/// also held under the large-response gate until it has been sent
+/// gate. With `large` the body can run as long as the registry (every
+/// validator: no ids, or more than `MAX_IDS_WITHOUT_MEMORY_GATE`; every
+/// committee of an epoch; a pending queue), so it is also held under the
+/// large-response gate until it has been sent
 /// (`RpcAdmission::run_large_body`); either way the job permit is released
 /// once the bytes exist.
 async fn registry_response<F>(
     admission: &RpcAdmission,
-    whole_registry: bool,
+    large: bool,
     encoding: Encoding,
     encode: F,
 ) -> Result<Response, ApiError>
 where
     F: FnOnce() -> Result<Vec<u8>, ApiError> + Send + 'static,
 {
-    if !whole_registry {
+    if !large {
         let bytes = admission.jobs.run_blocking(encode).await??;
         return Ok(encoded_response(bytes, encoding));
     }
@@ -840,6 +841,19 @@ impl QueueField {
         }
     }
 
+    /// Whether the field's body can run long enough to need the
+    /// large-response gate: every pending queue, bounded only by its list
+    /// limit (the deposit queue's is 2^27). The lookahead is a few epochs of
+    /// indices.
+    fn may_be_large(self) -> bool {
+        match self {
+            Self::PendingDeposits
+            | Self::PendingConsolidations
+            | Self::PendingPartialWithdrawals => true,
+            Self::ProposerLookahead => false,
+        }
+    }
+
     fn too_early(self) -> ApiError {
         match self.since() {
             ForkName::Fulu => ApiError::BadRequest("the requested state is prior to Fulu"),
@@ -928,8 +942,10 @@ impl Serialize for QueueView<'_> {
 
 /// `field` of the state `state_id` names, JSON (versioned) or SSZ, tagged
 /// with the state's fork in both. A state from before the field's fork is a
-/// `400`, as the Beacon API requires. Encoded on the blocking pool: the
-/// deposit queue can hold hundreds of thousands of entries.
+/// `400`, as the Beacon API requires. Encoded on the blocking pool, and a
+/// pending queue's body held under the large-response gate until it has
+/// been sent: the deposit queue can hold hundreds of thousands of entries,
+/// and the others are bounded only by their lists' limits.
 async fn queue(
     store: &Store,
     admission: Option<Extension<RpcAdmission>>,
@@ -944,25 +960,20 @@ async fn queue(
     if fork < field.since() || fork == ForkName::Lean {
         return Err(field.too_early());
     }
-    let bytes = admission
-        .jobs
-        .run_blocking(move || {
-            let state = resolved.state.as_ref();
-            match encoding {
-                Encoding::Ssz => field.ssz(state).ok_or(field.too_early()),
-                Encoding::Json => to_json_bytes(&Envelope {
-                    version: fork.as_str(),
-                    execution_optimistic: resolved.execution_optimistic,
-                    finalized: resolved.finalized,
-                    data: QueueView { field, state },
-                }),
-            }
-        })
-        .await??;
-    Ok(with_consensus_version(
-        encoded_response(bytes, encoding),
-        fork,
-    ))
+    let encode = move || {
+        let state = resolved.state.as_ref();
+        match encoding {
+            Encoding::Ssz => field.ssz(state).ok_or(field.too_early()),
+            Encoding::Json => to_json_bytes(&Envelope {
+                version: fork.as_str(),
+                execution_optimistic: resolved.execution_optimistic,
+                finalized: resolved.finalized,
+                data: QueueView { field, state },
+            }),
+        }
+    };
+    let response = registry_response(&admission, field.may_be_large(), encoding, encode).await?;
+    Ok(with_consensus_version(response, fork))
 }
 
 async fn get_pending_deposits(
@@ -1114,6 +1125,55 @@ mod tests {
         );
         assert_eq!(post(ids(MAX_IDS_WITHOUT_MEMORY_GATE)).await, StatusCode::OK);
         assert_eq!(post(ids(3)).await, StatusCode::OK);
+    }
+
+    /// The unfiltered committees and every pending queue are bodies as long
+    /// as the registry, so they need memory admission; committees narrowed by
+    /// slot or index, and the proposer lookahead, do not.
+    #[tokio::test]
+    async fn committees_and_pending_queues_need_memory_admission() {
+        use crate::beacon::admission::{AdmissionLimits, Gate, RpcAdmission};
+        let state = with_signing_validators_at(ForkName::Fulu, COUNT);
+        let (store, _) = beacon_store_at(state.clone());
+        let slot = state.slot();
+        let saturated = RpcAdmission {
+            large_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let _held = saturated.large_responses.try_enter().unwrap();
+        let get = |uri: String| {
+            let app = routes()
+                .with_state(store.clone())
+                .layer(axum::Extension(saturated.clone()));
+            async move {
+                app.oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        let state_route = "/eth/v1/beacon/states/head";
+        for path in [
+            "committees",
+            "pending_deposits",
+            "pending_partial_withdrawals",
+            "pending_consolidations",
+        ] {
+            let uri = format!("{state_route}/{path}");
+            assert_eq!(
+                get(uri.clone()).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{uri}"
+            );
+        }
+        for path in [
+            "committees?index=0".to_owned(),
+            format!("committees?slot={slot}"),
+            "proposer_lookahead".to_owned(),
+        ] {
+            let uri = format!("{state_route}/{path}");
+            assert_eq!(get(uri.clone()).await, StatusCode::OK, "{uri}");
+        }
     }
 
     struct Reply {

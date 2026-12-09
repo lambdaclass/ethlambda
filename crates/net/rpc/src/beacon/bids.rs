@@ -104,7 +104,10 @@ pub(crate) fn require_version(headers: &HeaderMap, allowed: &[ForkName]) -> Resu
 ///    network actor. A failed publish drops the reservation, leaving the
 ///    market as it was, so a retry is validated and published afresh. The
 ///    identical bid being published by another request at that moment is a
-///    retryable `503`, never a success it cannot vouch for yet.
+///    retryable `503`, never a success it cannot vouch for yet. A bid that
+///    would add a `(parent, builder)` pair to a slot already holding as many
+///    as the market tracks (recorded or reserved) is a `400` and is not
+///    published, since it could never be recorded.
 async fn post_bid(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
@@ -183,6 +186,17 @@ async fn post_bid(
         }
         Err(BidRefusal::Ignore(reason)) => {
             return bad_request(describe(&Outcome::Ignore(reason)));
+        }
+        // Published, it could never be recorded: refused before it goes out.
+        Err(BidRefusal::SlotFull) => {
+            warn!(
+                slot,
+                builder_index, "Refused a submitted execution payload bid: its slot is full"
+            );
+            return bad_request(
+                "ignore: the slot already holds as many builder and parent pairs as it tracks"
+                    .to_owned(),
+            );
         }
     };
     let for_event = copy_if_listened(events.as_deref(), &bid);

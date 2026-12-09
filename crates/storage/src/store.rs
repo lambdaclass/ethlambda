@@ -938,9 +938,15 @@ pub(crate) enum RestartRoot {
 /// by replaying attester slashings on sync, `latest_messages` is rebuilt by
 /// the first epoch of attestations, and `pow_blocks` stands in for a call to
 /// an execution client that a restarted node would simply make again.
-/// `optimistic_roots` and `payload_statuses` are likewise answers an execution
-/// client can be asked for again, and `el_block_hashes` and `payload_links`
-/// are caches over data already decodable from the block itself.
+/// `payload_statuses` is likewise an answer an execution client can be asked
+/// for again, and `el_block_hashes` and `payload_links` are caches over data
+/// already decodable from the block itself.
+///
+/// `optimistic_roots` is rebuilt on resume from the Beacon API's persisted
+/// execution verdicts (`beacon_api_index`): every pre-gloas block in the
+/// unfinalized window whose record still says `NotValidated` is put back. An
+/// empty set would read those blocks as validated until a `VALID` verdict
+/// for a descendant came, which a restart gives no reason to expect soon.
 ///
 /// `unrealized_justifications` is an exception: it is a write-through
 /// cache over `Table::BeaconUnrealizedJustifications`, not scratch that a
@@ -1473,6 +1479,30 @@ pub(crate) fn peek_beacon_block_slot(value: &[u8]) -> u64 {
 pub(crate) fn beacon_block_slot(backend: &dyn StorageBackend, root: &H256) -> Option<u64> {
     let view = backend.begin_read().expect("read view");
     block_slot_in(view.as_ref(), Chain::Beacon, root)
+}
+
+/// The fork of the beacon block stored under `root`, from its row's tag;
+/// `None` when no block is on record. For [`Store::restore_beacon_scratch`].
+fn beacon_block_fork(view: &dyn StorageReadView, root: &H256) -> Option<ForkName> {
+    view.get(Table::BlockHeaders, &root.to_ssz())
+        .expect("get")
+        .and_then(|bytes| bytes.first().copied())
+        .and_then(ForkName::from_selector)
+}
+
+/// Whether the persisted execution verdict on `root`'s payload is still
+/// `NotValidated`: a pre-gloas block that was optimistic when the process
+/// stopped. A record that cannot be read counts as one, the cautious answer,
+/// since the next `VALID` verdict clears it either way.
+fn unvalidated_pre_gloas_payload(view: &dyn StorageReadView, root: &H256) -> bool {
+    match Store::read_execution_verdict(view, root) {
+        Ok(Some(ExecutionVerdict::NotValidated)) => true,
+        Ok(Some(ExecutionVerdict::Valid | ExecutionVerdict::Invalid) | None) => false,
+        Err(err) => {
+            warn!(%err, %root, "Reading a persisted execution verdict failed; restoring it as optimistic");
+            true
+        }
+    }
 }
 
 /// [`peek_beacon_block_slot`] for a row that may be corrupt: `None` when the
@@ -4954,8 +4984,10 @@ impl Store {
     /// pruned on a beacon directory), so the scan grows with chain length;
     /// only the point reads are limited to the window.
     ///
-    /// Also seeds both payload-committee vote vectors, empty, for every gloas
-    /// block in the window. Nothing persists the votes, and the head walk and
+    /// Also restores `optimistic_roots` for every pre-gloas block in the
+    /// window (the finalized block included) whose persisted execution
+    /// verdict is still `NotValidated`, and seeds both payload-committee
+    /// vote vectors, empty, for every gloas block in the window. Nothing persists the votes, and the head walk and
     /// `notify_ptc_messages` read a gloas block's vectors, so an absent entry
     /// would fail them with a `SpecAssert`. Empty is what `on_block` gives a
     /// block it just imported, and is true here: this process has seen no
@@ -4974,6 +5006,8 @@ impl Store {
         let mut gloas_roots = Vec::new();
         let mut el_hashes = Vec::new();
         let mut node_hashes = Vec::new();
+        let mut optimistic = Vec::new();
+        let mut finalized_visited = false;
         for (key, _) in view
             .prefix_iterator(Table::LiveChain, &[])
             .expect("iterator")
@@ -4983,6 +5017,7 @@ impl Store {
             if slot < floor {
                 continue;
             }
+            finalized_visited |= root == finalized.root;
             if let Some(bytes) = view
                 .get(Table::BlockTimeliness, &root.to_ssz())
                 .expect("get")
@@ -5040,6 +5075,8 @@ impl Store {
             };
             if is_gloas {
                 gloas_roots.push(root);
+            } else if unvalidated_pre_gloas_payload(view.as_ref(), &root) {
+                optimistic.push((root, slot));
             }
             if view
                 .get(Table::ExecutionPayloadEnvelopes, &key)
@@ -5049,11 +5086,27 @@ impl Store {
                 payloads.insert(root);
             }
         }
+        // The finalized block is the window's floor, and its optimistic status
+        // is read after finality (see `prune_beacon_optimistic_roots`), so it
+        // is restored even when it has no `LiveChain` row to be found by.
+        if !finalized_visited
+            && beacon_block_fork(view.as_ref(), &finalized.root)
+                .is_some_and(|fork| fork < ForkName::Gloas)
+            && unvalidated_pre_gloas_payload(view.as_ref(), &finalized.root)
+        {
+            optimistic.push((finalized.root, floor));
+        }
         drop(view);
 
         let mut scratch = self.beacon.lock().unwrap();
         scratch.block_timeliness.extend(timeliness);
         scratch.verified_payloads.extend(payloads);
+        // A pre-gloas block imported on `SYNCING` and not resolved before the
+        // restart is optimistic still: its persisted verdict says so, and
+        // without this the scratch would read it as validated, to consensus
+        // (`mark_validated`'s walk, the head's safety checks) and to the
+        // Beacon API alike, until finality pruned it.
+        scratch.optimistic_roots.extend(optimistic);
         for (root, slot, hash) in el_hashes {
             scratch.el_block_hashes.insert(root, (slot, hash));
         }
@@ -13053,6 +13106,115 @@ mod tests {
                 Some(ExecutionVerdict::NotValidated),
                 "a skipped payload is not vouched for"
             );
+        }
+
+        fn verdicts(store: &Store, roots: &[H256]) -> Vec<Option<ExecutionVerdict>> {
+            roots
+                .iter()
+                .map(|root| store.api_execution_verdict(root).unwrap())
+                .collect()
+        }
+
+        /// A promotion longer than one walk's bound is finished by the calls
+        /// after it: each writes its `Valid` rows and where it stopped in one
+        /// batch, and the gate stays open, even with the finalized block's own
+        /// record `Valid`, until the last call clears the cursor. No call
+        /// leaves a `Valid` prefix that hides an unpromoted suffix.
+        #[test]
+        fn a_promotion_past_the_hop_bound_resumes_from_its_cursor() {
+            let (mut store, anchor) = anchored_store(Arc::new(InMemoryBackend::new()));
+            let roots = insert_consistent_chain(&mut store, 1..=8, anchor);
+            for root in &roots[..7] {
+                store.record_execution_verdict(*root, ExecutionVerdict::NotValidated);
+            }
+            store.record_execution_verdict(roots[7], ExecutionVerdict::Valid);
+            store.record_execution_verdict(anchor, ExecutionVerdict::Valid);
+            assert!(!store.durable_verdicts_may_lag());
+
+            store.promote_durable_ancestors_within(roots[7], 3);
+            let not_validated = Some(ExecutionVerdict::NotValidated);
+            let valid = Some(ExecutionVerdict::Valid);
+            assert_eq!(verdicts(&store, &roots[4..7]), vec![valid; 3]);
+            assert_eq!(verdicts(&store, &roots[..4]), vec![not_validated; 4]);
+            assert_eq!(store.api_promotion_cursor().unwrap(), Some(roots[4]));
+            assert!(
+                store.durable_verdicts_may_lag(),
+                "an unfinished promotion keeps the gate open"
+            );
+
+            // The next verdicts resume it, their own walks ending at once.
+            store.promote_durable_ancestors_within(roots[7], 3);
+            assert_eq!(verdicts(&store, &roots[1..4]), vec![valid; 3]);
+            assert_eq!(verdicts(&store, &roots[..1]), vec![not_validated]);
+            assert_eq!(store.api_promotion_cursor().unwrap(), Some(roots[1]));
+
+            store.promote_durable_ancestors_within(roots[7], 3);
+            assert_eq!(verdicts(&store, &roots), vec![valid; 8]);
+            assert_eq!(store.api_promotion_cursor().unwrap(), None);
+            assert!(!store.durable_verdicts_may_lag());
+        }
+
+        /// A walk that promotes exactly its bound and finds nothing after it
+        /// records no cursor.
+        #[test]
+        fn a_promotion_that_ends_at_the_bound_leaves_no_cursor() {
+            let (mut store, anchor) = anchored_store(Arc::new(InMemoryBackend::new()));
+            let roots = insert_consistent_chain(&mut store, 1..=4, anchor);
+            for root in &roots[..3] {
+                store.record_execution_verdict(*root, ExecutionVerdict::NotValidated);
+            }
+            store.record_execution_verdict(roots[3], ExecutionVerdict::Valid);
+
+            store.promote_durable_ancestors_within(roots[3], 3);
+            assert_eq!(
+                verdicts(&store, &roots),
+                vec![Some(ExecutionVerdict::Valid); 4]
+            );
+            assert_eq!(store.api_promotion_cursor().unwrap(), None);
+        }
+
+        /// A cursor row that does not read holds the gate open (the cautious
+        /// answer) until the next promotion replaces it.
+        #[test]
+        fn an_unreadable_promotion_cursor_is_replaced() {
+            let (store, anchor) = anchored_store(Arc::new(InMemoryBackend::new()));
+            store.record_execution_verdict(anchor, ExecutionVerdict::Valid);
+            let mut batch = store.backend_ref().begin_write().unwrap();
+            let corrupt = vec![(
+                b"beacon_api/v1/execution_promotion_cursor".to_vec(),
+                vec![7; 5],
+            )];
+            batch.put_batch(Table::Metadata, corrupt).unwrap();
+            batch.commit().unwrap();
+            assert!(store.api_promotion_cursor().is_err());
+            assert!(store.durable_verdicts_may_lag());
+
+            store.promote_durable_ancestors(anchor);
+            assert_eq!(store.api_promotion_cursor().unwrap(), None);
+            assert!(!store.durable_verdicts_may_lag());
+        }
+
+        /// A pre-gloas block still `NotValidated` when the process stopped is
+        /// back in the optimistic set once the directory is reopened; one
+        /// that was resolved is not.
+        #[test]
+        fn an_unvalidated_pre_gloas_block_is_optimistic_after_a_reopen() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(Arc::clone(&backend));
+            let roots = insert_consistent_chain(&mut store, 1..=3, anchor);
+            store.insert_beacon_optimistic_root(roots[1], 2);
+            store.insert_beacon_optimistic_root(roots[2], 3);
+            store.remove_beacon_optimistic_root(roots[1]);
+            store.record_execution_verdict(roots[1], ExecutionVerdict::Valid);
+            store.state_writer.flush();
+            drop(store);
+
+            let reopened = Store::from_db_state(backend).unwrap().unwrap();
+            assert!(reopened.is_beacon_optimistic(roots[2]));
+            assert!(reopened.is_beacon_block_optimistic(roots[2]));
+            assert!(!reopened.is_beacon_optimistic(roots[1]));
+            assert!(!reopened.is_beacon_block_optimistic(roots[1]));
+            assert!(!reopened.is_beacon_optimistic(roots[0]));
         }
 
         /// An `INVALID` record makes a block optimistic whatever its slot:

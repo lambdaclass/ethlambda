@@ -9,7 +9,7 @@
 //! chain actor.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -25,8 +25,8 @@ pub type SharedBuilderMarket = Arc<BuilderMarket>;
 
 /// Bids pooled per `(slot, parent hash, parent root)`, top values kept.
 pub const MAX_BIDS_PER_PARENT: usize = 16;
-/// A full slot refuses new `(parent, builder)` keys: `record_bid` answers
-/// `false`.
+/// A full slot refuses new `(parent, builder)` keys, recorded or reserved:
+/// `record_bid` answers `false` and `reserve_bid` [`BidRefusal::SlotFull`].
 pub const MAX_SEEN_BID_KEYS_PER_SLOT: usize = 4096;
 /// Over the cap, the lowest `proposal_slot` is dropped first.
 pub const MAX_PREFERENCES: usize = 1024;
@@ -55,13 +55,24 @@ struct ParentBids {
 
 type ParentKey = (ExecutionBlockHash, Root);
 
+/// The key [`MAX_SEEN_BID_KEYS_PER_SLOT`] bounds within a slot: a builder
+/// bidding on one parent.
+type SeenKey = (ParentKey, u64);
+
+fn seen_key(bid: &gloas::ExecutionPayloadBid) -> SeenKey {
+    (
+        (bid.parent_block_hash, bid.parent_block_root),
+        bid.builder_index,
+    )
+}
+
 #[derive(Debug, Default)]
 struct SlotBids {
     /// The spec's `seen.execution_payload_bid_counts`: how many bids each
     /// builder has had accepted per `(slot, parent_hash, parent_root)`, which
     /// the gossip rule holds to the builder's bid limit (consensus-specs
     /// #5805; until v1.7.0-beta.5 a builder had one bid per key).
-    counts: BTreeMap<(ParentKey, u64), u64>,
+    counts: BTreeMap<SeenKey, u64>,
     parents: BTreeMap<ParentKey, ParentBids>,
 }
 
@@ -124,21 +135,43 @@ impl BidPool {
             .count() as u64
     }
 
+    /// Whether `bid`'s `(parent, builder)` key fits in its slot's
+    /// [`MAX_SEEN_BID_KEYS_PER_SLOT`]: already recorded or reserved, or new
+    /// with room left once the keys reserved but not recorded yet are
+    /// counted, so a reservation's key is never taken by another bid while
+    /// its publish is under way.
+    fn key_fits(&self, bid: &gloas::ExecutionPayloadBid) -> bool {
+        let key = seen_key(bid);
+        let recorded = self.slots.get(&bid.slot).map(|slot| &slot.counts);
+        let is_recorded = |key: &SeenKey| recorded.is_some_and(|counts| counts.contains_key(key));
+        if is_recorded(&key) {
+            return true;
+        }
+        let reserved: BTreeSet<SeenKey> = self
+            .in_flight
+            .iter()
+            .filter(|held| held.message.slot == bid.slot)
+            .map(|held| seen_key(&held.message))
+            .filter(|held| !is_recorded(held))
+            .collect();
+        if reserved.contains(&key) {
+            return true;
+        }
+        recorded.map_or(0, BTreeMap::len) + reserved.len() < MAX_SEEN_BID_KEYS_PER_SLOT
+    }
+
     /// [`BuilderMarket::record_bid_within`] under a lock already held.
     fn record_within(&mut self, signed: gloas::SignedExecutionPayloadBid, bid_limit: u64) -> bool {
-        if self.check(&signed.message).is_err() || self.count(&signed.message) >= bid_limit {
+        if self.check(&signed.message).is_err()
+            || self.count(&signed.message) >= bid_limit
+            || !self.key_fits(&signed.message)
+        {
             return false;
         }
         let bid_slot = signed.message.slot;
         let slot = self.slots.entry(bid_slot).or_default();
-        let parent = (
-            signed.message.parent_block_hash,
-            signed.message.parent_block_root,
-        );
-        let key = (parent, signed.message.builder_index);
-        if !slot.counts.contains_key(&key) && slot.counts.len() >= MAX_SEEN_BID_KEYS_PER_SLOT {
-            return false;
-        }
+        let key = seen_key(&signed.message);
+        let parent = key.0;
         *slot.counts.entry(key).or_default() += 1;
         let entry = slot.parents.entry(parent).or_default();
         entry.best_value = Some(signed.message.value);
@@ -166,6 +199,10 @@ pub enum BidRefusal {
     InFlight,
     /// The gossip rule the bid now fails, re-run under the market's lock.
     Ignore(IgnoreReason),
+    /// The bid's slot already holds [`MAX_SEEN_BID_KEYS_PER_SLOT`] distinct
+    /// `(parent, builder)` keys, recorded or reserved, and this is a new one:
+    /// it could be published but never recorded.
+    SlotFull,
 }
 
 /// A bid reserved for a publish: see [`BuilderMarket::reserve_bid`]. Dropped
@@ -302,7 +339,10 @@ impl BuilderMarket {
     /// Under the lock, the best-value rule is re-run against the pooled bids
     /// and the bid limit against the pooled and reserved ones, so concurrent
     /// submissions of one builder's bids cannot together pass a limit each
-    /// passed alone. An identical bid already pooled, or being published by
+    /// passed alone. The slot's distinct-key bound
+    /// ([`MAX_SEEN_BID_KEYS_PER_SLOT`]) counts reserved keys too, and holds
+    /// them against gossip's records as well: a reserved bid is never
+    /// published only to find its slot full at commit. An identical bid already pooled, or being published by
     /// another caller, is refused as such rather than reported published: a
     /// reserved bid's publish may still fail.
     ///
@@ -324,6 +364,9 @@ impl BuilderMarket {
         let held = pool.count(&signed.message) + pool.in_flight_count(&signed.message);
         if held >= bid_limit {
             return Err(BidRefusal::Ignore(IgnoreReason::BidLimitReached));
+        }
+        if !pool.key_fits(&signed.message) {
+            return Err(BidRefusal::SlotFull);
         }
         pool.in_flight.push(signed.clone());
         Ok(BidReservation {
@@ -800,6 +843,57 @@ mod tests {
         assert!(!market.record_bid(bid(10, next, next + 1)));
         // Other slots are unaffected.
         assert!(market.record_bid(bid(11, next, 1)));
+    }
+
+    /// A new key in a full slot is refused a reservation, so it is never
+    /// published; a key the slot already counts still fits.
+    #[test]
+    fn a_full_slot_refuses_a_reservation_for_a_new_key() {
+        let market = Arc::new(BuilderMarket::default());
+        let full = MAX_SEEN_BID_KEYS_PER_SLOT as u64;
+        for builder in 0..full {
+            assert!(market.record_bid(bid(10, builder, builder + 1)));
+        }
+        assert_eq!(
+            market
+                .reserve_bid(&bid(10, full, full + 1), u64::MAX)
+                .unwrap_err(),
+            BidRefusal::SlotFull
+        );
+        let recorded_key = market.reserve_bid(&bid(10, 0, full + 1), u64::MAX);
+        assert!(recorded_key.is_ok(), "a counted key still fits");
+    }
+
+    /// A reserved new key holds the slot's last place: another new key is
+    /// refused while it is in flight, gossip cannot take the place either,
+    /// and dropping the reservation uncommitted gives it back.
+    #[test]
+    fn a_reserved_key_holds_the_last_place_until_dropped() {
+        let market = Arc::new(BuilderMarket::default());
+        let last = MAX_SEEN_BID_KEYS_PER_SLOT as u64 - 1;
+        for builder in 0..last {
+            assert!(market.record_bid(bid(10, builder, builder + 1)));
+        }
+        let reserved = market
+            .reserve_bid(&bid(10, last, last + 1), u64::MAX)
+            .unwrap();
+        assert_eq!(
+            market
+                .reserve_bid(&bid(10, last + 1, last + 2), u64::MAX)
+                .unwrap_err(),
+            BidRefusal::SlotFull
+        );
+        assert!(
+            !market.record_bid(bid(10, last + 2, last + 3)),
+            "gossip cannot take a reserved place"
+        );
+
+        drop(reserved);
+        let other = market
+            .reserve_bid(&bid(10, last + 1, last + 2), u64::MAX)
+            .expect("the place is free again");
+        assert!(other.commit());
+        assert!(market.contains_bid(&bid(10, last + 1, last + 2)));
     }
 
     #[test]

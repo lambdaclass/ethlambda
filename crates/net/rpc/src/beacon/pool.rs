@@ -59,7 +59,7 @@ use crate::beacon::{
     ApiError,
     admission::RpcAdmission,
     decode_list, emit_accepted,
-    submissions::{Reservation, SubmissionLedger},
+    submissions::{Kind, Reservation, SubmissionLedger},
     validator::{require_execution_client, require_validated},
 };
 use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
@@ -129,7 +129,12 @@ async fn post_pool_attestations(
         };
         let held = cheap.and_then(|()| {
             ledger
-                .check_attestation(attestation.data.target.epoch, validator, data_root)
+                .check(
+                    Kind::Attestation,
+                    attestation.data.target.epoch,
+                    validator,
+                    data_root,
+                )
                 .map_err(Cow::Borrowed)
         });
         match held {
@@ -184,7 +189,10 @@ async fn post_pool_attestations(
                 continue;
             }
         };
-        let claim = match ledger.claim_attestation(epoch, validator, data_root).await {
+        let claim = match ledger
+            .claim(Kind::Attestation, epoch, validator, data_root)
+            .await
+        {
             Ok(Reservation::Fresh(Some(claim))) => claim,
             Ok(Reservation::Fresh(None) | Reservation::AlreadyPublished) => {
                 debug!(%slot, validator, "Attestation already published; not republishing");
@@ -385,19 +393,23 @@ pub(crate) fn batch_response(failures: Vec<Failure>, message: &'static str) -> R
 ///
 /// Each is checked against a fresh seen-cache rather than P2P's: that cache
 /// holds what peers sent, and a node never receives its own messages, so it
-/// would say nothing about these; what it guards against, a second aggregate
-/// for one aggregator and epoch, the validator client already guards against
-/// by signing one per duty.
+/// would say nothing about these. Gossip's "first aggregate per aggregator
+/// and target epoch" holds across this API's requests through the
+/// [`SubmissionLedger`] instead: an aggregate already published through it is
+/// a success that publishes nothing, and a different one from the same
+/// aggregator for the same target epoch is refused before it goes out.
 ///
 /// The body is decoded and every aggregate checked (three signatures each)
 /// on the blocking pool under the API's job gate. Then, per aggregate,
-/// publish first and accept after (`beacon::submissions`): only once the
-/// publish was handed to the network actor are the aggregator and its
-/// attesters marked live and the aggregate pooled for block production, so a
-/// failed publish leaves nothing behind.
+/// claim, publish and only then accept (`beacon::submissions`): only once the
+/// publish was handed to the network actor is the claim committed, the
+/// aggregator and its attesters marked live and the aggregate pooled for
+/// block production, so a failed publish leaves nothing behind and a retry
+/// is published afresh.
 async fn post_aggregate_and_proofs(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
+    ledger: Option<Extension<SubmissionLedger>>,
     admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
     body: Bytes,
@@ -406,10 +418,14 @@ async fn post_aggregate_and_proofs(
         Ok(fork) => fork,
         Err(err) => return err.into_response(),
     };
-    let checking = store.clone();
+    let ledger = SubmissionLedger::of(ledger);
+    let checking = (store.clone(), ledger.clone());
     let checked = RpcAdmission::of(admission)
         .jobs
-        .run_blocking(move || check_aggregates(&checking, header_fork, &headers, &body))
+        .run_blocking(move || {
+            let (store, ledger) = checking;
+            check_aggregates(&store, &ledger, header_fork, &headers, &body)
+        })
         .await;
     let checked = match checked {
         Ok(Ok(checked)) => checked,
@@ -421,8 +437,12 @@ async fn post_aggregate_and_proofs(
         let slot = aggregate.slot();
         let aggregator = aggregate.aggregator_index();
         let attesting_indices = match verdict {
-            Ok(attesting_indices) => attesting_indices,
-            Err(message) => {
+            AggregateVerdict::Valid(attesting_indices) => attesting_indices,
+            AggregateVerdict::AlreadyPublished => {
+                debug!(%slot, aggregator, "Aggregate already published; not republishing");
+                continue;
+            }
+            AggregateVerdict::Refused(message) => {
                 failures.push(Failure {
                     index,
                     message: message.into(),
@@ -431,6 +451,27 @@ async fn post_aggregate_and_proofs(
             }
         };
         let (epoch, _root) = aggregate.target();
+        // Gossip's first aggregate per aggregator and target epoch, across
+        // this API's requests: a different aggregate from the same
+        // aggregator is refused before it goes out, the identical one is
+        // answered as published. Claim, publish, commit, with no `.await`
+        // once the claim exists.
+        let root = aggregate_root(&aggregate);
+        let claim = match ledger.claim(Kind::Aggregate, epoch, aggregator, root).await {
+            Ok(Reservation::Fresh(Some(claim))) => claim,
+            Ok(Reservation::Fresh(None) | Reservation::AlreadyPublished) => {
+                debug!(%slot, aggregator, "Aggregate already published; not republishing");
+                continue;
+            }
+            Err(message) => {
+                warn!(%slot, aggregator, reason = message, "Refused a submitted aggregate");
+                failures.push(Failure {
+                    index,
+                    message: message.into(),
+                });
+                continue;
+            }
+        };
         // The pool holds electra's shape, which a gloas aggregate converts
         // to. Taken before the publish, which consumes the aggregate.
         let pooled = match &aggregate {
@@ -446,12 +487,15 @@ async fn post_aggregate_and_proofs(
             .publish_beacon_aggregate(aggregate, attesting_indices.clone())
             .is_err()
         {
+            // Dropping the claim gives the key back: a retry is published.
+            drop(claim);
             failures.push(Failure {
                 index,
                 message: "the network actor is not running".into(),
             });
             continue;
         }
+        claim.commit();
         // Published: the aggregator and every attester its signature
         // verified are live, as when P2P accepts a gossip aggregate, and the
         // aggregate is recorded for block production, which packs the
@@ -469,19 +513,36 @@ async fn post_aggregate_and_proofs(
     )
 }
 
-/// One submitted aggregate's position, the aggregate, and its verdict: the
-/// attesting indices its checks resolved, or why it failed.
-type CheckedAggregate = (
-    usize,
-    SignedAggregateAndProof,
-    Result<Vec<ValidatorIndex>, &'static str>,
-);
+/// What [`check_aggregates`] made of one submitted aggregate.
+enum AggregateVerdict {
+    /// It passed every check: the attesting indices they resolved.
+    Valid(Vec<ValidatorIndex>),
+    /// The identical aggregate was already published through this API.
+    AlreadyPublished,
+    /// Why it failed.
+    Refused(&'static str),
+}
+
+/// One submitted aggregate's position, the aggregate, and its verdict.
+type CheckedAggregate = (usize, SignedAggregateAndProof, AggregateVerdict);
+
+/// The identity of a submitted aggregate: its signed container's root.
+fn aggregate_root(aggregate: &SignedAggregateAndProof) -> Root {
+    match aggregate {
+        SignedAggregateAndProof::Phase0(signed) => signed.hash_tree_root(),
+        SignedAggregateAndProof::Electra(signed) => signed.hash_tree_root(),
+        SignedAggregateAndProof::Gloas(signed) => signed.hash_tree_root(),
+    }
+}
 
 /// [`post_aggregate_and_proofs`]'s decode and checks, on the blocking pool.
 /// A body that does not decode fails the request; an aggregate that fails a
-/// check fails only itself.
+/// check fails only itself. The ledger is read first, so an aggregate this
+/// API already published costs no check, and a different one from the same
+/// aggregator for the same target epoch is refused before any.
 fn check_aggregates(
     store: &Store,
+    ledger: &SubmissionLedger,
     header_fork: ForkName,
     headers: &HeaderMap,
     body: &[u8],
@@ -510,17 +571,37 @@ fn check_aggregates(
             let slot = aggregate.slot();
             let aggregator = aggregate.aggregator_index();
             let seen = aggregate::SeenAggregates::new(capacity, capacity);
+            let (epoch, _) = aggregate.target();
+            let held = ledger.check(
+                Kind::Aggregate,
+                epoch,
+                aggregator,
+                aggregate_root(&aggregate),
+            );
             // The stateful checks resolve the aggregate's bits to the
             // validators behind them.
-            let verdict = if header_matches_slot(store, header_fork, slot) {
-                aggregate::cheap_checks(&seen, store, &aggregate, now_ms)
-                    .and_then(|()| aggregate::stateful_checks(store, &aggregate))
-                    .map_err(|outcome: Outcome| {
-                        warn!(%slot, aggregator, ?outcome, "Refused a submitted aggregate");
-                        "aggregate failed validation"
-                    })
-            } else {
-                Err("Eth-Consensus-Version does not match the aggregate slot's fork")
+            let verdict = match held {
+                Ok(Reservation::AlreadyPublished) => AggregateVerdict::AlreadyPublished,
+                Err(message) => {
+                    warn!(%slot, aggregator, reason = message, "Refused a submitted aggregate");
+                    AggregateVerdict::Refused(message)
+                }
+                Ok(Reservation::Fresh(_)) if !header_matches_slot(store, header_fork, slot) => {
+                    AggregateVerdict::Refused(
+                        "Eth-Consensus-Version does not match the aggregate slot's fork",
+                    )
+                }
+                Ok(Reservation::Fresh(_)) => {
+                    match aggregate::cheap_checks(&seen, store, &aggregate, now_ms)
+                        .and_then(|()| aggregate::stateful_checks(store, &aggregate))
+                    {
+                        Ok(attesting_indices) => AggregateVerdict::Valid(attesting_indices),
+                        Err(outcome) => {
+                            warn!(%slot, aggregator, ?outcome, "Refused a submitted aggregate");
+                            AggregateVerdict::Refused("aggregate failed validation")
+                        }
+                    }
+                }
             };
             (index, aggregate, verdict)
         })
@@ -629,7 +710,9 @@ struct Versioned<T> {
 /// so an earlier fork's answer is empty; a gloas answer is the same votes in
 /// gloas's container, whose JSON has the same shape. The pool's lock is held
 /// only to copy the matching entries out; the copy and the aggregation run
-/// on the blocking pool under the job gate.
+/// on the blocking pool under the job gate, and the copy and the body are
+/// held under the large-response gate until the body has been sent
+/// (`RpcAdmission::run_large_body`), so a `503` when that gate is full.
 async fn get_pool_attestations(
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
@@ -653,9 +736,12 @@ async fn get_pool_attestations(
         .config()
         .fork_at_epoch(compute_epoch_at_slot(fork_slot));
     let admission = RpcAdmission::of(admission);
+    // Held under the large-response gate from the copy until the body has
+    // been sent: unfiltered, the copy and the body run to the pool's byte
+    // budget, and even one slot's entries can be many, so concurrent readers
+    // never hold more than that gate's count of them at once.
     let encoded = admission
-        .jobs
-        .run_blocking(move || {
+        .run_large_body(move || {
             // The copy runs here too, off the async workers: unfiltered, it
             // copies up to the pool's byte budget.
             let snapshot = if fork >= ForkName::Electra && fork != ForkName::Lean {
@@ -683,10 +769,11 @@ async fn get_pool_attestations(
         })
         .await;
     match encoded {
-        Ok(Ok(bytes)) => {
-            with_consensus_version(crate::beacon::encoded_response(bytes, Encoding::Json), fork)
-        }
-        Ok(Err(err)) | Err(err) => err.into_response(),
+        Ok(body) => with_consensus_version(
+            crate::beacon::body_response(body, crate::JSON_CONTENT_TYPE),
+            fork,
+        ),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -1311,6 +1398,88 @@ mod tests {
             status,
             serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    /// [`submit_aggregates`] through a router that keeps `ledger` between
+    /// requests, as the served API does.
+    async fn submit_aggregates_to(
+        fixture: &Fixture,
+        ledger: &SubmissionLedger,
+        aggregates: &[electra::SignedAggregateAndProof],
+    ) -> (StatusCode, serde_json::Value) {
+        let network: RpcToP2PRef = fixture.network.clone();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network))
+            .layer(Extension(ledger.clone()));
+        let request = Request::post("/eth/v2/validator/aggregate_and_proofs")
+            .header("content-type", "application/json")
+            .header("eth-consensus-version", "fulu")
+            .body(Body::from(serde_json::to_vec(aggregates).unwrap()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// Gossip takes one aggregate per aggregator and target epoch: of two
+    /// different valid aggregates from one aggregator, only the first is
+    /// published, in one request or across two. The identical one again is a
+    /// success that publishes nothing, and a failed publish leaves the key
+    /// free, so its retry goes out.
+    #[tokio::test]
+    async fn one_aggregate_per_aggregator_and_epoch_is_published() {
+        let fixture = fixture();
+        let slot = fixture.state.slot();
+        let committee = get_beacon_committee(&fixture.state, slot, 0).unwrap();
+        let first_vote = attestation(&fixture, 0, 0);
+        let data_root = first_vote.data.hash_tree_root();
+        submit(&fixture, std::slice::from_ref(&first_vote)).await;
+        let aggregate = || {
+            fixture
+                .store
+                .attestation_pool()
+                .aggregate(data_root, slot, 0)
+                .unwrap()
+        };
+        let partial = aggregate();
+        submit(&fixture, &[attestation(&fixture, 0, 1)]).await;
+        let full = aggregate();
+        assert_ne!(partial, full, "two different valid aggregates");
+        let partial = signed_aggregate(&fixture, committee[0], partial);
+        let full = signed_aggregate(&fixture, committee[0], full);
+        let published = || fixture.network.aggregates.lock().unwrap().len();
+        let ledger = SubmissionLedger::default();
+
+        fixture
+            .network
+            .fail_publishes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (status, _) =
+            submit_aggregates_to(&fixture, &ledger, std::slice::from_ref(&full)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        fixture
+            .network
+            .fail_publishes
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
+        let both = [full.clone(), partial.clone()];
+        let (status, json) = submit_aggregates_to(&fixture, &ledger, &both).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let failures = json["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["index"], 1);
+        assert_eq!(published(), 1, "the retry went out, the competitor did not");
+
+        let (status, json) = submit_aggregates_to(&fixture, &ledger, &[full]).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let (status, _) = submit_aggregates_to(&fixture, &ledger, &[partial]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(published(), 1);
     }
 
     /// An aggregator's whole slot through this node: its committee's votes in,
@@ -2104,6 +2273,43 @@ mod tests {
             let headers = response.headers().clone();
             let body = response.into_body().collect().await.unwrap().to_bytes();
             (status, headers, serde_json::from_slice(&body).unwrap())
+        }
+
+        /// Every pool listing holds memory admission from its copy until its
+        /// body has been sent: with that gate full, a `503`, filtered or not.
+        #[tokio::test]
+        async fn a_pool_listing_needs_memory_admission() {
+            use crate::beacon::admission::{AdmissionLimits, Gate, RpcAdmission};
+            let store = store_with_votes(ForkName::Electra);
+            let saturated = RpcAdmission {
+                large_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+                ..RpcAdmission::new(AdmissionLimits::default())
+            };
+            let held = saturated.large_responses.try_enter().unwrap();
+            let status = |query: &'static str| {
+                let app = routes()
+                    .with_state(store.clone())
+                    .layer(Extension(saturated.clone()));
+                async move {
+                    app.oneshot(
+                        Request::get(format!("/eth/v2/beacon/pool/attestations{query}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+                }
+            };
+            for query in ["", "?slot=3", "?slot=3&committee_index=1"] {
+                assert_eq!(
+                    status(query).await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{query}"
+                );
+            }
+            drop(held);
+            assert_eq!(status("").await, StatusCode::OK);
         }
 
         #[tokio::test]

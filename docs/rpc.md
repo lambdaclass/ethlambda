@@ -522,7 +522,10 @@ the chain actor writes, so no request waits on the actor.
   fresh seen-cache (a node never receives its own messages, so P2P's says
   nothing about them). What passes is gossiped on the topic, goes into the
   pool, and is handed to the chain actor, which applies it to fork choice and
-  announces it on `/eth/v1/events`'s `attestation`. The `Eth-Consensus-Version`
+  announces it on `/eth/v1/events`'s `attestation`. Gossip's first aggregate
+  per aggregator and target epoch holds across requests (see Submissions): the
+  identical aggregate again is a success that publishes nothing, a different
+  one is refused. The `Eth-Consensus-Version`
   header picks the decoder: `gloas` takes gloas's `SignedAggregateAndProof`,
   the others electra's.
 - **Request body encodings.** `pool/attestations`, `pool/payload_attestations`
@@ -1078,8 +1081,10 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   `gloas` when present. Each message passes the checks gossip applies to a
   peer's (the current slot, a known block at the slot, committee membership,
   signature) against a fresh seen-cache. A valid one is pooled and gossiped; one
-  already pooled is neither pooled nor gossiped again and still counts as
-  accepted. A rejected one comes back in an `IndexedErrorMessage` (`400`) as
+  already pooled or already published through the API is neither pooled nor
+  gossiped again and still counts as accepted, and a different one from a
+  validator for a slot it already voted in through the API is refused before
+  it goes out. A rejected one comes back in an `IndexedErrorMessage` (`400`) as
   `{outcome}: {reason}` with its position, and the rest still go out; a
   head-state cache miss is a per-item `ignore: state_unavailable`.
 - **`GET /eth/v1/beacon/pool/payload_attestations?slot=`** answers `{version:
@@ -1411,7 +1416,7 @@ saturated, with a short queue full or waited out, is a `503`:
 | Block, blinded block and execution payload envelope publishes | 2 |
 | `/eth/v1/events` subscribers, held for the stream's life | 64 |
 | Blob reconstructions (`/eth/v1/beacon/blobs`) | 1 |
-| Whole-registry response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids), held until the body is sent | 2 |
+| Registry-sized response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids or more than 1024; `committees` with neither `slot` nor `index`; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`), held until the body is sent | 2 |
 
 Block, blinded block and envelope publishing (decoding, the parent's state,
 every check and the envelope's wait for its block) runs on the blocking pool
@@ -1447,16 +1452,24 @@ A submission is one transaction (`beacon/submissions.rs`): validate, publish,
 and only then pool it, mark it live, report it on `/eth/v1/events` and record
 it as published. A publish the network actor does not take leaves nothing
 behind, so a retry is validated and published afresh. Gossip's dedup rules
-hold across the API's own requests: the same attestation or operation again
-is a success that publishes nothing, a different vote from a validator for a
-target epoch it already voted in is refused. "Already published" is said
-only of a publish that went out: a request finding the identical attestation
-being published by another waits for that outcome (a failed publish lets it
-publish itself), and an identical bid being published right then is a `503`
-to retry. A bid is reserved in the market before its publish, which changes
-nothing a reader sees (no pooling, count or eviction), and recorded only
-once the publish went out; a failed publish leaves the market as it was. An
-aggregate is pooled and marks its attesters live only once published.
+hold across the API's own requests: the same attestation, aggregate,
+payload attestation or operation again is a success that publishes nothing,
+and a different one under a key already taken is refused before it goes
+out: a vote from a validator for a target epoch it already voted in, an
+aggregate from an aggregator for a target epoch it already aggregated in, a
+payload attestation from a validator for a slot it already voted in, or an
+operation for a validator another one (published or being published) names,
+per slashed validator for an attester slashing. "Already published" is said
+only of a publish that went out: a request finding the identical attestation,
+aggregate or payload attestation being published by another waits for that
+outcome (a failed publish lets it publish itself), and an identical bid being
+published right then is a `503` to retry. A bid is reserved in the market
+before its publish, which changes nothing a reader sees (no pooling, count or
+eviction), and recorded only once the publish went out; a failed publish
+leaves the market as it was. The reservation holds its place among the
+`(parent, builder)` pairs a slot tracks, so a bid that would add one to a full
+slot is a `400` before it is published. An aggregate is pooled and marks its
+attesters live only once published.
 `pool/attester_slashings`,
 `execution_payload_bids` and `pool/payload_attestations` require
 `Eth-Consensus-Version`, as the Beacon API specifies.

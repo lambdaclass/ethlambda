@@ -46,7 +46,7 @@ use ethlambda_types::{
         primitives::{BlsPubkey, Epoch, Slot, ValidatorIndex},
         signing::{compute_epoch_at_slot, compute_start_slot_at_epoch},
     },
-    primitives::H256,
+    primitives::{H256, HashTreeRoot as _},
 };
 use libssz::SszEncode;
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,7 @@ use crate::{
     CustodyColumns,
     beacon::{
         ApiError, decode_list, emit_accepted,
+        submissions::{Kind, Reservation, SubmissionLedger},
         validator::{head, require_execution_client, require_validated, state_for_epoch},
     },
     shared::content::{Encoding, ssz_response, with_consensus_version},
@@ -436,18 +437,28 @@ struct Failure {
 /// (`validate_payload_attestation_message_gossip`: the current slot, a known
 /// block at the slot, committee membership, the signature), on the blocking
 /// pool under the API's job gate, since a vote that fails them is one every
-/// peer would score this node down for relaying. A message the pool already
-/// holds is a success that publishes nothing. A valid one is gossiped (and
-/// handed to the chain actor by the publish path, gossip never delivering a
-/// node its own messages), and only once that publish was handed to the
-/// network actor is it pooled and reported: a failed publish leaves nothing
-/// behind, so a retry is published afresh. Failures are reported by position
+/// peer would score this node down for relaying.
+///
+/// Gossip's "first valid payload attestation per validator and slot" holds
+/// across this API's requests through the [`SubmissionLedger`]
+/// (`beacon::submissions`), read before any check: a message already
+/// published through it, or already pooled, is a success that publishes
+/// nothing, and a different one from the same validator for the same slot
+/// (other data, or another signature) is refused. A valid one is claimed,
+/// gossiped (and handed to the chain actor by the publish path, gossip never
+/// delivering a node its own messages), and only once that publish was handed
+/// to the network actor is the claim committed and the message pooled and
+/// reported: a failed publish gives the claim back and leaves nothing behind,
+/// so a retry is published afresh. A request racing another's publish of the
+/// identical message waits for its outcome. Failures are reported by position
 /// and the rest still go out.
+#[allow(clippy::too_many_arguments)]
 async fn post_pool_payload_attestations(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(pool): Extension<SharedPayloadAttestationPool>,
     events: Option<Extension<EventBus>>,
+    ledger: Option<Extension<SubmissionLedger>>,
     admission: Option<Extension<crate::beacon::admission::RpcAdmission>>,
     headers: HeaderMap,
     body: Bytes,
@@ -459,21 +470,56 @@ async fn post_pool_payload_attestations(
         Ok(messages) => messages,
         Err(err) => return err.into_response(),
     };
+    let ledger = SubmissionLedger::of(ledger);
+
+    // Before any check: what this API already published, and what the pool
+    // already holds (from this API or from gossip).
+    let mut failures = Vec::new();
+    let mut pending = Vec::new();
+    for (index, message) in messages.into_iter().enumerate() {
+        let slot = message.data.slot;
+        let validator = message.validator_index;
+        let pooled = pool
+            .lock()
+            .expect("payload attestation pool lock poisoned")
+            .contains(&message);
+        if pooled {
+            debug!(%slot, validator, "Payload attestation already pooled; not republishing");
+            continue;
+        }
+        let root = message.hash_tree_root();
+        match ledger.check(Kind::PayloadAttestation, slot, validator, root) {
+            Ok(Reservation::AlreadyPublished) => {
+                debug!(%slot, validator, "Payload attestation already published; not republishing");
+            }
+            Ok(Reservation::Fresh(_)) => pending.push((index, message, root)),
+            Err(reason) => {
+                warn!(%slot, validator, reason, "Refused a submitted payload attestation");
+                failures.push(Failure {
+                    index,
+                    message: reason.to_owned(),
+                });
+            }
+        }
+    }
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0);
     // Not P2P's seen cache: that holds what peers sent, and says nothing about
-    // what this node's own validators submit. The pool's own contents cover a
-    // repeat.
+    // what this node's own validators submit. The ledger covers those.
     let verdicts = {
-        let (store, messages) = (store.clone(), messages.clone());
+        let store = store.clone();
+        let batch: Vec<PayloadAttestationMessage> = pending
+            .iter()
+            .map(|(_, message, _)| message.clone())
+            .collect();
         crate::beacon::admission::RpcAdmission::of(admission)
             .jobs
             .run_blocking(move || {
                 let seen = SeenPayloadAttestations::new(std::num::NonZeroUsize::MIN);
-                messages
+                batch
                     .iter()
                     .map(
                         |message| match cheap_checks(&seen, &store, message, now_ms) {
@@ -490,8 +536,8 @@ async fn post_pool_payload_attestations(
         Err(err) => return err.into_response(),
     };
 
-    let mut failures = Vec::new();
-    for (index, (message, verdict)) in messages.into_iter().zip(verdicts).enumerate() {
+    // Claim, publish, commit, with no `.await` once the claim exists.
+    for ((index, message, root), verdict) in pending.into_iter().zip(verdicts) {
         let slot = message.data.slot;
         let validator = message.validator_index;
         if verdict != Outcome::Accept {
@@ -503,24 +549,37 @@ async fn post_pool_payload_attestations(
             });
             continue;
         }
-        let held = pool
-            .lock()
-            .expect("payload attestation pool lock poisoned")
-            .contains(&message);
-        if held {
-            debug!(%slot, validator, "Payload attestation already pooled; not republishing");
-            continue;
-        }
+        let claim = match ledger
+            .claim(Kind::PayloadAttestation, slot, validator, root)
+            .await
+        {
+            Ok(Reservation::Fresh(Some(claim))) => claim,
+            Ok(Reservation::Fresh(None) | Reservation::AlreadyPublished) => {
+                debug!(%slot, validator, "Payload attestation already published; not republishing");
+                continue;
+            }
+            Err(reason) => {
+                warn!(%slot, validator, reason, "Refused a submitted payload attestation");
+                failures.push(Failure {
+                    index,
+                    message: reason.to_owned(),
+                });
+                continue;
+            }
+        };
         if p2p
             .publish_payload_attestation_message(message.clone())
             .is_err()
         {
+            // Dropping the claim gives the key back: a retry is published.
+            drop(claim);
             failures.push(Failure {
                 index,
                 message: "the network actor is not running".to_string(),
             });
             continue;
         }
+        claim.commit();
         pool.lock()
             .expect("payload attestation pool lock poisoned")
             .insert(message.clone());
@@ -533,6 +592,7 @@ async fn post_pool_payload_attestations(
     if failures.is_empty() {
         return StatusCode::OK.into_response();
     }
+    failures.sort_by_key(|failure| failure.index);
     let body = serde_json::json!({
         "code": 400,
         "message": "some payload attestations failed validation and were not published",
@@ -644,7 +704,6 @@ mod tests {
     use ethlambda_storage::{ForkCheckpoints, backend::InMemoryBackend};
     use ethlambda_types::beacon::{config::Config, primitives::KzgCommitment};
     use ethlambda_types::checkpoint::Checkpoint;
-    use ethlambda_types::primitives::HashTreeRoot as _;
     use http_body_util::BodyExt as _;
     use libssz::SszDecode;
     use tower::ServiceExt as _;
@@ -1500,6 +1559,68 @@ mod tests {
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
         assert_eq!(pool.lock().unwrap().all(None), vec![message.clone()]);
         assert_eq!(*network.payload_attestations.lock().unwrap(), vec![message]);
+    }
+
+    /// A competing vote from one validator for one slot (other data, so
+    /// another root) is refused before it goes out: in the batch that
+    /// published the first, and in a later request through the same ledger,
+    /// where the identical vote is a success that publishes nothing.
+    #[tokio::test]
+    async fn a_competing_vote_for_a_published_slot_is_never_published() {
+        let state = gloas_state();
+        let state_epoch = compute_epoch_at_slot(state.slot());
+        let member = window_index(state_epoch, state_epoch, 0);
+        let (store, root) = store_with_head(state.clone(), gloas_config(), 0);
+        let present = vote(&state, root, member, true);
+        let mut absent = present.clone();
+        absent.data.payload_present = false;
+        let absent = {
+            let domain = get_domain(
+                &state,
+                DOMAIN_PTC_ATTESTER,
+                Some(compute_epoch_at_slot(absent.data.slot)),
+            );
+            let signing_root = compute_signing_root(absent.data.hash_tree_root(), domain);
+            PayloadAttestationMessage {
+                signature: sign_for(member as usize, signing_root),
+                ..absent
+            }
+        };
+        let pool = SharedPayloadAttestationPool::default();
+        let network = Arc::new(RecordingNetwork::default());
+        let ledger = SubmissionLedger::default();
+        let post = |messages: Vec<PayloadAttestationMessage>| {
+            let p2p: RpcToP2PRef = network.clone();
+            let app = routes()
+                .with_state(store.clone())
+                .layer(Extension(p2p))
+                .layer(Extension(pool.clone()))
+                .layer(Extension(ledger.clone()));
+            async move {
+                let response = app.oneshot(submit(&messages, Some("gloas"))).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, body)
+            }
+        };
+
+        let (status, body) = post(vec![present.clone(), absent.clone()]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["failures"][0]["index"], 1);
+        assert_eq!(
+            *network.payload_attestations.lock().unwrap(),
+            vec![present.clone()]
+        );
+
+        // The pool forgets nothing here, so empty it to show the ledger alone
+        // answers the next requests.
+        pool.lock().unwrap().prune_before(u64::MAX);
+        let (status, _) = post(vec![absent]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, body) = post(vec![present.clone()]).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(*network.payload_attestations.lock().unwrap(), vec![present]);
     }
 
     /// The header is required and must name gloas.

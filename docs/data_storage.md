@@ -461,6 +461,7 @@ directory and never reads them, and no existing row changes.
 | `beacon_api/v1/parent/<parent>/<slot be>/<root>` | empty: every admitted child of a block | same batch |
 | `beacon_api/v1/state/<state root>` | `StateLocation`: the block whose stored state it is (or is advanced from), the state's slot, block post-state or advanced | in the state writer's batch for that state; visible before the commit from an in-memory map |
 | `beacon_api/v1/execution/<root>` | `ExecutionVerdict`: not validated, valid, invalid | when the optimistic set or the gloas verdict map records one, and on validation, carried to the ancestors the validated payload builds on; a `VALID` is never downgraded to not validated |
+| `beacon_api/v1/execution_promotion_cursor` | the root an unfinished `valid` promotion resumes from (32 bytes); absent when none is unfinished | with the `valid` rows of the promotion that stopped, in one batch |
 | `beacon_api/v1/index_state` | revision, completeness, the backfill cursor, rows indexed | by the backfill |
 
 The state-root row is keyed by the state's **canonical** root
@@ -499,9 +500,23 @@ covers. That walk follows the optimistic set and `LiveChain`, which finality
 prunes, so `Store::promote_durable_ancestors` carries it on through the
 stored blocks: a pre-gloas payload's parent block, a gloas payload's ancestor
 whose payload hash its bid names, turning each `not validated` record into
-`valid` until it meets one that is not `not validated`. An `invalid` record
-is read before the slot rule, so an invalidated block above finality is
-never reported validated.
+`valid` until it meets one that is not `not validated`. One walk promotes at
+most 8192 ancestors. A walk that stops there with more to promote writes its
+`valid` rows and `beacon_api/v1/execution_promotion_cursor` in one batch, so
+a `valid` prefix is never left in front of a `not validated` suffix that
+later walks, which stop at the first `valid` record, would never reach; each
+later promotion resumes from the cursor first, and the chain actor keeps
+calling it while the cursor is present (`Store::durable_verdicts_may_lag`).
+There is one cursor: a second walk stopping at the bound while it is taken
+leaves its remaining ancestors `not validated`, read as optimistic. An
+`invalid` record is read before the slot rule, so an invalidated block above
+finality is never reported validated.
+
+On resume, every pre-gloas block at or above the finalized block (the
+finalized block included) whose record is still `not validated` goes back
+into the in-memory optimistic set, so a block imported on `SYNCING` stays
+optimistic across a restart, to fork choice and to the Beacon API alike,
+until a `VALID` verdict clears it.
 
 ### LiveChain
 

@@ -38,6 +38,7 @@
 //! | `beacon_api/v1/parent/<parent>/<slot be>/<root>` | empty |
 //! | `beacon_api/v1/state/<state root>` | [`StateLocation`], 41 bytes |
 //! | `beacon_api/v1/execution/<root>` | [`ExecutionVerdict`], 1 byte |
+//! | `beacon_api/v1/execution_promotion_cursor` | a block root, 32 bytes |
 //! | `beacon_api/v1/index_state` | [`IndexState`] |
 //!
 //! Slots are big-endian so a prefix scan returns them in slot order.
@@ -68,6 +69,9 @@ const PARENT: &[u8] = b"beacon_api/v1/parent/";
 const STATE: &[u8] = b"beacon_api/v1/state/";
 const EXECUTION: &[u8] = b"beacon_api/v1/execution/";
 const INDEX_STATE: &[u8] = b"beacon_api/v1/index_state";
+/// Where unfinished `VALID` promotions resume: see
+/// [`Store::promote_durable_ancestors`]. Absent when none is unfinished.
+const PROMOTION_CURSOR: &[u8] = b"beacon_api/v1/execution_promotion_cursor";
 
 /// The encoding revision of every row above. A directory whose
 /// [`IndexState::revision`] differs is backfilled again from the start.
@@ -451,16 +455,7 @@ impl Store {
     /// was ever recorded.
     pub fn api_execution_verdict(&self, root: &H256) -> Result<Option<ExecutionVerdict>, Error> {
         let view = self.backend_ref().begin_read().map_err(storage)?;
-        match view
-            .read_with(Table::Metadata, &execution_key(root), |bytes| {
-                bytes.first().copied().and_then(ExecutionVerdict::decode)
-            })
-            .map_err(storage)?
-        {
-            Some(Some(verdict)) => Ok(Some(verdict)),
-            Some(None) => Err(Error::CorruptIndex(format!("execution verdict {root}"))),
-            None => Ok(None),
-        }
+        Self::read_execution_verdict(view.as_ref(), root)
     }
 
     /// Persist `verdict` for `root`'s payload, replacing an earlier one,
@@ -495,6 +490,71 @@ impl Store {
         });
         if let Err(err) = written {
             tracing::warn!(%root, %err, "Failed to persist an execution verdict");
+        }
+    }
+
+    /// The root an unfinished `VALID` promotion resumes from, `None` when
+    /// every promotion finished. A row that is not one root is an error.
+    pub(crate) fn api_promotion_cursor(&self) -> Result<Option<H256>, Error> {
+        let view = self.backend_ref().begin_read().map_err(storage)?;
+        let Some(bytes) = view
+            .get(Table::Metadata, PROMOTION_CURSOR)
+            .map_err(storage)?
+        else {
+            return Ok(None);
+        };
+        if bytes.len() != 32 {
+            return Err(Error::CorruptIndex("execution promotion cursor".to_owned()));
+        }
+        Ok(Some(H256::from_slice(&bytes)))
+    }
+
+    /// Mark every root in `promoted` `Valid` and leave `cursor` as the
+    /// promotion still to finish (none: the row is removed), in one batch,
+    /// so a crash never keeps the one without the other.
+    pub(crate) fn write_promotions(
+        &self,
+        promoted: &[H256],
+        cursor: Option<H256>,
+    ) -> Result<(), Error> {
+        let valid = vec![ExecutionVerdict::Valid.encode()];
+        let entries: Vec<_> = promoted
+            .iter()
+            .map(|root| (execution_key(root), valid.clone()))
+            .collect();
+        let mut batch = self.backend_ref().begin_write().map_err(storage)?;
+        if !entries.is_empty() {
+            batch.put_batch(Table::Metadata, entries).map_err(storage)?;
+        }
+        match cursor {
+            Some(root) => batch
+                .put_batch(
+                    Table::Metadata,
+                    vec![(PROMOTION_CURSOR.to_vec(), root.0.to_vec())],
+                )
+                .map_err(storage)?,
+            None => batch
+                .delete_batch(Table::Metadata, vec![PROMOTION_CURSOR.to_vec()])
+                .map_err(storage)?,
+        }
+        batch.commit().map_err(storage)
+    }
+
+    /// The persisted verdict on `root`, read through an open view: the resume
+    /// path's form of [`Self::api_execution_verdict`].
+    pub(crate) fn read_execution_verdict(
+        view: &dyn StorageReadView,
+        root: &H256,
+    ) -> Result<Option<ExecutionVerdict>, Error> {
+        match view
+            .read_with(Table::Metadata, &execution_key(root), |bytes| {
+                bytes.first().copied().and_then(ExecutionVerdict::decode)
+            })
+            .map_err(storage)?
+        {
+            Some(Some(verdict)) => Ok(Some(verdict)),
+            Some(None) => Err(Error::CorruptIndex(format!("execution verdict {root}"))),
+            None => Ok(None),
         }
     }
 
