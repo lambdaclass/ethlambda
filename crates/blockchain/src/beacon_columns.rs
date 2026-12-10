@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use ethlambda_network_api::SidecarOrigin;
 use ethlambda_state_transition::beacon::gossip::column::{
-    is_parkable_gloas, judgeable_block_gloas,
+    header_signed_per_head_state, is_parkable_gloas, judgeable_block_gloas,
 };
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::DataColumnSidecar;
@@ -187,11 +187,14 @@ impl BlockChainServer {
     ///
     /// So both are bounded by their own block root instead: every sidecar
     /// parked for a root must share that root's slot, and a slot keeps at most
-    /// [`MAX_PARKED_ROOTS_PER_SLOT`] roots, roots of blocks this actor holds
-    /// exempt. A fulu sidecar's root is its header's, so inventing parents
-    /// does not get past the bound. Unlike the old count cap, this does not
-    /// starve a follower behind the tip: an honest slot has one root, or a
-    /// few on a fork, however many slots ahead of the head it is.
+    /// [`MAX_PARKED_ROOTS_PER_SLOT`] roots. Exempt are roots of blocks this
+    /// actor holds, and fulu headers the head state shows signed by their
+    /// proposer ([`Self::header_vouched_for`]), so made-up headers filling a
+    /// slot cannot shut an honest block's columns out. A fulu sidecar's root
+    /// is its header's, so inventing parents does not get past the bound.
+    /// Unlike the old count cap, this does not starve a follower behind the
+    /// tip: an honest slot has one root, or a few on a fork, however many
+    /// slots ahead of the head it is.
     pub(crate) fn queue_sidecar_awaiting_parent(
         &mut self,
         awaited: H256,
@@ -219,7 +222,7 @@ impl BlockChainServer {
             return;
         }
 
-        if !self.root_fits(parked.block_root, parked.slot) {
+        if !self.root_fits(parked.block_root, parked.slot) && !self.header_vouched_for(&sidecar) {
             trace!(
                 slot = parked.slot,
                 block_root = %ShortRoot(&parked.block_root.0),
@@ -285,6 +288,24 @@ impl BlockChainServer {
                     || roots.len() < MAX_PARKED_ROOTS_PER_SLOT
                     || self.holds_block(&root)
             })
+    }
+
+    /// Whether `sidecar` is a fulu sidecar whose header the head state shows
+    /// signed by its proposer
+    /// ([`header_signed_per_head_state`](ethlambda_state_transition::beacon::gossip::column::header_signed_per_head_state)).
+    ///
+    /// Asked only when [`Self::root_fits`] has said no, so the per-slot bound
+    /// cannot be filled with made-up headers to shut an honest block's
+    /// columns out: a forger cannot sign for a proposer the head state names.
+    /// A BLS check per root over the bound, on this actor; the root is then
+    /// parked, and its other columns fit without one.
+    fn header_vouched_for(&self, sidecar: &DataColumnSidecar) -> bool {
+        match sidecar {
+            DataColumnSidecar::Fulu(fulu) => {
+                header_signed_per_head_state(&self.store, &fulu.signed_block_header)
+            }
+            DataColumnSidecar::Gloas(_) => false,
+        }
     }
 
     /// Whether this actor holds the block `root` names as pending (missing a
@@ -776,6 +797,69 @@ mod tests {
         server.drain_sidecars_awaiting_parent(first_parent);
         assert!(!server.column_parking.root_slots.contains_key(&first_root));
         assert!(!server.column_parking.roots_by_slot[&10].contains(&first_root));
+    }
+
+    /// Made-up fulu headers (a proposer index the head state does not name,
+    /// so no signature check stopped them) fill a slot's bound; a header the
+    /// head state shows signed by its proposer is still parked.
+    #[test]
+    fn forged_fulu_roots_cannot_shut_out_a_header_the_head_state_verifies() {
+        use ethlambda_state_transition::beacon::helpers::misc::{
+            compute_domain, compute_epoch_at_slot, compute_signing_root,
+        };
+        use ethlambda_state_transition::beacon::helpers::test_state;
+        use ethlambda_types::beacon::constants::DOMAIN_BEACON_PROPOSER;
+        use ethlambda_types::beacon::fork::ForkName;
+
+        let (mut server, _p2p) = gloas_server();
+        let mut head_state = test_state::with_signing_validators_at(ForkName::Fulu, 4);
+        head_state.apply_pending_mutations();
+        let head = server.store.head().expect("head");
+        server.store.cache_state(
+            ethlambda_storage::CacheKey::BlockState(head),
+            std::sync::Arc::new(head_state.clone()),
+        );
+
+        for byte in 1..=MAX_PARKED_ROOTS_PER_SLOT as u8 {
+            let mut forged = sidecar_at(10, H256::repeat_byte(byte));
+            forged.signed_block_header.message.proposer_index = u64::MAX;
+            server.park_data_columns(vec![DataColumnSidecar::Fulu(forged)]);
+        }
+        assert_eq!(
+            server.column_parking.roots_by_slot[&10].len(),
+            MAX_PARKED_ROOTS_PER_SLOT
+        );
+
+        let unsigned = sidecar_at(10, H256::repeat_byte(0xaa));
+        let mut honest = unsigned.clone();
+        let header = &honest.signed_block_header.message;
+        let config = server.store.config();
+        let fork_version =
+            config.fork_version(config.fork_at_epoch(compute_epoch_at_slot(header.slot)));
+        let domain = compute_domain(
+            DOMAIN_BEACON_PROPOSER,
+            fork_version,
+            head_state.genesis_validators_root(),
+        );
+        let signing_root = compute_signing_root(header.hash_tree_root(), domain);
+        honest.signed_block_header.signature =
+            test_state::sign_for(header.proposer_index as usize, signing_root);
+
+        // Unsigned, the same header is held to the bound.
+        server.park_data_columns(vec![DataColumnSidecar::Fulu(unsigned)]);
+        assert!(
+            !server
+                .sidecars_awaiting_parent
+                .contains_key(&H256::repeat_byte(0xaa))
+        );
+
+        server.park_data_columns(vec![DataColumnSidecar::Fulu(honest)]);
+        assert!(
+            server
+                .sidecars_awaiting_parent
+                .contains_key(&H256::repeat_byte(0xaa))
+        );
+        assert_count_matches(&server);
     }
 
     #[test]

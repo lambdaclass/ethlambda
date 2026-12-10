@@ -1002,13 +1002,13 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
                     .unwrap_or(Err(Error::RevealDeadline { slot })),
                 None => publish.await,
             };
-            match published {
-                Ok(()) => {
-                    info!(%slot, validator, bytes = body.len(), blob_data_included = included, "Envelope published");
+            let bytes = body.len();
+            let _ = published
+                .inspect(|()| {
+                    info!(%slot, validator, bytes, blob_data_included = included, "Envelope published");
                     crate::metrics::inc_envelopes_published();
-                }
-                Err(err) => report_envelope_failure(slot, validator, block_root, &err),
-            }
+                })
+                .inspect_err(|err| report_envelope_failure(slot, validator, block_root, err));
         });
 
         let waited = match deadline {

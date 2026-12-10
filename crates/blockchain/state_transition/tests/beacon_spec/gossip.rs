@@ -588,6 +588,11 @@ fn check_evicted_vote_state_reload(
     if !store.has_state(&root).unwrap_or(false) {
         return Ok(());
     }
+    // An earlier message of the case already had it read back, so this one
+    // would find it held whatever its signatures.
+    if store.gossip_loaded_state(&root).is_some() {
+        return Ok(());
+    }
     let justified = store.beacon_justified_checkpoint();
     let justified_key = CacheKey::CheckpointState {
         epoch: justified.epoch,
@@ -600,17 +605,21 @@ fn check_evicted_vote_state_reload(
 
     store.uncache_state(key);
     let reloaded = rules::aggregate::load_evicted_vote_state(store, aggregate);
+    let kept = store.gossip_loaded_state(&root).is_some();
     let cached = store.cached_state(key).is_some();
+    // The re-run the verdict makes, with the state still out of the cache.
+    let rechecked = should_load && rules::aggregate::stateful_checks(store, aggregate).is_ok();
     if added_justified {
         store.uncache_state(justified_key);
     }
-    if !cached {
-        store.cache_state(key, Arc::clone(&vote_state));
-    }
-    match (should_load, reloaded, cached) {
-        (true, true, true) | (false, false, false) => Ok(()),
-        (true, false, _) => Err("a valid aggregate's evicted vote state was not read back".into()),
-        (true, true, false) => Err("the vote state was read back but not cached".into()),
+    store.cache_state(key, Arc::clone(&vote_state));
+    match (should_load, reloaded, kept, cached) {
+        (_, _, _, true) => Err("a read-back vote state was put into the state cache".into()),
+        (true, true, true, false) if rechecked => Ok(()),
+        (true, true, true, false) => Err("the read-back vote state did not pass the checks".into()),
+        (false, false, false, false) => Ok(()),
+        (true, false, ..) => Err("a valid aggregate's evicted vote state was not read back".into()),
+        (true, true, false, _) => Err("the vote state was read back but not kept".into()),
         (false, ..) => Err("an aggregate with a bad aggregator signature read a state back".into()),
     }
 }

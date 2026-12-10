@@ -3676,12 +3676,70 @@ async fn handle_beacon_blocks_by_range_response(
     // skipped since its parent before its signature can be checked, so a
     // block repeated, or one more that does not build on the block before
     // it, is a transition the peer gets this node to pay for nothing.
-    if let Err(reason) = check_range_chain(
-        &blocks,
-        SignedBeaconBlock::slot,
-        SignedBeaconBlock::parent_root,
-        SignedBeaconBlock::message_hash_tree_root,
-    ) {
+    //
+    // The check merkleizes every block but the last, execution payload
+    // included, so it runs on a blocking task rather than on this actor,
+    // and the batch comes back as `BeaconRangeChainChecked`
+    // ([`finish_beacon_blocks_by_range_response`]).
+    let session = server.range_sync_state.as_ref().map(|state| state.id);
+    let back = ctx.clone();
+    tokio::task::spawn_blocking(move || {
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check_range_chain(
+                &blocks,
+                SignedBeaconBlock::slot,
+                SignedBeaconBlock::parent_root,
+                SignedBeaconBlock::message_hash_tree_root,
+            )
+        }))
+        .unwrap_or_else(|_| Err("the chain check panicked".to_string()));
+        let message = p2p_protocol::BeaconRangeChainChecked {
+            peer,
+            session,
+            blocks,
+            start_slot,
+            end_slot,
+            received,
+            checked,
+        };
+        let _ = back
+            .send(message)
+            .inspect_err(|err| warn!(%err, "Failed to report a range answer's chain check"));
+    });
+}
+
+/// The rest of [`handle_beacon_blocks_by_range_response`], once
+/// [`check_range_chain`] has run off the actor: refuse the batch if it failed,
+/// else forward it to the chain actor and move range sync on.
+///
+/// The check ran on its own task, so the session that asked for the batch
+/// may have ended meanwhile, and a later one started. A batch whose session
+/// (`None` for a request made outside one) is not the current one is dropped:
+/// its bookkeeping would complete or fail a batch of a session that never
+/// asked for it, and the blocks are fetched again by whichever session needs
+/// them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finish_beacon_blocks_by_range_response(
+    server: &mut P2PServer,
+    peer: PeerId,
+    session: Option<u64>,
+    blocks: Vec<SignedBeaconBlock>,
+    start_slot: u64,
+    end_slot: u64,
+    received: usize,
+    checked: Result<(), String>,
+    ctx: &Context<P2PServer>,
+) {
+    if server.range_sync_state.as_ref().map(|state| state.id) != session {
+        debug!(
+            %peer,
+            start_slot,
+            end_slot,
+            "Dropping a BeaconBlocksByRange answer whose range session has ended"
+        );
+        return;
+    }
+    if let Err(reason) = checked {
         debug!(
             %peer,
             start_slot,

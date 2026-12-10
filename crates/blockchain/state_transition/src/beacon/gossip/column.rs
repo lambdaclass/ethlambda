@@ -697,6 +697,27 @@ fn queue_unless_forged(
     }
 }
 
+/// Whether the cached head state shows `signed_header` signed by its
+/// proposer: the check [`queue_unless_forged`] makes, answered `false` where
+/// that one lets a header through unjudged (no cached head state, or a
+/// proposer index the head state does not name).
+///
+/// For the chain actor's parking bound, which counts the roots of headers
+/// nobody vouched for: a header this answers `true` for cannot have been
+/// made up, so its columns are exempt.
+pub fn header_signed_per_head_state(
+    store: &Store,
+    signed_header: &SignedBeaconBlockHeader,
+) -> bool {
+    let head_state = store
+        .head()
+        .ok()
+        .and_then(|head| store.cached_state(CacheKey::BlockState(head)));
+    head_state.is_some_and(|state| {
+        header_signature_is_valid(signed_header, &state, &store.config()).is_ok()
+    })
+}
+
 /// `cheap_checks` then `stateful_checks`, for callers with no reason to split
 /// them, such as the spec vectors.
 pub fn validate(
@@ -1275,6 +1296,44 @@ mod tests {
             stateful_checks(&store, &good),
             Outcome::Queue(QueueReason::ParentNotReady)
         );
+    }
+
+    /// The parking bound's exemption answers `true` only for a header the
+    /// cached head state shows signed by its proposer, and `false` wherever
+    /// [`queue_unless_forged`] lets one through unjudged.
+    #[test]
+    fn only_a_header_the_head_state_verifies_is_vouched_for() {
+        let store = store(0);
+        let config = store.config();
+        let proposer: ValidatorIndex = 3;
+        let head_state = fulu_parent(proposer);
+        let card = sidecar(head_state.slot() + 1, proposer, 0);
+        let good = signed(card.clone(), &head_state, &config, proposer);
+
+        // No cached head state: nothing can vouch for it.
+        assert!(!header_signed_per_head_state(
+            &store,
+            &good.signed_block_header
+        ));
+
+        let head = store.head().expect("head");
+        store.cache_state(CacheKey::BlockState(head), Arc::new(head_state.clone()));
+        assert!(header_signed_per_head_state(
+            &store,
+            &good.signed_block_header
+        ));
+        // The default signature verifies against nobody.
+        assert!(!header_signed_per_head_state(
+            &store,
+            &card.signed_block_header
+        ));
+        // A proposer index the head state does not name.
+        let mut unknown = good.clone();
+        unknown.signed_block_header.message.proposer_index = u64::MAX;
+        assert!(!header_signed_per_head_state(
+            &store,
+            &unknown.signed_block_header
+        ));
     }
 
     fn signed(

@@ -2286,6 +2286,9 @@ pub struct Store {
     /// Set while a gossip check reads a state back from storage; see
     /// [`Self::begin_gossip_state_load`].
     gossip_state_load: Arc<AtomicBool>,
+    /// The last state a gossip check read back from storage, by block root;
+    /// see [`Self::keep_gossip_loaded_state`].
+    gossip_loaded_state: Arc<Mutex<Option<LoadedState>>>,
     /// Beacon fork-choice scratch. Empty and untouched on a lean chain.
     pub(crate) beacon: Arc<Mutex<BeaconScratch>>,
     /// The last head [`Store::beacon_head`] resolved, as its root and its
@@ -2987,6 +2990,7 @@ impl Store {
             target_balance_cache: Arc::new(TargetBalanceCache::default()),
             pubkey_index_cache: Arc::new(PubkeyIndexCache::default()),
             gossip_state_load: Arc::new(AtomicBool::new(false)),
+            gossip_loaded_state: Default::default(),
             beacon: Default::default(),
             head_block_fields: Default::default(),
             validated_raw_blocks: Default::default(),
@@ -4957,6 +4961,29 @@ impl Store {
     /// An owned `Arc` for the same reason as [`Self::committee_cache`].
     pub fn pubkey_index_cache(&self) -> Arc<PubkeyIndexCache> {
         Arc::clone(&self.pubkey_index_cache)
+    }
+
+    /// The state [`Self::keep_gossip_loaded_state`] last kept, if it is the
+    /// post-state of `root`.
+    pub fn gossip_loaded_state(&self, root: &H256) -> Option<Arc<BeaconState>> {
+        self.gossip_loaded_state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(kept, _)| kept == root)
+            .map(|(_, state)| Arc::clone(state))
+    }
+
+    /// Keep `state`, `root`'s post-state read back for a gossip check, in a
+    /// slot of its own, replacing whichever it held.
+    ///
+    /// Not in the state cache: such a state is one that cache let go of, and
+    /// putting it back would evict one fork choice or the next import reads.
+    /// Kept rather than dropped because the votes for one block arrive
+    /// together (an aggregate from every committee), and each would otherwise
+    /// rebuild it again.
+    pub fn keep_gossip_loaded_state(&self, root: H256, state: Arc<BeaconState>) {
+        *self.gossip_loaded_state.lock().unwrap() = Some((root, state));
     }
 
     /// The one slot, shared by every clone of this store, for a gossip check
@@ -7652,6 +7679,10 @@ fn write_signed_block(
 
     block
 }
+
+/// A block root and its post-state, read back for a gossip check; see
+/// [`Store::keep_gossip_loaded_state`].
+type LoadedState = (H256, Arc<BeaconState>);
 
 /// Holds [`Store::begin_gossip_state_load`]'s slot until dropped.
 #[must_use = "the slot is released as soon as the guard drops"]

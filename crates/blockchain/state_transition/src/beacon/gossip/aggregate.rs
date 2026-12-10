@@ -470,8 +470,12 @@ fn aggregator_checks_with(
     // See [`stateful_checks`]'s documentation for why this state, and the
     // module documentation for why an uncached state is `IGNORE` rather than
     // the specification's `REJECT`. The second stage reads the same one,
-    // carried in [`AggregatorVerified`].
-    let Some(state) = store.cached_state(CacheKey::BlockState(beacon_block_root)) else {
+    // carried in [`AggregatorVerified`]. A state the cache let go of may
+    // still be the one [`load_evicted_vote_state`] read back.
+    let state = store
+        .cached_state(CacheKey::BlockState(beacon_block_root))
+        .or_else(|| store.gossip_loaded_state(&beacon_block_root));
+    let Some(state) = state else {
         return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     };
 
@@ -550,9 +554,13 @@ fn cached_registry_state(store: &Store) -> Option<Arc<BeaconState>> {
         .find_map(|key| store.cached_state(key))
 }
 
-/// Bring an imported vote block's post-state back into the state cache, for
-/// an aggregate whose [`stateful_checks`] found it evicted. Returns whether it
-/// is cached now; the caller then runs [`stateful_checks`] again.
+/// Read an imported vote block's post-state back from storage, for an
+/// aggregate whose [`stateful_checks`] found it evicted. Returns whether it is
+/// held now; the caller then runs [`stateful_checks`] again, which finds it.
+///
+/// The state is kept in the store's slot for such reads
+/// ([`Store::keep_gossip_loaded_state`]), not in the state cache, so reading
+/// it back evicts nothing fork choice or the next import needs.
 ///
 /// The cache holds a few dozen states, and every import passes through it, so
 /// a block a few dozen imports back has a stored state but no cached one, and
@@ -573,7 +581,9 @@ fn cached_registry_state(store: &Store) -> Option<Arc<BeaconState>> {
 ///   finds the slot taken and is left ignored.
 pub fn load_evicted_vote_state(store: &Store, aggregate: &SignedAggregateAndProof) -> bool {
     let root = aggregate.data().beacon_block_root;
-    if store.cached_state(CacheKey::BlockState(root)).is_some() {
+    if store.cached_state(CacheKey::BlockState(root)).is_some()
+        || store.gossip_loaded_state(&root).is_some()
+    {
         return true;
     }
     let Some(registry) = cached_registry_state(store) else {
@@ -587,7 +597,11 @@ pub fn load_evicted_vote_state(store: &Store, aggregate: &SignedAggregateAndProo
     let Some(_loading) = store.begin_gossip_state_load() else {
         return false;
     };
-    store.get_state(&root).is_ok_and(|state| state.is_some())
+    let Ok(Some(state)) = store.get_state_without_caching(&root) else {
+        return false;
+    };
+    store.keep_gossip_loaded_state(root, state);
+    true
 }
 
 /// [`committee_checks`], its signature check run by `signatures`.

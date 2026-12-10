@@ -70,6 +70,7 @@ use ethlambda_state_transition::beacon::{
     sync_committee_pool::SharedSyncCommitteePool,
 };
 use ethlambda_storage::{Chain, Store};
+use ethlambda_types::beacon::containers::SignedBeaconBlock;
 use ethlambda_types::beacon::preset::{MAX_VALIDATORS_PER_COMMITTEE, slots_per_epoch};
 use ethlambda_types::primitives::H256;
 use ethlambda_types::time::unix_now_ms;
@@ -2188,6 +2189,20 @@ pub(crate) trait P2PProtocol: Send + Sync {
     ) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_envelope_fetch(&self, block_root: H256) -> Result<(), ActorError>;
+    /// A `BeaconBlocksByRange` answer's chain check ran off the actor; see
+    /// [`req_resp::finish_beacon_blocks_by_range_response`].
+    #[allow(dead_code)] // sent by the check's blocking task
+    #[allow(clippy::too_many_arguments)]
+    fn beacon_range_chain_checked(
+        &self,
+        peer: PeerId,
+        session: Option<u64>,
+        blocks: Vec<SignedBeaconBlock>,
+        start_slot: u64,
+        end_slot: u64,
+        received: usize,
+        checked: Result<(), String>,
+    ) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn resume_range_after_envelopes(
         &self,
@@ -2260,6 +2275,26 @@ impl P2PServer {
     /// ended meanwhile (`end_range_session`), and a later one may be waiting
     /// on envelopes of its own, which this must neither release nor ask on
     /// behalf of.
+    #[send_handler]
+    async fn handle_beacon_range_chain_checked(
+        &mut self,
+        msg: p2p_protocol::BeaconRangeChainChecked,
+        ctx: &Context<Self>,
+    ) {
+        req_resp::finish_beacon_blocks_by_range_response(
+            self,
+            msg.peer,
+            msg.session,
+            msg.blocks,
+            msg.start_slot,
+            msg.end_slot,
+            msg.received,
+            msg.checked,
+            ctx,
+        )
+        .await;
+    }
+
     #[send_handler]
     async fn handle_resume_range_after_envelopes(
         &mut self,

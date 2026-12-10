@@ -2074,9 +2074,6 @@ mod tests {
             .expect("initialized store");
         let optimistic_after_restart = resumed.is_beacon_optimistic(head_root);
         let (status, json) = fetch_attestation_data(resumed, slot, idle_engine()).await;
-        eprintln!(
-            "after restart: optimistic={optimistic_after_restart}, status={status}, body={json}"
-        );
         assert!(
             optimistic_after_restart,
             "the NOT_VALIDATED verdict must survive the restart"

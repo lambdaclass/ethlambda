@@ -3236,12 +3236,13 @@ impl BlockChainServer {
         ) {
             return;
         }
-        let Some(slot) = self
+        // Read off the block's row, not `block_index`, which scans every
+        // `LiveChain` row to answer for one block.
+        let slot = self
             .store
-            .block_index()
-            .get(&head_root)
-            .map(|(slot, _)| *slot)
-        else {
+            .stored_block_slot(&head_root)
+            .inspect_err(|err| warn!(%err, "Failed to read the head block's slot"));
+        let Ok(Some(slot)) = slot else {
             return;
         };
         warn!(
