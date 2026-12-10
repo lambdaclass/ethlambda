@@ -8,15 +8,20 @@ name: Docker Security
 #   cover the Rust crates inside the `ethlambda` binary, which is built with
 #   plain `cargo build`, not `cargo-auditable`, so it embeds no dependency list
 #   Trivy could read, and the runtime image ships no `Cargo.lock`. Crate
-#   advisories are audited by `cargo-deny` in `security_audit.yml`. A pull
-#   request that touches the image's inputs builds the minimal image locally
-#   and scans that; the weekly run and a manual dispatch scan a published tag.
-#   The image is scanned once, into a JSON report; the printed table, the
-#   summary, the uploaded artifact and the gate all read that one report, so a
-#   tag that moves mid-job cannot make them disagree. Only a CRITICAL CVE with
-#   a fix available fails the job. HIGH findings are reported in the summary and
-#   the JSON artifact, but do not fail it, so an upstream OS advisory cannot
-#   turn unrelated pull requests red.
+#   advisories are audited by `cargo-deny` in `security_audit.yml`. Both
+#   architectures `release.yaml` publishes, `linux/amd64` and `linux/arm64`,
+#   are scanned, each by its own matrix job on a native runner, since their OS
+#   packages can differ. A pull request that touches the image's inputs builds
+#   the minimal image locally for that job's architecture and scans that; the
+#   weekly run and a manual dispatch scan that architecture's image of a
+#   published multi-arch tag. The gate also fails when the scanned image is of
+#   another architecture than the job's (Trivy ignores `--platform` for a
+#   local image and for a single-arch tag). The image is scanned once, into a
+#   JSON report; the printed table, the summary, the uploaded artifact and the
+#   gate all read that one report, so a tag that moves mid-job cannot make them
+#   disagree. Only a CRITICAL CVE with a fix available fails the job. HIGH
+#   findings are reported in the summary and the JSON artifact, but do not fail
+#   it, so an upstream OS advisory cannot turn unrelated pull requests red.
 #
 # - `reproducible-build`: builds the minimal image twice from scratch and
 #   fails unless both builds produce a byte-identical `ethlambda` binary. Both
@@ -27,7 +32,7 @@ name: Docker Security
 #   images pinned by digest and APT pinned to a snapshot. Two `--no-cache`
 #   release builds (LTO) take 30-40 minutes, so this runs weekly and on demand
 #   (`workflow_dispatch` with `run_repro: true`), never on a routine pull
-#   request.
+#   request. It builds `linux/amd64` only.
 
 on:
   schedule:
@@ -42,7 +47,7 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: "Image reference to scan"
+        description: "Multi-arch image reference to scan (its amd64 and arm64 images are each scanned)"
         required: false
         default: "ghcr.io/lambdaclass/ethlambda:unstable"
       run_repro:
@@ -60,27 +65,48 @@ concurrency:
 
 env:
   TRIVY_VERSION: "0.77.0"
-  TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
   DEFAULT_IMAGE: "ghcr.io/lambdaclass/ethlambda:unstable"
-  # The registry layer cache release.yaml and docker_publish.yaml write for the
-  # amd64 minimal variant. The package is public, so reading needs no login;
-  # nothing here writes to it.
-  BUILD_CACHE: "ghcr.io/lambdaclass/ethlambda:buildcache-amd64-minimal"
 
 jobs:
   trivy-scan:
-    name: Trivy image scan
-    runs-on: ubuntu-latest
+    name: Trivy image scan (${{ matrix.arch.name }})
+    # The architectures and runners release.yaml builds its images on. Each
+    # Trivy archive digest is the one in the release's
+    # `trivy_<version>_checksums.txt`.
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - name: amd64
+            runner: ubuntu-latest
+            platform: linux/amd64
+            trivy_arch: Linux-64bit
+            trivy_sha256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+          - name: arm64
+            runner: ubuntu-22.04-arm
+            platform: linux/arm64
+            trivy_arch: Linux-ARM64
+            trivy_sha256: fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+    runs-on: ${{ matrix.arch.runner }}
     timeout-minutes: 90
+    env:
+      ARCH: ${{ matrix.arch.name }}
+      PLATFORM: ${{ matrix.arch.platform }}
+      # Per architecture and attempt, so the two matrix jobs and a rerun never
+      # write to one artifact.
+      REPORT_ARTIFACT: trivy-report-${{ matrix.arch.name }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
 
       - name: Install pinned Trivy
+        env:
+          TRIVY_ARCH: ${{ matrix.arch.trivy_arch }}
+          TRIVY_SHA256: ${{ matrix.arch.trivy_sha256 }}
         run: |
           set -euo pipefail
-          archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          archive="trivy_${TRIVY_VERSION}_${TRIVY_ARCH}.tar.gz"
           url="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${archive}"
           curl -sSfL -o "$RUNNER_TEMP/$archive" "$url"
           echo "${TRIVY_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
@@ -118,8 +144,11 @@ jobs:
           load: true
           push: false
           tags: ethlambda:pr-scan
-          platforms: linux/amd64
-          cache-from: type=registry,ref=${{ env.BUILD_CACHE }}
+          platforms: ${{ matrix.arch.platform }}
+          # The registry layer cache release.yaml and docker_publish.yaml write
+          # for this architecture's minimal variant. The package is public, so
+          # reading needs no login; nothing here writes to it.
+          cache-from: type=registry,ref=ghcr.io/lambdaclass/ethlambda:buildcache-${{ matrix.arch.name }}-minimal
 
       - name: Select scan target
         id: target
@@ -146,7 +175,10 @@ jobs:
       # is what makes every finding in the report a fixable one. The table is
       # rendered from the saved report rather than a second scan, which could
       # resolve a tag that has moved since; nothing gates on it, so a failure
-      # to render it only warns.
+      # to render it only warns. `--platform` picks this job's architecture
+      # out of a multi-arch tag; Trivy ignores it for the locally built pull
+      # request image and for a single-arch tag, which is why the gate checks
+      # the architecture the report names.
       - name: Scan image (HIGH, CRITICAL)
         env:
           IMAGE: ${{ steps.target.outputs.image }}
@@ -154,6 +186,7 @@ jobs:
         run: |
           set -euo pipefail
           trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --platform "$PLATFORM" \
             --exit-code 0 --format json --output "$RUNNER_TEMP/trivy-report.json" -- "$IMAGE"
           trivy convert --format table -- "$RUNNER_TEMP/trivy-report.json" \
             || echo "::warning::Could not render the report as a table; the JSON artifact has it"
@@ -166,14 +199,16 @@ jobs:
           set -euo pipefail
           report="$RUNNER_TEMP/trivy-report.json"
           {
-            echo "## Trivy scan (v${TRIVY_VERSION})"
+            echo "## Trivy scan (v${TRIVY_VERSION}, ${PLATFORM})"
             echo
-            echo "Image: \`${IMAGE:-unknown}\`. HIGH and CRITICAL findings with a fix available, from the packages Trivy finds in the image (in the ethlambda image, its OS packages); only CRITICAL fails the job. The Rust crates inside the binary are not visible to Trivy; \`cargo-deny\` in \`security_audit.yml\` audits them."
+            echo "Image: \`${IMAGE:-unknown}\` for \`${PLATFORM}\`. HIGH and CRITICAL findings with a fix available, from the packages Trivy finds in the image (in the ethlambda image, its OS packages); only CRITICAL fails the job. The Rust crates inside the binary are not visible to Trivy; \`cargo-deny\` in \`security_audit.yml\` audits them. The JSON report is the \`${REPORT_ARTIFACT}\` artifact."
             echo
             if [ ! -s "$report" ]; then
               echo "No report was produced; see the scan step's log."
               exit 0
             fi
+            echo "Architecture of the scanned image: \`$(jq -r '.Metadata.ImageConfig.architecture // "unknown"' "$report")\`."
+            echo
             jq -r '
               [.Results[]?.Vulnerabilities[]?] as $v
               | "| Severity | Count |",
@@ -194,7 +229,7 @@ jobs:
               ' "$report"
               if [ "$count" -gt 100 ]; then
                 echo
-                echo "Showing 100 of $count findings; the full list is in the \`trivy-report\` artifact."
+                echo "Showing 100 of $count findings; the full list is in the \`${REPORT_ARTIFACT}\` artifact."
               fi
             fi
           } >> "$GITHUB_STEP_SUMMARY"
@@ -203,14 +238,17 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: trivy-report
+          name: ${{ env.REPORT_ARTIFACT }}
           path: ${{ runner.temp }}/trivy-report.json
           if-no-files-found: warn
           retention-days: 30
+          overwrite: true
 
       # Gates on the same report the summary and the artifact show. Fails
       # closed: a missing, empty or unparsable report fails the job (`jq -e`
-      # exits non-zero on no output, a `false` result or a parse error).
+      # exits non-zero on no output, a `false` result or a parse error), and
+      # so does a report of an image whose architecture is missing or is not
+      # this job's.
       - name: Fail on fixable CRITICAL vulnerabilities
         run: |
           set -euo pipefail
@@ -221,6 +259,11 @@ jobs:
           fi
           if ! jq empty "$report"; then
             echo "::error::The Trivy report at $report is not valid JSON"
+            exit 1
+          fi
+          scanned_arch=$(jq -r '.Metadata.ImageConfig.architecture // empty' "$report")
+          if [ "$scanned_arch" != "$ARCH" ]; then
+            echo "::error::The scanned image is ${scanned_arch:-of no recorded architecture}, not $ARCH; scan a multi-arch reference that includes $PLATFORM"
             exit 1
           fi
           if ! jq -e '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length == 0' \
