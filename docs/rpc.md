@@ -1388,8 +1388,11 @@ reading, decoding or recovering from the other 64. A stored row whose
 sidecar names another column than the one it is stored under is left out
 (and logged), in either half, so it never counts towards the first half
 being whole nor stands in for a column it is not. The blobs asked for are
-rebuilt in parallel, one per core, and when several fail the error is the
-first failing blob's in the order asked.
+rebuilt in parallel on a rayon pool of their own (half the cores, at most
+four threads, named `blob-recover-N`), never on rayon's global pool, which
+consensus uses; a single blob is rebuilt on the request's own blocking
+thread. When several fail the error is the first failing blob's in the
+order asked.
 
 Every rebuilt blob is checked against the block's commitment before it is
 served. One reconstruction runs at a time (the blob gate above), under a
