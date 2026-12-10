@@ -80,6 +80,13 @@ tempfile = "3"
 # asset has to be deliberate. Tests only: nothing in the binary hashes it.
 sha2.workspace = true
 
+# `tests/protobuf_nesting.rs` drives the Waggle codec and prost's decoder
+# directly. All three are already in the graph through `ethlambda-p2p`, so
+# naming them adds nothing to it.
+asynchronous-codec = "0.7"
+bytes = "1"
+prost = "0.14"
+
 [build-dependencies]
 vergen-git2.workspace = true
 git2.workspace = true
