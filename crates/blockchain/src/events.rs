@@ -33,7 +33,7 @@ use std::sync::{
 use std::task::{Context, Poll};
 
 use ethlambda_engine::building::{PayloadAttributesV3, PayloadAttributesV4};
-use ethlambda_network_api::{BlockAnnouncement, GossipEvent, GossipEventSink};
+use ethlambda_network_api::{BlockAnnouncement, GossipEvent, GossipEventKind, GossipEventSink};
 use ethlambda_state_transition::beacon::helpers::accessors::get_block_root_at_slot;
 use ethlambda_storage::{Chain, Store};
 use ethlambda_types::ShortRoot;
@@ -1333,6 +1333,10 @@ impl GossipEventSink for EventBus {
         EventBus::has_subscribers(self)
     }
 
+    fn has_subscribers_for(&self, kind: GossipEventKind) -> bool {
+        EventBus::has_subscribers_for(self, gossip_event_topic(kind))
+    }
+
     fn emit(&self, event: GossipEvent) {
         let event = match event {
             GossipEvent::ExecutionPayloadGossip {
@@ -1372,6 +1376,22 @@ impl GossipEventSink for EventBus {
             },
         };
         EventBus::emit(self, event);
+    }
+}
+
+/// The topic a [`GossipEvent`] of `kind` goes out on: the one
+/// [`GossipEventSink::emit`]'s conversion gives its [`ChainEvent`].
+fn gossip_event_topic(kind: GossipEventKind) -> Topic {
+    match kind {
+        GossipEventKind::ExecutionPayloadGossip => Topic::ExecutionPayloadGossip,
+        GossipEventKind::ExecutionPayloadBid => Topic::ExecutionPayloadBid,
+        GossipEventKind::PayloadAttestationMessage => Topic::PayloadAttestationMessage,
+        GossipEventKind::ProposerPreferences => Topic::ProposerPreferences,
+        GossipEventKind::SingleAttestation => Topic::SingleAttestation,
+        GossipEventKind::VoluntaryExit => Topic::VoluntaryExit,
+        GossipEventKind::ProposerSlashing => Topic::ProposerSlashing,
+        GossipEventKind::AttesterSlashing => Topic::AttesterSlashing,
+        GossipEventKind::BlsToExecutionChange => Topic::BlsToExecutionChange,
     }
 }
 
@@ -1629,9 +1649,20 @@ impl ChainEvents {
             .emit(ChainEvent::BeaconAttestation(Box::new(attestation)));
     }
 
-    /// Whether anyone is listening: see [`EventBus::has_subscribers`].
-    pub(crate) fn has_subscribers(&self) -> bool {
-        self.bus.has_subscribers()
+    /// Whether anything would receive a `topic` event: see
+    /// [`EventBus::has_subscribers_for`].
+    pub(crate) fn has_subscribers_for(&self, topic: Topic) -> bool {
+        self.bus.has_subscribers_for(topic)
+    }
+
+    /// Whether anything listens for `payload_attributes`: a subscription
+    /// naming that topic, or an every-event receiver, never a subscriber to
+    /// other topics alone. The one answer the payload attributes' guards
+    /// read: whether to compute them for a listener when no payload build
+    /// needs them, and whether to publish an event at once or hold it for
+    /// the first listener.
+    pub(crate) fn listens_for_payload_attributes(&self) -> bool {
+        self.has_subscribers_for(Topic::PayloadAttributes)
     }
 
     /// Beacon `payload_attributes`.
@@ -3347,6 +3378,103 @@ mod tests {
                 Topic::VoluntaryExit,
                 Topic::AttesterSlashing,
             ]
+        );
+    }
+
+    /// One gossip event of every kind, each operation included.
+    fn one_gossip_event_of_each_kind() -> Vec<GossipEvent> {
+        let indexed = || electra::IndexedAttestation {
+            attesting_indices: Default::default(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        vec![
+            GossipEvent::ExecutionPayloadGossip {
+                slot: 10,
+                builder_index: 42,
+                block_hash: root(PAYLOAD_HASH),
+                block_root: root(BLOCK),
+            },
+            GossipEvent::ExecutionPayloadBid(Box::default()),
+            GossipEvent::ProposerPreferences(Box::default()),
+            GossipEvent::PayloadAttestationMessage(gloas::PayloadAttestationMessage {
+                validator_index: 1,
+                data: Default::default(),
+                signature: Default::default(),
+            }),
+            GossipEvent::SingleAttestation(Box::new(electra::SingleAttestation {
+                committee_index: 1,
+                attester_index: 2,
+                data: Default::default(),
+                signature: Default::default(),
+            })),
+            GossipEvent::Operation(Box::new(BeaconOperation::VoluntaryExit(Default::default()))),
+            GossipEvent::Operation(Box::new(BeaconOperation::ProposerSlashing(
+                Default::default(),
+            ))),
+            GossipEvent::Operation(Box::new(BeaconOperation::AttesterSlashing(
+                electra::AttesterSlashing {
+                    attestation_1: indexed(),
+                    attestation_2: indexed(),
+                },
+            ))),
+            GossipEvent::Operation(Box::new(BeaconOperation::BlsToExecutionChange(
+                capella::SignedBLSToExecutionChange {
+                    message: capella::BLSToExecutionChange {
+                        validator_index: 1,
+                        from_bls_pubkey: Default::default(),
+                        to_execution_address: Default::default(),
+                    },
+                    signature: Default::default(),
+                },
+            ))),
+        ]
+    }
+
+    /// The sink's per-kind answer is the bus's for the topic the event of
+    /// that kind actually goes out on: a subscriber to exactly that topic
+    /// receives the event, and makes `has_subscribers_for` say yes for that
+    /// kind and no other. An every-event subscriber makes it yes for all, and
+    /// a subscriber to an unrelated topic (`head`) for none, though
+    /// `has_subscribers` still says yes.
+    #[tokio::test]
+    async fn the_sink_answers_per_kind_for_the_topic_each_event_goes_out_on() {
+        let events = one_gossip_event_of_each_kind();
+        for event in &events {
+            let bus = EventBus::new(8);
+            let sink: &dyn GossipEventSink = &bus;
+            let topic = gossip_event_topic(event.kind());
+            let mut subscription = bus.subscribe_topics(&[topic]);
+            for other in &events {
+                assert_eq!(
+                    sink.has_subscribers_for(other.kind()),
+                    other.kind() == event.kind(),
+                    "{:?} asked while subscribed to {topic:?}",
+                    other.kind()
+                );
+            }
+            sink.emit(event.clone());
+            let Some(Received::Event(received)) = subscription.recv().await else {
+                panic!("expected the {:?} event", event.kind());
+            };
+            assert_eq!(received.topic(), topic);
+        }
+
+        let bus = EventBus::new(8);
+        let sink: &dyn GossipEventSink = &bus;
+        let _head = bus.subscribe_topics(&[Topic::Head]);
+        assert!(sink.has_subscribers());
+        assert!(
+            events
+                .iter()
+                .all(|event| !sink.has_subscribers_for(event.kind())),
+            "a head subscriber wants none of them"
+        );
+        let _all = bus.subscribe();
+        assert!(
+            events
+                .iter()
+                .all(|event| sink.has_subscribers_for(event.kind()))
         );
     }
 

@@ -191,6 +191,32 @@ pub(crate) fn load(store: &Store, block_id: &str) -> Result<(H256, SignedBeaconB
     Ok((root, block))
 }
 
+/// Resolve `block_id` and read the slot and fork of the block it names, off
+/// its summary row (`Store::api_indexed_block_summary`, ~200 bytes), the
+/// block decoded only when the index does not cover it yet. For a handler
+/// that needs nothing else of the block: decoding one runs to megabytes.
+/// A root that names no stored block is a `404` either way.
+pub(crate) fn locate(store: &Store, block_id: &str) -> Result<(H256, u64, ForkName), ApiError> {
+    let root = BlockId::parse(block_id)?.resolve_beacon(store)?;
+    let read_failed = |err: ethlambda_storage::Error| {
+        tracing::warn!(%err, %root, "Reading a block for the Beacon API failed");
+        ApiError::Internal("store read failed")
+    };
+    match store
+        .api_indexed_block_summary(&root)
+        .map_err(read_failed)?
+    {
+        Some(summary) => Ok((root, summary.slot, summary.fork)),
+        None => {
+            let block = store
+                .get_signed_block(&root)
+                .map_err(read_failed)?
+                .ok_or(ApiError::NotFound("block not found"))?;
+            Ok((root, block.slot(), block.fork_name()))
+        }
+    }
+}
+
 async fn get_block(
     Path(block_id): Path<String>,
     State(store): State<Store>,

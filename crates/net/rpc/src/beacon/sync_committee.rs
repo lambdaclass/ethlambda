@@ -30,10 +30,10 @@ use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
 use ethlambda_network_api::RpcToP2PRef;
 use ethlambda_state_transition::beacon::{
     gossip::{
-        Outcome,
+        IgnoreReason, Outcome, signatures,
         sync_committee::{
-            SeenSyncContributions, check_contribution, check_submitted_message,
-            contribution_cheap_checks,
+            SeenSyncContributions, check_contribution, check_contribution_unverified,
+            check_submitted_message, check_submitted_message_unverified, contribution_cheap_checks,
         },
     },
     helpers::altair::compute_sync_committee_period,
@@ -41,9 +41,14 @@ use ethlambda_state_transition::beacon::{
 };
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::{
+    config::Config,
     constants::SYNC_COMMITTEE_SUBNET_COUNT,
-    containers::altair::{
-        SignedContributionAndProof, SyncCommitteeMessage, sync_subcommittee_size,
+    containers::{
+        BeaconState,
+        altair::{
+            SignedContributionAndProof, SyncCommitteeContribution, SyncCommitteeMessage,
+            sync_subcommittee_size,
+        },
     },
     preset,
     primitives::{Epoch, Root, Slot},
@@ -52,7 +57,10 @@ use ethlambda_types::beacon::{
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{debug, warn};
 
-use crate::beacon::{ApiError, node::wall_slot, validator::head};
+use crate::beacon::{
+    ApiError, admission::RpcAdmission, body_response, node::wall_slot, to_json_bytes,
+    validator::head,
+};
 use crate::shared::optimistic::block_is_optimistic;
 
 pub(crate) fn routes() -> Router<Store> {
@@ -114,62 +122,116 @@ fn now_ms() -> u64 {
 /// seats in the committee its slot names, its signature), pooled, then
 /// published on each subnet its validator sits on. Not gated on syncing, like
 /// the attestation submission: a node that is behind simply refuses what it
-/// cannot check. The checks run on a blocking thread, one BLS verification
-/// per message.
+/// cannot check.
+///
+/// The checks run on the blocking pool under the API's submission gate
+/// (`RpcAdmission::submission_jobs`, a `503` when it and its queue are full),
+/// with every signature of the batch verified together
+/// (`gossip::signatures::settle`), and the accepted messages pooled under one
+/// lock of the pool. Each failure is the one a message checked alone gets.
 async fn post_pool_sync_committees(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(pool): Extension<SharedSyncCommitteePool>,
+    admission: Option<Extension<RpcAdmission>>,
     body: Bytes,
 ) -> Response {
     let Ok(messages) = serde_json::from_slice::<Vec<SyncCommitteeMessage>>(&body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
-    let batch = tokio::task::spawn_blocking(move || -> Result<Vec<Failure>, ApiError> {
-        let (_head_root, state) = head(&store)?;
-        let config = store.config();
-        let now_ms = now_ms();
-        let mut failures = Vec::new();
-        for (index, message) in messages.into_iter().enumerate() {
-            let (slot, validator) = (message.slot, message.validator_index);
-            let seats = match check_submitted_message(&state, &config, &message, now_ms) {
-                Ok(seats) => seats,
-                Err(outcome) => {
-                    let reason = describe(&outcome);
-                    warn!(%slot, validator, %reason, "Refused a submitted sync committee message");
-                    failures.push(Failure {
-                        index,
-                        message: reason,
-                    });
-                    continue;
+    let batch = RpcAdmission::of(admission)
+        .submission_jobs
+        .run_blocking(move || -> Result<Vec<Failure>, ApiError> {
+            let (_head_root, state) = head(&store)?;
+            let config = store.config();
+            let verdicts = check_messages(&state, &config, &messages, now_ms());
+            let mut failures = Vec::new();
+            let mut accepted = Vec::new();
+            for (index, (message, verdict)) in messages.into_iter().zip(verdicts).enumerate() {
+                let (slot, validator) = (message.slot, message.validator_index);
+                match verdict {
+                    Ok(seats) => accepted.push((index, message, seats)),
+                    Err(outcome) => {
+                        let reason = describe(&outcome);
+                        warn!(%slot, validator, %reason, "Refused a submitted sync committee message");
+                        failures.push(Failure {
+                            index,
+                            message: reason,
+                        });
+                    }
                 }
-            };
-            pool.lock()
-                .expect("sync committee pool lock poisoned")
-                .insert_message(&message, &seats);
-            // Every distinct subnet the validator sits on, ascending.
-            let mut subnets: Vec<u64> = seats.iter().map(|&(subnet, _)| subnet).collect();
-            subnets.sort_unstable();
-            subnets.dedup();
-            match p2p.publish_sync_committee_message(subnets, message) {
-                Ok(()) => debug!(%slot, validator, "Accepted sync committee message for gossip"),
-                Err(_) => failures.push(Failure {
-                    index,
-                    message: "the network actor is not running".to_owned(),
-                }),
             }
-        }
-        Ok(failures)
-    })
-    .await;
+            {
+                let mut pool = pool.lock().expect("sync committee pool lock poisoned");
+                for (_, message, seats) in &accepted {
+                    pool.insert_message(message, seats);
+                }
+            }
+            for (index, message, seats) in accepted {
+                let (slot, validator) = (message.slot, message.validator_index);
+                // Every distinct subnet the validator sits on, ascending.
+                let mut subnets: Vec<u64> = seats.iter().map(|&(subnet, _)| subnet).collect();
+                subnets.sort_unstable();
+                subnets.dedup();
+                match p2p.publish_sync_committee_message(subnets, message) {
+                    Ok(()) => {
+                        debug!(%slot, validator, "Accepted sync committee message for gossip")
+                    }
+                    Err(_) => failures.push(Failure {
+                        index,
+                        message: "the network actor is not running".to_owned(),
+                    }),
+                }
+            }
+            // In request order, as one message at a time would list them.
+            failures.sort_by_key(|failure| failure.index);
+            Ok(failures)
+        })
+        .await;
     match batch {
         Ok(Ok(failures)) => batch_response(
             failures,
             "some sync committee messages failed validation and were not published",
         ),
-        Ok(Err(err)) => err.into_response(),
-        Err(_) => ApiError::Internal("checking the messages failed").into_response(),
+        Ok(Err(err)) | Err(err) => err.into_response(),
     }
+}
+
+/// A message's `(subcommittee, position)` seats in its slot's committee.
+type Seats = Vec<(u64, usize)>;
+
+/// Every message's checks against `state` ([`check_submitted_message`]), in
+/// order, with every signature of the batch verified together
+/// (`signatures::settle`). A message whose checks fail with its signature
+/// unverified is checked again with the signature verified where its rule
+/// stands, so each verdict is the one a message checked alone gets.
+fn check_messages(
+    state: &BeaconState,
+    config: &Config,
+    messages: &[SyncCommitteeMessage],
+    now_ms: u64,
+) -> Vec<Result<Seats, Outcome>> {
+    let mut verdicts: Vec<Option<Result<Seats, Outcome>>> = messages.iter().map(|_| None).collect();
+    let mut unverified = Vec::new();
+    let mut positions = Vec::new();
+    for (position, message) in messages.iter().enumerate() {
+        match check_submitted_message_unverified(state, config, message, now_ms) {
+            Ok(held) => {
+                unverified.push(held);
+                positions.push(position);
+            }
+            Err(_) => {
+                verdicts[position] = Some(check_submitted_message(state, config, message, now_ms));
+            }
+        }
+    }
+    for (position, verdict) in positions.into_iter().zip(signatures::settle(unverified)) {
+        verdicts[position] = Some(verdict);
+    }
+    verdicts
+        .into_iter()
+        .map(|verdict| verdict.unwrap_or(Err(Outcome::Ignore(IgnoreReason::Internal))))
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,6 +239,12 @@ struct ContributionQuery {
     slot: Slot,
     subcommittee_index: u64,
     beacon_block_root: Root,
+}
+
+/// `GET /eth/v1/validator/sync_committee_contribution`'s body.
+#[derive(Serialize)]
+struct ContributionResponse {
+    data: SyncCommitteeContribution,
 }
 
 /// `GET /eth/v1/validator/sync_committee_contribution`: the best contribution
@@ -187,10 +255,17 @@ struct ContributionQuery {
 /// must not sign over a contribution this node cannot vouch for (optimistic
 /// sync's "Participating in Sync Committees" rule), and a validator client
 /// reads the status as "try the next node".
+///
+/// An aggregator's duty, so the work runs on the blocking pool under the duty
+/// gate (`RpcAdmission::duty_jobs`), a `503` when it and its queue are full.
+/// The pool's lock is held only to copy the subcommittee's signatures out
+/// (`SyncCommitteePool::snapshot_contribution`); the BLS aggregation and the
+/// encoding run after it is released, so gossip inserts never wait on them.
 async fn get_sync_committee_contribution(
     State(store): State<Store>,
     Extension(pool): Extension<SharedSyncCommitteePool>,
     Extension(sync_status): Extension<SyncStatusController>,
+    admission: Option<Extension<RpcAdmission>>,
     Query(query): Query<ContributionQuery>,
 ) -> Response {
     if query.subcommittee_index >= SYNC_COMMITTEE_SUBNET_COUNT as u64 {
@@ -202,17 +277,28 @@ async fn get_sync_committee_contribution(
     if block_is_optimistic(&store, query.beacon_block_root) {
         return ApiError::ServiceUnavailable("the block is unknown or optimistic").into_response();
     }
-    let contribution = pool
-        .lock()
-        .expect("sync committee pool lock poisoned")
-        .contribution(
-            query.slot,
-            query.beacon_block_root,
-            query.subcommittee_index,
-        );
-    match contribution {
-        Some(contribution) => crate::json_response(serde_json::json!({ "data": contribution })),
-        None => ApiError::NotFound("no sync committee messages to aggregate").into_response(),
+    let encoded = RpcAdmission::of(admission)
+        .duty_jobs
+        .run_blocking(move || {
+            // Bound on its own line, so the pool's guard is dropped here,
+            // before the aggregation below.
+            let snapshot = pool
+                .lock()
+                .expect("sync committee pool lock poisoned")
+                .snapshot_contribution(
+                    query.slot,
+                    query.beacon_block_root,
+                    query.subcommittee_index,
+                );
+            let data = snapshot.aggregate().ok_or(ApiError::NotFound(
+                "no sync committee messages to aggregate",
+            ))?;
+            to_json_bytes(&ContributionResponse { data })
+        })
+        .await;
+    match encoded {
+        Ok(Ok(body)) => body_response(body.into(), crate::JSON_CONTENT_TYPE),
+        Ok(Err(err)) | Err(err) => err.into_response(),
     }
 }
 
@@ -224,60 +310,115 @@ async fn get_sync_committee_contribution(
 /// what peers sent: a node never receives its own messages, so it would say
 /// nothing about these, and the validator client already signs one
 /// contribution per aggregator and subnet.
+///
+/// The checks run on the blocking pool under the API's submission gate, with
+/// every signature of the batch (three per contribution) verified together
+/// and the accepted contributions pooled under one lock of the pool. Each
+/// failure is the one a contribution checked alone gets.
 async fn post_contribution_and_proofs(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(pool): Extension<SharedSyncCommitteePool>,
+    admission: Option<Extension<RpcAdmission>>,
     body: Bytes,
 ) -> Response {
     let Ok(contributions) = serde_json::from_slice::<Vec<SignedContributionAndProof>>(&body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
-    let batch = tokio::task::spawn_blocking(move || -> Result<Vec<Failure>, ApiError> {
-        let (_head_root, state) = head(&store)?;
-        let config = store.config();
-        let now_ms = now_ms();
-        let capacity = std::num::NonZeroUsize::MIN;
-        let mut failures = Vec::new();
-        for (index, signed) in contributions.into_iter().enumerate() {
-            let slot = signed.message.contribution.slot;
-            let aggregator = signed.message.aggregator_index;
-            let seen = SeenSyncContributions::new(capacity, capacity);
-            let outcome = contribution_cheap_checks(&seen, &store, &signed, now_ms).map_or_else(
-                |outcome| outcome,
-                |()| check_contribution(&state, &config, &signed),
-            );
-            if outcome != Outcome::Accept {
-                let reason = describe(&outcome);
-                warn!(%slot, aggregator, %reason, "Refused a submitted sync contribution");
-                failures.push(Failure {
-                    index,
-                    message: reason,
-                });
-                continue;
+    let batch = RpcAdmission::of(admission)
+        .submission_jobs
+        .run_blocking(move || -> Result<Vec<Failure>, ApiError> {
+            let (_head_root, state) = head(&store)?;
+            let config = store.config();
+            let verdicts = check_contributions(&store, &state, &config, &contributions, now_ms());
+            let mut failures = Vec::new();
+            let mut accepted = Vec::new();
+            for (index, (signed, outcome)) in contributions.into_iter().zip(verdicts).enumerate() {
+                if outcome != Outcome::Accept {
+                    let slot = signed.message.contribution.slot;
+                    let aggregator = signed.message.aggregator_index;
+                    let reason = describe(&outcome);
+                    warn!(%slot, aggregator, %reason, "Refused a submitted sync contribution");
+                    failures.push(Failure {
+                        index,
+                        message: reason,
+                    });
+                    continue;
+                }
+                accepted.push((index, signed));
             }
-            pool.lock()
-                .expect("sync committee pool lock poisoned")
-                .insert_contribution(signed.message.contribution.clone());
-            match p2p.publish_sync_committee_contribution(signed) {
-                Ok(()) => debug!(%slot, aggregator, "Accepted sync contribution for gossip"),
-                Err(_) => failures.push(Failure {
-                    index,
-                    message: "the network actor is not running".to_owned(),
-                }),
+            {
+                let mut pool = pool.lock().expect("sync committee pool lock poisoned");
+                for (_, signed) in &accepted {
+                    pool.insert_contribution(signed.message.contribution.clone());
+                }
             }
-        }
-        Ok(failures)
-    })
-    .await;
+            for (index, signed) in accepted {
+                let slot = signed.message.contribution.slot;
+                let aggregator = signed.message.aggregator_index;
+                match p2p.publish_sync_committee_contribution(signed) {
+                    Ok(()) => debug!(%slot, aggregator, "Accepted sync contribution for gossip"),
+                    Err(_) => failures.push(Failure {
+                        index,
+                        message: "the network actor is not running".to_owned(),
+                    }),
+                }
+            }
+            // In request order, as one contribution at a time would list them.
+            failures.sort_by_key(|failure| failure.index);
+            Ok(failures)
+        })
+        .await;
     match batch {
         Ok(Ok(failures)) => batch_response(
             failures,
             "some sync contributions failed validation and were not published",
         ),
-        Ok(Err(err)) => err.into_response(),
-        Err(_) => ApiError::Internal("checking the contributions failed").into_response(),
+        Ok(Err(err)) | Err(err) => err.into_response(),
     }
+}
+
+/// Every contribution's checks ([`contribution_cheap_checks`], then
+/// [`check_contribution`] against `state`), in order, with every signature
+/// of the batch verified together (`signatures::settle`). One whose checks
+/// fail with its signatures unverified is checked again with each signature
+/// verified where its rule stands, so each verdict is the one a contribution
+/// checked alone gets.
+fn check_contributions(
+    store: &Store,
+    state: &BeaconState,
+    config: &Config,
+    contributions: &[SignedContributionAndProof],
+    now_ms: u64,
+) -> Vec<Outcome> {
+    let capacity = std::num::NonZeroUsize::MIN;
+    let mut verdicts: Vec<Option<Outcome>> = contributions.iter().map(|_| None).collect();
+    let mut unverified = Vec::new();
+    let mut positions = Vec::new();
+    for (position, signed) in contributions.iter().enumerate() {
+        let seen = SeenSyncContributions::new(capacity, capacity);
+        if let Err(outcome) = contribution_cheap_checks(&seen, store, signed, now_ms) {
+            verdicts[position] = Some(outcome);
+            continue;
+        }
+        match check_contribution_unverified(state, config, signed) {
+            Ok(held) => {
+                unverified.push(held);
+                positions.push(position);
+            }
+            Err(_) => verdicts[position] = Some(check_contribution(state, config, signed)),
+        }
+    }
+    for (position, verdict) in positions.into_iter().zip(signatures::settle(unverified)) {
+        verdicts[position] = Some(match verdict {
+            Ok(()) => Outcome::Accept,
+            Err(outcome) => outcome,
+        });
+    }
+    verdicts
+        .into_iter()
+        .map(|verdict| verdict.unwrap_or(Outcome::Ignore(IgnoreReason::Internal)))
+        .collect()
 }
 
 /// An integer the validator client may quote or not. beacon-APIs quotes
@@ -856,6 +997,176 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A batch of messages has its signatures verified together, and each
+    /// refusal is still the one a message checked alone gets, at its own
+    /// index: a forged signature, a stale slot, a validator outside the
+    /// committee and a signature that does not decode, around one valid
+    /// message, which alone is pooled and published.
+    #[tokio::test]
+    async fn a_batch_of_messages_names_each_refusal_exactly() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let mut forged = message(&fixture, 3, slot);
+        forged.signature = message(&fixture, 4, slot).signature;
+        let stale = message(&fixture, 5, slot - 3);
+        let good = message(&fixture, 6, slot);
+        let outsider = message(&fixture, MEMBERS as u64 + 1, slot);
+        let mut undecodable = message(&fixture, 7, slot);
+        undecodable.signature = Default::default();
+
+        let (status, json) = submit(
+            &fixture,
+            &[forged, stale, good.clone(), outsider, undecodable],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let failures: Vec<(u64, String)> = json["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failure| {
+                (
+                    failure["index"].as_u64().unwrap(),
+                    failure["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        let named: Vec<(u64, bool)> = failures
+            .iter()
+            .zip([
+                "bad_signature",
+                "not_current_slot",
+                "not_in_committee",
+                "bad_signature",
+            ])
+            .map(|((index, text), expected)| (*index, text.contains(expected)))
+            .collect();
+        assert_eq!(
+            named,
+            [(0, true), (1, true), (3, true), (4, true)],
+            "{failures:?}"
+        );
+        let published = fixture.network.sync_messages.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].1, good);
+        let subnet = seats_of(&fixture, 6, slot)[0].0;
+        assert!(
+            fixture
+                .pool
+                .lock()
+                .unwrap()
+                .contribution(slot, fixture.head_root, subnet)
+                .is_some()
+        );
+    }
+
+    /// A batch of contributions has its signatures (three each) verified
+    /// together, and each refusal is the one a contribution checked alone
+    /// gets: a forged aggregate signature beside a valid contribution fails
+    /// alone, at its own index, naming the aggregate signature.
+    #[tokio::test]
+    async fn a_batch_of_contributions_refuses_each_forgery_alone() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let (aggregator, subnet) = pair_where_selected(&fixture, slot, true);
+        let valid = contribution_from(&fixture, aggregator, subnet, slot);
+        let mut forged = valid.clone();
+        forged.message.contribution.signature = sign_for(0, Root::repeat_byte(1));
+        forged.signature = sign_for(
+            aggregator as usize,
+            contribution_and_proof_signing_root(
+                &fixture.store.config(),
+                fixture.state.genesis_validators_root(),
+                &forged.message,
+            ),
+        );
+        let (status, json) = post_contributions(&fixture, &[forged, valid.clone()]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let failures = json["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["index"], 0);
+        assert!(
+            failures[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("aggregate_signature")
+        );
+        assert_eq!(
+            *fixture.network.sync_contributions.lock().unwrap(),
+            vec![valid]
+        );
+    }
+
+    /// The submissions are admitted through the submission gate and the
+    /// contribution read through the duty gate, each a `503` when its gate is
+    /// full and unaffected when the other is; a malformed body and an
+    /// out-of-range subcommittee are `400`s before either.
+    #[tokio::test]
+    async fn submissions_and_the_contribution_read_are_admitted_through_their_gates() {
+        use crate::beacon::admission::Gate;
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let message = message(&fixture, 6, slot);
+        let full = || Gate::new("full", 1, 0, std::time::Duration::ZERO);
+        let submissions_full = RpcAdmission {
+            submission_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let duties_full = RpcAdmission {
+            duty_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let _submission = submissions_full.submission_jobs.try_enter().unwrap();
+        let _duty = duties_full.duty_jobs.try_enter().unwrap();
+        let with = |admission: &RpcAdmission| app(&fixture).layer(Extension(admission.clone()));
+        let post = |body: Vec<u8>, uri: &str| {
+            Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let messages = serde_json::to_vec(std::slice::from_ref(&message)).unwrap();
+        let pool_uri = "/eth/v1/beacon/pool/sync_committees";
+        let contributions_uri = "/eth/v1/validator/contribution_and_proofs";
+
+        let (status, _) = send(with(&submissions_full), post(messages.clone(), pool_uri)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = send(
+            with(&submissions_full),
+            post(b"[]".to_vec(), contributions_uri),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = send(with(&submissions_full), post(b"{".to_vec(), pool_uri)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send(with(&duties_full), post(messages, pool_uri)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let subnet = seats_of(&fixture, 6, slot)[0].0;
+        let contribution_uri = |subnet: u64| {
+            format!(
+                "/eth/v1/validator/sync_committee_contribution?slot={slot}&subcommittee_index={subnet}&beacon_block_root={}",
+                fixture.head_root
+            )
+        };
+        let get = |uri: String| Request::get(uri).body(Body::empty()).unwrap();
+        let (status, _) = send(with(&duties_full), get(contribution_uri(subnet))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = send(with(&duties_full), get(contribution_uri(4))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, json) = send(with(&submissions_full), get(contribution_uri(subnet))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The typed body is the value the `json!` it replaced wrote.
+        let pooled = fixture
+            .pool
+            .lock()
+            .unwrap()
+            .contribution(slot, fixture.head_root, subnet)
+            .unwrap();
+        assert_eq!(json, serde_json::json!({ "data": pooled }));
     }
 
     async fn subscribe(

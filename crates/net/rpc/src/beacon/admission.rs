@@ -155,6 +155,23 @@ impl Gate {
     /// A permit, waiting in the queue for one if none is free; a `503` when
     /// the queue is full or the wait runs past its deadline.
     pub(crate) async fn enter(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        self.enter_within(self.max_wait).await
+    }
+
+    /// [`Self::enter`], queuing no later than `deadline` either: a request
+    /// with a deadline of its own is refused at whichever bound comes first,
+    /// never held in the queue past the point its answer is due. A permit
+    /// free now is taken even past `deadline`.
+    pub(crate) async fn enter_by(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<OwnedSemaphorePermit, ApiError> {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.enter_within(self.max_wait.min(left)).await
+    }
+
+    /// [`Self::enter`], queuing at most `wait`.
+    async fn enter_within(&self, wait: Duration) -> Result<OwnedSemaphorePermit, ApiError> {
         if let Ok(permit) = Arc::clone(&self.semaphore).try_acquire_owned() {
             return Ok(permit);
         }
@@ -163,8 +180,7 @@ impl Gate {
             return Err(self.saturated());
         }
         let _waiting = Waiting(Arc::clone(&self.waiting));
-        match tokio::time::timeout(self.max_wait, Arc::clone(&self.semaphore).acquire_owned()).await
-        {
+        match tokio::time::timeout(wait, Arc::clone(&self.semaphore).acquire_owned()).await {
             Ok(Ok(permit)) => Ok(permit),
             Ok(Err(_)) | Err(_) => Err(self.saturated()),
         }
@@ -178,6 +194,37 @@ impl Gate {
         T: Send + 'static,
     {
         let permit = self.enter().await?;
+        self.run_admitted(permit, work).await
+    }
+
+    /// [`Self::run_blocking`], queuing for its permit no later than
+    /// `deadline` ([`Self::enter_by`]) and waiting for `work`'s answer no
+    /// later than `deadline` either: past it the caller gets this gate's
+    /// `503`, while `work` runs to the end under the permit, which stays
+    /// occupied until it returns.
+    pub(crate) async fn run_blocking_by<T, F>(
+        &self,
+        deadline: tokio::time::Instant,
+        work: F,
+    ) -> Result<T, ApiError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self.enter_by(deadline).await?;
+        tokio::time::timeout_at(deadline, self.run_admitted(permit, work))
+            .await
+            .map_err(|_| self.saturated())?
+    }
+
+    /// Run `work` on the blocking pool under `permit`, which moves into the
+    /// task and is released when `work` returns, even if the caller stops
+    /// waiting for it first.
+    async fn run_admitted<T, F>(&self, permit: OwnedSemaphorePermit, work: F) -> Result<T, ApiError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             work()
@@ -647,6 +694,41 @@ mod tests {
             .unwrap();
         task.abort();
         assert_eq!(gate.available(), 0, "the aborted request's task still runs");
+        release_tx.send(()).unwrap();
+        for _ in 0..100 {
+            if gate.available() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the permit was never released");
+    }
+
+    /// A deadline-bounded blocking task answers its caller at the deadline,
+    /// not when the work ends, while the work keeps its permit until it
+    /// returns.
+    #[tokio::test]
+    async fn a_deadline_bounded_task_answers_at_the_deadline_and_keeps_its_permit() {
+        let gate = Gate::new("test", 1, 0, Duration::from_secs(60));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(50);
+        let answer = gate
+            .run_blocking_by(deadline, move || {
+                release_rx.recv().unwrap();
+            })
+            .await;
+        let waited = started.elapsed();
+        let refused = answer.expect_err("the work outlived the deadline");
+        assert_eq!(
+            axum::response::IntoResponse::into_response(refused).status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "answered {waited:?} after the start, not at the deadline"
+        );
+        assert_eq!(gate.available(), 0, "the unfinished work holds its permit");
         release_tx.send(()).unwrap();
         for _ in 0..100 {
             if gate.available() == 1 {

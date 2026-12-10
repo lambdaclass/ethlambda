@@ -43,6 +43,7 @@ use std::num::NonZeroUsize;
 
 use lru::LruCache;
 
+use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
     is_gloas_slot, verify_attestation_payload_status,
@@ -211,9 +212,57 @@ pub fn checks_against_vote_state(
     attestation: &SingleAttestation,
     subnet_id: Option<u64>,
 ) -> Result<CheckedAttestation, Outcome> {
+    let verified = attester_signature_with(store, state, attestation, &mut VerifyNow)?;
+    checks_after_signature(store, state, attestation, verified, subnet_id)
+}
+
+/// Proof that an attestation's signature verified against the voted block's
+/// state: what [`checks_after_signature`] takes, so nothing derives a
+/// committee for an attestation whose signature has not verified. Only
+/// [`attester_signature`], or [`attester_signature_unverified`] once
+/// [`super::signatures::settle`] has verified it, gives one.
+#[derive(Debug)]
+pub struct AttesterVerified(());
+
+/// The first stage of [`checks_against_vote_state`]: the attester is known,
+/// and its signature verifies. Its failure is the exact verdict.
+pub fn attester_signature(
+    store: &Store,
+    state: &crate::beacon::containers::BeaconState,
+    attestation: &SingleAttestation,
+) -> Result<AttesterVerified, Outcome> {
+    attester_signature_with(store, state, attestation, &mut VerifyNow)
+}
+
+/// [`attester_signature`] for a submitted attestation, its signature check
+/// collected rather than run, for the Beacon API to verify a whole batch's
+/// signatures together ([`super::signatures::settle`]) before any of them
+/// goes on to [`checks_after_signature`]. That keeps an unauthenticated
+/// attestation from costing a committee derivation, as the order
+/// [`checks_against_vote_state`] runs its rules in does.
+///
+/// An `Err` is reached before the signature is checked (an unknown attester,
+/// or a key or signature that does not decode); the caller still runs
+/// [`attester_signature`] for it (see [`super::signatures`]), which needs no
+/// pairing to fail the same way.
+pub fn attester_signature_unverified(
+    store: &Store,
+    state: &crate::beacon::containers::BeaconState,
+    attestation: &SingleAttestation,
+) -> Result<Unverified<AttesterVerified>, Outcome> {
+    let mut signatures = Collect::default();
+    let verified = attester_signature_with(store, state, attestation, &mut signatures)?;
+    Ok(signatures.hold(verified))
+}
+
+/// [`attester_signature`], its signature check run by `signatures`.
+fn attester_signature_with(
+    store: &Store,
+    state: &crate::beacon::containers::BeaconState,
+    attestation: &SingleAttestation,
+    signatures: &mut impl Signatures,
+) -> Result<AttesterVerified, Outcome> {
     let data = &attestation.data;
-    let beacon_block_root = data.beacon_block_root;
-    let target_epoch = data.target.epoch;
     let config = store.config();
 
     // The pubkey-only signature, before any committee derivation, under the
@@ -221,15 +270,36 @@ pub fn checks_against_vote_state(
     let Ok(attester) = state.validator(attestation.attester_index) else {
         return Err(Outcome::Reject(RejectReason::UnknownValidator));
     };
-    let domain = get_domain_from_schedule(&config, state, DOMAIN_BEACON_ATTESTER, target_epoch);
+    let domain =
+        get_domain_from_schedule(&config, state, DOMAIN_BEACON_ATTESTER, data.target.epoch);
     let signing_root = compute_signing_root(data.hash_tree_root(), domain);
     let attester_key = bls::IndexedPubkey {
         index: attestation.attester_index,
         pubkey: attester.pubkey,
     };
-    if !bls::verify(&attester_key, signing_root, &attestation.signature) {
-        return Err(Outcome::Reject(RejectReason::BadSignature));
-    }
+    // `bls::verify`'s check.
+    signatures.check(
+        bls::SignatureSet::single(&attester_key, signing_root, &attestation.signature),
+        Outcome::Reject(RejectReason::BadSignature),
+    )?;
+    Ok(AttesterVerified(()))
+}
+
+/// The rest of [`checks_against_vote_state`], for an attestation whose
+/// signature verified: the committee, the subnet, ancestry to the target and
+/// to the finalized checkpoint, and gloas's payload-status rule. Checks no
+/// signature, so its verdict is exact.
+pub fn checks_after_signature(
+    store: &Store,
+    state: &crate::beacon::containers::BeaconState,
+    attestation: &SingleAttestation,
+    _verified: AttesterVerified,
+    subnet_id: Option<u64>,
+) -> Result<CheckedAttestation, Outcome> {
+    let data = &attestation.data;
+    let beacon_block_root = data.beacon_block_root;
+    let target_epoch = data.target.epoch;
+    let config = store.config();
 
     // Committees for the target epoch, through the shared cache.
     let committees = store.committee_cache();

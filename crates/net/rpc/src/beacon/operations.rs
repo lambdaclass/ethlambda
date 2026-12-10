@@ -44,7 +44,7 @@ use axum::{
     routing::get,
 };
 use ethlambda_blockchain::EventBus;
-use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
+use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::gossip::{
     Outcome,
     operations::{SeenOperations, validate},
@@ -63,7 +63,7 @@ use crate::beacon::{
     ApiError,
     admission::RpcAdmission,
     bids::require_consensus_version,
-    emit_accepted,
+    copy_if_listened, emit_accepted,
     pool::{Failure, batch_response},
     submissions::{OperationClaim, Reservation, SubmissionLedger},
 };
@@ -387,10 +387,8 @@ async fn accept(
         drop(claim);
         return Err(pool_full(kind));
     }
-    let for_event = submission
-        .events
-        .is_some_and(EventBus::has_subscribers)
-        .then(|| operation.clone());
+    let kind_of_event = GossipEventKind::of_operation(&operation);
+    let for_event = copy_if_listened(submission.events, kind_of_event, &operation);
     submission
         .p2p
         .publish_beacon_operation(operation.clone())
@@ -414,7 +412,7 @@ async fn accept(
         }
     }
     if let Some(operation) = for_event {
-        emit_accepted(submission.events, || {
+        emit_accepted(submission.events, kind_of_event, || {
             GossipEvent::Operation(Box::new(operation))
         });
     }

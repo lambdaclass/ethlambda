@@ -14,7 +14,12 @@
 //! Each blob is rebuilt on its own, only for the rows asked for, and checked
 //! against the commitment the block carries for it before it is returned: a
 //! stored column that recovers to something else is corruption, never an
-//! answer.
+//! answer. The rows are independent (a Reed-Solomon recovery and a
+//! commitment each, tens of milliseconds apiece), so they are rebuilt in
+//! parallel on rayon's pool; the answer and the error reported are the ones
+//! a row-by-row pass would give.
+
+use rayon::prelude::*;
 
 use crate::beacon::containers::{DataColumnSidecar, fulu};
 use crate::beacon::kzg;
@@ -47,6 +52,10 @@ pub enum BlobRecoveryError {
 /// distinct columns held otherwise. Every blob is checked against its
 /// commitment. `commitments` comes from the block, since a gloas sidecar
 /// carries none of its own.
+///
+/// The rows are rebuilt in parallel. When several fail, the error is the
+/// first failing row's in the order `rows` asks for them, as a sequential
+/// pass would report it.
 pub fn recover_blobs(
     sidecars: &[DataColumnSidecar],
     commitments: &[KzgCommitment],
@@ -76,8 +85,7 @@ pub fn recover_blobs(
     }
     let fast = columns[..half].iter().all(Option::is_some);
 
-    let mut blobs = Vec::with_capacity(rows.len());
-    for &row in rows {
+    let rebuild = |row: usize| -> Result<Vec<u8>, BlobRecoveryError> {
         let commitment = commitments
             .get(row)
             .ok_or(BlobRecoveryError::UnknownRow { row })?;
@@ -94,9 +102,14 @@ pub fn recover_blobs(
         if rebuilt != *commitment {
             return Err(BlobRecoveryError::Corrupt { row });
         }
-        blobs.push(blob);
-    }
-    Ok(blobs)
+        Ok(blob)
+    };
+    // Every row's outcome is kept in `rows`' order, and only then collapsed:
+    // a parallel collect straight into a `Result` would report whichever
+    // failing row finished first.
+    let outcomes: Vec<Result<Vec<u8>, BlobRecoveryError>> =
+        rows.par_iter().map(|&row| rebuild(row)).collect();
+    outcomes.into_iter().collect()
 }
 
 /// The cells a sidecar carries, one per blob row.
@@ -270,6 +283,53 @@ pub(crate) mod tests {
             recover_blobs(&keep(&sidecars, 3..67), &commitments, &[0]),
             Err(BlobRecoveryError::Corrupt { row: 0 })
         );
+    }
+
+    /// The rows rebuilt in parallel come back in the order asked for,
+    /// repeats included, through the first half and through recovery alike;
+    /// with several rows failing, the error is the first failing row's in
+    /// that order, whichever finishes first.
+    #[test]
+    fn parallel_rows_keep_the_order_asked_and_the_first_error() {
+        let blobs: Vec<Vec<u8>> = (1..=6).map(blob).collect();
+        let (mut sidecars, commitments) = columns_for(&blobs);
+        let asked = [5, 0, 3, 3, 1, 4, 2];
+        let expected: Vec<Vec<u8>> = asked.iter().map(|&row| blobs[row].clone()).collect();
+        assert_eq!(
+            recover_blobs(&keep(&sidecars, 0..64), &commitments, &asked).unwrap(),
+            expected
+        );
+        assert_eq!(
+            recover_blobs(&keep(&sidecars, 64..128), &commitments, &asked).unwrap(),
+            expected
+        );
+
+        // Corrupt rows 1 and 4 of column 3: asked in the order 4, 1, the
+        // error names row 4, and asked 1, 4 it names row 1.
+        let DataColumnSidecar::Fulu(column) = &mut sidecars[3] else {
+            unreachable!()
+        };
+        let mut cells = column.column.to_vec();
+        for row in [1, 4] {
+            let mut cell = cells[row].to_vec();
+            cell[31] ^= 1;
+            cells[row] = fulu::Cell::try_from(cell).unwrap();
+        }
+        column.column = cells.try_into().unwrap();
+        for held in [keep(&sidecars, 0..64), keep(&sidecars, 3..67)] {
+            assert_eq!(
+                recover_blobs(&held, &commitments, &[0, 4, 2, 1]),
+                Err(BlobRecoveryError::Corrupt { row: 4 })
+            );
+            assert_eq!(
+                recover_blobs(&held, &commitments, &[1, 4]),
+                Err(BlobRecoveryError::Corrupt { row: 1 })
+            );
+            assert_eq!(
+                recover_blobs(&held, &commitments, &[0, 9, 4]),
+                Err(BlobRecoveryError::UnknownRow { row: 9 })
+            );
+        }
     }
 
     #[test]

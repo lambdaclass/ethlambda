@@ -269,22 +269,43 @@ struct Liveness {
 /// one is always `false`, and is accepted because a doppelganger check made
 /// at an epoch boundary can land on it. Anything else, and an index outside
 /// the head state's registry, is a `400`; the node syncing is a `503`.
+///
+/// The request's shape and its epoch are checked on the async worker; the
+/// registry and participation reads run on the blocking pool under the duty
+/// gate (`RpcAdmission::duty_jobs`), a `503` when that gate and its queue are
+/// full, and the observed set is read under one lock for every index.
 async fn post_liveness(
     Path(epoch): Path<String>,
     State(store): State<Store>,
     Extension(sync_status): Extension<SyncStatusController>,
+    admission: Option<Extension<RpcAdmission>>,
     Json(indices): Json<Vec<String>>,
 ) -> Response {
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
-    match liveness(&store, &epoch, &indices) {
-        Ok(body) => crate::json_response(body),
-        Err(err) => err.into_response(),
+    let (epoch, indices) = match liveness_request(&store, &epoch, &indices) {
+        Ok(request) => request,
+        Err(err) => return err.into_response(),
+    };
+    let answered = RpcAdmission::of(admission)
+        .duty_jobs
+        .run_blocking(move || liveness(&store, epoch, &indices))
+        .await;
+    match answered {
+        Ok(Ok(body)) => body_response(body.into(), crate::JSON_CONTENT_TYPE),
+        Ok(Err(err)) | Err(err) => err.into_response(),
     }
 }
 
-fn liveness(store: &Store, epoch: &str, indices: &[String]) -> Result<serde_json::Value, ApiError> {
+/// [`post_liveness`]'s epoch and indices, parsed, with the epoch checked
+/// against the store clock's window: everything that is a `400` before any
+/// state is read.
+fn liveness_request(
+    store: &Store,
+    epoch: &str,
+    indices: &[String],
+) -> Result<(Epoch, Vec<ValidatorIndex>), ApiError> {
     let epoch = parse_epoch(epoch)?;
     let indices = indices
         .iter()
@@ -298,7 +319,18 @@ fn liveness(store: &Store, epoch: &str, indices: &[String]) -> Result<serde_json
             "epoch is not the previous, current or next epoch",
         ));
     }
+    Ok((epoch, indices))
+}
 
+/// `POST /eth/v1/validator/liveness/{epoch}`'s body.
+#[derive(Serialize)]
+struct LivenessResponse {
+    data: Vec<Liveness>,
+}
+
+/// [`post_liveness`]'s body for a request [`liveness_request`] accepted.
+/// Blocking: one registry descent per index.
+fn liveness(store: &Store, epoch: Epoch, indices: &[ValidatorIndex]) -> Result<Vec<u8>, ApiError> {
     let (_head_root, state) = head(store)?;
     let state_epoch = compute_epoch_at_slot(state.slot());
     // The head state's flags for `epoch`, if it keeps them: its own epoch's
@@ -316,21 +348,27 @@ fn liveness(store: &Store, epoch: &str, indices: &[String]) -> Result<serde_json
             }
         });
 
-    let observed = store.observed_liveness();
-    let mut data = Vec::with_capacity(indices.len());
-    for index in indices {
+    for &index in indices {
         state
             .validator(index)
             .map_err(|_| ApiError::BadRequest("unknown validator index"))?;
-        let credited = participation
-            .and_then(|flags| flags.get(index as usize))
-            .is_some_and(|flags| *flags != 0);
-        data.push(Liveness {
-            index,
-            is_live: credited || observed.is_live(epoch, index),
-        });
     }
-    Ok(serde_json::json!({ "data": data }))
+    // One lock for the whole request, not one per index.
+    let observed = store.observed_liveness().are_live(epoch, indices);
+    let data = indices
+        .iter()
+        .zip(observed)
+        .map(|(&index, observed)| {
+            let credited = participation
+                .and_then(|flags| flags.get(index as usize))
+                .is_some_and(|flags| *flags != 0);
+            Liveness {
+                index,
+                is_live: credited || observed,
+            }
+        })
+        .collect();
+    to_json_bytes(&LivenessResponse { data })
 }
 
 /// One entry of `beacon_committee_subscriptions`.
@@ -3513,15 +3551,31 @@ mod tests {
             indices: &[&str],
             sync_status: SyncStatusController,
         ) -> (StatusCode, serde_json::Value) {
+            let (status, body) = post_liveness_raw(store, epoch, indices, sync_status, None).await;
+            (status, serde_json::from_slice(&body).unwrap_or_default())
+        }
+
+        /// [`post_liveness`]'s status and raw body, through a router layered
+        /// with `admission` when given.
+        async fn post_liveness_raw(
+            store: Store,
+            epoch: u64,
+            indices: &[&str],
+            sync_status: SyncStatusController,
+            admission: Option<RpcAdmission>,
+        ) -> (StatusCode, axum::body::Bytes) {
             let request = Request::post(format!("/eth/v1/validator/liveness/{epoch}"))
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::json!(indices).to_string()))
                 .unwrap();
-            let app = routes().with_state(store).layer(Extension(sync_status));
+            let mut app = routes().with_state(store).layer(Extension(sync_status));
+            if let Some(admission) = admission {
+                app = app.layer(Extension(admission));
+            }
             let response = app.oneshot(request).await.unwrap();
             let status = response.status();
             let body = response.into_body().collect().await.unwrap().to_bytes();
-            (status, serde_json::from_slice(&body).unwrap_or_default())
+            (status, body)
         }
 
         /// `(index, is_live)` pairs, in the order answered.
@@ -3598,6 +3652,76 @@ mod tests {
             let syncing = SyncStatusController::new(SyncStatus::Syncing);
             let (status, _) = post_liveness(store, EPOCH, &["2"], syncing).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        /// The registry reads run under the duty gate and nothing else: with
+        /// `duty_jobs` full a valid request is a `503`, with `jobs` full it
+        /// still answers. An epoch outside the window and a malformed index
+        /// are `400`s before the gate, whatever it holds.
+        #[tokio::test]
+        async fn liveness_is_admitted_through_the_duty_gate() {
+            use crate::beacon::admission::Gate;
+            let full = || Gate::new("full", 1, 0, std::time::Duration::ZERO);
+            let duties_full = RpcAdmission {
+                duty_jobs: full(),
+                ..RpcAdmission::default()
+            };
+            let jobs_full = RpcAdmission {
+                jobs: full(),
+                ..RpcAdmission::default()
+            };
+            let _duty = duties_full.duty_jobs.try_enter().unwrap();
+            let _job = jobs_full.jobs.try_enter().unwrap();
+            let store = store_for(credited_state());
+            let ask = |epoch, indices: &'static [&'static str], admission| {
+                post_liveness_raw(
+                    store.clone(),
+                    epoch,
+                    indices,
+                    Default::default(),
+                    Some(admission),
+                )
+            };
+
+            let (status, _) = ask(EPOCH, &["2"], duties_full.clone()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            let (status, _) = ask(EPOCH + 2, &["2"], duties_full.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let (status, _) = ask(EPOCH, &["two"], duties_full).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (status, body) = ask(EPOCH, &["2", "3"], jobs_full).await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(answers(&json), [("2".into(), true), ("3".into(), false)]);
+        }
+
+        /// The typed body is byte for byte what the `json!` it replaced
+        /// wrote: one `data` key, and per entry the quoted index then
+        /// `is_live`, the order `json!`'s sorted keys gave too.
+        #[tokio::test]
+        async fn the_typed_body_matches_the_json_value_it_replaced() {
+            let store = store_for(credited_state());
+            store.observed_liveness().record(EPOCH, 9);
+            let (status, body) = post_liveness_raw(
+                store,
+                EPOCH,
+                &["9", "2", "3", "9"],
+                Default::default(),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let expected = serde_json::to_vec(&serde_json::json!({
+                "data": [
+                    { "index": "9", "is_live": true },
+                    { "index": "2", "is_live": true },
+                    { "index": "3", "is_live": false },
+                    { "index": "9", "is_live": true },
+                ]
+            }))
+            .unwrap();
+            assert_eq!(body.as_ref(), expected.as_slice());
         }
     }
 }

@@ -59,7 +59,7 @@ use crate::{
     beacon::{
         ApiError, Envelope, Flagged, accepted_encoding,
         admission::{Gate, RpcAdmission, permit_body},
-        blocks::{is_finalized, load},
+        blocks::{is_finalized, load, locate},
         coalesce::{Flight, SingleFlight, WeightedLru},
         encoded_body_response, encoded_response, query_values, to_json_bytes,
     },
@@ -195,7 +195,8 @@ async fn data_column_sidecars(
     let admission = RpcAdmission::of(admission);
     let store = store.clone();
     let block_id = block_id.to_owned();
-    // The block is read (a decode of up to megabytes), the rows read and the
+    // The block's slot and fork are read (off its summary row, the block
+    // decoded only when the index does not cover it), the rows read and the
     // answer encoded on the blocking pool under the API's job gate, released
     // once the bytes exist. Every column of a block with many blobs runs to
     // tens of megabytes (a cell and a proof per blob in each of 128
@@ -204,15 +205,12 @@ async fn data_column_sidecars(
     // the body holds until it has been sent: a client that stops reading
     // cannot pile up unsent bodies past that gate's bound.
     let encode = move || {
-        let (root, block) = load(&store, &block_id)?;
-        let fork = block.fork_name();
+        let (root, slot, fork) = locate(&store, &block_id)?;
         if fork < ForkName::Fulu || fork == ForkName::Lean {
             return Err(ApiError::BadRequest(
                 "blocks before Fulu have no data columns",
             ));
         }
-        let slot = block.slot();
-        drop(block);
         let bytes = match encoding {
             // The rows are the sidecars' own SSZ encodings, verified when
             // they were stored: served as they are, never decoded.
@@ -464,7 +462,7 @@ impl BlobCache {
             .map(|(row, _)| *row)
             .collect();
         if !missing.is_empty() {
-            let sidecars = held_sidecars(store, slot, &root, None)?;
+            let sidecars = sidecars_for_recovery(store, slot, &root)?;
             let mut recovered = recover_blobs(&sidecars, commitments, &missing)
                 .map_err(|err| recovery_failed(root, err))?
                 .into_iter();
@@ -489,6 +487,73 @@ impl BlobCache {
                 "the blob recovery returned too few blobs",
             ))
     }
+}
+
+/// The verified columns a blob recovery reads, in two steps: the first
+/// `NUMBER_OF_COLUMNS / 2`, then the rest only when one of those is missing.
+///
+/// The cells of columns `0..NUMBER_OF_COLUMNS / 2` are the blobs themselves
+/// (see `blob_recovery`), so a node holding all of them (a supernode, or one
+/// whose custody covers that half) rebuilds every blob from them alone,
+/// without reading or decoding the other half or running any Reed-Solomon
+/// recovery. A node missing any of them reads the rest too and recovers from
+/// every column it holds, as before. Each step is one point lookup per index
+/// (`Store::data_column_rows_selected_strict`).
+fn sidecars_for_recovery(
+    store: &Store,
+    slot: u64,
+    root: &H256,
+) -> Result<Vec<DataColumnSidecar>, ApiError> {
+    let half = preset::NUMBER_OF_COLUMNS as u64 / 2;
+    let first_half: BTreeSet<u64> = (0..half).collect();
+    let mut sidecars = recovery_columns(store, slot, root, &first_half)?;
+    // The first half is complete only with every one of its indices held,
+    // each by a row whose sidecar names the index it is stored under: a
+    // count of rows alone would take a mislabeled row for a column it is
+    // not, skip the other half, and leave the recovery short of columns.
+    const { assert!(preset::NUMBER_OF_COLUMNS / 2 < 128) };
+    let held: u128 = sidecars
+        .iter()
+        .fold(0, |held, sidecar| held | (1u128 << sidecar.index()));
+    if held != (1u128 << half) - 1 {
+        let second_half: BTreeSet<u64> = (half..preset::NUMBER_OF_COLUMNS as u64).collect();
+        sidecars.extend(recovery_columns(store, slot, root, &second_half)?);
+    }
+    Ok(sidecars)
+}
+
+/// The verified sidecars held for the block at `root`, `slot`, among
+/// `indices`, decoded, for a blob recovery: each row is kept only when its
+/// sidecar names the index it is stored under, so every sidecar returned is
+/// a distinct index of `indices`. A row naming another index is corrupt and
+/// left out (logged), like a column never received, rather than counted as
+/// one it is not; a row that does not decode is a `500`, not a gap.
+fn recovery_columns(
+    store: &Store,
+    slot: u64,
+    root: &H256,
+    indices: &BTreeSet<u64>,
+) -> Result<Vec<DataColumnSidecar>, ApiError> {
+    let rows = store
+        .data_column_rows_selected_strict(slot, root, indices)
+        .map_err(storage_failed)?;
+    let mut sidecars = Vec::with_capacity(rows.len());
+    for (stored_index, encoded) in rows {
+        let sidecar = store
+            .decode_data_column_sidecar(slot, &encoded)
+            .map_err(storage_failed)?;
+        if sidecar.index() != stored_index || !indices.contains(&stored_index) {
+            tracing::warn!(
+                %root,
+                stored_index,
+                sidecar_index = sidecar.index(),
+                "A stored data column names another index; left out of the blob recovery"
+            );
+            continue;
+        }
+        sidecars.push(sidecar);
+    }
+    Ok(sidecars)
 }
 
 /// The answer for a recovery that failed: a `404` for too few columns, which
@@ -804,6 +869,139 @@ mod tests {
             get(&second, &format!("/eth/v1/beacon/blobs/0x{root:x}"), None).await;
         assert_eq!(status, StatusCode::OK, "recovered");
         assert_eq!(data(&body), hex_blobs(&[&blobs[0], &blobs[1]]));
+    }
+
+    /// Every column's row of the block at `root` in `indices` replaced by
+    /// bytes no sidecar decodes from: a read of any of them is a `500`.
+    fn spoil(store: &Store, root: H256, indices: std::ops::Range<u64>) {
+        for index in indices {
+            store
+                .put_data_column_sidecar(SLOT, &root, index, vec![0xff; 4])
+                .unwrap();
+        }
+    }
+
+    /// A node holding the whole first half of the columns (a supernode
+    /// holds every column) rebuilds the blobs from it alone: with the second
+    /// half's rows spoiled, the blobs are still served, so none of them was
+    /// read. One first-half column missing makes the recovery read the rest:
+    /// the same spoiled rows then fail it, and real ones recover the blobs
+    /// the first half spells out.
+    #[tokio::test]
+    async fn a_full_first_half_is_never_read_past_and_a_gap_reads_the_rest() {
+        let blobs = [blob(7), blob(8), blob(9)];
+        let expected = hex_blobs(&[&blobs[0], &blobs[1], &blobs[2]]);
+        let uri = |root: H256| format!("/eth/v1/beacon/blobs/0x{root:x}");
+
+        let mut supernode = store();
+        let (root, _, sidecars) = fulu_block_with(&mut supernode, &blobs, 0);
+        keep(&supernode, root, &sidecars, 0..64);
+        spoil(&supernode, root, 64..128);
+        let (status, _, body) = get(&supernode, &uri(root), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(data(&body), expected);
+
+        let mut gap = store();
+        let (root, _, sidecars) = fulu_block_with(&mut gap, &blobs, 0);
+        keep(&gap, root, &sidecars, (0..64).filter(|&index| index != 5));
+        spoil(&gap, root, 64..128);
+        let (status, _, _) = get(&gap, &uri(root), None).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the rest was read"
+        );
+
+        let mut recovered = store();
+        let (root, _, sidecars) = fulu_block_with(&mut recovered, &blobs, 0);
+        keep(
+            &recovered,
+            root,
+            &sidecars,
+            (0..128).filter(|&index| index != 5),
+        );
+        let (status, _, body) = get(&recovered, &uri(root), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(data(&body), expected);
+    }
+
+    /// A first-half row holding another column's sidecar (column 6's, stored
+    /// under index 5) is not counted as column 5: the first half then holds
+    /// 63 distinct columns, not 64, so the recovery reads the other half and
+    /// rebuilds the blobs from every distinct column. Counted by rows, the
+    /// first half looked complete, the other half was never read, and the
+    /// recovery fell one column short: a `404` for blobs the node can serve.
+    #[tokio::test]
+    async fn a_mislabeled_first_half_row_is_left_out_and_the_other_half_read() {
+        let blobs = [blob(4), blob(5)];
+        let mut store = store();
+        let (root, _, sidecars) = fulu_block_with(&mut store, &blobs, 0);
+        keep(
+            &store,
+            root,
+            &sidecars,
+            (0..128).filter(|&index| index != 5),
+        );
+        store
+            .put_data_column_sidecar(SLOT, &root, 5, sidecars[6].to_ssz())
+            .unwrap();
+
+        let (status, _, body) =
+            get(&store, &format!("/eth/v1/beacon/blobs/0x{root:x}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(data(&body), hex_blobs(&[&blobs[0], &blobs[1]]));
+    }
+
+    /// The sidecars route reads the block's slot and fork off its summary
+    /// row: with the block's own row replaced by bytes no block decodes
+    /// from, it answers exactly as before, in JSON and SSZ alike. The blobs
+    /// route, which needs the block's commitments, still reads the block.
+    #[tokio::test]
+    async fn the_sidecars_route_reads_no_block_row() {
+        use ethlambda_storage::{StorageBackend, Table, backend::InMemoryBackend};
+        use ethlambda_types::beacon::fork_choice::BlockPayloadLink;
+        use libssz::SszEncode as _;
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::default());
+        let (mut store, _) = crate::test_utils::beacon_store_with_config_on(
+            Arc::clone(&backend),
+            with_signing_validators_at(ForkName::Fulu, 8),
+            config(),
+        );
+        let (root, _, sidecars) = fulu_block_with(&mut store, &[blob(1)], 0);
+        keep(&store, root, &sidecars, 0..64);
+        // What the block's import records, and what `execution_optimistic`
+        // reads before it would read the block.
+        store.set_payload_link(root, SLOT, BlockPayloadLink::PreGloas);
+        let uri = format!("/eth/v1/debug/beacon/data_column_sidecars/0x{root:x}?indices=1,3");
+        let accepts = [None, Some("application/octet-stream")];
+        let mut before = Vec::new();
+        for accept in accepts {
+            before.push(get(&store, &uri, accept).await);
+        }
+
+        let mut batch = backend.begin_write().unwrap();
+        batch
+            .put_batch(Table::BlockHeaders, vec![(root.to_ssz(), vec![0xff; 4])])
+            .unwrap();
+        batch.commit().unwrap();
+        assert!(
+            store.get_signed_block(&root).is_err(),
+            "the block row no longer decodes"
+        );
+
+        for (accept, (status, headers, body)) in accepts.into_iter().zip(before) {
+            assert_eq!(status, StatusCode::OK, "{accept:?}");
+            let (after_status, after_headers, after_body) = get(&store, &uri, accept).await;
+            assert_eq!(after_status, StatusCode::OK, "{accept:?}");
+            assert_eq!(
+                after_headers["eth-consensus-version"],
+                headers["eth-consensus-version"]
+            );
+            assert_eq!(after_body, body, "{accept:?}");
+        }
+        let (status, _, _) = get(&store, &format!("/eth/v1/beacon/blobs/0x{root:x}"), None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// 63 verified columns cannot rebuild a committed blob: a `404`, however

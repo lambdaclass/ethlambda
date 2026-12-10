@@ -717,6 +717,10 @@ pub(crate) mod test_utils {
         /// When set, the attestation, aggregate, bid and payload attestation
         /// publishes fail as a stopped actor would.
         pub(crate) fail_publishes: std::sync::atomic::AtomicBool,
+        /// How many of the next attestation, aggregate, bid and payload
+        /// attestation publishes fail as a stopped actor's would, whatever
+        /// [`Self::fail_publishes`] says; each failure takes one off.
+        pub(crate) fail_next_publishes: std::sync::atomic::AtomicUsize,
         /// When set, `publish_beacon_block` fails as a stopped actor would.
         pub(crate) fail_blocks: std::sync::atomic::AtomicBool,
         pub(crate) envelopes: std::sync::Mutex<
@@ -749,12 +753,17 @@ pub(crate) mod test_utils {
     }
 
     impl RecordingNetwork {
-        /// A stopped actor's answer while [`Self::fail_publishes`] is set.
+        /// A stopped actor's answer while [`Self::fail_publishes`] is set, or
+        /// while [`Self::fail_next_publishes`] counts any left.
         fn refuse_if_failing(&self) -> Result<(), spawned_concurrency::error::ActorError> {
-            if self
-                .fail_publishes
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
+            use std::sync::atomic::Ordering;
+            let counted = self
+                .fail_next_publishes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if counted || self.fail_publishes.load(Ordering::Relaxed) {
                 return Err(spawned_concurrency::error::ActorError::ActorStopped);
             }
             Ok(())
@@ -1079,11 +1088,36 @@ pub(crate) mod test_utils {
         config: Config,
         genesis_time: u64,
     ) -> (Store, H256) {
+        beacon_store_on(
+            Arc::new(InMemoryBackend::default()),
+            state,
+            config,
+            genesis_time,
+        )
+    }
+
+    /// [`beacon_store_with_config`] on `backend`, which the caller keeps, so a
+    /// test can write rows the store's own API would never write (a block
+    /// row that no longer decodes, say).
+    pub(crate) fn beacon_store_with_config_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        state: BeaconState,
+        config: Config,
+    ) -> (Store, H256) {
+        beacon_store_on(backend, state, config, 1_606_824_023)
+    }
+
+    fn beacon_store_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        state: BeaconState,
+        config: Config,
+        genesis_time: u64,
+    ) -> (Store, H256) {
         let slot = state.slot();
         let block = phase0_beacon_block(slot, H256::ZERO);
         let root = block.message_hash_tree_root();
         let mut store = Store::init_beacon(
-            Arc::new(InMemoryBackend::default()),
+            backend,
             genesis_time,
             config,
             root,

@@ -439,6 +439,9 @@ the chain actor writes, so no request waits on the actor.
   as one bitset each. The window is the store clock's previous, current and
   next epoch (the next is always `false`); anything else, and an unknown
   index, is a `400`, and the endpoint is a `503` while the node is syncing.
+  The epoch and indices are checked first; the registry reads then run on
+  the blocking pool under the duty gate, and the observed record is read
+  under one lock for every index asked.
 - **`attestation_data`** follows phase0's `validator.md`: the head block, the
   epoch's boundary block as target, and as source the current justified
   checkpoint of the head state advanced to the slot's epoch (through fork
@@ -892,7 +895,9 @@ lighthouse posts SSZ, prysm posts SSZ and retries as JSON on a `415`), with
 The envelope's block is waited for, polling every 50 ms for up to 4 seconds,
 since a validator client publishes the envelope right after the block returns,
 which is before the chain actor has imported it; a block still unknown after
-that is a `400` (`unknown block`). The envelope must fulfill the block's bid
+that is a `400` (`unknown block`). The 4 seconds bound the whole wait: loading
+a block found stored queues for a publish permit no later than that either,
+and a gate still full then, or a load still running then, is a `503`. The envelope must fulfill the block's bid
 (builder index and block hash), the blobs must match the bid's commitments, the
 signature must verify under `DOMAIN_BEACON_BUILDER` against the block's
 post-state, and every data column built from the blobs must carry one cell and
@@ -1022,8 +1027,9 @@ sync committee votes have no fork-choice effect.
   gossip applies (the current slot; the validator holds a seat in the
   committee its slot names, which is the next committee at a period's last
   slot; the signature), then pooled once per seat and published on every
-  distinct subnet its seats sit on. One BLS verification per message, on a
-  blocking thread. Not gated on syncing, like `pool/attestations`. A refused
+  distinct subnet its seats sit on. The checks run on the blocking pool under
+  the submission gate, every signature of the batch verified together. Not
+  gated on syncing, like `pool/attestations`. A refused
   message comes back in an `IndexedErrorMessage` (`400`) as
   `{outcome}: {reason}` with its position, and the rest still go out. A body
   that is not a list of messages is a `400` with no `failures`; a dead network
@@ -1034,15 +1040,19 @@ sync committee votes have no fork-choice effect.
   position it does not cover. `404` when the pool holds nothing for it, `400`
   when `subcommittee_index` is not below `SYNC_COMMITTEE_SUBNET_COUNT`, and
   `503` while the node is syncing or when the block is optimistic or unknown
-  (an aggregator must not sign over a root this node cannot vouch for).
+  (an aggregator must not sign over a root this node cannot vouch for), and
+  when the duty gate is full: the pool's lock is held only to copy the
+  subcommittee's signatures out, and they are aggregated after it is
+  released, on the blocking pool under that gate.
 - **`POST /eth/v1/validator/contribution_and_proofs`** takes a JSON array of
   `SignedContributionAndProof`s. Each passes the checks
   `sync_committee_contribution_and_proof` gossip applies (current slot,
   subcommittee in range, a participant, the selection proof selects the
   aggregator, aggregator is in the subcommittee, and the selection proof,
   envelope and aggregate signatures) against a fresh seen cache, since P2P's
-  holds what peers sent. A valid one is pooled and gossiped; the failure shape
-  is the same as above.
+  holds what peers sent, under the submission gate, every signature of the
+  batch verified together. A valid one is pooled and gossiped; the failure
+  shape is the same as above.
 - **`POST /eth/v1/validator/sync_committee_subscriptions`** takes
   `[{validator_index, sync_committee_indices, until_epoch}]`. The subnet of a
   position is `index / SYNC_SUBCOMMITTEE_SIZE`; entries are grouped by subnet
@@ -1344,8 +1354,10 @@ one is never served or counted.
 `GET /eth/v1/debug/beacon/data_column_sidecars/{block_id}` lists the sidecars
 held for the block, ascending by column, narrowed by `indices` (each below
 `NUMBER_OF_COLUMNS`, else a `400`); a block before fulu is a `400`. The
-columns named are read by key, one lookup each, rather than by reading every
-column held. Every request, filtered or not, is held under the
+block's slot and fork come off its summary row, the block itself decoded
+only when the index does not cover it yet. The columns named are read by
+key, one lookup each, rather than by reading every column held. Every
+request, filtered or not, is held under the
 medium-response gate until its body has been sent, so a `503` when that gate
 is full (see [Admission and bounds](#admission-and-bounds)); it never takes
 the large-response gate.
@@ -1364,6 +1376,16 @@ blobs, or to none of the hashes asked for, is an empty list. Otherwise:
 | Fewer than 64 distinct columns | `404` |
 | A deneb or electra block's blobs | `404`: blobs from before fulu are not retained |
 | A column that rebuilds a blob other than its commitment | `500` |
+
+The columns are read in two steps: the first half (`0..64`), and the
+second only when one of those is missing. A node holding the whole first
+half (a supernode, or one custodying that half) answers from it alone, never
+reading, decoding or recovering from the other 64. A stored row whose
+sidecar names another column than the one it is stored under is left out
+(and logged), in either half, so it never counts towards the first half
+being whole nor stands in for a column it is not. The blobs asked for are
+rebuilt in parallel, one per core, and when several fail the error is the
+first failing blob's in the order asked.
 
 Every rebuilt blob is checked against the block's commitment before it is
 served. One reconstruction runs at a time (the blob gate above), under a
@@ -1489,9 +1511,9 @@ both full at once can use every core:
 | State rebuilds and slot advances | 2 |
 | Full state exports (`debug/beacon/states`), held until the body is sent | 1 |
 | Blocking jobs: registry scans, large encodings, block and blob reads | half the cores, rounded up, 1 to 6 |
-| Validator duties (proposer v1 and v2, attester, sync committee, `aggregate_attestation`) | half the cores, rounded up, 1 to 6 |
+| Validator duties (proposer v1 and v2, attester, sync committee, `liveness`, `aggregate_attestation`, `sync_committee_contribution`, `produceBlockV3`/`V4` and the envelope `GET`) | half the cores, rounded up, 1 to 6 |
 | Block, blinded block and execution payload envelope publishes | 2 |
-| Submission checks, signatures included: attestations, aggregates, payload attestations, pool operations, execution payload bids | `min(4, cores)` |
+| Submission checks, signatures included: attestations, aggregates, sync committee messages and contributions, payload attestations, pool operations, execution payload bids | `min(4, cores)` |
 | `/eth/v1/events` subscribers, held for the stream's life | 64 |
 | Blob reconstructions (`/eth/v1/beacon/blobs`) | 1 |
 | Registry-sized response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids or more than 4096; `beacon/blobs` with any blob to serve; `debug/beacon/heads` and both `debug/fork_choice` routes), held until the body is sent | 2 |
@@ -1509,7 +1531,27 @@ submission gate of their own, so heavy reads saturating the job gate cannot
 delay or `503` a duty either. Validator duties run under their own duty gate
 for the same reason: registry reads filling the job gate cannot hold back or
 refuse a validator client's duties, and a flood of duty requests is still
-bounded. The block, blinded block, header, blob and data column reads, the
+bounded. Block production is a duty too: `produceBlockV3` and `V4` advance
+the head state, then (once the execution client's payload and any bid are
+in, with no permit held across that wait) copy the pools' candidates out,
+aggregate, pack and build the block and encode the answer, each half under a
+duty permit; the envelope `GET` encodes its payload under one as well. A
+submission batch has every signature it carries verified together, in one
+random-weighted pairing batch, falling back to one check at a time only
+when that batch fails, so each refused item still gets the reason it would
+alone. Attestations and aggregates are checked in two such stages, as gossip
+orders its rules: the attester's signature (an aggregate's selection proof
+and envelope signature) first, and only for the items that passed it the
+committee rules (an aggregate's own signature among them), so a forged item
+costs no committee derivation. The accepted items are then settled strictly
+in request order, in runs: each run is claimed under one lock of the ledger,
+published and pooled under one lock of the pool, and marked live under one
+lock of the liveness record. A run ends before an item repeating a key
+(validator and target epoch, or slot) of its own run, and before an item the
+ledger cannot answer without waiting (the identical message being published
+by another request, or a ledger at its bound), which is handled on its own
+once the run before it has settled, so the pool's and the ledger's room go to
+the earlier item, as with one item at a time. The block, blinded block, header, blob and data column reads, the
 fork-choice debug routes' block reads, and the parsing of a `POST` body of ids
 run on the blocking pool under the job gate. A state's root is computed only for
 `.../root` and a `0x` state id, and then on the blocking pool too. A job
@@ -1673,7 +1715,7 @@ these are ever sent:
 | `finalized_checkpoint` | `{"block":"0x…", "state":"0x…", "epoch":"2", "execution_optimistic":false}` | The finalized checkpoint advanced |
 | `chain_reorg` | `{"slot":"200", "depth":"50", "old_head_block":"0x…", "new_head_block":"0x…", "old_head_state":"0x…", "new_head_state":"0x…", "epoch":"2", "execution_optimistic":false}` | The new head does not descend from the previous one |
 | `attestation` | the aggregate's `Attestation` | An aggregate passed the `beacon_aggregate_and_proof` rules: accepted from gossip, or submitted through `POST /eth/v2/validator/aggregate_and_proofs` |
-| `single_attestation` | `{"committee_index":"1", "attester_index":"1", "data":<AttestationData>, "signature":"0x…"}` | A subnet attestation passed the `beacon_attestation_{subnet_id}` gossip rules, or was accepted by `POST /eth/v2/beacon/pool/attestations`. This is the highest-rate topic (every attestation on the node's backbone subnets). Nothing is built while no client is connected, but a client subscribed to any topic turns on the copy p2p hands the bus. Each topic has its own ring, so the event goes only into `single_attestation`'s: a client subscribed to other topics is neither woken by it nor made to lag, while a `single_attestation` subscriber has the busiest ring to keep up with |
+| `single_attestation` | `{"committee_index":"1", "attester_index":"1", "data":<AttestationData>, "signature":"0x…"}` | A subnet attestation passed the `beacon_attestation_{subnet_id}` gossip rules, or was accepted by `POST /eth/v2/beacon/pool/attestations`. This is the highest-rate topic (every attestation on the node's backbone subnets). Nothing is built unless a client is subscribed to `single_attestation` itself (or to every event): p2p asks the bus about this topic before copying the attestation, so a client following other topics alone costs nothing here. Each topic has its own ring, so the event goes only into `single_attestation`'s: a client subscribed to other topics is neither woken by it nor made to lag, while a `single_attestation` subscriber has the busiest ring to keep up with |
 | `data_column_sidecar` | `{"block_root":"0x…", "index":"1", "slot":"1"}` | A column this node custodies is stored, from any source |
 | `fast_confirmation` | `{"block":"0x…", "slot":"1", "current_slot":"2"}` | The Fast Confirmation Rule ran, once per slot at the slot's tick, whether or not the confirmed block changed. `block` and `slot` are the most recent confirmed block's (after a restart or a slot without a run, the restored one while it wins), `current_slot` the slot of the run. Not sent while the head is more than 32 slots behind the wall clock, nor for a slot whose tick ran past its attestation deadline (the rule is not run then) |
 | `execution_payload` | `{"slot":"10", "builder_index":"42", "block_hash":"0x…", "block_root":"0x…", "execution_optimistic":false}` | The chain actor imported a gloas envelope (from gossip, req/resp or `POST /eth/v1/beacon/execution_payload_envelopes`). `execution_optimistic` is the envelope rule of "`execution_optimistic` under gloas": true when the execution client answered `SYNCING` or `ACCEPTED` |
@@ -1758,7 +1800,9 @@ How `payload_attributes` behaves:
   change while it is being computed replaces it rather than following it. A
   computation that fails is retried at the next re-check, up to three times
   for the same inputs. Not while the node is syncing, and only for slots at
-  fulu or later.
+  fulu or later. Without an execution client to start a build for, it is
+  computed only while a client is subscribed to `payload_attributes` itself
+  (or to every event); one following other topics alone does not start it.
 - **For whom**: proposers some validator client named through
   `prepare_beacon_proposer` or a builder registration, or every proposer with
   `beacon --always-prepare-payload`, which an external builder reading this
