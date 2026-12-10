@@ -2648,7 +2648,8 @@ async fn fetch_initial_beacon_state(
 /// fork whose body cannot derive `Default`, in `ethlambda-types`), so
 /// rebuilding it here and letting `get_forkchoice_store` check the header
 /// hash is what proves this reconstruction matches what the state actually
-/// describes, rather than assuming it.
+/// describes, rather than assuming it. From gloas on the genesis body is not
+/// quite empty: see [`genesis_block_bid`].
 fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
     let header = state.latest_block_header();
     let slot = header.slot;
@@ -2730,26 +2731,36 @@ fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
             },
             signature: Default::default(),
         }),
-        ForkName::Gloas => SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
-            message: gloas::BeaconBlock {
-                slot,
-                proposer_index,
-                parent_root,
-                state_root,
-                body: gloas::BeaconBlockBody::empty(),
-            },
-            signature: Default::default(),
-        }),
-        ForkName::Heze => SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
-            message: heze::BeaconBlock {
-                slot,
-                proposer_index,
-                parent_root,
-                state_root,
-                body: heze::BeaconBlockBody::empty(),
-            },
-            signature: Default::default(),
-        }),
+        ForkName::Gloas => {
+            let mut body = gloas::BeaconBlockBody::empty();
+            body.signed_execution_payload_bid.message =
+                genesis_block_bid(state, body.hash_tree_root());
+            SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+                message: gloas::BeaconBlock {
+                    slot,
+                    proposer_index,
+                    parent_root,
+                    state_root,
+                    body,
+                },
+                signature: Default::default(),
+            })
+        }
+        ForkName::Heze => {
+            let mut body = heze::BeaconBlockBody::empty();
+            body.signed_execution_payload_bid.message =
+                genesis_block_bid(state, body.hash_tree_root());
+            SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+                message: heze::BeaconBlock {
+                    slot,
+                    proposer_index,
+                    parent_root,
+                    state_root,
+                    body,
+                },
+                signature: Default::default(),
+            })
+        }
         // Never reached: this is only called on a network's own genesis
         // state, and every `NetworkSource` decodes a beacon fork there
         // (`NetworkDir::load` resolves the fork from `Config::fork_at_epoch`,
@@ -2758,6 +2769,27 @@ fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
             unreachable!("a beacon network's genesis state is never ForkName::Lean")
         }
     }
+}
+
+/// The bid in the body of a gloas-or-later genesis block.
+///
+/// The specification's genesis block carries the state's own
+/// `latest_execution_payload_bid` (`create_signed_genesis_block` in
+/// consensus-specs' test helpers, which the genesis generators follow), so the
+/// bid a first block's parent-payload check reads off the genesis block is
+/// the one the state holds. A genesis state from before that convention names
+/// an empty body instead. `empty_body_root` is the root of the fork's empty
+/// body, and the header's `body_root` says which of the two this state
+/// describes; `get_forkchoice_store` then checks the block against the header
+/// either way.
+fn genesis_block_bid(state: &BeaconState, empty_body_root: H256) -> gloas::ExecutionPayloadBid {
+    if state.latest_block_header().body_root == empty_body_root {
+        return gloas::ExecutionPayloadBid::default();
+    }
+    state
+        .gloas_family()
+        .map(|family| family.latest_execution_payload_bid.clone())
+        .unwrap_or_default()
 }
 
 /// Reject an `--aggregate-subnet-ids` value that names no subnet.
@@ -4046,6 +4078,63 @@ validators:
                 block.message_hash_tree_root(),
                 header.hash_tree_root(),
                 "invariant broke at fork {fork:?}"
+            );
+        }
+    }
+
+    /// From gloas on the specification's genesis block carries the state's own
+    /// latest bid in its body, and the state's header commits to that body.
+    /// The anchor block rebuilt for such a state must be that block, or the
+    /// node refuses its own network's genesis (found on a hegota-devnet-0
+    /// genesis, whose generator follows the specification here).
+    #[test]
+    fn a_gloas_or_heze_genesis_block_carries_the_states_latest_bid() {
+        let config = Config::mainnet();
+        let mut state = beacon::mainnet_genesis_state().unwrap();
+        for fork in ForkName::ALL {
+            if fork != ForkName::Phase0 {
+                state = ethlambda_state_transition::beacon::upgrade::upgrade_state(
+                    &state, fork, &config,
+                )
+                .unwrap_or_else(|err| panic!("upgrade to {fork:?} failed: {err}"));
+            }
+            if !fork.has_payload_envelopes() {
+                continue;
+            }
+            // The genesis bid: it names the execution genesis block as its
+            // parent and no payload of its own.
+            let bid = gloas::ExecutionPayloadBid {
+                parent_block_hash: H256::repeat_byte(0x52),
+                gas_limit: 60_000_000,
+                execution_requests_root: H256::repeat_byte(0x87),
+                ..Default::default()
+            };
+            *state
+                .gloas_family_mut()
+                .expect("a gloas-family state")
+                .latest_execution_payload_bid = bid.clone();
+            let body_root = match fork {
+                ForkName::Heze => {
+                    let mut body = heze::BeaconBlockBody::empty();
+                    body.signed_execution_payload_bid.message = bid.clone();
+                    body.hash_tree_root()
+                }
+                _ => {
+                    let mut body = gloas::BeaconBlockBody::empty();
+                    body.signed_execution_payload_bid.message = bid.clone();
+                    body.hash_tree_root()
+                }
+            };
+            state.latest_block_header_mut().body_root = body_root;
+
+            let block = genesis_anchor_block(&state);
+            assert_eq!(block.execution_payload_bid(), Some(&bid), "{fork:?}");
+            let mut header = state.latest_block_header().clone();
+            header.state_root = state.hash_tree_root();
+            assert_eq!(
+                block.message_hash_tree_root(),
+                header.hash_tree_root(),
+                "{fork:?}"
             );
         }
     }
