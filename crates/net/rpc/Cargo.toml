@@ -36,6 +36,12 @@ hex.workspace = true
 tracing.workspace = true
 jemalloc_pprof.workspace = true
 reqwest.workspace = true
+# The builder preferences clients' shared TLS configuration
+# (`beacon::builder_preferences::BUILDER_TLS`), at the versions reqwest is
+# built with: all three are in the lockfile through it already.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
 thiserror.workspace = true
 futures-util = "0.3"
 

@@ -720,6 +720,37 @@ async fn check_addresses(egress: &BuilderEgress, authority: &Authority) -> Check
     }
 }
 
+/// The TLS configuration every builder client is built with: the system's CA
+/// store plus the webpki roots compiled in, the roots every other client
+/// trusts (#947), read once for the process. Left to reqwest, each client
+/// reads the system store again when it is built, and a batch builds one per
+/// builder ([`client_for`]); on macOS each read is a keychain query of about
+/// a tenth of a second, so a full batch would spend its deadline building
+/// clients.
+/// Like the other clients, it honors `SSL_CERT_FILE` and `SSL_CERT_DIR`, and a
+/// CA added to the store later takes a restart.
+///
+/// It offers HTTP/1.1 alone in ALPN: a builder's endpoints are small JSON
+/// requests, and reqwest leaves a configuration it is handed as it is.
+static BUILDER_TLS: LazyLock<rustls::ClientConfig> = LazyLock::new(|| {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let system = rustls_native_certs::load_native_certs();
+    let errors = system.errors.len();
+    let (added, ignored) = roots.add_parsable_certificates(system.certs);
+    debug!(added, ignored, errors, "Builder TLS roots loaded");
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports TLS 1.2 and 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+});
+
 /// An HTTP client for one batch's requests to `authority`, pinned to
 /// `addresses`, the ones [`check_addresses`] passed for its host.
 ///
@@ -732,8 +763,9 @@ fn client_for(
     addresses: &[SocketAddr],
 ) -> Result<reqwest::Client, Cow<'static, str>> {
     let builder = reqwest::Client::builder()
-        // rustls, not whatever backend reqwest's unified features pick (#944).
-        .use_rustls_tls()
+        // rustls, not whatever backend reqwest's unified features pick
+        // (#944), with the roots read once ([`BUILDER_TLS`]).
+        .use_preconfigured_tls(BUILDER_TLS.clone())
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .pool_max_idle_per_host(0)
