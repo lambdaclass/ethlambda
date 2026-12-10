@@ -1,0 +1,54 @@
+name: Consensus Spec Refs
+
+# Verifies every `// spec-ref: <fork>/<doc>.md#<symbol>` annotation in the beacon
+# state transition against the consensus-specs release the Makefile pins for its
+# fixtures (tarball verified against a pinned SHA-256 digest), so a renamed or
+# removed spec function, or a fixture bump without re-checking the anchors, fails
+# here instead of leaving stale references behind.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/blockchain/state_transition/src/beacon/**"
+      - "Makefile"
+      - ".github/scripts/check_specrefs.py"
+      - ".github/workflows/spec_refs.yml"
+  pull_request:
+    branches: ["**"]
+    paths:
+      - "crates/blockchain/state_transition/src/beacon/**"
+      - "Makefile"
+      - ".github/scripts/check_specrefs.py"
+      - ".github/workflows/spec_refs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  spec-refs:
+    name: Spec-ref anchors
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Cache pinned consensus-specs tarball
+        uses: actions/cache@v5.1.0
+        with:
+          path: ${{ runner.temp }}/consensus-specs
+          key: consensus-specs-${{ hashFiles('.github/scripts/check_specrefs.py') }}
+
+      - name: Verify spec-ref annotations
+        env:
+          SPECREFS_CACHE_DIR: ${{ runner.temp }}/consensus-specs
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/check_specrefs.py

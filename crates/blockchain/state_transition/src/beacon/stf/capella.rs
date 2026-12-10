@@ -412,6 +412,7 @@ pub fn process_operations(
     Ok(())
 }
 
+// spec-ref: capella/beacon-chain.md#process_bls_to_execution_change
 /// Upgrades a validator's withdrawal credentials from a raw BLS public key
 /// hash to an execution address, the one operation that makes a validator
 /// eligible for [`get_expected_withdrawals`]'s sweep at all.
