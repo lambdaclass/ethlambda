@@ -1,0 +1,111 @@
+[package]
+name = "ethlambda-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+authors = ["LambdaClass"]
+license = "MIT"
+description = "Fuzz and differential-fuzz targets for ethlambda's untrusted inputs and consensus rules"
+
+# Standalone workspace, like `tooling/event-monitor`: the harness keeps its own
+# Cargo.lock, so it never touches the root lockfile, and a root `cargo build`
+# or `cargo test` never compiles it. The lockfile started as a copy of the root
+# one, so every crate both graphs share is pinned at the root's version.
+[workspace]
+
+# Read by `cargo fuzz`, which refuses a directory without it.
+[package.metadata]
+cargo-fuzz = true
+
+[lib]
+name = "ethlambda_fuzz"
+path = "src/lib.rs"
+
+[dependencies]
+ethlambda-p2p = { path = "../crates/net/p2p" }
+# `test-utils` for `helpers::test_state` (states with a real registry) and for
+# `helpers::participation_reference`, the specification-shaped oracle the
+# differential target compares the one-pass accounting against.
+ethlambda-state-transition = { path = "../crates/blockchain/state_transition", features = ["test-utils"] }
+ethlambda-storage = { path = "../crates/storage" }
+ethlambda-types = { path = "../crates/common/types" }
+ethlambda-validator = { path = "../crates/validator" }
+
+# The same revision the root workspace pins: these are the SSZ traits the
+# containers implement, so a second copy would not be the same trait.
+libssz = { git = "https://github.com/lambdaclass/libssz", rev = "5cb14378ffdadcb51b387c003567e2630d0c7073" }
+libssz-types = { git = "https://github.com/lambdaclass/libssz", rev = "5cb14378ffdadcb51b387c003567e2630d0c7073" }
+
+# Drives the req/resp response decoders, which are async over an `AsyncRead`,
+# on an in-memory cursor.
+futures = { version = "0.3.32", default-features = false, features = ["std", "executor"] }
+serde = "1.0.228"
+serde_json = "1.0.149"
+serde_yaml_ng = "0.10.0"
+# Raw snappy for the gossip target: the node's own gossip decompression lives
+# in a private module, so the harness repeats its bounded decode.
+snap = "1.1.1"
+
+# Only `cargo fuzz` builds with `--cfg fuzzing`, so a stable `cargo test` or
+# `cargo clippy` never compiles libFuzzer.
+[target.'cfg(fuzzing)'.dependencies]
+libfuzzer-sys = "0.4.13"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[[bin]]
+name = "ssz_roundtrip"
+path = "fuzz_targets/ssz_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "p2p_gossip_decode"
+path = "fuzz_targets/p2p_gossip_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "p2p_reqresp_decode"
+path = "fuzz_targets/p2p_reqresp_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc_parsers"
+path = "fuzz_targets/rpc_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stf_block_fuzz"
+path = "fuzz_targets/stf_block_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stf_forkchoice_diff"
+path = "fuzz_targets/stf_forkchoice_diff.rs"
+test = false
+doc = false
+bench = false
+
+# The root's `release-fast`, which the corpus replay runs under (release
+# opt-level: the state transition is too slow without it), with one change:
+# overflow checks on. `cargo fuzz` builds with them on, so a seed that wraps
+# silently here would crash under libFuzzer, and the replay could not stand in
+# for it.
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = "line-tables-only"
+incremental = true
+debug-assertions = true
+overflow-checks = true

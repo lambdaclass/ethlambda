@@ -24,7 +24,7 @@ pub mod math;
 pub mod misc;
 pub mod mutators;
 pub mod participation;
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, debug_assertions, feature = "test-utils"))]
 pub mod participation_reference;
 pub mod predicates;
 pub mod shuffling;
