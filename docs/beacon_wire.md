@@ -1085,7 +1085,7 @@ the disk-growth gauge for
 in full in [metrics.md](./metrics.md) rather than repeated here.
 
 `ethlambda beacon` serves these on `--metrics-port`, alongside `/health` and
-the `/debug/pprof` heap-profiling routes, through the same `start_rpc_server`
+the `/debug/jemalloc/heap` heap-profiling route, through the same `start_rpc_server`
 entry point `ethlambda node` uses: one HTTP call site in `run_node` serves both
 chains. It also binds `--api-port` and mounts the `/lean/v0` API, off the empty
 in-memory `Store` and the default `AggregatorController`, `SyncStatusController`

@@ -673,7 +673,7 @@ no local fallback, since a second block for the slot would be an equivocation. G
 has no blinded blocks; its builder market is separate (the **Gloas** bullet
 under Beacon Chain STF).
 
-See [`docs/rpc.md`](docs/rpc.md) for the full reference: CLI flags and defaults, the lean API endpoints (health, finalized state/block, justified checkpoint, blocks by root/slot, fork-choice tree + D3.js UI, runtime aggregator toggle), the Beacon API endpoints and the three ids they refuse, the metrics/debug endpoints (Prometheus `/metrics`, jemalloc heap profiling), the Hive test-driver endpoints, plus request/response shapes, status codes, and content types.
+See [`docs/rpc.md`](docs/rpc.md) for the full reference: CLI flags and defaults, the lean API endpoints (health, finalized state/block, justified checkpoint, blocks by root/slot, fork-choice tree + D3.js UI, runtime aggregator toggle), the Beacon API endpoints and the three ids they refuse, the metrics/debug endpoints (Prometheus `/metrics`, the raw jemalloc heap dump that `tooling/heap-profile` converts offline), the Hive test-driver endpoints, plus request/response shapes, status codes, and content types.
 
 ## Block telemetry (`crates/common/telemetry`)
 
@@ -1320,6 +1320,19 @@ behavior.
 - `spawned-concurrency`: Actor model
 - `libp2p`: P2P networking (custom LambdaClass fork)
 - `vergen-git2`: Build-time git commit/branch info embedded in binary
+
+**Heap profiling stays out of the node's graph:**
+- The node only dumps jemalloc's raw heap profile (`tikv-jemalloc-ctl`,
+  `/debug/jemalloc/heap`); `tooling/heap-profile` (its own workspace, like
+  `tooling/event-monitor`) converts dumps to pprof or a flamegraph offline. Not
+  `jemalloc_pprof` in the node: its `pprof_util` enables prost's
+  `no-recursion-limit`, and Cargo unifies features, so that would change the
+  defaults of every prost decoder in the binary, the Waggle codec's included.
+  `make prost-limit-check` (in `make lint` and CI) refuses that flag and
+  serde_json's `unbounded_depth` anywhere in the root workspace's graph, and
+  `bin/ethlambda/tests/protobuf_nesting.rs` pins prost's defaults in the
+  binary's feature set. A new dependency that trips the check needs the same
+  treatment (keep it out of the node), not an exception
 
 **Storage:**
 - `rocksdb`: Persistent backend, behind `ethlambda-storage`'s `rocksdb` feature. Off by
