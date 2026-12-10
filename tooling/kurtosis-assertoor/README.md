@@ -4,16 +4,21 @@ Starts a mainnet-preset devnet in kurtosis and runs [assertoor](https://github.c
 checks against every client pair, ethlambda included.
 
 ```
-participant 1  lighthouse + geth                       lighthouse validator   (bootnode)
-participant 2  lighthouse + geth                       ethlambda validator
-participant 3  ethlambda beacon + geth                 ethlambda validator
+participant 1  lighthouse + ethrex                     lighthouse validator   (bootnode)
+participant 2  lighthouse + ethrex                     ethlambda validator
+participant 3  ethlambda beacon (supernode) + ethrex   ethlambda validator
+participant 4  ethlambda beacon + ethrex               lighthouse validator
 ```
 
 | Check | Playbook | What passing shows |
 |---|---|---|
 | Stability | `stable/stability-check` | Finality, participation, no reorg or fork churn, all nodes synced |
-| Block proposals | `stable/block-proposal-check` | Every client pair that holds validators proposed a block |
-| Sync | `dev/synchronized-check` | Every CL and EL, `cl-3-ethlambda-geth` included, reports synced |
+| Block proposals | `stable/block-proposal-check` | Every client pair (including `ethlambda` supernode and `lighthouse` VC on `ethlambda` BN) proposed a block |
+| Sync | `dev/synchronized-check` | Every CL and EL pair reports synced |
+| Blobs & PeerDAS | `stable/blob-transactions-test` | Every client pair proposes blocks with EIP-4844/PeerDAS blobs and propagates blob transactions |
+| Custody (CGC) | `fusaka-dev/kurtosis/analyze-cgc` | Every client pair's advertised `custody_group_count` covers its active validator balances (including `ethlambda` supernode `cgc=128`) |
+| Voluntary exits | `pectra-dev/kurtosis/voluntary-exits` | 4 voluntary exits (out of 512 validators) accepted via Beacon API and propagated |
+| Consolidations | `pectra-dev/kurtosis/el-triggered-consolidation` | EIP-7251 EL-triggered consolidation (`8 -> 9`) submitted and confirmed |
 
 The devnet comes from `ethpandaops/ethereum-package`, which has `cl_type: ethlambda`
 and `vc_type: ethlambda`. It is pinned to a commit in
@@ -33,7 +38,7 @@ kurtosis run /tmp/ethereum-package --enclave ethlambda-assertoor \
   --args-file tooling/kurtosis-assertoor/network_params.yaml
 
 url=$(kurtosis port print ethlambda-assertoor assertoor http)
-tooling/kurtosis-assertoor/scripts/wait-assertoor.sh "$url" 3
+tooling/kurtosis-assertoor/scripts/wait-assertoor.sh "$url" 7
 open "$url"                                   # assertoor web UI
 
 kurtosis enclave rm -f ethlambda-assertoor
