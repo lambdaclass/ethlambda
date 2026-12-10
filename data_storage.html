@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-8adab4e5.js";
+            window.path_to_searchindex_js = "searchindex-93de23dc.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -594,6 +594,99 @@ merkleized into the state root, so its layout is fixed by the spec and holds onl
 <code>genesis_time</code>; the runtime <code>Config</code> adds the slot duration and the beacon fork
 schedule, which the node needs to schedule duties but which never enter a state
 root.</p>
+<h4 id="beacon-api-indexes"><a class="header" href="#beacon-api-indexes">Beacon API indexes</a></h4>
+<p>The Beacon API keeps its own indexes as additive <code>Metadata</code> rows, every key
+under <code>beacon_api/v1/</code> (<code>crates/storage/src/beacon_api_index.rs</code>). Additive
+keys rather than new tables: <code>DB_VERSION</code> stays 7, an older build opens the
+directory and never reads them, and no existing row changes.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key</th><th>Value</th><th>Written</th></tr>
+</thead>
+<tbody>
+<tr><td><code>beacon_api/v1/block/&lt;root&gt;</code></td><td><code>BlockSummary</code>: slot, proposer, parent, declared state root, body root, fork, signature (209 bytes)</td><td>in <code>insert_signed_block</code>’s own batch</td></tr>
+<tr><td><code>beacon_api/v1/slot/&lt;slot be&gt;/&lt;root&gt;</code></td><td>empty: every admitted block at a slot, any branch</td><td>same batch</td></tr>
+<tr><td><code>beacon_api/v1/parent/&lt;parent&gt;/&lt;slot be&gt;/&lt;root&gt;</code></td><td>empty: every admitted child of a block</td><td>same batch</td></tr>
+<tr><td><code>beacon_api/v1/state/&lt;state root&gt;</code></td><td><code>StateLocation</code>: the block whose stored state it is (or is advanced from), the state’s slot, block post-state or advanced</td><td>in the state writer’s batch for that state; visible before the commit from an in-memory map</td></tr>
+<tr><td><code>beacon_api/v1/execution/&lt;root&gt;</code></td><td><code>ExecutionVerdict</code>: not validated, valid, invalid</td><td>when the optimistic set or the gloas verdict map records one, and on validation, carried to the ancestors the validated payload builds on; a <code>VALID</code> is never downgraded to not validated</td></tr>
+<tr><td><code>beacon_api/v1/execution_promotion_cursor</code></td><td>the root an unfinished <code>valid</code> promotion resumes from (32 bytes); absent when none is unfinished</td><td>with the <code>valid</code> rows of the promotion that stopped, in one batch</td></tr>
+<tr><td><code>beacon_api/v1/pending_proposer/&lt;slot be&gt;&lt;proposer be&gt;</code></td><td>the roots of the blocks parked before import for that slot and proposer, at most two (32 or 64 bytes); empty when an earlier row did not read, which reads as unknown</td><td>in <code>insert_pending_block</code>’s own batch, for a block at or above the finalized slot; range-deleted below it once finality moves</td></tr>
+<tr><td><code>beacon_api/v1/pending_proposer_tracked</code></td><td><code>1</code> when the directory was created with the <code>pending_proposer</code> rows; otherwise the slot (8 bytes, big-endian) through which blocks an older build parked may have none</td><td>with the first metadata of a new beacon directory; at the first resume of a directory an older build wrote</td></tr>
+<tr><td><code>beacon_api/v1/index_state</code></td><td>revision, completeness, the backfill cursor, rows indexed</td><td>by the backfill</td></tr>
+</tbody>
+</table>
+</div>
+<p>The state-root row is keyed by the state’s <strong>canonical</strong> root
+(<code>BeaconState::compute_state_root</code>), never by the stored representation’s
+plain merkle root, which differs whenever import cached the root in the
+state’s <code>latest_block_header</code>. An advanced checkpoint anchor gets its own root,
+not its block’s declared one. A row says where a state was stored, not that
+it still is: a reader rebuilding it must still find the block’s state, which
+finalized-state pruning may have deleted (a <code>404</code>).</p>
+<p>A directory written before the indexes is indexed by
+<code>Store::backfill_beacon_api_index</code>, which the RPC server drives from a
+background task, <code>BACKFILL_BATCH</code> block rows at a time, never from a request.
+The cursor commits with the rows it covers, so a restart resumes rather than
+repeats. A block row is indexed only when the block is known to have been
+admitted: a <code>LiveChain</code> entry, a canonical <code>BlockRoots</code> row, or a stored
+state. A stored parent row is not enough: a block parked for its custody
+columns on a known parent has one and was never imported. Left out, then, is
+every parked block, and also a block on a branch that lost whose <code>LiveChain</code>
+entry and state finality pruned before the index existed; a block imported
+since is indexed by its import’s own batch. A reader of a block summary falls back to
+decoding the block row when the summary is missing, so an unindexed block is
+never reported absent.</p>
+<p>An older build writing into an indexed directory leaves its blocks without
+summaries while the index still reads complete.
+<code>Store::reconcile_beacon_api_index</code>, run once before the Beacon API serves,
+checks that the head, the justified and finalized checkpoints’ blocks and
+every <code>LiveChain</code> block have their summaries (an older build’s run moves the
+head onto, or leaves in <code>LiveChain</code>, every block it imports), and sends the
+backfill over the whole directory again when one does not. Until it finishes,
+<code>/eth/v1/beacon/headers</code> answers <code>503</code>.</p>
+<p>A <code>VALID</code> verdict reaches ancestors the chain actor’s own walk no longer
+covers. That walk follows the optimistic set and <code>LiveChain</code>, which finality
+prunes, so <code>Store::promote_durable_ancestors</code> carries it on through the
+stored blocks: a pre-gloas payload’s parent block, a gloas payload’s ancestor
+whose payload hash its bid names, turning each <code>not validated</code> record into
+<code>valid</code> until it meets one that is not <code>not validated</code>. One walk promotes at
+most 8192 ancestors. A walk that stops there with more to promote writes its
+<code>valid</code> rows and <code>beacon_api/v1/execution_promotion_cursor</code> in one batch (as
+does a walk stopped by a read that fails, so a later one retries it), so
+a <code>valid</code> prefix is never left in front of a <code>not validated</code> suffix that
+later walks, which stop at the first <code>valid</code> record, would never reach; each
+later promotion resumes from the cursor first, and the chain actor keeps
+calling it while the cursor is present (<code>Store::durable_verdicts_may_lag</code>).
+There is one cursor: a second walk stopping at the bound while it is taken
+leaves its remaining ancestors <code>not validated</code>, read as optimistic. A cursor
+row that does not read is kept as it is, never deleted or rewritten, since
+the promotion it records is unknown: walks meanwhile write their <code>valid</code> rows
+without it (it counts as the one unfinished promotion), the gate stays open,
+and the promotion resumes once the row reads again. An
+<code>invalid</code> record is read before the slot rule, so an invalidated block above
+finality is never reported validated.</p>
+<p>On resume, every pre-gloas block at or above the finalized block (the
+finalized block included) whose record is still <code>not validated</code> goes back
+into the in-memory optimistic set, so a block imported on <code>SYNCING</code> stays
+optimistic across a restart, to fork choice and to the Beacon API alike,
+until a <code>VALID</code> verdict clears it.</p>
+<p>The <code>pending_proposer</code> rows are what lets the publish endpoints’
+<code>consensus_and_equivocation</code> check see a competing block parked before import
+(no <code>LiveChain</code> entry) after a restart: on resume, the rows at or above the
+finalized slot refill the in-memory index (8192 keys at most). A key that
+bound drops or turns away, a row that does not read, or a scan that fails
+marks the index incomplete through that slot (every slot, for a failed scan),
+and the check then answers <code>503</code> for a slot it cannot vouch for rather than
+“no competitor”, until finality passes it.</p>
+<p>A directory an older build wrote has no <code>pending_proposer_tracked</code> row, and
+the blocks that build parked have no <code>pending_proposer</code> row. Their slots are
+not known without scanning every block, so the first resume marks the index
+incomplete through the head’s slot plus one and records that slot in the
+tracking row, which every later resume marks again while finality is at or
+below it. A proposal above that slot is never held back. A block the older
+build parked above it (a block far ahead of the head, during a sync) is not
+covered.</p>
 <h3 id="livechain"><a class="header" href="#livechain">LiveChain</a></h3>
 <p><code>slot ‖ root → parent_root</code>. A pure <strong>index</strong> for fork choice: it lets
 <code>get_live_chain()</code> build the <code>root → (slot, parent_root)</code> block tree without
@@ -754,9 +847,8 @@ write is not in the same atomic batch as the block’s import. A crash between
 the two leaves that one block without an unrealized-justification entry;
 <code>has_state</code> then skips re-importing it on resume, so nothing ever fills the
 row in afterward either. <code>get_voting_source</code> no longer treats that miss as
-fatal: it falls back to <code>store.beacon_justified_checkpoint()</code>, the way Prysm
-seeds a rebuilt node’s forkchoice store, and logs at <code>debug</code> rather than
-raising. That is safe because the fallback only affects whether the block
+fatal: it falls back to <code>store.beacon_justified_checkpoint()</code> and logs at
+<code>debug</code> rather than raising. That is safe because the fallback only affects whether the block
 counts as viable in <code>filter_block_tree</code> (<code>voting_source.epoch == store.justified.epoch</code> is always true for it), never how much weight it
 casts once it does. <code>is_ffg_competitive</code> still raises on a miss: nothing in
 production calls it.</p>
