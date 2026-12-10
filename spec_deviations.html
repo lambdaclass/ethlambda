@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-be2a0948.js";
+            window.path_to_searchindex_js = "searchindex-bcf8b41a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -988,6 +988,28 @@ block from the wrong proposer past its parent state’s lookahead, which the
 proposer precheck made before the call cannot.</li>
 <li><strong>Consequence:</strong> one KZG batch over the custody columns per <code>getBlobsV2</code>
 hit, on the blocking pool, between the answer and publication.</li>
+</ul>
+<h2 id="only-a-supernode-reconstructs-data-columns"><a class="header" href="#only-a-supernode-reconstructs-data-columns">Only a supernode reconstructs data columns</a></h2>
+<ul>
+<li><strong>The specification:</strong> fulu <code>das-core.md</code>, “Reconstruction and
+cross-seeding”: any node that has obtained at least half of a block’s
+columns SHOULD reconstruct the rest, and MUST expose a rebuilt column as if
+received over the network, sending it to its topic mesh when subscribed to
+the column’s subnet.</li>
+<li><strong>ethlambda:</strong> only a node whose custody set is every column
+(<code>custody_columns.len() == NUMBER_OF_COLUMNS</code>: <code>--supernode</code>, a
+<code>--custody-group-count</code> of <code>NUMBER_OF_CUSTODY_GROUPS</code>, or validators that
+raised it there) reconstructs (<code>crates/blockchain/src/beacon_reconstruction.rs</code>).
+A node custodying 64 to 127 columns never does, though it may hold half of a
+block’s columns. Rebuilt columns are also checked before they leave, as
+columns built from the execution client’s blobs are (see above).</li>
+<li><strong>Why:</strong> such a node is subscribed to its own custody subnets only, so most
+of what it rebuilt would be columns it neither stores nor can send to a
+mesh, and the recovery (a few hundred milliseconds of CPU per block with
+blobs) would buy it nothing it samples.</li>
+<li><strong>Consequence:</strong> on a network short of supernodes, a column whose every
+custodian missed it is recovered only by the supernodes that hold half the
+block, not also by the larger custody sets.</li>
 </ul>
 <h2 id="forkchoiceupdated-for-a-gloas-head"><a class="header" href="#forkchoiceupdated-for-a-gloas-head"><code>forkchoiceUpdated</code> for a gloas head</a></h2>
 <ul>

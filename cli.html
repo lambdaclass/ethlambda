@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-be2a0948.js";
+            window.path_to_searchindex_js = "searchindex-bcf8b41a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -312,6 +312,7 @@ from a normal build.</p>
 </thead>
 <tbody>
 <tr><td><code>--custody-group-count</code></td><td><code>CUSTODY_REQUIREMENT</code> (4)</td><td>The fewest custody groups this node custodies, advertised as the ENR’s <code>cgc</code> and <code>MetaData</code>’s <code>custody_group_count</code>. Validator custody can raise it (see below)</td></tr>
+<tr><td><code>--supernode</code></td><td>off</td><td>Custody every custody group (<code>NUMBER_OF_CUSTODY_GROUPS</code>, 128): subscribe to all 128 <code>data_column_sidecar</code> subnets, advertise <code>cgc=128</code>, store and serve every column, and rebuild a block’s missing columns from half of them (see <a href="./beacon_wire.html#data-column-sidecars">beacon_wire.md</a>). The same as <code>--custody-group-count 128</code>, and refused together with it. A node at 128 groups reconstructs whichever way it got there</td></tr>
 <tr><td><code>--execution-endpoint</code></td><td>none</td><td>Base URL of the execution client’s Engine API endpoint, e.g. <code>http://127.0.0.1:8551</code>. Must be given together with <code>--execution-jwt-secret</code></td></tr>
 <tr><td><code>--execution-jwt-secret</code></td><td>none</td><td>File holding the 32-byte hex JWT secret shared with the execution client</td></tr>
 <tr><td><code>--ethrex.*</code></td><td>see <a href="./ethrex.html#flags">Embedded ethrex</a></td><td>Only in a build with the <code>include-ethrex</code> feature: configure the ethrex that build runs in-process when <code>--execution-endpoint</code> is not given (data directory, network, sync mode, devp2p ports and bootnodes, the optional execution JSON-RPC and metrics servers), and are refused together with it</td></tr>
@@ -342,9 +343,12 @@ lookup finds a custodian at all.</p>
 a function of the node id <em>and</em> the count. Sidecars already on disk belong to
 the old set: nothing is corrupted, and nothing backfills the difference, so a
 start with more groups than the data directory held records the slot after the
-highest block it holds (the head’s or a side branch’s) and reports it in
-<code>Status</code> as <code>earliest_available_slot</code> (peers do not ask it for older columns of
-the new groups). The record is written only once the start is past its last
+highest block it holds (the head’s or a side branch’s), never earlier than the
+slot already recorded, and reports it in <code>Status</code> as <code>earliest_available_slot</code>
+while that slot is inside the column retention window (peers do not ask it for
+older columns of the new groups). Columns of groups a smaller count drops stay
+on disk, and are served by root and by range, until retention prunes them.
+The record is written only once the start is past its last
 fallible step, just before the chain actor spawns, so a start that fails
 earlier leaves it as it was.</p>
 <p><strong>Validator custody.</strong> Fulu <code>validator.md</code> has a node with validators attached

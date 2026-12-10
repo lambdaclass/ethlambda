@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-be2a0948.js";
+            window.path_to_searchindex_js = "searchindex-bcf8b41a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1045,7 +1045,7 @@ spec.</p>
 <tr><th>Name</th><th>Type</th><th>Usage</th><th>Sample collection event</th><th>Labels</th><th>Buckets</th></tr>
 </thead>
 <tbody>
-<tr><td><code>lean_data_columns_stored_total</code></td><td>Counter</td><td>Data column sidecars verified and written to <code>Table::DataColumns</code></td><td>On the chain actor storing a sidecar the p2p layer verified</td><td></td><td></td></tr>
+<tr><td><code>lean_data_columns_stored_total</code></td><td>Counter</td><td>Data column sidecars verified and written to <code>Table::DataColumns</code></td><td>On the chain actor storing sidecars the p2p layer verified, by the number written in one batch</td><td></td><td></td></tr>
 <tr><td><code>lean_data_columns_rejected_total</code></td><td>Counter</td><td>Sidecars the p2p layer’s chain checks dropped, by reason</td><td>On each drop in <code>beacon::column_checks</code>, except an already stored sidecar</td><td>reason=already_seen,malformed,future_slot,finalized,not_after_parent,unknown_proposer,bad_signature,wrong_proposer,finalized_not_ancestor,parent_not_ready,inclusion_proof,kzg,internal</td><td></td></tr>
 <tr><td><code>lean_data_column_kzg_verify_seconds</code></td><td>Histogram</td><td>Time spent in one KZG cell-proof batch verification: one sidecar’s cells in gossip validation, one sub-batch of at most 16 of one block’s sidecars in the chain checks, which for every sub-batch after a block’s first is how long it holds its <code>column_check_permits</code> permit (see <a href="beacon_wire.html#data-column-sidecars">Data column sidecars</a>), plus one observation per sidecar if that batch fails and each is re-verified alone</td><td>On each KZG batch verification, in gossip validation or the chain checks</td><td></td><td>0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0</td></tr>
 <tr><td><code>lean_data_column_fetch_failures_total</code></td><td>Counter</td><td><code>DataColumnsByRoot</code> lookups this node gave up on, by reason</td><td>On lookup abandonment</td><td>reason=no_peers,max_retries,peers_exhausted,no_custodian</td><td></td></tr>
@@ -1061,6 +1061,11 @@ spec.</p>
 <tr><td><code>lean_engine_blobs_to_columns_seconds</code></td><td>Histogram</td><td>Time to build custody data column sidecars from execution-client blobs</td><td>On each build that reaches the cell computation, off the actor thread</td><td></td><td>0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0</td></tr>
 <tr><td><code>lean_engine_blob_columns_refused_total</code></td><td>Counter</td><td>Data columns built from execution-client blobs that the chain checks refused, so neither published nor stored</td><td>On each built column refused, once; a column another route stored meanwhile is not counted</td><td>reason=kzg,wrong_proposer,inclusion_proof,… (the refusing rule’s label)</td><td></td></tr>
 <tr><td><code>lean_data_columns_from_execution_layer_total</code></td><td>Counter</td><td>Data column sidecars built from the execution client’s blobs, by what p2p did with them</td><td>On each hand-over, once per result, incremented by the column count</td><td>result=published,no_digest,already_seen,not_custody</td><td></td></tr>
+<tr><td><code>lean_data_column_reconstructions_total</code></td><td>Counter</td><td>A supernode’s data column reconstructions, per block, by outcome</td><td>On scheduling or turning one away, and once per run with how it ended (<code>read_failed</code>, <code>task_failed</code>, <code>check_failed</code> and <code>lost</code> are retried, up to three tries per block, as is a <code>reconstructed</code> run whose chain checks could not judge some column)</td><td>outcome=scheduled,complete,reconstructed,refused,failed,finalized,untracked,busy,read_failed,task_failed,check_failed,lost</td><td></td></tr>
+<tr><td><code>lean_data_columns_reconstructed_total</code></td><td>Counter</td><td>Data column sidecars rebuilt by reconstruction that passed the chain checks and were handed over</td><td>On each reconstruction that rebuilt something, by the column count</td><td></td><td></td></tr>
+<tr><td><code>lean_data_column_reconstruction_seconds</code></td><td>Histogram</td><td>Time to read a block’s stored columns, rebuild the missing ones and check them</td><td>On each reconstruction that ran</td><td></td><td>0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8</td></tr>
+<tr><td><code>lean_reconstructed_columns_refused_total</code></td><td>Counter</td><td>Rebuilt data columns the chain checks refused, so neither published nor stored</td><td>On each rebuilt column refused; one stored meanwhile is not counted</td><td>reason=kzg,… (the refusing rule’s label)</td><td></td></tr>
+<tr><td><code>lean_data_columns_from_reconstruction_total</code></td><td>Counter</td><td>Rebuilt data column sidecars of a block above the finalized checkpoint, by what p2p did with them</td><td>On each hand-over, once per result, incremented by the column count</td><td>result=published,no_digest,already_seen,not_custody</td><td></td></tr>
 </tbody>
 </table>
 </div>

@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-be2a0948.js";
+            window.path_to_searchindex_js = "searchindex-bcf8b41a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1125,12 +1125,12 @@ can serve every slot it has custodied:</p>
 </thead>
 <tbody>
 <tr><td><code>data_column_sidecars_by_root/1</code></td><td>a point lookup per identifier: the slot is recovered from <code>BlockHeaders</code> off the named root, then each requested column is read straight out of <code>Table::DataColumns</code></td></tr>
-<tr><td><code>data_column_sidecars_by_range/1</code></td><td>a prefix scan over the slot range, restricted to each slot’s canonical root (<code>BlockRoots</code>) and filtered to the requested columns</td></tr>
+<tr><td><code>data_column_sidecars_by_range/1</code></td><td>a point lookup per requested column of each slot’s canonical root (<code>BlockRoots</code>, read through one RocksDB snapshot so a reorg mid-plan cannot mix branches), every requested column inside the matrix, custodied today or not</td></tr>
 </tbody>
 </table>
 </div>
 <p>Restricting the range answer to the canonical root matters because
-<code>Table::DataColumns</code> is never pruned and gossip only asks that a sidecar’s
+<code>Table::DataColumns</code> keeps every branch’s columns until retention prunes them, and gossip only asks that a sidecar’s
 block name a known, finalized-descendant parent, not a canonical one: a live
 fork can leave both siblings’ columns stored at the same slot, and an
 unscoped scan would leak the losing side into every future range answer
@@ -1145,9 +1145,15 @@ or before the later slot from which a custody set grown at startup is complete
 merely-empty answer, the same
 distinction the block-range handler draws and for the same reason: an empty
 window this node’s canonical chain skipped is normal, but a window below where
-this node’s chain begins cannot be served from any point onward. That floor is
-the same value <code>Status</code> advertises as <code>earliest_available_slot</code>, so the refusal
-and the advertisement cannot disagree.
+this node’s chain begins cannot be served from any point onward. That floor
+(<code>beacon::handler::column_availability_floor</code>, also raised by retention
+pruning) is what <code>Status</code> advertises as <code>earliest_available_slot</code> while it
+falls inside the column retention window; once every column of the window is
+held, <code>Status</code> names the earliest block instead (see the <code>Status</code> paragraph
+below). A request arriving while the retention prune’s floor cannot be read
+(a failed read, a corrupt row) gets <code>SERVER_ERROR</code>; <code>Status</code> leaves that
+floor out, which changes nothing there, since the prune never passes the
+window’s first slot.
 <code>max_request_data_column_sidecars()</code> (<code>MAX_REQUEST_BLOCKS_DENEB * NUMBER_OF_COLUMNS</code>) bounds what one request may ask for; an answer over that
 is truncated, not refused, matching how the block protocols treat a peer
 built to an older, wider ceiling.</p>
@@ -1272,17 +1278,79 @@ known custody, once per lookup, since such a peer may hold more than it
 custodies. At mainnet’s
 <code>CUSTODY_REQUIREMENT</code> a peer holds 8 of 128 columns, so this is the difference
 between a request that can be answered and one that usually cannot.</p>
-<p>What this node deliberately does not do with its own slice of the matrix: it
-does not run <code>compute_matrix</code> or <code>recover_matrix</code> to reconstruct the rest of a
-block’s data from it, since reconstruction needs half of
-<code>NUMBER_OF_CUSTODY_GROUPS</code> and this node never holds more than its own
-sampling size; and, over req/resp, it does not cross-seed a verified column to
-a peer that never asked for it: every sidecar this node sends over
+<p>What a node does with its own slice of the matrix depends on its size. A node
+custodying fewer than half the columns cannot rebuild the rest (that needs half
+of <code>NUMBER_OF_COLUMNS</code>), so it does not try. A supernode, which custodies every
+column (<code>--supernode</code>, <code>--custody-group-count 128</code>, or validators that raised
+it there), does: fulu <code>das-core.md</code>’s “Reconstruction and cross-seeding” has a
+node holding half of a block’s columns rebuild the rest and expose them as if
+they had arrived over the network. A node custodying 64 to 127 columns could
+rebuild too, but is not subscribed to every column subnet, so it does not (see
+<a href="./spec_deviations.html">spec_deviations.md</a>). The chain actor schedules it the
+first time a block’s stored columns reach 64, and again from the per-slot
+redrive of a held block or envelope, which is what picks up a block whose
+columns were stored before a restart. A block gets one job at a time; a job
+that ends for good (rebuilt, complete by then, refused, unrecoverable) ends
+its tries, and one that fails for a reason that may pass (a store read, the
+blocking task, the hand-over) gives it another, up to three in all. At most
+64 jobs are queued or running at once; a block turned away for a full queue
+keeps its tries. Finality cancels the jobs of every block it passed, except
+the finalized block’s own:</p>
+<ul>
+<li>It waits until a sixth of the slot has gone by (2 s on mainnet), and at
+least a twelfth of a slot (1 s) after half the columns were in, so healthy
+gossip can deliver the rest first, including columns published late in the
+slot by design (gloas’s travel with the payload envelope, due half a slot
+in); a block more than <code>MAX_ASK_AGE_SLOTS</code> behind the clock (range sync) is
+rebuilt at once. After the wait, and after taking one of two permits, a
+block finality has passed meanwhile, or whose 128 columns have all arrived,
+is skipped with no work done.</li>
+<li>On the blocking pool it reads the stored columns, recovers every blob’s
+cells and proofs with <code>recover_cells_and_kzg_proofs</code> (one blob per rayon
+task, <code>state_transition::beacon::column_reconstruction</code>), and builds the
+missing sidecars in the block’s own shape (fulu: its header, commitments and
+inclusion proof; gloas: its root and slot).</li>
+<li>The rebuilt sidecars go through the chain checks a fetched column gets, KZG
+proofs included (in parallel 16-column sub-batches), before anything else
+sees them; a column that arrived meanwhile is dropped there.</li>
+<li>A block above the finalized checkpoint’s epoch start, the bound below
+which the column gossip rule ignores a sidecar, hands them to p2p as
+<code>SidecarOrigin::Reconstruction</code>, which records them in the seen cache,
+publishes them on their subnets and forwards them to the chain actor, as for
+the execution client’s columns. That holds however far behind the clock the
+block is: gossip has no other age bound. The finalized block’s own columns
+(a checkpoint anchor’s, whose envelope waits on them) go straight to the
+chain actor’s own mailbox: stored and the held envelope released, with
+nothing gossiped.</li>
+</ul>
+<p>Counted in <code>lean_data_column_reconstructions_total{outcome}</code>,
+<code>lean_data_columns_reconstructed_total</code>, <code>lean_data_column_reconstruction_seconds</code>,
+<code>lean_reconstructed_columns_refused_total{reason}</code> and, for what p2p did with
+them, <code>lean_data_columns_from_reconstruction_total{result}</code>.</p>
+<p>Over req/resp this node does not cross-seed a verified column to a peer that
+never asked for it: every sidecar it sends over
 <code>data_column_sidecars_by_{root,range}</code> leaves in direct answer to that peer’s
 own request. Gossip is the one path where the same column <em>is</em> an
 unsolicited push by design: an Accept verdict (see <a href="#gossip">Gossip</a> above)
 both hands the sidecar to the chain actor and re-propagates it to every mesh
 peer, whether or not any of them asked for it.</p>
+<p>Answers to both protocols are streamed from the store: the handler plans which
+stored rows answer the request (canonical root per slot for a range, the named
+roots for by-root, at most <code>MAX_REQUEST_DATA_COLUMN_SIDECARS</code> sidecars) without
+reading one, and the codec reads the rows by key, as stored, under the context
+bytes of each row’s own slot. It reads them in batches of at most 16 rows (and
+128 lookups, for a request that mostly misses) on the blocking pool, at most
+eight batches at once across every peer, each permit given back before the
+batch’s chunks are written; the next batch is read once the peer has taken
+this one. Every row is decoded there as its slot’s fork and checked to name
+the slot, block root and column it is keyed under. A row that fails to read,
+fails that check, or is too large for one chunk ends the answer: the chunks
+before it go out, then one <code>SERVER_ERROR</code> chunk (a terminal error after
+success chunks, which the phase0 responder rules allow), and the stream
+closes, so a corrupt row never goes out as <code>SUCCESS</code>. A column this node does
+not hold is left out. The range floor is the anchor, raised by the custody
+record and by retention pruning (see
+<a href="./data_storage.html#datacolumns">data_storage.md</a>).</p>
 <h3 id="what-is-not-wired-yet"><a class="header" href="#what-is-not-wired-yet">What is not wired yet</a></h3>
 <p>Serving both protocols is live, off the checkpoint-anchored store, and so is
 asking on both. A request
@@ -1354,7 +1422,15 @@ checkpoint from <code>Store::beacon_finalized_checkpoint</code>, and
 window above its anchor and the epoch’s first slot is not necessarily one it
 holds. A start that custodies more groups than the data directory held moves it
 later, to the slot after that start’s head: the new groups’ columns are held
-only from there (see <a href="#validator-custody">Validator custody</a>). Naming that slot tells a peer not to ask for anything older; naming zero
+only from there (see <a href="#validator-custody">Validator custody</a>), and so does
+retention pruning. Both apply only while that column floor is inside the
+column retention window (<code>max(current_epoch - MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS, FULU_FORK_EPOCH)</code> on): fulu’s
+<code>Status</code> v2 names the earliest available block, unless the node cannot serve
+every sidecar of the window, in which case it names the slot it can serve them
+from. So once every column of the window is held, <code>Status</code> names the anchor
+again, and pruning columns that have left the window does not move it, while
+<code>data_column_sidecars_by_range</code> still refuses below the column floor. Naming
+that slot tells a peer not to ask for anything older; naming zero
 would claim genesis is in reach. There is one window where <code>beacon_head</code> answers
 <code>None</code>, between <code>init_beacon</code> seeding <code>KEY_HEAD</code> and fork choice inserting the
 block that root names, and every field but the fork digest falls back to zero
@@ -1439,7 +1515,9 @@ inside the held set.</li>
 which understates nothing a peer relies on: a peer reading only the record
 asks this node for fewer columns than it holds.</li>
 <li><strong>No backfill.</strong> After a start that grew the set, <code>earliest_available_slot</code>
-stays at that start’s slot rather than moving back as a backfill would let it.</li>
+stays at that start’s slot (until the retention window has moved past it)
+rather than moving back as a backfill would let it. A later start that grows
+the set again never moves the recorded slot back either.</li>
 </ul>
 <h2 id="metrics"><a class="header" href="#metrics">Metrics</a></h2>
 <div class="table-wrapper">
