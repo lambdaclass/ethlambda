@@ -22,6 +22,7 @@ pub(crate) mod blocks;
 pub(crate) mod builder_client;
 pub(crate) mod builder_config;
 pub(crate) mod builder_flow;
+pub(crate) mod builder_preferences;
 pub(crate) mod builders;
 pub(crate) mod config;
 pub(crate) mod envelopes;
@@ -92,6 +93,11 @@ pub(crate) enum ApiError {
     /// A request body in an encoding this endpoint does not take (415). A
     /// client that posted SSZ and gets this one falls back to JSON.
     UnsupportedMediaType(&'static str),
+    /// An endpoint the specification lets a node leave unimplemented (501),
+    /// such as the distributed-validator selection endpoints.
+    NotImplemented(&'static str),
+    /// An `Accept` header refusing every encoding the endpoint serves (406).
+    NotAcceptable(&'static str),
 }
 
 impl From<IdError> for ApiError {
@@ -112,6 +118,8 @@ impl IntoResponse for ApiError {
             ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m.into()),
             ApiError::ServiceUnavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m.into()),
             ApiError::UnsupportedMediaType(m) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, m.into()),
+            ApiError::NotImplemented(m) => (StatusCode::NOT_IMPLEMENTED, m.into()),
+            ApiError::NotAcceptable(m) => (StatusCode::NOT_ACCEPTABLE, m.into()),
         };
         let body = serde_json::json!({ "code": status.as_u16(), "message": message });
         let mut response = crate::json_response(body);
@@ -131,18 +139,27 @@ impl BodyEncoding {
     /// An absent `Content-Type` is read as JSON, which is what every client
     /// that predates SSZ submission sends. Anything else is a 415 rather than a
     /// guess, so a client that tries SSZ first (prysm) learns this node wants
-    /// the other.
+    /// the other. The media type is matched ignoring ASCII case, as RFC 9110
+    /// has it (`Application/JSON` is JSON), and its parameters are ignored. A
+    /// value that is not visible ASCII names no media type, so it is a 415
+    /// too, not read as an absent header.
     pub(crate) fn from_headers(headers: &axum::http::HeaderMap) -> Result<Self, ApiError> {
-        let content_type = headers
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| value.split(';').next().unwrap_or("").trim());
-        match content_type {
-            None | Some("application/json") => Ok(Self::Json),
-            Some(crate::SSZ_CONTENT_TYPE) => Ok(Self::Ssz),
-            Some(_) => Err(ApiError::UnsupportedMediaType(
+        let unsupported = || {
+            ApiError::UnsupportedMediaType(
                 "Content-Type must be application/json or application/octet-stream",
-            )),
+            )
+        };
+        let Some(raw) = headers.get(axum::http::header::CONTENT_TYPE) else {
+            return Ok(Self::Json);
+        };
+        let content_type = raw.to_str().map_err(|_| unsupported())?;
+        let media_type = content_type.split(';').next().unwrap_or("").trim();
+        if media_type.eq_ignore_ascii_case("application/json") {
+            Ok(Self::Json)
+        } else if media_type.eq_ignore_ascii_case(crate::SSZ_CONTENT_TYPE) {
+            Ok(Self::Ssz)
+        } else {
+            Err(unsupported())
         }
     }
 
@@ -228,6 +245,7 @@ pub(crate) fn routes(version: &'static str, peer_id: String) -> Router<Store> {
         .merge(config::routes())
         .merge(node::routes(version, peer_id))
         .merge(validator::routes())
+        .merge(builder_preferences::routes())
         .merge(registrations::routes())
         .merge(pool::routes())
         .merge(operations::routes())
@@ -258,6 +276,16 @@ mod tests {
         assert_eq!(json["message"], "block not found");
     }
 
+    #[tokio::test]
+    async fn not_implemented_is_a_501_in_the_beacon_shape() {
+        let response = ApiError::NotImplemented("not supported").into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], 501);
+        assert_eq!(json["message"], "not supported");
+    }
+
     #[test]
     fn a_malformed_id_is_a_400_and_an_absent_one_a_404() {
         assert_eq!(
@@ -268,6 +296,76 @@ mod tests {
             ApiError::from(IdError::NotFound).into_response().status(),
             axum::http::StatusCode::NOT_FOUND
         );
+    }
+
+    fn content_type(value: axum::http::HeaderValue) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::CONTENT_TYPE, value);
+        headers
+    }
+
+    /// Media types are matched ignoring ASCII case, with parameters and the
+    /// space around them ignored; an absent header is JSON.
+    #[test]
+    fn a_body_encoding_is_read_from_the_content_type_in_any_case() {
+        assert_eq!(
+            BodyEncoding::from_headers(&axum::http::HeaderMap::new()).unwrap(),
+            BodyEncoding::Json
+        );
+        for (value, expected) in [
+            ("application/json", BodyEncoding::Json),
+            ("Application/JSON", BodyEncoding::Json),
+            ("APPLICATION/JSON", BodyEncoding::Json),
+            ("Application/JSON; charset=utf-8", BodyEncoding::Json),
+            ("  application/json ;charset=UTF-8", BodyEncoding::Json),
+            ("application/octet-stream", BodyEncoding::Ssz),
+            ("Application/Octet-Stream", BodyEncoding::Ssz),
+            ("APPLICATION/OCTET-STREAM; q=1", BodyEncoding::Ssz),
+        ] {
+            let headers = content_type(axum::http::HeaderValue::from_static(value));
+            assert_eq!(
+                BodyEncoding::from_headers(&headers).unwrap(),
+                expected,
+                "{value}"
+            );
+        }
+    }
+
+    /// Any other media type, one that merely starts like an accepted one
+    /// included, and a value that is not visible ASCII are a 415.
+    #[test]
+    fn an_unsupported_or_unreadable_content_type_is_a_415() {
+        for value in [
+            "",
+            "text/plain",
+            "Text/Plain",
+            "application/jsonx",
+            "Application/JSONX",
+            "application/octet-streamjunk",
+            "application/json-seq",
+            "multipart/form-data",
+        ] {
+            let headers = content_type(axum::http::HeaderValue::from_static(value));
+            let err = BodyEncoding::from_headers(&headers).unwrap_err();
+            assert_eq!(
+                err.into_response().status(),
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{value:?}"
+            );
+        }
+        for bytes in [
+            &b"application/json\xff"[..],
+            &b"\xe9application/octet-stream"[..],
+        ] {
+            let value = axum::http::HeaderValue::from_bytes(bytes).unwrap();
+            assert!(value.to_str().is_err(), "not visible ASCII");
+            let err = BodyEncoding::from_headers(&content_type(value)).unwrap_err();
+            assert_eq!(
+                err.into_response().status(),
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{bytes:?}"
+            );
+        }
     }
 
     #[test]

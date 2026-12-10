@@ -621,6 +621,156 @@ async fn a_bid_won_block_is_served_as_ssz_too() {
     assert_eq!(block.body.signed_execution_payload_bid, bid);
 }
 
+/// A self-built production for [`SLOT`] with a graffiti of its own, so each
+/// builds a block of its own, wanted back bare as SSZ. `flag` is a raw query
+/// suffix such as `&skip_randao_verification`.
+fn graffiti_production(reveal: BlsSignature, flag: &str, graffiti: usize) -> Request<Body> {
+    Request::post(format!(
+        "/eth/v4/validator/blocks/{SLOT}?randao_reveal=0x{}&include_payload=false&graffiti=0x{:02x}{}{flag}",
+        hex::encode(reveal.0),
+        graffiti,
+        "00".repeat(31)
+    ))
+    .header("eth-consensus-version", "gloas")
+    .header("content-type", "application/json")
+    .header("accept", "application/octet-stream")
+    .body(Body::from(builder_config(0, 100)))
+    .unwrap()
+}
+
+fn produced_root(reply: &Reply) -> H256 {
+    BeaconBlock::from_ssz_bytes(&reply.body)
+        .unwrap()
+        .hash_tree_root()
+}
+
+/// The status `GET .../execution_payload_envelopes/{SLOT}/{root}` answers.
+async fn envelope_status(app: &Router, root: H256) -> StatusCode {
+    let request = Request::get(format!(
+        "/eth/v1/validator/execution_payload_envelopes/{SLOT}/{root:?}"
+    ))
+    .body(Body::empty())
+    .unwrap();
+    send(app, request).await.status
+}
+
+/// Once verified productions fill the payload cache (replays of the reveal,
+/// which anyone can make once the proposer's first block of the epoch is
+/// gossiped), another verified one is still a 200 and is cached: it evicts
+/// the oldest verified production, and every other one is still served.
+#[tokio::test]
+async fn a_verified_production_past_the_cache_bound_is_served_and_evicts_the_oldest() {
+    let world = World::proposing();
+    let engine = fake_engine(GWEI, false).await;
+    let app = world.app(Some(&engine));
+    let reveal = randao_reveal(&world.advanced());
+
+    let mut roots = Vec::new();
+    for i in 0..super::MAX_CACHED_PAYLOADS {
+        let reply = send(&app, graffiti_production(reveal, "", i)).await;
+        assert_eq!(reply.status, StatusCode::OK, "production {i}");
+        roots.push(produced_root(&reply));
+    }
+    let distinct: std::collections::HashSet<_> = roots.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        roots.len(),
+        "every production is a block of its own"
+    );
+
+    let past_bound = graffiti_production(reveal, "", super::MAX_CACHED_PAYLOADS);
+    let reply = send(&app, past_bound).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let newest = produced_root(&reply);
+    assert_eq!(envelope_status(&app, newest).await, StatusCode::OK);
+    assert_eq!(
+        envelope_status(&app, roots[0]).await,
+        StatusCode::NOT_FOUND,
+        "the oldest made room"
+    );
+    for root in &roots[1..] {
+        assert_eq!(
+            envelope_status(&app, *root).await,
+            StatusCode::OK,
+            "{root:?} is still served"
+        );
+    }
+}
+
+/// Unverified productions (`skip_randao_verification`, which anyone may ask
+/// for) filling the payload cache do not keep a proposer whose reveal
+/// verifies out, and the ones that follow do not evict its production: they
+/// only rotate among themselves.
+#[tokio::test]
+async fn unverified_productions_cannot_crowd_out_a_verified_one() {
+    use ethlambda_state_transition::beacon::bls::G2_POINT_AT_INFINITY;
+
+    let world = World::proposing();
+    let engine = fake_engine(GWEI, false).await;
+    // One router for every request, so they all share its cache.
+    let app = world.app(Some(&engine));
+    let infinity = BlsSignature(G2_POINT_AT_INFINITY);
+    let skip = "&skip_randao_verification";
+
+    let mut unverified = Vec::new();
+    for i in 0..super::MAX_CACHED_PAYLOADS {
+        let reply = send(&app, graffiti_production(infinity, skip, i)).await;
+        assert_eq!(reply.status, StatusCode::OK, "unverified production {i}");
+        unverified.push(produced_root(&reply));
+    }
+
+    let reveal = randao_reveal(&world.advanced());
+    let reply = send(
+        &app,
+        graffiti_production(reveal, "", super::MAX_CACHED_PAYLOADS),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    let honest = produced_root(&reply);
+    assert_eq!(envelope_status(&app, honest).await, StatusCode::OK);
+    assert_eq!(
+        envelope_status(&app, unverified[0]).await,
+        StatusCode::NOT_FOUND,
+        "the oldest unverified production made room"
+    );
+    assert_eq!(envelope_status(&app, unverified[1]).await, StatusCode::OK);
+
+    // A second flood, every request a block of its own, rotates the first
+    // one out entirely and leaves the verified production served.
+    let mut flood = Vec::new();
+    for i in 1..=super::MAX_CACHED_PAYLOADS {
+        let graffiti = super::MAX_CACHED_PAYLOADS + i;
+        let reply = send(&app, graffiti_production(infinity, skip, graffiti)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "unverified production {graffiti}"
+        );
+        flood.push(produced_root(&reply));
+    }
+    assert_eq!(envelope_status(&app, honest).await, StatusCode::OK);
+    for root in &unverified {
+        assert_eq!(
+            envelope_status(&app, *root).await,
+            StatusCode::NOT_FOUND,
+            "{root:?} was rotated out"
+        );
+    }
+    assert_eq!(
+        envelope_status(&app, flood[0]).await,
+        StatusCode::NOT_FOUND,
+        "the flood's own oldest made room for its last"
+    );
+    for root in &flood[1..] {
+        assert_eq!(envelope_status(&app, *root).await, StatusCode::OK);
+    }
+}
+
 #[tokio::test]
 async fn nothing_is_cached_for_a_bid_block_and_a_self_build_envelope_for_it_is_refused() {
     let world = World::proposing();
@@ -1517,7 +1667,8 @@ async fn preferences_with_a_bad_header_type_body_or_count_are_refused() {
 // ---------------------------------------------------------------------------
 
 /// Every new route answers something other than a 500 through the layer set
-/// the production server applies, and the phase-2 route does not exist.
+/// the production server applies, `builder_preferences` among them: without
+/// its required `Eth-Consensus-Version` it is the endpoint's own 400.
 #[tokio::test]
 async fn the_new_routes_are_wired_with_the_production_layers() {
     use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
@@ -1558,7 +1709,7 @@ async fn the_new_routes_are_wired_with_the_production_layers() {
             .unwrap(),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

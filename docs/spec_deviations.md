@@ -263,8 +263,15 @@ from the Beacon API, and no other way.
   so a factor of 100 is parity). The local build wins a tie, and
   `shouldOverrideBuilder` from the execution client is honored. With no
   execution client, or a failed local build, the best viable bid is taken.
-- **What it does not do:** the `builders` entries are decoded and ignored, so
-  no builder is asked for a bid over HTTP and no `Eth-Builder-Url` is returned.
+- **What it does not do:** the `builders` entries are decoded and not
+  consulted, so no builder is asked for a bid over HTTP and no
+  `Eth-Builder-Url` is returned (tracked in issue #929). The validator client
+  side is done: `ethlambda validator` resolves each key's builder configuration
+  (keymanager `builder_config`) and sends every builder in it with the
+  proposer's `SignedBuilderRequestAuth` for the slot, so a beacon node that does
+  ask builders gets what it needs, and this one will once #929 lands. Its
+  `builder_preferences` forwarding is served (`POST
+  /eth/v1/validator/builder_preferences`).
   Gossip bids are not filtered by `builder_pubkeys` either, since the Beacon API
   puts that list on each entry and it governs only that entry's own bid.
   `Eth-Consensus-Block-Value` stays `0`, because the consensus reward is not
@@ -280,6 +287,23 @@ from the Beacon API, and no other way.
   API client is a separate crate with its own failure modes and timeouts, and
   is left for a later phase for gloas. Fulu's builder API (MEV-Boost) is now
   served (`produceBlockV3` and `blinded_blocks`); gloas's is not.
+
+## `builder_preferences`: only publicly routable builders by default
+
+- **The specification:** `POST /eth/v1/validator/builder_preferences` has the
+  beacon node submit each entry to the builder its `url` names, and answer
+  `200` when every one was accepted.
+- **ethlambda:** the same, within an egress policy: a builder whose host
+  resolves to any address that is not publicly routable (loopback, private,
+  link-local, shared, documentation and other reserved ranges, IPv6 forms
+  embedding one) fails that entry, unless the node runs with
+  `--allow-private-builder-urls`. A URL with credentials, a query or a
+  fragment fails too, redirects are not followed, and a submission is bounded
+  in concurrency and time (see [rpc.md](./rpc.md#builder-preferences)).
+- **Why:** the URLs come from the request, so without the check a caller could
+  have the node open connections into its own network (cloud metadata
+  services, admin ports). Builders on public networks are unaffected; a devnet
+  opts in.
 
 ## Builder bids: the fee recipient is not checked
 
@@ -450,18 +474,19 @@ from the Beacon API, and no other way.
   the market's lock, and the limit holds however many of one builder's bids
   are in validation at once. A configurable minimum increment is a follow-up.
 
-## `skip_randao_verification` is ignored
+## `skip_randao_verification` takes no value
 
-- **The specification:** `produceBlockV4`'s `skip_randao_verification` lets a
-  caller skip the node's check of `randao_reveal`; when it is set, the reveal
-  must be the point at infinity.
-- **ethlambda:** the parameter is accepted and not honored. The block's state
-  root comes from running it through the state transition, which verifies the
-  reveal, so the endpoint checks the reveal against the slot's proposer up front
-  and answers `400` (`invalid randao_reveal`) for one that does not verify,
-  infinity included.
-- **Consequence:** a caller cannot get a block without a real reveal. Every
-  caller this client knows of (including its own validator client) sends one.
+- **The specification:** `produceBlockV3`'s and `produceBlockV4`'s
+  `skip_randao_verification` lets a caller skip the node's check of
+  `randao_reveal`; when it is set, the reveal must be the point at infinity.
+- **ethlambda:** honored, read the way Lighthouse reads it: the flag is
+  present without a value (`?skip_randao_verification` or
+  `?skip_randao_verification=`), and the reveal must then be the point at
+  infinity, which is not verified. A value (`=true` included) is a `400`
+  rather than a guess, and so is the flag with a real reveal, which would
+  otherwise produce a block against a reveal nothing checked. Without the flag
+  the reveal is checked against the slot's proposer up front, a `400`
+  (`invalid randao_reveal`) when it does not verify.
 
 ## A pre-gloas head counts as FULL in `attestation_data.index`
 

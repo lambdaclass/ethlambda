@@ -229,6 +229,11 @@ pub struct BlockRequest {
     /// builder proposals, or `u64::MAX` with `--self-build-only`. Not sent
     /// before gloas, where no endpoint takes it.
     pub builder_min_bid: u64,
+    /// The builders a gloas block request asks for a bid (`produceBlockV4`'s
+    /// `builders`): the proposer's resolved builder configuration, each entry
+    /// with its `BuilderRequestAuth` signed for this slot. Empty before gloas,
+    /// with `--self-build-only`, and for a validator that names none.
+    pub builders: Vec<ethlambda_types::beacon::builder::BuilderEntry>,
 }
 
 /// What became of a published block.

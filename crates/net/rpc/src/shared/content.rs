@@ -23,33 +23,121 @@ pub(crate) enum Encoding {
 impl Encoding {
     /// Read an `Accept` header, defaulting to JSON.
     ///
-    /// Ranked by the `q` weight the header gives each type, since a client that
-    /// accepts both states its preference that way and ignoring it would serve
-    /// SSZ to a caller who merely tolerates it. An absent, wildcard or unknown
-    /// type is JSON: it is the encoding every consumer can read.
+    /// [`Self::negotiate`]'s choice, or JSON where it finds none: a route that
+    /// has no `406` of its own serves the encoding every consumer can read to
+    /// a header it cannot satisfy, as it always has.
     pub(crate) fn from_accept(accept: Option<&str>) -> Self {
+        Self::negotiate(accept).unwrap_or(Encoding::Json)
+    }
+
+    /// The encoding an `Accept` header asks for, or `None` when it accepts
+    /// neither (RFC 9110, 12.5.1), which a route answers with a `406`.
+    ///
+    /// Each encoding is weighed by the most specific media range that names
+    /// it: its own type, then `application/*`, then `*/*`. So
+    /// `application/json;q=0, application/*` refuses JSON and accepts SSZ, and
+    /// a type weighted `q=0` is refused even where a wildcard would accept
+    /// it. The higher weight wins, ranked so that a client that accepts both
+    /// but prefers one gets that one. On a tie the more specific range wins,
+    /// then the one listed first, then JSON, so `*/*` alone is JSON. An absent
+    /// header is JSON; one naming neither type, nor a wildcard covering them,
+    /// accepts neither.
+    pub(crate) fn negotiate(accept: Option<&str>) -> Option<Self> {
         let Some(accept) = accept else {
-            return Encoding::Json;
+            return Some(Encoding::Json);
         };
 
-        let mut best = (Encoding::Json, -1.0f32);
-        for entry in accept.split(',') {
+        let mut json = Acceptance::default();
+        let mut ssz = Acceptance::default();
+        for (position, entry) in accept.split(',').enumerate() {
             let mut parts = entry.split(';');
-            let media = parts.next().unwrap_or("").trim();
-            let encoding = match media {
-                "application/octet-stream" => Encoding::Ssz,
-                "application/json" => Encoding::Json,
-                _ => continue,
-            };
-            let weight = parts
-                .find_map(|p| p.trim().strip_prefix("q=")?.parse::<f32>().ok())
-                .unwrap_or(1.0);
-            if weight > best.1 {
-                best = (encoding, weight);
+            let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            if media.is_empty() {
+                continue;
             }
+            let weight = parts
+                .find_map(|p| {
+                    let p = p.trim();
+                    let value = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))?;
+                    value.trim().parse::<f32>().ok()
+                })
+                .unwrap_or(1.0);
+            // A malformed or out-of-range weight reads as the nearest valid
+            // one; NaN as a refusal.
+            let weight = if weight.is_nan() {
+                0.0
+            } else {
+                weight.clamp(0.0, 1.0)
+            };
+            json.consider(&media, "application/json", weight, position);
+            ssz.consider(&media, crate::SSZ_CONTENT_TYPE, weight, position);
         }
 
-        best.0
+        let (json_weight, ssz_weight) = (json.weight(), ssz.weight());
+        if json_weight <= 0.0 && ssz_weight <= 0.0 {
+            return None;
+        }
+        let prefer_ssz =
+            ssz_weight > json_weight || (ssz_weight == json_weight && ssz.ranks_before(&json));
+        Some(if prefer_ssz {
+            Encoding::Ssz
+        } else {
+            Encoding::Json
+        })
+    }
+}
+
+/// The most specific media range an `Accept` header names one type by.
+#[derive(Debug, Default, Clone, Copy)]
+struct Acceptance {
+    /// How specific the range is: 3 for the type itself, 2 for its
+    /// `type/*`, 1 for `*/*`, 0 when no range names it.
+    specificity: u8,
+    weight: f32,
+    /// Where in the header the range is, for a tie.
+    position: usize,
+}
+
+impl Acceptance {
+    /// Take `media` (weighted `weight`, at `position`) as the range naming
+    /// `media_type` if it names it at all and is at least as specific as the
+    /// one held. Of two equally specific ranges the higher weight counts.
+    fn consider(&mut self, media: &str, media_type: &str, weight: f32, position: usize) {
+        let family = media_type.split('/').next().unwrap_or("");
+        let specificity = if media == media_type {
+            3
+        } else if media.strip_suffix("/*") == Some(family) {
+            2
+        } else if media == "*/*" {
+            1
+        } else {
+            return;
+        };
+        let replaces = specificity > self.specificity
+            || (specificity == self.specificity && weight > self.weight);
+        if replaces {
+            *self = Self {
+                specificity,
+                weight,
+                position,
+            };
+        }
+    }
+
+    /// The weight the header gives the type: `0` when no range names it.
+    fn weight(&self) -> f32 {
+        if self.specificity == 0 {
+            0.0
+        } else {
+            self.weight
+        }
+    }
+
+    /// Whether this type wins a tie in weight against `other`: named by a more
+    /// specific range, or by one listed earlier.
+    fn ranks_before(&self, other: &Self) -> bool {
+        (self.specificity, std::cmp::Reverse(self.position))
+            > (other.specificity, std::cmp::Reverse(other.position))
     }
 }
 
@@ -104,6 +192,76 @@ mod tests {
             Encoding::from_accept(Some("application/octet-stream;q=0.1,application/json")),
             Encoding::Json
         );
+    }
+
+    /// `q=0` refuses a type: SSZ weighted zero is never served, whatever else
+    /// the header lists, and JSON weighted zero loses to SSZ.
+    #[test]
+    fn a_zero_weight_is_never_chosen() {
+        assert_eq!(
+            Encoding::from_accept(Some("application/octet-stream;q=0")),
+            Encoding::Json
+        );
+        assert_eq!(
+            Encoding::from_accept(Some("application/octet-stream; q=0, text/html")),
+            Encoding::Json
+        );
+        assert_eq!(
+            Encoding::from_accept(Some("application/json;q=0,application/octet-stream;q=0.5")),
+            Encoding::Ssz
+        );
+    }
+
+    /// Both types refused, or neither named: nothing acceptable, which a route
+    /// with a `406` answers with one and every other route as JSON.
+    #[test]
+    fn a_header_accepting_neither_type_negotiates_nothing() {
+        for accept in [
+            "application/json;q=0, application/octet-stream;q=0",
+            "application/*;q=0",
+            "*/*;q=0",
+            "text/html",
+            "application/json;q=0",
+        ] {
+            assert_eq!(Encoding::negotiate(Some(accept)), None, "{accept}");
+            assert_eq!(
+                Encoding::from_accept(Some(accept)),
+                Encoding::Json,
+                "{accept}"
+            );
+        }
+        assert_eq!(Encoding::negotiate(None), Some(Encoding::Json));
+    }
+
+    /// The most specific range naming a type decides its weight, so a type
+    /// refused by name stays refused under a wildcard that accepts its family.
+    #[test]
+    fn the_most_specific_range_decides_a_types_weight() {
+        for (accept, expected) in [
+            ("application/json;q=0, application/*;q=1", Encoding::Ssz),
+            ("application/json;q=0, */*", Encoding::Ssz),
+            (
+                "application/octet-stream;q=0, application/*",
+                Encoding::Json,
+            ),
+            ("application/*", Encoding::Json),
+            ("application/octet-stream, */*", Encoding::Ssz),
+            ("*/*, application/octet-stream", Encoding::Ssz),
+            ("application/octet-stream, application/json", Encoding::Ssz),
+            ("application/json, application/octet-stream", Encoding::Json),
+            ("Application/Octet-Stream", Encoding::Ssz),
+            (
+                "application/json; charset=utf-8;q=0.5, application/octet-stream;q=0.4",
+                Encoding::Json,
+            ),
+        ] {
+            assert_eq!(
+                Encoding::negotiate(Some(accept)),
+                Some(expected),
+                "{accept}"
+            );
+            assert_eq!(Encoding::from_accept(Some(accept)), expected, "{accept}");
+        }
     }
 
     #[test]

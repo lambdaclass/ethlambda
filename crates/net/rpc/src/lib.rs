@@ -355,6 +355,12 @@ pub struct BeaconApiHandles {
     /// When block production skips the builder for a local block
     /// (`--builder-fallback-*`). Unused without a builder.
     pub builder_fallback: FallbackThresholds,
+    /// `--allow-private-builder-urls`: whether `builder_preferences` may
+    /// forward to a builder whose address is not publicly routable (loopback,
+    /// private, link-local and the like). Off by default, since the URLs come
+    /// from the request; a devnet whose builders sit on private addresses
+    /// turns it on.
+    pub allow_private_builder_urls: bool,
 }
 
 /// Start the HTTP servers for a beacon node.
@@ -391,6 +397,9 @@ pub async fn start_beacon_rpc_server(
         .layer(Extension(handles.engine))
         .layer(Extension(handles.events))
         .layer(Extension(handles.identity))
+        .layer(Extension(beacon::builder_preferences::BuilderEgress::new(
+            handles.allow_private_builder_urls,
+        )))
         .layer(Extension(beacon::graffiti::OwnVersion(Arc::new(
             handles.client_version,
         ))));
@@ -834,6 +843,29 @@ pub(crate) mod test_utils {
             g2: chain[1],
             g3: chain[2],
         }
+    }
+
+    /// [`gloas_fixture`] with `g2` as the head and `state` as its post-state.
+    ///
+    /// `g2` builds on `g1`'s payload, which has no verdict, so the head is
+    /// optimistic by the Beacon API's rule for a gloas block
+    /// ([`crate::shared::optimistic::block_is_optimistic`]) although it never
+    /// joined the optimistic set (`Store::is_beacon_optimistic`): the case
+    /// where reading the set alone answers wrongly. Returns the store and
+    /// `g2`'s root.
+    pub(crate) fn optimistic_gloas_head(state: BeaconState) -> (Store, H256) {
+        let GloasFixture { mut store, g2, .. } = gloas_fixture();
+        let (root, _slot) = g2;
+        store.insert_state(root, state).expect("insert state");
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(root))
+            .expect("set head");
+        assert!(!store.is_beacon_optimistic(root), "not in the set");
+        assert!(
+            crate::shared::optimistic::block_is_optimistic(&store, root),
+            "optimistic by the gloas rule"
+        );
+        (store, root)
     }
 
     /// A signed envelope for `root` with every other field at its zero value.

@@ -6,11 +6,11 @@
 //! import and tick, so no message to the actor is needed.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -32,6 +32,7 @@ use ethlambda_types::{
     primitives::H256,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use ethlambda_network_api::{AttachedValidators, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
@@ -76,6 +77,43 @@ pub(crate) fn routes() -> Router<Store> {
             "/eth/v1/validator/prepare_beacon_proposer",
             post(post_prepare_beacon_proposer),
         )
+        .route(
+            "/eth/v1/validator/beacon_committee_selections",
+            post(post_beacon_committee_selections),
+        )
+        .route(
+            "/eth/v1/validator/sync_committee_selections",
+            post(post_sync_committee_selections),
+        )
+        .layer(Extension(AttestationDataFlight::default()))
+}
+
+/// `POST /eth/v1/validator/beacon_committee_selections`: a distributed
+/// validator middleware's combined selection proofs. The Beacon API lets a
+/// consensus client leave it unimplemented ("Consensus clients need not
+/// support this endpoint and may return a 501"), and this node does: the
+/// middleware sits between the validator client and the beacon node, and
+/// answers this call itself.
+///
+/// Deliberately takes no body extractor, so nothing a caller sends is read or
+/// buffered just to be refused.
+async fn post_beacon_committee_selections() -> Response {
+    ApiError::NotImplemented(
+        "beacon_committee_selections is served by distributed validator middleware, not by \
+         this beacon node",
+    )
+    .into_response()
+}
+
+/// `POST /eth/v1/validator/sync_committee_selections`: the sync committee
+/// counterpart of [`post_beacon_committee_selections`], left unimplemented
+/// for the same reason and refused the same way, without reading the body.
+async fn post_sync_committee_selections() -> Response {
+    ApiError::NotImplemented(
+        "sync_committee_selections is served by distributed validator middleware, not by \
+         this beacon node",
+    )
+    .into_response()
 }
 
 #[derive(Debug, Serialize)]
@@ -138,7 +176,8 @@ fn sync_duties(
     let clock_period =
         compute_sync_committee_period(compute_epoch_at_slot(crate::beacon::node::wall_slot(store)));
     let requested_period = compute_sync_committee_period(epoch);
-    if requested_period < head_period || requested_period > head_period.max(clock_period) + 1 {
+    let latest_period = head_period.max(clock_period).saturating_add(1);
+    if requested_period < head_period || requested_period > latest_period {
         return Err(ApiError::BadRequest(
             "epoch is outside the sync committee periods the node serves duties for",
         ));
@@ -148,10 +187,16 @@ fn sync_duties(
     // head is behind the clock) is read from a copy of the head advanced to
     // the first epoch of the period before it, whose `next_sync_committee` is
     // the requested one.
-    let state = if requested_period <= head_period + 1 {
+    let state = if requested_period <= head_period.saturating_add(1) {
         head_state
     } else {
-        let first_epoch = (requested_period - 1) * preset::epochs_per_sync_committee_period();
+        // Past the branch above `requested_period >= head_period + 2`, so the
+        // subtraction cannot underflow; the product is bounded by the wall
+        // clock's period, checked above, but is checked all the same.
+        let first_epoch = requested_period
+            .saturating_sub(1)
+            .checked_mul(preset::epochs_per_sync_committee_period())
+            .ok_or(ApiError::BadRequest("epoch is out of range"))?;
         state_for_epoch(store, head_root, first_epoch)?
     };
     let state_period = compute_sync_committee_period(compute_epoch_at_slot(state.slot()));
@@ -242,7 +287,7 @@ fn liveness(store: &Store, epoch: &str, indices: &[String]) -> Result<serde_json
         .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
 
     let current = get_current_store_epoch(store, &store.config());
-    if epoch + 1 < current || epoch > current + 1 {
+    if epoch.saturating_add(1) < current || epoch > current.saturating_add(1) {
         return Err(ApiError::BadRequest(
             "epoch is not the previous, current or next epoch",
         ));
@@ -258,7 +303,7 @@ fn liveness(store: &Store, epoch: &str, indices: &[String]) -> Result<serde_json
         .and_then(|(previous, current, _)| {
             if epoch == state_epoch {
                 Some(current)
-            } else if epoch + 1 == state_epoch {
+            } else if epoch.saturating_add(1) == state_epoch {
                 Some(previous)
             } else {
                 None
@@ -297,6 +342,26 @@ struct CommitteeSubscription {
     is_aggregator: bool,
 }
 
+impl CommitteeSubscription {
+    /// Whether the committee this entry names can exist at all: a slot has
+    /// between one and `MAX_COMMITTEES_PER_SLOT` committees, numbered from
+    /// zero.
+    fn names_a_possible_committee(&self) -> bool {
+        let max = preset::max_committees_per_slot() as u64;
+        (1..=max).contains(&self.committees_at_slot)
+            && self.committee_index < self.committees_at_slot
+    }
+}
+
+/// The last slot of `epoch`, saturating rather than overflowing for an epoch
+/// whose slots do not fit in a `u64`.
+fn last_slot_of_epoch(epoch: Epoch) -> Slot {
+    epoch
+        .saturating_add(1)
+        .saturating_mul(preset::slots_per_epoch())
+        .saturating_sub(1)
+}
+
 /// `POST /eth/v1/validator/beacon_committee_subscriptions`.
 ///
 /// Each aggregator's entry has the node join its committee's attestation
@@ -307,22 +372,56 @@ struct CommitteeSubscription {
 ///
 /// Every entry's validator, aggregator or not, is recorded as attached to
 /// this node: a validator client subscribes for each of its validators' duties
-/// every epoch, which is what fulu validator custody counts.
+/// every epoch, which is what fulu validator custody counts. An index the head
+/// state's registry does not hold is left out of that record, silently (the
+/// Beacon API's own rule for `prepare_beacon_proposer`), so the record is
+/// bounded by the registry rather than by what callers make up.
+///
+/// Every entry must name a committee that can exist at its slot
+/// (`0 < committees_at_slot <= MAX_COMMITTEES_PER_SLOT`, `committee_index <
+/// committees_at_slot`), or the whole request is a `400` and nothing is
+/// recorded or joined.
+///
+/// The subnet is the one the entry's own slot names. How long the node stays
+/// on it is bounded: an aggregator's entry whose slot is already past joins
+/// nothing, and the slot handed to the network as the subscription's end is
+/// at most the last slot of the latest epoch the node serves duties for
+/// ([`epoch_upper_bound`]), so a request naming a slot far in the future
+/// cannot keep the node on a subnet for longer than a duty could need.
 async fn post_committee_subscriptions(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     attached: Option<Extension<AttachedValidators>>,
     Json(subscriptions): Json<Vec<CommitteeSubscription>>,
 ) -> Response {
+    if let Some(index) = subscriptions
+        .iter()
+        .position(|entry| !entry.names_a_possible_committee())
+    {
+        return ApiError::BadRequestDetail(format!(
+            "subscription {index} names a committee that cannot exist at its slot: \
+             committees_at_slot must be between 1 and {}, committee_index below it",
+            preset::max_committees_per_slot()
+        ))
+        .into_response();
+    }
+    let (_head_root, state) = match head(&store) {
+        Ok(found) => found,
+        Err(err) => return err.into_response(),
+    };
     record_attached(
         &store,
         attached,
         subscriptions.iter().map(|entry| entry.validator_index),
+        state.validator_count(),
     );
     let config = store.config();
+    let head_epoch = compute_epoch_at_slot(state.slot());
+    let last_slot = last_slot_of_epoch(epoch_upper_bound(&store, head_epoch));
+    let now = crate::beacon::node::wall_slot(&store);
     let subnets: Vec<(u64, Slot)> = subscriptions
         .iter()
-        .filter(|entry| entry.is_aggregator)
+        .filter(|entry| entry.is_aggregator && entry.slot >= now)
         .map(|entry| {
             let subnet_id = compute_subnet_for_attestation(
                 entry.committees_at_slot,
@@ -330,7 +429,7 @@ async fn post_committee_subscriptions(
                 entry.committee_index,
                 &config,
             );
-            (subnet_id, entry.slot)
+            (subnet_id, entry.slot.min(last_slot))
         })
         .collect();
     if !subnets.is_empty() && p2p.subscribe_attestation_subnets(subnets).is_err() {
@@ -352,18 +451,34 @@ struct ProposerPreparation {
 /// `POST /eth/v1/validator/prepare_beacon_proposer`: record where each
 /// validator's block rewards should be paid, and that each validator is
 /// attached to this node (for validator custody).
+///
+/// An index the head state's registry does not hold is skipped without an
+/// error, as the Beacon API requires ("the beacon node MUST NOT return an
+/// error if a validator is unknown"). Skipped rather than stored, so neither
+/// record grows past the registry with indices a caller made up; a validator
+/// client sends its preparations again every epoch, so one whose deposit the
+/// head has not processed yet is recorded once it has.
 async fn post_prepare_beacon_proposer(
     State(store): State<Store>,
     Extension(fee_recipients): Extension<FeeRecipients>,
     attached: Option<Extension<AttachedValidators>>,
     Json(preparations): Json<Vec<ProposerPreparation>>,
 ) -> Response {
+    let known = match head(&store) {
+        Ok((_head_root, state)) => state.validator_count(),
+        Err(err) => return err.into_response(),
+    };
+    let preparations: Vec<ProposerPreparation> = preparations
+        .into_iter()
+        .filter(|preparation| is_registered(preparation.validator_index, known))
+        .collect();
     record_attached(
         &store,
         attached,
         preparations
             .iter()
             .map(|preparation| preparation.validator_index),
+        known,
     );
     for preparation in preparations {
         fee_recipients.insert(preparation.validator_index, preparation.fee_recipient);
@@ -371,7 +486,14 @@ async fn post_prepare_beacon_proposer(
     axum::http::StatusCode::OK.into_response()
 }
 
-/// Record `indices` as attached to this node at the wall clock's epoch.
+/// Whether `index` names a validator in a registry of `known` validators.
+fn is_registered(index: ValidatorIndex, known: usize) -> bool {
+    usize::try_from(index).is_ok_and(|index| index < known)
+}
+
+/// Record those of `indices` a registry of `known` validators holds as
+/// attached to this node at the wall clock's epoch. The rest are dropped, so
+/// the set stays bounded by the registry.
 ///
 /// The set is optional so a router built without it (a test's, say) still
 /// answers both endpoints: without the p2p layer that reads it, nothing would.
@@ -379,13 +501,17 @@ fn record_attached(
     store: &Store,
     attached: Option<Extension<AttachedValidators>>,
     indices: impl IntoIterator<Item = ValidatorIndex>,
+    known: usize,
 ) {
     // The wall clock's epoch, the one validator custody expires the set by:
     // the store's clock trails it while the chain actor's mailbox is backed
     // up, and a mention stamped with it would be dropped as already old.
     if let Some(Extension(attached)) = attached {
         let epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(store));
-        attached.record(indices, epoch);
+        let registered = indices
+            .into_iter()
+            .filter(|index| is_registered(*index, known));
+        attached.record(registered, epoch);
     }
 }
 
@@ -453,7 +579,7 @@ pub(crate) fn require_execution_client(engine: &Option<EngineClient>) -> Result<
 /// lagging clock, where refusing it would be a regression.
 pub(crate) fn epoch_upper_bound(store: &Store, head_epoch: Epoch) -> Epoch {
     let clock_epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(store));
-    head_epoch.max(clock_epoch) + 1
+    head_epoch.max(clock_epoch).saturating_add(1)
 }
 
 /// The head's post-state advanced through empty slots to the first slot of
@@ -463,7 +589,7 @@ pub(crate) fn epoch_upper_bound(store: &Store, head_epoch: Epoch) -> Epoch {
 ///
 /// Runs `process_slots` on a miss, which is seconds on a mainnet registry, so
 /// callers run on a blocking thread.
-fn state_for_epoch(
+pub(crate) fn state_for_epoch(
     store: &Store,
     head_root: H256,
     epoch: Epoch,
@@ -604,7 +730,7 @@ fn proposer_duties(
     // The lookahead holds the state's own epoch and the next `MIN_SEED_LOOKAHEAD`.
     // A later epoch the wall clock already allows (the head is behind it) is
     // read from the head advanced to the first epoch whose lookahead covers it.
-    let state = if epoch > head_epoch + preset::MIN_SEED_LOOKAHEAD {
+    let state = if epoch > head_epoch.saturating_add(preset::MIN_SEED_LOOKAHEAD) {
         state_for_epoch(store, head_root, epoch - preset::MIN_SEED_LOOKAHEAD)?
     } else {
         head_state.clone()
@@ -648,7 +774,7 @@ fn proposer_duties(
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent.slot(epoch))?;
     Ok(serde_json::json!({
         "dependent_root": dependent_root,
-        "execution_optimistic": store.is_beacon_optimistic(head_root),
+        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, head_root),
         "data": duties,
     }))
 }
@@ -717,7 +843,7 @@ fn attester_duties(
     let (head_root, head_state) = head(store)?;
 
     let head_epoch = compute_epoch_at_slot(head_state.slot());
-    if epoch + 1 < head_epoch || epoch > epoch_upper_bound(store, head_epoch) {
+    if epoch.saturating_add(1) < head_epoch || epoch > epoch_upper_bound(store, head_epoch) {
         return Err(ApiError::BadRequest(
             "epoch is outside the range the node serves duties for",
         ));
@@ -725,7 +851,7 @@ fn attester_duties(
 
     // The head answers as it is up to its next epoch (see the endpoint's doc);
     // beyond that it is advanced to the start of the epoch before `epoch`.
-    let state = if epoch > head_epoch + 1 {
+    let state = if epoch > head_epoch.saturating_add(1) {
         state_for_epoch(store, head_root, epoch - 1)?
     } else {
         head_state.clone()
@@ -764,7 +890,7 @@ fn attester_duties(
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent_slot)?;
     Ok(serde_json::json!({
         "dependent_root": dependent_root,
-        "execution_optimistic": store.is_beacon_optimistic(head_root),
+        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, head_root),
         "data": duties,
     }))
 }
@@ -800,34 +926,86 @@ struct AttestationDataQuery {
 /// A slot before the head's, or more than one slot past the wall clock, is
 /// refused: neither is a slot a validator is asked to attest to. So is an
 /// optimistic head, with a `503` (see [`require_validated`]); because of the
-/// first refusal, the head is always the `beacon_block_root` answered.
+/// first refusal, the head is always the `beacon_block_root` answered. So is
+/// a node with no head block yet, with a `503`.
 ///
 /// So is every request, with a `503`, on a node run without an execution
 /// client (see [`require_execution_client`]). Block production refuses the
-/// same way, for its own reason.
+/// same way, for its own reason. A query without a `slot`, or with a value
+/// that is not an unsigned integer, is a `400` in the Beacon API's error
+/// shape.
+///
+/// Those checks need no state, so they run first, on the request's own task.
+/// The answer itself is computed on a blocking thread: an attestation for a
+/// slot in an epoch the head has not reached advances the head state across
+/// the boundary, epoch processing included, which on a mainnet registry is
+/// seconds of work on a cache miss. Every validator client asks for the same
+/// `(head root, slot)` at once, the next epoch's first slot included, so the
+/// computation is shared and bounded ([`AttestationDataFlight`]): requests
+/// for a pair being computed wait for that computation, and one that would
+/// start a computation past [`MAX_CONCURRENT_ATTESTATION_DATA`] is a `503`.
 async fn get_attestation_data(
-    Query(query): Query<AttestationDataQuery>,
+    query: Result<Query<AttestationDataQuery>, QueryRejection>,
     State(store): State<Store>,
     Extension(engine): Extension<Option<EngineClient>>,
+    Extension(flight): Extension<AttestationDataFlight>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return ApiError::BadRequest(
+            "slot is required, and committee_index when given, as unsigned integers",
+        )
+        .into_response();
+    };
     if let Err(err) = require_execution_client(&engine) {
         return err.into_response();
     }
-    match attestation_data(&store, query.slot) {
+    let slot = query.slot;
+    let head_root = match attestable_head(&store, slot) {
+        Ok(head_root) => head_root,
+        Err(err) => return err.into_response(),
+    };
+    // The head root keyed by is the one computed for, so every request that
+    // joins the computation gets the data for the head it was checked against.
+    let compute = move || {
+        attestation_data_for_head(&store, head_root, slot).map_err(AttestationFlightError::from)
+    };
+    match flight.answer((head_root, slot), compute).await {
         Ok(data) => crate::json_response(serde_json::json!({ "data": data })),
         Err(err) => err.into_response(),
     }
 }
 
-fn attestation_data(store: &Store, slot: Slot) -> Result<AttestationData, ApiError> {
-    let (head_root, state) = head(store)?;
-    if slot < state.slot() {
+/// The head block a request for attestation data at `slot` votes for, after
+/// the checks that need no state: there is a head (`503`), `slot` is neither
+/// before it nor more than one slot past the wall clock (`400`), and its
+/// payload is validated (`503`, see [`require_validated`]).
+fn attestable_head(store: &Store, slot: Slot) -> Result<H256, ApiError> {
+    let (head_slot, head_root) = store.beacon_head().ok_or(ApiError::ServiceUnavailable(
+        "the node has no head block yet",
+    ))?;
+    if slot < head_slot {
         return Err(ApiError::BadRequest("slot is before the head block"));
     }
-    if slot > crate::beacon::node::wall_slot(store) + 1 {
+    if slot > crate::beacon::node::wall_slot(store).saturating_add(1) {
         return Err(ApiError::BadRequest("slot is in the future"));
     }
     require_validated(store, head_root)?;
+    Ok(head_root)
+}
+
+/// The attestation data for `slot` voting for `head_root`, which
+/// [`attestable_head`] has checked `slot` against. Runs `checkpoint_state`
+/// on a miss when `slot` is in a later epoch than the head, so it runs on a
+/// blocking thread.
+fn attestation_data_for_head(
+    store: &Store,
+    head_root: H256,
+    slot: Slot,
+) -> Result<AttestationData, ApiError> {
+    let state = store
+        .get_state(&head_root)
+        .map_err(|_| ApiError::Internal("store read failed"))?
+        .ok_or(ApiError::Internal("head state not found"))?;
 
     let epoch = compute_epoch_at_slot(slot);
     let epoch_start = compute_start_slot_at_epoch(epoch);
@@ -860,6 +1038,205 @@ fn attestation_data(store: &Store, slot: Slot) -> Result<AttestationData, ApiErr
         source,
         target,
     })
+}
+
+/// The most attestation data computations [`AttestationDataFlight`] runs at
+/// once, each for a pair of head root and slot of its own. A validator client
+/// asks for the current slot, so the pairs live at once are few; this leaves
+/// room for a head that changes mid-slot and for slots asked a little early,
+/// while keeping a burst of distinct pairs from occupying the blocking pool
+/// with state advances, each a copy of the state and an epoch transition.
+const MAX_CONCURRENT_ATTESTATION_DATA: usize = 4;
+
+/// One computation's answer, published once to every request waiting on it:
+/// `None` until the computation ends.
+type SharedAnswer = Option<Result<AttestationData, AttestationFlightError>>;
+
+/// The computations in flight, by head root and slot, each with the channel
+/// its answer is published on.
+type InFlight = HashMap<(H256, Slot), watch::Receiver<SharedAnswer>>;
+
+/// Why a shared attestation data computation answered no data.
+///
+/// Every refusal of a request (a bad slot, an optimistic head, no execution
+/// client, no permit) is decided before it joins or starts a computation, so
+/// what is left is the node's own failure, a `500`. Not [`ApiError`], which is
+/// not `Clone`: every request that joined the computation answers with a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttestationFlightError {
+    /// The computation failed: a store read, the state advance, fork choice.
+    Failed(&'static str),
+    /// The computation ended without an answer: it panicked, or never ran
+    /// because the runtime was shutting down.
+    Abandoned,
+}
+
+impl From<ApiError> for AttestationFlightError {
+    fn from(err: ApiError) -> Self {
+        match err {
+            ApiError::Internal(message) => Self::Failed(message),
+            // The checks that refuse a request run before the computation, so
+            // none of their errors comes from it; should one, the node still
+            // failed to answer.
+            _ => Self::Failed("computing the attestation data failed"),
+        }
+    }
+}
+
+impl From<AttestationFlightError> for ApiError {
+    fn from(err: AttestationFlightError) -> Self {
+        match err {
+            AttestationFlightError::Failed(message) => ApiError::Internal(message),
+            AttestationFlightError::Abandoned => {
+                ApiError::Internal("computing the attestation data failed")
+            }
+        }
+    }
+}
+
+/// What `GET /eth/v1/validator/attestation_data` requests share, so a burst
+/// of them neither repeats a state advance nor piles them up.
+///
+/// A request whose head root and slot are being computed already waits for
+/// that computation's answer: no new task, no permit, no second state
+/// advance. Otherwise it takes one of [`MAX_CONCURRENT_ATTESTATION_DATA`]
+/// permits, or is a `503` at once when none is free, and starts the
+/// computation on a blocking thread. That thread holds the permit until the
+/// computation ends, not the request, so callers that give up cannot free it
+/// early and let computations pile up in the blocking pool. However the
+/// computation ends, its entry is removed then, before its answer is
+/// published, so nothing is kept for a later request, which computes afresh
+/// (from fork choice's checkpoint-state cache when it can).
+#[derive(Clone)]
+pub(crate) struct AttestationDataFlight(Arc<FlightState>);
+
+struct FlightState {
+    in_flight: Mutex<InFlight>,
+    permits: Arc<Semaphore>,
+}
+
+impl Default for AttestationDataFlight {
+    fn default() -> Self {
+        Self(Arc::new(FlightState {
+            in_flight: Mutex::default(),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ATTESTATION_DATA)),
+        }))
+    }
+}
+
+impl AttestationDataFlight {
+    /// The answer for `key`: the one the computation in flight for it gives,
+    /// `compute` then being dropped unrun, or else `compute`'s own, run on a
+    /// blocking thread under a permit, or a `503` when no permit is free.
+    async fn answer<F>(&self, key: (H256, Slot), compute: F) -> Result<AttestationData, ApiError>
+    where
+        F: FnOnce() -> Result<AttestationData, AttestationFlightError> + Send + 'static,
+    {
+        // Looked up, admitted and inserted under one hold of the lock, so two
+        // requests for one pair cannot both start a computation.
+        let (mut answer, started) = {
+            let mut in_flight = self
+                .0
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match in_flight.get(&key) {
+                Some(answer) => (answer.clone(), None),
+                None => {
+                    let Ok(permit) = self.0.permits.clone().try_acquire_owned() else {
+                        return Err(ApiError::ServiceUnavailable(
+                            "too many attestation data computations are in flight; retry shortly",
+                        ));
+                    };
+                    let (sender, answer) = watch::channel(None);
+                    in_flight.insert(key, answer.clone());
+                    (answer, Some((sender, permit)))
+                }
+            }
+        };
+        if let Some((sender, permit)) = started {
+            // Built before the task is spawned, so a closure dropped unrun
+            // still answers and clears its entry.
+            let flight = Flight {
+                state: self.0.clone(),
+                key,
+                sender,
+                removed: false,
+                _permit: permit,
+            };
+            tokio::task::spawn_blocking(move || flight.publish(compute()));
+        }
+        // Copied out at once: the borrow holds the channel's read lock.
+        let shared = answer.wait_for(Option::is_some).await.map(|shared| *shared);
+        match shared {
+            Ok(Some(computed)) => computed.map_err(ApiError::from),
+            // The flight answers before its sender is dropped, so a wait that
+            // ends without an answer means it never got to.
+            Ok(None) | Err(_) => Err(AttestationFlightError::Abandoned.into()),
+        }
+    }
+}
+
+/// A started computation's hold on its entry and its permit.
+///
+/// Its entry is removed before any answer is published, so a request made
+/// after some request got this computation's answer can never join it: it
+/// starts a computation of its own, which sees whatever changed since. A
+/// request that joined earlier holds the channel already and still gets the
+/// answer. However the computation ends (an answer, a panic, or never
+/// running), the drop answers whoever waits with
+/// [`AttestationFlightError::Abandoned`] if nothing was published, and only
+/// then is the permit freed, as the last field dropped.
+struct Flight {
+    state: Arc<FlightState>,
+    key: (H256, Slot),
+    sender: watch::Sender<SharedAnswer>,
+    /// Whether this flight's entry is out of `in_flight` already. Once it
+    /// is, a later request may have inserted a flight of its own under the
+    /// same key, which this one must leave in place.
+    removed: bool,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Flight {
+    fn publish(mut self, computed: Result<AttestationData, AttestationFlightError>) {
+        self.answer_with(computed);
+    }
+
+    /// Removes the entry, then publishes `computed` to whoever joined.
+    fn answer_with(&mut self, computed: Result<AttestationData, AttestationFlightError>) {
+        self.remove_entry();
+        self.sender.send_replace(Some(computed));
+    }
+
+    /// Takes this flight's own entry out of `in_flight`, at most once.
+    fn remove_entry(&mut self) {
+        if self.removed {
+            return;
+        }
+        self.state
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+        self.removed = true;
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        // Removed before the answer, as in `answer_with`: whoever joined did
+        // so while the entry was there and holds the channel, so still gets
+        // this answer rather than waiting on nothing.
+        self.remove_entry();
+        self.sender.send_if_modified(|shared| {
+            if shared.is_some() {
+                return false;
+            }
+            *shared = Some(Err(AttestationFlightError::Abandoned));
+            true
+        });
+    }
 }
 
 /// `data.index` of a gloas attestation for `slot` voting for the head block
@@ -911,7 +1288,10 @@ mod tests {
     };
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::fork::ForkName;
+    use futures_util::{FutureExt as _, future::join_all};
     use http_body_util::BodyExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tower::ServiceExt as _;
 
     const COUNT: usize = 64;
@@ -1470,6 +1850,477 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    // ----- attestation data: one computation per pair, a bounded number ----
+
+    /// A gate blocking threads wait on until it opens. The wait is bounded,
+    /// so a test that never opens it fails rather than hangs.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+    impl Gate {
+        fn open(&self) {
+            let (open, opened) = &*self.0;
+            *open.lock().unwrap() = true;
+            opened.notify_all();
+        }
+
+        fn wait(&self) {
+            let (open, opened) = &*self.0;
+            let open = open.lock().unwrap();
+            let (_open, waited) = opened
+                .wait_timeout_while(open, Duration::from_secs(30), |open| !*open)
+                .unwrap();
+            assert!(!waited.timed_out(), "the gate never opened");
+        }
+    }
+
+    /// Waits, within a bound, until `holds` does.
+    async fn until(holds: impl Fn() -> bool) {
+        let waited = tokio::time::timeout(Duration::from_secs(30), async {
+            while !holds() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        waited.await.expect("the condition held in time");
+    }
+
+    /// The pairs being computed.
+    fn in_flight(flight: &AttestationDataFlight) -> Vec<(H256, Slot)> {
+        flight.0.in_flight.lock().unwrap().keys().copied().collect()
+    }
+
+    fn free_permits(flight: &AttestationDataFlight) -> usize {
+        flight.0.permits.available_permits()
+    }
+
+    /// Waits until every computation `flight` started has ended, which is when
+    /// all its permits are free (a computation frees its own last, after its
+    /// entry is removed), and checks that nothing is left in flight.
+    async fn settle(flight: &AttestationDataFlight) {
+        let every = u32::try_from(MAX_CONCURRENT_ATTESTATION_DATA).unwrap();
+        let permits = flight.0.permits.acquire_many(every);
+        let permits = tokio::time::timeout(Duration::from_secs(30), permits).await;
+        drop(permits.expect("every computation ended").unwrap());
+        assert!(in_flight(flight).is_empty());
+    }
+
+    /// Attestation data telling `slot` apart.
+    fn data_at(slot: Slot) -> AttestationData {
+        AttestationData {
+            slot,
+            ..Default::default()
+        }
+    }
+
+    /// A computation counting its runs in `runs`, which waits for `gate`
+    /// and answers [`data_at`] `slot`.
+    fn gated(
+        runs: &Arc<AtomicUsize>,
+        gate: &Gate,
+        slot: Slot,
+    ) -> impl FnOnce() -> Result<AttestationData, AttestationFlightError> + Send + 'static {
+        let (runs, gate) = (runs.clone(), gate.clone());
+        move || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            gate.wait();
+            Ok(data_at(slot))
+        }
+    }
+
+    /// A computation a test expects never to run: run, it panics, which
+    /// answers its waiters with a `500` the test then sees.
+    fn never_run() -> Result<AttestationData, AttestationFlightError> {
+        panic!("a request that joins a computation or is refused runs none")
+    }
+
+    /// Sixteen requests for one head root and slot, every one made while its
+    /// computation runs, are one computation holding one permit, and all get
+    /// its answer. Once it ends nothing is left in flight, and a later
+    /// request computes afresh.
+    #[tokio::test]
+    async fn a_burst_for_one_pair_runs_one_computation_and_shares_its_answer() {
+        let flight = AttestationDataFlight::default();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let gate = Gate::default();
+        let key = (H256::repeat_byte(1), 64);
+        // Each request looks its pair up when first polled, all of them in
+        // `join_all`'s first poll: before the computation they start or join
+        // has run, let alone ended.
+        let burst = join_all((0..16).map(|_| flight.answer(key, gated(&runs, &gate, 64))));
+        let (answers, ()) = tokio::join!(burst, async {
+            until(|| runs.load(Ordering::SeqCst) == 1).await;
+            assert_eq!(in_flight(&flight), vec![key]);
+            assert_eq!(free_permits(&flight), MAX_CONCURRENT_ATTESTATION_DATA - 1);
+            gate.open();
+        });
+        assert_eq!(answers.len(), 16);
+        for answer in answers {
+            assert_eq!(answer.unwrap(), data_at(64));
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "computed once");
+        settle(&flight).await;
+
+        let again = flight.answer(key, gated(&runs, &gate, 64)).await;
+        assert_eq!(again.unwrap(), data_at(64));
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "nothing was kept");
+        settle(&flight).await;
+    }
+
+    /// With [`MAX_CONCURRENT_ATTESTATION_DATA`] pairs being computed, a
+    /// request for another pair is a `503` at once and starts nothing, while
+    /// one for a pair in flight joins it as before. Once they end, a new pair
+    /// is admitted again.
+    #[tokio::test]
+    async fn past_the_permits_a_new_pair_is_refused_at_once_but_one_in_flight_is_joined() {
+        let flight = AttestationDataFlight::default();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let gate = Gate::default();
+        let root = H256::repeat_byte(1);
+        let slots: Vec<Slot> = (0..MAX_CONCURRENT_ATTESTATION_DATA as Slot).collect();
+        let computing = join_all(
+            slots
+                .iter()
+                .map(|slot| flight.answer((root, *slot), gated(&runs, &gate, *slot))),
+        );
+        let (answers, joined) = tokio::join!(computing, async {
+            until(|| runs.load(Ordering::SeqCst) == MAX_CONCURRENT_ATTESTATION_DATA).await;
+            assert_eq!(free_permits(&flight), 0);
+
+            let refused = flight.answer((root, 100), never_run).now_or_never();
+            let refused = refused.expect("refused without waiting");
+            assert!(
+                matches!(refused, Err(ApiError::ServiceUnavailable(_))),
+                "{refused:?}"
+            );
+            assert_eq!(in_flight(&flight).len(), MAX_CONCURRENT_ATTESTATION_DATA);
+            assert_eq!(
+                runs.load(Ordering::SeqCst),
+                MAX_CONCURRENT_ATTESTATION_DATA,
+                "nothing started"
+            );
+
+            let mut joined = Box::pin(flight.answer((root, 0), never_run));
+            assert!((&mut joined).now_or_never().is_none(), "it waits");
+            gate.open();
+            joined.await
+        });
+        for (slot, answer) in slots.iter().zip(answers) {
+            assert_eq!(answer.unwrap(), data_at(*slot));
+        }
+        assert_eq!(joined.unwrap(), data_at(0), "the shared answer");
+        settle(&flight).await;
+
+        let admitted = flight.answer((root, 100), gated(&runs, &gate, 100)).await;
+        assert_eq!(admitted.unwrap(), data_at(100));
+        settle(&flight).await;
+    }
+
+    /// A request given up on (its caller disconnected) leaves its computation
+    /// running under its permit: the permit is freed when the computation
+    /// ends, not when the request is dropped, so abandoned requests cannot
+    /// pile computations up in the blocking pool. A request for the same pair
+    /// still joins the computation meanwhile.
+    #[tokio::test]
+    async fn a_request_given_up_on_keeps_its_permit_until_its_computation_ends() {
+        let flight = AttestationDataFlight::default();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let gate = Gate::default();
+        let key = (H256::repeat_byte(1), 64);
+
+        let mut given_up = Box::pin(flight.answer(key, gated(&runs, &gate, 64)));
+        assert!((&mut given_up).now_or_never().is_none());
+        drop(given_up);
+        until(|| runs.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(free_permits(&flight), MAX_CONCURRENT_ATTESTATION_DATA - 1);
+        assert_eq!(in_flight(&flight), vec![key]);
+
+        let mut joined = Box::pin(flight.answer(key, never_run));
+        assert!((&mut joined).now_or_never().is_none(), "it waits");
+        gate.open();
+        assert_eq!(joined.await.unwrap(), data_at(64));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        settle(&flight).await;
+    }
+
+    /// A computation that fails answers every request joined to it with its
+    /// `500`, and one that panics answers them with a `500` too rather than
+    /// leaving them waiting. Either way its entry and permit are released,
+    /// and the next request for the pair computes afresh.
+    #[tokio::test]
+    async fn a_failed_or_panicked_computation_answers_everyone_and_leaves_nothing_behind() {
+        let flight = AttestationDataFlight::default();
+        let key = (H256::repeat_byte(1), 64);
+        let outcomes = [
+            (
+                Err(AttestationFlightError::Failed("the state advance failed")),
+                "the state advance failed",
+            ),
+            (
+                Err(AttestationFlightError::Abandoned),
+                "computing the attestation data failed",
+            ),
+        ];
+        for (outcome, message) in outcomes {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let gate = Gate::default();
+            let leader = {
+                let (runs, gate) = (runs.clone(), gate.clone());
+                move || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    gate.wait();
+                    match outcome {
+                        Err(AttestationFlightError::Abandoned) => {
+                            panic!("the computation panicked")
+                        }
+                        outcome => outcome,
+                    }
+                }
+            };
+            // `join_all` polls in order: the first starts the computation,
+            // the second joins it.
+            let requests = vec![
+                flight.answer(key, leader).boxed_local(),
+                flight.answer(key, never_run).boxed_local(),
+            ];
+            let (answers, ()) = tokio::join!(join_all(requests), async {
+                until(|| runs.load(Ordering::SeqCst) == 1).await;
+                gate.open();
+            });
+            for answer in answers {
+                assert!(
+                    matches!(answer, Err(ApiError::Internal(got)) if got == message),
+                    "{answer:?}"
+                );
+            }
+            settle(&flight).await;
+        }
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let gate = Gate::default();
+        gate.open();
+        let afresh = flight.answer(key, gated(&runs, &gate, 64)).await;
+        assert_eq!(afresh.unwrap(), data_at(64));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// A flight for `key` started by hand, as `answer` starts one, with the
+    /// channel a request joining it holds.
+    fn start_by_hand(
+        flight: &AttestationDataFlight,
+        key: (H256, Slot),
+    ) -> (Flight, watch::Receiver<SharedAnswer>) {
+        let permit = flight.0.permits.clone().try_acquire_owned().unwrap();
+        let (sender, answer) = watch::channel(None);
+        flight
+            .0
+            .in_flight
+            .lock()
+            .unwrap()
+            .insert(key, answer.clone());
+        let started = Flight {
+            state: flight.0.clone(),
+            key,
+            sender,
+            removed: false,
+            _permit: permit,
+        };
+        (started, answer)
+    }
+
+    /// Once a computation has published its answer, its entry is gone even
+    /// while its thread still holds the permit: a request for the same pair
+    /// made after that answer starts a computation of its own, which sees
+    /// what changed meanwhile, rather than joining the ended one and getting
+    /// its stale answer. The ended flight's drop then leaves the new entry in
+    /// place.
+    #[tokio::test]
+    async fn a_request_after_an_answer_never_joins_the_computation_that_gave_it() {
+        let flight = AttestationDataFlight::default();
+        let key = (H256::repeat_byte(1), 64);
+        let (mut ended, mut joined) = start_by_hand(&flight, key);
+        ended.answer_with(Ok(data_at(64)));
+        let shared = joined.wait_for(Option::is_some).await.map(|shared| *shared);
+        assert_eq!(
+            shared.unwrap(),
+            Some(Ok(data_at(64))),
+            "who joined is answered"
+        );
+        assert!(
+            in_flight(&flight).is_empty(),
+            "the ended flight is not joinable"
+        );
+        assert_eq!(free_permits(&flight), MAX_CONCURRENT_ATTESTATION_DATA - 1);
+
+        // The state changed after that answer, as a head whose payload became
+        // FULL changes the gloas payload signal.
+        let updated = AttestationData {
+            index: 1,
+            ..data_at(64)
+        };
+        let runs = Arc::new(AtomicUsize::new(0));
+        let gate = Gate::default();
+        let fresh = {
+            let (runs, gate) = (runs.clone(), gate.clone());
+            move || {
+                runs.fetch_add(1, Ordering::SeqCst);
+                gate.wait();
+                Ok(updated)
+            }
+        };
+        let mut afresh = Box::pin(flight.answer(key, fresh));
+        assert!((&mut afresh).now_or_never().is_none(), "it computes afresh");
+        assert_eq!(in_flight(&flight), vec![key]);
+        assert_eq!(free_permits(&flight), MAX_CONCURRENT_ATTESTATION_DATA - 2);
+
+        drop(ended);
+        assert_eq!(
+            in_flight(&flight),
+            vec![key],
+            "the ended flight's drop leaves the new entry in place"
+        );
+        assert_eq!(free_permits(&flight), MAX_CONCURRENT_ATTESTATION_DATA - 1);
+
+        until(|| runs.load(Ordering::SeqCst) == 1).await;
+        gate.open();
+        assert_eq!(afresh.await.unwrap(), updated);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        settle(&flight).await;
+    }
+
+    /// A runtime whose only blocking thread is parked until the returned gate
+    /// opens, so a computation `get_attestation_data` starts waits in the
+    /// blocking pool's queue: a test sees what is in flight before any of it
+    /// runs, whatever it computes.
+    fn parked_runtime() -> (tokio::runtime::Runtime, Gate) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let gate = Gate::default();
+        let parked = gate.clone();
+        runtime.spawn_blocking(move || parked.wait());
+        (runtime, gate)
+    }
+
+    /// `get_attestation_data` alone, sharing `flight`, which the test can read
+    /// (`routes()` layers one of its own).
+    fn attestation_data_app(store: Store, flight: &AttestationDataFlight) -> Router {
+        Router::new()
+            .route(
+                "/eth/v1/validator/attestation_data",
+                axum::routing::get(get_attestation_data),
+            )
+            .layer(Extension(flight.clone()))
+            .with_state(store)
+            .layer(Extension(idle_engine()))
+    }
+
+    /// `GET /eth/v1/validator/attestation_data` for `slot`. The request
+    /// reaches the flight on its first poll.
+    async fn ask(app: &Router, slot: Slot) -> (StatusCode, serde_json::Value) {
+        let uri = format!("/eth/v1/validator/attestation_data?slot={slot}&committee_index=0");
+        let request = Request::get(uri).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// Over HTTP, sixteen requests at once for the head and the first slot of
+    /// the next epoch, which advances the head state across the boundary,
+    /// are one computation: one entry in flight and one permit taken while
+    /// they wait, then the same `200` for every one.
+    #[test]
+    fn a_burst_for_the_next_epochs_first_slot_is_one_state_advance() {
+        let (runtime, gate) = parked_runtime();
+        runtime.block_on(async {
+            let state = fulu_state_at(preset::slots_per_epoch() - 1);
+            let slot = state.slot() + 1;
+            assert_eq!(
+                slot,
+                compute_start_slot_at_epoch(compute_epoch_at_slot(slot))
+            );
+            let (store, head_root) = beacon_store_at(state);
+            let flight = AttestationDataFlight::default();
+            let app = attestation_data_app(store, &flight);
+
+            let burst = join_all((0..16).map(|_| ask(&app, slot)));
+            let (answers, ()) = tokio::join!(burst, async {
+                // One turn of the runtime: every request has made its first
+                // poll, while the computation still waits for a thread.
+                tokio::task::yield_now().await;
+                assert_eq!(in_flight(&flight), vec![(head_root, slot)]);
+                assert_eq!(free_permits(&flight), MAX_CONCURRENT_ATTESTATION_DATA - 1);
+                gate.open();
+            });
+
+            let (_, first) = &answers[0];
+            assert_eq!(first["data"]["slot"], slot.to_string(), "{first}");
+            assert_eq!(first["data"]["beacon_block_root"], format!("{head_root}"));
+            assert_eq!(first["data"]["target"]["root"], format!("{head_root}"));
+            for (status, answer) in &answers {
+                assert_eq!(*status, StatusCode::OK, "{answer}");
+                assert_eq!(answer, first);
+            }
+            settle(&flight).await;
+        });
+    }
+
+    /// Over HTTP, with [`MAX_CONCURRENT_ATTESTATION_DATA`] slots being
+    /// computed, a request for another slot is a `503` at once and starts
+    /// nothing, one the checks refuse is still their `400`, and one for a
+    /// slot in flight joins it. Once they end, the other slot is answered.
+    #[test]
+    fn past_the_permits_another_slot_is_a_503_at_once() {
+        let (runtime, gate) = parked_runtime();
+        runtime.block_on(async {
+            let state = fulu_state_at(1);
+            let head_slot = state.slot();
+            let (store, _head_root) = beacon_store_at(state);
+            let flight = AttestationDataFlight::default();
+            let app = attestation_data_app(store, &flight);
+            let max = MAX_CONCURRENT_ATTESTATION_DATA as Slot;
+            let other = head_slot + max;
+
+            let computing = join_all((head_slot..other).map(|slot| ask(&app, slot)));
+            let (answers, joined) = tokio::join!(computing, async {
+                tokio::task::yield_now().await;
+                assert_eq!(in_flight(&flight).len(), MAX_CONCURRENT_ATTESTATION_DATA);
+                assert_eq!(free_permits(&flight), 0);
+
+                let refused = ask(&app, other).now_or_never();
+                let (status, json) = refused.expect("refused without waiting");
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+                assert_eq!(json["code"], 503);
+                let before_head = ask(&app, head_slot - 1).now_or_never();
+                let (status, _) = before_head.expect("refused without waiting");
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    in_flight(&flight).len(),
+                    MAX_CONCURRENT_ATTESTATION_DATA,
+                    "nothing started"
+                );
+
+                let mut joined = Box::pin(ask(&app, head_slot));
+                assert!((&mut joined).now_or_never().is_none(), "it waits");
+                gate.open();
+                joined.await
+            });
+
+            for (status, answer) in &answers {
+                assert_eq!(*status, StatusCode::OK, "{answer}");
+            }
+            assert_eq!(joined, answers[0], "the shared answer");
+            settle(&flight).await;
+
+            let (status, answer) = ask(&app, other).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["data"]["slot"], other.to_string());
+            settle(&flight).await;
+        });
+    }
+
     #[tokio::test]
     async fn subscriptions_and_preparations_are_acknowledged() {
         let subscription = serde_json::json!([{
@@ -1577,7 +2428,9 @@ mod tests {
     /// plain attester's joins nothing.
     #[tokio::test]
     async fn only_aggregators_join_their_committee_subnet() {
-        let (store, _) = beacon_store_at(fulu_state());
+        // The wall clock a slot before the subscriptions' slot: one whose slot
+        // has passed joins nothing (see the bounded-in-time test below).
+        let (store, _) = crate::test_utils::beacon_store_at_clock(fulu_state(), 33);
         let network = Arc::new(crate::test_utils::RecordingNetwork::default());
         let p2p: RpcToP2PRef = network.clone();
         let app = routes().with_state(store).layer(Extension(p2p));
@@ -1775,6 +2628,296 @@ mod tests {
             let uri = format!("/eth/{version}/validator/duties/proposer/{before}");
             let (status, _) = get(state.clone(), &uri).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{version}");
+        }
+    }
+
+    // --- distributed-validator selections ---------------------------------
+
+    /// Both selection endpoints are a 501 in the Beacon API's shape, answered
+    /// without reading the body: a body that never ends still gets its answer.
+    #[tokio::test]
+    async fn the_selection_endpoints_are_a_501_without_reading_the_body() {
+        let (store, _) = beacon_store_at(fulu_state());
+        for path in [
+            "/eth/v1/validator/beacon_committee_selections",
+            "/eth/v1/validator/sync_committee_selections",
+        ] {
+            let endless = Body::from_stream(futures_util::stream::pending::<
+                Result<axum::body::Bytes, std::io::Error>,
+            >());
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .body(endless)
+                .unwrap();
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                routes().with_state(store.clone()).oneshot(request),
+            )
+            .await
+            .expect("answered without reading the body")
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{path}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], 501, "{path}");
+            assert!(json["message"].is_string(), "{path}");
+        }
+    }
+
+    // --- what the two per-epoch calls record ---------------------------------
+
+    /// Indices past the head's registry, `u64::MAX` among them, are skipped
+    /// without an error (the Beacon API forbids one for an unknown validator)
+    /// and stored nowhere, so neither record grows with indices a caller made
+    /// up. The known ones beside them are recorded as before.
+    #[tokio::test]
+    async fn unknown_validator_indices_are_accepted_and_stored_nowhere() {
+        let (store, _) = beacon_store_at(fulu_state());
+        let epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(&store));
+        let fee_recipients = FeeRecipients::default();
+        let attached = AttachedValidators::default();
+        let p2p: RpcToP2PRef = Arc::new(crate::test_utils::RecordingNetwork::default());
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(p2p))
+            .layer(Extension(fee_recipients.clone()))
+            .layer(Extension(attached.clone()));
+        let address = format!("0x{}", "ab".repeat(20));
+        let past_registry = COUNT.to_string();
+        let max = u64::MAX.to_string();
+        let preparations = serde_json::json!([
+            { "validator_index": "7", "fee_recipient": address },
+            { "validator_index": past_registry, "fee_recipient": address },
+            { "validator_index": max, "fee_recipient": address },
+        ]);
+        let subscription = |index: &str| {
+            serde_json::json!({ "validator_index": index, "committee_index": "0",
+                "committees_at_slot": "1", "slot": "33", "is_aggregator": false })
+        };
+        let subscriptions = serde_json::json!([
+            subscription(&max),
+            subscription(&past_registry),
+            subscription("5")
+        ]);
+        for (uri, body) in [
+            ("/eth/v1/validator/prepare_beacon_proposer", preparations),
+            (
+                "/eth/v1/validator/beacon_committee_subscriptions",
+                subscriptions,
+            ),
+        ] {
+            let request = Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
+
+        let paid = ExecutionAddress::from_slice(&[0xab; 20]);
+        assert_eq!(fee_recipients.prepared(7), Some(paid));
+        assert_eq!(fee_recipients.prepared(COUNT as u64), None);
+        assert_eq!(fee_recipients.prepared(u64::MAX), None);
+        assert_eq!(attached.at(epoch), vec![5, 7]);
+    }
+
+    /// A subscription naming a committee that cannot exist at its slot (none
+    /// at all, more than `MAX_COMMITTEES_PER_SLOT`, or an index past the
+    /// count) refuses the whole request, and nothing is recorded or joined,
+    /// the well-formed entry beside it included.
+    #[tokio::test]
+    async fn an_impossible_committee_refuses_the_whole_request() {
+        let max_committees = preset::max_committees_per_slot() as u64;
+        let too_many = (max_committees + 1).to_string();
+        let max = u64::MAX.to_string();
+        for (committee_index, committees_at_slot) in [
+            ("0", "0"),
+            ("0", too_many.as_str()),
+            ("4", "4"),
+            (max.as_str(), "1"),
+            ("0", max.as_str()),
+        ] {
+            let (store, _) = crate::test_utils::beacon_store_at_clock(fulu_state(), 33);
+            let epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(&store));
+            let network = Arc::new(crate::test_utils::RecordingNetwork::default());
+            let p2p: RpcToP2PRef = network.clone();
+            let attached = AttachedValidators::default();
+            let app = routes()
+                .with_state(store)
+                .layer(Extension(p2p))
+                .layer(Extension(attached.clone()));
+            let body = serde_json::json!([
+                { "validator_index": "1", "committee_index": "0", "committees_at_slot": "1",
+                  "slot": "40", "is_aggregator": true },
+                { "validator_index": "2", "committee_index": committee_index,
+                  "committees_at_slot": committees_at_slot, "slot": "40", "is_aggregator": true },
+            ]);
+            let request = Request::post("/eth/v1/validator/beacon_committee_subscriptions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let case = format!("{committee_index} of {committees_at_slot}");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{case}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], 400, "{case}");
+            assert!(network.subscriptions.lock().unwrap().is_empty(), "{case}");
+            assert!(attached.at(epoch).is_empty(), "{case}");
+        }
+    }
+
+    /// How long an aggregator's subscription keeps the node on its subnet is
+    /// bounded (issue #814): a slot past the latest epoch duties are served
+    /// for ends at that epoch's last slot, `u64::MAX` included, while the
+    /// subnet is still the one the entry's own slot names; a slot that has
+    /// passed joins nothing.
+    #[tokio::test]
+    async fn an_aggregators_subscription_is_bounded_in_time() {
+        // Head at the first slot of epoch 1, the wall clock at slot 40 (also
+        // epoch 1): duties are served up to epoch 2, whose last slot is 95.
+        let (store, _) = crate::test_utils::beacon_store_at_clock(fulu_state(), 40);
+        let last_slot = compute_start_slot_at_epoch(3) - 1;
+        let config = store.config();
+        let network = Arc::new(crate::test_utils::RecordingNetwork::default());
+        let p2p: RpcToP2PRef = network.clone();
+        let app = routes().with_state(store).layer(Extension(p2p));
+        let entry = |committee: u64, slot: u64| {
+            serde_json::json!({ "validator_index": "1", "committee_index": committee.to_string(),
+                "committees_at_slot": "4", "slot": slot.to_string(), "is_aggregator": true })
+        };
+        let far = 1_000_000;
+        let body = serde_json::json!([
+            entry(3, u64::MAX),
+            entry(2, far),
+            entry(1, 10),
+            entry(0, 60),
+        ]);
+        let request = Request::post("/eth/v1/validator/beacon_committee_subscriptions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let subnet =
+            |committee: u64, slot: u64| compute_subnet_for_attestation(4, slot, committee, &config);
+        assert_eq!(
+            *network.subscriptions.lock().unwrap(),
+            vec![
+                (subnet(3, u64::MAX), last_slot),
+                (subnet(2, far), last_slot),
+                (subnet(0, 60), 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_slot_of_an_epoch_saturates() {
+        let slots = preset::slots_per_epoch();
+        assert_eq!(last_slot_of_epoch(0), slots - 1);
+        assert_eq!(last_slot_of_epoch(2), 3 * slots - 1);
+        assert_eq!(last_slot_of_epoch(u64::MAX), u64::MAX - 1);
+    }
+
+    // --- gloas execution_optimistic ------------------------------------------
+
+    /// A gloas head built on a payload with no verdict is reported optimistic
+    /// by every duties answer, though it never joined the optimistic set:
+    /// the flag follows the Beacon API's rule for the head block, as every
+    /// other endpoint's does, not the set alone.
+    #[tokio::test]
+    async fn gloas_duties_report_a_head_on_an_unverified_payload_as_optimistic() {
+        let mut state = with_signing_validators_at(ForkName::Gloas, COUNT);
+        let lookahead = initialize_proposer_lookahead(&state).unwrap();
+        let BeaconState::Gloas(gloas) = &mut state else {
+            unreachable!("built as gloas")
+        };
+        gloas.proposer_lookahead = lookahead.try_into().unwrap();
+        let epoch = compute_epoch_at_slot(state.slot());
+        let (store, _root) = crate::test_utils::optimistic_gloas_head(state);
+
+        let requests = [
+            get_request(format!("/eth/v1/validator/duties/proposer/{epoch}")),
+            get_request(format!("/eth/v2/validator/duties/proposer/{epoch}")),
+            Request::post(format!("/eth/v1/validator/duties/attester/{epoch}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"["0"]"#))
+                .unwrap(),
+        ];
+        for request in requests {
+            let uri = request.uri().to_string();
+            let response = routes()
+                .with_state(store.clone())
+                .layer(Extension(SyncStatusController::default()))
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["execution_optimistic"], true, "{uri}");
+        }
+    }
+
+    // --- the largest values --------------------------------------------------
+
+    /// `u64::MAX` as an epoch or a slot is out of range wherever one is taken:
+    /// a 400, never arithmetic that wraps back into range.
+    #[tokio::test]
+    async fn the_largest_epoch_or_slot_is_a_400_everywhere() {
+        let max = u64::MAX;
+        let (store, _) = beacon_store_at(fulu_state());
+        let requests = [
+            get_request(format!("/eth/v1/validator/duties/proposer/{max}")),
+            get_request(format!("/eth/v2/validator/duties/proposer/{max}")),
+            Request::post(format!("/eth/v1/validator/duties/attester/{max}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"["0"]"#))
+                .unwrap(),
+            Request::post(format!("/eth/v1/validator/duties/sync/{max}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"["0"]"#))
+                .unwrap(),
+            Request::post(format!("/eth/v1/validator/liveness/{max}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"["0"]"#))
+                .unwrap(),
+            get_request(format!("/eth/v1/validator/attestation_data?slot={max}")),
+        ];
+        for request in requests {
+            let uri = request.uri().to_string();
+            let response = routes()
+                .with_state(store.clone())
+                .layer(Extension(SyncStatusController::default()))
+                .layer(Extension(idle_engine()))
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], 400, "{uri}");
+        }
+    }
+
+    /// A query `attestation_data` cannot read is a 400 in the Beacon API's
+    /// `{code, message}` shape, not axum's plain-text rejection.
+    #[tokio::test]
+    async fn a_malformed_attestation_data_query_is_a_400_in_the_beacon_shape() {
+        let (store, _) = beacon_store_at(fulu_state_at(0));
+        for query in ["", "?slot=x", "?slot=-1", "?slot=1&committee_index=x"] {
+            let request = get_request(format!("/eth/v1/validator/attestation_data{query}"));
+            let response = routes()
+                .with_state(store.clone())
+                .layer(Extension(idle_engine()))
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], 400, "{query}");
         }
     }
 

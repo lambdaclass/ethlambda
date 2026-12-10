@@ -26,6 +26,7 @@ use crate::secure_fs;
 use crate::signing::SigningContext;
 use crate::slot_clock::SlotClock;
 
+pub mod builder_config;
 pub mod keystores;
 pub mod proposer;
 pub mod remotekeys;
@@ -40,8 +41,9 @@ pub use keystores::SharedStore;
 #[derive(Clone)]
 pub struct KeymanagerContext {
     pub store: SharedStore,
-    /// Each validator's fee recipient, graffiti and gas limit, which the
-    /// `proposer` routes override and a keystore delete forgets.
+    /// Each validator's fee recipient, graffiti, gas limit and builder
+    /// configuration, which the `proposer` and `builder_config` routes
+    /// override and a keystore delete forgets.
     pub settings: Arc<ProposerSettings>,
     pub validators_dir: PathBuf,
     pub secrets_dir: PathBuf,
@@ -248,6 +250,17 @@ pub fn router(context: KeymanagerContext, token: String) -> Router {
                 .delete(proposer::delete_gas_limit),
         )
         .route(
+            "/eth/v1/validator/{pubkey}/builder_config",
+            get(builder_config::get_builder_config)
+                .post(builder_config::set_builder_config)
+                .delete(builder_config::delete_builder_config)
+                // Innermost, so it takes precedence over the router-wide
+                // limit below for this route alone.
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    BUILDER_CONFIG_BODY_LIMIT,
+                )),
+        )
+        .route(
             "/eth/v1/validator/{pubkey}/voluntary_exit",
             post(voluntary_exit::create_signed_voluntary_exit),
         )
@@ -263,6 +276,16 @@ pub fn router(context: KeymanagerContext, token: String) -> Router {
 
 /// The largest request body the keymanager API reads.
 const KEYMANAGER_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The largest body `POST builder_config` reads.
+///
+/// Its body is parsed into a `serde_json::Value` before it is checked, which
+/// costs several times the body's size in memory, and a maximal valid
+/// configuration (64 builders, each with a 2048-byte URL, 4096 bytes of auth
+/// data and 64 keys) is well under 1 MiB of JSON. The router-wide
+/// [`KEYMANAGER_BODY_LIMIT`] is for keystore imports, whose EIP-3076
+/// interchange can be large.
+pub(crate) const BUILDER_CONFIG_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Serve the keymanager API on `listener` until `shutdown` is cancelled, then
 /// stop accepting requests and return once the ones in flight have answered.

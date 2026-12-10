@@ -173,6 +173,7 @@ fn keystore_startup() {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         });
     }
     ValidatorDefinitions(definitions)
