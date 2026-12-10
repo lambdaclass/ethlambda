@@ -1344,11 +1344,10 @@ one is never served or counted.
 held for the block, ascending by column, narrowed by `indices` (each below
 `NUMBER_OF_COLUMNS`, else a `400`); a block before fulu is a `400`. The
 columns named are read by key, one lookup each, rather than by reading every
-column held. A request naming no columns, or more than 8, is held under the
+column held. Every request, filtered or not, is held under the
 medium-response gate until its body has been sent, so a `503` when that gate
-is full (see [Admission and bounds](#admission-and-bounds)); one naming 8 or
-fewer (counted once each) is bounded by them and runs under the job gate
-alone.
+is full (see [Admission and bounds](#admission-and-bounds)); it never takes
+the large-response gate.
 
 `GET /eth/v1/beacon/blobs/{block_id}` rebuilds blobs: no blob is stored as
 such. Without `versioned_hashes`, every commitment position is served (a
@@ -1495,7 +1494,7 @@ both full at once can use every core:
 | `/eth/v1/events` subscribers, held for the stream's life | 64 |
 | Blob reconstructions (`/eth/v1/beacon/blobs`) | 1 |
 | Registry-sized response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids or more than 4096; `beacon/blobs` with any blob to serve; `debug/beacon/heads` and both `debug/fork_choice` routes), held until the body is sent | 2 |
-| Medium response bodies in memory, many records but usually a few megabytes (`committees` unless both `slot` and `index` pin one committee; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`; `GET headers` listing more than 16 blocks; `debug/beacon/data_column_sidecars` naming no columns or more than 8), held until the body is sent | half the cores, rounded up, 1 to 6 |
+| Medium response bodies in memory, many records but usually a few megabytes (`committees` unless both `slot` and `index` pin one committee; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`; `GET headers` listing more than 16 blocks; `debug/beacon/data_column_sidecars`), held until the body is sent | half the cores, rounded up, 1 to 6 |
 
 Block, blinded block and envelope publishing (decoding, the parent's state,
 every check and the envelope's wait for its block) runs on the blocking pool

@@ -325,6 +325,9 @@ impl<T> Reservoir<T> {
         self.seen
     }
 
+    /// The kept items: a uniform set, but not in a uniform order (the first
+    /// `k` offered keep their arrival slots until replaced), so a caller that
+    /// takes a prefix shuffles them first.
     pub fn into_items(self) -> Vec<T> {
         self.items
     }
@@ -405,7 +408,11 @@ impl RegistrySample {
             (self.active.seen(), self.pending.seen(), self.exited.seen());
         let pending = self.pending.into_items();
         let exited = self.exited.into_items();
-        let active_pool = self.active.into_items();
+        // Shuffled before the prefix is taken: on a registry no larger than
+        // the reservoir, the pool still holds the active validators in index
+        // order, and the prefix would be the lowest indices whatever the seed.
+        let mut active_pool = self.active.into_items();
+        Prng::derive(seed, "validators-active-order").shuffle(&mut active_pool);
         let active_take = wanted
             .saturating_sub(pending.len() + exited.len())
             .min(active_pool.len());
@@ -1961,6 +1968,52 @@ mod tests {
         assert_ne!(draw(7), draw(8));
         assert_eq!(quotas(1000), (800, 100, 100));
         assert!(RegistrySample::new(1, 10).read(b"[1,2]").is_err());
+    }
+
+    /// On a registry smaller than the active reservoir, which therefore keeps
+    /// every active validator in index order, the active part of the sample
+    /// is still a uniform draw: it changes with the seed as a set, reaching
+    /// indices past the number taken, rather than being the lowest indices
+    /// reordered.
+    #[test]
+    fn a_small_registry_samples_active_validators_from_the_whole_pool() {
+        const ACTIVE: usize = 1500;
+        const WANTED: usize = 100;
+        let members = |seed| {
+            let mut sample = RegistrySample::new(seed, WANTED);
+            sample.read(&registry(ACTIVE, 0, 0)).unwrap();
+            let (picked, pool, split) = sample.finish(WANTED, seed);
+            assert_eq!(pool.len(), ACTIVE, "the reservoir keeps them all");
+            assert_eq!(split.sampled_active, WANTED);
+            picked.iter().map(|v| v.index).collect::<BTreeSet<u64>>()
+        };
+        let lowest: BTreeSet<u64> = (0..WANTED as u64).collect();
+        let mut reached = BTreeSet::new();
+        for seed in 0..20 {
+            let set = members(seed);
+            assert_eq!(set.len(), WANTED, "seed {seed}");
+            assert_eq!(set, members(seed), "seed {seed} replays");
+            assert_ne!(set, lowest, "seed {seed} took the lowest indices");
+            assert_ne!(set, members(seed + 1), "seeds {seed} and {}", seed + 1);
+            // About 1 in 15 indices is taken, so a sample keeps about 7 of the
+            // lowest 100, not all of them.
+            assert!(
+                set.intersection(&lowest).count() < WANTED / 2,
+                "seed {seed}"
+            );
+            reached.extend(set);
+        }
+        assert!(
+            reached
+                .iter()
+                .any(|&index| index >= (ACTIVE - WANTED) as u64),
+            "no seed reached the highest indices"
+        );
+        assert!(
+            reached.len() > ACTIVE / 2,
+            "{} indices reached",
+            reached.len()
+        );
     }
 
     #[test]

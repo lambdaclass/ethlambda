@@ -166,11 +166,10 @@ fn parse_indices(pairs: &[(String, String)]) -> Result<Option<BTreeSet<u64>>, Ap
 /// verified sidecars this node holds for the block, ascending by column,
 /// narrowed to `indices` (a column asked for but not held is left out). JSON
 /// (versioned) or SSZ `List[DataColumnSidecar, NUMBER_OF_COLUMNS]`, tagged
-/// with the block's fork. A block before fulu has no columns: a `400`. A
-/// request naming no columns, or more than
-/// [`MAX_COLUMNS_WITHOUT_MEMORY_GATE`], needs a medium-response permit, held
-/// until the body has been sent: a `503` when that gate is full. One naming
-/// that many or fewer is bounded by them and runs under the job gate alone.
+/// with the block's fork. A block before fulu has no columns: a `400`. Every
+/// request, filtered or not, needs a medium-response permit, held until the
+/// body has been sent (or dropped unsent): a `503` when that gate is full.
+/// It never takes a large-response permit.
 async fn get_data_column_sidecars(
     Path(block_id): Path<String>,
     State(store): State<Store>,
@@ -193,9 +192,6 @@ async fn data_column_sidecars(
 ) -> Result<Response, ApiError> {
     let encoding = accepted_encoding(headers)?;
     let indices = parse_indices(pairs)?;
-    let small = indices
-        .as_ref()
-        .is_some_and(|wanted| wanted.len() <= MAX_COLUMNS_WITHOUT_MEMORY_GATE);
     let admission = RpcAdmission::of(admission);
     let store = store.clone();
     let block_id = block_id.to_owned();
@@ -203,9 +199,10 @@ async fn data_column_sidecars(
     // answer encoded on the blocking pool under the API's job gate, released
     // once the bytes exist. Every column of a block with many blobs runs to
     // tens of megabytes (a cell and a proof per blob in each of 128
-    // columns), and a filter can name every column, so a request that is
-    // not bounded to a few columns goes through the medium-response gate,
-    // whose permit the body holds until it has been sent.
+    // columns), and even a few columns run to hundreds of kilobytes or more,
+    // so every request goes through the medium-response gate, whose permit
+    // the body holds until it has been sent: a client that stops reading
+    // cannot pile up unsent bodies past that gate's bound.
     let encode = move || {
         let (root, block) = load(&store, &block_id)?;
         let fork = block.fork_name();
@@ -235,26 +232,12 @@ async fn data_column_sidecars(
         };
         Ok((bytes, fork))
     };
-    let (body, fork) = if small {
-        let (bytes, fork) = admission.jobs.run_blocking(encode).await??;
-        (axum::body::Body::from(bytes), fork)
-    } else {
-        admission.run_medium_body_with(encode).await?
-    };
+    let (body, fork) = admission.run_medium_body_with(encode).await?;
     Ok(with_consensus_version(
         encoded_body_response(body, encoding),
         fork,
     ))
 }
-
-/// The most columns a `data_column_sidecars` request may name and still be
-/// answered without the medium-response gate.
-///
-/// Such a body is bounded by the columns it names: a column carries one
-/// 2 KiB cell and one proof per blob, plus the block's commitments, so eight
-/// columns are a sixteenth of the block's whole column set, hundreds of
-/// kilobytes for a block with many blobs rather than tens of megabytes.
-const MAX_COLUMNS_WITHOUT_MEMORY_GATE: usize = 8;
 
 /// The SSZ encoding of a list of variable-size elements given their own
 /// encodings: one four-byte little-endian offset per element, then the
@@ -1124,17 +1107,23 @@ mod tests {
     /// The requests a fulu block with one blob and the first half of its
     /// columns kept is served for.
     struct ServedRequests {
-        /// The sidecar requests whose body is not bounded by a few columns:
-        /// unfiltered, filtered to nine columns (one past the bound) and to
-        /// every column, each in both encodings.
-        medium: Vec<(String, Option<&'static str>)>,
+        /// The sidecar requests naming no columns or many: unfiltered,
+        /// filtered to nine columns and to every column, each in both
+        /// encodings.
+        wide: Vec<(String, Option<&'static str>)>,
         /// The blobs route, in both encodings.
         blobs: Vec<(String, Option<&'static str>)>,
-        /// The sidecars route filtered to at most
-        /// `MAX_COLUMNS_WITHOUT_MEMORY_GATE` columns (two of them; the bound
-        /// itself, counted once although `0` is named twice; and two the
-        /// node does not hold), in both encodings.
+        /// The sidecar requests filtered to a few columns (two of them;
+        /// eight, counted once although `0` is named twice; and two the node
+        /// does not hold), in both encodings.
         few_columns: Vec<(String, Option<&'static str>)>,
+    }
+
+    impl ServedRequests {
+        /// Every sidecar request, filtered or not.
+        fn sidecars(&self) -> Vec<(String, Option<&'static str>)> {
+            self.wide.iter().chain(&self.few_columns).cloned().collect()
+        }
     }
 
     fn served_requests(store: &mut Store) -> ServedRequests {
@@ -1148,12 +1137,12 @@ mod tests {
                 .join(",")
         };
         let every_column = list(0..preset::NUMBER_OF_COLUMNS);
-        let nine = list(0..MAX_COLUMNS_WITHOUT_MEMORY_GATE + 1);
-        let eight = list(0..MAX_COLUMNS_WITHOUT_MEMORY_GATE);
+        let nine = list(0..9);
+        let eight = list(0..8);
         let blobs = format!("/eth/v1/beacon/blobs/0x{root:x}");
         let both = |uri: String| [(uri.clone(), None), (uri, Some(SSZ))];
         ServedRequests {
-            medium: [
+            wide: [
                 both(columns.clone()),
                 both(format!("{columns}?indices={nine}")),
                 both(format!("{columns}?indices={every_column}")),
@@ -1191,18 +1180,17 @@ mod tests {
             .unwrap()
     }
 
-    /// A sidecar request not bounded to a few columns needs a
+    /// Every sidecar request, filtered to a few columns or not, needs a
     /// medium-response permit and a blob request a large-response one, in
     /// either encoding: each a `503` while its own gate is full and a `200`
     /// while only the other's is, the same request a `200` once both are
-    /// free. A request naming `MAX_COLUMNS_WITHOUT_MEMORY_GATE` columns or
-    /// fewer is a `200` with both gates full, and names exactly the columns
-    /// it would with them free.
+    /// free.
     #[tokio::test]
-    async fn every_sidecar_and_blob_request_not_bounded_by_its_columns_needs_memory_admission() {
+    async fn every_sidecar_and_blob_request_needs_its_own_memory_admission() {
         use crate::beacon::admission::{AdmissionLimits, Gate};
         let mut store = store();
         let requests = served_requests(&mut store);
+        let sidecars = requests.sidecars();
         let full = || Gate::new("test", 1, 0, std::time::Duration::ZERO);
         let admission = RpcAdmission {
             medium_responses: full(),
@@ -1216,7 +1204,7 @@ mod tests {
 
         let medium_held = admission.medium_responses.try_enter().unwrap();
         let large_held = admission.large_responses.try_enter().unwrap();
-        for (uri, accept) in requests.medium.iter().chain(&requests.blobs) {
+        for (uri, accept) in sidecars.iter().chain(&requests.blobs) {
             let refused = status(uri, *accept).await;
             assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE, "{uri} {accept:?}");
         }
@@ -1225,16 +1213,10 @@ mod tests {
             1,
             "a blob request refused memory admission never took the recovery gate"
         );
-        let mut while_full = Vec::new();
-        for (uri, accept) in &requests.few_columns {
-            let response = send_with(&store, &admission, uri, *accept).await;
-            assert_eq!(response.status(), StatusCode::OK, "{uri} {accept:?}");
-            while_full.push(response.into_body().collect().await.unwrap().to_bytes());
-        }
 
         // Only the large gate full: the sidecars are served, the blobs not.
         drop(medium_held);
-        for (uri, accept) in &requests.medium {
+        for (uri, accept) in &sidecars {
             assert_eq!(
                 status(uri, *accept).await,
                 StatusCode::OK,
@@ -1246,7 +1228,8 @@ mod tests {
             assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE, "{uri} {accept:?}");
         }
 
-        // Only the medium gate full: the blobs are served, the sidecars not.
+        // Only the medium gate full: the blobs are served, no sidecar request,
+        // however few columns it names.
         let medium_held = admission.medium_responses.try_enter().unwrap();
         drop(large_held);
         for (uri, accept) in &requests.blobs {
@@ -1256,24 +1239,18 @@ mod tests {
                 "{uri} {accept:?}"
             );
         }
-        for (uri, accept) in &requests.medium {
+        for (uri, accept) in &sidecars {
             let refused = status(uri, *accept).await;
             assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE, "{uri} {accept:?}");
         }
 
         drop(medium_held);
-        for (uri, accept) in requests.medium.iter().chain(&requests.blobs) {
+        for (uri, accept) in sidecars.iter().chain(&requests.blobs) {
             assert_eq!(
                 status(uri, *accept).await,
                 StatusCode::OK,
                 "{uri} {accept:?}"
             );
-        }
-        for ((uri, accept), body) in requests.few_columns.iter().zip(&while_full) {
-            let response = send_with(&store, &admission, uri, *accept).await;
-            assert_eq!(response.status(), StatusCode::OK, "{uri} {accept:?}");
-            let free = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(&free, body, "{uri} {accept:?}");
         }
     }
 
@@ -1304,11 +1281,11 @@ mod tests {
         }
     }
 
-    /// A served body keeps its memory permit (medium for sidecars, large for
-    /// blobs) until it has been read to the end, or dropped unread, while the
-    /// job and recovery permits that built it are free as soon as the
-    /// response exists. A few-column body takes no memory permit, and frees
-    /// its job permit as soon as it exists too.
+    /// A served body keeps its memory permit (medium for every sidecar
+    /// request, a few-column one included; large for blobs) until it has
+    /// been read to the end, or dropped unread, and never takes the other
+    /// one, while the job and recovery permits that built it are free as
+    /// soon as the response exists.
     #[tokio::test]
     async fn a_served_body_holds_memory_admission_until_read_or_dropped() {
         use crate::beacon::admission::AdmissionLimits;
@@ -1322,22 +1299,25 @@ mod tests {
             ..AdmissionLimits::default()
         });
 
-        for (uri, accept) in &requests.few_columns {
-            let unread = send_with(&store, &admission, uri, *accept).await;
-            assert_eq!(unread.status(), StatusCode::OK, "{uri} {accept:?}");
-            assert_eq!(admission.large_responses.available(), 1, "{uri}");
-            assert_eq!(admission.medium_responses.available(), 1, "{uri}");
-            assert_eq!(admission.jobs.available(), 1, "{uri}");
-        }
+        let sidecars = requests.sidecars();
         let held_by = [
-            (&requests.medium, &admission.medium_responses),
-            (&requests.blobs, &admission.large_responses),
+            (
+                &sidecars,
+                &admission.medium_responses,
+                &admission.large_responses,
+            ),
+            (
+                &requests.blobs,
+                &admission.large_responses,
+                &admission.medium_responses,
+            ),
         ];
-        for (served, gate) in held_by {
+        for (served, gate, other) in held_by {
             for (uri, accept) in served {
                 let read = send_with(&store, &admission, uri, *accept).await;
                 assert_eq!(read.status(), StatusCode::OK, "{uri} {accept:?}");
                 assert_eq!(gate.available(), 0, "{uri}");
+                assert_eq!(other.available(), 1, "{uri}");
                 assert_eq!(admission.jobs.available(), 1, "{uri}");
                 assert_eq!(admission.blob_reconstructions.available(), 1, "{uri}");
                 read.into_body().collect().await.unwrap();
