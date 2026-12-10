@@ -895,9 +895,13 @@ lighthouse posts SSZ, prysm posts SSZ and retries as JSON on a `415`), with
 The envelope's block is waited for, polling every 50 ms for up to 4 seconds,
 since a validator client publishes the envelope right after the block returns,
 which is before the chain actor has imported it; a block still unknown after
-that is a `400` (`unknown block`). The 4 seconds bound the whole wait: loading
-a block found stored queues for a publish permit no later than that either,
-and a gate still full then, or a load still running then, is a `503`. The envelope must fulfill the block's bid
+that is a `400` (`unknown block`). The 4 seconds bound the wait for the block
+to appear. Loading a block found stored (its decode and its post-state) is
+bounded by its own deadline, the wait's or 2 seconds after the look that found
+it, whichever is later: it queues for a publish permit no later than that, and
+a gate still full then, or a load still running then, is a `503`. So a block
+found by the wait's last look still loads, and the whole wait ends within 6
+seconds. The envelope must fulfill the block's bid
 (builder index and block hash), the blobs must match the bid's commitments, the
 signature must verify under `DOMAIN_BEACON_BUILDER` against the block's
 post-state, and every data column built from the blobs must carry one cell and
@@ -1511,7 +1515,8 @@ both full at once can use every core:
 | State rebuilds and slot advances | 2 |
 | Full state exports (`debug/beacon/states`), held until the body is sent | 1 |
 | Blocking jobs: registry scans, large encodings, block and blob reads | half the cores, rounded up, 1 to 6 |
-| Validator duties (proposer v1 and v2, attester, sync committee, `liveness`, `aggregate_attestation`, `sync_committee_contribution`, `produceBlockV3`/`V4` and the envelope `GET`) | half the cores, rounded up, 1 to 6 |
+| Validator duties (proposer v1 and v2, attester, sync committee, `liveness`, `aggregate_attestation`, `sync_committee_contribution`) | half the cores, rounded up, 1 to 6 |
+| Block production (`produceBlockV3`/`V4`) and the execution payload envelope `GET` (`proposal_jobs`) | 2 |
 | Block, blinded block and execution payload envelope publishes | 2 |
 | Submission checks, signatures included: attestations, aggregates, sync committee messages and contributions, payload attestations, pool operations, execution payload bids | `min(4, cores)` |
 | `/eth/v1/events` subscribers, held for the stream's life | 64 |
@@ -1531,11 +1536,15 @@ submission gate of their own, so heavy reads saturating the job gate cannot
 delay or `503` a duty either. Validator duties run under their own duty gate
 for the same reason: registry reads filling the job gate cannot hold back or
 refuse a validator client's duties, and a flood of duty requests is still
-bounded. Block production is a duty too: `produceBlockV3` and `V4` advance
+bounded. Block production has a proposal gate of its own (`proposal_jobs`,
+2 permits, a queue of 32 waiting up to 10 s, like the publish gate), apart
+from the duty gate: a flood of duty or `liveness` requests filling the duty
+gate can neither delay a proposal nor answer it `503`, and a flood of
+productions is still refused. `produceBlockV3` and `V4` advance
 the head state, then (once the execution client's payload and any bid are
 in, with no permit held across that wait) copy the pools' candidates out,
 aggregate, pack and build the block and encode the answer, each half under a
-duty permit; the envelope `GET` encodes its payload under one as well. A
+proposal permit; the envelope `GET` encodes its payload under one as well. A
 submission batch has every signature it carries verified together, in one
 random-weighted pairing batch, falling back to one check at a time only
 when that batch fails, so each refused item still gets the reason it would
@@ -1543,7 +1552,12 @@ alone. Attestations and aggregates are checked in two such stages, as gossip
 orders its rules: the attester's signature (an aggregate's selection proof
 and envelope signature) first, and only for the items that passed it the
 committee rules (an aggregate's own signature among them), so a forged item
-costs no committee derivation. The accepted items are then settled strictly
+costs no committee derivation. Both stages run in windows of consecutive
+items naming at most 4 distinct voted blocks, each window's signatures
+verified together as above and its states dropped
+before the next window reads any, so however many blocks a batch votes for it
+holds at most 4 states at once, outside the store's own bounded cache; an
+honest batch votes for one or two blocks and is one window. The accepted items are then settled strictly
 in request order, in runs: each run is claimed under one lock of the ledger,
 published and pooled under one lock of the pool, and marked live under one
 lock of the liveness record. A run ends before an item repeating a key

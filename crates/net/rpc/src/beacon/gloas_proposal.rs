@@ -154,6 +154,12 @@ use crate::CustodyColumns as NodeCustodyColumns;
 /// first.
 const BLOCK_WAIT: Duration = Duration::from_secs(4);
 const BLOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long loading a block the wait found (its decode and its post-state)
+/// may queue and run for, at least, however close to [`BLOCK_WAIT`]'s end the
+/// block was found: a block found by the wait's last look still gets this long
+/// to load rather than being refused because the wait's own deadline has
+/// passed. The whole wait is bounded by `BLOCK_WAIT + BLOCK_LOAD_GRACE`.
+const BLOCK_LOAD_GRACE: Duration = Duration::from_secs(2);
 
 /// The most productions [`PayloadCache`] holds at once. A validator client
 /// asks once per proposal, so the current and previous slot need two; the
@@ -753,9 +759,10 @@ struct Prepared {
 
 /// The block for `slot`, encoded as `plan` says.
 ///
-/// The CPU-heavy halves run on the blocking pool under the duty gate
-/// (`RpcAdmission::duty_jobs`), so block production never queues behind the
-/// registry reads and large bodies the other gates admit: preparing the
+/// The CPU-heavy halves run on the blocking pool under the proposal gate
+/// (`RpcAdmission::proposal_jobs`), so block production never queues behind
+/// the registry reads and large bodies the other gates admit, nor behind a
+/// flood of duty or `liveness` requests filling the duty gate: preparing the
 /// proposal (the head state advanced to the slot), and then, once the
 /// execution client's payload and the market's bids are in, everything else
 /// in one task: the pools' candidates copied out under their locks and
@@ -785,7 +792,7 @@ async fn produce(
     let prepare_store = store.clone();
     let prepare_market = market.clone();
     let prepared = admission
-        .duty_jobs
+        .proposal_jobs
         .run_blocking(move || prepare(&prepare_store, &prepare_market, slot, randao_reveal, randao))
         .await??;
 
@@ -840,7 +847,7 @@ async fn produce(
     let store = store.clone();
     let (ptc_pool, sync_pool) = (ptc_pool.clone(), sync_pool.clone());
     admission
-        .duty_jobs
+        .proposal_jobs
         .run_blocking(move || {
             let candidates =
                 gather_candidates(&store, &ptc_pool, &sync_pool, slot, prepared.head_root);
@@ -1443,9 +1450,9 @@ fn assemble_on_bid(
 /// `GET /eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}`.
 ///
 /// The envelope carries a whole execution payload, so it is encoded on the
-/// blocking pool under the duty gate (`RpcAdmission::duty_jobs`), a `503`
-/// when that gate and its queue are full: the proposer's next step, never
-/// queued behind registry reads. A malformed path, a production the cache
+/// blocking pool under the proposal gate (`RpcAdmission::proposal_jobs`), a
+/// `503` when that gate and its queue are full: the proposer's next step,
+/// never queued behind registry reads or a flood of duty requests. A malformed path, a production the cache
 /// does not hold and an unacceptable `Accept` are answered before it.
 async fn get_envelope(
     Path((slot, block_root)): Path<(String, String)>,
@@ -1468,7 +1475,7 @@ async fn get_envelope(
         Err(err) => return err.into_response(),
     };
     let encoded = RpcAdmission::of(admission)
-        .duty_jobs
+        .proposal_jobs
         .run_blocking(move || match encoding {
             Encoding::Ssz => Ok(cached.envelope.to_ssz()),
             Encoding::Json => crate::beacon::to_json_bytes(&EnvelopeJson {
@@ -1542,13 +1549,16 @@ pub(crate) fn parse_root(text: &str) -> Option<H256> {
 /// gate that refuses the load is the caller's `503`; a failed read is a look
 /// that found nothing.
 ///
-/// The deadline is the whole wait's: the load queues for its permit no later
-/// than it either ([`Gate::run_blocking_by`](crate::beacon::admission::Gate::run_blocking_by)),
-/// so a busy gate refuses at the deadline (the same `503`, the block being
-/// stored) rather than holding the request for the gate's own, longer, bound.
-/// A load that was admitted is answered no later than the deadline either: a
+/// `timeout` bounds the wait for the block to appear. The load of a block
+/// found is bounded by its own deadline, the wait's or [`BLOCK_LOAD_GRACE`]
+/// after the look that found it, whichever is later: it queues for its permit
+/// no later than that ([`Gate::run_blocking_by`](crate::beacon::admission::Gate::run_blocking_by)),
+/// so a busy gate refuses then (the same `503`, the block being stored)
+/// rather than holding the request for the gate's own, longer, bound, and a
 /// load still running then is the same `503`, its task running on to the end
-/// and holding the permit until it returns.
+/// and holding the permit until it returns. So a block found by the wait's
+/// last look still loads, and the whole wait ends within `timeout +
+/// BLOCK_LOAD_GRACE`.
 ///
 /// With an event bus, the wait also wakes on every `block` event, which the
 /// chain actor publishes once an import has stored the block and its
@@ -1578,18 +1588,61 @@ async fn wait_for_block_polling(
     timeout: Duration,
     poll: Duration,
 ) -> Result<Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>, ApiError> {
-    let deadline = Instant::now() + timeout;
+    let bounds = WaitBounds {
+        timeout,
+        poll,
+        load_grace: BLOCK_LOAD_GRACE,
+    };
+    wait_for_block_loading(store, admission, events, root, bounds, load_block_and_state).await
+}
+
+/// The bounds of [`wait_for_block_loading`]: how long the block may take to
+/// appear, how often to look, and how long a found block's load may take at
+/// least.
+#[derive(Clone, Copy)]
+struct WaitBounds {
+    timeout: Duration,
+    poll: Duration,
+    load_grace: Duration,
+}
+
+/// The block and its post-state for `root`, as stored.
+fn load_block_and_state(
+    store: &Store,
+    root: H256,
+) -> Option<(containers::SignedBeaconBlock, Arc<BeaconState>)> {
+    match (store.get_signed_block(&root), store.get_state(&root)) {
+        (Ok(Some(block)), Ok(Some(state))) => Some((block, state)),
+        _ => None,
+    }
+}
+
+/// [`wait_for_block_polling`] within `bounds`, a found block loaded by
+/// `load` on the blocking pool.
+async fn wait_for_block_loading<L>(
+    store: &Store,
+    admission: &RpcAdmission,
+    events: Option<&EventBus>,
+    root: H256,
+    bounds: WaitBounds,
+    load: L,
+) -> Result<Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>, ApiError>
+where
+    L: Fn(&Store, H256) -> Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>
+        + Clone
+        + Send
+        + 'static,
+{
+    let deadline = Instant::now() + bounds.timeout;
     let mut imports = events.map(|events| events.subscribe_topics(&[Topic::Block]));
     loop {
         if store.try_has_block(&root).unwrap_or(false) && store.has_state(&root).unwrap_or(false) {
-            let reader = store.clone();
+            let load_deadline = deadline.max(Instant::now() + bounds.load_grace);
+            let (reader, load) = (store.clone(), load.clone());
             let found = admission
                 .publish_jobs
-                .run_blocking_by(tokio::time::Instant::from_std(deadline), move || {
-                    match (reader.get_signed_block(&root), reader.get_state(&root)) {
-                        (Ok(Some(block)), Ok(Some(state))) => Some((block, state)),
-                        _ => None,
-                    }
+                .run_blocking_by(tokio::time::Instant::from_std(load_deadline), move || {
+                    load(&reader, root)
                 })
                 .await?;
             if found.is_some() {
@@ -1599,7 +1652,7 @@ async fn wait_for_block_polling(
         if Instant::now() >= deadline {
             return Ok(None);
         }
-        let next_look = (Instant::now() + poll).min(deadline);
+        let next_look = (Instant::now() + bounds.poll).min(deadline);
         let poll = tokio::time::sleep_until(tokio::time::Instant::from_std(next_look));
         match imports.as_mut() {
             Some(subscription) => {
@@ -2919,31 +2972,161 @@ mod tests {
         }
     }
 
-    /// The wait's deadline bounds its load's admission too: with the publish
-    /// gate's one permit held elsewhere and the gate's own queue bound a
-    /// minute off, a block already stored is answered with the gate's `503`
-    /// at the wait's deadline rather than held for that minute. With the
-    /// permit free again, the block is found.
-    #[tokio::test]
-    async fn the_wait_for_a_block_queues_for_its_load_no_later_than_its_deadline() {
-        use crate::beacon::admission::Gate;
+    /// A store, and a block on its anchor with the post-state it is stored
+    /// with, both put in the store only when `stored`.
+    fn stored_block(stored: bool) -> (Store, H256, containers::SignedBeaconBlock, BeaconState) {
         use crate::test_utils::{beacon_store_at, phase0_beacon_block};
-        const DEADLINE: Duration = Duration::from_millis(200);
         let state = with_signing_validators_at(ForkName::Fulu, 8);
         let slot = state.slot();
         let (mut store, anchor) = beacon_store_at(state.clone());
         let block = phase0_beacon_block(slot + 1, anchor);
         let root = block.message_hash_tree_root();
+        if stored {
+            store.insert_signed_block(root, block.clone()).unwrap();
+            store.insert_state(root, state.clone()).unwrap();
+        }
+        (store, root, block, state)
+    }
+
+    /// The load's deadline bounds its admission too: with the publish gate's
+    /// one permit held elsewhere and the gate's own queue bound a minute off,
+    /// a block already stored is answered with the gate's `503` at the load's
+    /// deadline, the later of the wait's own deadline and the grace after the
+    /// look that found it, rather than held for that minute: the grace when
+    /// the block is found near the wait's end, the wait's deadline when it is
+    /// found early in a longer wait. With the permit free again, the block is
+    /// found.
+    #[tokio::test]
+    async fn the_wait_for_a_block_queues_for_its_load_no_later_than_the_load_deadline() {
+        use crate::beacon::admission::Gate;
+        // `(the wait's timeout, the load's grace)`.
+        let cases = [
+            (Duration::from_millis(100), Duration::from_millis(300)),
+            (Duration::from_millis(300), Duration::from_millis(50)),
+        ];
+        for (timeout, grace) in cases {
+            let (store, root, _, _) = stored_block(true);
+            let admission = RpcAdmission {
+                publish_jobs: Gate::new("publish_jobs", 1, 4, Duration::from_secs(60)),
+                ..RpcAdmission::default()
+            };
+            let bounds = WaitBounds {
+                timeout,
+                poll: BLOCK_POLL_INTERVAL,
+                load_grace: grace,
+            };
+
+            let held_elsewhere = admission.publish_jobs.try_enter().unwrap();
+            let started = Instant::now();
+            let answer = wait_for_block_loading(
+                &store,
+                &admission,
+                None,
+                root,
+                bounds,
+                load_block_and_state,
+            )
+            .await;
+            let waited = started.elapsed();
+            match answer {
+                Err(ApiError::ServiceUnavailable(_)) => {}
+                Err(other) => panic!("expected the gate's 503, got {other:?}"),
+                Ok(found) => panic!("expected the gate's 503, got a load: {}", found.is_some()),
+            }
+            let load_deadline = timeout.max(grace);
+            assert!(
+                waited >= load_deadline / 2 && waited < Duration::from_secs(10),
+                "refused at the load's deadline ({load_deadline:?}), not the gate's: {waited:?}"
+            );
+            assert_eq!(admission.publish_jobs.waiting(), 0, "left the queue");
+
+            drop(held_elsewhere);
+            let found = wait_for_block(&store, &admission, None, root, Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert!(found.is_some(), "a freed gate admits the load");
+        }
+    }
+
+    /// A block stored while the wait sleeps toward its deadline is found only
+    /// by the look at that deadline, past which the wait itself would have
+    /// no time left: the load still gets `BLOCK_LOAD_GRACE`, so the block is
+    /// answered rather than refused with a `503`, within the grace.
+    #[tokio::test]
+    async fn a_block_found_by_the_last_look_still_loads_within_the_grace() {
+        const DEADLINE: Duration = Duration::from_millis(200);
+        let (mut store, root, block, state) = stored_block(false);
+        let admission = RpcAdmission::default();
+        let (ready, wait_started) = tokio::sync::oneshot::channel();
+        let started = Instant::now();
+        let waiting = {
+            let (store, admission) = (store.clone(), admission.clone());
+            tokio::spawn(async move {
+                // No bus and a poll an hour apart: after the first look, the
+                // next is the one at the deadline.
+                let looking = wait_for_block_polling(
+                    &store,
+                    &admission,
+                    None,
+                    root,
+                    DEADLINE,
+                    Duration::from_secs(3_600),
+                );
+                tokio::pin!(looking);
+                let first = futures_util::poll!(looking.as_mut());
+                assert!(first.is_pending(), "nothing is stored yet");
+                ready.send(()).unwrap();
+                looking.await
+            })
+        };
+        wait_started.await.unwrap();
         store.insert_signed_block(root, block).unwrap();
         store.insert_state(root, state).unwrap();
+
+        let answer = waiting.await.unwrap();
+        let waited = started.elapsed();
+        let found = answer.expect("loaded within the grace, not refused at the deadline");
+        assert!(found.is_some(), "the block is answered");
+        assert!(
+            waited >= DEADLINE && waited < DEADLINE + BLOCK_LOAD_GRACE,
+            "found by the last look and loaded within the grace: {waited:?}"
+        );
+        assert_eq!(admission.publish_jobs.available(), 2, "the permit returned");
+    }
+
+    /// A load that outlasts its grace is the gate's `503` at the load's
+    /// deadline, and its task runs on to the end holding its permit, which
+    /// is released only once the load returns.
+    #[tokio::test]
+    async fn a_load_past_its_grace_is_a_503_and_keeps_its_permit_until_it_ends() {
+        use crate::beacon::admission::Gate;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const GRACE: Duration = Duration::from_millis(100);
+        const SLOW_LOAD: Duration = Duration::from_millis(800);
+        let (store, root, _, _) = stored_block(true);
         let admission = RpcAdmission {
             publish_jobs: Gate::new("publish_jobs", 1, 4, Duration::from_secs(60)),
             ..RpcAdmission::default()
         };
+        let bounds = WaitBounds {
+            timeout: Duration::from_millis(10),
+            poll: BLOCK_POLL_INTERVAL,
+            load_grace: GRACE,
+        };
+        let finished = Arc::new(AtomicBool::new(false));
+        let slow_load = {
+            let finished = Arc::clone(&finished);
+            move |store: &Store, root: H256| {
+                std::thread::sleep(SLOW_LOAD);
+                let found = load_block_and_state(store, root);
+                finished.store(true, Ordering::SeqCst);
+                found
+            }
+        };
 
-        let held_elsewhere = admission.publish_jobs.try_enter().unwrap();
         let started = Instant::now();
-        let answer = wait_for_block(&store, &admission, None, root, DEADLINE).await;
+        let answer =
+            wait_for_block_loading(&store, &admission, None, root, bounds, slow_load).await;
         let waited = started.elapsed();
         match answer {
             Err(ApiError::ServiceUnavailable(_)) => {}
@@ -2951,29 +3134,43 @@ mod tests {
             Ok(found) => panic!("expected the gate's 503, got a load: {}", found.is_some()),
         }
         assert!(
-            waited >= DEADLINE / 2 && waited < Duration::from_secs(10),
-            "refused at the wait's deadline, not the gate's: {waited:?}"
+            waited >= GRACE && waited < SLOW_LOAD,
+            "refused at the load's deadline, not the load's end: {waited:?}"
         );
-        assert_eq!(admission.publish_jobs.waiting(), 0, "left the queue");
+        assert!(!finished.load(Ordering::SeqCst), "the load still runs");
+        assert_eq!(
+            admission.publish_jobs.available(),
+            0,
+            "and keeps its permit"
+        );
 
-        drop(held_elsewhere);
-        let found = wait_for_block(&store, &admission, None, root, Duration::from_secs(10))
-            .await
-            .unwrap();
-        assert!(found.is_some(), "a freed gate admits the load");
+        let ended = Instant::now() + Duration::from_secs(10);
+        while admission.publish_jobs.available() == 0 {
+            assert!(Instant::now() < ended, "the permit was never released");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "released once the load ended"
+        );
     }
 
-    /// `produceBlockV4` and the envelope read run under the duty gate and no
-    /// other: with it full each is a `503`, with `jobs` full each answers.
+    /// `produceBlockV4` and the envelope read run under the proposal gate and
+    /// no other: with it full each is a `503`, while with the duty gate full
+    /// (a flood of duty or `liveness` requests) or `jobs` full each answers.
     /// Both bodies are the values the `json!` bodies they replaced wrote: the
     /// production's five fields and its contents, the envelope's version and
     /// the envelope.
     #[tokio::test]
-    async fn production_and_the_envelope_read_are_admitted_through_the_duty_gate() {
+    async fn production_and_the_envelope_read_are_admitted_through_the_proposal_gate() {
         use crate::beacon::admission::Gate;
         let node = producing_node().await;
         let slot = node.head.slot() + 1;
         let full = || Gate::new("full", 1, 0, Duration::ZERO);
+        let proposals_full = RpcAdmission {
+            proposal_jobs: full(),
+            ..RpcAdmission::default()
+        };
         let duties_full = RpcAdmission {
             duty_jobs: full(),
             ..RpcAdmission::default()
@@ -2982,6 +3179,7 @@ mod tests {
             jobs: full(),
             ..RpcAdmission::default()
         };
+        let _proposal = proposals_full.proposal_jobs.try_enter().unwrap();
         let _duty = duties_full.duty_jobs.try_enter().unwrap();
         let _job = jobs_full.jobs.try_enter().unwrap();
         let produce = || {
@@ -2996,8 +3194,10 @@ mod tests {
         };
         let with = |admission: &RpcAdmission| node.app.clone().layer(Extension(admission.clone()));
 
-        let (status, _) = respond(with(&duties_full), produce()).await;
+        let (status, _) = respond(with(&proposals_full), produce()).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, json) = respond(with(&duties_full), produce()).await;
+        assert_eq!(status, StatusCode::OK, "a full duty gate: {json}");
         let (status, json) = respond(with(&jobs_full), produce()).await;
         assert_eq!(status, StatusCode::OK, "{json}");
         let contents: GloasBlockContents =
@@ -3021,8 +3221,10 @@ mod tests {
             .body(Body::empty())
             .unwrap()
         };
-        let (status, _) = respond(with(&duties_full), envelope()).await;
+        let (status, _) = respond(with(&proposals_full), envelope()).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, json) = respond(with(&duties_full), envelope()).await;
+        assert_eq!(status, StatusCode::OK, "a full duty gate: {json}");
         let (status, json) = respond(with(&jobs_full), envelope()).await;
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(

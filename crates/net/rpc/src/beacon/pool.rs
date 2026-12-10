@@ -26,7 +26,6 @@
 //! without publishing it again.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
@@ -175,8 +174,9 @@ async fn post_pool_attestations(
     }
 
     // The checks against the voted blocks' states, on the blocking pool under
-    // the API's submission gate, every signature of the batch verified
-    // together (`check_against_vote_states`).
+    // the API's submission gate, every signature of a window of the batch
+    // (at most `MAX_BATCH_STATES` voted blocks) verified together
+    // (`check_against_vote_states`).
     let checked = {
         let store = store.clone();
         let batch: Vec<_> = pending
@@ -569,12 +569,19 @@ fn no_seen_votes() -> attestation::SeenAttestations {
 
 /// Gossip's stateful rules for every attestation of a batch, in order, each
 /// against the voted block's own post-state: the one in memory, or rebuilt
-/// from storage, read once per voted block however many attestations vote
-/// for it. A vote whose target epoch is past that state's lookahead is
-/// refused rather than judged by committees the state cannot give yet.
+/// from storage, read once per voted block within a window of the batch
+/// however many attestations vote for it. A vote whose target epoch is past
+/// that state's lookahead is refused rather than judged by committees the
+/// state cannot give yet.
 ///
-/// In two stages, as gossip orders its rules: first every attester's
-/// signature, all verified together (`signatures::settle`: one
+/// The batch is checked in windows naming at most [`MAX_BATCH_STATES`]
+/// voted blocks each ([`state_windows`]), and a window's states are dropped
+/// before the next window loads any, so however many blocks a batch votes
+/// for, it holds at most that many states at once. An honest batch votes for
+/// one or two blocks and is one window.
+///
+/// Within a window, in two stages, as gossip orders its rules: first every
+/// attester's signature, all verified together (`signatures::settle`: one
 /// random-weighted pairing batch, falling back to one check at a time only
 /// when it fails); then, only for the attestations whose signature verified,
 /// the committee, subnet, ancestry and payload-status rules, which check no
@@ -585,17 +592,46 @@ fn check_against_vote_states(
     store: &Store,
     attestations: &[SingleAttestation],
 ) -> Vec<Result<attestation::CheckedAttestation, Cow<'static, str>>> {
-    let mut states: HashMap<Root, Result<Arc<BeaconState>, Cow<'static, str>>> = HashMap::new();
     let mut verdicts: Vec<Option<Result<attestation::CheckedAttestation, Cow<'static, str>>>> =
         attestations.iter().map(|_| None).collect();
+    let roots = attestations
+        .iter()
+        .map(|attestation| attestation.data.beacon_block_root);
+    for window in state_windows(roots) {
+        check_window_against_vote_states(store, attestations, window, &mut verdicts);
+    }
+    verdicts
+        .into_iter()
+        .map(|verdict| {
+            verdict.unwrap_or_else(|| Err("the attestation's checks did not complete".into()))
+        })
+        .collect()
+}
+
+/// [`check_against_vote_states`] for the attestations at `window`'s
+/// positions, which vote for at most [`MAX_BATCH_STATES`] blocks. Every
+/// state it loads is dropped when it returns.
+fn check_window_against_vote_states(
+    store: &Store,
+    attestations: &[SingleAttestation],
+    window: std::ops::Range<usize>,
+    verdicts: &mut [Option<Result<attestation::CheckedAttestation, Cow<'static, str>>>],
+) {
+    let mut states: BatchStateCache<Result<Arc<BeaconState>, Cow<'static, str>>> =
+        BatchStateCache::new();
     let mut unverified = Vec::new();
     let mut waiting = Vec::new();
-    for (position, attestation) in attestations.iter().enumerate() {
+    for position in window {
+        let attestation = &attestations[position];
         let root = attestation.data.beacon_block_root;
-        let state = states
-            .entry(root)
-            .or_insert_with(|| vote_state(store, root))
-            .clone();
+        let state = match states.get(&root) {
+            Some(state) => state.clone(),
+            None => {
+                let state = vote_state(store, root);
+                states.insert(root, state.clone());
+                state
+            }
+        };
         let state = match state {
             Ok(state) => state,
             Err(message) => {
@@ -643,12 +679,85 @@ fn check_against_vote_states(
                 .map_err(failure_message),
         );
     }
-    verdicts
-        .into_iter()
-        .map(|verdict| {
-            verdict.unwrap_or_else(|| Err("the attestation's checks did not complete".into()))
-        })
-        .collect()
+}
+
+/// The most voted-block states one submission batch holds at once.
+///
+/// The store keeps a bounded cache of the states consensus needs; a batch
+/// that kept every voted block's state it read until its last check would
+/// pin as many as it names, cached or rebuilt, outside that bound, on behalf
+/// of a request nobody has authenticated yet. An honest batch votes for the
+/// head, or for the head and its parent around a slot boundary, so this
+/// bound costs it nothing.
+pub(crate) const MAX_BATCH_STATES: usize = 4;
+
+/// The consecutive windows of a batch whose items name `roots`, in order,
+/// each naming at most [`MAX_BATCH_STATES`] distinct roots: a window ends
+/// before the item that would name one more. Together they cover every
+/// position once; an empty batch has none.
+fn state_windows(roots: impl IntoIterator<Item = Root>) -> Vec<std::ops::Range<usize>> {
+    let mut windows = Vec::new();
+    let mut named: Vec<Root> = Vec::with_capacity(MAX_BATCH_STATES);
+    let mut start = 0;
+    let mut len = 0;
+    for (position, root) in roots.into_iter().enumerate() {
+        if !named.contains(&root) {
+            if named.len() == MAX_BATCH_STATES {
+                windows.push(start..position);
+                named.clear();
+                start = position;
+            }
+            named.push(root);
+        }
+        len = position + 1;
+    }
+    if start < len {
+        windows.push(start..len);
+    }
+    windows
+}
+
+/// A request's voted-block states (or why one could not be read), by block
+/// root, never more than [`MAX_BATCH_STATES`] of them: inserting another
+/// evicts the oldest. Used for one [`state_windows`] window at a time, which
+/// never names more, so within a window nothing is evicted and every block is
+/// read once.
+struct BatchStateCache<V> {
+    /// Oldest first.
+    entries: Vec<(Root, V)>,
+}
+
+impl<V> BatchStateCache<V> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(MAX_BATCH_STATES),
+        }
+    }
+
+    fn get(&self, root: &Root) -> Option<&V> {
+        self.entries
+            .iter()
+            .find(|(held, _)| held == root)
+            .map(|(_, value)| value)
+    }
+
+    /// Holds `value` for `root`, replacing what `root` held, and otherwise
+    /// evicting the oldest entry when [`MAX_BATCH_STATES`] are held already.
+    fn insert(&mut self, root: Root, value: V) {
+        if let Some(entry) = self.entries.iter_mut().find(|(held, _)| *held == root) {
+            entry.1 = value;
+            return;
+        }
+        if self.entries.len() == MAX_BATCH_STATES {
+            self.entries.remove(0);
+        }
+        self.entries.push((root, value));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// The voted block's post-state for an attestation's checks: the one in
@@ -795,8 +904,9 @@ pub(crate) fn batch_response(failures: Vec<Failure>, message: &'static str) -> R
 ///
 /// The body is decoded and every aggregate checked (three signatures each)
 /// on the blocking pool under the API's submission gate, every signature of
-/// the batch verified together, each refusal still the one an aggregate
-/// checked alone gets. Then claim, publish and only then accept
+/// a window of the batch (at most [`MAX_BATCH_STATES`] voted blocks; one for
+/// an honest batch) verified together, each refusal still the one an
+/// aggregate checked alone gets. Then claim, publish and only then accept
 /// (`beacon::submissions`), the batch's claims under one lock of the ledger
 /// and its publishes and pool inserts under one lock of the pool: only once
 /// the publish was handed to the network actor is the claim committed, the
@@ -1270,10 +1380,15 @@ fn check_aggregates(
     // signature verified where its rule stands, since one of them may be
     // what fails first: each verdict is the one an aggregate checked alone
     // gets.
+    //
+    // An aggregator that authenticated carries its vote block's state into
+    // the second stage, so the aggregates that pass the cheap checks go
+    // through both stages in windows naming at most `MAX_BATCH_STATES` vote
+    // blocks each (`state_windows`), one window's states dropped before the
+    // next's are read: however many blocks a batch votes for, it holds at
+    // most that many states at once.
     let mut verdicts: Vec<Option<AggregateVerdict>> = aggregates.iter().map(|_| None).collect();
-    let mut unverified = Vec::new();
-    let mut positions = Vec::new();
-    let mut authenticated = Vec::new();
+    let mut stateful = Vec::new();
     for (position, (aggregate, held)) in aggregates.iter().zip(held).enumerate() {
         let slot = aggregate.slot();
         let aggregator = aggregate.aggregator_index();
@@ -1290,54 +1405,21 @@ fn check_aggregates(
                 ))
             }
             Ok(Reservation::Fresh(_)) => {
-                let checked = aggregate::cheap_checks(&seen, store, aggregate, now_ms)
-                    .and_then(|()| aggregate::aggregator_checks_unverified(store, aggregate));
-                match checked {
-                    Ok(held) => {
-                        unverified.push(held);
-                        positions.push(position);
+                match aggregate::cheap_checks(&seen, store, aggregate, now_ms) {
+                    Ok(()) => {
+                        stateful.push(position);
                         None
                     }
-                    Err(_) => match aggregate::cheap_checks(&seen, store, aggregate, now_ms)
-                        .and_then(|()| aggregate::aggregator_checks(store, aggregate))
-                    {
-                        Ok(verified) => {
-                            authenticated.push((position, verified));
-                            None
-                        }
-                        Err(outcome) => Some(aggregate_verdict(aggregate, Err(outcome))),
-                    },
+                    Err(outcome) => Some(aggregate_verdict(aggregate, Err(outcome))),
                 }
             }
         };
     }
-    for (position, settled) in positions.into_iter().zip(signatures::settle(unverified)) {
-        match settled {
-            Ok(verified) => authenticated.push((position, verified)),
-            Err(outcome) => {
-                verdicts[position] = Some(aggregate_verdict(&aggregates[position], Err(outcome)));
-            }
-        }
-    }
-    let mut unverified = Vec::new();
-    let mut positions = Vec::new();
-    for (position, verified) in authenticated {
-        let aggregate = &aggregates[position];
-        match aggregate::committee_checks_unverified(store, &verified, aggregate) {
-            Ok(held) => {
-                unverified.push(held);
-                positions.push(position);
-            }
-            Err(_) => {
-                verdicts[position] = Some(aggregate_verdict(
-                    aggregate,
-                    aggregate::committee_checks(store, &verified, aggregate),
-                ));
-            }
-        }
-    }
-    for (position, settled) in positions.into_iter().zip(signatures::settle(unverified)) {
-        verdicts[position] = Some(aggregate_verdict(&aggregates[position], settled));
+    let vote_roots = stateful
+        .iter()
+        .map(|&position| aggregates[position].data().beacon_block_root);
+    for window in state_windows(vote_roots) {
+        check_aggregate_window(store, &aggregates, &stateful[window], &mut verdicts);
     }
     Ok(aggregates
         .into_iter()
@@ -1351,6 +1433,67 @@ fn check_aggregates(
             (index, aggregate, root, verdict)
         })
         .collect())
+}
+
+/// Both stateful stages of [`check_aggregates`] for the aggregates at
+/// `positions`, which passed the cheap checks and vote for at most
+/// [`MAX_BATCH_STATES`] blocks. Every state an authenticated aggregator
+/// carries is dropped when it returns.
+fn check_aggregate_window(
+    store: &Store,
+    aggregates: &[SignedAggregateAndProof],
+    positions: &[usize],
+    verdicts: &mut [Option<AggregateVerdict>],
+) {
+    let mut unverified = Vec::new();
+    let mut waiting = Vec::new();
+    let mut authenticated = Vec::new();
+    for &position in positions {
+        let aggregate = &aggregates[position];
+        match aggregate::aggregator_checks_unverified(store, aggregate) {
+            Ok(held) => {
+                unverified.push(held);
+                waiting.push(position);
+            }
+            // The cheap checks passed already, and read only the aggregate
+            // and the same clock: checked again with every signature
+            // verified where its rule stands, for the exact verdict.
+            Err(_) => match aggregate::aggregator_checks(store, aggregate) {
+                Ok(verified) => authenticated.push((position, verified)),
+                Err(outcome) => {
+                    verdicts[position] = Some(aggregate_verdict(aggregate, Err(outcome)));
+                }
+            },
+        }
+    }
+    for (position, settled) in waiting.into_iter().zip(signatures::settle(unverified)) {
+        match settled {
+            Ok(verified) => authenticated.push((position, verified)),
+            Err(outcome) => {
+                verdicts[position] = Some(aggregate_verdict(&aggregates[position], Err(outcome)));
+            }
+        }
+    }
+    let mut unverified = Vec::new();
+    let mut waiting = Vec::new();
+    for (position, verified) in authenticated {
+        let aggregate = &aggregates[position];
+        match aggregate::committee_checks_unverified(store, &verified, aggregate) {
+            Ok(held) => {
+                unverified.push(held);
+                waiting.push(position);
+            }
+            Err(_) => {
+                verdicts[position] = Some(aggregate_verdict(
+                    aggregate,
+                    aggregate::committee_checks(store, &verified, aggregate),
+                ));
+            }
+        }
+    }
+    for (position, settled) in waiting.into_iter().zip(signatures::settle(unverified)) {
+        verdicts[position] = Some(aggregate_verdict(&aggregates[position], settled));
+    }
 }
 
 /// What the checks' answer for `aggregate` makes of it.
@@ -2629,6 +2772,77 @@ mod tests {
         for validator in &committee {
             assert!(fixture.store.observed_liveness().is_live(epoch, *validator));
         }
+    }
+
+    /// A batch of aggregates voting for more blocks than one window holds is
+    /// judged window by window, each aggregate exactly as it would be alone:
+    /// those voting for unknown blocks and the one failing a cheap check are
+    /// refused at their own positions, and the two valid aggregates, one in
+    /// each window, are both published.
+    #[tokio::test]
+    async fn a_batch_of_aggregates_voting_for_many_blocks_is_judged_window_by_window() {
+        let fixture = fixture();
+        let slot = fixture.state.slot();
+        let committee = get_beacon_committee(&fixture.state, slot, 0).unwrap();
+        let votes: Vec<SingleAttestation> = (0..committee.len())
+            .map(|position| attestation(&fixture, 0, position))
+            .collect();
+        submit(&fixture, &votes).await;
+        let aggregate = fixture
+            .store
+            .attestation_pool()
+            .aggregate(votes[0].data.hash_tree_root(), slot, 0)
+            .unwrap();
+        let first = signed_aggregate(&fixture, committee[0], aggregate.clone());
+        let second = signed_aggregate(&fixture, committee[1], aggregate.clone());
+        let unknown = |byte: u8| {
+            let mut voting_elsewhere = aggregate.clone();
+            voting_elsewhere.data.beacon_block_root = Root::from([byte; 32]);
+            signed_aggregate(&fixture, 32 + u64::from(byte), voting_elsewhere)
+        };
+        let mut nonzero_index = aggregate.clone();
+        nonzero_index.data.index = 1;
+        let cheap_failure = signed_aggregate(&fixture, 48, nonzero_index);
+        let batch = [
+            unknown(1),
+            unknown(2),
+            first.clone(),
+            unknown(3),
+            cheap_failure,
+            unknown(4),
+            unknown(5),
+            unknown(6),
+            second.clone(),
+        ];
+        let stateful_roots = batch
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| *position != 4)
+            .map(|(_, signed)| signed.message.aggregate.data.beacon_block_root);
+        assert_eq!(state_windows(stateful_roots).len(), 2, "two windows");
+
+        let (status, json) = submit_aggregates(&fixture, &batch).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let refused: Vec<u64> = failure_list(&json)
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(refused, vec![0, 1, 3, 4, 5, 6, 7]);
+        let published: Vec<SignedAggregateAndProof> = fixture
+            .network
+            .aggregates
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(aggregate, _)| aggregate.clone())
+            .collect();
+        assert_eq!(
+            published,
+            vec![
+                SignedAggregateAndProof::Electra(first),
+                SignedAggregateAndProof::Electra(second),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -4002,5 +4216,100 @@ mod tests {
             assert_eq!(headers.get("eth-consensus-version").unwrap(), "phase0");
             assert_eq!(body["data"], serde_json::json!([]));
         }
+    }
+
+    /// However many blocks a batch votes for, its windows name at most
+    /// `MAX_BATCH_STATES` of them each, keep the request order, and cover
+    /// every position exactly once; an honest batch, voting for the head
+    /// and its parent, is one window.
+    #[test]
+    fn a_batch_is_checked_in_windows_of_at_most_four_voted_blocks() {
+        let root = |byte: u8| Root::from([byte; 32]);
+        assert!(state_windows(Vec::<Root>::new()).is_empty());
+        let honest: Vec<Root> = (0..64u8).map(|i| root(i % 2)).collect();
+        assert_eq!(state_windows(honest), vec![0..64]);
+        let named: Vec<Root> = [1, 2, 1, 3, 4, 4, 5, 1, 6, 7, 8, 9, 9].map(root).to_vec();
+        assert_eq!(state_windows(named), vec![0..6, 6..10, 10..13]);
+
+        let every_vote_distinct: Vec<Root> = (0..=200u8).map(root).collect();
+        let windows = state_windows(every_vote_distinct.clone());
+        let mut next = 0;
+        for window in windows {
+            assert_eq!(window.start, next, "contiguous, in request order");
+            assert!(!window.is_empty());
+            let distinct: std::collections::HashSet<_> =
+                every_vote_distinct[window.clone()].iter().collect();
+            assert!(distinct.len() <= MAX_BATCH_STATES, "{window:?}");
+            next = window.end;
+        }
+        assert_eq!(next, every_vote_distinct.len(), "every position covered");
+    }
+
+    /// Fed more distinct blocks than `MAX_BATCH_STATES`, the cache never
+    /// holds more than that many, evicts the oldest first, and releases what
+    /// it evicts; holding a block again replaces its entry and evicts
+    /// nothing.
+    #[test]
+    fn the_batch_state_cache_never_holds_more_than_four_states() {
+        let root = |byte: u8| Root::from([byte; 32]);
+        let state = Arc::new(());
+        let mut cache = BatchStateCache::new();
+        for byte in 0..10u8 {
+            cache.insert(root(byte), Arc::clone(&state));
+            assert!(cache.len() <= MAX_BATCH_STATES);
+            assert!(
+                Arc::strong_count(&state) - 1 <= MAX_BATCH_STATES,
+                "an evicted state is released"
+            );
+        }
+        assert_eq!(cache.len(), MAX_BATCH_STATES);
+        assert!(cache.get(&root(5)).is_none(), "the oldest went first");
+        for byte in 6..10u8 {
+            assert!(cache.get(&root(byte)).is_some());
+        }
+        cache.insert(root(6), Arc::clone(&state));
+        assert_eq!(cache.len(), MAX_BATCH_STATES);
+        assert!(cache.get(&root(9)).is_some(), "a repeat evicts nothing");
+    }
+
+    /// A batch voting for more blocks than one window holds is judged window
+    /// by window, each vote exactly as it would be alone: the votes for
+    /// unknown blocks are refused at their own positions, and the valid
+    /// votes, one in each window, are both published.
+    #[tokio::test]
+    async fn a_batch_voting_for_many_blocks_is_judged_window_by_window() {
+        let fixture = fixture();
+        let first = attestation(&fixture, 0, 0);
+        let second = attestation(&fixture, 0, 1);
+        let unknown = |byte: u8| {
+            let mut vote = first.clone();
+            vote.data.beacon_block_root = Root::from([byte; 32]);
+            vote.attester_index = 32 + u64::from(byte);
+            vote
+        };
+        let batch = [
+            unknown(1),
+            unknown(2),
+            first.clone(),
+            unknown(3),
+            unknown(4),
+            unknown(5),
+            unknown(6),
+            second.clone(),
+        ];
+        let roots = batch.iter().map(|vote| vote.data.beacon_block_root);
+        assert_eq!(state_windows(roots).len(), 2, "two windows");
+
+        let (status, json) = submit(&fixture, &batch).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let refused: Vec<u64> = failure_list(&json)
+            .into_iter()
+            .map(|(index, message)| {
+                assert_eq!(message, "the voted block is unknown to this node");
+                index
+            })
+            .collect();
+        assert_eq!(refused, vec![0, 1, 3, 4, 5, 6]);
+        assert_eq!(published_votes(&fixture), vec![first, second]);
     }
 }

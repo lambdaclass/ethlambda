@@ -77,6 +77,14 @@
 //! client asking for its duties never queues behind registry reads filling
 //! `jobs`, and a flood of duty requests is still bounded and refused like the
 //! rest.
+//!
+//! Block production is admitted apart from the duties. `produceBlockV3` and
+//! `produceBlockV4` (the head state's advance, then the packing, the build
+//! and the encoding) and the execution payload envelope `GET` that follows a
+//! gloas proposal run under a `proposal_jobs` permit, never a `duty_jobs`
+//! one, so a flood of duty or `liveness` requests filling `duty_jobs` can
+//! neither delay nor `503` a proposal. Sized and bounded like
+//! `publish_jobs`, so a flood of productions is still refused.
 
 use std::{
     convert::Infallible,
@@ -300,6 +308,9 @@ pub(crate) struct AdmissionLimits {
     /// Concurrent block, blinded block and execution payload envelope
     /// publishes, from the body's decode to the last check.
     pub(crate) publish_jobs: usize,
+    /// Concurrent block productions (`produceBlockV3` and `V4`, each half of
+    /// one) and execution payload envelope reads for a proposal.
+    pub(crate) proposal_jobs: usize,
     /// Concurrent submission checks: attestations, aggregates, payload
     /// attestations, pool operations and execution payload bids, signature
     /// checks included.
@@ -335,6 +346,7 @@ impl Default for AdmissionLimits {
             jobs: half_the_cores(parallelism),
             duty_jobs: half_the_cores(parallelism),
             publish_jobs: 2,
+            proposal_jobs: 2,
             submission_jobs: parallelism.clamp(1, 4),
             event_subscribers: 64,
             blob_reconstructions: 1,
@@ -408,6 +420,7 @@ pub(crate) struct RpcAdmission {
     pub(crate) jobs: Gate,
     pub(crate) duty_jobs: Gate,
     pub(crate) publish_jobs: Gate,
+    pub(crate) proposal_jobs: Gate,
     pub(crate) submission_jobs: Gate,
     pub(crate) event_subscribers: Gate,
     pub(crate) blob_reconstructions: Gate,
@@ -434,6 +447,7 @@ impl RpcAdmission {
             jobs: Gate::new("jobs", limits.jobs, MAX_READ_WAITING, MAX_WAIT),
             duty_jobs: Gate::new("duty_jobs", limits.duty_jobs, MAX_READ_WAITING, MAX_WAIT),
             publish_jobs: Gate::new("publish_jobs", limits.publish_jobs, MAX_WAITING, MAX_WAIT),
+            proposal_jobs: Gate::new("proposal_jobs", limits.proposal_jobs, MAX_WAITING, MAX_WAIT),
             submission_jobs: Gate::new(
                 "submission_jobs",
                 limits.submission_jobs,
@@ -869,6 +883,45 @@ mod tests {
         panic!("the permits were never released");
     }
 
+    /// With `duty_jobs` saturated (every permit held and its queue full, as
+    /// a flood of duty or `liveness` requests leaves it), a block production
+    /// still gets a `proposal_jobs` permit and runs at once; with
+    /// `proposal_jobs` saturated, a production is refused while duties still
+    /// run.
+    #[tokio::test]
+    async fn a_saturated_duty_gate_does_not_hold_back_a_proposal() {
+        let saturated = RpcAdmission {
+            duty_jobs: Gate::new("duty_jobs", 1, 0, Duration::ZERO),
+            proposal_jobs: Gate::new("proposal_jobs", 1, 0, Duration::ZERO),
+            ..RpcAdmission::default()
+        };
+        let duty = saturated.duty_jobs.try_enter().unwrap();
+        assert!(
+            saturated.duty_jobs.enter().await.is_err(),
+            "duties saturated"
+        );
+
+        let produced = tokio::time::timeout(
+            Duration::from_secs(1),
+            saturated.proposal_jobs.run_blocking(|| 7),
+        )
+        .await
+        .expect("a production is not queued behind duties");
+        assert_eq!(produced.unwrap(), 7);
+        assert_eq!(saturated.duty_jobs.available(), 0, "duties still held");
+        assert_eq!(saturated.proposal_jobs.available(), 1, "released once done");
+
+        // And the other way round: a full proposal gate is the production's
+        // `503`, and leaves `duty_jobs` alone.
+        let _proposal = saturated.proposal_jobs.try_enter().unwrap();
+        assert!(matches!(
+            saturated.proposal_jobs.run_blocking(|| 7).await,
+            Err(ApiError::ServiceUnavailable(_))
+        ));
+        drop(duty);
+        assert_eq!(saturated.duty_jobs.run_blocking(|| 1).await.unwrap(), 1);
+    }
+
     /// A submission never waits on the job gate: with every `jobs` permit
     /// held and its queue full, a submission's checks still get a
     /// `submission_jobs` permit and run at once.
@@ -1050,6 +1103,8 @@ mod tests {
         assert_eq!(admission.medium_responses.max_wait, MAX_WAIT);
         assert_eq!(admission.blob_reconstructions.max_waiting, 4);
         assert_eq!(admission.publish_jobs.max_waiting, MAX_WAITING);
+        assert_eq!(admission.proposal_jobs.max_waiting, MAX_WAITING);
+        assert_eq!(admission.proposal_jobs.max_wait, MAX_WAIT);
         assert_eq!(admission.state_reconstructions.max_waiting, MAX_WAITING);
     }
 

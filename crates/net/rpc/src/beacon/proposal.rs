@@ -877,9 +877,10 @@ struct BuilderRequest<'a> {
 /// `produceBlockV4` does: behind a stalled network, the head can be epochs
 /// short of the slot, and that advance is the work the proposal needs.
 ///
-/// The CPU-heavy halves run on the blocking pool under the duty gate
-/// (`RpcAdmission::duty_jobs`), so block production never queues behind the
-/// registry reads and large bodies the other gates admit: the head state's
+/// The CPU-heavy halves run on the blocking pool under the proposal gate
+/// (`RpcAdmission::proposal_jobs`), so block production never queues behind
+/// the registry reads and large bodies the other gates admit, nor behind a
+/// flood of duty or `liveness` requests filling the duty gate: the head state's
 /// advance, and, once the payload and the bid are in, everything else in one
 /// task: the payload's blobs converted, the block's contents packed (every
 /// operation's signature and the sync aggregate checked), the chosen block
@@ -906,7 +907,7 @@ async fn produce(
     let advance_store = store.clone();
     let advance_config = Arc::clone(&config);
     let (head_root, state) = admission
-        .duty_jobs
+        .proposal_jobs
         .run_blocking(move || {
             let (head_root, head_state) = head(&advance_store)?;
             if slot <= head_state.slot() {
@@ -961,7 +962,7 @@ async fn produce(
     let store = store.clone();
     let sync_pool = sync_pool.clone();
     admission
-        .duty_jobs
+        .proposal_jobs
         .run_blocking(move || {
             let local = built.and_then(|built| local_parts(built, slot));
             // Nothing to build a block from: skip the packing, whose sync
@@ -1671,18 +1672,23 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    /// `produceBlockV3`'s CPU work runs under the duty gate and no other:
-    /// with it full a production is a `503`, with `jobs` full it answers, and
-    /// a malformed request is a `400` before the gate. The body is the value
-    /// the `json!` body it replaced wrote: its five fields and the block
-    /// contents.
+    /// `produceBlockV3`'s CPU work runs under the proposal gate and no
+    /// other: with it full a production is a `503`, while with the duty gate
+    /// full (a flood of duty or `liveness` requests) or `jobs` full it
+    /// answers, and a malformed request is a `400` before the gate. The body
+    /// is the value the `json!` body it replaced wrote: its five fields and
+    /// the block contents.
     #[tokio::test]
-    async fn production_is_admitted_through_the_duty_gate() {
+    async fn production_is_admitted_through_the_proposal_gate() {
         use crate::beacon::admission::Gate;
         let (store, head_slot) = fulu_store();
         let slot = head_slot + 1;
         let engine = super::super::validator_client_tests::fake_execution_client(0).await;
         let full = || Gate::new("full", 1, 0, std::time::Duration::ZERO);
+        let proposals_full = RpcAdmission {
+            proposal_jobs: full(),
+            ..RpcAdmission::default()
+        };
         let duties_full = RpcAdmission {
             duty_jobs: full(),
             ..RpcAdmission::default()
@@ -1691,6 +1697,7 @@ mod tests {
             jobs: full(),
             ..RpcAdmission::default()
         };
+        let _proposal = proposals_full.proposal_jobs.try_enter().unwrap();
         let _duty = duties_full.duty_jobs.try_enter().unwrap();
         let _job = jobs_full.jobs.try_enter().unwrap();
         let with = |admission: &RpcAdmission| {
@@ -1699,10 +1706,12 @@ mod tests {
         let get = |uri: String| Request::get(uri).body(Body::empty()).unwrap();
         let uri = produce_uri(slot, &infinity_reveal(), "&skip_randao_verification");
 
-        let (status, _) = respond(with(&duties_full), get(uri.clone())).await;
+        let (status, _) = respond(with(&proposals_full), get(uri.clone())).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, json) = respond(with(&duties_full), get(uri.clone())).await;
+        assert_eq!(status, StatusCode::OK, "a full duty gate: {json}");
         let (status, _) = respond(
-            with(&duties_full),
+            with(&proposals_full),
             get(produce_uri(
                 slot,
                 &"00".repeat(96),
