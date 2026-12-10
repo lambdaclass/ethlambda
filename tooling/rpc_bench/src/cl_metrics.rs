@@ -630,7 +630,9 @@ impl Monitor {
         })
     }
 
-    /// Scrapes every `interval` until `stop` flips, returning the reduced samples.
+    /// Scrapes every `interval` until `stop` is set (or its sender dropped), returning
+    /// the reduced samples. A scrape still in flight when `stop` is set is cancelled,
+    /// so sampling ends with the step rather than up to a scrape timeout after it.
     pub fn sample_until(
         &self,
         mut stop: watch::Receiver<bool>,
@@ -645,12 +647,13 @@ impl Monitor {
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(monitor.interval) => {}
-                    _ = stop.changed() => break,
+                    _ = stop.wait_for(|stopped| *stopped) => break,
                 }
-                if *stop.borrow() {
-                    break;
-                }
-                if let Some(scrape) = monitor.scrape().await {
+                let scrape = tokio::select! {
+                    scrape = monitor.scrape() => scrape,
+                    _ = stop.wait_for(|stopped| *stopped) => break,
+                };
+                if let Some(scrape) = scrape {
                     let t_s = scrape.at.saturating_duration_since(start).as_secs_f64();
                     samples.push(scrape.sample(t_s));
                 }
@@ -791,6 +794,45 @@ beacon_head_slot 5004
 beacon_head_state_finalized_epoch 155
 process_resident_memory_bytes 6000
 "#;
+
+    /// A node that accepts the metrics connection and never answers: the scrape in
+    /// flight when sampling stops is cancelled, not waited out to the client's timeout.
+    #[tokio::test]
+    async fn a_scrape_in_flight_is_cancelled_when_sampling_stops() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let client = BeaconClient::new(&url, Duration::from_secs(60)).unwrap();
+        let monitor = Monitor::new(
+            client,
+            Some(format!("{url}/metrics")),
+            None,
+            ClProfile::Auto,
+            Duration::from_millis(10),
+        );
+        for drop_sender in [false, true] {
+            let (stop, stopped) = watch::channel(false);
+            let sampler = monitor.sample_until(stopped);
+            // Long enough for the first scrape to be waiting on the silent node.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if drop_sender {
+                drop(stop);
+            } else {
+                stop.send(true).unwrap();
+            }
+            let samples = tokio::time::timeout(Duration::from_secs(5), sampler)
+                .await
+                .expect("sampling stops at once")
+                .unwrap();
+            assert!(samples.is_empty());
+        }
+        silent.abort();
+    }
 
     #[test]
     fn auto_detects_each_layout() {

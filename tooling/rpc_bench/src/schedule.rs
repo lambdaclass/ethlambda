@@ -73,11 +73,13 @@ impl Iterator for Schedule {
         if offset >= self.duration {
             return None;
         }
+        // Finite and below `duration` here, so this only refuses what cannot happen.
+        let offset = Duration::try_from_secs_f64(offset).ok()?;
         self.issued += 1;
         if self.arrival == Arrival::Poisson {
             self.next += self.gap();
         }
-        Some(Duration::from_secs_f64(offset))
+        Some(offset)
     }
 }
 

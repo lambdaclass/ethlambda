@@ -217,6 +217,9 @@ pub fn bench_markdown(report: &BenchReport) -> String {
                 step.eligibility.eligible
             )
         );
+        // A row of a step that is not eligible as a whole (a frozen mix that lost a
+        // target) is not eligible either, however its own numbers look.
+        let step_eligible = step.eligibility.eligible;
         for target in &step.targets {
             let _ = writeln!(
                 out,
@@ -225,7 +228,7 @@ pub fn bench_markdown(report: &BenchReport) -> String {
                     &target.name,
                     target.offered_rps,
                     target,
-                    target.eligibility.eligible
+                    step_eligible && target.eligibility.eligible
                 )
             );
         }
@@ -238,7 +241,7 @@ pub fn bench_markdown(report: &BenchReport) -> String {
                         &format!("  {}", variant.name),
                         variant.offered_rps,
                         variant,
-                        variant.eligibility.eligible
+                        step_eligible && variant.eligibility.eligible
                     )
                 );
             }
@@ -349,6 +352,9 @@ pub fn sse_run_line(run: &SseRun) -> String {
     if run.dropped_reported > 0 {
         let _ = write!(line, " node dropped {}", run.dropped_reported);
     }
+    if run.closed_early > 0 {
+        let _ = write!(line, " {} streams closed early", run.closed_early);
+    }
     line
 }
 
@@ -395,7 +401,8 @@ pub fn sse_markdown(report: &SseReport) -> String {
         .runs
         .iter()
         .filter_map(|run| {
-            let total = run.background.as_ref()?.total.as_ref()?;
+            let background = run.background.as_ref()?;
+            let total = background.total.as_ref()?;
             Some(format!(
                 "| {} | {} | {} | {} | {} | {} | {} |",
                 run.subscribers,
@@ -404,7 +411,7 @@ pub fn sse_markdown(report: &SseReport) -> String {
                 rate(total.usable_rps),
                 ms(total.corrected_us.p50),
                 ms(total.corrected_us.p99),
-                verdict(total.eligibility.eligible),
+                verdict(background.eligibility.eligible && total.eligibility.eligible),
             ))
         })
         .collect();
@@ -428,6 +435,20 @@ pub fn sse_markdown(report: &SseReport) -> String {
         .collect();
     if !dropped.is_empty() {
         let _ = writeln!(out, "\nStream comments:\n{}", dropped.join("\n"));
+    }
+    let closed: Vec<String> = report
+        .runs
+        .iter()
+        .filter(|r| r.closed_early > 0)
+        .map(|r| {
+            format!(
+                "- {} subscribers: the node ended {} of the streams before the run did",
+                r.subscribers, r.closed_early
+            )
+        })
+        .collect();
+    if !closed.is_empty() {
+        let _ = writeln!(out, "\nStreams closed early:\n{}", closed.join("\n"));
     }
     let windows: Vec<(String, &Isolation)> = report
         .runs
@@ -515,5 +536,85 @@ mod tests {
         assert_eq!(rate(5.0), "5.0");
         assert_eq!(rate(0.05), "0.05");
         assert_eq!(rate(10_000.0), "10000");
+    }
+
+    /// The last column of the table row whose first cell is `label`.
+    fn verdict_of<'a>(markdown: &'a str, label: &str) -> &'a str {
+        markdown
+            .lines()
+            .find(|line| line.starts_with(&format!("| {label} |")))
+            .and_then(|line| line.trim_end_matches('|').rsplit('|').next())
+            .map(str::trim)
+            .unwrap_or_else(|| panic!("no row {label} in\n{markdown}"))
+    }
+
+    #[test]
+    fn rows_of_an_ineligible_step_render_as_ineligible() {
+        use crate::bench::fixtures::{report, row, step};
+        let mut mix = step("mix:relay", 100.0, false);
+        mix.targets = vec![row("block", true), row("header", true)];
+        mix.variants = vec![row("block:ssz", true), row("header:head", true)];
+        let markdown = bench_markdown(&report(vec![mix]));
+        assert_eq!(verdict_of(&markdown, "**mix:relay**"), "no");
+        assert_eq!(verdict_of(&markdown, "block"), "no");
+        assert_eq!(verdict_of(&markdown, "  block:ssz"), "no");
+        let mut fine = step("mix:relay", 100.0, true);
+        fine.targets = vec![row("block", true), row("header", false)];
+        let markdown = bench_markdown(&report(vec![fine]));
+        assert_eq!(verdict_of(&markdown, "block"), "yes");
+        assert_eq!(verdict_of(&markdown, "header"), "no");
+    }
+
+    #[test]
+    fn a_background_load_renders_its_steps_verdict() {
+        use crate::bench::fixtures::step;
+        use crate::sse::SseRun;
+        let run = |background: StepReport| SseRun {
+            subscribers: 4,
+            slow_readers: 0,
+            transport: crate::transport::TransportKind::Http1,
+            interference: "separate".to_string(),
+            connected: 4,
+            rejected: Default::default(),
+            duration_s: 60.0,
+            started_at_unix: 0,
+            topics: Vec::new(),
+            comments: 0,
+            dropped_reported: 0,
+            closed_early: 2,
+            bytes: 0,
+            background: Some(background),
+            isolation: None,
+            errors: Vec::new(),
+        };
+        // Its numbers are fine, but the frozen mix lost a target.
+        let mut lost = step("background:staking", 100.0, true);
+        lost.eligibility.eligible = false;
+        let report = SseReport {
+            kind: "sse".to_string(),
+            tool_version: "test".to_string(),
+            url: String::new(),
+            transport: crate::transport::TransportKind::Http1,
+            topics: vec!["head".to_string()],
+            started_at_unix: 0,
+            finished_at_unix: 0,
+            settings: None,
+            runs: vec![run(lost), run(step("background:staking", 100.0, true))],
+        };
+        let markdown = sse_markdown(&report);
+        let verdicts: Vec<&str> = markdown
+            .lines()
+            .filter(|line| line.starts_with("| 4 | separate |"))
+            .map(|line| {
+                line.trim_end_matches('|')
+                    .rsplit('|')
+                    .next()
+                    .unwrap()
+                    .trim()
+            })
+            .collect();
+        assert_eq!(verdicts, vec!["no", "yes"]);
+        assert!(markdown.contains("the node ended 2 of the streams before the run did"));
+        assert!(sse_run_line(&report.runs[0]).contains("2 streams closed early"));
     }
 }

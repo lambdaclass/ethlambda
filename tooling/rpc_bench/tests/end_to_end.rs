@@ -4,19 +4,22 @@ mod mock;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
-use ethlambda_rpc_bench::beacon::{BeaconClient, Encoding};
-use ethlambda_rpc_bench::bench::{self, BenchMode, BenchReport};
+use ethlambda_rpc_bench::beacon::{BeaconClient, Encoding, Expect, Shape};
+use ethlambda_rpc_bench::bench::{self, BenchMode, BenchReport, LoadConfig, Picker};
 use ethlambda_rpc_bench::cl_metrics::ClProfile;
 use ethlambda_rpc_bench::compare::{self, CompareArgs};
 use ethlambda_rpc_bench::harvest::{self, HarvestArgs};
 use ethlambda_rpc_bench::parity::{self, ParityArgs, ParityMode, ParityReport};
+use ethlambda_rpc_bench::schedule::{Arrival, Schedule};
 use ethlambda_rpc_bench::sse::{self, SseArgs};
-use ethlambda_rpc_bench::transport::TransportKind;
-use ethlambda_rpc_bench::workload::{COLD_DIR, Profile, StateIdMode, Workload};
+use ethlambda_rpc_bench::transport::{Endpoint, TransportKind};
+use ethlambda_rpc_bench::workload::{
+    COLD_DIR, Pool, Profile, Request, StateIdMode, Target, Workload,
+};
 use mock::{Mock, MockConfig};
 
 /// A directory removed when the test ends.
@@ -780,8 +783,32 @@ async fn event_stream_fan_out_with_slow_readers_and_shared_h2c_load() {
         &report_path,
     ])
     .unwrap();
+    let committees_path = "/eth/v1/beacon/states/finalized/committees";
+    let refreshes_before = refreshes(&node, committees_path);
     let report = sse::run(cli.args).await.unwrap();
     assert_eq!(report.runs.len(), 2);
+    // The staking mix's single-committee requests are rebuilt before each run.
+    assert_eq!(refreshes(&node, committees_path) - refreshes_before, 2);
+    let settings = report.settings.as_ref().unwrap();
+    assert_eq!((settings.warmup_s, settings.tail_s), (0.2, 0.3));
+    let background_settings = settings.background.as_ref().unwrap();
+    assert_eq!(background_settings.profile, Profile::Staking);
+    assert!(background_settings.shared);
+    for run in &report.runs {
+        assert_eq!(run.closed_early, 0, "{:?}", run.errors);
+        let background = run.background.as_ref().unwrap();
+        // Captured when the run started, for the streams and the load alike.
+        assert_eq!(background.started_at_unix, run.started_at_unix);
+        assert!(
+            background.eligibility.eligible,
+            "{:?}",
+            background.eligibility
+        );
+        let mix = background.mix.as_ref().unwrap();
+        assert!(mix.shares.iter().any(|s| s.target == "committees"));
+    }
+    // A run lasts 1.5 s, so its start is at least a second before the report's end.
+    assert!(report.runs[1].started_at_unix < report.finished_at_unix);
     // One subscriber is always a prompt reader.
     assert_eq!(report.runs[0].slow_readers, 0);
     let run = &report.runs[1];
@@ -898,7 +925,7 @@ async fn beacon_metric_layout_and_the_health_gate() {
             "--max-head-age",
             "30s",
             "--health-wait",
-            "0s",
+            "300ms",
         ],
     )
     .await;
@@ -1295,4 +1322,385 @@ async fn a_root_harvest_pins_and_fingerprints_the_state_and_pairs_only_with_root
         "{:?}",
         across.unmatched
     );
+}
+
+/// A load config of two HTTP/1.1 connections to `url`.
+fn small_load(url: &str, arrival: Arrival) -> LoadConfig {
+    LoadConfig {
+        endpoint: Arc::new(Endpoint::new(TransportKind::Http1, url).unwrap()),
+        connections: 2,
+        h2_streams: 1,
+        timeout: Duration::from_secs(10),
+        drain_timeout: Duration::from_secs(5),
+        arrival,
+        verify_parity: false,
+        clock: None,
+        shared_h2: None,
+    }
+}
+
+fn genesis_pool() -> Arc<Vec<Pool>> {
+    let mut target = Target::new("genesis");
+    for _ in 0..2 {
+        target.requests.push(Request::get(
+            "default",
+            "/eth/v1/beacon/genesis",
+            Expect::json(Shape::Object),
+        ));
+    }
+    Arc::new(vec![Pool::from_target(&target).unwrap()])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_spans_its_whole_window_whatever_its_rate() {
+    let node = Mock::start(MockConfig::default()).await;
+    let pools = genesis_pool();
+    let window = Duration::from_millis(1500);
+
+    // One request at the start of the window (the next would be due at 2 s): the step
+    // still lasts the window, so samples taken meanwhile cover what it claims.
+    let started = Instant::now();
+    let outcome = bench::run_open_loop(
+        &small_load(&node.url, Arrival::Constant),
+        pools.clone(),
+        &Picker::Single(0),
+        0.5,
+        window,
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() >= window, "{:?}", started.elapsed());
+    let scheduled: u64 = outcome.recorders[0]
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|r| r.counters.scheduled)
+        .sum();
+    assert_eq!(scheduled, 1);
+    assert_eq!(outcome.span_s, 1.5);
+    assert!(outcome.elapsed_s >= 1.5);
+
+    // A Poisson schedule that draws no arrival at all waits out its window too.
+    let quiet = Duration::from_millis(800);
+    let seed = (0..)
+        .find(|seed| Schedule::new(0.01, quiet, Arrival::Poisson, *seed).count() == 0)
+        .unwrap();
+    let started = Instant::now();
+    let outcome = bench::run_open_loop(
+        &small_load(&node.url, Arrival::Poisson),
+        pools.clone(),
+        &Picker::Single(0),
+        0.01,
+        quiet,
+        seed,
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() >= quiet, "{:?}", started.elapsed());
+    assert_eq!(outcome.span_s, 0.8);
+
+    // A sequence that runs out ends where it did, not at the end of its window.
+    let started = Instant::now();
+    let outcome = bench::run_open_loop(
+        &small_load(&node.url, Arrival::Constant),
+        pools,
+        &Picker::Sequence {
+            pool: 0,
+            start: 0,
+            end: 1,
+        },
+        10.0,
+        Duration::from_secs(5),
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!((outcome.span_s - 0.1).abs() < 1e-9, "{}", outcome.span_s);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_steps_send_their_planned_slices_and_pair_only_on_the_same_one() {
+    let node = Mock::start(MockConfig::default()).await;
+    let dir = TempDir::new("cold-plan");
+    let workload = dir.join("w");
+    harvest(
+        &node.url,
+        &workload,
+        &["--cold-blocks", "60", "--cold-states", "0"],
+    )
+    .await;
+    let cold = |name: &str, rates: &str| {
+        let report = dir.join(name);
+        let workload = workload.clone();
+        let url = node.url.clone();
+        let rates = rates.to_string();
+        async move {
+            bench(
+                "cold",
+                &url,
+                &workload,
+                &report,
+                &[
+                    "--targets",
+                    "block",
+                    "--rates",
+                    &rates,
+                    "--duration",
+                    "1s",
+                    "--arrival",
+                    "poisson",
+                ],
+            )
+            .await
+        }
+    };
+    // Poisson counts are not the expected ones; the plan counts the real schedules, so
+    // every step sends exactly its slice and none runs out early.
+    let a = cold("a.json", "20,10").await;
+    assert_all_eligible(&a);
+    assert_eq!(a.steps.len(), 2);
+    let mut next = 0;
+    for step in &a.steps {
+        let slice = step.cold_slice.as_ref().unwrap();
+        let sent = step.total.as_ref().unwrap().counters.scheduled as usize;
+        assert_eq!((slice.start, slice.end), (next, next + sent));
+        assert!((step.elapsed_s - 1.0).abs() < 0.5, "{}", step.elapsed_s);
+        next = slice.end;
+    }
+    let usage = &a.cold_pools[0];
+    assert_eq!(usage.used, next);
+    assert_eq!(a.workload.state_id_mode, StateIdMode::Root);
+
+    // The same plan pairs with itself; the rates swapped read other roots at each rate,
+    // and never pair.
+    let b = cold("b.json", "10,20").await;
+    assert_all_eligible(&b);
+    let same = compare_reports(&dir.join("a.json"), &dir.join("a.json"), &[]);
+    assert_eq!(same.rows.len(), 2);
+    assert!(same.unmatched.is_empty(), "{:?}", same.unmatched);
+    let swapped = compare_reports(&dir.join("a.json"), &dir.join("b.json"), &[]);
+    assert!(swapped.rows.is_empty(), "{:?}", swapped.rows);
+    assert!(
+        swapped.unmatched.iter().all(|u| u.contains("cold_slice")),
+        "{:?}",
+        swapped.unmatched
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_mix_weights_are_checked_and_their_distribution_recorded() {
+    let node = Mock::start(MockConfig::default()).await;
+    let dir = TempDir::new("custom-mix");
+    let workload = dir.join("w");
+    // No data-availability requests in this workload.
+    harvest(&node.url, &workload, &["--da-blocks", "0"]).await;
+    let weights = |name: &str, json: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, json).unwrap();
+        path.display().to_string()
+    };
+    // A target weighted zero is dropped before anything is looked up, so it is never
+    // reported as missing.
+    let zero = weights(
+        "zero.json",
+        r#"{"genesis": 3, "node_syncing": 1, "blobs:all_ssz": 0}"#,
+    );
+    let run = |file: String, report: &str| {
+        let report = dir.join(report);
+        let workload = workload.clone();
+        let url = node.url.clone();
+        async move {
+            bench(
+                "mix",
+                &url,
+                &workload,
+                &report,
+                &["--weights", &file, "--rates", "40"],
+            )
+            .await
+        }
+    };
+    let report = run(zero, "zero.json-report").await;
+    assert_all_eligible(&report);
+    let step = &report.steps[0];
+    assert!(step.notes.is_empty(), "{:?}", step.notes);
+    let mix = step.mix.as_ref().unwrap();
+    let targets: Vec<&str> = mix.shares.iter().map(|s| s.target.as_str()).collect();
+    assert_eq!(targets, vec!["genesis", "node_syncing"]);
+    for (share, expected) in mix.shares.iter().zip([0.75, 0.25]) {
+        assert!((share.weight - expected).abs() < 1e-12, "{share:?}");
+    }
+    assert_eq!(mix.digest.len(), 64);
+
+    // The same weights in another order, and scaled, resolve to the same distribution.
+    let scaled = weights("scaled.json", r#"{"node_syncing": 2, "genesis": 6}"#);
+    let again = run(scaled, "scaled.json-report").await;
+    assert_eq!(again.steps[0].mix.as_ref().unwrap().digest, mix.digest);
+    let paired = compare_reports(
+        &dir.join("zero.json-report"),
+        &dir.join("scaled.json-report"),
+        &[],
+    );
+    assert!(!paired.rows.is_empty());
+    assert!(paired.unmatched.is_empty(), "{:?}", paired.unmatched);
+    // Other weights are another mix, whatever its label says.
+    let other = weights("other.json", r#"{"genesis": 1, "node_syncing": 1}"#);
+    run(other, "other.json-report").await;
+    let unpaired = compare_reports(
+        &dir.join("zero.json-report"),
+        &dir.join("other.json-report"),
+        &[],
+    );
+    assert!(unpaired.rows.is_empty());
+
+    // Weights that cannot be a distribution are refused before any load.
+    for (name, json) in [
+        ("negative.json", r#"{"genesis": -1, "node_syncing": 1}"#),
+        ("unknown.json", r#"{"nope": 1}"#),
+        ("empty.json", r#"{"genesis": 0}"#),
+    ] {
+        let file = weights(name, json);
+        let cli = BenchCli::try_parse_from([
+            "test",
+            "mix",
+            "--url",
+            node.url.as_str(),
+            "--workload",
+            &workload.display().to_string(),
+            "--report",
+            &dir.path("refused.json"),
+            "--weights",
+            &file,
+        ])
+        .unwrap();
+        let error = bench::run(bench::BenchArgs { mode: cli.mode })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("weight") || error.contains("unknown mix target"),
+            "{name}: {error}"
+        );
+    }
+}
+
+/// `index=0` lookups of a node's committees: one per committee refresh.
+fn refreshes(node: &Mock, committees_path: &str) -> usize {
+    node.queries(committees_path)
+        .iter()
+        .filter(|query| *query == "index=0")
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_load_is_checked_against_the_node_and_its_frozen_mix() {
+    let node = Mock::start(MockConfig::default()).await;
+    let dir = TempDir::new("sse-background");
+    let sse_run = |workload: PathBuf, profile: &'static str, report: &str| {
+        let url = node.url.clone();
+        let report = dir.path(report);
+        async move {
+            let workload = workload.display().to_string();
+            let cli = SseCli::try_parse_from([
+                "test",
+                "--url",
+                url.as_str(),
+                "--subscribers",
+                "2",
+                "--duration",
+                "800ms",
+                "--warmup",
+                "100ms",
+                "--tail",
+                "100ms",
+                "--background-workload",
+                &workload,
+                "--background-profile",
+                profile,
+                "--background-rate",
+                "20",
+                "--report",
+                &report,
+            ])
+            .unwrap();
+            sse::run(cli.args).await
+        }
+    };
+
+    // A frozen profile whose targets the workload lacks: the load still runs on what
+    // is left, but it is not the mix it names, so it is never eligible.
+    let no_da = dir.join("no-da");
+    harvest(&node.url, &no_da, &["--da-blocks", "0"]).await;
+    let report = sse_run(no_da.clone(), "indexer", "indexer.json")
+        .await
+        .unwrap();
+    let background = report.runs[0].background.as_ref().unwrap();
+    assert!(!background.eligibility.eligible);
+    assert!(
+        background
+            .eligibility
+            .reasons
+            .iter()
+            .any(|r| r.contains("frozen") && r.contains("data_columns:n8_ssz")),
+        "{:?}",
+        background.eligibility.reasons
+    );
+    let markdown = ethlambda_rpc_bench::report::sse_markdown(&report);
+    let row = markdown
+        .lines()
+        .find(|line| line.starts_with("| 2 | separate |"))
+        .unwrap();
+    assert!(row.trim_end().ends_with("| no |"), "{row}");
+
+    // A workload harvested on another chain is refused before any run.
+    let meta_path = no_da.join("workload.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    meta["genesis_validators_root"] = serde_json::json!(format!("0x{}", "11".repeat(32)));
+    std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let error = sse_run(no_da, "staking", "other-chain.json")
+        .await
+        .expect_err("a workload of another chain is refused");
+    assert!(
+        format!("{error:#}").contains("genesis_validators_root"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refreshed_target_is_rebuilt_after_the_warm_up_right_before_each_step() {
+    let node = Mock::start(MockConfig::default()).await;
+    let dir = TempDir::new("refresh-order");
+    let workload = dir.join("w");
+    harvest(&node.url, &workload, &[]).await;
+    let committees_path = "/eth/v1/beacon/states/finalized/committees";
+    let before = refreshes(&node, committees_path);
+    let report = bench(
+        "sweep",
+        &node.url,
+        &workload,
+        &dir.join("committees.json"),
+        &[
+            "--targets",
+            "committees:slot_index",
+            "--rates",
+            "40",
+            "--repetitions",
+            "2",
+            "--warmup",
+            "200ms",
+        ],
+    )
+    .await;
+    assert_all_eligible(&report);
+    assert_eq!(report.steps.len(), 2);
+    // One refresh for the warm-up, then one per step after its health wait: the warm-up
+    // never leaves the first step with requests rebuilt before it.
+    assert_eq!(refreshes(&node, committees_path) - before, 3);
 }

@@ -36,3 +36,15 @@ tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "t
 futures-util = { version = "0.3.32", default-features = false, features = ["std"] }
 hyper = { version = "1.9.0", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.20", features = ["server", "server-auto", "http1", "http2", "tokio"] }
+
+# The tool's own workspace has none of the root's profiles. This one mirrors the root's
+# `release-fast` (release opt-level, no LTO, parallel codegen, debug assertions on), so
+# `--profile release-fast` builds and tests the tool the way the node's suite runs.
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = "line-tables-only"
+incremental = true
+debug-assertions = true
+overflow-checks = false

@@ -94,10 +94,13 @@ impl HttpRequest {
 #[derive(Debug)]
 pub struct Endpoint {
     pub kind: TransportKind,
-    /// `host:port`.
+    /// The URL's `host[:port]` as written: the `Host` header and `:authority`.
     authority: String,
-    /// `http://host:port`, without a trailing slash.
+    /// `http://host[:port]`, without a trailing slash.
     base: String,
+    /// The socket address to dial: `host:port`, the port defaulting to 80 as on the
+    /// control path's client, and an IPv6 literal kept in brackets (`[::1]:5052`).
+    connect_to: String,
 }
 
 impl Endpoint {
@@ -106,19 +109,42 @@ impl Endpoint {
             .parse()
             .with_context(|| format!("invalid URL {url:?}"))?;
         if uri.scheme_str() != Some("http") {
-            bail!("--url must be http://host:port, got {url}");
+            bail!("--url must be http://host[:port], got {url}");
         }
         let authority = uri
             .authority()
-            .map(|a| a.as_str().to_string())
             .ok_or_else(|| anyhow!("--url has no host: {url}"))?;
+        if authority.as_str().contains('@') {
+            bail!("--url must not carry credentials, got {url}");
+        }
         if uri.path() != "/" && !uri.path().is_empty() {
             bail!("--url must not carry a path (the Beacon API is served from /), got {url}");
         }
+        // `Authority::host` keeps an IPv6 literal's brackets, which `host:port` needs.
+        let host = authority.host();
+        if host.is_empty() {
+            bail!("--url has no host: {url}");
+        }
+        // `Authority::port` answers `None` both for no port and for one that is not a
+        // `u16` (`:65536`), so read the text after the host (credentials are refused
+        // above, so the authority is `host[:port]`) and default only when it is absent.
+        let port = match authority.as_str()[host.len()..].strip_prefix(':') {
+            None | Some("") => 80,
+            Some(text) => text
+                .parse::<u16>()
+                .map_err(|_| anyhow!("--url has an invalid port {text:?}: {url}"))?,
+        };
+        let connect_to = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let authority = authority.as_str().to_string();
         Ok(Self {
             kind,
             base: format!("http://{authority}"),
             authority,
+            connect_to,
         })
     }
 
@@ -131,9 +157,9 @@ impl Endpoint {
     }
 
     async fn tcp(&self) -> Result<TcpStream> {
-        let stream = TcpStream::connect(&self.authority)
+        let stream = TcpStream::connect(&self.connect_to)
             .await
-            .with_context(|| format!("connecting to {}", self.authority))?;
+            .with_context(|| format!("connecting to {}", self.connect_to))?;
         stream.set_nodelay(true)?;
         Ok(stream)
     }
@@ -359,6 +385,47 @@ mod tests {
         assert!(Endpoint::new(TransportKind::Http2, "https://127.0.0.1:5052").is_err());
         assert!(Endpoint::new(TransportKind::Http1, "http://127.0.0.1:5052/eth").is_err());
         assert!(Endpoint::new(TransportKind::Http1, "not a url").is_err());
+        assert!(Endpoint::new(TransportKind::Http1, "http://user:pw@127.0.0.1:5052").is_err());
+    }
+
+    #[test]
+    fn an_explicit_port_out_of_range_is_refused_not_defaulted() {
+        for url in ["http://127.0.0.1:65536", "http://[::1]:70000"] {
+            let err = Endpoint::new(TransportKind::Http1, url).unwrap_err();
+            assert!(err.to_string().contains("invalid port"), "{url}: {err}");
+        }
+        let endpoint = Endpoint::new(TransportKind::Http1, "http://127.0.0.1:65535").unwrap();
+        assert_eq!(endpoint.connect_to, "127.0.0.1:65535");
+    }
+
+    #[test]
+    fn the_port_defaults_to_80_and_ipv6_literals_keep_their_brackets() {
+        let endpoint = |url: &str| Endpoint::new(TransportKind::Http1, url).unwrap();
+        let cases = [
+            ("http://127.0.0.1:5052", "127.0.0.1:5052", "127.0.0.1:5052"),
+            ("http://localhost", "localhost", "localhost:80"),
+            ("http://localhost/", "localhost", "localhost:80"),
+            ("http://[::1]:5052", "[::1]:5052", "[::1]:5052"),
+            ("http://[::1]", "[::1]", "[::1]:80"),
+            ("http://[fe80::1]:9", "[fe80::1]:9", "[fe80::1]:9"),
+        ];
+        for (url, authority, connect_to) in cases {
+            let e = endpoint(url);
+            assert_eq!(e.authority(), authority, "{url}");
+            assert_eq!(e.describe(), format!("http://{authority}"), "{url}");
+            assert_eq!(e.connect_to, connect_to, "{url}");
+            // Every dial address is one the socket layer parses or resolves as host:port.
+            if !connect_to.starts_with("localhost") {
+                connect_to
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap_or_else(|_| panic!("{connect_to}"));
+            }
+        }
+        // `Host` carries the authority as written.
+        let built = endpoint("http://localhost")
+            .build(&HttpRequest::get("/eth/v1/node/syncing"))
+            .unwrap();
+        assert_eq!(built.headers()[header::HOST], "localhost");
     }
 
     #[test]

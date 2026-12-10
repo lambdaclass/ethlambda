@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::beacon::{ChainClock, Expect};
+use crate::beacon::{ChainClock, Expect, is_fingerprint, truncate};
 use crate::transport::HttpRequest;
 
 /// A family of targets with the same default sweep rates.
@@ -654,6 +654,9 @@ impl Workload {
             &fs::read(&meta_path).with_context(|| format!("reading {}", meta_path.display()))?,
         )
         .with_context(|| format!("parsing {}", meta_path.display()))?;
+        meta.clock
+            .validate()
+            .with_context(|| format!("{}: invalid clock", meta_path.display()))?;
         let mut targets = Vec::with_capacity(meta.targets.len());
         for info in &meta.targets {
             ensure!(
@@ -673,6 +676,15 @@ impl Workload {
                 }
                 let request: Request = serde_json::from_str(&line)
                     .with_context(|| format!("{}:{}", path.display(), line_no + 1))?;
+                if let Some(saved) = &request.expect.fingerprint {
+                    ensure!(
+                        is_fingerprint(saved),
+                        "{}:{}: {:?} is not a fingerprint",
+                        path.display(),
+                        line_no + 1,
+                        truncate(saved, 80)
+                    );
+                }
                 requests.push(request);
             }
             targets.push(Target {
@@ -787,6 +799,26 @@ impl Pool {
     }
 }
 
+/// SHA-256 over the method, path and body of each request, in order: which requests a
+/// slice of a pool holds, whatever pool it was cut from.
+pub fn requests_digest(entries: &[PoolEntry]) -> String {
+    let mut hasher = Sha256::new();
+    for entry in entries {
+        let request = &entry.request;
+        for field in [
+            request.method.as_str().as_bytes(),
+            request.path.as_bytes(),
+            &request.body,
+        ] {
+            // Length-prefixed, so no two different requests hash alike.
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field);
+        }
+    }
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn merge_encodings<'a>(encodings: impl IntoIterator<Item = &'a str>) -> String {
     let mut merged: Option<&str> = None;
     for encoding in encodings {
@@ -802,8 +834,30 @@ pub fn merge_encodings<'a>(encodings: impl IntoIterator<Item = &'a str>) -> Stri
 /// Weights per `(pool, variant)`, normalized to probabilities.
 #[derive(Debug, Clone)]
 pub struct MixWeights {
-    /// `(pool index, variant index, weight)`
+    /// `(pool index, variant index, weight)`, one per `(target, variant)`, in the order
+    /// of their target and variant names.
     pub slots: Vec<(usize, usize, f64)>,
+}
+
+/// One `(target, variant)` of a resolved mix and its share of the requests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MixShare {
+    pub target: String,
+    pub variant: String,
+    /// `json`, `ssz` or `mixed`.
+    pub encoding: String,
+    /// Normalized: the shares of a mix sum to one.
+    pub weight: f64,
+}
+
+/// What a mix step actually sent: its resolved distribution, and a digest of it that
+/// two reports compare to tell whether they ran the same mix.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MixIdentity {
+    /// SHA-256 over every share (names, encoding and the weight's exact bits).
+    pub digest: String,
+    /// Sorted by target, then variant; no zero weights, no key twice.
+    pub shares: Vec<MixShare>,
 }
 
 impl MixWeights {
@@ -811,9 +865,25 @@ impl MixWeights {
     /// A target weight is split equally among its variants. Every key must resolve: a
     /// frozen mix that silently renormalized around a missing target would no longer be
     /// the mix it claims to be.
+    ///
+    /// The result is canonical: keys naming the same `(target, variant)` are merged,
+    /// zero weights dropped, and the slots summed and normalized in name order, so the
+    /// same mix gives the same probabilities bit for bit whatever order its keys came
+    /// in. Every input weight is scaled by the largest one before keys are merged, and
+    /// normalizing goes through the largest slot first, so no sum overflows.
     pub fn resolve(weights: &[(String, f64)], pools: &[Pool]) -> Result<Self> {
-        let mut slots: Vec<(usize, usize, f64)> = Vec::new();
-        for (key, weight) in weights {
+        // Keys naming the same slot are summed, so two finite weights near `f64::MAX`
+        // would merge into `inf`; scaled into (0, 1], a slot sums to at most the key count.
+        let max_weight = weights
+            .iter()
+            .map(|(_, weight)| *weight)
+            .filter(|weight| weight.is_finite() && *weight > 0.0)
+            .fold(0.0, f64::max);
+        let mut ordered: Vec<&(String, f64)> = weights.iter().collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+        // (target, variant) -> (pool, variant index, weight)
+        let mut merged: BTreeMap<(&str, &str), (usize, usize, f64)> = BTreeMap::new();
+        for (key, weight) in ordered {
             ensure!(
                 weight.is_finite() && *weight >= 0.0,
                 "weight for {key:?} must be a non-negative number"
@@ -821,34 +891,108 @@ impl MixWeights {
             if *weight == 0.0 {
                 continue;
             }
+            let weight = weight / max_weight;
             let (target, variant) = split_key(key);
             let Some(pool_index) = pools.iter().position(|p| p.target == target) else {
                 bail!("weight names target {target:?}, which the workload does not contain");
             };
             let pool = &pools[pool_index];
             ensure!(!pool.is_empty(), "target {target:?} has no requests");
+            let mut add = |variant_index: usize, share: f64| {
+                let name = pool.variants[variant_index].as_str();
+                merged
+                    .entry((pool.target.as_str(), name))
+                    .or_insert((pool_index, variant_index, 0.0))
+                    .2 += share;
+            };
             match variant {
                 Some(variant) => {
                     let Some(variant_index) = pool.variants.iter().position(|v| v == variant)
                     else {
                         bail!("target {target:?} has no variant {variant:?}");
                     };
-                    slots.push((pool_index, variant_index, *weight));
+                    add(variant_index, weight);
                 }
                 None => {
                     let share = weight / pool.variants.len() as f64;
                     for variant_index in 0..pool.variants.len() {
-                        slots.push((pool_index, variant_index, share));
+                        add(variant_index, share);
                     }
                 }
             }
         }
+        let mut slots: Vec<(usize, usize, f64)> =
+            merged.into_values().filter(|slot| slot.2 > 0.0).collect();
+        let largest = slots.iter().map(|s| s.2).fold(0.0, f64::max);
+        ensure!(
+            largest > 0.0 && largest.is_finite(),
+            "the mix has no weight on any target"
+        );
+        for slot in &mut slots {
+            slot.2 /= largest;
+        }
         let total: f64 = slots.iter().map(|s| s.2).sum();
-        ensure!(total > 0.0, "the mix has no weight on any target");
         for slot in &mut slots {
             slot.2 /= total;
         }
+        slots.retain(|slot| slot.2 > 0.0);
         Ok(Self { slots })
+    }
+
+    /// The resolved distribution of these weights over `pools` (the pools they were
+    /// resolved against), and its digest.
+    pub fn identity(&self, pools: &[Pool]) -> MixIdentity {
+        let mut shares: Vec<MixShare> = self
+            .slots
+            .iter()
+            .map(|&(pool, variant, weight)| MixShare {
+                target: pools[pool].target.clone(),
+                variant: pools[pool].variants[variant].clone(),
+                encoding: pools[pool].encodings[variant].clone(),
+                weight,
+            })
+            .collect();
+        shares.sort_by(|a, b| (&a.target, &a.variant).cmp(&(&b.target, &b.variant)));
+        let mut hasher = Sha256::new();
+        for share in &shares {
+            hasher.update(share.target.as_bytes());
+            hasher.update(b"\t");
+            hasher.update(share.variant.as_bytes());
+            hasher.update(b"\t");
+            hasher.update(share.encoding.as_bytes());
+            hasher.update(b"\t");
+            hasher.update(share.weight.to_bits().to_be_bytes());
+            hasher.update(b"\n");
+        }
+        let digest = hasher.finalize();
+        MixIdentity {
+            digest: digest.iter().map(|b| format!("{b:02x}")).collect(),
+            shares,
+        }
+    }
+
+    /// Checks weights before anything is refreshed or resolved: every key names a known
+    /// target (and, with `:variant`, a non-empty variant), every weight is a finite,
+    /// non-negative number, at least one is positive, and zero weights are dropped, so
+    /// a target weighted zero is never reported as missing.
+    pub fn validated(weights: Vec<(String, f64)>) -> Result<Vec<(String, f64)>> {
+        let mut kept = Vec::with_capacity(weights.len());
+        for (key, weight) in weights {
+            let (target, variant) = split_key(&key);
+            ensure!(
+                group_of(target).is_some() && variant.is_none_or(|v| !v.is_empty()),
+                "unknown mix target {key:?}"
+            );
+            ensure!(
+                weight.is_finite() && weight >= 0.0,
+                "weight for {key:?} must be a finite, non-negative number, got {weight}"
+            );
+            if weight > 0.0 {
+                kept.push((key, weight));
+            }
+        }
+        ensure!(!kept.is_empty(), "the mix has no positive weight");
+        Ok(kept)
     }
 
     /// Parses a weights file: a JSON object of `"target" | "target:variant": weight`.
@@ -954,6 +1098,137 @@ mod tests {
         assert!(MixWeights::resolve(&[("nope".to_string(), 1.0)], &pools).is_err());
         assert!(MixWeights::resolve(&[("block".to_string(), -1.0)], &pools).is_err());
         assert!(MixWeights::resolve(&[("block".to_string(), 0.0)], &pools).is_err());
+    }
+
+    #[test]
+    fn weights_are_checked_before_anything_is_resolved() {
+        let w = |pairs: &[(&str, f64)]| -> Vec<(String, f64)> {
+            pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+        // Zero weights are dropped, so a missing zero-weighted target never counts.
+        assert_eq!(
+            MixWeights::validated(w(&[("block", 2.0), ("blobs:all_ssz", 0.0)])).unwrap(),
+            w(&[("block", 2.0)])
+        );
+        for bad in [
+            w(&[("block", -1.0)]),
+            w(&[("block", f64::NAN)]),
+            w(&[("block", f64::INFINITY)]),
+            w(&[("nope", 1.0)]),
+            w(&[("block:", 1.0)]),
+            w(&[("block", 0.0)]),
+            Vec::new(),
+        ] {
+            assert!(MixWeights::validated(bad.clone()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_resolved_mix_is_canonical_and_never_overflows() {
+        let pools = vec![
+            Pool::from_target(&target("block", &[("json", 1), ("ssz", 1)])).unwrap(),
+            Pool::from_target(&target("genesis", &[("default", 1)])).unwrap(),
+        ];
+        let w = |pairs: &[(&str, f64)]| -> Vec<(String, f64)> {
+            pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+        let a = MixWeights::resolve(
+            &w(&[("genesis", 0.1), ("block", 0.2), ("block:ssz", 0.7)]),
+            &pools,
+        )
+        .unwrap();
+        let b = MixWeights::resolve(
+            &w(&[("block:ssz", 0.7), ("block", 0.2), ("genesis", 0.1)]),
+            &pools,
+        )
+        .unwrap();
+        // The same mix in any key order: the same slots, bit for bit, one per variant.
+        assert_eq!(a.slots.len(), 3);
+        assert_eq!(
+            a.slots
+                .iter()
+                .map(|s| (s.0, s.1, s.2.to_bits()))
+                .collect::<Vec<_>>(),
+            b.slots
+                .iter()
+                .map(|s| (s.0, s.1, s.2.to_bits()))
+                .collect::<Vec<_>>()
+        );
+        let identity = a.identity(&pools);
+        assert_eq!(identity, b.identity(&pools));
+        let shares: Vec<(&str, &str)> = identity
+            .shares
+            .iter()
+            .map(|s| (s.target.as_str(), s.variant.as_str()))
+            .collect();
+        assert_eq!(
+            shares,
+            vec![("block", "json"), ("block", "ssz"), ("genesis", "default")]
+        );
+        // `block` 0.2 split in two, plus `block:ssz` 0.7, merged into one share.
+        let weights: Vec<f64> = identity.shares.iter().map(|s| s.weight).collect();
+        for (got, expected) in weights.iter().zip([0.1, 0.8, 0.1]) {
+            assert!((got - expected).abs() < 1e-12, "{weights:?}");
+        }
+        assert!((weights.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        // Another mix has another digest.
+        let other = MixWeights::resolve(&w(&[("genesis", 1.0)]), &pools).unwrap();
+        assert_ne!(other.identity(&pools).digest, identity.digest);
+
+        // Weights whose sum overflows an f64 still normalize.
+        let huge = MixWeights::resolve(
+            &w(&[("genesis", f64::MAX), ("block:json", f64::MAX)]),
+            &pools,
+        )
+        .unwrap();
+        assert!(
+            huge.slots.iter().all(|s| (s.2 - 0.5).abs() < 1e-12),
+            "{:?}",
+            huge.slots
+        );
+    }
+
+    #[test]
+    fn overlapping_finite_weights_never_merge_into_infinity() {
+        let pools = vec![
+            Pool::from_target(&target("block", &[("json", 1), ("ssz", 1)])).unwrap(),
+            Pool::from_target(&target("genesis", &[("default", 1)])).unwrap(),
+        ];
+        let w = |pairs: &[(&str, f64)]| -> Vec<(String, f64)> {
+            pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+        // `block` splits into json and ssz halves; `block:ssz` lands on the same slot.
+        let mix = MixWeights::resolve(&w(&[("block", f64::MAX), ("block:ssz", f64::MAX)]), &pools)
+            .unwrap();
+        let weights: Vec<f64> = mix
+            .identity(&pools)
+            .shares
+            .iter()
+            .map(|s| s.weight)
+            .collect();
+        for (got, expected) in weights.iter().zip([0.25, 0.75]) {
+            assert!((got - expected).abs() < 1e-12, "{weights:?}");
+        }
+        assert_eq!(weights.len(), 2);
+        // The same key twice merges too.
+        let twice = MixWeights::resolve(
+            &w(&[
+                ("genesis", f64::MAX),
+                ("genesis", f64::MAX),
+                ("block:json", f64::MAX),
+            ]),
+            &pools,
+        )
+        .unwrap();
+        let weights: Vec<f64> = twice
+            .identity(&pools)
+            .shares
+            .iter()
+            .map(|s| s.weight)
+            .collect();
+        for (got, expected) in weights.iter().zip([1.0 / 3.0, 2.0 / 3.0]) {
+            assert!((got - expected).abs() < 1e-12, "{weights:?}");
+        }
     }
 
     #[test]
@@ -1072,6 +1347,49 @@ mod tests {
         let legacy: WorkloadMeta = serde_json::from_value(legacy).unwrap();
         assert_eq!(legacy.state_id_mode, StateIdMode::Root);
         assert_eq!(legacy.refresh.committees_per_slot, 0);
+    }
+
+    #[test]
+    fn a_bundle_with_an_unusable_clock_or_fingerprint_does_not_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "ethlambda-rpc-bench-wl-bad-{}-{}",
+            std::process::id(),
+            crate::cli::unix_now_ms()
+        ));
+        let save = |clock: ChainClock, fingerprint: Option<&str>| {
+            let mut genesis = target("genesis", &[("default", 1)]);
+            genesis.requests[0].expect.fingerprint = fingerprint.map(str::to_string);
+            let mut workload = Workload {
+                meta: meta(StateIdMode::Finalized),
+                targets: vec![genesis],
+            };
+            workload.meta.clock = clock;
+            workload.save(&dir).unwrap();
+        };
+        let good = meta(StateIdMode::Finalized).clock;
+        let valid = format!("ssz:{}", "0".repeat(64));
+        save(good, Some(&valid));
+        Workload::load(&dir).unwrap();
+        for clock in [
+            ChainClock {
+                slot_duration_ms: 0,
+                ..good
+            },
+            ChainClock {
+                slots_per_epoch: 0,
+                ..good
+            },
+        ] {
+            save(clock, None);
+            let error = format!("{:#}", Workload::load(&dir).unwrap_err());
+            assert!(error.contains("invalid clock"), "{error}");
+        }
+        for bad in ["ssz:", "json:xyz", "é".repeat(40).as_str()] {
+            save(good, Some(bad));
+            let error = Workload::load(&dir).unwrap_err().to_string();
+            assert!(error.contains("is not a fingerprint"), "{error}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

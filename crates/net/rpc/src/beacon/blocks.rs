@@ -236,9 +236,10 @@ fn block_response(store: &Store, block_id: &str, encoding: Encoding) -> Response
 /// its row is tagged with (`Store::get_signed_block_raw_ssz`).
 ///
 /// The SSZ answer is the stored encoding itself, so it is served without
-/// decoding the block and encoding it again: the same bytes `load` and
-/// `to_ssz()` would give, for a fraction of the work on a block that runs to
-/// megabytes. A row whose tag does not name a beacon fork is a `500`.
+/// encoding the block again: the same bytes `load` and `to_ssz()` would give.
+/// The store serves a row only once it decodes (a repeat read of a row it
+/// already decoded is a byte comparison), so a row whose tag does not name a
+/// beacon fork, or whose bytes do not decode, is a `500` here as on `load`.
 fn load_ssz(store: &Store, block_id: &str) -> Result<(ForkName, Vec<u8>), ApiError> {
     let root = BlockId::parse(block_id)?.resolve_beacon(store)?;
     store

@@ -1306,9 +1306,14 @@ been sent, so a `503` when that gate is full (see
 
 `GET /eth/v2/beacon/blocks/{block_id}` with `Accept:
 application/octet-stream` serves the block's SSZ as it is stored, never
-decoded and encoded again: the stored row is the block's fork selector and
-then its SSZ, so the answer is those bytes, under the fork the selector names.
-A row whose selector names no beacon fork is a `500`.
+encoded again: the stored row is the block's fork selector and then its SSZ,
+so the answer is those bytes, under the fork the selector names. The bytes are
+served only once they are known to decode as that fork, so the SSZ and JSON
+answers refuse the same rows: a row whose selector names no beacon fork, or
+whose bytes do not decode, is a `500`. The store keeps the rows it has decoded
+(up to 32 MiB, LRU; no row over 4 MiB) and reads the live row every time, so a
+repeat read of an unchanged row is a byte comparison rather than a decode, and
+a row rewritten since is decoded again.
 
 `GET /eth/v2/beacon/blocks/{block_id}/attestations` serves phase0's container
 through deneb, electra's in electra and fulu, and gloas's from gloas.

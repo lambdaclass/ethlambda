@@ -9,18 +9,20 @@
 //! seconds in between, and is judged for eligibility (see [`crate::stats`]).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::beacon::{self, BeaconClient, ChainClock};
 use crate::cl_metrics::{Isolation, Monitor, MonitorArgs};
-use crate::cli::{parse_duration, parse_rate, unix_now};
+use crate::cli::{deadline, parse_duration, parse_rate, unix_now};
 use crate::harvest;
 use crate::prng::Prng;
 use crate::report;
@@ -30,7 +32,8 @@ use crate::stats::{
 };
 use crate::transport::{Caller, Endpoint, SharedH2, TransportKind, version_name};
 use crate::workload::{
-    self, Group, MixWeights, Pool, Profile, StateIdMode, TARGETS, Target, Workload, merge_encodings,
+    self, Group, MixIdentity, MixWeights, Pool, Profile, StateIdMode, TARGETS, Target, Workload,
+    merge_encodings,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,11 +212,24 @@ pub struct LoadConfig {
 }
 
 impl LoadConfig {
-    pub fn workers(&self) -> usize {
-        match self.endpoint.kind {
-            TransportKind::Http2 => self.connections * self.h2_streams,
+    /// Requests that can be in flight at once: one per HTTP/1.1 connection, or
+    /// `connections x streams` over HTTP/2. At least one; an error rather than a wrapped
+    /// count when the product does not fit.
+    pub fn workers(&self) -> Result<usize> {
+        let workers = match self.endpoint.kind {
+            TransportKind::Http2 => {
+                self.connections
+                    .checked_mul(self.h2_streams)
+                    .with_context(|| {
+                        format!(
+                            "{} connections x {} streams overflows",
+                            self.connections, self.h2_streams
+                        )
+                    })?
+            }
             TransportKind::Http1 => self.connections,
-        }
+        };
+        Ok(workers.max(1))
     }
 }
 
@@ -224,9 +240,13 @@ pub enum Picker {
     Single(usize),
     /// `(pool, variant)` slots with cumulative probabilities.
     Mix(Vec<(usize, usize, f64)>),
-    /// The entries of one pool in order from `start`, each sent once; the step ends when
-    /// they run out.
-    Sequence { pool: usize, start: usize },
+    /// The entries `[start, end)` of one pool in order, each sent once; the step ends
+    /// when they run out.
+    Sequence {
+        pool: usize,
+        start: usize,
+        end: usize,
+    },
 }
 
 impl Picker {
@@ -276,9 +296,10 @@ impl Picker {
     /// returns `None` once its entries run out.
     pub fn pick_slot(&self, pools: &[Pool], rng: &mut Prng, slot: usize) -> Option<(usize, usize)> {
         match self {
-            Picker::Sequence { pool, start } => {
+            Picker::Sequence { pool, start, end } => {
                 let entry = start.checked_add(slot)?;
-                (entry < pools.get(*pool)?.entries.len()).then_some((*pool, entry))
+                let end = (*end).min(pools.get(*pool)?.entries.len());
+                (entry < end).then_some((*pool, entry))
             }
             _ => self.pick(pools, rng),
         }
@@ -319,62 +340,102 @@ fn lock(recorder: &Mutex<Recorder>) -> std::sync::MutexGuard<'_, Recorder> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-async fn open_callers(config: &LoadConfig, workers: usize) -> Result<Vec<Caller>> {
-    let mut callers = Vec::with_capacity(workers);
+/// Awaits every task of `set` until `deadline`, returning their values. On the first
+/// failure, or at the deadline, the tasks still running are cancelled and awaited
+/// before the error returns, so no setup outlives it.
+pub(crate) async fn join_all_until<T: Send + 'static>(
+    mut set: JoinSet<Result<T>>,
+    deadline: Instant,
+    what: &str,
+) -> Result<Vec<T>> {
+    let mut done = Vec::with_capacity(set.len());
+    let joined = tokio::time::timeout_at(deadline, async {
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(value)) => done.push(value),
+                Ok(Err(e)) => return Err(e),
+                Err(e) => return Err(anyhow::Error::from(e).context("a setup task failed")),
+            }
+        }
+        Ok(())
+    })
+    .await;
+    let error = match joined {
+        Ok(Ok(())) => return Ok(done),
+        Ok(Err(e)) => e.context(format!("opening {what}")),
+        Err(_) => anyhow!("opening {what} did not finish in time"),
+    };
+    set.shutdown().await;
+    Err(error)
+}
+
+/// Opens the connections a run sends on, before its clock starts: all of them within
+/// the per-request timeout, or none (the rest are cancelled and the error returned).
+pub async fn open_callers(config: &LoadConfig) -> Result<Vec<Caller>> {
+    let workers = config.workers()?;
+    let deadline = deadline(Instant::now(), config.timeout)?;
     match config.endpoint.kind {
         TransportKind::Http2 => {
             let shared = match &config.shared_h2 {
                 Some(shared) if !shared.is_empty() => shared.clone(),
                 _ => {
-                    let mut opened = Vec::new();
+                    let mut connecting = JoinSet::new();
                     for _ in 0..config.connections.max(1) {
-                        opened.push(SharedH2::connect(config.endpoint.clone()).await?);
+                        connecting.spawn(SharedH2::connect(config.endpoint.clone()));
                     }
-                    opened
+                    join_all_until(connecting, deadline, "HTTP/2 load connections").await?
                 }
             };
-            for i in 0..workers {
-                callers.push(Caller::shared_http2(
-                    config.endpoint.clone(),
-                    shared[i % shared.len()].clone(),
-                ));
-            }
+            Ok((0..workers)
+                .map(|i| {
+                    Caller::shared_http2(config.endpoint.clone(), shared[i % shared.len()].clone())
+                })
+                .collect())
         }
         TransportKind::Http1 => {
-            let mut connecting = Vec::with_capacity(workers);
+            let mut connecting = JoinSet::new();
             for _ in 0..workers {
-                let endpoint = config.endpoint.clone();
-                connecting.push(tokio::spawn(async move {
-                    let mut caller = Caller::new(endpoint);
-                    let connected = caller.connect().await;
-                    (caller, connected)
-                }));
+                let mut caller = Caller::new(config.endpoint.clone());
+                connecting.spawn(async move { caller.connect().await.map(|()| caller) });
             }
-            let mut first_error = None;
-            for handle in connecting {
-                let (caller, connected) = handle.await?;
-                if let Err(e) = connected {
-                    first_error.get_or_insert(e);
-                }
-                callers.push(caller);
-            }
-            if let Some(e) = first_error {
-                return Err(e.context("opening load connections"));
-            }
+            join_all_until(connecting, deadline, "load connections").await
         }
     }
-    Ok(callers)
 }
 
-/// Runs one open-loop step: `rate` requests/s for `duration`, chosen by `picker`.
-pub async fn run_open_loop(
-    config: &LoadConfig,
-    pools: Arc<Vec<Pool>>,
-    picker: &Picker,
-    rate: f64,
-    duration: Duration,
-    seed: u64,
-) -> Result<RunOutcome> {
+/// How far ahead of the moment its connections are open a run's schedule starts.
+pub(crate) const SCHEDULE_LEAD: Duration = Duration::from_millis(20);
+
+/// The longest the scheduler thread sleeps at once, so a cancelled run stops it within
+/// this long however far off its next request is.
+const SCHEDULER_SLICE: Duration = Duration::from_millis(50);
+
+/// Sleeps the scheduler thread until `intended`, in slices; `false` once `cancel` is
+/// set.
+fn sleep_until_or_cancelled(intended: std::time::Instant, cancel: &AtomicBool) -> bool {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if intended <= now {
+            return true;
+        }
+        std::thread::sleep((intended - now).min(SCHEDULER_SLICE));
+    }
+}
+
+/// Sets its flag when dropped: a run whose future is dropped stops its scheduler.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The pools `picker` sends from, each present and non-empty.
+fn check_pools(pools: &[Pool], picker: &Picker) -> Result<Vec<usize>> {
     let used = picker.pools();
     ensure!(!used.is_empty(), "nothing to run");
     for &pool in &used {
@@ -383,6 +444,51 @@ pub async fn run_open_loop(
             "target has no requests"
         );
     }
+    Ok(used)
+}
+
+/// Runs one open-loop step: `rate` requests/s for `duration`, chosen by `picker`, on
+/// connections opened for it.
+pub async fn run_open_loop(
+    config: &LoadConfig,
+    pools: Arc<Vec<Pool>>,
+    picker: &Picker,
+    rate: f64,
+    duration: Duration,
+    seed: u64,
+) -> Result<RunOutcome> {
+    check_pools(&pools, picker)?;
+    // Every connection is open before the clock starts.
+    let callers = open_callers(config).await?;
+    let start = deadline(Instant::now(), SCHEDULE_LEAD)?;
+    run_open_loop_at(config, callers, pools, picker, rate, duration, seed, start).await
+}
+
+/// [`run_open_loop`] on connections already open, with its schedule starting at
+/// `start`, so a caller can line the run up with something else (an event-stream
+/// window).
+///
+/// It returns once every request has been answered, timed out or given up at the drain
+/// deadline, and not before the end of its window: `start + duration`, or, for a
+/// sequence that ran out of entries, the moment its next request would have been due.
+/// A low rate whose last request is answered early still spans the whole window, so the
+/// metrics sampled meanwhile and the elapsed time cover what the step claims. On any
+/// failure the scheduler and every worker are stopped before the error returns, so no
+/// load outlives the call.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_open_loop_at(
+    config: &LoadConfig,
+    callers: Vec<Caller>,
+    pools: Arc<Vec<Pool>>,
+    picker: &Picker,
+    rate: f64,
+    duration: Duration,
+    seed: u64,
+    start: Instant,
+) -> Result<RunOutcome> {
+    let used = check_pools(&pools, picker)?;
+    let window_end = deadline(start, duration)?;
+    let drain_deadline = deadline(window_end, config.drain_timeout)?;
     let recorders: Arc<Recorders> = Arc::new(
         (0..pools.len())
             .map(|i| {
@@ -395,16 +501,14 @@ pub async fn run_open_loop(
             .collect(),
     );
 
-    // Open every connection before the clock starts.
-    let workers = config.workers().max(1);
-    let callers = open_callers(config, workers).await?;
-
     let (sender, receiver) = mpsc::unbounded_channel::<Job>();
     let receiver = Arc::new(tokio::sync::Mutex::new(receiver));
-    let start = Instant::now() + Duration::from_millis(20);
-    let drain_deadline = start + duration + config.drain_timeout;
     let expected_version = config.endpoint.kind.version();
-    let mut handles = Vec::with_capacity(workers);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(cancel.clone());
+    // Dropping the set (an early return, or this future being dropped) aborts every
+    // worker still running.
+    let mut workers = JoinSet::new();
     for mut caller in callers {
         let receiver = receiver.clone();
         let pools = pools.clone();
@@ -412,7 +516,7 @@ pub async fn run_open_loop(
         let timeout = config.timeout;
         let verify_parity = config.verify_parity;
         let clock = config.clock;
-        handles.push(tokio::spawn(async move {
+        workers.spawn(async move {
             let mut last_done = start;
             let mut last_sent = start;
             loop {
@@ -489,37 +593,40 @@ pub async fn run_open_loop(
                 }
             }
             (last_done, last_sent)
-        }));
+        });
     }
 
     // The scheduler runs on its own thread and sleeps with the operating system's timer
     // (tens of microseconds) rather than the async runtime's millisecond wheel, which
     // would add up to a millisecond to the corrected latency of every request. When it
     // falls behind it sends every overdue job at once; each keeps its intended time.
-    let scheduler = {
+    let mut scheduler = {
         let pools = pools.clone();
         let picker = picker.clone();
         let start = start.into_std();
         let arrival = config.arrival;
+        let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             let mut rng = Prng::derive(seed, "picker");
             let mut lag = new_histogram();
             let mut scheduled: Vec<Vec<u64>> =
                 pools.iter().map(|p| vec![0; p.variants.len()]).collect();
-            let mut truncated = false;
+            // Where the schedule ends: its duration, unless a sequence runs out first.
+            let mut end = duration;
             for (slot, offset) in Schedule::new(rate, duration, arrival, seed).enumerate() {
                 let Some((pool, entry)) = picker.pick_slot(&pools, &mut rng, slot) else {
-                    // A sequence ends the step when it has sent every entry once.
+                    // A sequence ends the step when it has sent every entry once, at the
+                    // moment its next request would have been due.
                     if matches!(picker, Picker::Sequence { .. }) {
-                        truncated = true;
+                        end = offset;
                         break;
                     }
                     bail!("the picker found no request");
                 };
+                // `offset < duration`, and `start + duration` was checked to fit.
                 let intended = start + offset;
-                let now = std::time::Instant::now();
-                if intended > now {
-                    std::thread::sleep(intended - now);
+                if !sleep_until_or_cancelled(intended, &cancel) {
+                    bail!("the run was stopped");
                 }
                 lag.saturating_record(micros(
                     std::time::Instant::now().saturating_duration_since(intended),
@@ -534,24 +641,57 @@ pub async fn run_open_loop(
                     break;
                 }
             }
-            Ok((lag, scheduled, truncated))
+            Ok((lag, scheduled, end))
         })
     };
-    let (lag, scheduled, truncated) = scheduler.await??;
+
+    // Workers run until the schedule is over and their queue drained, so one that ends
+    // with an error while the scheduler still runs failed: the run stops at once.
+    let mut finished = Vec::with_capacity(workers.len());
+    let scheduler_result = loop {
+        tokio::select! {
+            result = &mut scheduler => break result,
+            Some(joined) = workers.join_next() => match joined {
+                Ok(times) => finished.push(times),
+                Err(e) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    let _ = (&mut scheduler).await;
+                    workers.shutdown().await;
+                    return Err(anyhow::Error::from(e).context("a load worker failed"));
+                }
+            },
+        }
+    };
+    let (lag, scheduled, end) = match scheduler_result {
+        Ok(Ok(scheduled)) => scheduled,
+        Ok(Err(e)) => {
+            workers.shutdown().await;
+            return Err(e);
+        }
+        Err(e) => {
+            workers.shutdown().await;
+            return Err(anyhow::Error::from(e).context("the scheduler failed"));
+        }
+    };
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Ok(times) => finished.push(times),
+            Err(e) => {
+                workers.shutdown().await;
+                return Err(anyhow::Error::from(e).context("a load worker failed"));
+            }
+        }
+    }
+    // `end <= duration`, so this is at or before the checked `window_end`.
+    tokio::time::sleep_until(start + end).await;
 
     let mut last_done = start;
     let mut last_sent = start;
-    for handle in handles {
-        let (done, sent) = handle.await?;
+    for (done, sent) in finished {
         last_done = last_done.max(done);
         last_sent = last_sent.max(sent);
     }
-    let total_scheduled: u64 = scheduled.iter().flatten().sum();
-    let span_s = if truncated {
-        total_scheduled as f64 / rate
-    } else {
-        duration.as_secs_f64()
-    };
+    let span_s = end.as_secs_f64();
     let elapsed_s = last_done
         .saturating_duration_since(start)
         .as_secs_f64()
@@ -635,6 +775,33 @@ pub struct StepReport {
     pub isolation: Option<Isolation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The distribution a mix step sent (mix steps only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix: Option<MixIdentity>,
+    /// The part of the cold pool a cold step sent (cold steps only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_slice: Option<ColdSlice>,
+}
+
+/// The entries `[start, end)` of a cold pool one step sent, and a digest of those
+/// requests: two cold steps compare only when they read the same roots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColdSlice {
+    pub start: usize,
+    pub end: usize,
+    pub digest: String,
+}
+
+impl ColdSlice {
+    pub fn of(pool: &Pool, start: usize, end: usize) -> Self {
+        let end = end.min(pool.entries.len());
+        let start = start.min(end);
+        Self {
+            start,
+            end,
+            digest: workload::requests_digest(&pool.entries[start..end]),
+        }
+    }
 }
 
 impl StepReport {
@@ -661,6 +828,8 @@ impl StepReport {
             variants: Vec::new(),
             isolation: None,
             notes: Vec::new(),
+            mix: None,
+            cold_slice: None,
         }
     }
 }
@@ -683,6 +852,10 @@ pub struct BenchReport {
     pub arrival: Arrival,
     pub step_duration_s: f64,
     pub timeout_s: f64,
+    /// How long queued requests may still be sent after a step's schedule ends. `None`
+    /// in reports written before it was recorded, which therefore never pair.
+    #[serde(default)]
+    pub drain_timeout_s: Option<f64>,
     pub seed: u64,
     pub verify_parity: bool,
     pub skip_extensions: bool,
@@ -740,30 +913,47 @@ pub async fn health(client: &BeaconClient, clock: &ChainClock) -> Result<Health>
     })
 }
 
+/// How often [`wait_healthy`] asks again.
+const HEALTH_RECHECK: Duration = Duration::from_secs(1);
+
 /// Waits until the node is synced, not optimistic, and its head is fresh; `Err` with
-/// the reason if it does not get there within `wait`.
+/// the reason if it does not get there within `wait`. The checks themselves count
+/// against `wait`: one the node is slow to answer is cut off at the deadline rather than
+/// running out the control client's longer timeout.
 pub async fn wait_healthy(
     client: &BeaconClient,
     clock: &ChainClock,
     max_head_age: Duration,
     wait: Duration,
 ) -> Result<Health, String> {
-    let deadline = Instant::now() + wait;
+    let deadline = deadline(Instant::now(), wait).map_err(|e| format!("{e:#}"))?;
+    // The last thing the node said, which a check cut off by the deadline must not hide.
+    let mut last_answer: Option<String> = None;
     loop {
-        let reason = match health(client, clock).await {
-            Ok(h) if !h.syncing && !h.optimistic && h.head_age_s <= max_head_age.as_secs_f64() => {
+        let reason = match tokio::time::timeout_at(deadline, health(client, clock)).await {
+            Ok(Ok(h))
+                if !h.syncing && !h.optimistic && h.head_age_s <= max_head_age.as_secs_f64() =>
+            {
                 return Ok(h);
             }
-            Ok(h) if h.syncing => format!("node is syncing (head {})", h.head_slot),
-            Ok(h) if h.optimistic => format!("node is optimistic (head {})", h.head_slot),
-            Ok(h) => format!("head {} is {:.0}s old", h.head_slot, h.head_age_s),
-            Err(e) => format!("health check failed: {e:#}"),
+            Ok(Ok(h)) if h.syncing => format!("node is syncing (head {})", h.head_slot),
+            Ok(Ok(h)) if h.optimistic => format!("node is optimistic (head {})", h.head_slot),
+            Ok(Ok(h)) => format!("head {} is {:.0}s old", h.head_slot, h.head_age_s),
+            Ok(Err(e)) => format!("health check failed: {e:#}"),
+            Err(_) => {
+                return Err(last_answer.unwrap_or_else(|| {
+                    format!("the node did not answer a health check within {wait:?}")
+                }));
+            }
         };
-        if Instant::now() >= deadline {
+        last_answer = Some(reason.clone());
+        let now = Instant::now();
+        if now >= deadline {
             return Err(reason);
         }
         eprintln!("waiting for the node: {reason}");
-        tokio::time::sleep(Duration::from_secs(1).min(wait)).await;
+        let next = now.checked_add(HEALTH_RECHECK).unwrap_or(deadline);
+        tokio::time::sleep_until(next.min(deadline)).await;
     }
 }
 
@@ -842,7 +1032,22 @@ pub fn step_report(
         variants,
         isolation,
         notes: Vec::new(),
+        mix: None,
+        cold_slice: None,
     }
+}
+
+/// The seed of one step, from what the step is (its label, the position of its rate in
+/// the plan, its repetition) rather than from how many steps ran before it, so a step
+/// draws the same schedule whatever was skipped, and a cold run can count its schedule
+/// before any load.
+pub fn step_seed(seed: u64, label: &str, rate_index: usize, repetition: u32) -> u64 {
+    Prng::derive(seed, &format!("step/{label}/{rate_index}/{repetition}")).next_u64()
+}
+
+/// Prints a finished step's status line, once nothing will change its verdict.
+fn announce(step: &StepReport) {
+    eprintln!("{}", report::step_line(step));
 }
 
 /// Everything a step needs besides its pools.
@@ -852,38 +1057,47 @@ struct Runner<'a> {
     client: BeaconClient,
     monitor: Monitor,
     clock: ChainClock,
-    steps_run: u64,
 }
 
 impl Runner<'_> {
-    async fn run_step(
-        &mut self,
+    /// Waits for a synced, non-optimistic node with a fresh head; the skipped step when
+    /// it does not get there within `--health-wait`.
+    async fn wait_for_node(
+        &self,
         target: &str,
         group: Option<Group>,
-        pools: Arc<Vec<Pool>>,
-        picker: &Picker,
         rate: f64,
-    ) -> Result<StepReport> {
-        let health = match wait_healthy(
+    ) -> Result<Health, StepReport> {
+        wait_healthy(
             &self.client,
             &self.clock,
             self.load.max_head_age,
             self.load.health_wait,
         )
         .await
-        {
-            Ok(health) => health,
-            Err(reason) => {
-                eprintln!("skipping {target} @ {rate} rps: {reason}");
-                return Ok(StepReport::skipped(target, group, rate, reason));
-            }
-        };
+        .map_err(|reason| {
+            eprintln!("skipping {target} @ {rate} rps: {reason}");
+            StepReport::skipped(target, group, rate, reason)
+        })
+    }
+
+    /// Measures one step on a node `health` found ready. The step is not printed: its
+    /// caller may still change its verdict (see [`announce`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn measure(
+        &self,
+        target: &str,
+        group: Option<Group>,
+        pools: Arc<Vec<Pool>>,
+        picker: &Picker,
+        rate: f64,
+        seed: u64,
+        health: Health,
+    ) -> StepReport {
         let started_at_unix = unix_now();
         let before = self.monitor.scrape().await;
         let (stop, stopped) = watch::channel(false);
         let sampler = self.monitor.sample_until(stopped);
-        let seed = self.load.seed ^ self.steps_run.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.steps_run += 1;
         let result = run_open_loop(
             &self.config,
             pools.clone(),
@@ -901,14 +1115,14 @@ impl Runner<'_> {
             Err(e) => {
                 let reason = format!("run failed: {e:#}");
                 eprintln!("skipping {target} @ {rate} rps: {reason}");
-                return Ok(StepReport::skipped(target, group, rate, reason));
+                return StepReport::skipped(target, group, rate, reason);
             }
         };
         let mut isolation = Monitor::delta(&before, &self.monitor.scrape().await);
         if let Some(isolation) = &mut isolation {
             isolation.samples = samples;
         }
-        let step = step_report(
+        step_report(
             target,
             group,
             rate,
@@ -917,19 +1131,11 @@ impl Runner<'_> {
             &pools,
             &outcome,
             isolation,
-        );
-        eprintln!("{}", report::step_line(&step));
-        Ok(step)
+        )
     }
 
     /// An unrecorded run, to bring caches and connections to steady state.
-    async fn warm_up(
-        &mut self,
-        pools: Arc<Vec<Pool>>,
-        picker: &Picker,
-        rate: f64,
-        warmup: Duration,
-    ) {
+    async fn warm_up(&self, pools: Arc<Vec<Pool>>, picker: &Picker, rate: f64, warmup: Duration) {
         if warmup.is_zero() {
             return;
         }
@@ -963,6 +1169,103 @@ async fn refresh(
     Ok(())
 }
 
+/// The pools of one sweep step: `fixed` when the target is not refreshed, else the
+/// target (or its `variant`) rebuilt by a refresh now. `Err` is the reason to skip.
+async fn sweep_step_pools(
+    client: &BeaconClient,
+    workload: &mut Workload,
+    (name, variant): (&str, Option<&str>),
+    fixed: Option<&Arc<Vec<Pool>>>,
+    skip_extensions: bool,
+) -> Result<Arc<Vec<Pool>>, String> {
+    if let Some(pools) = fixed {
+        return Ok(pools.clone());
+    }
+    refresh(client, workload, &[name], skip_extensions)
+        .await
+        .map_err(|e| format!("refresh failed: {e:#}"))?;
+    // A target with stored variants (`committees`) still has requests when its refresh
+    // rebuilt nothing; that step would measure the stored ones alone under the same name.
+    if !refresh_rebuilt_any(workload, name) {
+        return Err("no usable request after refresh".to_string());
+    }
+    match sweep_pool(workload, name, variant) {
+        Ok(Some(pool)) => Ok(Arc::new(vec![pool])),
+        Ok(None) => Err("no usable request after refresh".to_string()),
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+/// A mix ready for one step.
+pub struct PreparedMix {
+    pub pools: Arc<Vec<Pool>>,
+    /// The picker and identity of the weights that resolved; `None` when none did.
+    pub resolved: Option<(Picker, MixIdentity)>,
+    /// Weighted keys with no usable request, left out of `resolved`.
+    pub missing: Vec<String>,
+    /// The targets rebuilt for this step (their requests name short-lived objects).
+    pub refreshed: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// Prepares a mix for one step, the same way for `bench mix` and an event-stream run's
+/// background load: rebuilds the refreshed targets `weights` names, builds the pools,
+/// and resolves the weights against them. `weights` must have passed
+/// [`MixWeights::validated`], so every key is positive and a missing one is a real
+/// loss. Keys with no usable request are left out and listed in
+/// [`PreparedMix::missing`]; the caller decides what that costs the step (a frozen
+/// profile that lost one is no longer the mix it names).
+pub async fn prepare_mix(
+    client: &BeaconClient,
+    workload: &mut Workload,
+    weights: &[(String, f64)],
+    skip_extensions: bool,
+) -> Result<PreparedMix> {
+    let mut refreshed: Vec<&str> = weights
+        .iter()
+        .map(|(key, _)| workload::split_key(key))
+        .filter(|(target, variant)| workload.meta.refreshes(target, *variant))
+        .map(|(target, _)| target)
+        .collect();
+    refreshed.sort_unstable();
+    refreshed.dedup();
+    let mut notes = Vec::new();
+    if let Err(e) = refresh(client, workload, &refreshed, skip_extensions).await {
+        // Without fresh requests these targets would only measure errors.
+        for name in &refreshed {
+            workload.apply_refresh(Target::new(name));
+        }
+        notes.push(format!("refresh failed ({e:#})"));
+    }
+    let pools: Vec<Pool> = workload
+        .targets
+        .iter()
+        .map(Pool::from_target)
+        .collect::<Result<_>>()?;
+    let mut usable = Vec::with_capacity(weights.len());
+    let mut missing = Vec::new();
+    for weight in weights {
+        if MixWeights::resolve(std::slice::from_ref(weight), &pools).is_ok() {
+            usable.push(weight.clone());
+        } else {
+            missing.push(weight.0.clone());
+        }
+    }
+    let resolved = if usable.is_empty() {
+        None
+    } else {
+        let mix = MixWeights::resolve(&usable, &pools)?;
+        Some((Picker::mix(&mix), mix.identity(&pools)))
+    };
+    Ok(PreparedMix {
+        pools: Arc::new(pools),
+        resolved,
+        missing,
+        refreshed: refreshed.iter().map(|name| name.to_string()).collect(),
+        notes,
+    })
+}
+
 /// Whether the last refresh of `name` left any request of a variant it rebuilds.
 fn refresh_rebuilt_any(workload: &Workload, name: &str) -> bool {
     workload.target(name).is_some_and(|target| {
@@ -986,19 +1289,32 @@ fn give_up_reason(step: &StepReport, max_error_rate: f64) -> Option<String> {
     })
 }
 
-async fn setup<'a>(load: &'a LoadArgs, workload: &Workload) -> Result<Runner<'a>> {
-    ensure!(load.connections > 0, "--connections must be positive");
-    ensure!(load.h2_streams > 0, "--h2-streams must be positive");
-    let client = BeaconClient::new(&load.url, Duration::from_secs(60))?;
+/// Refuses a node on another chain than the one `workload` was harvested on.
+pub async fn check_genesis(client: &BeaconClient, workload: &Workload) -> Result<()> {
     let genesis = client.get_json("/eth/v1/beacon/genesis").await?;
     let root = genesis["data"]["genesis_validators_root"]
         .as_str()
         .unwrap_or_default();
     ensure!(
-        root.eq_ignore_ascii_case(&workload.meta.genesis_validators_root),
-        "the node's genesis_validators_root is {root}, but the workload was harvested on {}",
+        !root.is_empty() && root.eq_ignore_ascii_case(&workload.meta.genesis_validators_root),
+        "the node's genesis_validators_root is {:?}, but the workload was harvested on {}",
+        beacon::truncate(root, 80),
         workload.meta.genesis_validators_root
     );
+    Ok(())
+}
+
+async fn setup<'a>(load: &'a LoadArgs, workload: &Workload) -> Result<Runner<'a>> {
+    ensure!(load.connections > 0, "--connections must be positive");
+    ensure!(load.h2_streams > 0, "--h2-streams must be positive");
+    // The checks of the health gate count against the wait, so a zero wait could never
+    // see a healthy node.
+    ensure!(
+        !load.health_wait.is_zero(),
+        "--health-wait must be positive"
+    );
+    let client = BeaconClient::new(&load.url, Duration::from_secs(60))?;
+    check_genesis(&client, workload).await?;
     let clock = workload.meta.clock;
     let config = LoadConfig {
         endpoint: Arc::new(Endpoint::new(load.transport, &load.url)?),
@@ -1011,6 +1327,7 @@ async fn setup<'a>(load: &'a LoadArgs, workload: &Workload) -> Result<Runner<'a>
         clock: Some(clock),
         shared_h2: None,
     };
+    config.workers()?;
     let monitor = load.monitor.monitor(client.clone());
     Ok(Runner {
         load,
@@ -1018,7 +1335,6 @@ async fn setup<'a>(load: &'a LoadArgs, workload: &Workload) -> Result<Runner<'a>
         client,
         monitor,
         clock,
-        steps_run: 0,
     })
 }
 
@@ -1089,10 +1405,11 @@ async fn finish(runner: &Runner<'_>, workload: &Workload, finish: Finish) -> Res
         target_url: runner.config.endpoint.describe().to_string(),
         connections: load.connections,
         h2_streams: load.h2_streams,
-        concurrency: runner.config.workers(),
+        concurrency: runner.config.workers()?,
         arrival: load.arrival,
         step_duration_s: load.duration.as_secs_f64(),
         timeout_s: load.timeout.as_secs_f64(),
+        drain_timeout_s: Some(load.drain_timeout.as_secs_f64()),
         seed: load.seed,
         verify_parity: load.verify_parity,
         skip_extensions: load.skip_extensions,
@@ -1156,7 +1473,7 @@ pub async fn run_sweep(args: SweepArgs) -> Result<BenchReport> {
     ensure!(args.repetitions > 0, "--repetitions must be positive");
     let load = &args.load;
     let mut workload = load_workload(&load.workload, load.skip_extensions)?;
-    let mut runner = setup(load, &workload).await?;
+    let runner = setup(load, &workload).await?;
     let started_at_unix = unix_now();
     let idle = idle_window(&runner).await;
     let whole_before = runner.monitor.scrape().await;
@@ -1188,7 +1505,7 @@ pub async fn run_sweep(args: SweepArgs) -> Result<BenchReport> {
         };
         let mut warmed = args.warmup.is_zero();
         let mut give_up: Option<String> = None;
-        for &rate in &rates {
+        for (rate_index, &rate) in rates.iter().enumerate() {
             for repetition in 0..args.repetitions {
                 let skip = |reason: String| {
                     let mut step = StepReport::skipped(&label, Some(group), rate, reason);
@@ -1199,49 +1516,57 @@ pub async fn run_sweep(args: SweepArgs) -> Result<BenchReport> {
                     steps.push(skip(reason.clone()));
                     continue;
                 }
-                let pools = match &fixed_pools {
-                    Some(pools) => pools.clone(),
-                    None => {
-                        let rebuilt = match refresh(
-                            &runner.client,
-                            &mut workload,
-                            &[name],
-                            load.skip_extensions,
-                        )
-                        .await
-                        {
-                            // A target with stored variants (`committees`) still has
-                            // requests when its refresh rebuilt nothing; that step would
-                            // measure the stored ones alone under the same name.
-                            Ok(()) if !refresh_rebuilt_any(&workload, name) => None,
-                            Ok(()) => sweep_pool(&workload, name, variant)?,
-                            Err(e) => {
-                                eprintln!("skipping {label} @ {rate} rps: refresh failed: {e:#}");
-                                steps.push(skip(format!("refresh failed: {e:#}")));
-                                continue;
-                            }
-                        };
-                        match rebuilt {
-                            Some(pool) => Arc::new(vec![pool]),
-                            None => {
-                                steps.push(skip("no usable request after refresh".to_string()));
-                                continue;
-                            }
+                if !warmed {
+                    warmed = true;
+                    // Warm up on what the steps send; a refreshed target is rebuilt for it.
+                    match sweep_step_pools(
+                        &runner.client,
+                        &mut workload,
+                        (name, variant),
+                        fixed_pools.as_ref(),
+                        load.skip_extensions,
+                    )
+                    .await
+                    {
+                        Ok(pools) => {
+                            runner.warm_up(pools, &picker, rates[0], args.warmup).await;
                         }
+                        Err(reason) => eprintln!("warm-up skipped: {reason}"),
+                    }
+                }
+                let health = match runner.wait_for_node(&label, Some(group), rate).await {
+                    Ok(health) => health,
+                    Err(mut step) => {
+                        step.repetition = repetition;
+                        give_up = give_up_reason(&step, load.max_error_rate);
+                        steps.push(step);
+                        continue;
                     }
                 };
-                if !warmed {
-                    if let Some(first) = rates.first() {
-                        runner
-                            .warm_up(pools.clone(), &picker, *first, args.warmup)
-                            .await;
+                // Refreshed after the health wait and the warm-up, right before the step,
+                // so short-lived requests are fresh when it starts.
+                let pools = match sweep_step_pools(
+                    &runner.client,
+                    &mut workload,
+                    (name, variant),
+                    fixed_pools.as_ref(),
+                    load.skip_extensions,
+                )
+                .await
+                {
+                    Ok(pools) => pools,
+                    Err(reason) => {
+                        eprintln!("skipping {label} @ {rate} rps: {reason}");
+                        steps.push(skip(reason));
+                        continue;
                     }
-                    warmed = true;
-                }
+                };
+                let seed = step_seed(load.seed, &label, rate_index, repetition);
                 let mut step = runner
-                    .run_step(&label, Some(group), pools, &picker, rate)
-                    .await?;
+                    .measure(&label, Some(group), pools, &picker, rate, seed, health)
+                    .await;
                 step.repetition = repetition;
+                announce(&step);
                 give_up = give_up_reason(&step, load.max_error_rate);
                 steps.push(step);
                 runner.cooldown().await;
@@ -1271,7 +1596,7 @@ pub async fn run_mix(args: MixArgs) -> Result<BenchReport> {
     ensure!(args.repetitions > 0, "--repetitions must be positive");
     let load = &args.load;
     let mut workload = load_workload(&load.workload, load.skip_extensions)?;
-    let mut runner = setup(load, &workload).await?;
+    let runner = setup(load, &workload).await?;
     let started_at_unix = unix_now();
     let idle = idle_window(&runner).await;
     let whole_before = runner.monitor.scrape().await;
@@ -1287,83 +1612,81 @@ pub async fn run_mix(args: MixArgs) -> Result<BenchReport> {
             true,
         ),
     };
+    // Checked before any refresh, so a zero-weighted target is never reported missing.
+    let weights = MixWeights::validated(weights)?;
     let rates: Vec<f64> = if args.rates.is_empty() {
         args.profile.default_rates().to_vec()
     } else {
         args.rates.clone()
     };
-    let mut refreshed: Vec<&str> = weights
-        .iter()
-        .map(|(key, _)| workload::split_key(key))
-        .filter(|(target, variant)| workload.meta.refreshes(target, *variant))
-        .map(|(target, _)| target)
-        .collect();
-    refreshed.sort_unstable();
-    refreshed.dedup();
     let mut steps = Vec::new();
     let mut notes = Vec::new();
-    let mut warmed = false;
-    for &rate in &rates {
+    let mut warmed = args.warmup.is_zero();
+    for (rate_index, &rate) in rates.iter().enumerate() {
         for repetition in 0..args.repetitions {
-            let mut step_notes = Vec::new();
-            if let Err(e) = refresh(
+            if !warmed {
+                warmed = true;
+                let mix = prepare_mix(
+                    &runner.client,
+                    &mut workload,
+                    &weights,
+                    load.skip_extensions,
+                )
+                .await?;
+                match &mix.resolved {
+                    Some((picker, _)) => {
+                        runner.warm_up(mix.pools, picker, rate, args.warmup).await;
+                    }
+                    None => eprintln!("warm-up skipped: no mix target has a usable request"),
+                }
+            }
+            let health = match runner.wait_for_node(&label, None, rate).await {
+                Ok(health) => health,
+                Err(mut step) => {
+                    step.repetition = repetition;
+                    steps.push(step);
+                    continue;
+                }
+            };
+            // Prepared after the health wait and the warm-up, right before the step, so
+            // refreshed requests are fresh when it starts.
+            let mix = prepare_mix(
                 &runner.client,
                 &mut workload,
-                &refreshed,
+                &weights,
                 load.skip_extensions,
             )
-            .await
-            {
-                // Without fresh requests these targets would only measure errors.
-                for name in &refreshed {
-                    workload.apply_refresh(Target::new(name));
-                }
-                step_notes.push(format!("refresh failed ({e:#})"));
-            }
-            let pools: Vec<Pool> = workload
-                .targets
-                .iter()
-                .map(Pool::from_target)
-                .collect::<Result<_>>()?;
-            let mut missing = Vec::new();
-            let usable: Vec<(String, f64)> = weights
-                .iter()
-                .filter(|(key, weight)| {
-                    let one = [((*key).clone(), *weight)];
-                    let ok = MixWeights::resolve(&one, &pools).is_ok();
-                    if !ok {
-                        missing.push(key.clone());
-                    }
-                    ok
-                })
-                .cloned()
-                .collect();
-            if usable.is_empty() {
-                steps.push(StepReport::skipped(
+            .await?;
+            let mut step_notes = mix.notes;
+            let Some((picker, identity)) = mix.resolved else {
+                let mut step = StepReport::skipped(
                     &label,
                     None,
                     rate,
                     format!(
                         "no mix target has a usable request ({})",
-                        missing.join(", ")
+                        mix.missing.join(", ")
                     ),
-                ));
+                );
+                step.repetition = repetition;
+                // A failed refresh is often why nothing was usable.
+                for note in &step_notes {
+                    notes.push(format!("{label} @ {rate}: {note}"));
+                }
+                step.notes = step_notes;
+                steps.push(step);
                 continue;
-            }
-            let picker = Picker::mix(&MixWeights::resolve(&usable, &pools)?);
-            let pools = Arc::new(pools);
-            if !warmed {
-                runner
-                    .warm_up(pools.clone(), &picker, rate, args.warmup)
-                    .await;
-                warmed = true;
-            }
-            let mut step = runner.run_step(&label, None, pools, &picker, rate).await?;
+            };
+            let seed = step_seed(load.seed, &label, rate_index, repetition);
+            let mut step = runner
+                .measure(&label, None, mix.pools, &picker, rate, seed, health)
+                .await;
             step.repetition = repetition;
-            if !missing.is_empty() {
+            step.mix = Some(identity);
+            if !mix.missing.is_empty() {
                 let reason = format!(
                     "mix targets without a usable request: {}",
-                    missing.join(", ")
+                    mix.missing.join(", ")
                 );
                 if frozen {
                     step.eligibility.eligible = false;
@@ -1374,7 +1697,8 @@ pub async fn run_mix(args: MixArgs) -> Result<BenchReport> {
             for note in &step_notes {
                 notes.push(format!("{label} @ {rate}: {note}"));
             }
-            step.notes = step_notes;
+            step.notes.extend(step_notes);
+            announce(&step);
             steps.push(step);
             runner.cooldown().await;
         }
@@ -1408,7 +1732,7 @@ pub async fn run_cold(args: ColdArgs) -> Result<BenchReport> {
         );
     }
     let cold = load_workload(&cold_dir, load.skip_extensions)?;
-    let mut runner = setup(load, &cold).await?;
+    let runner = setup(load, &cold).await?;
     let started_at_unix = unix_now();
     let idle = idle_window(&runner).await;
     let whole_before = runner.monitor.scrape().await;
@@ -1437,18 +1761,35 @@ pub async fn run_cold(args: ColdArgs) -> Result<BenchReport> {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    // Steps never reuse a request, so the whole plan must fit before any load.
-    let short: Vec<String> = plan
-        .iter()
-        .filter_map(|(name, _, pool, rates)| {
-            let needed: u64 = rates
-                .iter()
-                .map(|rate| Schedule::new(*rate, load.duration, load.arrival, 0).expected_len())
-                .sum();
-            ((pool.entries.len() as u64) < needed)
-                .then(|| format!("{name} needs {needed} but has {}", pool.entries.len()))
-        })
-        .collect();
+    // Steps never reuse a request, so the whole plan must fit before any load. Each
+    // step's slice of the pool is fixed now, from the exact schedule it will draw (its
+    // seed comes from what the step is, see `step_seed`), so a Poisson step that draws
+    // more than its expected count is caught here, and a step the health gate skips
+    // leaves its slice unused instead of shifting every later one.
+    let mut short = Vec::new();
+    let mut planned = Vec::with_capacity(plan.len());
+    for (name, group, pool, rates) in plan {
+        let mut next = 0usize;
+        let mut slices = Vec::with_capacity(rates.len());
+        for (rate_index, &rate) in rates.iter().enumerate() {
+            let seed = step_seed(load.seed, name, rate_index, 0);
+            let left = pool.entries.len().saturating_sub(next);
+            // Counted only as far as it matters, however high the rate.
+            let drawn = Schedule::new(rate, load.duration, load.arrival, seed)
+                .take(left.saturating_add(1))
+                .count();
+            if drawn > left {
+                short.push(format!(
+                    "{name}: its steps up to {rate} req/s draw more than its {} requests",
+                    pool.entries.len()
+                ));
+                break;
+            }
+            slices.push((rate, next, next + drawn));
+            next += drawn;
+        }
+        planned.push((name, group, pool, slices));
+    }
     ensure!(
         short.is_empty(),
         "a cold run at these rates for {:?} per step does not fit the pool: {}; harvest a \
@@ -1457,36 +1798,50 @@ pub async fn run_cold(args: ColdArgs) -> Result<BenchReport> {
         short.join(", ")
     );
     let mut steps = Vec::new();
-    let mut notes = vec![COLD_NOTE.to_string()];
+    let notes = vec![COLD_NOTE.to_string()];
     let mut cold_pools = Vec::new();
-    for (name, group, pool, rates) in plan {
+    for (name, group, pool, slices) in planned {
         let entries = pool.entries.len();
         let pools = Arc::new(vec![pool]);
         let mut used = 0usize;
         let mut give_up: Option<String> = None;
-        for rate in rates {
+        for (rate_index, (rate, start, end)) in slices.into_iter().enumerate() {
             if let Some(reason) = &give_up {
                 steps.push(StepReport::skipped(name, Some(group), rate, reason.clone()));
                 continue;
             }
+            let health = match runner.wait_for_node(name, Some(group), rate).await {
+                Ok(health) => health,
+                Err(step) => {
+                    give_up = give_up_reason(&step, load.max_error_rate);
+                    steps.push(step);
+                    continue;
+                }
+            };
             let picker = Picker::Sequence {
                 pool: 0,
-                start: used,
+                start,
+                end,
             };
-            let step = runner
-                .run_step(name, Some(group), pools.clone(), &picker, rate)
-                .await?;
-            used += step
-                .total
-                .as_ref()
-                .map_or(0, |total| total.counters.scheduled as usize);
-            give_up = give_up_reason(&step, load.max_error_rate);
-            if used >= entries && give_up.is_none() {
-                notes.push(format!(
-                    "{name} used its whole pool of {entries} at {rate} req/s"
-                ));
-                give_up = Some("the cold pool is used up".to_string());
+            let seed = step_seed(load.seed, name, rate_index, 0);
+            let mut step = runner
+                .measure(
+                    name,
+                    Some(group),
+                    pools.clone(),
+                    &picker,
+                    rate,
+                    seed,
+                    health,
+                )
+                .await;
+            if let Some(total) = &step.total {
+                let sent = usize::try_from(total.counters.scheduled).unwrap_or(usize::MAX);
+                used = used.saturating_add(sent);
+                step.cold_slice = Some(ColdSlice::of(&pools[0], start, start.saturating_add(sent)));
             }
+            announce(&step);
+            give_up = give_up_reason(&step, load.max_error_rate);
             steps.push(step);
             runner.cooldown().await;
         }
@@ -1513,6 +1868,74 @@ pub async fn run_cold(args: ColdArgs) -> Result<BenchReport> {
         },
     )
     .await
+}
+
+/// Reports for the comparison and rendering tests.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+
+    /// A measured step of `target` at `rate`, its total (and every row added later)
+    /// eligible as `eligible` says.
+    pub(crate) fn step(target: &str, rate: f64, eligible: bool) -> StepReport {
+        let mut step = StepReport::skipped(target, None, rate, String::new());
+        step.skipped = None;
+        step.encoding = "json".to_string();
+        step.eligibility = Eligibility {
+            eligible,
+            reasons: Vec::new(),
+        };
+        step.total = Some(row(target, eligible));
+        step
+    }
+
+    pub(crate) fn row(name: &str, eligible: bool) -> VariantReport {
+        let mut row = Recorder::default().report(name, "json", 1.0, 1.0);
+        row.eligibility = Eligibility {
+            eligible,
+            reasons: Vec::new(),
+        };
+        row
+    }
+
+    pub(crate) fn report(steps: Vec<StepReport>) -> BenchReport {
+        BenchReport {
+            kind: "bench".to_string(),
+            tool_version: "test".to_string(),
+            mode: Mode::Sweep,
+            cache_regime: "warm".to_string(),
+            corpus_hash: "c".repeat(64),
+            transport: TransportKind::Http1,
+            target_url: "http://127.0.0.1:5052".to_string(),
+            connections: 8,
+            h2_streams: 16,
+            concurrency: 8,
+            arrival: Arrival::Constant,
+            step_duration_s: 12.0,
+            timeout_s: 30.0,
+            drain_timeout_s: Some(10.0),
+            seed: 42,
+            verify_parity: false,
+            skip_extensions: false,
+            profile: None,
+            started_at_unix: 0,
+            finished_at_unix: 0,
+            workload: WorkloadSummary {
+                dir: String::new(),
+                harvest_url: String::new(),
+                head_slot: 0,
+                finalized_slot: 0,
+                created_at_unix: 0,
+                seed: 42,
+                state_id_mode: StateIdMode::Finalized,
+            },
+            idle: None,
+            whole_run: None,
+            steps,
+            notes: Vec::new(),
+            cold_pools: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1562,12 +1985,26 @@ mod tests {
     #[test]
     fn a_sequence_sends_each_entry_once_in_order() {
         let pools = vec![pool("header", &["x", "y"])];
-        let picker = Picker::Sequence { pool: 0, start: 4 };
+        let picker = Picker::Sequence {
+            pool: 0,
+            start: 4,
+            end: usize::MAX,
+        };
         let mut rng = Prng::new(1);
         let picked: Vec<_> = (0..4)
             .map(|slot| picker.pick_slot(&pools, &mut rng, slot))
             .collect();
         assert_eq!(picked, vec![Some((0, 4)), Some((0, 5)), None, None]);
+        // A planned slice ends at its own end, before the pool does.
+        let slice = Picker::Sequence {
+            pool: 0,
+            start: 1,
+            end: 3,
+        };
+        let picked: Vec<_> = (0..3)
+            .map(|slot| slice.pick_slot(&pools, &mut rng, slot))
+            .collect();
+        assert_eq!(picked, vec![Some((0, 1)), Some((0, 2)), None]);
         assert_eq!(picker.pools(), vec![0]);
         // A sequence draws nothing from the generator.
         assert_eq!(rng.next_u64(), Prng::new(1).next_u64());
@@ -1593,6 +2030,189 @@ mod tests {
                 .count() as f64
                 / 30_000.0;
             assert!((share - 1.0 / 3.0).abs() < 0.02, "share {share}");
+        }
+    }
+
+    /// Sets its flag when dropped: shows a task was cancelled and awaited.
+    struct Dropped(Arc<AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn pending_task(set: &mut JoinSet<Result<()>>) -> Arc<AtomicBool> {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(dropped.clone());
+        set.spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        dropped
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_late_setup_cancels_and_awaits_what_is_still_running() {
+        // One task fails: the one still pending is cancelled before the error returns.
+        let mut set = JoinSet::new();
+        let pending = pending_task(&mut set);
+        set.spawn(async { Err(anyhow!("refused")) });
+        let far = Instant::now() + Duration::from_secs(30);
+        let error = join_all_until(set, far, "test connections")
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("refused"), "{error:#}");
+        assert!(pending.load(Ordering::SeqCst));
+
+        // Nothing fails, but the deadline passes.
+        let mut set = JoinSet::new();
+        let first = pending_task(&mut set);
+        let second = pending_task(&mut set);
+        set.spawn(async { Ok(()) });
+        let soon = Instant::now() + Duration::from_millis(100);
+        let error = join_all_until(set, soon, "test connections")
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("did not finish in time"),
+            "{error}"
+        );
+        assert!(first.load(Ordering::SeqCst) && second.load(Ordering::SeqCst));
+
+        // Everything done in time.
+        let mut set = JoinSet::new();
+        for i in 0..3 {
+            set.spawn(async move { Ok(i) });
+        }
+        let mut done = join_all_until(set, far, "test connections").await.unwrap();
+        done.sort_unstable();
+        assert_eq!(done, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn the_scheduler_stops_when_cancelled_however_far_its_next_request() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(sleep_until_or_cancelled(std::time::Instant::now(), &cancel));
+        let setter = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        let started = std::time::Instant::now();
+        let far = started + Duration::from_secs(60);
+        assert!(!sleep_until_or_cancelled(far, &cancel));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        setter.join().unwrap();
+        // A dropped run sets the flag.
+        let flag = Arc::new(AtomicBool::new(false));
+        drop(CancelOnDrop(flag.clone()));
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn a_slow_health_check_cannot_outlive_the_wait() {
+        // Accepts the connection and never answers; the control client would wait 60 s.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let client = BeaconClient::new(&url, Duration::from_secs(60)).unwrap();
+        let clock = ChainClock {
+            genesis_time: 0,
+            slot_duration_ms: 12_000,
+            slots_per_epoch: 32,
+        };
+        let started = Instant::now();
+        let reason = wait_healthy(
+            &client,
+            &clock,
+            Duration::from_secs(60),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(reason.contains("did not answer"), "{reason}");
+        silent.abort();
+    }
+
+    #[tokio::test]
+    async fn a_scheduler_failure_stops_the_run_and_its_workers() {
+        // The kernel accepts the connections; nothing is ever sent on them.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let config = LoadConfig {
+            endpoint: Arc::new(Endpoint::new(TransportKind::Http1, &url).unwrap()),
+            connections: 4,
+            h2_streams: 1,
+            timeout: Duration::from_secs(5),
+            drain_timeout: Duration::from_secs(5),
+            arrival: Arrival::Constant,
+            verify_parity: false,
+            clock: None,
+            shared_h2: None,
+        };
+        let pools = Arc::new(vec![pool("block", &["x"])]);
+        // A slot naming a variant the pool does not have: the first pick fails.
+        let picker = Picker::Mix(vec![(0, 7, 1.0)]);
+        let started = Instant::now();
+        let Err(error) =
+            run_open_loop(&config, pools, &picker, 10.0, Duration::from_secs(30), 1).await
+        else {
+            panic!("a picker that finds nothing fails the run");
+        };
+        assert!(error.to_string().contains("found no request"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn worker_counts_never_wrap_and_step_seeds_follow_the_step() {
+        let config = |kind, connections, h2_streams| LoadConfig {
+            endpoint: Arc::new(Endpoint::new(kind, "http://127.0.0.1:5052").unwrap()),
+            connections,
+            h2_streams,
+            timeout: Duration::from_secs(1),
+            drain_timeout: Duration::from_secs(1),
+            arrival: Arrival::Constant,
+            verify_parity: false,
+            clock: None,
+            shared_h2: None,
+        };
+        assert_eq!(config(TransportKind::Http2, 8, 16).workers().unwrap(), 128);
+        assert!(
+            config(TransportKind::Http2, usize::MAX, 2)
+                .workers()
+                .is_err()
+        );
+        assert_eq!(
+            config(TransportKind::Http1, 8, usize::MAX)
+                .workers()
+                .unwrap(),
+            8
+        );
+        assert_eq!(config(TransportKind::Http1, 0, 1).workers().unwrap(), 1);
+
+        let seed = step_seed(42, "block", 1, 0);
+        assert_eq!(seed, step_seed(42, "block", 1, 0));
+        for other in [
+            step_seed(43, "block", 1, 0),
+            step_seed(42, "header", 1, 0),
+            step_seed(42, "block", 2, 0),
+            step_seed(42, "block", 1, 1),
+        ] {
+            assert_ne!(seed, other);
         }
     }
 

@@ -1354,14 +1354,84 @@ pub(crate) fn try_decode_beacon_block_value(bytes: &[u8]) -> Option<SignedBeacon
     SignedBeaconBlock::from_ssz(fork, ssz).ok()
 }
 
-/// A beacon `BlockHeaders` value split into its fork and its block's SSZ,
-/// copied out undecoded, for [`Store::get_signed_block_raw_ssz`]. `None` for
-/// an empty value, an unknown selector, or lean's selector, which
-/// [`encode_beacon_block_value`] never writes for a beacon block.
-fn split_beacon_block_value(bytes: &[u8]) -> Option<(ForkName, Vec<u8>)> {
-    let (tag, ssz) = bytes.split_first()?;
-    let fork = ForkName::from_selector(*tag).filter(|fork| *fork != ForkName::Lean)?;
-    Some((fork, ssz.to_vec()))
+/// The bytes [`ValidatedRawBlockCache`] holds at most, across every row.
+const VALIDATED_RAW_BLOCK_CACHE_BYTES: usize = 32 << 20;
+
+/// A row longer than this is decoded on every raw read instead of being kept:
+/// one such block would push out the many ordinary ones the cache is for.
+const VALIDATED_RAW_BLOCK_MAX_ENTRY_BYTES: usize = 4 << 20;
+
+/// Beacon `BlockHeaders` rows, byte for byte (fork tag included), that
+/// [`SignedBeaconBlock::from_ssz`] has decoded under the fork their tag names,
+/// so [`Store::get_signed_block_raw_ssz`] can serve a row it has already
+/// checked without decoding it again.
+///
+/// An entry only ever says "these exact bytes decode". A reader still reads the
+/// live row and uses an entry only when it equals that row byte for byte, so a
+/// row deleted, rewritten or corrupted after it was kept is never answered from
+/// here: a deleted row reads as absent, and a changed one is decoded again.
+///
+/// Least recently used rows are evicted to keep the total at or under
+/// `budget` bytes; a row longer than `max_entry` is not kept at all.
+pub(crate) struct ValidatedRawBlockCache {
+    entries: LruCache<H256, Arc<[u8]>>,
+    /// The summed length of every kept row.
+    bytes: usize,
+    budget: usize,
+    max_entry: usize,
+}
+
+impl ValidatedRawBlockCache {
+    fn new(budget: usize, max_entry: usize) -> Self {
+        Self {
+            entries: LruCache::unbounded(),
+            bytes: 0,
+            budget,
+            max_entry,
+        }
+    }
+
+    /// The row kept for `root`, marked as just used.
+    fn get(&mut self, root: &H256) -> Option<Arc<[u8]>> {
+        self.entries.get(root).cloned()
+    }
+
+    /// Keeps `row` as `root`'s decoded row, replacing what was kept for it.
+    fn insert(&mut self, root: H256, row: Arc<[u8]>) {
+        if row.len() > self.max_entry || row.len() > self.budget {
+            // Whatever was kept for this root is not the live row any more.
+            self.remove(&root);
+            return;
+        }
+        let len = row.len();
+        if let Some(replaced) = self.entries.put(root, row) {
+            self.bytes -= replaced.len();
+        }
+        self.bytes += len;
+        // The row just kept is the most recently used, and fits the budget on
+        // its own, so it is never the one evicted.
+        while self.bytes > self.budget {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                break;
+            };
+            self.bytes -= evicted.len();
+        }
+    }
+
+    fn remove(&mut self, root: &H256) {
+        if let Some(removed) = self.entries.pop(root) {
+            self.bytes -= removed.len();
+        }
+    }
+}
+
+impl Default for ValidatedRawBlockCache {
+    fn default() -> Self {
+        Self::new(
+            VALIDATED_RAW_BLOCK_CACHE_BYTES,
+            VALIDATED_RAW_BLOCK_MAX_ENTRY_BYTES,
+        )
+    }
 }
 
 /// The inverse of [`encode_beacon_block_value`].
@@ -1888,6 +1958,12 @@ pub struct Store {
     /// the API's, p2p's and fork choice's block reads behind those walks.
     /// Always `None` on lean.
     head_block_fields: Arc<Mutex<Option<(H256, BlockFields)>>>,
+    /// Beacon block rows [`Store::get_signed_block_raw_ssz`] has already
+    /// decoded, so a repeat read of an unchanged row is a byte comparison
+    /// rather than a decode. Shared across clones; its own lock, held only to
+    /// look a row up or keep one, never across a read or a decode. Always
+    /// empty on lean.
+    validated_raw_blocks: Arc<Mutex<ValidatedRawBlockCache>>,
     /// The background writer, joined when the last clone of this `Store`
     /// drops. See [`StateWriterHandle`].
     state_writer: Arc<StateWriterHandle>,
@@ -2568,6 +2644,7 @@ impl Store {
             pubkey_index_cache: Arc::new(PubkeyIndexCache::default()),
             beacon: Default::default(),
             head_block_fields: Default::default(),
+            validated_raw_blocks: Default::default(),
             state_writer,
             state_handoff: Default::default(),
             recent_state_locations: Arc::new(Mutex::new(LruCache::new(
@@ -4098,11 +4175,19 @@ impl Store {
     ///
     /// A beacon `BlockHeaders` row is the fork selector and then the block's
     /// own SSZ (`encode_beacon_block_value`), so the bytes after the tag are
-    /// served as they are. The tag is checked: a row that is empty, carries a
-    /// selector this build does not know, or carries lean's (which no beacon
-    /// row is written with) is [`Error::CorruptBlock`], never bytes served
-    /// under a fork they may not be. The payload itself is not decoded, which
-    /// is the point: it was encoded from a decoded block when it was stored.
+    /// served as they are, never encoded again. They are served only once
+    /// they are known to decode, so this read and
+    /// [`get_signed_block`](Self::get_signed_block) agree on every row: a row
+    /// that is empty, carries a selector this build does not know, carries
+    /// lean's (which no beacon row is written with), or does not decode as
+    /// the fork its tag names is [`Error::CorruptBlock`], never bytes served
+    /// under a fork they may not be.
+    ///
+    /// The live row is read on every call. A row this store already decoded
+    /// is kept (see [`ValidatedRawBlockCache`]), and a read whose row equals
+    /// the kept one byte for byte skips the decode; any other row, including
+    /// one rewritten since it was kept, is decoded again. A missing row is
+    /// `None`, whatever was kept for it.
     ///
     /// A lean store's rows are untagged headers with the body and proof in
     /// tables of their own, so its arm reassembles the block through
@@ -4117,20 +4202,51 @@ impl Store {
                 .map(|block| (block.fork_name(), block.to_ssz()))),
             Chain::Beacon => {
                 let view = self.backend.begin_read().map_err(Error::Storage)?;
-                match view
-                    .read_with(
-                        Table::BlockHeaders,
-                        &root.to_ssz(),
-                        split_beacon_block_value,
-                    )
-                    .map_err(Error::Storage)?
-                {
-                    Some(Some(found)) => Ok(Some(found)),
-                    Some(None) => Err(Error::CorruptBlock(*root)),
-                    None => Ok(None),
+                let found = view
+                    .read_with(Table::BlockHeaders, &root.to_ssz(), |row| {
+                        self.validated_block_ssz(root, row)
+                    })
+                    .map_err(Error::Storage)?;
+                match found {
+                    Some(Ok(found)) => Ok(Some(found)),
+                    Some(Err(())) => {
+                        self.validated_raw_blocks().remove(root);
+                        Err(Error::CorruptBlock(*root))
+                    }
+                    None => {
+                        self.validated_raw_blocks().remove(root);
+                        Ok(None)
+                    }
                 }
             }
         }
+    }
+
+    /// `row`, a beacon `BlockHeaders` value, as its fork and its block's SSZ,
+    /// once it is known to decode as that fork; `Err` for a row that does not.
+    /// See [`get_signed_block_raw_ssz`](Self::get_signed_block_raw_ssz).
+    fn validated_block_ssz(&self, root: &H256, row: &[u8]) -> Result<(ForkName, Vec<u8>), ()> {
+        let (tag, ssz) = row.split_first().ok_or(())?;
+        let fork = ForkName::from_selector(*tag)
+            .filter(|fork| *fork != ForkName::Lean)
+            .ok_or(())?;
+        // The lock is held for the lookup only; the comparison and any decode
+        // run without it.
+        let kept = self.validated_raw_blocks().get(root);
+        if kept.as_deref() != Some(row) {
+            SignedBeaconBlock::from_ssz(fork, ssz).map_err(|_| ())?;
+            self.validated_raw_blocks()
+                .insert(*root, Arc::<[u8]>::from(row));
+        }
+        Ok((fork, ssz.to_vec()))
+    }
+
+    /// The validated raw-row cache, recovered from a poisoned lock: every
+    /// operation on it leaves it consistent, and it only ever saves a decode.
+    fn validated_raw_blocks(&self) -> MutexGuard<'_, ValidatedRawBlockCache> {
+        self.validated_raw_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn signed_block_from_view(view: &dyn StorageReadView, root: &H256) -> Option<SignedBlock> {
@@ -10600,6 +10716,255 @@ mod tests {
             lean.get_signed_block_raw_ssz(&head).unwrap(),
             Some((ForkName::Lean, decoded.to_ssz()))
         );
+    }
+
+    /// One block of each of several fork shapes, at distinct slots so their
+    /// roots differ.
+    fn raw_read_test_blocks() -> Vec<SignedBeaconBlock> {
+        use ethlambda_types::beacon::containers::{altair, electra, gloas};
+
+        let electra_block = |slot| electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index: 9,
+                parent_root: root(3),
+                state_root: root(4),
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        };
+        vec![
+            beacon_test_block(10, root(1)),
+            SignedBeaconBlock::Altair(altair::SignedBeaconBlock {
+                message: altair::BeaconBlock {
+                    slot: 11,
+                    proposer_index: 3,
+                    parent_root: root(1),
+                    state_root: root(2),
+                    body: Default::default(),
+                },
+                signature: Default::default(),
+            }),
+            SignedBeaconBlock::Electra(electra_block(12)),
+            SignedBeaconBlock::Fulu(electra_block(13)),
+            SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+                message: gloas::BeaconBlock {
+                    slot: 14,
+                    proposer_index: 5,
+                    parent_root: root(6),
+                    state_root: root(7),
+                    body: gloas::BeaconBlockBody::empty(),
+                },
+                signature: Default::default(),
+            }),
+        ]
+    }
+
+    /// Writes `row` as `root`'s `BlockHeaders` value behind the store's back,
+    /// as a corrupted or rewritten row would be; `None` deletes the row.
+    fn put_raw_block_row(store: &Store, root: H256, row: Option<Vec<u8>>) {
+        let mut batch = store.backend.begin_write().unwrap();
+        match row {
+            Some(row) => batch
+                .put_batch(Table::BlockHeaders, vec![(root.to_ssz(), row)])
+                .unwrap(),
+            None => batch
+                .delete_batch(Table::BlockHeaders, vec![root.to_ssz()])
+                .unwrap(),
+        }
+        batch.commit().unwrap();
+    }
+
+    fn kept_raw_block_row(store: &Store, root: &H256) -> Option<Arc<[u8]>> {
+        store.validated_raw_blocks().entries.peek(root).cloned()
+    }
+
+    /// Every fork's row is decoded on its first raw read and kept, byte for
+    /// byte, so a repeat read is answered from the comparison alone; both give
+    /// the block's own encoding under its fork. The cache is shared by clones.
+    #[test]
+    fn a_raw_block_read_decodes_a_row_once_and_keeps_it() {
+        let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let clone = store.clone();
+        let blocks = raw_read_test_blocks();
+        let forks: BTreeSet<ForkName> = blocks.iter().map(|b| b.fork_name()).collect();
+        assert_eq!(forks.len(), blocks.len(), "one block per fork: {forks:?}");
+        for block in &blocks {
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block.clone()).unwrap();
+            let expected = Some((block.fork_name(), block.to_ssz()));
+
+            assert_eq!(kept_raw_block_row(&store, &root), None);
+            assert_eq!(store.get_signed_block_raw_ssz(&root).unwrap(), expected);
+            let kept = kept_raw_block_row(&store, &root).expect("a decoded row is kept");
+            assert_eq!(kept.as_ref(), encode_beacon_block_value(block).as_slice());
+
+            // A hit, through a clone sharing the cache.
+            assert_eq!(clone.get_signed_block_raw_ssz(&root).unwrap(), expected);
+            // The JSON path agrees on the same row.
+            assert_eq!(store.get_signed_block(&root).unwrap().as_ref(), Some(block));
+        }
+    }
+
+    /// A row that does not decode is `CorruptBlock` on the raw read as on the
+    /// decoding one, and is never kept: empty, an unknown tag, lean's tag,
+    /// a truncated payload, and garbage under a real tag.
+    #[test]
+    fn a_corrupt_raw_block_row_is_refused_and_never_kept() {
+        let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let block = beacon_test_block(10, root(1));
+        let root = block.message_hash_tree_root();
+        store.insert_signed_block(root, block.clone()).unwrap();
+        let valid = encode_beacon_block_value(&block);
+        let truncated = valid[..valid.len() - 1].to_vec();
+        let garbage = vec![ForkName::Phase0.selector(), 0xff, 0xff, 0xff];
+        for payload in [&truncated[1..], &garbage[1..]] {
+            assert!(
+                SignedBeaconBlock::from_ssz(ForkName::Phase0, payload).is_err(),
+                "the payload must not decode for this test to mean anything"
+            );
+        }
+        let lean_tagged = [&[ForkName::Lean.selector()][..], &valid[1..]].concat();
+        let unknown_tagged = [&[0xee_u8][..], &valid[1..]].concat();
+        for row in [Vec::new(), unknown_tagged, lean_tagged, truncated, garbage] {
+            put_raw_block_row(&store, root, Some(row.clone()));
+            assert!(
+                matches!(
+                    store.get_signed_block_raw_ssz(&root),
+                    Err(Error::CorruptBlock(r)) if r == root
+                ),
+                "row {row:?}"
+            );
+            assert!(
+                matches!(store.get_signed_block(&root), Err(Error::CorruptBlock(_))),
+                "the JSON path refuses row {row:?} too"
+            );
+            assert_eq!(kept_raw_block_row(&store, &root), None, "row {row:?}");
+        }
+    }
+
+    /// The cache never answers for a row that changed after it was kept: a
+    /// corrupted row is refused (and dropped from the cache), a row rewritten
+    /// with another valid block is served as that block, a deleted row is
+    /// absent, and a repaired row is served again.
+    #[test]
+    fn a_raw_block_read_never_serves_a_kept_row_that_changed() {
+        let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let blocks = raw_read_test_blocks();
+        let block = &blocks[0];
+        let other = &blocks[2];
+        let root = block.message_hash_tree_root();
+        store.insert_signed_block(root, block.clone()).unwrap();
+        let valid = encode_beacon_block_value(block);
+        let expected = Some((block.fork_name(), block.to_ssz()));
+        assert_eq!(store.get_signed_block_raw_ssz(&root).unwrap(), expected);
+
+        // Corrupted after warming.
+        put_raw_block_row(&store, root, Some(valid[..valid.len() - 1].to_vec()));
+        assert!(matches!(
+            store.get_signed_block_raw_ssz(&root),
+            Err(Error::CorruptBlock(_))
+        ));
+        assert_eq!(kept_raw_block_row(&store, &root), None);
+
+        // Repaired.
+        put_raw_block_row(&store, root, Some(valid.clone()));
+        assert_eq!(store.get_signed_block_raw_ssz(&root).unwrap(), expected);
+
+        // Rewritten with another fork's valid block: served as that block.
+        put_raw_block_row(&store, root, Some(encode_beacon_block_value(other)));
+        assert_eq!(
+            store.get_signed_block_raw_ssz(&root).unwrap(),
+            Some((other.fork_name(), other.to_ssz()))
+        );
+        put_raw_block_row(&store, root, Some(valid.clone()));
+        assert_eq!(store.get_signed_block_raw_ssz(&root).unwrap(), expected);
+
+        // Deleted after warming.
+        assert!(kept_raw_block_row(&store, &root).is_some());
+        put_raw_block_row(&store, root, None);
+        assert_eq!(store.get_signed_block_raw_ssz(&root).unwrap(), None);
+        assert_eq!(kept_raw_block_row(&store, &root), None);
+
+        // Repaired again.
+        put_raw_block_row(&store, root, Some(valid));
+        assert_eq!(store.get_signed_block_raw_ssz(&root).unwrap(), expected);
+    }
+
+    /// The cache holds at most its budget, evicting the least recently used
+    /// rows, keeps no row longer than its per-row limit (and drops what it kept
+    /// for that root), and accounts for a replaced row's length.
+    #[test]
+    fn the_validated_raw_block_cache_stays_within_its_byte_budget() {
+        let row = |byte: u8, len: usize| Arc::<[u8]>::from(vec![byte; len]);
+        let mut cache = ValidatedRawBlockCache::new(10, 6);
+        cache.insert(root(1), row(1, 4));
+        cache.insert(root(2), row(2, 4));
+        assert_eq!(cache.bytes, 8);
+        // Root 1 becomes the most recently used, so root 2 is evicted.
+        assert!(cache.get(&root(1)).is_some());
+        cache.insert(root(3), row(3, 4));
+        assert_eq!(cache.bytes, 8);
+        assert!(cache.get(&root(2)).is_none());
+        assert!(cache.get(&root(1)).is_some() && cache.get(&root(3)).is_some());
+
+        // Replacing a row counts the new length only.
+        cache.insert(root(3), row(3, 6));
+        assert_eq!(cache.bytes, 10);
+        assert_eq!(cache.entries.len(), 2);
+        // One more byte than the budget evicts the oldest (root 1).
+        cache.insert(root(4), row(4, 1));
+        assert_eq!(cache.bytes, 7);
+        assert!(cache.get(&root(1)).is_none());
+
+        // A row past the per-row limit is not kept, and drops the old one.
+        cache.insert(root(3), row(3, 7));
+        assert!(cache.get(&root(3)).is_none());
+        assert_eq!(cache.bytes, 1);
+        cache.remove(&root(4));
+        assert_eq!((cache.bytes, cache.entries.len()), (0, 0));
+
+        // Through the store: a budget one byte short of every row keeps all
+        // but the least recently read, and an evicted row is decoded again
+        // rather than refused.
+        let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let blocks = raw_read_test_blocks();
+        let rows: Vec<usize> = blocks
+            .iter()
+            .map(|b| encode_beacon_block_value(b).len())
+            .collect();
+        let budget = rows.iter().sum::<usize>() - 1;
+        *store.validated_raw_blocks() = ValidatedRawBlockCache::new(budget, budget);
+        let roots: Vec<H256> = blocks
+            .iter()
+            .map(|block| {
+                let root = block.message_hash_tree_root();
+                store.insert_signed_block(root, block.clone()).unwrap();
+                root
+            })
+            .collect();
+        for _ in 0..2 {
+            for (block, root) in blocks.iter().zip(&roots) {
+                assert_eq!(
+                    store.get_signed_block_raw_ssz(root).unwrap(),
+                    Some((block.fork_name(), block.to_ssz()))
+                );
+                let cache = store.validated_raw_blocks();
+                assert!(cache.bytes <= budget);
+                assert_eq!(
+                    cache.bytes,
+                    cache
+                        .entries
+                        .iter()
+                        .map(|(_, row)| row.len())
+                        .sum::<usize>()
+                );
+                assert!(cache.entries.contains(root));
+            }
+        }
+        // Every row was read, but they do not all fit: the cache gave one up.
+        let cache = store.validated_raw_blocks();
+        assert!(cache.entries.len() < blocks.len());
     }
 
     /// The synthesis branch must be confined to the slot-0 anchor: a

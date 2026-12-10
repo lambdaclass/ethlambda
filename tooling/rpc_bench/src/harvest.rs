@@ -139,6 +139,31 @@ fn header_info(value: &Value) -> Result<BlockInfo> {
     })
 }
 
+/// Checks one step of the walk back through parent roots: `parent`, the header served
+/// for `child.parent_root`, must be that block and sit at an earlier slot, and the walk
+/// must not have reached it before. A node that answers otherwise would otherwise keep
+/// the walk going forever, or fill the window with blocks of another chain.
+fn check_parent_step(child: &BlockInfo, parent: &BlockInfo, seen: &BTreeSet<String>) -> Result<()> {
+    ensure!(
+        parent.root.eq_ignore_ascii_case(&child.parent_root),
+        "asked for the header of {}, the node answered with {}",
+        beacon::truncate(&child.parent_root, 80),
+        beacon::truncate(&parent.root, 80)
+    );
+    ensure!(
+        parent.slot < child.slot,
+        "the parent of the block at slot {} is at slot {}, not before it",
+        child.slot,
+        parent.slot
+    );
+    ensure!(
+        !seen.contains(&parent.root.to_ascii_lowercase()),
+        "the walk back through parent roots reached {} twice",
+        beacon::truncate(&parent.root, 80)
+    );
+    Ok(())
+}
+
 /// A request waiting for validation, with the target it belongs to.
 struct Candidate {
     target: &'static str,
@@ -462,16 +487,27 @@ impl<'de> Visitor<'de> for EachValidator<'_> {
     }
 }
 
-/// Decodes `0x`-prefixed hex.
+/// Decodes `0x`-prefixed hex: an even number of ASCII hex digits, nothing else (no
+/// sign, no whitespace, no other characters). Works on bytes, so text a node sent that
+/// is not ASCII is refused rather than sliced inside a character.
 pub fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    let digits = text.strip_prefix("0x")?;
+    let digits = text.strip_prefix("0x")?.as_bytes();
     if digits.len() % 2 != 0 {
         return None;
     }
-    (0..digits.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).ok())
+    digits
+        .chunks_exact(2)
+        .map(|pair| Some((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?))
         .collect()
+}
+
+fn hex_nibble(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub fn encode_hex(bytes: &[u8]) -> String {
@@ -610,6 +646,29 @@ struct Committee {
     slot: Value,
 }
 
+/// The `(slot, index)` of every committee with a numeric slot and an index below
+/// `MAX_COMMITTEES_PER_SLOT`, and how many committees were not.
+fn committee_pairs(committees: &[Committee]) -> (Vec<(u64, u64)>, usize) {
+    let pairs: Vec<(u64, u64)> = committees
+        .iter()
+        .filter_map(|c| Some((parse_u64(&c.slot)?, parse_u64(&c.index)?)))
+        .filter(|(_, index)| *index < MAX_COMMITTEES_PER_SLOT)
+        .collect();
+    let out_of_bounds = committees.len() - pairs.len();
+    (pairs, out_of_bounds)
+}
+
+/// Committees per slot as the highest index plus one; every index is already below
+/// `MAX_COMMITTEES_PER_SLOT`, so the sum cannot overflow.
+fn committees_per_slot_of(pairs: &[(u64, u64)]) -> u64 {
+    pairs
+        .iter()
+        .map(|(_, index)| index.saturating_add(1))
+        .max()
+        .unwrap_or(0)
+        .min(MAX_COMMITTEES_PER_SLOT)
+}
+
 pub async fn run(args: HarvestArgs) -> Result<Workload> {
     let client = BeaconClient::new(&args.url, args.timeout)?.retrying_when_busy();
     let genesis = client.get_json("/eth/v1/beacon/genesis").await?;
@@ -685,11 +744,18 @@ pub async fn run(args: HarvestArgs) -> Result<Workload> {
     // Walk the window back through parent roots.
     let window_floor = head.slot.saturating_sub(args.slots as u64 - 1);
     let mut window = vec![head.clone()];
+    let mut seen = BTreeSet::from([head.root.to_ascii_lowercase()]);
     let mut truncated = false;
     while let Some(last) = window.last() {
         if last.slot <= window_floor || last.slot == 0 {
             break;
         }
+        ensure!(
+            beacon::is_root(&last.parent_root),
+            "the block at slot {} names a parent root that is not a 32-byte hex root: {}",
+            last.slot,
+            beacon::truncate(&last.parent_root, 80)
+        );
         let response = client
             .get(
                 &format!("/eth/v1/beacon/headers/{}", last.parent_root),
@@ -701,9 +767,11 @@ pub async fn run(args: HarvestArgs) -> Result<Workload> {
             break;
         }
         let parent = header_info(&response.json("parent header")?)?;
+        check_parent_step(last, &parent, &seen).context("walking the window back")?;
         if parent.slot < window_floor {
             break;
         }
+        seen.insert(parent.root.to_ascii_lowercase());
         window.push(parent);
     }
     let window_slots = head.slot - window.last().map_or(head.slot, |b| b.slot) + 1;
@@ -1171,12 +1239,15 @@ pub async fn run(args: HarvestArgs) -> Result<Workload> {
             }
             let committees: Committees =
                 serde_json::from_slice(&response.body).context("parsing the epoch's committees")?;
-            let mut pairs: Vec<(u64, u64)> = committees
-                .data
-                .iter()
-                .filter_map(|c| Some((parse_u64(&c.slot)?, parse_u64(&c.index)?)))
-                .collect();
-            committees_per_slot = pairs.iter().map(|(_, index)| index + 1).max().unwrap_or(0);
+            let (mut pairs, out_of_bounds) = committee_pairs(&committees.data);
+            if out_of_bounds > 0 {
+                notes.push(format!(
+                    "{out_of_bounds} of the epoch's committees named an index past \
+                     MAX_COMMITTEES_PER_SLOT ({MAX_COMMITTEES_PER_SLOT}) or no number; they \
+                     were left out"
+                ));
+            }
+            committees_per_slot = committees_per_slot_of(&pairs);
             if symbolic {
                 pairs.clear();
             }
@@ -1642,6 +1713,8 @@ async fn harvest_cold(
     }
     targets.retain(|t| !t.requests.is_empty());
     let mut cold_meta = meta.clone();
+    // Every cold state request names its state by root, whatever the warm bundle does.
+    cold_meta.state_id_mode = StateIdMode::Root;
     cold_meta.notes = notes;
     cold_meta.targets = Vec::new();
     Ok(Workload {
@@ -1686,7 +1759,9 @@ async fn refresh_committees(client: &BeaconClient, meta: &WorkloadMeta) -> Resul
         .with_context(|| format!("the {id} state named no committee"))?;
     let clock = meta.clock;
     let epoch = clock.epoch_of(state_slot);
-    let first_slot = epoch * clock.slots_per_epoch;
+    let first_slot = epoch
+        .checked_mul(clock.slots_per_epoch)
+        .with_context(|| format!("epoch {epoch} has no representable first slot"))?;
     let per_slot = meta
         .refresh
         .committees_per_slot
@@ -1889,11 +1964,62 @@ mod tests {
     }
 
     #[test]
+    fn committees_past_the_spec_bound_are_left_out() {
+        let committee = |slot: Value, index: Value| Committee { index, slot };
+        let committees = vec![
+            committee(json!("64"), json!("0")),
+            committee(json!("64"), json!("3")),
+            committee(json!("65"), json!("63")),
+            committee(json!("65"), json!("64")),
+            committee(json!("65"), json!(u64::MAX.to_string())),
+            committee(json!("x"), json!("1")),
+        ];
+        let (pairs, out_of_bounds) = committee_pairs(&committees);
+        assert_eq!(pairs, vec![(64, 0), (64, 3), (65, 63)]);
+        assert_eq!(out_of_bounds, 3);
+        assert_eq!(committees_per_slot_of(&pairs), MAX_COMMITTEES_PER_SLOT);
+        assert_eq!(committees_per_slot_of(&pairs[..2]), 4);
+        assert_eq!(committees_per_slot_of(&[]), 0);
+    }
+
+    #[test]
+    fn the_parent_walk_must_make_strict_progress() {
+        let block = |slot: u64, root: &str, parent: &str| BlockInfo {
+            slot,
+            root: root.to_string(),
+            parent_root: parent.to_string(),
+            state_root: String::new(),
+        };
+        let child = block(10, "0xcc", "0xAA");
+        let mut seen = BTreeSet::from(["0xcc".to_string()]);
+        // The asked-for parent, earlier, not seen before (roots compare without case).
+        check_parent_step(&child, &block(9, "0xaa", "0x99"), &seen).unwrap();
+        check_parent_step(&child, &block(2, "0xAA", "0x99"), &seen).unwrap();
+        // Another block than the one asked for.
+        let error = check_parent_step(&child, &block(9, "0xbb", "0x99"), &seen).unwrap_err();
+        assert!(error.to_string().contains("answered with 0xbb"), "{error}");
+        // Not before its child: a buggy node answering the child itself, or a later block.
+        assert!(check_parent_step(&child, &block(10, "0xaa", "0x99"), &seen).is_err());
+        assert!(check_parent_step(&child, &block(11, "0xaa", "0x99"), &seen).is_err());
+        // A root the walk already passed.
+        seen.insert("0xaa".to_string());
+        let error = check_parent_step(&child, &block(9, "0xAA", "0x99"), &seen).unwrap_err();
+        assert!(error.to_string().contains("twice"), "{error}");
+    }
+
+    #[test]
     fn hex_and_versioned_hashes() {
         assert_eq!(decode_hex("0x00ff10"), Some(vec![0, 255, 16]));
+        assert_eq!(decode_hex("0xABcd"), Some(vec![0xab, 0xcd]));
+        assert_eq!(decode_hex("0x"), Some(Vec::new()));
         assert_eq!(decode_hex("00ff"), None);
         assert_eq!(decode_hex("0x0"), None);
         assert_eq!(decode_hex("0xzz"), None);
+        // A sign `from_str_radix` would accept, whitespace, and a multi-byte character
+        // whose bytes straddle a digit pair (slicing the text there would panic).
+        for text in ["0x+f", "0x-f", "0x f", "0xaé1", "0xé0", "0x00\u{1F600}"] {
+            assert_eq!(decode_hex(text), None, "{text}");
+        }
         assert_eq!(encode_hex(&[0, 255]), "0x00ff");
         let commitment = format!("0x{}", "c0".repeat(48));
         let hash = versioned_hash(&commitment).unwrap();

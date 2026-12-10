@@ -232,8 +232,28 @@ pub fn judge(expect: &Expect, headers: &HeaderMap, body: &[u8], check_parity: bo
     }
 }
 
+/// The start of a fingerprint for samples: its first 21 characters, cut on a character
+/// boundary whatever the text holds.
 fn short(fingerprint: &str) -> &str {
-    &fingerprint[..fingerprint.len().min(21)]
+    match fingerprint.char_indices().nth(21) {
+        Some((end, _)) => &fingerprint[..end],
+        None => fingerprint,
+    }
+}
+
+/// Whether `text` is a fingerprint as [`fingerprint`] writes them: `json:` or `ssz:`
+/// and 64 lowercase hex digits.
+pub fn is_fingerprint(text: &str) -> bool {
+    let Some(digest) = text
+        .strip_prefix("json:")
+        .or_else(|| text.strip_prefix("ssz:"))
+    else {
+        return false;
+    };
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn judge_json(expect: &Expect, body: &[u8]) -> Judgement {
@@ -779,22 +799,29 @@ impl ChainClock {
     pub fn from_spec(genesis_time: u64, spec: &Value) -> Result<Self> {
         let slot_duration_ms = match parse_u64(&spec["SLOT_DURATION_MS"]) {
             Some(ms) => ms,
-            None => {
-                parse_u64(&spec["SECONDS_PER_SLOT"])
-                    .context("the spec has neither SLOT_DURATION_MS nor SECONDS_PER_SLOT")?
-                    * 1000
-            }
+            None => parse_u64(&spec["SECONDS_PER_SLOT"])
+                .context("the spec has neither SLOT_DURATION_MS nor SECONDS_PER_SLOT")?
+                .checked_mul(1000)
+                .context("SECONDS_PER_SLOT is too large to count in milliseconds")?,
         };
         let slots_per_epoch =
             parse_u64(&spec["SLOTS_PER_EPOCH"]).context("the spec has no SLOTS_PER_EPOCH")?;
-        if slot_duration_ms == 0 || slots_per_epoch == 0 {
-            bail!("the spec has a zero slot duration or epoch length");
-        }
-        Ok(Self {
+        let clock = Self {
             genesis_time,
             slot_duration_ms,
             slots_per_epoch,
-        })
+        };
+        clock.validate()?;
+        Ok(clock)
+    }
+
+    /// Refuses a clock that slot arithmetic cannot use: a zero slot duration or epoch
+    /// length divides by zero. Checked wherever a clock is read, from a node or a file.
+    pub fn validate(&self) -> Result<()> {
+        if self.slot_duration_ms == 0 || self.slots_per_epoch == 0 {
+            bail!("the chain clock has a zero slot duration or epoch length");
+        }
+        Ok(())
     }
 
     pub async fn fetch(client: &BeaconClient) -> Result<Self> {
@@ -1050,5 +1077,45 @@ mod tests {
             4000
         );
         assert!(ChainClock::from_spec(0, &serde_json::json!({})).is_err());
+        // Overflowing or zero values are an error, not a panic or a later division by zero.
+        let huge =
+            serde_json::json!({"SECONDS_PER_SLOT": u64::MAX.to_string(), "SLOTS_PER_EPOCH": "32"});
+        assert!(ChainClock::from_spec(0, &huge).is_err());
+        let zero = serde_json::json!({"SLOT_DURATION_MS": "0", "SLOTS_PER_EPOCH": "32"});
+        assert!(ChainClock::from_spec(0, &zero).is_err());
+        let zero = serde_json::json!({"SLOT_DURATION_MS": "4000", "SLOTS_PER_EPOCH": "0"});
+        assert!(ChainClock::from_spec(0, &zero).is_err());
+    }
+
+    #[test]
+    fn fingerprints_are_shortened_on_character_boundaries_and_checked_for_syntax() {
+        let real = fingerprint(Encoding::Ssz, b"abc").unwrap();
+        assert!(is_fingerprint(&real));
+        assert_eq!(short(&real), &real[..21]);
+        assert!(is_fingerprint(&fingerprint(Encoding::Json, b"{}").unwrap()));
+        // Multi-byte characters around the cut, and text shorter than the cut.
+        assert_eq!(short(&"é".repeat(30)), "é".repeat(21));
+        assert_eq!(short("ssz:é"), "ssz:é");
+        for bad in [
+            String::new(),
+            "ssz:".to_string(),
+            format!("ssz:{}", "A".repeat(64)),
+            format!("ssz:{}", "a".repeat(63)),
+            format!("ssz:{}", "a".repeat(65)),
+            format!("sha:{}", "a".repeat(64)),
+            format!("json:{}é", "a".repeat(62)),
+        ] {
+            assert!(!is_fingerprint(&bad), "{bad}");
+        }
+        // A judgement against a malformed saved fingerprint still reports, never panics.
+        let mut expect = Expect::ssz();
+        expect.fingerprint = Some("é".repeat(40));
+        let judged = judge(&expect, &headers(SSZ, None), b"\x01", true);
+        assert_eq!(judged.outcome, Outcome::ParityMismatch);
+        assert!(
+            judged
+                .detail
+                .starts_with(&format!("expected {}", "é".repeat(21)))
+        );
     }
 }
