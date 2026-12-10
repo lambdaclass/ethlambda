@@ -410,7 +410,8 @@ pub fn pack_operations(state: &BeaconState, candidates: Operations, config: &Con
     // consensus-specs v1.7.0-beta.5, `slash_validator` itself clears a slashed
     // proposer's builder payments, so gloas no longer modifies
     // `process_proposer_slashing`).
-    let at_gloas = matches!(state, BeaconState::Gloas(_));
+    // Heze keeps gloas's operation containers.
+    let at_gloas = matches!(state, BeaconState::Gloas(_) | BeaconState::Heze(_));
     // One table for the whole scratch pass, slashings included (a slashing
     // starts an exit too): the scratch state is at the block's own slot, so
     // its total active balance cannot change between candidates.
