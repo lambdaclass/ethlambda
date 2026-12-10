@@ -102,9 +102,21 @@ where
 
         frame.extend_from_slice(&header);
 
+        // Grow with the bytes that arrive, not with the length the header
+        // declares: sizing the buffer up front would commit up to
+        // MAX_COMPRESSED_PAYLOAD_SIZE per stream on the peer's word alone,
+        // before it has sent any of it.
         let data_start = frame.len();
-        frame.resize(data_start + chunk_len, 0);
-        io.read_exact(&mut frame[data_start..]).await?;
+        let received = (&mut *io)
+            .take(chunk_len as u64)
+            .read_to_end(&mut frame)
+            .await?;
+        if received < chunk_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "snappy chunk ended before its declared length",
+            ));
+        }
         let data = &frame[data_start..];
 
         let chunk_uncompressed_len = match chunk_type {
@@ -358,7 +370,10 @@ pub fn decode_varint(buf: &[u8]) -> io::Result<(u32, &[u8])> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_payload, decode_varint, write_payload};
+    use super::{
+        MAX_COMPRESSED_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE, decode_payload, decode_varint,
+        encode_varint, write_payload,
+    };
     use futures::{executor::block_on, io::Cursor};
 
     #[test]
@@ -437,6 +452,99 @@ mod tests {
 
         assert_eq!(decoded.uncompressed, payload);
         assert_eq!(decoded.compressed_size, compressed_size);
+    }
+
+    /// Counts the bytes the current thread holds, and their peak, so a test
+    /// can see what one poll allocated. Per thread, so tests running in
+    /// parallel do not show up in each other's numbers.
+    mod probe {
+        use std::{
+            alloc::{GlobalAlloc, Layout, System},
+            cell::Cell,
+        };
+
+        thread_local! {
+            static LIVE: Cell<usize> = const { Cell::new(0) };
+            static PEAK: Cell<usize> = const { Cell::new(0) };
+        }
+
+        pub struct Probe;
+
+        // SAFETY: every call is forwarded to `System` unchanged; the
+        // bookkeeping only touches const-initialized thread-locals, which do
+        // not allocate.
+        unsafe impl GlobalAlloc for Probe {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let ptr = unsafe { System.alloc(layout) };
+                if !ptr.is_null() {
+                    let _ = LIVE.try_with(|live| {
+                        live.set(live.get() + layout.size());
+                        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
+                    });
+                }
+                ptr
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) };
+                let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(layout.size())));
+            }
+        }
+
+        /// The most this thread held at once while `f` ran, above what it
+        /// held before.
+        pub fn peak_during(f: impl FnOnce()) -> usize {
+            let before = LIVE.with(Cell::get);
+            PEAK.with(|peak| peak.set(before));
+            f();
+            PEAK.with(Cell::get) - before
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: probe::Probe = probe::Probe;
+
+    /// Serves `bytes`, then never anything else: a peer that has stopped
+    /// sending but keeps the stream open.
+    struct StallsAfter(Cursor<Vec<u8>>);
+
+    impl futures::AsyncRead for StallsAfter {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let remaining = self.0.get_ref().len() as u64 - self.0.position();
+            if remaining == 0 {
+                return std::task::Poll::Pending;
+            }
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    /// A chunk header declaring ~12 MB, and then silence, must not cost
+    /// ~12 MB: the buffer may only grow with bytes that arrived.
+    #[test]
+    fn a_declared_chunk_length_is_not_allocated_before_it_arrives() {
+        use futures::FutureExt as _;
+
+        let declared = MAX_COMPRESSED_PAYLOAD_SIZE - 64;
+        let mut size_buf = [0; 5];
+        let mut wire = encode_varint(MAX_PAYLOAD_SIZE as u32, &mut size_buf).to_vec();
+        wire.push(0x00); // a compressed-data chunk
+        wire.extend_from_slice(&(declared as u32).to_le_bytes()[..3]);
+        wire.extend_from_slice(&[0xaa; 16]); // a little of it, then nothing
+
+        let mut stream = StallsAfter(Cursor::new(wire));
+        let peak = probe::peak_during(|| {
+            let mut decode = Box::pin(decode_payload(&mut stream));
+            assert!(decode.as_mut().now_or_never().is_none(), "still waiting");
+        });
+
+        assert!(
+            peak < 64 * 1024,
+            "{peak} bytes held for a chunk that sent 16 of its {declared}"
+        );
     }
 
     #[tokio::test]
