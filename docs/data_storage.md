@@ -736,7 +736,7 @@ the only thing reclaiming them, so it bounds how *long* a row lives. How fast
 rows arrive is bounded per slot instead: a slot keeps sidecars for at most
 `MAX_PARKED_ROOTS_PER_SLOT` (4) distinct block roots. Roots of blocks the chain
 actor already holds are exempt, and so are fulu headers the cached head state
-shows signed by their proposer, so made-up headers filling a slot cannot shut
+shows signed by the slot's proposer, so made-up headers filling a slot cannot shut
 an honest block's columns out. The chain checks do not require a sidecar's
 `parent_root` to name a block this node knows. Every parked fulu sidecar,
 gossiped or fetched, has had its header's signature checked against the head

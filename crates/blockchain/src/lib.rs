@@ -3147,7 +3147,10 @@ impl BlockChainServer {
     ///
     /// `VALID` clears the head and every optimistic ancestor; `INVALID` cuts the
     /// condemned branch out of fork choice. `SYNCING` and `ACCEPTED` say the
-    /// execution client is still working and change nothing.
+    /// execution client is still working: a head already optimistic stays so,
+    /// and a pre-gloas head with no `VALID` verdict on record is marked
+    /// optimistic again ([`Self::remark_unvalidated_head`]), which puts the
+    /// validator duty endpoints back to refusing it.
     ///
     /// For a gloas head the verdict is about `head_hash`, which names a payload
     /// rather than a block: the head's own (FULL) or an ancestor's (EMPTY). It
@@ -4033,6 +4036,10 @@ impl BlockChainServer {
         // that follows the import cascade runs.
         self.store
             .prune_beacon_optimistic_roots(finalized_slot, finalized.root);
+        // A vote state read back for an aggregate: no vote for it is checked
+        // once finality has passed it.
+        self.store
+            .prune_gossip_loaded_state(finalized_slot, finalized.root);
         self.store
             .prune_beacon_block_payload_statuses(finalized_slot);
         // The parked blocks the Beacon API's equivocation check reads: no

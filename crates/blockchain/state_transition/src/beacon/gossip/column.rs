@@ -697,14 +697,19 @@ fn queue_unless_forged(
     }
 }
 
-/// Whether the cached head state shows `signed_header` signed by its
-/// proposer: the check [`queue_unless_forged`] makes, answered `false` where
-/// that one lets a header through unjudged (no cached head state, or a
-/// proposer index the head state does not name).
+/// Whether the cached head state shows `signed_header` signed by the
+/// proposer of its slot: the header names the proposer the head state's
+/// lookahead has fixed for that slot ([`precheck::fixed_proposer`]), and
+/// carries that validator's signature. `false` wherever the head state cannot
+/// say: none cached, or a slot outside its lookahead.
 ///
 /// For the chain actor's parking bound, which counts the roots of headers
-/// nobody vouched for: a header this answers `true` for cannot have been
-/// made up, so its columns are exempt.
+/// nobody vouched for: a header this answers `true` for was signed by the one
+/// validator entitled to propose at its slot, so its columns are exempt, and
+/// a key held by anyone else earns no exemption. The proposer comparison runs
+/// before the signature check, so only a header naming the slot's proposer
+/// costs a BLS verification; one naming it with a bad signature was already
+/// refused by [`queue_unless_forged`], if the head state was cached then.
 pub fn header_signed_per_head_state(
     store: &Store,
     signed_header: &SignedBeaconBlockHeader,
@@ -714,7 +719,9 @@ pub fn header_signed_per_head_state(
         .ok()
         .and_then(|head| store.cached_state(CacheKey::BlockState(head)));
     head_state.is_some_and(|state| {
-        header_signature_is_valid(signed_header, &state, &store.config()).is_ok()
+        let header = &signed_header.message;
+        precheck::fixed_proposer(&state, header.slot) == Some(header.proposer_index)
+            && header_signature_is_valid(signed_header, &state, &store.config()).is_ok()
     })
 }
 
@@ -1299,10 +1306,9 @@ mod tests {
     }
 
     /// The parking bound's exemption answers `true` only for a header the
-    /// cached head state shows signed by its proposer, and `false` wherever
-    /// [`queue_unless_forged`] lets one through unjudged.
+    /// cached head state shows signed by the slot's own proposer.
     #[test]
-    fn only_a_header_the_head_state_verifies_is_vouched_for() {
+    fn only_the_slots_proposer_signing_per_the_head_state_is_vouched_for() {
         let store = store(0);
         let config = store.config();
         let proposer: ValidatorIndex = 3;
@@ -1333,6 +1339,24 @@ mod tests {
         assert!(!header_signed_per_head_state(
             &store,
             &unknown.signed_block_header
+        ));
+        // Properly signed, but by a validator the lookahead does not name for
+        // the slot: any key holder could sign one.
+        let other: ValidatorIndex = 5;
+        let mut by_other = card.clone();
+        by_other.signed_block_header.message.proposer_index = other;
+        let by_other = signed(by_other, &head_state, &config, other);
+        assert!(!header_signed_per_head_state(
+            &store,
+            &by_other.signed_block_header
+        ));
+        // Properly signed by the proposer, for a slot past the lookahead.
+        let beyond = compute_start_slot_at_epoch(compute_epoch_at_slot(head_state.slot()))
+            + preset::proposer_lookahead_length() as Slot;
+        let late = signed(sidecar(beyond, proposer, 0), &head_state, &config, proposer);
+        assert!(!header_signed_per_head_state(
+            &store,
+            &late.signed_block_header
         ));
     }
 

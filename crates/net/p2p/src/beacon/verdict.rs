@@ -1113,11 +1113,23 @@ pub(crate) fn spawn_stateful_checks(
             }
             check = Check::Repeated;
             // An aggregate's votes go to fork choice, so for one the evicted
-            // state is read back from storage first, under the gates
-            // `load_evicted_vote_state` documents. A subnet attestation is
+            // state is read back from storage, under the gates
+            // `recheck_with_evicted_state` documents. A subnet attestation is
             // only relayed, and is not worth a load.
-            if let Validated::Aggregate { aggregate, .. } = &object {
-                gossip::aggregate::load_evicted_vote_state(&store, aggregate);
+            if let Validated::Aggregate {
+                aggregate,
+                attesting_indices,
+            } = &mut object
+            {
+                let pace = gossip::aggregate::evicted_state_pace(&store.config());
+                return match gossip::aggregate::recheck_with_evicted_state(&store, aggregate, pace)
+                {
+                    Ok(indices) => {
+                        *attesting_indices = indices;
+                        Outcome::Accept
+                    }
+                    Err(outcome) => outcome,
+                };
             }
             object.stateful_checks(&store)
         });

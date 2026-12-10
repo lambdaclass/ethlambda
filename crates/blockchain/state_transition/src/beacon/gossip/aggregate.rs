@@ -471,7 +471,7 @@ fn aggregator_checks_with(
     // module documentation for why an uncached state is `IGNORE` rather than
     // the specification's `REJECT`. The second stage reads the same one,
     // carried in [`AggregatorVerified`]. A state the cache let go of may
-    // still be the one [`load_evicted_vote_state`] read back.
+    // still be the one [`recheck_with_evicted_state`] read back.
     let state = store
         .cached_state(CacheKey::BlockState(beacon_block_root))
         .or_else(|| store.gossip_loaded_state(&beacon_block_root));
@@ -554,54 +554,127 @@ fn cached_registry_state(store: &Store) -> Option<Arc<BeaconState>> {
         .find_map(|key| store.cached_state(key))
 }
 
-/// Read an imported vote block's post-state back from storage, for an
-/// aggregate whose [`stateful_checks`] found it evicted. Returns whether it is
-/// held now; the caller then runs [`stateful_checks`] again, which finds it.
-///
-/// The state is kept in the store's slot for such reads
-/// ([`Store::keep_gossip_loaded_state`]), not in the state cache, so reading
-/// it back evicts nothing fork choice or the next import needs.
+/// [`stateful_checks`] once more, for an aggregate whose first check found its
+/// vote block imported but the block's post-state evicted from the cache:
+/// the state is read back from storage first, where the gates below allow.
+/// `Err(Ignore(StateUnavailable))` when they do not, as before the recheck.
 ///
 /// The cache holds a few dozen states, and every import passes through it, so
 /// a block a few dozen imports back has a stored state but no cached one, and
 /// a valid vote for it would otherwise be ignored and never reach fork choice.
 ///
-/// Reading a state back means rebuilding it from a snapshot and its diffs,
-/// and it runs before the aggregate's own signatures can be checked against
-/// it. So it is gated, to keep a peer from making this node rebuild states at
-/// will:
+/// The state read back is kept in the store's slot for such reads
+/// ([`Store::keep_gossip_loaded_state`]), not in the state cache, so reading
+/// it evicts nothing fork choice or the next import needs, and the other
+/// aggregates for the same block find it there.
 ///
-/// - The aggregator's two signatures must verify first, against a cached
-///   state's registry ([`cached_registry_state`]). A validator's pubkey never
-///   changes once its index is assigned, so a real aggregator passes; a
-///   message that fails is left ignored rather than rejected, since that
-///   registry is not the vote state's. A load therefore takes a validator's
-///   key to cause.
-/// - One load runs at a time ([`Store::begin_gossip_state_load`]); a second
-///   finds the slot taken and is left ignored.
-pub fn load_evicted_vote_state(store: &Store, aggregate: &SignedAggregateAndProof) -> bool {
-    let root = aggregate.data().beacon_block_root;
-    if store.cached_state(CacheKey::BlockState(root)).is_some()
-        || store.gossip_loaded_state(&root).is_some()
-    {
-        return true;
+/// Reading a state back means rebuilding it from a snapshot and its diffs,
+/// before the aggregate's own checks can run against it. So it is gated, to
+/// keep a peer from making this node rebuild states at will:
+///
+/// - The aggregator's two signatures verify, against a cached state's
+///   registry ([`cached_registry_state`]). A validator's pubkey never changes
+///   once its index is assigned, so a real aggregator passes; a message that
+///   fails is left ignored rather than rejected, since that registry is not
+///   the vote state's. A load therefore takes a validator's key to cause.
+/// - One root is read back at a time, and a new root at most once per `pace`
+///   ([`Store::begin_gossip_state_load`]). A check for the root already being
+///   read joins that read, so the burst of aggregates one block gets shares
+///   one rebuild rather than all but the first being ignored.
+/// - Before the first read of a root, fork choice's block index puts the vote
+///   block on a chain from the finalized checkpoint through the aggregate's
+///   target ([`on_fork_choice_chain`]), the two ancestry rules otherwise
+///   answered from the state read back. The target's epoch is the vote's, in
+///   the clock's current or previous epoch ([`cheap_checks`]), so only blocks
+///   fork choice still holds, on a branch reaching a recent epoch, qualify;
+///   a pruned or finalized-away root is never rebuilt.
+///
+/// So a validator key can make the node rebuild at most one state per
+/// `pace`, and only of a block fork choice holds.
+///
+/// The signatures checked against the registry are not checked again against
+/// the state read back: the aggregator's pubkey is compared instead, and only
+/// a mismatch, which a registry never produces, runs the full checks.
+pub fn recheck_with_evicted_state(
+    store: &Store,
+    aggregate: &SignedAggregateAndProof,
+    pace: std::time::Duration,
+) -> Result<Vec<ValidatorIndex>, Outcome> {
+    let unavailable = Outcome::Ignore(IgnoreReason::StateUnavailable);
+    let data = aggregate.data();
+    let root = data.beacon_block_root;
+    let held = store.cached_state(CacheKey::BlockState(root)).is_some()
+        || store.gossip_loaded_state(&root).is_some();
+    if held {
+        return stateful_checks(store, aggregate);
     }
+
     let Some(registry) = cached_registry_state(store) else {
-        return false;
+        return Err(unavailable);
     };
-    let signatures =
-        check_aggregator_signatures(&store.config(), &registry, aggregate, &mut VerifyNow);
-    if signatures.is_err() {
-        return false;
+    let config = store.config();
+    if check_aggregator_signatures(&config, &registry, aggregate, &mut VerifyNow).is_err() {
+        return Err(unavailable);
     }
-    let Some(_loading) = store.begin_gossip_state_load() else {
-        return false;
+
+    let Some(_loading) = store.begin_gossip_state_load(root, pace) else {
+        return Err(unavailable);
     };
-    let Ok(Some(state)) = store.get_state_without_caching(&root) else {
-        return false;
+    // Another check may have finished reading it back while this one waited
+    // for leave.
+    let state = match store.gossip_loaded_state(&root) {
+        Some(state) => state,
+        None => {
+            if !on_fork_choice_chain(store, aggregate) {
+                return Err(unavailable);
+            }
+            let Ok(Some(state)) = store.get_state_without_caching(&root) else {
+                return Err(unavailable);
+            };
+            store.keep_gossip_loaded_state(root, Arc::clone(&state));
+            state
+        }
     };
-    store.keep_gossip_loaded_state(root, state);
-    true
+
+    let aggregator_index = aggregate.aggregator_index();
+    let same_key = match (
+        state.validator(aggregator_index),
+        registry.validator(aggregator_index),
+    ) {
+        (Ok(loaded), Ok(checked)) => loaded.pubkey == checked.pubkey,
+        _ => false,
+    };
+    if !same_key {
+        return stateful_checks(store, aggregate);
+    }
+    let verified = AggregatorVerified { state };
+    committee_checks_with(store, &verified, aggregate, &mut VerifyNow)
+}
+
+/// Whether fork choice's own block index puts `aggregate`'s vote block on a
+/// chain from the finalized checkpoint through its target: the two ancestry
+/// rules [`committee_checks`] answers from the vote state, answered from
+/// `LiveChain` instead, before that state is read back. `false` also when
+/// the walk cannot finish, as for a block finality has pruned.
+fn on_fork_choice_chain(store: &Store, aggregate: &SignedAggregateAndProof) -> bool {
+    let root = aggregate.data().beacon_block_root;
+    let (target_epoch, target_root) = aggregate.target();
+    let finalized = store.beacon_finalized_checkpoint();
+    let index = store.block_index();
+    let ancestor = |epoch| {
+        crate::beacon::fork_choice::get_ancestor_or_missing(
+            &index,
+            root,
+            compute_start_slot_at_epoch(epoch),
+        )
+    };
+    ancestor(finalized.epoch) == Ok(finalized.root) && ancestor(target_epoch) == Ok(target_root)
+}
+
+/// The pace [`recheck_with_evicted_state`] reads new roots back at under
+/// `config`: one a slot.
+pub fn evicted_state_pace(config: &Config) -> std::time::Duration {
+    std::time::Duration::from_millis(config.slot_duration_ms)
 }
 
 /// [`committee_checks`], its signature check run by `signatures`.

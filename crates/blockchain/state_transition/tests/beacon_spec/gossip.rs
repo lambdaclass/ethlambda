@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::builder_market::BuilderMarket;
@@ -560,13 +561,13 @@ fn check(message: &GossipMessage, outcome: Outcome) -> Result<(), String> {
 }
 
 /// A valid aggregate whose vote block's post-state has left the state cache
-/// gets it back from storage: `load_evicted_vote_state`, which the p2p
-/// recheck calls before checking such an aggregate again, finds the state
-/// stored, passes its gates for a real aggregator's signatures, and leaves it
-/// cached for the validation that follows. One whose aggregator signatures do
-/// not verify (`should_load` false) gets nothing read back: the state is
-/// restored here afterwards, so the validation that follows sees the store
-/// as the vector built it.
+/// gets it back from storage: `recheck_with_evicted_state`, which the p2p
+/// recheck runs for such an aggregate, finds the state stored, passes its
+/// gates for a real aggregator's signatures, keeps the state in the store's
+/// read-back slot (never the state cache) and accepts the aggregate from it.
+/// One whose aggregator signatures do not verify (`should_load` false) gets
+/// nothing read back. The state is restored to the cache afterwards, so the
+/// validation that follows sees the store as the vector built it.
 ///
 /// The gates name the aggregator from a state that is still cached. These
 /// vectors' stores hold one block, the head and the vote block at once, so
@@ -604,21 +605,20 @@ fn check_evicted_vote_state_reload(
     }
 
     store.uncache_state(key);
-    let reloaded = rules::aggregate::load_evicted_vote_state(store, aggregate);
+    let rechecked =
+        rules::aggregate::recheck_with_evicted_state(store, aggregate, Duration::ZERO).is_ok();
     let kept = store.gossip_loaded_state(&root).is_some();
     let cached = store.cached_state(key).is_some();
-    // The re-run the verdict makes, with the state still out of the cache.
-    let rechecked = should_load && rules::aggregate::stateful_checks(store, aggregate).is_ok();
     if added_justified {
         store.uncache_state(justified_key);
     }
     store.cache_state(key, Arc::clone(&vote_state));
-    match (should_load, reloaded, kept, cached) {
+    match (should_load, rechecked, kept, cached) {
         (_, _, _, true) => Err("a read-back vote state was put into the state cache".into()),
-        (true, true, true, false) if rechecked => Ok(()),
-        (true, true, true, false) => Err("the read-back vote state did not pass the checks".into()),
-        (false, false, false, false) => Ok(()),
-        (true, false, ..) => Err("a valid aggregate's evicted vote state was not read back".into()),
+        (true, true, true, false) | (false, false, false, false) => Ok(()),
+        (true, false, ..) => {
+            Err("a valid aggregate failed its recheck on the read-back state".into())
+        }
         (true, true, false, _) => Err("the vote state was read back but not kept".into()),
         (false, ..) => Err("an aggregate with a bad aggregator signature read a state back".into()),
     }

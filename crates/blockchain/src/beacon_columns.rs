@@ -188,8 +188,8 @@ impl BlockChainServer {
     /// So both are bounded by their own block root instead: every sidecar
     /// parked for a root must share that root's slot, and a slot keeps at most
     /// [`MAX_PARKED_ROOTS_PER_SLOT`] roots. Exempt are roots of blocks this
-    /// actor holds, and fulu headers the head state shows signed by their
-    /// proposer ([`Self::header_vouched_for`]), so made-up headers filling a
+    /// actor holds, and fulu headers the head state shows signed by the
+    /// slot's proposer ([`Self::header_vouched_for`]), so made-up headers filling a
     /// slot cannot shut an honest block's columns out. A fulu sidecar's root
     /// is its header's, so inventing parents does not get past the bound.
     /// Unlike the old count cap, this does not starve a follower behind the
@@ -291,14 +291,18 @@ impl BlockChainServer {
     }
 
     /// Whether `sidecar` is a fulu sidecar whose header the head state shows
-    /// signed by its proposer
+    /// signed by the slot's own proposer, per its lookahead
     /// ([`header_signed_per_head_state`](ethlambda_state_transition::beacon::gossip::column::header_signed_per_head_state)).
     ///
     /// Asked only when [`Self::root_fits`] has said no, so the per-slot bound
     /// cannot be filled with made-up headers to shut an honest block's
-    /// columns out: a forger cannot sign for a proposer the head state names.
-    /// A BLS check per root over the bound, on this actor; the root is then
-    /// parked, and its other columns fit without one.
+    /// columns out: only the slot's proposer can sign one that passes, and
+    /// no other validator's key earns an exemption. A header naming anyone
+    /// else is answered without a BLS check; one naming the proposer costs
+    /// one on this actor, once per root, since the root is then parked and
+    /// its other columns fit without one. p2p's checks already refused a
+    /// header naming the proposer with a bad signature, when the head state
+    /// was cached for them.
     fn header_vouched_for(&self, sidecar: &DataColumnSidecar) -> bool {
         match sidecar {
             DataColumnSidecar::Fulu(fulu) => {
@@ -801,7 +805,7 @@ mod tests {
 
     /// Made-up fulu headers (a proposer index the head state does not name,
     /// so no signature check stopped them) fill a slot's bound; a header the
-    /// head state shows signed by its proposer is still parked.
+    /// head state shows signed by the slot's proposer is still parked.
     #[test]
     fn forged_fulu_roots_cannot_shut_out_a_header_the_head_state_verifies() {
         use ethlambda_state_transition::beacon::helpers::misc::{
@@ -813,6 +817,11 @@ mod tests {
 
         let (mut server, _p2p) = gloas_server();
         let mut head_state = test_state::with_signing_validators_at(ForkName::Fulu, 4);
+        // At slot 0, so its lookahead covers slot 10, where validator 0
+        // (`sidecar_at`'s proposer, the builder's lookahead entry) proposes.
+        if let ethlambda_types::beacon::containers::BeaconState::Fulu(fulu) = &mut head_state {
+            fulu.slot = 0;
+        }
         head_state.apply_pending_mutations();
         let head = server.store.head().expect("head");
         server.store.cache_state(
