@@ -486,7 +486,12 @@ every parked block, and also a block on a branch that lost whose `LiveChain`
 entry and state finality pruned before the index existed; a block imported
 since is indexed by its import's own batch. A reader of a block summary falls back to
 decoding the block row when the summary is missing, so an unindexed block is
-never reported absent.
+never reported absent. `Store::block_entry` and
+`Store::block_slot_and_state_root`, which fork choice and block import read,
+never use the summary: they decode the block row, so a summary row that
+disagrees with its block cannot reach consensus. Only the head's own fields
+are kept in memory against its root by `Store::beacon_head`, read from that
+same block row.
 
 An older build writing into an indexed directory leaves its blocks without
 summaries while the index still reads complete.

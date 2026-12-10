@@ -59,7 +59,10 @@ use crate::import_timing::{
 };
 use crate::store::StoreError;
 
-pub use events::{ChainEvent, EventBus, EventReceiver, SharedEvent, Topic, UnknownTopic};
+pub use events::{
+    ChainEvent, EventBus, EventReceiver, Received, SharedEvent, Topic, TopicSubscription,
+    UnknownTopic,
+};
 pub use payload_attributes::{
     BuildAttributes, FeeRecipients, PayloadPreparation, PreparedPayloads,
 };

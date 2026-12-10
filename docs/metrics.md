@@ -351,8 +351,8 @@ In practice the distribution is bimodal and dominated by production rather than 
 | `lean_table_bytes` | Gauge | Estimated byte size of a storage table (key + value bytes) | After each processed block (one update per table); retains its previous value on empty slots | table=`<table_name>` |
 | `lean_state_write_queue_depth` | Gauge | States handed to the background writer but not yet committed | On every hand-off and on every commit | |
 | `lean_state_write_seconds` | Histogram | Time the background writer spends encoding, diffing and committing one state | Per state written | |
-| `lean_state_cache_lookups_total` | Counter | State cache lookups, by the `Store` method that made them, the kind of state asked for, and whether the cache held it | On every `get_state` (and the writer's own parent read), `has_state` and `cached_state` call | method=get_state,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss |
-| `lean_state_rebuilds_total` | Counter | Block states read back from storage after missing the cache and the write buffer, by whether the read did the rebuild or waited on one already under way for that root | On every `get_state` miss (and the writer's own parent read) that reads a state back from storage, or takes the state a rebuild under way read; a miss that finds no state, finds it cached by the time it leads, or fails counts as neither. Both roles are seeded at zero | role=led,joined |
+| `lean_state_cache_lookups_total` | Counter | State cache lookups, by the `Store` method that made them, the kind of state asked for, and whether the cache held it | On every `get_state` (and the writer's own parent read), `get_state_without_caching` (the Beacon API's reads of states it serves), `has_state` and `cached_state` call | method=get_state,get_state_without_caching,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss |
+| `lean_state_rebuilds_total` | Counter | Block states read back from storage after missing the cache and the write buffer, by whether the read did the rebuild or waited on one already under way for that root | On every `get_state` or `get_state_without_caching` miss (and the writer's own parent read) that reads a state back from storage, or takes the state a rebuild under way read; a miss that finds no state, finds it cached by the time it leads, or fails counts as neither. Both roles are seeded at zero | role=led,joined |
 | `lean_beacon_proto_array_rebuilds_total` | Counter | Full rebuilds of the cached beacon fork-choice weights, by what made the cache stale | On a head computation that found the cache stale or not following its inputs | reason=unbuilt,prune,removal,balances,rules,coverage,link,underflow |
 | `lean_beacon_proto_array_rebuild_seconds` | Histogram | Time to rebuild the cached beacon fork-choice weights from every latest message | Per rebuild | |
 
@@ -389,9 +389,10 @@ outstanding.
 **Read `lean_state_cache_lookups_total` per `method`, not summed.**
 `cached_state` with `kind="block"` is gossip validation's lookup of the voted
 or parent block's state, made once per attestation and aggregate, so it runs far
-more often than the other two and a summed rate is mostly its own. A `get_state`
+more often than the others and a summed rate is mostly its own. A `get_state`
 or `has_state` miss means the state was not resident and came from the writer's
-buffer or RocksDB. A `cached_state` miss with `kind="checkpoint"` means fork
+buffer or RocksDB; a `get_state_without_caching` miss the same, except that the
+state it rebuilt was not put in the cache. A `cached_state` miss with `kind="checkpoint"` means fork
 choice's `checkpoint_state` rebuilt the state, running `process_slots` up to the
 epoch boundary when the checkpoint's block precedes it.
 

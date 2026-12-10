@@ -1019,7 +1019,11 @@ fn pack(
     slot: Slot,
     config: &Config,
 ) -> Packed {
-    let candidates = store.attestation_pool().block_candidates();
+    // The pool's lock is held only for the copy: every bucket's BLS
+    // aggregation runs after the guard is dropped, so gossip inserts and API
+    // reads never wait on it.
+    let snapshot = store.attestation_pool().snapshot_block_candidates();
+    let candidates = snapshot.aggregate();
     let attestations = pack_attestations(state, candidates);
     let operation_candidates = {
         let pool = store.operation_pool();

@@ -78,6 +78,10 @@ pub(crate) enum StateCacheMethod {
     /// `checkpoint_state` and gossip validation use. A miss is the caller's
     /// to handle; nothing here falls back to storage.
     Cached,
+    /// `Store::get_state_without_caching`, the Beacon API's read of states
+    /// it serves. Falls back like `get_state`, but a state it rebuilds is not
+    /// put in the cache.
+    GetWithoutCaching,
 }
 
 impl StateCacheMethod {
@@ -86,6 +90,7 @@ impl StateCacheMethod {
             Self::Get => "get_state",
             Self::Has => "has_state",
             Self::Cached => "cached_state",
+            Self::GetWithoutCaching => "get_state_without_caching",
         }
     }
 }

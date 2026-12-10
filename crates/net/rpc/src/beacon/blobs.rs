@@ -6,8 +6,9 @@
 //! | `GET /eth/v1/beacon/blobs/{block_id}` | the block's blobs, by `versioned_hashes`, rebuilt from those sidecars |
 //!
 //! Both read only `Table::DataColumns`, the sidecars that passed every check
-//! (`Store::data_column_rows_for_strict`); a parked, unverified sidecar is
-//! never served, and never counted towards a blob.
+//! (`Store::data_column_rows_for_strict`, or `data_column_rows_selected_strict`
+//! for the columns a request names); a parked, unverified sidecar is never
+//! served, and never counted towards a blob.
 //!
 //! No blob is stored as such. A fulu or gloas block's blobs are rebuilt from
 //! at least `NUMBER_OF_COLUMNS / 2` distinct stored columns
@@ -18,8 +19,17 @@
 //! is an empty list. Deneb and electra blobs are not retained at all, so a
 //! block from those forks with blobs is a `404` too. Nothing is fetched from
 //! peers to answer.
+//!
+//! A recovered blob is kept, up to [`BLOB_CACHE_MAX_BYTES`] of them, and
+//! concurrent requests for the same blobs of one block share one recovery
+//! ([`BlobCache`]): a repeated request is encoded from memory, with no
+//! recovery permit and no column read. A failed recovery is never kept,
+//! since a block's columns keep arriving over gossip after it.
 
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use axum::{
     Extension, Router,
@@ -39,6 +49,7 @@ use ethlambda_types::{
         fork::ForkName,
         preset,
         primitives::KzgCommitment,
+        serde_helpers::HexPrefixed,
     },
     primitives::H256,
 };
@@ -47,8 +58,9 @@ use serde::Serialize;
 use crate::{
     beacon::{
         ApiError, Envelope, Flagged, accepted_encoding,
-        admission::{RpcAdmission, permit_body, run_blocking_carrying},
+        admission::{Gate, RpcAdmission, permit_body},
         blocks::{is_finalized, load},
+        coalesce::{Flight, SingleFlight, WeightedLru},
         encoded_body_response, encoded_response, query_values, to_json_bytes,
     },
     shared::content::{Encoding, with_consensus_version},
@@ -80,19 +92,22 @@ fn data_is_optimistic(store: &Store, root: H256, fork: ForkName) -> bool {
 
 /// The encoded rows of every verified sidecar held for the block at `root`,
 /// `slot`, in ascending column order, narrowed to `indices` when given.
+///
+/// Narrowed ones are read with one point lookup per index asked for
+/// (`Store::data_column_rows_selected_strict`), never by reading every
+/// column held and dropping the rest.
 fn held_rows(
     store: &Store,
     slot: u64,
     root: &H256,
     indices: Option<&BTreeSet<u64>>,
 ) -> Result<Vec<Vec<u8>>, ApiError> {
-    Ok(store
-        .data_column_rows_for_strict(slot, root)
-        .map_err(storage_failed)?
-        .into_iter()
-        .filter(|(index, _)| indices.is_none_or(|wanted| wanted.contains(index)))
-        .map(|(_, encoded)| encoded)
-        .collect())
+    let rows = match indices {
+        Some(wanted) => store.data_column_rows_selected_strict(slot, root, wanted),
+        None => store.data_column_rows_for_strict(slot, root),
+    }
+    .map_err(storage_failed)?;
+    Ok(rows.into_iter().map(|(_, encoded)| encoded).collect())
 }
 
 /// [`held_rows`], decoded. A row that does not decode is a `500`, not a gap.
@@ -152,8 +167,9 @@ fn parse_indices(pairs: &[(String, String)]) -> Result<Option<BTreeSet<u64>>, Ap
 /// narrowed to `indices` (a column asked for but not held is left out). JSON
 /// (versioned) or SSZ `List[DataColumnSidecar, NUMBER_OF_COLUMNS]`, tagged
 /// with the block's fork. A block before fulu has no columns: a `400`. Every
-/// request, filtered or not, needs a large-response permit, held until the
-/// body has been sent: a `503` when that gate is full.
+/// request, filtered or not, needs a medium-response permit, held until the
+/// body has been sent (or dropped unsent): a `503` when that gate is full.
+/// It never takes a large-response permit.
 async fn get_data_column_sidecars(
     Path(block_id): Path<String>,
     State(store): State<Store>,
@@ -176,45 +192,47 @@ async fn data_column_sidecars(
 ) -> Result<Response, ApiError> {
     let encoding = accepted_encoding(headers)?;
     let indices = parse_indices(pairs)?;
+    let admission = RpcAdmission::of(admission);
     let store = store.clone();
     let block_id = block_id.to_owned();
     // The block is read (a decode of up to megabytes), the rows read and the
     // answer encoded on the blocking pool under the API's job gate, released
     // once the bytes exist. Every column of a block with many blobs runs to
-    // tens of megabytes, and a filter can name every column, so every request
-    // goes through the large-response gate, whose permit the body holds until
-    // it has been sent.
-    let (body, fork) = RpcAdmission::of(admission)
-        .run_large_body_with(move || {
-            let (root, block) = load(&store, &block_id)?;
-            let fork = block.fork_name();
-            if fork < ForkName::Fulu || fork == ForkName::Lean {
-                return Err(ApiError::BadRequest(
-                    "blocks before Fulu have no data columns",
-                ));
+    // tens of megabytes (a cell and a proof per blob in each of 128
+    // columns), and even a few columns run to hundreds of kilobytes or more,
+    // so every request goes through the medium-response gate, whose permit
+    // the body holds until it has been sent: a client that stops reading
+    // cannot pile up unsent bodies past that gate's bound.
+    let encode = move || {
+        let (root, block) = load(&store, &block_id)?;
+        let fork = block.fork_name();
+        if fork < ForkName::Fulu || fork == ForkName::Lean {
+            return Err(ApiError::BadRequest(
+                "blocks before Fulu have no data columns",
+            ));
+        }
+        let slot = block.slot();
+        drop(block);
+        let bytes = match encoding {
+            // The rows are the sidecars' own SSZ encodings, verified when
+            // they were stored: served as they are, never decoded.
+            Encoding::Ssz => {
+                let rows = held_rows(&store, slot, &root, indices.as_ref())?;
+                ssz_variable_list(rows.iter().map(Vec::as_slice))
             }
-            let slot = block.slot();
-            drop(block);
-            let bytes = match encoding {
-                // The rows are the sidecars' own SSZ encodings, verified when
-                // they were stored: served as they are, never decoded.
-                Encoding::Ssz => {
-                    let rows = held_rows(&store, slot, &root, indices.as_ref())?;
-                    ssz_variable_list(rows.iter().map(Vec::as_slice))
-                }
-                Encoding::Json => {
-                    let sidecars = held_sidecars(&store, slot, &root, indices.as_ref())?;
-                    to_json_bytes(&Envelope {
-                        version: fork.as_str(),
-                        execution_optimistic: data_is_optimistic(&store, root, fork),
-                        finalized: is_finalized(&store, root, slot)?,
-                        data: sidecars.iter().map(SidecarJson).collect::<Vec<_>>(),
-                    })?
-                }
-            };
-            Ok((bytes, fork))
-        })
-        .await?;
+            Encoding::Json => {
+                let sidecars = held_sidecars(&store, slot, &root, indices.as_ref())?;
+                to_json_bytes(&Envelope {
+                    version: fork.as_str(),
+                    execution_optimistic: data_is_optimistic(&store, root, fork),
+                    finalized: is_finalized(&store, root, slot)?,
+                    data: sidecars.iter().map(SidecarJson).collect::<Vec<_>>(),
+                })?
+            }
+        };
+        Ok((bytes, fork))
+    };
+    let (body, fork) = admission.run_medium_body_with(encode).await?;
     Ok(with_consensus_version(
         encoded_body_response(body, encoding),
         fork,
@@ -301,15 +319,192 @@ fn rows_to_serve(commitments: &[KzgCommitment], wanted: Option<&HashSet<H256>>) 
         .collect()
 }
 
-/// A blob as the Beacon API's JSON carries it: one `0x` hex string.
+/// A blob as the Beacon API's JSON carries it: one `0x` hex string, written
+/// through [`HexPrefixed`] straight into the encoder's buffer, with no
+/// intermediate string.
 struct BlobHex<'a>(&'a [u8]);
 
 impl Serialize for BlobHex<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut text = String::with_capacity(2 + 2 * self.0.len());
-        text.push_str("0x");
-        text.push_str(&hex::encode(self.0));
-        serializer.serialize_str(&text)
+        serializer.collect_str(&HexPrefixed(self.0))
+    }
+}
+
+/// How many bytes of recovered blobs [`BlobCache`] keeps: 128 blobs of
+/// 128 KiB, several blocks' worth at the blob counts mainnet carries.
+pub(crate) const BLOB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Some of a block's blobs, in the order they were asked for.
+type Blobs = Vec<Arc<[u8]>>;
+
+/// What [`BlobCache`] keys a blob by: its block's root and its position among
+/// the block's commitments.
+type BlobKey = (H256, usize);
+
+/// What a recovery is shared by: a block's root and the positions asked for.
+type RecoveryKey = (H256, Vec<usize>);
+
+/// The blobs `GET /eth/v1/beacon/blobs` recovered, kept up to
+/// [`BLOB_CACHE_MAX_BYTES`], and the recoveries under way, one per block and
+/// set of positions.
+///
+/// A blob is kept only once it has been checked against its commitment, and
+/// a block root names one block and so one commitment per position, so an
+/// entry never goes stale. A failed recovery is never kept: a block's data
+/// columns arrive over gossip one at a time, so a block with too few of them
+/// now may have enough a moment later.
+pub(crate) struct BlobCache {
+    blobs: Mutex<WeightedLru<BlobKey, Arc<[u8]>>>,
+    recoveries: SingleFlight<RecoveryKey, Blobs>,
+}
+
+impl Default for BlobCache {
+    fn default() -> Self {
+        Self {
+            blobs: Mutex::new(WeightedLru::new(BLOB_CACHE_MAX_BYTES)),
+            recoveries: SingleFlight::default(),
+        }
+    }
+}
+
+impl BlobCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WeightedLru<BlobKey, Arc<[u8]>>> {
+        self.blobs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The blobs at `rows` of the block at `root`, if every one is kept.
+    fn cached(&self, root: H256, rows: &[usize]) -> Option<Blobs> {
+        let mut blobs = self.lock();
+        rows.iter().map(|row| blobs.get(&(root, *row))).collect()
+    }
+
+    fn keep(&self, root: H256, row: usize, blob: Arc<[u8]>) {
+        let bytes = blob.len();
+        self.lock().insert((root, row), blob, bytes);
+    }
+
+    /// How many bytes of blobs are kept, for tests.
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.lock().weight()
+    }
+
+    /// The blobs at `rows` of the block at `root`, `slot`, committed to by
+    /// `commitments`: the kept ones when every one is kept, otherwise the
+    /// answer of the recovery under way for the same block and rows, or one
+    /// led here.
+    ///
+    /// Only the request leading a recovery takes a `gate` permit (queueing as
+    /// any request does; a `503` when that fails, which its followers get
+    /// too). The others wait for its answer, at most the gate's deadline,
+    /// without a permit or a queue place. The recovery runs on the blocking
+    /// pool with the permit and the flight moved into it, so it answers its
+    /// followers even if the leading request goes away.
+    async fn get_or_recover(
+        self: &Arc<Self>,
+        gate: &Gate,
+        store: &Store,
+        root: H256,
+        slot: u64,
+        commitments: Vec<KzgCommitment>,
+        rows: Vec<usize>,
+    ) -> Result<Blobs, ApiError> {
+        let key = (root, rows.clone());
+        let lead_rows = rows.clone();
+        let cached = || self.cached(root, &rows);
+        let lead = |flight: Flight<RecoveryKey, Blobs>| async move {
+            let permit = match gate.enter().await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    flight.publish(Err(err.clone()));
+                    return Err(err);
+                }
+            };
+            let cache = Arc::clone(self);
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let recovered = cache.recover(&store, root, slot, &commitments, &lead_rows);
+                flight.publish(recovered.clone());
+                recovered
+            })
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "A Beacon API blob recovery task failed");
+                ApiError::Internal("the request's work did not complete")
+            })?
+        };
+        self.recoveries
+            .run(key, gate.max_wait(), cached, lead)
+            .await
+    }
+
+    /// The recovery a leader runs, on the blocking pool: the rows kept by now
+    /// (a recovery of overlapping rows may have kept some since the request
+    /// missed) are taken as they are, and only the rest are rebuilt from the
+    /// held columns, each kept once it has been checked. The answer carries
+    /// every blob itself, so keeping one row evicting another changes
+    /// nothing about it.
+    fn recover(
+        &self,
+        store: &Store,
+        root: H256,
+        slot: u64,
+        commitments: &[KzgCommitment],
+        rows: &[usize],
+    ) -> Result<Blobs, ApiError> {
+        let mut blobs: Vec<Option<Arc<[u8]>>> = {
+            let mut kept = self.lock();
+            rows.iter().map(|row| kept.get(&(root, *row))).collect()
+        };
+        let missing: Vec<usize> = rows
+            .iter()
+            .zip(&blobs)
+            .filter(|(_, blob)| blob.is_none())
+            .map(|(row, _)| *row)
+            .collect();
+        if !missing.is_empty() {
+            let sidecars = held_sidecars(store, slot, &root, None)?;
+            let mut recovered = recover_blobs(&sidecars, commitments, &missing)
+                .map_err(|err| recovery_failed(root, err))?
+                .into_iter();
+            for (row, blob) in rows.iter().zip(blobs.iter_mut()) {
+                if blob.is_some() {
+                    continue;
+                }
+                let found: Arc<[u8]> = recovered
+                    .next()
+                    .ok_or(ApiError::Internal(
+                        "the blob recovery returned too few blobs",
+                    ))?
+                    .into();
+                self.keep(root, *row, Arc::clone(&found));
+                *blob = Some(found);
+            }
+        }
+        blobs
+            .into_iter()
+            .collect::<Option<Blobs>>()
+            .ok_or(ApiError::Internal(
+                "the blob recovery returned too few blobs",
+            ))
+    }
+}
+
+/// The answer for a recovery that failed: a `404` for too few columns, which
+/// later ones may fix, and a `500` for columns that do not rebuild their
+/// blobs.
+fn recovery_failed(root: H256, err: BlobRecoveryError) -> ApiError {
+    match err {
+        BlobRecoveryError::InsufficientColumns { .. } => {
+            ApiError::NotFound("this node holds fewer than half the block's data columns")
+        }
+        BlobRecoveryError::MalformedColumn { .. }
+        | BlobRecoveryError::UnknownRow { .. }
+        | BlobRecoveryError::Corrupt { .. } => {
+            tracing::error!(%root, ?err, "A stored data column did not rebuild its blob");
+            ApiError::Internal("the stored data columns do not rebuild the blobs")
+        }
     }
 }
 
@@ -318,13 +513,16 @@ impl Serialize for BlobHex<'_> {
 /// MAX_BLOB_COMMITMENTS_PER_BLOCK]`.
 ///
 /// A block before deneb is a `400`. A block committing to no blobs, or to
-/// none of the hashes asked for, is an empty list. Otherwise the blobs are
-/// rebuilt from the verified columns held for the block, under the API's
-/// one-at-a-time blob gate and a large-response permit taken before it (a
-/// `503` when either is full), which the body holds until it has been sent:
-/// fewer than `NUMBER_OF_COLUMNS / 2` distinct columns (or a deneb or electra
-/// block, whose blobs are not retained) is a `404`; a column that recovers to
-/// a blob other than its commitment is a `500`.
+/// none of the hashes asked for, is an empty list. Otherwise a
+/// large-response permit is taken (a `503` when that gate is full), which
+/// the body holds until it has been sent, and the blobs come from the
+/// [`BlobCache`] when it keeps every one asked for, or are rebuilt from the
+/// verified columns held for the block, once for every request wanting them
+/// at the same time, under the API's one-at-a-time blob gate (a `503` when
+/// it is full): fewer than `NUMBER_OF_COLUMNS / 2` distinct columns (or a
+/// deneb or electra block, whose blobs are not retained) is a `404`; a
+/// column that recovers to a blob other than its commitment is a `500`.
+/// Either way the body is encoded under the job gate.
 async fn get_blobs(
     Path(block_id): Path<String>,
     State(store): State<Store>,
@@ -373,8 +571,15 @@ async fn blobs(
             ))
         })
         .await??;
-    let encode = move |blobs: &[Vec<u8>]| match encoding {
-        Encoding::Ssz => Ok(blobs.concat()),
+    let encode = move |blobs: &[Arc<[u8]>]| match encoding {
+        Encoding::Ssz => {
+            let total = blobs.iter().map(|blob| blob.len()).sum();
+            let mut bytes = Vec::with_capacity(total);
+            for blob in blobs {
+                bytes.extend_from_slice(blob);
+            }
+            Ok(bytes)
+        }
         Encoding::Json => to_json_bytes(&Flagged {
             execution_optimistic,
             finalized,
@@ -393,29 +598,28 @@ async fn blobs(
     }
     // The blobs are 128 KiB each, twice that as JSON hex, and stay in memory
     // until the client has read them: a large-response permit is taken
-    // before the recovery and moves into the body. The recovery permit is
-    // released once the blobs are encoded, so a slow reader never holds back
-    // another caller's recovery. Both travel with the blocking task, so a
-    // caller that hangs up mid-recovery releases neither while it runs.
+    // before they are recovered or read from the cache and moves into the
+    // body. The recovery permit is released once the blobs exist and the
+    // job permit once they are encoded, so a slow reader never holds back
+    // another caller's recovery. The large permit travels with the encoding
+    // task, so a caller that hangs up mid-encoding releases it only once
+    // the encoding is done.
     let held = admission.large_responses.enter().await?;
-    let recovery = admission.blob_reconstructions.enter().await?;
-    let store = store.clone();
-    let (bytes, held) = run_blocking_carrying("blob_reconstructions", recovery, held, move || {
-        let sidecars = held_sidecars(&store, slot, &root, None)?;
-        let blobs = recover_blobs(&sidecars, &commitments, &rows).map_err(|err| match err {
-            BlobRecoveryError::InsufficientColumns { .. } => {
-                ApiError::NotFound("this node holds fewer than half the block's data columns")
-            }
-            BlobRecoveryError::MalformedColumn { .. }
-            | BlobRecoveryError::UnknownRow { .. }
-            | BlobRecoveryError::Corrupt { .. } => {
-                tracing::error!(%root, ?err, "A stored data column did not rebuild its blob");
-                ApiError::Internal("the stored data columns do not rebuild the blobs")
-            }
-        })?;
-        encode(&blobs)
-    })
-    .await?;
+    let blobs = admission
+        .blobs
+        .get_or_recover(
+            &admission.blob_reconstructions,
+            store,
+            root,
+            slot,
+            commitments,
+            rows,
+        )
+        .await?;
+    let (bytes, held) = admission
+        .jobs
+        .run_blocking_carrying(held, move || encode(&blobs))
+        .await?;
     Ok(encoded_body_response(permit_body(bytes?, held), encoding))
 }
 
@@ -900,26 +1104,62 @@ mod tests {
 
     const SSZ: &str = "application/octet-stream";
 
-    /// A fulu block with one blob and the first half of its columns kept, the
-    /// sidecars route and the blobs route for it, each in both encodings, and
-    /// the sidecars route filtered to two columns and to every column.
-    fn served_requests(store: &mut Store) -> Vec<(String, Option<&'static str>)> {
+    /// The requests a fulu block with one blob and the first half of its
+    /// columns kept is served for.
+    struct ServedRequests {
+        /// The sidecar requests naming no columns or many: unfiltered,
+        /// filtered to nine columns and to every column, each in both
+        /// encodings.
+        wide: Vec<(String, Option<&'static str>)>,
+        /// The blobs route, in both encodings.
+        blobs: Vec<(String, Option<&'static str>)>,
+        /// The sidecar requests filtered to a few columns (two of them;
+        /// eight, counted once although `0` is named twice; and two the node
+        /// does not hold), in both encodings.
+        few_columns: Vec<(String, Option<&'static str>)>,
+    }
+
+    impl ServedRequests {
+        /// Every sidecar request, filtered or not.
+        fn sidecars(&self) -> Vec<(String, Option<&'static str>)> {
+            self.wide.iter().chain(&self.few_columns).cloned().collect()
+        }
+    }
+
+    fn served_requests(store: &mut Store) -> ServedRequests {
         let (root, _, sidecars) = fulu_block_with(store, &[blob(11)], 0);
         keep(store, root, &sidecars, 0..64);
         let columns = format!("/eth/v1/debug/beacon/data_column_sidecars/0x{root:x}");
-        let every_column = (0..preset::NUMBER_OF_COLUMNS)
-            .map(|index| index.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
+        let list = |indices: std::ops::Range<usize>| {
+            indices
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let every_column = list(0..preset::NUMBER_OF_COLUMNS);
+        let nine = list(0..9);
+        let eight = list(0..8);
         let blobs = format!("/eth/v1/beacon/blobs/0x{root:x}");
-        vec![
-            (columns.clone(), None),
-            (columns.clone(), Some(SSZ)),
-            (format!("{columns}?indices=0,1"), None),
-            (format!("{columns}?indices={every_column}"), Some(SSZ)),
-            (blobs.clone(), None),
-            (blobs, Some(SSZ)),
-        ]
+        let both = |uri: String| [(uri.clone(), None), (uri, Some(SSZ))];
+        ServedRequests {
+            wide: [
+                both(columns.clone()),
+                both(format!("{columns}?indices={nine}")),
+                both(format!("{columns}?indices={every_column}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            blobs: both(blobs).into_iter().collect(),
+            few_columns: [
+                both(format!("{columns}?indices=0,1")),
+                both(format!("{columns}?indices={eight}&indices=0")),
+                both(format!("{columns}?indices=100,101")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        }
     }
 
     async fn send_with(
@@ -940,27 +1180,33 @@ mod tests {
             .unwrap()
     }
 
-    /// Both routes, in either encoding and whatever columns a filter names,
-    /// need a large-response permit: a `503` while that gate is full, the
-    /// same request a `200` once it is free.
+    /// Every sidecar request, filtered to a few columns or not, needs a
+    /// medium-response permit and a blob request a large-response one, in
+    /// either encoding: each a `503` while its own gate is full and a `200`
+    /// while only the other's is, the same request a `200` once both are
+    /// free.
     #[tokio::test]
-    async fn every_sidecar_and_blob_request_needs_memory_admission() {
+    async fn every_sidecar_and_blob_request_needs_its_own_memory_admission() {
         use crate::beacon::admission::{AdmissionLimits, Gate};
         let mut store = store();
         let requests = served_requests(&mut store);
+        let sidecars = requests.sidecars();
+        let full = || Gate::new("test", 1, 0, std::time::Duration::ZERO);
         let admission = RpcAdmission {
-            large_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            medium_responses: full(),
+            large_responses: full(),
             ..RpcAdmission::new(AdmissionLimits::default())
         };
+        let status = |uri: &str, accept: Option<&'static str>| {
+            let (store, admission, uri) = (store.clone(), admission.clone(), uri.to_owned());
+            async move { send_with(&store, &admission, &uri, accept).await.status() }
+        };
 
-        let held = admission.large_responses.try_enter().unwrap();
-        for (uri, accept) in &requests {
-            let response = send_with(&store, &admission, uri, *accept).await;
-            assert_eq!(
-                response.status(),
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{uri} {accept:?}"
-            );
+        let medium_held = admission.medium_responses.try_enter().unwrap();
+        let large_held = admission.large_responses.try_enter().unwrap();
+        for (uri, accept) in sidecars.iter().chain(&requests.blobs) {
+            let refused = status(uri, *accept).await;
+            assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE, "{uri} {accept:?}");
         }
         assert_eq!(
             admission.blob_reconstructions.available(),
@@ -968,16 +1214,78 @@ mod tests {
             "a blob request refused memory admission never took the recovery gate"
         );
 
-        drop(held);
-        for (uri, accept) in &requests {
-            let response = send_with(&store, &admission, uri, *accept).await;
-            assert_eq!(response.status(), StatusCode::OK, "{uri} {accept:?}");
+        // Only the large gate full: the sidecars are served, the blobs not.
+        drop(medium_held);
+        for (uri, accept) in &sidecars {
+            assert_eq!(
+                status(uri, *accept).await,
+                StatusCode::OK,
+                "{uri} {accept:?}"
+            );
+        }
+        for (uri, accept) in &requests.blobs {
+            let refused = status(uri, *accept).await;
+            assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE, "{uri} {accept:?}");
+        }
+
+        // Only the medium gate full: the blobs are served, no sidecar request,
+        // however few columns it names.
+        let medium_held = admission.medium_responses.try_enter().unwrap();
+        drop(large_held);
+        for (uri, accept) in &requests.blobs {
+            assert_eq!(
+                status(uri, *accept).await,
+                StatusCode::OK,
+                "{uri} {accept:?}"
+            );
+        }
+        for (uri, accept) in &sidecars {
+            let refused = status(uri, *accept).await;
+            assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE, "{uri} {accept:?}");
+        }
+
+        drop(medium_held);
+        for (uri, accept) in sidecars.iter().chain(&requests.blobs) {
+            assert_eq!(
+                status(uri, *accept).await,
+                StatusCode::OK,
+                "{uri} {accept:?}"
+            );
         }
     }
 
-    /// A served body keeps its large-response permit until it has been read
-    /// to the end, or dropped unread, while the job and recovery permits that
-    /// built it are free as soon as the response exists.
+    /// A few-column request reads exactly the columns it names that the node
+    /// holds, by point lookups: the two held of `0,1`, all eight of the
+    /// bound, none of two it does not hold.
+    #[tokio::test]
+    async fn a_few_column_request_lists_the_held_columns_it_names() {
+        let mut store = store();
+        let requests = served_requests(&mut store);
+        let expected: [&[&str]; 3] = [&["0", "1"], &["0", "1", "2", "3", "4", "5", "6", "7"], &[]];
+        let json_requests = requests
+            .few_columns
+            .iter()
+            .filter(|(_, accept)| accept.is_none());
+        for ((uri, _), expected) in json_requests.zip(expected) {
+            let response = send_with(&store, &RpcAdmission::default(), uri, None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let indices: Vec<&str> = json["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|sidecar| sidecar["index"].as_str().unwrap())
+                .collect();
+            assert_eq!(indices, expected, "{uri}");
+        }
+    }
+
+    /// A served body keeps its memory permit (medium for every sidecar
+    /// request, a few-column one included; large for blobs) until it has
+    /// been read to the end, or dropped unread, and never takes the other
+    /// one, while the job and recovery permits that built it are free as
+    /// soon as the response exists.
     #[tokio::test]
     async fn a_served_body_holds_memory_admission_until_read_or_dropped() {
         use crate::beacon::admission::AdmissionLimits;
@@ -987,31 +1295,238 @@ mod tests {
             jobs: 1,
             blob_reconstructions: 1,
             large_responses: 1,
+            medium_responses: 1,
             ..AdmissionLimits::default()
         });
 
-        for (uri, accept) in &requests {
-            let read = send_with(&store, &admission, uri, *accept).await;
-            assert_eq!(read.status(), StatusCode::OK, "{uri} {accept:?}");
-            assert_eq!(admission.large_responses.available(), 0, "{uri}");
-            assert_eq!(admission.jobs.available(), 1, "{uri}");
-            assert_eq!(admission.blob_reconstructions.available(), 1, "{uri}");
-            read.into_body().collect().await.unwrap();
-            assert_eq!(
-                admission.large_responses.available(),
-                1,
-                "released once read: {uri}"
-            );
+        let sidecars = requests.sidecars();
+        let held_by = [
+            (
+                &sidecars,
+                &admission.medium_responses,
+                &admission.large_responses,
+            ),
+            (
+                &requests.blobs,
+                &admission.large_responses,
+                &admission.medium_responses,
+            ),
+        ];
+        for (served, gate, other) in held_by {
+            for (uri, accept) in served {
+                let read = send_with(&store, &admission, uri, *accept).await;
+                assert_eq!(read.status(), StatusCode::OK, "{uri} {accept:?}");
+                assert_eq!(gate.available(), 0, "{uri}");
+                assert_eq!(other.available(), 1, "{uri}");
+                assert_eq!(admission.jobs.available(), 1, "{uri}");
+                assert_eq!(admission.blob_reconstructions.available(), 1, "{uri}");
+                read.into_body().collect().await.unwrap();
+                assert_eq!(gate.available(), 1, "released once read: {uri}");
 
-            let unread = send_with(&store, &admission, uri, *accept).await;
-            assert_eq!(unread.status(), StatusCode::OK, "{uri} {accept:?}");
-            assert_eq!(admission.large_responses.available(), 0, "{uri}");
-            drop(unread);
+                let unread = send_with(&store, &admission, uri, *accept).await;
+                assert_eq!(unread.status(), StatusCode::OK, "{uri} {accept:?}");
+                assert_eq!(gate.available(), 0, "{uri}");
+                drop(unread);
+                assert_eq!(gate.available(), 1, "released once dropped: {uri}");
+            }
+        }
+    }
+
+    /// A blob is written as `0x` and its lowercase hex, exactly as the hex
+    /// crate spells it, at every length the chunked writer splits
+    /// differently, a whole blob included.
+    #[test]
+    fn a_blob_is_written_as_prefixed_lowercase_hex() {
+        for len in [0usize, 1, 127, 128, 129, 256, 1000, preset::BYTES_PER_BLOB] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
             assert_eq!(
-                admission.large_responses.available(),
-                1,
-                "released once dropped: {uri}"
+                serde_json::to_string(&BlobHex(&bytes)).unwrap(),
+                format!("\"0x{}\"", hex::encode(&bytes)),
+                "{len} bytes"
             );
         }
+    }
+
+    /// The JSON and SSZ requests for a block's blobs, by hash and whole.
+    fn blob_uris(root: H256, commitments: &[KzgCommitment]) -> Vec<String> {
+        let base = format!("/eth/v1/beacon/blobs/0x{root:x}");
+        let first = format!(
+            "{base}?versioned_hashes=0x{:x}",
+            kzg_commitment_to_versioned_hash(&commitments[0])
+        );
+        vec![base, first]
+    }
+
+    /// Recovered blobs are kept: asked again, with the recovery gate full,
+    /// whole or by a hash, in either encoding, they are served from memory,
+    /// the same bytes as the first time, while a block not kept is refused
+    /// by that full gate.
+    #[tokio::test]
+    async fn repeated_blob_requests_are_served_from_the_cache() {
+        use crate::beacon::admission::Gate;
+        let blobs = [blob(12), blob(13)];
+        let mut store = store();
+        let (root, commitments, sidecars) = fulu_block_with(&mut store, &blobs, 0);
+        keep(&store, root, &sidecars, 0..64);
+        let (other, _, other_sidecars) = fulu_block_with(&mut store, &[blob(14)], 1);
+        keep(&store, other, &other_sidecars, 0..64);
+        let admission = RpcAdmission {
+            blob_reconstructions: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::default()
+        };
+        let uris = blob_uris(root, &commitments);
+        let mut first = Vec::new();
+        for accept in [None, Some(SSZ)] {
+            let response = send_with(&store, &admission, &uris[0], accept).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            first.push(response.into_body().collect().await.unwrap().to_bytes());
+        }
+        assert_eq!(admission.blobs.bytes(), 2 * preset::BYTES_PER_BLOB);
+
+        let _held = admission.blob_reconstructions.try_enter().unwrap();
+        for (accept, expected) in [None, Some(SSZ)].into_iter().zip(&first) {
+            let response = send_with(&store, &admission, &uris[0], accept).await;
+            assert_eq!(response.status(), StatusCode::OK, "{accept:?}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body, expected, "{accept:?}");
+        }
+        let subset = send_with(&store, &admission, &uris[1], None).await;
+        assert_eq!(subset.status(), StatusCode::OK, "a subset of the kept rows");
+        let body = subset.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(data(&body), hex_blobs(&[&blobs[0]]));
+
+        let refused = send_with(
+            &store,
+            &admission,
+            &format!("/eth/v1/beacon/blobs/0x{other:x}"),
+            None,
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Concurrent requests for the same blobs share one recovery: with the
+    /// recovery gate's one permit held and room for one request in its
+    /// queue, the first queues and leads and every other follows it, taking
+    /// no place in the queue, which would refuse them; once the permit is
+    /// free, all are served the same body.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_blob_requests_share_one_recovery() {
+        use crate::beacon::admission::Gate;
+        let blobs = [blob(15)];
+        let mut store = store();
+        let (root, _, sidecars) = fulu_block_with(&mut store, &blobs, 0);
+        keep(&store, root, &sidecars, 64..128);
+        let wait = std::time::Duration::from_secs(30);
+        let admission = RpcAdmission {
+            blob_reconstructions: Gate::new("test", 1, 1, wait),
+            large_responses: Gate::new("test", 16, 16, wait),
+            ..RpcAdmission::default()
+        };
+        let held = admission.blob_reconstructions.try_enter().unwrap();
+        let uri = format!("/eth/v1/beacon/blobs/0x{root:x}");
+        let requests: Vec<_> = (0..8)
+            .map(|_| {
+                let (store, admission, uri) = (store.clone(), admission.clone(), uri.clone());
+                tokio::spawn(async move {
+                    let response = send_with(&store, &admission, &uri, None).await;
+                    let status = response.status();
+                    let body = response.into_body().collect().await.unwrap().to_bytes();
+                    (status, body)
+                })
+            })
+            .collect();
+        for _ in 0..2000 {
+            if admission.blob_reconstructions.waiting() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            admission.blob_reconstructions.waiting(),
+            1,
+            "the leader queues"
+        );
+        // Room for the rest to arrive and follow while the leader waits.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(admission.blob_reconstructions.waiting(), 1, "and only it");
+        drop(held);
+        let mut bodies = Vec::new();
+        for request in requests {
+            let (status, body) = request.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "no request was refused");
+            bodies.push(body);
+        }
+        assert!(bodies.iter().all(|body| body == &bodies[0]));
+        assert_eq!(data(&bodies[0]), hex_blobs(&[&blobs[0]]));
+        assert_eq!(admission.blob_reconstructions.available(), 1);
+        assert_eq!(admission.blob_reconstructions.waiting(), 0);
+    }
+
+    /// Too few columns is a `404` that is never kept: once the missing
+    /// column arrives, the next request through the same admission recovers
+    /// the blob.
+    #[tokio::test]
+    async fn too_few_columns_is_never_kept() {
+        let blobs = [blob(16)];
+        let mut store = store();
+        let (root, _, sidecars) = fulu_block_with(&mut store, &blobs, 0);
+        keep(&store, root, &sidecars, 0..63);
+        let admission = RpcAdmission::default();
+        let uri = format!("/eth/v1/beacon/blobs/0x{root:x}");
+        let refused = send_with(&store, &admission, &uri, None).await;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        assert_eq!(admission.blobs.bytes(), 0);
+        let refused = send_with(&store, &admission, &uri, None).await;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND, "still too few");
+
+        keep(&store, root, &sidecars, 63..64);
+        let served = send_with(&store, &admission, &uri, None).await;
+        assert_eq!(served.status(), StatusCode::OK, "the 64th column arrived");
+        let body = served.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(data(&body), hex_blobs(&[&blobs[0]]));
+        assert_eq!(admission.blobs.bytes(), preset::BYTES_PER_BLOB);
+    }
+
+    /// A recovery takes the rows kept by the time it runs as they are, and
+    /// rebuilds only the others: a kept row (a stand-in, so it shows) comes
+    /// back unchanged beside the one recovered from the columns.
+    #[test]
+    fn a_recovery_rebuilds_only_the_rows_not_kept() {
+        let blobs = [blob(17), blob(18)];
+        let mut store = store();
+        let (root, commitments, sidecars) = fulu_block_with(&mut store, &blobs, 0);
+        keep(&store, root, &sidecars, 0..64);
+        let cache = BlobCache::default();
+        let stand_in: Arc<[u8]> = Arc::from(vec![0xAB; 8]);
+        cache.keep(root, 0, Arc::clone(&stand_in));
+        let recovered = cache
+            .recover(&store, root, SLOT, &commitments, &[0, 1])
+            .unwrap();
+        assert!(Arc::ptr_eq(&recovered[0], &stand_in));
+        assert_eq!(&recovered[1][..], &blobs[1][..]);
+        let kept = cache.cached(root, &[1]).expect("the recovered row is kept");
+        assert_eq!(&kept[0][..], &blobs[1][..]);
+    }
+
+    /// The cache never holds more than its byte budget: the oldest blobs go
+    /// first, the newest stay.
+    #[test]
+    fn the_blob_cache_is_bounded_by_bytes() {
+        let cache = BlobCache::default();
+        let blob: Arc<[u8]> = Arc::from(vec![0u8; preset::BYTES_PER_BLOB]);
+        let fits = BLOB_CACHE_MAX_BYTES / preset::BYTES_PER_BLOB;
+        let root = H256::repeat_byte(9);
+        for row in 0..fits + 12 {
+            cache.keep(root, row, Arc::clone(&blob));
+            assert!(cache.bytes() <= BLOB_CACHE_MAX_BYTES);
+        }
+        assert_eq!(cache.bytes(), fits * preset::BYTES_PER_BLOB);
+        assert!(cache.cached(root, &[0]).is_none(), "the oldest went");
+        assert!(cache.cached(root, &[11]).is_none());
+        assert!(
+            cache.cached(root, &[12, fits + 11]).is_some(),
+            "the newest stay"
+        );
     }
 }

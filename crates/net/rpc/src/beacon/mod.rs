@@ -26,6 +26,7 @@ pub(crate) mod builder_config;
 pub(crate) mod builder_flow;
 pub(crate) mod builder_preferences;
 pub(crate) mod builders;
+pub(crate) mod coalesce;
 pub(crate) mod config;
 pub(crate) mod debug;
 pub(crate) mod envelopes;
@@ -35,6 +36,7 @@ pub(crate) mod gloas_proposal;
 pub(crate) mod gloas_states;
 pub(crate) mod graffiti;
 pub(crate) mod headers;
+pub(crate) mod json_bytes;
 pub(crate) mod node;
 pub(crate) mod operations;
 pub(crate) mod pool;
@@ -151,7 +153,10 @@ pub(crate) fn encoded_body_response(
 /// `{"code": …, "message": …}`, deliberately not the lean surface's
 /// `{"error": …}`: they are two different APIs and each external consumer
 /// parses the shape its own specification names.
-#[derive(Debug)]
+///
+/// `Clone` so one shared computation's error can be handed to every request
+/// that waited on it (`coalesce::SingleFlight`).
+#[derive(Debug, Clone)]
 pub(crate) enum ApiError {
     BadRequest(&'static str),
     /// A 400 whose message names the offending input, which a fixed string
@@ -337,10 +342,12 @@ pub(crate) fn body_response(body: axum::body::Body, content_type: &'static str) 
 
 /// `value` as JSON bytes, or a `500` naming nothing about it.
 pub(crate) fn to_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, ApiError> {
-    serde_json::to_vec(value).map_err(|err| {
-        tracing::error!(%err, "Encoding a Beacon API response failed");
-        ApiError::Internal("encoding the response failed")
-    })
+    serde_json::to_vec(value).map_err(encoding_failed)
+}
+
+fn encoding_failed(err: serde_json::Error) -> ApiError {
+    tracing::error!(%err, "Encoding a Beacon API response failed");
+    ApiError::Internal("encoding the response failed")
 }
 
 /// Report an object the API accepted on the event stream, when the node has an
