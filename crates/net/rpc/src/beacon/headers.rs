@@ -82,16 +82,18 @@ fn storage_failed<E: std::fmt::Display>(err: E) -> ApiError {
 /// every entry: optimistic when any entry is, finalized when every entry is
 /// (and so not when there are none).
 ///
-/// The index is read first, on the blocking pool under the API's job gate.
-/// The usual answer is a block or two at one slot, a few kilobytes, so with
-/// at most [`MAX_HEADERS_WITHOUT_MEMORY_GATE`] blocks found the summaries are
-/// read and the body encoded in that same task, whose permit is released
-/// once the body exists. Every filter, and no filter (the head's slot), can
-/// still find any number of branches' blocks, so a listing past that many
-/// gives its permit back and is encoded under the medium-response gate
-/// (`RpcAdmission::run_medium_body`) instead: a `503` when that gate is full,
-/// and held under it until the body has been sent. The query is parsed
-/// before, so a malformed one is a `400` either way.
+/// The index is read first, on the blocking pool under the API's job gate,
+/// and that read stops one root past [`MAX_HEADERS_WITHOUT_MEMORY_GATE`]. The
+/// usual answer is a block or two at one slot, a few kilobytes, so with at
+/// most that many blocks found the summaries are read and the body encoded
+/// in that same task, whose permit is released once the body exists. Every
+/// filter, and no filter (the head's slot), can still find any number of
+/// branches' blocks, so a listing past that many keeps nothing it read and
+/// gives its permit back: the whole listing is then read and encoded under
+/// the medium-response gate (`RpcAdmission::run_medium_body`) instead, a
+/// `503` when that gate is full, and held under it until the body has been
+/// sent. The query is parsed before, so a malformed one is a `400` either
+/// way.
 async fn get_headers(
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
@@ -110,11 +112,12 @@ async fn get_headers(
 const MAX_HEADERS_WITHOUT_MEMORY_GATE: usize = 16;
 
 /// What the index lookup under the job gate hands back: the finished body,
-/// or, for a listing too long to encode without the medium-response gate,
-/// the roots it found.
+/// or word that the listing is too long to encode without the
+/// medium-response gate. That carries no roots, so nothing the lookup read
+/// is held while the request waits for its medium-response permit.
 enum Listing {
     Encoded(Vec<u8>),
-    Large(Vec<H256>),
+    Large,
 }
 
 async fn headers(
@@ -133,30 +136,36 @@ async fn headers(
     let listing = admission
         .jobs
         .run_blocking(move || {
-            let roots = header_roots(&lookup_store, slot, parent_root)?;
+            let limit = MAX_HEADERS_WITHOUT_MEMORY_GATE + 1;
+            let roots = header_roots(&lookup_store, slot, parent_root, limit)?;
             if roots.len() > MAX_HEADERS_WITHOUT_MEMORY_GATE {
-                return Ok(Listing::Large(roots));
+                return Ok(Listing::Large);
             }
             headers_body(&lookup_store, roots).map(Listing::Encoded)
         })
         .await??;
     let body = match listing {
         Listing::Encoded(bytes) => axum::body::Body::from(bytes),
-        Listing::Large(roots) => {
+        Listing::Large => {
             admission
-                .run_medium_body(move || headers_body(&store, roots))
+                .run_medium_body(move || {
+                    let roots = header_roots(&store, slot, parent_root, usize::MAX)?;
+                    headers_body(&store, roots)
+                })
                 .await?
         }
     };
     Ok(body_response(body, crate::JSON_CONTENT_TYPE))
 }
 
-/// The roots of every block [`get_headers`] lists for its filters, from the
-/// all-branch index; a `503` while that index is still being built.
+/// The roots of the first `limit` blocks [`get_headers`] lists for its
+/// filters, from the all-branch index, read no further than that; a `503`
+/// while that index is still being built.
 fn header_roots(
     store: &Store,
     slot: Option<u64>,
     parent_root: Option<H256>,
+    limit: usize,
 ) -> Result<Vec<H256>, ApiError> {
     if !store.api_index_state().map_err(storage_failed)?.complete {
         return Err(ApiError::ServiceUnavailable(
@@ -165,18 +174,17 @@ fn header_roots(
     }
     Ok(match (slot, parent_root) {
         (slot, Some(parent)) => store
-            .api_block_children(&parent)
+            .api_block_children_capped(&parent, slot, limit)
             .map_err(storage_failed)?
             .into_iter()
-            .filter(|(child_slot, _)| slot.is_none_or(|slot| slot == *child_slot))
             .map(|(_, root)| root)
             .collect(),
         (Some(slot), None) => store
-            .api_block_roots_at_slot(slot)
+            .api_block_roots_at_slot_capped(slot, limit)
             .map_err(storage_failed)?,
         (None, None) => match store.beacon_head() {
             Some((head_slot, _)) => store
-                .api_block_roots_at_slot(head_slot)
+                .api_block_roots_at_slot_capped(head_slot, limit)
                 .map_err(storage_failed)?,
             None => Vec::new(),
         },
@@ -762,6 +770,14 @@ mod tests {
         // The head and its siblings: exactly the bound, then one past it.
         let (at_bound, at_bound_fixture) = store_with_siblings(bound - 1);
         let (past_bound, past_bound_fixture) = store_with_siblings(bound);
+        // The same crowd plus one more child of the anchor, alone at the next
+        // slot: the index read is capped after the slot filter, so the
+        // anchor's many children at the head's slot never crowd it out or
+        // push its listing past the bound.
+        let (mut crowded, crowded_fixture) = store_with_siblings(bound);
+        let later = phase0_beacon_block(crowded_fixture.head_slot + 1, crowded_fixture.anchor_root);
+        let later_root = later.message_hash_tree_root();
+        crowded.insert_signed_block(later_root, later).unwrap();
 
         let held = admission.medium_responses.try_enter().unwrap();
         for query in queries(&at_bound_fixture) {
@@ -777,6 +793,15 @@ mod tests {
             let (status, _) = get(&past_bound, query.clone()).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{query}");
         }
+        let later_query = format!(
+            "?slot={}&parent_root=0x{:x}",
+            crowded_fixture.head_slot + 1,
+            crowded_fixture.anchor_root
+        );
+        let (status, json) = get(&crowded, later_query).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"][0]["root"], format!("0x{later_root:x}"));
+        assert_eq!(json["data"].as_array().unwrap().len(), 1);
         assert_eq!(
             get(&past_bound, "?slot=x".to_owned()).await.0,
             StatusCode::BAD_REQUEST

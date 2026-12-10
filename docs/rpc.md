@@ -1298,10 +1298,11 @@ index is still being backfilled over a directory written before it existed,
 the list could leave blocks out, so it is a `503` instead. The one top-level
 `execution_optimistic` is set when any entry is optimistic, and `finalized`
 when every entry is finalized (so not for an empty list). The index is read
-under the job gate, and a list of up to 16 blocks (the usual one, a block or
-two at a slot) is encoded there too; only a longer one, which takes many
-branches at one slot, is held under the medium-response gate until it has
-been sent, so a `503` when that gate is full (see
+under the job gate, stopping one block past 16, and a list of up to 16 blocks
+(the usual one, a block or two at a slot) is encoded there too. A longer one,
+which takes many branches at one slot, keeps nothing from that read: it is
+read whole and encoded under the medium-response gate, and held there until
+it has been sent, so a `503` when that gate is full (see
 [Admission and bounds](#admission-and-bounds)).
 
 `GET /eth/v2/beacon/blocks/{block_id}` with `Accept:

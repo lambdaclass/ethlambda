@@ -496,12 +496,24 @@ impl Store {
 
     /// Every indexed block root at `slot`, on any branch, in root order.
     pub fn api_block_roots_at_slot(&self, slot: u64) -> Result<Vec<H256>, Error> {
+        self.api_block_roots_at_slot_capped(slot, usize::MAX)
+    }
+
+    /// The first `limit` of [`Self::api_block_roots_at_slot`]'s roots: the
+    /// scan stops there, so a caller that only needs to know whether a slot
+    /// holds more than some count never reads or keeps the rest.
+    pub fn api_block_roots_at_slot_capped(
+        &self,
+        slot: u64,
+        limit: usize,
+    ) -> Result<Vec<H256>, Error> {
         let prefix = [SLOT, &slot.to_be_bytes()].concat();
         let view = self.backend_ref().begin_read().map_err(storage)?;
         let mut roots = Vec::new();
         for entry in view
             .prefix_iterator(Table::Metadata, &prefix)
             .map_err(storage)?
+            .take(limit)
         {
             let (key, _) = entry.map_err(storage)?;
             let root = key
@@ -516,16 +528,34 @@ impl Store {
     /// Every indexed child of `parent_root`, on any branch, as
     /// `(slot, root)` in slot order.
     pub fn api_block_children(&self, parent_root: &H256) -> Result<Vec<(u64, H256)>, Error> {
-        let prefix = [PARENT, &parent_root.0].concat();
+        self.api_block_children_capped(parent_root, None, usize::MAX)
+    }
+
+    /// The first `limit` of [`Self::api_block_children`]'s children, only
+    /// those at `slot` when one is given. The slot narrows the scanned key
+    /// prefix (a parent row's key is `parent || slot || root`) and the scan
+    /// stops at `limit`, so neither filter reads or keeps rows it drops.
+    pub fn api_block_children_capped(
+        &self,
+        parent_root: &H256,
+        slot: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<(u64, H256)>, Error> {
+        let mut prefix = [PARENT, &parent_root.0].concat();
+        let parent_prefix_len = prefix.len();
+        if let Some(slot) = slot {
+            prefix.extend_from_slice(&slot.to_be_bytes());
+        }
         let view = self.backend_ref().begin_read().map_err(storage)?;
         let mut children = Vec::new();
         for entry in view
             .prefix_iterator(Table::Metadata, &prefix)
             .map_err(storage)?
+            .take(limit)
         {
             let (key, _) = entry.map_err(storage)?;
             let rest = key
-                .get(prefix.len()..)
+                .get(parent_prefix_len..)
                 .filter(|rest| rest.len() == 40)
                 .ok_or_else(|| Error::CorruptIndex("parent index key".to_owned()))?;
             let slot = u64::from_be_bytes(rest[..8].try_into().expect("8 bytes"));

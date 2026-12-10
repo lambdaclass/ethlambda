@@ -3957,11 +3957,11 @@ impl Store {
     /// fork-choice tree walk and the `BlockRoots` index diff be written once
     /// for both.
     ///
-    /// On the beacon arm this reads the Beacon API's block summary row, and
-    /// decodes the whole block only for a block that row does not cover yet
-    /// (see [`block_fields`](Self::block_fields)). Callers walking a chain of
-    /// them should still build [`Store::block_index`] once instead, which
-    /// reads the same links out of `LiveChain`.
+    /// On the beacon arm this decodes the whole block to reach two fields,
+    /// unless `root` is the head [`Store::beacon_head`] last resolved (see
+    /// [`block_fields`](Self::block_fields)). Callers walking a chain of them
+    /// should build [`Store::block_index`] once instead, which reads the same
+    /// links out of `LiveChain`.
     pub fn block_entry(&self, root: &H256) -> Option<(u64, H256)> {
         self.block_fields(root)
             .map(|(slot, parent_root, _)| (slot, parent_root))
@@ -3974,7 +3974,7 @@ impl Store {
     /// a lean directory keeps a [`BlockHeader`] in `Table::BlockHeaders` and a
     /// beacon one the whole signed block, so the decode is what varies and the
     /// caller does not have to know which chain it is on. On the beacon arm
-    /// this reads the block's summary row, as [`block_entry`](Self::block_entry)
+    /// this decodes the whole block, as [`block_entry`](Self::block_entry)
     /// does.
     ///
     /// Both fields come out of one read, so a caller emitting them together
@@ -3997,15 +3997,16 @@ impl Store {
     /// field is already in hand once the row is decoded.
     ///
     /// A beacon block row is the whole signed block (~140 KiB on mainnet), so
-    /// the beacon arm tries two cheaper sources first: the head's fields kept
-    /// by [`Store::beacon_head`], when `root` is that head, and then the Beacon
-    /// API's block summary row (~200 bytes), which `insert_signed_block` writes
-    /// in the same batch as the block. Both carry the block's own fields, so
-    /// either answers exactly what the decode would. The block row is decoded
-    /// only for a block the summary does not cover yet (a directory written
-    /// before the index, until the backfill reaches it), or whose summary row
-    /// fails to read or decode: the block row is the source of truth, so a
-    /// bad index row costs the decode, never a wrong answer.
+    /// the beacon arm first tries the head's fields kept by
+    /// [`Store::beacon_head`], when `root` is that head: they were read from
+    /// this same `Table::BlockHeaders` row, so they answer exactly what the
+    /// decode would. Every other block is decoded from `Table::BlockHeaders`.
+    ///
+    /// The Beacon API's block summary row (`beacon_api_index`) is never read
+    /// here, even though it is smaller: fork choice, block import and the
+    /// chain events read their blocks through this, and consensus must answer
+    /// from the block row itself, never from an RPC index that could disagree
+    /// with it.
     fn block_fields(&self, root: &H256) -> Option<BlockFields> {
         if self.chain == Chain::Beacon {
             let cached = *self.head_block_fields.lock().unwrap();
@@ -4016,12 +4017,6 @@ impl Store {
             }
         }
         let view = self.backend.begin_read().expect("read view");
-        if self.chain == Chain::Beacon
-            && let Ok(Some(summary)) =
-                crate::beacon_api_index::indexed_block_summary_in(view.as_ref(), root)
-        {
-            return Some((summary.slot, summary.parent_root, summary.state_root));
-        }
         view.read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
             match self.chain {
                 Chain::Lean => {
@@ -13802,6 +13797,71 @@ mod tests {
             );
         }
 
+        /// The capped reads stop at their limit, and a slot given to the
+        /// children read narrows it before the limit applies, so children at
+        /// an earlier slot never use up the cap.
+        #[test]
+        fn capped_index_reads_stop_at_the_limit_after_the_slot_filter() {
+            let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+            let parent = H256::repeat_byte(7);
+            let mut insert = |slot: u64, proposer: u64| {
+                let SignedBeaconBlock::Phase0(mut block) = beacon_test_block(slot, parent) else {
+                    unreachable!("the helper builds a phase0 block");
+                };
+                block.message.proposer_index = proposer;
+                let block = SignedBeaconBlock::Phase0(block);
+                let root = block.message_hash_tree_root();
+                store.insert_signed_block(root, block).unwrap();
+                root
+            };
+            let at_five: Vec<H256> = (0..3).map(|proposer| insert(5, proposer)).collect();
+            let at_six: Vec<H256> = (0..2).map(|proposer| insert(6, proposer)).collect();
+
+            let all_at_five = store.api_block_roots_at_slot(5).unwrap();
+            assert_eq!(all_at_five.len(), at_five.len());
+            assert_eq!(
+                store.api_block_roots_at_slot_capped(5, 2).unwrap(),
+                all_at_five[..2]
+            );
+            assert!(
+                store
+                    .api_block_roots_at_slot_capped(5, 0)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let children = store.api_block_children(&parent).unwrap();
+            assert_eq!(children.len(), at_five.len() + at_six.len());
+            assert_eq!(
+                store.api_block_children_capped(&parent, None, 2).unwrap(),
+                children[..2]
+            );
+            let mut sixes: Vec<H256> = store
+                .api_block_children_capped(&parent, Some(6), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|(slot, root)| {
+                    assert_eq!(slot, 6);
+                    root
+                })
+                .collect();
+            sixes.sort();
+            let mut expected = at_six.clone();
+            expected.sort();
+            assert_eq!(sixes, expected);
+            let one_six = store
+                .api_block_children_capped(&parent, Some(6), 1)
+                .unwrap();
+            assert_eq!(one_six.len(), 1);
+            assert_eq!(one_six[0].0, 6, "the slot filter applies before the cap");
+            assert!(
+                store
+                    .api_block_children_capped(&parent, Some(7), usize::MAX)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
         /// A block written before the index has no summary row, but is still
         /// summarized from its block row: a missing row is not a missing block.
         #[test]
@@ -13835,45 +13895,71 @@ mod tests {
             batch.commit().expect("commit");
         }
 
-        /// A beacon block's slot, parent and state root come from its summary
-        /// row, without decoding the block; a block the index does not cover
-        /// yet is still answered, from its block row.
+        /// Points `root`'s Beacon API summary row at `other`'s fields, so the
+        /// index and the block row disagree about which block `root` is.
+        fn overwrite_summary(backend: &dyn StorageBackend, root: &H256, other: &SignedBeaconBlock) {
+            let entries = crate::beacon_api_index::block_entries(root, other);
+            let summary_row = entries.into_iter().take(1).collect();
+            let mut batch = backend.begin_write().expect("write batch");
+            batch.put_batch(Table::Metadata, summary_row).expect("put");
+            batch.commit().expect("commit");
+        }
+
+        /// A beacon block's slot, parent and state root come from its block
+        /// row in `BlockHeaders`, never from the Beacon API's summary row: a
+        /// summary that disagrees with the block is ignored, and only the
+        /// head's fields, read from that same block row, are kept in memory.
         #[test]
-        fn block_fields_are_read_from_the_summary_row() {
-            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
-            let mut store = beacon_test_store(Arc::clone(&backend));
+        fn block_fields_are_read_from_the_block_row_not_the_summary() {
+            let mut store = beacon_test_store_with_anchor();
+            let backend = Arc::clone(&store.backend);
             let parent = H256::repeat_byte(7);
-            let indexed = beacon_test_block(5, parent);
-            let indexed_root = indexed.message_hash_tree_root();
-            store.insert_signed_block(indexed_root, indexed).unwrap();
+            let block = beacon_test_block(5, parent);
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block).unwrap();
+
+            let liar = beacon_test_block(99, H256::repeat_byte(0xaa));
+            overwrite_summary(backend.as_ref(), &root, &liar);
             assert_eq!(
                 store
-                    .api_indexed_block_summary(&indexed_root)
+                    .api_indexed_block_summary(&root)
                     .unwrap()
-                    .map(|summary| summary.slot),
-                Some(5)
+                    .map(|summary| (summary.slot, summary.parent_root)),
+                Some((99, H256::repeat_byte(0xaa))),
+                "the summary row disagrees with the block"
             );
-
-            spoil_block_row(backend.as_ref(), &indexed_root);
-            assert_eq!(store.block_entry(&indexed_root), Some((5, parent)));
+            assert_eq!(store.block_entry(&root), Some((5, parent)));
             assert_eq!(
-                store.block_slot_and_state_root(&indexed_root),
+                store.block_slot_and_state_root(&root),
                 Some((5, H256::ZERO))
             );
 
-            // Without its summary row, the block row is decoded instead.
-            let unindexed = beacon_test_block(6, indexed_root);
-            let unindexed_root = unindexed.message_hash_tree_root();
-            store
-                .insert_signed_block(unindexed_root, unindexed)
-                .unwrap();
-            forget_index(backend.as_ref());
-            assert_eq!(
-                store.api_indexed_block_summary(&unindexed_root).unwrap(),
-                None
-            );
-            assert_eq!(store.block_entry(&unindexed_root), Some((6, indexed_root)));
+            // A summary row that does not decode is ignored the same way.
+            let mut batch = backend.begin_write().expect("write batch");
+            let garbage = vec![(
+                crate::beacon_api_index::block_entries(&root, &liar)
+                    .swap_remove(0)
+                    .0,
+                vec![0xff; 4],
+            )];
+            batch.put_batch(Table::Metadata, garbage).expect("put");
+            batch.commit().expect("commit");
+            assert!(store.api_indexed_block_summary(&root).is_err());
+            assert_eq!(store.block_entry(&root), Some((5, parent)));
             assert_eq!(store.block_entry(&H256::repeat_byte(9)), None);
+
+            // The head's fields are cached from its block row, not the
+            // disagreeing summary, and answered from memory while it stays put.
+            let head = make_canonical(&mut store, beacon_test_block(6, H256::ZERO));
+            overwrite_summary(backend.as_ref(), &head, &liar);
+            assert_eq!(store.beacon_head(), Some((6, head)));
+            spoil_block_row(backend.as_ref(), &head);
+            assert_eq!(store.beacon_head(), Some((6, head)));
+            assert_eq!(store.block_entry(&head), Some((6, H256::ZERO)));
+            assert_eq!(
+                store.block_slot_and_state_root(&head),
+                Some((6, H256::ZERO))
+            );
         }
 
         /// `beacon_head` keeps the head's fields against its root: while the
