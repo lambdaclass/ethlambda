@@ -2766,6 +2766,91 @@ pub(crate) mod tests {
         assert_eq!(plan.state.head_block_hash, H256::repeat_byte(7));
     }
 
+    /// A resumed pre-gloas store has lost its optimistic marker. The first
+    /// honest `SYNCING` response after restart must restore that marker before
+    /// validator-facing readers can treat the head as validated.
+    #[tokio::test]
+    async fn a_syncing_forkchoice_response_must_restore_a_missing_optimistic_marker() {
+        let (client, mock) =
+            mock_engine(status_json("SYNCING", None), status_json("SYNCING", None)).await;
+        let mut store = beacon_store(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(
+                H256::ZERO,
+                crate::tests::bare_block(0, H256::repeat_byte(0xcc)),
+            )
+            .expect("insert anchor block");
+        let block = crate::tests::fulu_block(H256::ZERO, 1, 0);
+        let block_root = block.message_hash_tree_root();
+        store
+            .insert_signed_block(block_root, block)
+            .expect("insert head block");
+        store.insert_beacon_el_block_hash(block_root, 1, H256::repeat_byte(7));
+        store
+            .update_checkpoints(ethlambda_storage::ForkCheckpoints::head_only(block_root))
+            .expect("make the execution block the head");
+
+        let mut server = beacon_server(store);
+        server.engine = Some(client);
+        assert!(!server.store.is_beacon_optimistic(block_root));
+
+        server.notify_forkchoice_updated().await;
+
+        assert!(
+            methods(&mock)
+                .iter()
+                .any(|method| method == "engine_forkchoiceUpdatedV3"),
+            "the honest execution client was asked about the resumed head"
+        );
+        assert!(
+            server.store.is_beacon_optimistic(block_root),
+            "SYNCING must restore the head's missing NOT_VALIDATED marker"
+        );
+    }
+
+    /// A head the execution client once answered `VALID` for stays validated
+    /// when it later answers `SYNCING` (resyncing after a restart, say): an
+    /// execution client never takes a `VALID` back.
+    #[tokio::test]
+    async fn a_syncing_forkchoice_response_leaves_a_validated_head_validated() {
+        let (client, mock) =
+            mock_engine(status_json("SYNCING", None), status_json("SYNCING", None)).await;
+        let mut store = beacon_store(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(
+                H256::ZERO,
+                crate::tests::bare_block(0, H256::repeat_byte(0xcc)),
+            )
+            .expect("insert anchor block");
+        let block = crate::tests::fulu_block(H256::ZERO, 1, 0);
+        let block_root = block.message_hash_tree_root();
+        store
+            .insert_signed_block(block_root, block)
+            .expect("insert head block");
+        store.insert_beacon_el_block_hash(block_root, 1, H256::repeat_byte(7));
+        store.record_execution_verdict(
+            block_root,
+            ethlambda_storage::beacon_api_index::ExecutionVerdict::Valid,
+        );
+        store
+            .update_checkpoints(ethlambda_storage::ForkCheckpoints::head_only(block_root))
+            .expect("make the execution block the head");
+
+        let mut server = beacon_server(store);
+        server.engine = Some(client);
+        assert!(!server.store.is_beacon_optimistic(block_root));
+
+        server.notify_forkchoice_updated().await;
+
+        assert!(
+            methods(&mock)
+                .iter()
+                .any(|method| method == "engine_forkchoiceUpdatedV3"),
+            "the honest execution client was asked about the resumed head"
+        );
+        assert!(!server.store.is_beacon_optimistic(block_root));
+    }
+
     #[tokio::test]
     #[cfg_attr(
         not(feature = "beacon-spec-tests"),
