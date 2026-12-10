@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-1a5d4528.js";
+            window.path_to_searchindex_js = "searchindex-8adab4e5.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -324,6 +324,7 @@ from a normal build.</p>
 <tr><td><code>--builder-fallback-skips</code></td><td><code>3</code></td><td>Build locally when more than this many consecutive slots right before the proposal had no block (the circuit breaker). Requires <code>--builder</code></td></tr>
 <tr><td><code>--builder-fallback-skips-per-epoch</code></td><td><code>8</code></td><td>Build locally when more than this many of the slots in the epoch’s worth before the proposal had no block. Requires <code>--builder</code></td></tr>
 <tr><td><code>--builder-fallback-epochs-since-finalization</code></td><td><code>3</code></td><td>Build locally when the proposal is more than this many epochs past the finalized checkpoint. Requires <code>--builder</code></td></tr>
+<tr><td><code>--allow-private-builder-urls</code></td><td>off</td><td>Let <code>POST /eth/v1/validator/builder_preferences</code> forward to builders whose addresses are not publicly routable: loopback, private (RFC 1918, IPv6 unique-local), link-local (where cloud metadata services sit), shared (CGNAT), documentation and other reserved ranges. Off, a builder URL resolving to any such address fails that entry, since the URLs come from the request and the node would otherwise open connections into its own network. For devnets whose builders sit on private addresses; warned of at startup. The other guards (http or https only, no credentials, query or fragment, no redirects or proxy, DNS pinned to the checked addresses, the time and size limits) hold either way. See <a href="./rpc.html#builder-preferences">Builder preferences</a></td></tr>
 </tbody>
 </table>
 </div>
@@ -1319,6 +1320,30 @@ epoch, the one its domain comes from. Like the subscriptions, the epoch’s full
 registration send starts after the slot’s block, and each chunk of it gets the
 same 2-second budget; a registration that fails to sign is left out until the
 next epoch’s send.</p>
+<p>From gloas, each builder in a validator’s builder configuration (see the
+keymanager’s <a href="#builder-configuration"><code>builder_config</code></a>) is sent with the
+proposer’s <code>BuilderRequestAuth</code> for the slot, which the signer signs as
+<code>BUILDER_REQUEST_AUTH</code>:</p>
+<pre><code class="language-json">{
+  "type": "BUILDER_REQUEST_AUTH",
+  "signingRoot": "0x…",
+  "builder_request_auth": {
+    "version": "GLOAS",
+    "data": { "data": "0x…", "slot": "123456" }
+  }
+}
+</code></pre>
+<p>with no <code>fork_info</code>, the same shape Lighthouse and Prysm send: its domain,
+<code>DOMAIN_BUILDER_REQUEST_AUTH</code> (<code>0x0B000001</code>), is computed like a registration’s,
+from the genesis fork version under a zero validators root. One signature is
+asked for per distinct <code>data</code>, alongside the RANDAO reveal, within a budget
+of its own, 250 ms rather than the duties’ 2 s: the whole proposal, envelope
+included, has to fit before the attesters’ deadline, and an authorization is
+optional. A local key signs in well under a millisecond and a healthy signer
+in tens of them; a builder whose authorization is not signed in time (or that
+a signer refuses, such as one that does not know the type yet) is left out of
+that block request, with a warning, and the block is asked for without it. Not slashable,
+and not held back by doppelganger protection, like a registration.</p>
 <p>A remote key is declared in <code>validator_definitions.yml</code> with <code>type: web3signer</code> and a <code>url</code> where a local entry has <code>type: local_keystore</code> and its
 two keystore paths:</p>
 <pre><code class="language-yaml">- enabled: true
@@ -1412,6 +1437,9 @@ give one validator its own value in place of the command line’s default:</p>
 </tbody>
 </table>
 </div>
+<p>It also serves <code>GET</code>, <code>POST</code> and <code>DELETE</code> on
+<code>/eth/v1/validator/{pubkey}/builder_config</code>; see
+<a href="#builder-configuration">Builder configuration</a>.</p>
 <p><strong>These persist.</strong> Each is written onto the validator’s entry in
 <code>validator_definitions.yml</code> (<code>suggested_fee_recipient</code>, <code>graffiti</code>, <code>gas_limit</code>,
 Lighthouse’s layout, so a file Lighthouse wrote loads here with the three in
@@ -1453,6 +1481,98 @@ returns the deleted keys’ records as a minimal EIP-3076 interchange, answering
 <code>not_active</code> for a key that is gone but still has a record.</p>
 <p>The specification requires TLS. This binds to <code>--http-address</code>, loopback by
 default; exposing it further means putting a TLS terminator in front.</p>
+<h3 id="builder-configuration"><a class="header" href="#builder-configuration">Builder configuration</a></h3>
+<p><code>GET</code>, <code>POST</code> and <code>DELETE /eth/v1/validator/{pubkey}/builder_config</code>
+(keymanager-APIs <code>builder_config.yaml</code>) set what a validator’s gloas block
+requests ask of builders: the <code>min_bid</code> and <code>builder_boost_factor</code> p2p bids are
+weighed with, and the <code>builders</code> a bid is requested from (each entry’s <code>url</code>,
+and optionally its <code>auth_data</code>, <code>builder_pubkeys</code>, <code>max_execution_payment</code>,
+<code>min_bid</code> and <code>builder_boost_factor</code>). Integers are quoted decimal strings and
+byte strings <code>0x</code> hex, as in the specification.</p>
+<ul>
+<li><strong><code>GET</code></strong> answers <code>{"data": …}</code>, the configuration the key runs with, every
+field filled in: top-level <code>min_bid</code> and <code>builder_boost_factor</code> from the key,
+else <code>--builder-min-bid</code> and <code>--builder-boost-factor</code> (<code>0</code> and <code>100</code> unless
+given; <code>2^64 - 1</code> with <code>--prefer-builder-proposals</code>); <code>builders</code> from the key,
+else none (this client has no flag naming builders); per entry, <code>min_bid</code> and
+<code>builder_boost_factor</code> from the entry, else the resolved top-level ones,
+<code>max_execution_payment</code> from the entry, else <code>0</code>, <code>auth_data</code> from the entry,
+else the <a href="#default-auth-data">default derived from its URL</a>, and
+<code>builder_pubkeys</code> from the entry, else <code>[]</code>. Under <code>--self-build-only</code> every
+key answers <code>min_bid</code> <code>2^64 - 1</code>, a factor of <code>0</code> and no builders, which is
+what its block requests carry.</li>
+<li><strong><code>POST</code></strong> replaces the key’s configuration in full, never merging it with
+the one before, and answers <code>202</code>. Every field and entry is validated first,
+and one bad entry stores nothing (<code>400</code>, naming the field, never echoing a
+URL or auth data): at most 64 <code>builders</code>; each <code>url</code> required, at most 2048
+bytes, <code>http</code> or <code>https</code> with a host (credentials in it are accepted, as the
+specification’s own examples have them, and never logged); <code>auth_data</code>
+<code>0x</code> and 1 to 4096 bytes of hex; at most 64 <code>builder_pubkeys</code>, each a valid
+BLS key; every integer a <code>Uint64</code>; no two entries with the same <code>url</code> and
+the same effective <code>auth_data</code> (an omitted one counts as its default, and
+hex is compared as bytes, so <code>0xAB</code> and <code>0xab</code> are one). The body must be a
+JSON object of at most 2 MiB; an unknown field is a <code>400</code> rather than
+ignored. <code>{}</code> sets
+nothing, so it removes the key’s configuration, as <code>DELETE</code> does;
+<code>{"builders": []}</code> is a configuration naming no builders, so only p2p bids
+compete. Under <code>--self-build-only</code> the configuration is still stored, for
+when the client runs without the flag, and a warning says it has no effect
+until then.</li>
+<li><strong><code>DELETE</code></strong> removes the key’s configuration, so it follows the client’s
+again, and answers <code>204</code> whether or not it had one.</li>
+</ul>
+<p>Each route is a <code>400</code> for a malformed key and a <code>404</code> for one this client does
+not hold. Like the other proposer settings, the configuration is written onto
+the key’s entry in <code>validator_definitions.yml</code> before memory changes, under
+the same lock and with the same answers for a failed or unflushed write. It is
+stored in the specification’s own text form, only the fields that were set:</p>
+<pre><code class="language-yaml">- enabled: true
+  voting_public_key: "0x9612…0d07"
+  type: local_keystore
+  voting_keystore_path: /keys/0x9612…0d07/voting-keystore.json
+  voting_keystore_password_path: /secrets/0x9612…0d07
+  builder_config:
+    min_bid: '10000000'
+    builders:
+    - url: https://builder-a.example.com
+      max_execution_payment: '250000000'
+    - url: https://builder-b.example.com
+      auth_data: '0x1234567890abcdef'
+</code></pre>
+<p>The field is this client’s, not Lighthouse’s (whose <code>builder_*</code> fields are not
+read). A file without it loads unchanged and is written back without it; one
+written by hand is held to the <code>POST</code> rules at startup, and a bad one refuses
+the start, naming the entry and the field. A re-imported key keeps the
+configuration its entry carried, and deleting a key, local or remote, drops it
+with the key’s other settings.</p>
+<p>From gloas, each block request carries the key’s resolved configuration in
+<code>produceBlockV4</code>’s <code>BuilderConfig</code>, every builder with the proposer’s
+<code>BuilderRequestAuth</code> signed for the slot (see
+<a href="#remote-signing-web3signer">Remote signing</a> for a key in a remote signer). An
+ethlambda beacon node does not ask builders for bids over HTTP yet, so today
+the top-level <code>min_bid</code> and <code>builder_boost_factor</code> are what take effect there.</p>
+<h4 id="default-auth-data"><a class="header" href="#default-auth-data">Default auth data</a></h4>
+<p>An entry without <code>auth_data</code> authenticates with builder-specs’ default: the
+URL’s host, lowercased and in ASCII (an internationalized domain in punycode),
+an IPv4 address as a dotted quad, and an IPv6 address in brackets, compressed
+as RFC 5952 writes it, in hex groups only (never the mixed IPv4 form). Scheme,
+credentials, port, path, query and fragment are dropped:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>URL</th><th>Default auth data</th></tr>
+</thead>
+<tbody>
+<tr><td><code>https://builder.example.com/</code></td><td><code>builder.example.com</code></td></tr>
+<tr><td><code>HTTPS://Builder.Example.com:443/bids?x=1</code></td><td><code>builder.example.com</code></td></tr>
+<tr><td><code>https://builder.example.com:8080</code></td><td><code>builder.example.com</code></td></tr>
+<tr><td><code>https://user:pw@builder.example.com/</code></td><td><code>builder.example.com</code></td></tr>
+<tr><td><code>https://10.0.0.5:18550/eth/v1/builder</code></td><td><code>10.0.0.5</code></td></tr>
+<tr><td><code>https://[0:0:0:0:0:0:0:1]:8443/</code></td><td><code>[::1]</code></td></tr>
+<tr><td><code>https://[::ffff:192.0.2.1]/</code></td><td><code>[::ffff:c000:201]</code></td></tr>
+</tbody>
+</table>
+</div>
 <h3 id="graffiti"><a class="header" href="#graffiti">Graffiti</a></h3>
 <p>A block’s graffiti comes from the first of these that has one for the
 proposing validator, Lighthouse’s order:</p>

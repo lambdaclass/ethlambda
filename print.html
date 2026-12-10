@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-1a5d4528.js";
+            window.path_to_searchindex_js = "searchindex-8adab4e5.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -5050,6 +5050,7 @@ from a normal build.</p>
 <tr><td><code>--builder-fallback-skips</code></td><td><code>3</code></td><td>Build locally when more than this many consecutive slots right before the proposal had no block (the circuit breaker). Requires <code>--builder</code></td></tr>
 <tr><td><code>--builder-fallback-skips-per-epoch</code></td><td><code>8</code></td><td>Build locally when more than this many of the slots in the epoch’s worth before the proposal had no block. Requires <code>--builder</code></td></tr>
 <tr><td><code>--builder-fallback-epochs-since-finalization</code></td><td><code>3</code></td><td>Build locally when the proposal is more than this many epochs past the finalized checkpoint. Requires <code>--builder</code></td></tr>
+<tr><td><code>--allow-private-builder-urls</code></td><td>off</td><td>Let <code>POST /eth/v1/validator/builder_preferences</code> forward to builders whose addresses are not publicly routable: loopback, private (RFC 1918, IPv6 unique-local), link-local (where cloud metadata services sit), shared (CGNAT), documentation and other reserved ranges. Off, a builder URL resolving to any such address fails that entry, since the URLs come from the request and the node would otherwise open connections into its own network. For devnets whose builders sit on private addresses; warned of at startup. The other guards (http or https only, no credentials, query or fragment, no redirects or proxy, DNS pinned to the checked addresses, the time and size limits) hold either way. See <a href="#builder-preferences">Builder preferences</a></td></tr>
 </tbody>
 </table>
 </div>
@@ -6045,6 +6046,30 @@ epoch, the one its domain comes from. Like the subscriptions, the epoch’s full
 registration send starts after the slot’s block, and each chunk of it gets the
 same 2-second budget; a registration that fails to sign is left out until the
 next epoch’s send.</p>
+<p>From gloas, each builder in a validator’s builder configuration (see the
+keymanager’s <a href="#builder-configuration"><code>builder_config</code></a>) is sent with the
+proposer’s <code>BuilderRequestAuth</code> for the slot, which the signer signs as
+<code>BUILDER_REQUEST_AUTH</code>:</p>
+<pre><code class="language-json">{
+  "type": "BUILDER_REQUEST_AUTH",
+  "signingRoot": "0x…",
+  "builder_request_auth": {
+    "version": "GLOAS",
+    "data": { "data": "0x…", "slot": "123456" }
+  }
+}
+</code></pre>
+<p>with no <code>fork_info</code>, the same shape Lighthouse and Prysm send: its domain,
+<code>DOMAIN_BUILDER_REQUEST_AUTH</code> (<code>0x0B000001</code>), is computed like a registration’s,
+from the genesis fork version under a zero validators root. One signature is
+asked for per distinct <code>data</code>, alongside the RANDAO reveal, within a budget
+of its own, 250 ms rather than the duties’ 2 s: the whole proposal, envelope
+included, has to fit before the attesters’ deadline, and an authorization is
+optional. A local key signs in well under a millisecond and a healthy signer
+in tens of them; a builder whose authorization is not signed in time (or that
+a signer refuses, such as one that does not know the type yet) is left out of
+that block request, with a warning, and the block is asked for without it. Not slashable,
+and not held back by doppelganger protection, like a registration.</p>
 <p>A remote key is declared in <code>validator_definitions.yml</code> with <code>type: web3signer</code> and a <code>url</code> where a local entry has <code>type: local_keystore</code> and its
 two keystore paths:</p>
 <pre><code class="language-yaml">- enabled: true
@@ -6138,6 +6163,9 @@ give one validator its own value in place of the command line’s default:</p>
 </tbody>
 </table>
 </div>
+<p>It also serves <code>GET</code>, <code>POST</code> and <code>DELETE</code> on
+<code>/eth/v1/validator/{pubkey}/builder_config</code>; see
+<a href="#builder-configuration">Builder configuration</a>.</p>
 <p><strong>These persist.</strong> Each is written onto the validator’s entry in
 <code>validator_definitions.yml</code> (<code>suggested_fee_recipient</code>, <code>graffiti</code>, <code>gas_limit</code>,
 Lighthouse’s layout, so a file Lighthouse wrote loads here with the three in
@@ -6179,6 +6207,98 @@ returns the deleted keys’ records as a minimal EIP-3076 interchange, answering
 <code>not_active</code> for a key that is gone but still has a record.</p>
 <p>The specification requires TLS. This binds to <code>--http-address</code>, loopback by
 default; exposing it further means putting a TLS terminator in front.</p>
+<h3 id="builder-configuration"><a class="header" href="#builder-configuration">Builder configuration</a></h3>
+<p><code>GET</code>, <code>POST</code> and <code>DELETE /eth/v1/validator/{pubkey}/builder_config</code>
+(keymanager-APIs <code>builder_config.yaml</code>) set what a validator’s gloas block
+requests ask of builders: the <code>min_bid</code> and <code>builder_boost_factor</code> p2p bids are
+weighed with, and the <code>builders</code> a bid is requested from (each entry’s <code>url</code>,
+and optionally its <code>auth_data</code>, <code>builder_pubkeys</code>, <code>max_execution_payment</code>,
+<code>min_bid</code> and <code>builder_boost_factor</code>). Integers are quoted decimal strings and
+byte strings <code>0x</code> hex, as in the specification.</p>
+<ul>
+<li><strong><code>GET</code></strong> answers <code>{"data": …}</code>, the configuration the key runs with, every
+field filled in: top-level <code>min_bid</code> and <code>builder_boost_factor</code> from the key,
+else <code>--builder-min-bid</code> and <code>--builder-boost-factor</code> (<code>0</code> and <code>100</code> unless
+given; <code>2^64 - 1</code> with <code>--prefer-builder-proposals</code>); <code>builders</code> from the key,
+else none (this client has no flag naming builders); per entry, <code>min_bid</code> and
+<code>builder_boost_factor</code> from the entry, else the resolved top-level ones,
+<code>max_execution_payment</code> from the entry, else <code>0</code>, <code>auth_data</code> from the entry,
+else the <a href="#default-auth-data">default derived from its URL</a>, and
+<code>builder_pubkeys</code> from the entry, else <code>[]</code>. Under <code>--self-build-only</code> every
+key answers <code>min_bid</code> <code>2^64 - 1</code>, a factor of <code>0</code> and no builders, which is
+what its block requests carry.</li>
+<li><strong><code>POST</code></strong> replaces the key’s configuration in full, never merging it with
+the one before, and answers <code>202</code>. Every field and entry is validated first,
+and one bad entry stores nothing (<code>400</code>, naming the field, never echoing a
+URL or auth data): at most 64 <code>builders</code>; each <code>url</code> required, at most 2048
+bytes, <code>http</code> or <code>https</code> with a host (credentials in it are accepted, as the
+specification’s own examples have them, and never logged); <code>auth_data</code>
+<code>0x</code> and 1 to 4096 bytes of hex; at most 64 <code>builder_pubkeys</code>, each a valid
+BLS key; every integer a <code>Uint64</code>; no two entries with the same <code>url</code> and
+the same effective <code>auth_data</code> (an omitted one counts as its default, and
+hex is compared as bytes, so <code>0xAB</code> and <code>0xab</code> are one). The body must be a
+JSON object of at most 2 MiB; an unknown field is a <code>400</code> rather than
+ignored. <code>{}</code> sets
+nothing, so it removes the key’s configuration, as <code>DELETE</code> does;
+<code>{"builders": []}</code> is a configuration naming no builders, so only p2p bids
+compete. Under <code>--self-build-only</code> the configuration is still stored, for
+when the client runs without the flag, and a warning says it has no effect
+until then.</li>
+<li><strong><code>DELETE</code></strong> removes the key’s configuration, so it follows the client’s
+again, and answers <code>204</code> whether or not it had one.</li>
+</ul>
+<p>Each route is a <code>400</code> for a malformed key and a <code>404</code> for one this client does
+not hold. Like the other proposer settings, the configuration is written onto
+the key’s entry in <code>validator_definitions.yml</code> before memory changes, under
+the same lock and with the same answers for a failed or unflushed write. It is
+stored in the specification’s own text form, only the fields that were set:</p>
+<pre><code class="language-yaml">- enabled: true
+  voting_public_key: "0x9612…0d07"
+  type: local_keystore
+  voting_keystore_path: /keys/0x9612…0d07/voting-keystore.json
+  voting_keystore_password_path: /secrets/0x9612…0d07
+  builder_config:
+    min_bid: '10000000'
+    builders:
+    - url: https://builder-a.example.com
+      max_execution_payment: '250000000'
+    - url: https://builder-b.example.com
+      auth_data: '0x1234567890abcdef'
+</code></pre>
+<p>The field is this client’s, not Lighthouse’s (whose <code>builder_*</code> fields are not
+read). A file without it loads unchanged and is written back without it; one
+written by hand is held to the <code>POST</code> rules at startup, and a bad one refuses
+the start, naming the entry and the field. A re-imported key keeps the
+configuration its entry carried, and deleting a key, local or remote, drops it
+with the key’s other settings.</p>
+<p>From gloas, each block request carries the key’s resolved configuration in
+<code>produceBlockV4</code>’s <code>BuilderConfig</code>, every builder with the proposer’s
+<code>BuilderRequestAuth</code> signed for the slot (see
+<a href="#remote-signing-web3signer">Remote signing</a> for a key in a remote signer). An
+ethlambda beacon node does not ask builders for bids over HTTP yet, so today
+the top-level <code>min_bid</code> and <code>builder_boost_factor</code> are what take effect there.</p>
+<h4 id="default-auth-data"><a class="header" href="#default-auth-data">Default auth data</a></h4>
+<p>An entry without <code>auth_data</code> authenticates with builder-specs’ default: the
+URL’s host, lowercased and in ASCII (an internationalized domain in punycode),
+an IPv4 address as a dotted quad, and an IPv6 address in brackets, compressed
+as RFC 5952 writes it, in hex groups only (never the mixed IPv4 form). Scheme,
+credentials, port, path, query and fragment are dropped:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>URL</th><th>Default auth data</th></tr>
+</thead>
+<tbody>
+<tr><td><code>https://builder.example.com/</code></td><td><code>builder.example.com</code></td></tr>
+<tr><td><code>HTTPS://Builder.Example.com:443/bids?x=1</code></td><td><code>builder.example.com</code></td></tr>
+<tr><td><code>https://builder.example.com:8080</code></td><td><code>builder.example.com</code></td></tr>
+<tr><td><code>https://user:pw@builder.example.com/</code></td><td><code>builder.example.com</code></td></tr>
+<tr><td><code>https://10.0.0.5:18550/eth/v1/builder</code></td><td><code>10.0.0.5</code></td></tr>
+<tr><td><code>https://[0:0:0:0:0:0:0:1]:8443/</code></td><td><code>[::1]</code></td></tr>
+<tr><td><code>https://[::ffff:192.0.2.1]/</code></td><td><code>[::ffff:c000:201]</code></td></tr>
+</tbody>
+</table>
+</div>
 <h3 id="graffiti"><a class="header" href="#graffiti">Graffiti</a></h3>
 <p>A block’s graffiti comes from the first of these that has one for the
 proposing validator, Lighthouse’s order:</p>
@@ -6533,7 +6653,8 @@ caller’s next one.</li>
 <code>/eth/v1/validator/sync_committee_subscriptions</code> join gossip subnets on
 request, which costs bandwidth and CPU until the slot or epoch the caller
 named. A sync committee subscription is capped at the end of the next sync
-committee period; an attestation subnet’s is not capped.</li>
+committee period; an attestation subnet’s is capped at the last slot of the
+latest epoch duties are served for.</li>
 <li><strong>How many custody groups the node holds.</strong> Both
 <code>beacon_committee_subscriptions</code> (every entry’s, an aggregator’s or not) and
 <code>prepare_beacon_proposer</code> record every validator index they name as attached
@@ -6772,8 +6893,10 @@ surface rather than sitting beside it; a <code>/lean/v0</code> path on a beacon 
 <tr><td><code>GET</code>, <code>POST</code></td><td><code>/eth/v1/beacon/pool/bls_to_execution_changes</code></td><td>JSON</td><td>The pool’s <code>SignedBLSToExecutionChange</code>s; POST takes an array</td></tr>
 <tr><td><code>POST</code></td><td><code>/eth/v1/beacon/pool/payload_attestations</code></td><td><em>(status only)</em></td><td>Validate, pool and gossip <code>PayloadAttestationMessage</code>s (gloas; JSON or SSZ body)</td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v1/beacon/pool/payload_attestations</code></td><td>JSON / SSZ</td><td>The pool’s votes as aggregated <code>PayloadAttestation</code>s (gloas)</td></tr>
-<tr><td><code>POST</code></td><td><code>/eth/v1/validator/beacon_committee_subscriptions</code></td><td><em>(status only)</em></td><td>Aggregators’ entries join their committee’s subnet; every entry’s validator counts as attached, for validator custody</td></tr>
-<tr><td><code>GET</code></td><td><code>/eth/v2/validator/aggregate_attestation</code></td><td>JSON</td><td>The pooled votes for a data root and committee, aggregated</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/beacon_committee_subscriptions</code></td><td><em>(status only)</em></td><td>Aggregators’ entries join their committee’s subnet, for at most the epochs duties are served for; every entry’s known validator counts as attached, for validator custody</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v2/validator/aggregate_attestation</code></td><td>JSON or SSZ</td><td>The pooled votes for a data root and committee, aggregated</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/beacon_committee_selections</code></td><td><em>(status only)</em></td><td>Distributed-validator middleware’s endpoint: always <code>501</code></td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/sync_committee_selections</code></td><td><em>(status only)</em></td><td>Distributed-validator middleware’s endpoint: always <code>501</code></td></tr>
 <tr><td><code>POST</code></td><td><code>/eth/v2/validator/aggregate_and_proofs</code></td><td><em>(status only)</em></td><td>Validate and gossip <code>SignedAggregateAndProof</code>s (JSON or SSZ body)</td></tr>
 <tr><td><code>POST</code></td><td><code>/eth/v1/beacon/pool/sync_committees</code></td><td><em>(status only)</em></td><td>Validate, pool and gossip <code>SyncCommitteeMessage</code>s</td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v1/validator/sync_committee_contribution</code></td><td>JSON</td><td>The pooled messages for <code>(slot, subcommittee_index, beacon_block_root)</code>, aggregated</td></tr>
@@ -6787,12 +6910,13 @@ surface rather than sitting beside it; a <code>/lean/v0</code> path on a beacon 
 <tr><td><code>POST</code></td><td><code>/eth/v1/beacon/execution_payload_envelopes</code></td><td><em>(status only)</em></td><td>Gossip a signed envelope and its data columns (gloas; JSON or SSZ body)</td></tr>
 <tr><td><code>POST</code></td><td><code>/eth/v1/beacon/execution_payload_bids</code></td><td><em>(status only)</em></td><td>Validate, pool and gossip a builder’s <code>SignedExecutionPayloadBid</code> (gloas; JSON or SSZ body)</td></tr>
 <tr><td><code>POST</code></td><td><code>/eth/v1/validator/proposer_preferences</code></td><td><em>(status only)</em></td><td>Validate, cache and gossip <code>SignedProposerPreferences</code> (gloas; JSON or SSZ body)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/builder_preferences</code></td><td><em>(status only)</em></td><td>Forward each entry’s <code>BuilderPreferencesRequest</code> to the builder its <code>url</code> names (gloas; JSON or SSZ body; see <a href="#builder-preferences">Builder preferences</a>)</td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v1/beacon/proposer_preferences</code></td><td>JSON / SSZ</td><td>The signed preferences the node holds for proposal slots not yet past (from gossip and the POST above), narrowed by <code>?slot</code> and <code>?dependent_root</code>, versioned <code>gloas</code></td></tr>
 <tr><td><code>POST</code></td><td><code>/eth/v1/beacon/states/{state_id}/builders</code></td><td>JSON</td><td>The gloas builder registry, filtered by id and status</td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v1/beacon/states/{state_id}/ptc</code></td><td>JSON / SSZ</td><td>The payload timeliness committee of <code>?slot</code> (default: the state’s slot), from the state’s <code>ptc_window</code>; a slot before gloas or outside the window is a <code>400</code></td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v1/beacon/states/{state_id}/builder_pending_payments</code></td><td>JSON / SSZ</td><td>The gloas state’s <code>builder_pending_payments</code>, versioned</td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v1/beacon/states/{state_id}/builder_pending_withdrawals</code></td><td>JSON / SSZ</td><td>The gloas state’s <code>builder_pending_withdrawals</code>, versioned</td></tr>
-<tr><td><code>POST</code></td><td><code>/eth/v1/validator/prepare_beacon_proposer</code></td><td><em>(status only)</em></td><td>Record each validator’s fee recipient for block production (see below), and that it is attached, for validator custody</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/prepare_beacon_proposer</code></td><td><em>(status only)</em></td><td>Record each known validator’s fee recipient for block production (see below), and that it is attached, for validator custody</td></tr>
 <tr><td><code>POST</code></td><td><code>/eth/v1/validator/register_validator</code></td><td><em>(status only)</em></td><td>Forwards builder registrations of active or pending validators to <code>--builder</code>, and sets their fee recipients</td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v1/events</code></td><td>SSE</td><td>Live stream of chain events (see below)</td></tr>
 </tbody>
@@ -6865,7 +6989,18 @@ optimistic head is a <code>503</code>: the Beacon API requires one whenever the
 answer’s <code>beacon_block_root</code> has not been validated by the execution client,
 and the head is always that root here. So is every request on a node run
 without an execution client, whose blocks are never marked optimistic
-because nothing validates them.
+because nothing validates them. A query without a <code>slot</code>, or with a value
+that is not an unsigned integer, is a <code>400</code> in the Beacon API’s
+<code>{code, message}</code> shape. A node with no head block yet answers <code>503</code>.
+Those checks need no state and run first. The answer is computed on a
+blocking thread, since a slot in an epoch the head has not reached advances
+the head state across the boundary, and every validator client asks for the
+same slot at once (the next epoch’s first one included), so the computation
+is shared: requests for a head root and slot already being computed wait for
+that computation’s answer and start nothing. At most 4 distinct pairs are
+computed at once; a request that would start a fifth is a <code>503</code> at once.
+A computation keeps its place among the four until it ends, even when every
+request for it has given up, and nothing is kept once it ends.
 <code>committee_index</code> is optional and ignored: from electra on every committee of
 a slot attests to the same data. <code>data.index</code> is <code>0</code> before gloas. At a gloas
 slot it is the payload-present flag: <code>0</code> when the head block is from the
@@ -6913,15 +7048,31 @@ Every entry’s validator, aggregator or not, is also recorded as attached to
 this node, as <code>prepare_beacon_proposer</code>‘s are: the p2p layer sizes its
 custody by the attached validators’ effective balance once an epoch, and
 forgets a validator not named again for two epochs (see
-<a href="#validator-custody">Validator custody</a>).</p>
+<a href="#validator-custody">Validator custody</a>). An index the head
+state’s registry does not hold is skipped, silently, so the record never
+grows past the registry with indices a caller made up.</p>
+<p>How long a subscription holds is bounded: the subnet is the one the entry’s
+own slot names, but the node stays on it until at most the last slot of the
+latest epoch it serves duties for (one past the wall clock’s, or the head’s),
+so a request naming a slot far ahead cannot pin a subnet for longer than a
+duty could need; an entry whose slot has already passed joins nothing. Every
+entry must name a committee that can exist (<code>committees_at_slot</code> between 1
+and <code>MAX_COMMITTEES_PER_SLOT</code>, <code>committee_index</code> below it), or the whole
+request is a <code>400</code> and nothing is joined or recorded.</p>
 </li>
 <li>
 <p><strong><code>aggregate_attestation</code></strong> answers from the pool: every vote held for the
 data root and committee, as electra’s <code>Attestation</code> with the BLS aggregate of
 their signatures; at a gloas slot the answer is <code>{version: "gloas", data}</code>
-with gloas’s <code>Attestation</code> (the same JSON shape). JSON only. <code>404</code> when
-nothing is held, and <code>503</code> when the block the votes name is optimistic,
-whether or not it is the head, or when no execution client is configured.</p>
+with gloas’s <code>Attestation</code> (the same JSON shape). <code>Accept: application/octet-stream</code> answers the bare SSZ container instead (gloas’s at
+a gloas slot, electra’s before); both encodings carry
+<code>Eth-Consensus-Version</code>. <code>Accept</code> is negotiated by weight and by the most
+specific range naming each type (<code>application/json;q=0, application/*</code>
+serves SSZ), and one refusing both encodings, or naming neither, is a
+<code>406</code>. A missing or malformed query parameter is a <code>400</code> in the Beacon
+API’s shape. <code>404</code> when nothing is held, and <code>503</code> when the
+block the votes name is optimistic, whether or not it is the head, or when
+no execution client is configured.</p>
 </li>
 <li>
 <p><strong><code>aggregate_and_proofs</code></strong> checks each aggregate with the same
@@ -6956,7 +7107,11 @@ next slot’s block is asked for. Entries more than an epoch old are dropped
 once a slot.</p>
 </li>
 <li>
-<p><strong><code>prepare_beacon_proposer</code></strong> records each validator’s fee recipient, in
+<p><strong><code>prepare_beacon_proposer</code></strong> skips, without an error (the Beacon API
+forbids one for an unknown validator), every index the head state’s
+registry does not hold, so the map stays bounded by the registry; a
+validator client repeats the call, so a validator whose deposit is processed
+later is recorded then. It records each other validator’s fee recipient, in
 memory, so a restart forgets it and the node builds its own payloads for
 <code>beacon --fallback-fee-recipient</code> (the zero address without it) until the
 next call. ethlambda’s validator client repeats the call every slot, as
@@ -7166,8 +7321,11 @@ reveals its payload, and this node serves both halves for a block it builds
 itself. It may instead build on a builder’s bid it holds in the shared builder
 market (see <a href="#builder-market">Builder market</a>); then the builder, not this node,
 reveals the payload. The builder-API path (a bid requested from a builder’s URL
-through the <code>BuilderConfig</code>’s <code>builders</code> entries) is not implemented: those
-entries are decoded and not consulted.</p>
+through the <code>BuilderConfig</code>’s <code>builders</code> entries) is not implemented yet
+(tracked in issue #929): those entries are decoded and not consulted.
+<code>ethlambda validator</code> already sends them, each with the proposer’s
+<code>SignedBuilderRequestAuth</code> for the slot, from the key’s resolved builder
+configuration (see the keymanager’s <code>builder_config</code> in <a href="#command-line">CLI</a>).</p>
 <p><strong><code>POST /eth/v4/validator/blocks/{slot}</code></strong> (<code>produceBlockV4</code>):</p>
 <div class="table-wrapper">
 <table>
@@ -7175,9 +7333,9 @@ entries are decoded and not consulted.</p>
 <tr><th></th><th></th></tr>
 </thead>
 <tbody>
-<tr><td>Query</td><td><code>randao_reveal</code> (required), <code>include_payload</code> (required, <code>true</code> or <code>false</code>), <code>graffiti</code> (optional, 32-byte hex), <code>skip_randao_verification</code> (accepted, ignored)</td></tr>
-<tr><td>Request headers</td><td><code>Eth-Consensus-Version</code> is optional but must be <code>gloas</code> when present. <code>Accept: application/octet-stream</code> for SSZ, JSON otherwise</td></tr>
-<tr><td>Body</td><td>A <code>BuilderConfig</code>, JSON or SSZ with <code>Content-Type: application/octet-stream</code>: <code>min_bid</code> and <code>builder_boost_factor</code> (govern the bids seen over p2p) and <code>builders</code> (up to 64 entries, decoded and ignored). Integers are quoted strings, as everywhere in the Beacon API. A missing or undecodable one is a <code>400</code></td></tr>
+<tr><td>Query</td><td><code>randao_reveal</code> (required), <code>include_payload</code> (required, <code>true</code> or <code>false</code>), <code>graffiti</code> (optional, 32-byte hex), <code>skip_randao_verification</code> (optional, a flag without a value: <code>randao_reveal</code> must then be the point at infinity, and is not verified; a value, or a real reveal with the flag, is a <code>400</code>)</td></tr>
+<tr><td>Request headers</td><td><code>Eth-Consensus-Version</code> is optional, but when present must be <code>gloas</code>: another fork, or a value naming none, is a <code>400</code>. <code>Content-Type</code> is <code>application/json</code> (also the reading of none) or <code>application/octet-stream</code>, in any letter case; anything else is a <code>415</code>. <code>Accept: application/octet-stream</code> for SSZ, JSON otherwise</td></tr>
+<tr><td>Body</td><td>A <code>BuilderConfig</code>, JSON or SSZ: <code>min_bid</code> and <code>builder_boost_factor</code> (govern the bids seen over p2p) and <code>builders</code> (up to 64 entries, each with its <code>SignedBuilderRequestAuth</code>; decoded and not consulted, see above). Integers are quoted strings, as everywhere in the Beacon API. A missing or undecodable one is a <code>400</code></td></tr>
 <tr><td><code>200</code> SSZ</td><td>Self-built with <code>include_payload=true</code>: <code>BlockContents</code> (<code>block</code>, <code>execution_payload_envelope</code>, <code>kzg_proofs</code>, <code>blobs</code>). Otherwise, and for every bid-won block, the bare <code>gloas::BeaconBlock</code></td></tr>
 <tr><td><code>200</code> JSON</td><td><code>{version: "gloas", consensus_block_value, execution_payload_value, execution_payload_included, data}</code>, where <code>data</code> is the same container as the SSZ body</td></tr>
 <tr><td>Response headers</td><td><code>Eth-Consensus-Version: gloas</code>, <code>Eth-Execution-Payload-Included</code> (<code>true</code> or <code>false</code>; always <code>false</code> for a bid-won block), <code>Eth-Execution-Payload-Value</code> (wei, decimal; a bid’s value times <code>10^9</code> when it won), <code>Eth-Consensus-Block-Value</code> (always <code>0</code>: the comparison is of execution payload values only). No <code>Eth-Builder-Url</code>: that is for builder-API bids</td></tr>
@@ -7227,7 +7385,24 @@ serves the cached unsigned envelope, for a client that asked for the block with
 <code>ExecutionPayloadEnvelope</code> on <code>Accept: application/octet-stream</code>, with
 <code>Eth-Consensus-Version: gloas</code>. <code>404</code> when nothing is cached for the pair
 (unknown, or older than the previous slot); <code>400</code> for an unparseable slot or
-root.</p>
+root. The cache holds the productions of two slots, the highest one asked for
+and the one before it, at most 16 of them and 128 MiB of envelopes, blobs and
+proofs, since a caller can ask for any number of productions within a slot.
+Cache pressure never fails <code>produceBlockV4</code>: a production the cache cannot
+hold is still answered <code>200</code>, with a warning logged, and is only not cached,
+so its envelope must be published with its blobs (<code>include_payload=true</code>,
+then <code>Eth-Blob-Data-Included: true</code>). That is a production for a slot older
+than the two live ones, one larger than 128 MiB on its own, and one made with
+<code>skip_randao_verification</code> that finds no room. Productions made with
+<code>skip_randao_verification</code>, which anyone can ask for, evict each other oldest
+first and never evict or downgrade one whose <code>randao_reveal</code> was verified;
+they are evicted first to make room for a verified one. A verified production
+that still finds no room evicts the oldest verified ones (earlier slot first,
+then the order they were made in), so it is always cached. A reveal only
+names a proposer and an epoch, and anyone can read it off the proposer’s
+first gossiped block of the epoch, so replaying it can still rotate a held
+verified production out of the cache; it can never make <code>produceBlockV4</code>
+fail. An envelope is read from the cache shared, not copied.</p>
 <p><strong><code>POST /eth/v1/beacon/execution_payload_envelopes</code></strong> takes the signed envelope,
 as JSON or SSZ by <code>Content-Type</code> (any other is a <code>415</code>; teku’s validator client
 posts JSON, nimbus posts the bare envelope as JSON and the contents as SSZ,
@@ -7305,7 +7480,58 @@ quoted. An id naming no builder is omitted. <code>exited</code> is a set
 <code>400</code> for a malformed body, id or status, or a pre-gloas state; <code>404</code> for an
 unknown state. The Beacon API defines no <code>GET</code> form.</li>
 </ul>
-<p><code>POST /eth/v1/validator/builder_preferences</code> is not served (<code>404</code>).</p>
+<h3 id="builder-preferences"><a class="header" href="#builder-preferences">Builder preferences</a></h3>
+<p><strong><code>POST /eth/v1/validator/builder_preferences</code></strong> (gloas) takes a JSON array, or
+the SSZ <code>List[BuilderPreferencesEntry, MAX_BUILDER_ENTRIES * (MIN_SEED_LOOKAHEAD + 1) * SLOTS_PER_EPOCH]</code>
+(4096 on the mainnet preset), of <code>{proposer_pubkey, url, auth, max_execution_payment}</code>
+entries, and submits each to the builder its <code>url</code> names as builder-specs’
+<code>submitBuilderPreferences</code>: <code>POST {url}/eth/v1/builder/builder_preferences/{proposer_pubkey}</code>
+with <code>Eth-Consensus-Version: gloas</code> and the JSON body
+<code>{preferences: {max_execution_payment}, auth}</code>, <code>auth</code> forwarded exactly as
+received. A builder’s <code>202</code> is success.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th></th></tr>
+</thead>
+<tbody>
+<tr><td>Request headers</td><td><code>Eth-Consensus-Version: gloas</code> (required: missing or anything else is a <code>400</code>). <code>Content-Type</code> <code>application/json</code> (or none) or <code>application/octet-stream</code>; anything else is a <code>415</code></td></tr>
+<tr><td><code>200</code></td><td>Every entry was accepted by its builder</td></tr>
+<tr><td><code>400</code></td><td>An empty list or more entries than the list holds (refused before any entry past the limit is decoded: in SSZ from the first offset alone, in JSON as soon as one more element follows the limit’s worth, that element only skipped over; the message names the limit), a body that does not decode, or one or more entries not accepted: <code>{code, message, failures: [{index, message}]}</code>, the others still submitted. An entry fails on its own for a URL that is not <code>http</code>/<code>https</code> with a host, carries credentials, a query or a fragment, an empty <code>auth.message.data</code>, an address that is not publicly routable (below), a builder that answers anything but <code>202</code> (its message, at most 256 characters of the first 8 KiB, control characters blanked), a transport error, or the batch deadline</td></tr>
+<tr><td><code>503</code></td><td>The node is syncing, or four submissions are already being forwarded. Both are answered before the body is read</td></tr>
+</tbody>
+</table>
+</div>
+<p>The URLs come from the request, so this endpoint opens connections to hosts a
+caller chooses. It is bounded on every side:</p>
+<ul>
+<li><strong>Where.</strong> Unless the node runs with <code>--allow-private-builder-urls</code> (a devnet
+whose builders sit on private addresses), every address a builder’s host
+stands for must be publicly routable: loopback, private (RFC 1918, IPv6
+unique-local), link-local (cloud metadata services included), shared
+(CGNAT), documentation, benchmarking, multicast, broadcast and other
+reserved ranges are refused, and so are IPv6 forms that embed one of them
+(<code>::ffff:127.0.0.1</code>, NAT64). An IP literal is checked as it is. A host name
+is resolved once per submission, when its builder’s first entry goes out
+(2 s timeout, the wait for a lookup slot included), and every other entry
+for that builder reuses the answer, a failed one too; a name with any
+non-public address among its answers is refused whole, and the connection
+is pinned to the addresses that passed, so a later DNS answer (rebinding)
+cannot send it elsewhere. Redirects are not followed and no proxy is used.</li>
+<li><strong>How much.</strong> At most four submissions are forwarded at once, each with at
+most 16 requests in flight. An admitted submission’s body must arrive within
+10 s (else a <code>400</code>), so a caller that stalls mid-body cannot hold one of the
+four. Each request builds its own HTTP client, which keeps no idle
+connection: a connection closes once its answer is read, so a submission
+holds at most 16 connections and none outlives its request. A builder whose name is slow to resolve holds up only
+its own entries. System DNS lookups run on blocking threads, at most 16 at
+once across every submission; one that outlives its timeout keeps its slot
+until it returns, so slow lookups cannot pile up threads. A connection gets
+2 s, a request 5 s, and a whole submission 15 s; an entry not answered by
+then fails as timed out.</li>
+<li><strong>What comes back.</strong> At most 8 KiB of a builder’s error body is read.
+Neither the URL nor the auth data is logged or echoed in a failure.</li>
+</ul>
 <h3 id="sync-committee"><a class="header" href="#sync-committee">Sync committee</a></h3>
 <p>All four endpoints are JSON only (beacon-APIs lists no SSZ body for them), and
 read integers quoted or bare. All share one <code>SharedSyncCommitteePool</code>, which
@@ -7368,7 +7594,9 @@ a client can ask every epoch. A gloas head state answers from its
 <code>ptc_window</code>; an epoch the head has not caught up to, or the first gloas epoch
 under a fulu head, is answered from a copy of the head state advanced to the
 epoch’s first slot, crossing the gloas upgrade where it falls, on a blocking
-thread. A gloas epoch more than one before the head state’s is a <code>400</code>.
+thread. A gloas epoch more than one before the head state’s is a <code>400</code>. An
+older pre-gloas epoch is still an empty <code>200</code> while its <code>dependent_root</code> is
+in the head state’s root window, and a <code>400</code> once it is not.
 The gloas fork epoch is a <code>400</code> until its first slot has started by the wall
 clock, allowing <code>MAXIMUM_GOSSIP_CLOCK_DISPARITY</code> (500 ms), while the head is
 still before it: its committee is computed at the fork from the effective
@@ -7458,8 +7686,10 @@ object that may arrive late or never, and two rules share the flag:</p>
 <ul>
 <li>an <strong>envelope</strong> response is optimistic iff that payload’s verdict is not
 <code>VALID</code> (an unrecorded verdict reads as <code>NOT_VALIDATED</code>);</li>
-<li>a <strong>block, header, state or finality-checkpoints</strong> response for a gloas block
-is optimistic iff the latest FULL payload the block builds on is not <code>VALID</code>.
+<li>a <strong>block, header, state, finality-checkpoints or duties</strong> response for a
+gloas block (the duties’ flag is about their head block: proposer, attester,
+sync and PTC duties alike) is optimistic iff the latest FULL payload the
+block builds on is not <code>VALID</code>.
 The walk starts at the block’s parent: if the block’s bid names the parent’s
 payload as its parent block hash it reads the parent’s verdict, and otherwise
 it steps back to the parent and repeats. A pre-gloas block on the way reads
@@ -11757,8 +11987,14 @@ compares the best one with the local build under the top-level <code>min_bid</co
 so a factor of 100 is parity). The local build wins a tie, and
 <code>shouldOverrideBuilder</code> from the execution client is honored. With no
 execution client, or a failed local build, the best viable bid is taken.</li>
-<li><strong>What it does not do:</strong> the <code>builders</code> entries are decoded and ignored, so
-no builder is asked for a bid over HTTP and no <code>Eth-Builder-Url</code> is returned.
+<li><strong>What it does not do:</strong> the <code>builders</code> entries are decoded and not
+consulted, so no builder is asked for a bid over HTTP and no
+<code>Eth-Builder-Url</code> is returned (tracked in issue #929). The validator client
+side is done: <code>ethlambda validator</code> resolves each key’s builder configuration
+(keymanager <code>builder_config</code>) and sends every builder in it with the
+proposer’s <code>SignedBuilderRequestAuth</code> for the slot, so a beacon node that does
+ask builders gets what it needs, and this one will once #929 lands. Its
+<code>builder_preferences</code> forwarding is served (<code>POST /eth/v1/validator/builder_preferences</code>).
 Gossip bids are not filtered by <code>builder_pubkeys</code> either, since the Beacon API
 puts that list on each entry and it governs only that entry’s own bid.
 <code>Eth-Consensus-Block-Value</code> stays <code>0</code>, because the consensus reward is not
@@ -11774,6 +12010,23 @@ the bid’s.</li>
 API client is a separate crate with its own failure modes and timeouts, and
 is left for a later phase for gloas. Fulu’s builder API (MEV-Boost) is now
 served (<code>produceBlockV3</code> and <code>blinded_blocks</code>); gloas’s is not.</li>
+</ul>
+<h2 id="builder_preferences-only-publicly-routable-builders-by-default"><a class="header" href="#builder_preferences-only-publicly-routable-builders-by-default"><code>builder_preferences</code>: only publicly routable builders by default</a></h2>
+<ul>
+<li><strong>The specification:</strong> <code>POST /eth/v1/validator/builder_preferences</code> has the
+beacon node submit each entry to the builder its <code>url</code> names, and answer
+<code>200</code> when every one was accepted.</li>
+<li><strong>ethlambda:</strong> the same, within an egress policy: a builder whose host
+resolves to any address that is not publicly routable (loopback, private,
+link-local, shared, documentation and other reserved ranges, IPv6 forms
+embedding one) fails that entry, unless the node runs with
+<code>--allow-private-builder-urls</code>. A URL with credentials, a query or a
+fragment fails too, redirects are not followed, and a submission is bounded
+in concurrency and time (see <a href="#builder-preferences">rpc.md</a>).</li>
+<li><strong>Why:</strong> the URLs come from the request, so without the check a caller could
+have the node open connections into its own network (cloud metadata
+services, admin ports). Builders on public networks are unaffected; a devnet
+opts in.</li>
 </ul>
 <h2 id="builder-bids-the-fee-recipient-is-not-checked"><a class="header" href="#builder-bids-the-fee-recipient-is-not-checked">Builder bids: the fee recipient is not checked</a></h2>
 <ul>
@@ -11942,18 +12195,19 @@ concurrently, so recording compares the count with the limit again under
 the market’s lock, and the limit holds however many of one builder’s bids
 are in validation at once. A configurable minimum increment is a follow-up.</li>
 </ul>
-<h2 id="skip_randao_verification-is-ignored"><a class="header" href="#skip_randao_verification-is-ignored"><code>skip_randao_verification</code> is ignored</a></h2>
+<h2 id="skip_randao_verification-takes-no-value"><a class="header" href="#skip_randao_verification-takes-no-value"><code>skip_randao_verification</code> takes no value</a></h2>
 <ul>
-<li><strong>The specification:</strong> <code>produceBlockV4</code>’s <code>skip_randao_verification</code> lets a
-caller skip the node’s check of <code>randao_reveal</code>; when it is set, the reveal
-must be the point at infinity.</li>
-<li><strong>ethlambda:</strong> the parameter is accepted and not honored. The block’s state
-root comes from running it through the state transition, which verifies the
-reveal, so the endpoint checks the reveal against the slot’s proposer up front
-and answers <code>400</code> (<code>invalid randao_reveal</code>) for one that does not verify,
-infinity included.</li>
-<li><strong>Consequence:</strong> a caller cannot get a block without a real reveal. Every
-caller this client knows of (including its own validator client) sends one.</li>
+<li><strong>The specification:</strong> <code>produceBlockV3</code>’s and <code>produceBlockV4</code>’s
+<code>skip_randao_verification</code> lets a caller skip the node’s check of
+<code>randao_reveal</code>; when it is set, the reveal must be the point at infinity.</li>
+<li><strong>ethlambda:</strong> honored, read the way Lighthouse reads it: the flag is
+present without a value (<code>?skip_randao_verification</code> or
+<code>?skip_randao_verification=</code>), and the reveal must then be the point at
+infinity, which is not verified. A value (<code>=true</code> included) is a <code>400</code>
+rather than a guess, and so is the flag with a real reveal, which would
+otherwise produce a block against a reveal nothing checked. Without the flag
+the reveal is checked against the slot’s proposer up front, a <code>400</code>
+(<code>invalid randao_reveal</code>) when it does not verify.</li>
 </ul>
 <h2 id="a-pre-gloas-head-counts-as-full-in-attestation_dataindex"><a class="header" href="#a-pre-gloas-head-counts-as-full-in-attestation_dataindex">A pre-gloas head counts as FULL in <code>attestation_data.index</code></a></h2>
 <ul>
