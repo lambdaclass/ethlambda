@@ -6,7 +6,7 @@
 //! beacon node sent: the wire representation is a transport detail, and the
 //! chain only ever agrees about the merkle root.
 
-use ethlambda_types::beacon::builder::ValidatorRegistrationV1;
+use ethlambda_types::beacon::builder::{BuilderRequestAuth, ValidatorRegistrationV1};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::constants::{
     DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_BUILDER,
@@ -31,7 +31,8 @@ use ethlambda_types::beacon::primitives::{
 // `AttestationData`, `Checkpoint`, `Fork` and `SigningData` all live in
 // `containers::shared`, verified against `containers/shared.rs:158,120,97,220`.
 use ethlambda_types::beacon::signing::{
-    compute_builder_domain, compute_domain, compute_epoch_at_slot, compute_signing_root,
+    compute_builder_domain, compute_builder_request_auth_domain, compute_domain,
+    compute_epoch_at_slot, compute_signing_root,
 };
 
 use std::collections::HashMap;
@@ -201,10 +202,9 @@ where
             .unwrap_or_else(|_| {
                 Err(Error::Signing {
                     pubkey,
-                    reason: format!(
-                        "no signature within the {}s signing budget",
-                        budget.as_secs()
-                    ),
+                    // `{:?}` so a sub-second budget reads as one ("250ms"),
+                    // not as "0s".
+                    reason: format!("no signature within the {budget:?} signing budget"),
                 })
             })
     }))
@@ -1064,6 +1064,41 @@ impl SigningContext {
         .await
     }
 
+    /// A gloas builder request authorization's signature, under
+    /// `compute_builder_request_auth_domain(genesis_fork_version)`: builder-specs'
+    /// `compute_domain(DOMAIN_BUILDER_REQUEST_AUTH)`, the genesis fork version
+    /// and a zero validators root, so one authorization verifies at every fork.
+    ///
+    /// Not slashable and not withheld by doppelganger protection, like a
+    /// builder registration: it commits to nothing about the chain, only
+    /// authorizes a builder to answer a bid request (or take preferences) for
+    /// `auth.slot`. A remote signer is told no fork, for the same reason as a
+    /// registration (Web3Signer's `BUILDER_REQUEST_AUTH`).
+    pub async fn sign_builder_request_auth(
+        &self,
+        store: &RwLock<ValidatorStore>,
+        pubkey: &BlsPubkey,
+        auth: &BuilderRequestAuth,
+    ) -> Result<BlsSignature> {
+        let domain = compute_builder_request_auth_domain(self.config().genesis_fork_version);
+        let root = compute_signing_root(auth.hash_tree_root(), domain);
+        // The epoch is only read for a block; an authorization has none.
+        self.sign_under(
+            store,
+            pubkey,
+            root,
+            0,
+            None,
+            SigningBody::BuilderRequestAuth {
+                builder_request_auth: Versioned {
+                    version: ForkName::Gloas.as_str().to_uppercase(),
+                    data: auth,
+                },
+            },
+        )
+        .await
+    }
+
     /// A proposer preferences message's signature, under
     /// `DOMAIN_PROPOSER_PREFERENCES` at the fork version of the proposal
     /// epoch itself.
@@ -1737,6 +1772,52 @@ mod tests {
             context.domain(DOMAIN_BEACON_BUILDER, 0),
         );
         assert!(!verify(&pubkey, &signature, envelope_root));
+    }
+
+    fn request_auth(slot: Slot) -> BuilderRequestAuth {
+        BuilderRequestAuth {
+            data: b"builder.example.com".to_vec().try_into().unwrap(),
+            slot,
+        }
+    }
+
+    /// A builder request authorization verifies under builder-specs' domain:
+    /// `0x0B000001` and the genesis fork version's data root with a zero
+    /// validators root, pinned to its bytes, and under neither the
+    /// registration domain nor this chain's validators root.
+    #[tokio::test]
+    async fn a_builder_request_auth_is_signed_under_its_own_application_domain() {
+        use ethlambda_types::beacon::constants::DOMAIN_BUILDER_REQUEST_AUTH;
+
+        let (store, pubkey) = store_with_key();
+        let context = context_with_validators_root();
+        let auth = request_auth(9);
+
+        let signature = context
+            .sign_builder_request_auth(&store, &pubkey, &auth)
+            .await
+            .expect("signs");
+
+        let domain = compute_builder_request_auth_domain(Config::mainnet().genesis_fork_version);
+        assert_eq!(
+            hex::encode(domain),
+            "0b000001f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a9"
+        );
+        assert!(verify(
+            &pubkey,
+            &signature,
+            compute_signing_root(auth.hash_tree_root(), domain)
+        ));
+        for other in [
+            compute_builder_domain(Config::mainnet().genesis_fork_version),
+            context.domain(DOMAIN_BUILDER_REQUEST_AUTH, 0),
+        ] {
+            let root = compute_signing_root(auth.hash_tree_root(), other);
+            assert!(!verify(&pubkey, &signature, root));
+        }
+        // The slot is part of what is signed.
+        let next_slot = compute_signing_root(request_auth(10).hash_tree_root(), domain);
+        assert!(!verify(&pubkey, &signature, next_slot));
     }
 
     /// A config whose gloas fork starts at epoch 500000, fulu being active
@@ -2565,6 +2646,38 @@ mod tests {
                 serde_json::to_value(root).expect("root")
             );
             assert_eq!(body["validator_registration"]["gas_limit"], "36000000");
+        }
+
+        /// A builder request authorization for a key in a remote signer:
+        /// Web3Signer's `BUILDER_REQUEST_AUTH`, told no fork, its root the one
+        /// the local key's would be.
+        #[tokio::test]
+        async fn a_builder_request_auth_is_signed_by_the_remote_signer_and_told_no_fork() {
+            let (fake, url) = serve(Answer::Signature).await;
+            let (store, pubkey) = remote_store(&url);
+            let context = context_with_validators_root();
+            let auth = request_auth(77);
+
+            let signature = context
+                .sign_builder_request_auth(&store, &pubkey, &auth)
+                .await
+                .expect("signs");
+            let root = compute_signing_root(
+                auth.hash_tree_root(),
+                compute_builder_request_auth_domain(context.config().genesis_fork_version),
+            );
+            assert!(verify(&pubkey, &signature, root));
+
+            let requests = fake.requests.lock().expect("lock");
+            let body = &requests[0].1;
+            assert_eq!(body["type"], "BUILDER_REQUEST_AUTH");
+            assert!(body.get("fork_info").is_none(), "got {body}");
+            assert_eq!(
+                body["signingRoot"],
+                serde_json::to_value(root).expect("root")
+            );
+            assert_eq!(body["builder_request_auth"]["version"], "GLOAS");
+            assert_eq!(body["builder_request_auth"]["data"]["slot"], "77");
         }
 
         /// The registration service signs each chunk on the blocking pool, a

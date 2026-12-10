@@ -402,6 +402,21 @@ pub(crate) struct MainnetOptions {
     )]
     pub(crate) custody_group_count: u64,
 
+    /// Run as a supernode: custody every custody group
+    /// (`NUMBER_OF_CUSTODY_GROUPS`), so every column of every block.
+    ///
+    /// The same as `--custody-group-count 128`, which it cannot be combined
+    /// with: the node subscribes to all 128 `data_column_sidecar` subnets,
+    /// advertises `cgc=128` in its ENR and `MetaData`, and stores and serves
+    /// every column. A node custodying every column, whichever way it got
+    /// there (this flag, the count, or its validators raising it), also
+    /// rebuilds a block's missing columns once it holds half of them and
+    /// publishes the rebuilt ones, as fulu's "Reconstruction and
+    /// cross-seeding" asks of it. It costs storage and bandwidth in
+    /// proportion: every column of every block within the retention window.
+    #[arg(long, conflicts_with = "custody_group_count")]
+    pub(crate) supernode: bool,
+
     /// How far behind the wall clock a block must be before it may be imported
     /// optimistically on age alone.
     ///
@@ -520,6 +535,33 @@ pub(crate) struct MainnetOptions {
     /// finalized checkpoint.
     #[arg(long, default_value_t = ethlambda_rpc::FallbackThresholds::DEFAULT.epochs_since_finalization, requires = "builder")]
     pub(crate) builder_fallback_epochs_since_finalization: u64,
+
+    /// Let `POST /eth/v1/validator/builder_preferences` forward to builders
+    /// whose addresses are not publicly routable: loopback, private (RFC 1918,
+    /// IPv6 unique-local), link-local (where cloud metadata services sit),
+    /// shared (CGNAT), documentation and other reserved ranges.
+    ///
+    /// Off by default: the builder URLs come from the request, so without the
+    /// check a caller could have this node open connections into its own
+    /// network. For a devnet whose builders sit on private addresses. Every
+    /// other guard (http or https only, no credentials, no redirects, no
+    /// proxy, the time and size limits) holds either way.
+    #[arg(long)]
+    pub(crate) allow_private_builder_urls: bool,
+}
+
+impl MainnetOptions {
+    /// The custody group count the operator asked for: every group with
+    /// `--supernode`, else `--custody-group-count`. A floor, like the flag
+    /// itself: the validators attached to the node can raise it (see
+    /// `beacon::startup_custody`).
+    pub(crate) fn effective_custody_group_count(&self) -> u64 {
+        if self.supernode {
+            ethlambda_types::beacon::constants::NUMBER_OF_CUSTODY_GROUPS
+        } else {
+            self.custody_group_count
+        }
+    }
 }
 
 /// `--builder`'s value, refused while the flags are parsed unless it is an
@@ -1598,6 +1640,30 @@ mod tests {
         assert_eq!(beacon.mainnet.builder_fallback_skips, 5);
         assert_eq!(beacon.mainnet.builder_fallback_skips_per_epoch, 12);
         assert_eq!(beacon.mainnet.builder_fallback_epochs_since_finalization, 2);
+    }
+
+    /// `--allow-private-builder-urls` is off unless given, needs no
+    /// `--builder` (the builders it concerns come from requests), and is a
+    /// beacon flag: `node` refuses it.
+    #[test]
+    fn private_builder_urls_are_refused_unless_allowed() {
+        assert!(
+            !parse_beacon(beacon_args())
+                .mainnet
+                .allow_private_builder_urls
+        );
+
+        let mut args = beacon_args();
+        args.push("--allow-private-builder-urls");
+        assert!(parse_beacon(args).mainnet.allow_private_builder_urls);
+
+        let mut lean = base_args();
+        lean.push("--allow-private-builder-urls");
+        let err = try_parse_from(lean).expect_err("a beacon-only flag");
+        assert!(
+            err.to_string().contains("--allow-private-builder-urls"),
+            "{err}"
+        );
     }
 
     #[test]

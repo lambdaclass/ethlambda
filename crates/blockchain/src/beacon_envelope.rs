@@ -63,8 +63,9 @@ use ethlambda_types::beacon::primitives::KzgCommitment;
 use ethlambda_types::primitives::{H256, HashTreeRoot as _};
 use tracing::{debug, error, info, trace, warn};
 
+use crate::beacon_reconstruction::missing_from;
 use crate::import_timing::ImportTimings;
-use crate::{BlockChainServer, custody_columns_present, metrics};
+use crate::{BlockChainServer, metrics};
 use crate::{beacon_blobs, beacon_engine};
 
 /// How many envelopes for blocks this node has not imported may be held for one
@@ -284,19 +285,17 @@ impl EnvelopeQueues {
 /// every column this node samples must be stored: the spec's
 /// `is_data_available` is vacuous over an empty list, so a partial set must
 /// never reach fork choice as evidence.
+///
+/// `present` is the block's stored columns, one bit per column.
 pub(crate) fn missing_columns_for_envelope(
     commitment_count: usize,
     custody_columns: &[u64],
-    present: &[u64],
+    present: u128,
 ) -> Option<Vec<u64>> {
     if commitment_count == 0 {
         return None;
     }
-    let missing: Vec<u64> = custody_columns
-        .iter()
-        .copied()
-        .filter(|index| !present.contains(index))
-        .collect();
+    let missing = missing_from(present, custody_columns);
     (!missing.is_empty()).then_some(missing)
 }
 
@@ -423,12 +422,9 @@ impl BlockChainServer {
             return false;
         }
 
-        let present = self
-            .store
-            .data_column_indices_for(slot, &root)
-            .expect("DB read should succeed");
+        let present = self.column_masks.get_or_load(&self.store, slot, &root);
         if let Some(missing) =
-            missing_columns_for_envelope(commitment_count, &self.custody_columns, &present)
+            missing_columns_for_envelope(commitment_count, &self.custody_columns, present)
         {
             let first_hold = !self.envelopes.awaiting_columns.contains_key(&root);
             let commitments = bid.blob_kzg_commitments.to_vec();
@@ -868,16 +864,11 @@ impl BlockChainServer {
             .map(|(&root, held)| (root, held.slot))
             .collect();
         for (root, slot) in held {
-            let present = self
-                .store
-                .data_column_indices_for(slot, &root)
-                .expect("DB read should succeed");
-            let missing: Vec<u64> = self
-                .custody_columns
-                .iter()
-                .copied()
-                .filter(|index| !present.contains(index))
-                .collect();
+            let present = self.column_masks.get_or_load(&self.store, slot, &root);
+            let missing = missing_from(present, &self.custody_columns);
+            // As for a held block: a supernode rebuilds what half the columns
+            // determine rather than waiting on peers.
+            self.maybe_schedule_reconstruction(slot, root, present);
             if missing.is_empty() {
                 self.envelopes.work.push_back(root);
             } else {
@@ -916,7 +907,7 @@ impl BlockChainServer {
         else {
             return Vec::new();
         };
-        if custody_columns_present(&self.store, slot, &root, &self.custody_columns) {
+        if self.custody_columns_present(slot, &root) {
             return self
                 .envelopes
                 .awaiting_columns
@@ -1513,20 +1504,24 @@ pub(crate) mod tests {
 
     #[test]
     fn an_envelope_waits_for_every_sampled_column_when_the_bid_has_commitments() {
+        use crate::beacon_reconstruction::mask_of;
         let custody = [2, 5, 9];
         // Nothing outstanding without commitments, whatever is stored.
-        assert_eq!(missing_columns_for_envelope(0, &custody, &[]), None);
+        assert_eq!(missing_columns_for_envelope(0, &custody, 0), None);
         // Some stored, some not: the rest are named, in custody order.
         assert_eq!(
-            missing_columns_for_envelope(3, &custody, &[5]),
+            missing_columns_for_envelope(3, &custody, mask_of([5])),
             Some(vec![2, 9])
         );
         // A column outside the sample does not count.
         assert_eq!(
-            missing_columns_for_envelope(1, &custody, &[1, 2, 5]),
+            missing_columns_for_envelope(1, &custody, mask_of([1, 2, 5])),
             Some(vec![9])
         );
-        assert_eq!(missing_columns_for_envelope(1, &custody, &[9, 5, 2]), None);
+        assert_eq!(
+            missing_columns_for_envelope(1, &custody, mask_of([9, 5, 2])),
+            None
+        );
     }
 
     #[tokio::test]

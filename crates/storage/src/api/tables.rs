@@ -51,10 +51,13 @@ pub enum Table {
     /// check can read them before the block they belong to is imported, and so
     /// a restart keeps what this node already paid to verify. Keyed slot-first
     /// for the same reason `BlockProof` is: the by-range handler scans a slot
-    /// window, and a future pruner scans in slot order and stops early.
+    /// window, and the pruner drops a whole slot range with one range delete.
     ///
-    /// The only table with no pruning rule. Growth is bounded by nothing yet;
-    /// `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS` is where a pruner lands.
+    /// Pruned at finality below the retention window peers must serve
+    /// (`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`, from the network's
+    /// config), held below the finalized slot; the floor is the `Metadata`
+    /// row `data_columns_pruned_below` (`Store::prune_data_columns_before`).
+    /// Values live in blob files, like the states'.
     DataColumns,
     /// Data column sidecars parked until their parent block has a post-state:
     /// (slot || block_root || column_index) -> DataColumnSidecar

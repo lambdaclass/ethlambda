@@ -21,15 +21,15 @@
 //! chain actor's event stream answer the question, and the chain actor's
 //! crate cannot depend on the API's.
 //!
-//! Finality prunes both records, and a block's flag is still asked for after
-//! it. A block the finalized one descends from answers with the finalized
-//! block's flag: nothing below finality can be validated apart from it, and
-//! its own verdict is gone by design. A stored block below it on a fork that
-//! lost is not such a block, so it is still read on its own: the finalized
-//! chain's verdict says nothing about that fork's payloads, and with its
-//! verdict pruned a gloas one reads as optimistic. The finalized block itself reads the payload
-//! it builds on, which is below it, so that one verdict is kept through the
-//! prune ([`Store::beacon_finalized_payload_base`],
+//! Finality prunes both scratch records, and a block's flag is still asked
+//! for after it. A block the finalized one descends from answers with the
+//! finalized block's flag: nothing below finality can be validated apart from
+//! it. A stored block below it on a fork that lost is not such a block, so it
+//! is still read on its own: the finalized chain's verdict says nothing about
+//! that fork's payloads (see "Below finality" for what answers then). The
+//! finalized block itself reads the payload it builds on, which is below it,
+//! so that one scratch verdict is kept through the prune
+//! ([`Store::beacon_finalized_payload_base`],
 //! [`Store::prune_beacon_block_payload_statuses`]).
 //!
 //! Everything here only reads the store, and an answer that cannot be worked
@@ -37,16 +37,51 @@
 //! reading. The payload links are therefore looked up or derived here instead
 //! of through fork choice, whose `ensure_payload_link` records what it derives
 //! and panics on a failed read.
+//!
+//! # Below finality
+//!
+//! The scratch verdicts (the optimistic set, the gloas status map) are pruned
+//! below the finalized slot, which used to turn an old block's answer into
+//! whatever an absent entry reads as. For a block at or below the finalized
+//! slot the persisted verdict (`beacon_api_index::ExecutionVerdict`) answers
+//! instead, and with no verdict on record a block on the finalized chain is
+//! not optimistic while one on a branch that lost is. Above the finalized
+//! slot the scratch stays authoritative, exactly as before: a missing
+//! persisted row there (an upgraded directory, a test fixture) must not flip
+//! a live block, whose flag stops validator duties.
 
 use ethlambda_types::{
     beacon::{
         containers::SignedBeaconBlock,
+        fork::ForkName,
         fork_choice::{BlockPayloadLink, PayloadStatus, PayloadStatusEnum},
     },
     primitives::H256,
 };
 
-use crate::Store;
+use crate::{
+    Store,
+    beacon_api_index::{CursorUpdate, ExecutionVerdict},
+    error::Error,
+    store::Chain,
+};
+
+/// The most ancestors [`Store::promote_durable_ancestors`] promotes in one
+/// walk, and the most blocks one EL-parent search below finality reads: a
+/// bound on the work one `VALID` verdict can buy, far past any stretch an
+/// execution client stays `SYNCING` across in practice. A longer stretch is
+/// finished by the next verdicts, which resume from the cursor this one
+/// records.
+const MAX_DURABLE_PROMOTION_HOPS: usize = 8192;
+
+/// What one walk of [`Store::promote_durable_ancestors`] found.
+struct AncestorWalk {
+    /// The ancestors to record `Valid`, nearest first.
+    promoted: Vec<H256>,
+    /// Where the walk resumes, when it stopped at the bound with more left
+    /// to promote, or at a read that failed with more possibly left.
+    resume_from: Option<H256>,
+}
 
 /// Where a block's `execution_optimistic` flag is read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,10 +130,8 @@ impl Store {
             self.verdict_source(root)
         };
         match source {
-            VerdictSource::OptimisticSet(block) => self.is_beacon_optimistic(block),
-            VerdictSource::PayloadVerdict(block) => {
-                self.beacon_block_payload_status(block) != PayloadStatusEnum::Valid
-            }
+            VerdictSource::OptimisticSet(block) => self.pre_gloas_payload_not_valid(block),
+            VerdictSource::PayloadVerdict(block) => self.gloas_payload_not_valid(block),
             VerdictSource::Settled => false,
             VerdictSource::Unknown => true,
         }
@@ -285,11 +318,289 @@ impl Store {
     /// `NOT_VALIDATED`. Unknown links are not valid.
     fn payload_is_not_valid(&self, root: H256) -> bool {
         match self.payload_link_or_derived(root) {
-            Some(BlockPayloadLink::PreGloas) => self.is_beacon_optimistic(root),
-            Some(BlockPayloadLink::Gloas { .. }) => {
-                self.beacon_block_payload_status(root) != PayloadStatusEnum::Valid
-            }
+            Some(BlockPayloadLink::PreGloas) => self.pre_gloas_payload_not_valid(root),
+            Some(BlockPayloadLink::Gloas { .. }) => self.gloas_payload_not_valid(root),
             None => true,
+        }
+    }
+
+    /// A pre-gloas block's own payload: in the optimistic set, explicitly
+    /// invalidated, or, once the set no longer covers it, what was persisted
+    /// (see the module's "Below finality").
+    ///
+    /// An `INVALID` verdict on record is read before the slot rule: an
+    /// invalidated block leaves the optimistic set (it is refused, not
+    /// awaiting an answer), so above finality the set alone would read it as
+    /// validated. Whatever its slot, it never reports `false`. A record that
+    /// cannot be read is optimistic.
+    fn pre_gloas_payload_not_valid(&self, root: H256) -> bool {
+        if self.is_beacon_optimistic(root) {
+            return true;
+        }
+        match self.api_execution_verdict(&root) {
+            Ok(Some(ExecutionVerdict::Invalid)) | Err(_) => return true,
+            Ok(Some(ExecutionVerdict::Valid | ExecutionVerdict::NotValidated) | None) => {}
+        }
+        self.below_finality_verdict(root).unwrap_or(false)
+    }
+
+    /// A gloas block's payload: its scratch verdict while it has one, then the
+    /// persisted one, else `NOT_VALIDATED`, since a stored envelope is not
+    /// proof the execution client ever judged it.
+    fn gloas_payload_not_valid(&self, root: H256) -> bool {
+        if self.has_beacon_block_payload_status(root) {
+            return self.beacon_block_payload_status(root) != PayloadStatusEnum::Valid;
+        }
+        match self.api_execution_verdict(&root) {
+            Ok(Some(verdict)) => verdict != ExecutionVerdict::Valid,
+            Ok(None) | Err(_) => true,
+        }
+    }
+
+    /// Carry a `VALID` verdict on `root`'s payload to every payload it builds
+    /// on whose persisted record still says `NotValidated`, walking the
+    /// stored blocks rather than the scratch.
+    ///
+    /// `optimistic-sync.md`: when a payload becomes `VALID`, every ancestor
+    /// payload does too. The chain actor's own walks (`mark_validated`,
+    /// `mark_payloads_validated`) follow the scratch set and `LiveChain`,
+    /// which finality prunes, so an ancestor imported on `SYNCING` and pruned
+    /// before the answer came would keep a `NotValidated` record, and the
+    /// Beacon API would report it optimistic for good, across restarts too.
+    ///
+    /// The walk follows execution ancestry, as the chain actor's does: a
+    /// pre-gloas block's payload builds on its parent block's, a gloas
+    /// payload on the ancestor whose payload hash its bid names as
+    /// `parent_block_hash` (a payload the chain skipped is not promoted). It
+    /// stops at the first ancestor whose record is anything but
+    /// `NotValidated` (`Valid`, `Invalid`, none) and at a block it cannot
+    /// read (below the anchor), so it relies on a `Valid` record meaning its
+    /// own ancestors were promoted too.
+    ///
+    /// One walk promotes at most [`MAX_DURABLE_PROMOTION_HOPS`] ancestors. A
+    /// walk that stops there with more to promote records where it stopped
+    /// as the cursor (`beacon_api/v1/execution_promotion_cursor`), written in
+    /// the same batch as the `Valid` rows it covers: the `Valid` prefix is
+    /// never persisted without the means to finish the `NotValidated` suffix
+    /// behind it, which every later walk would otherwise stop short of. Each
+    /// call first resumes the recorded promotion, then walks from `root`, and
+    /// [`Self::durable_verdicts_may_lag`] answers yes while a cursor is
+    /// recorded. There is one cursor: a walk from `root` that stops at the
+    /// bound while another promotion is still unfinished records its `Valid`
+    /// rows without one, and its remaining ancestors stay `NotValidated`,
+    /// which reads as optimistic. That takes two separate stretches of more
+    /// than [`MAX_DURABLE_PROMOTION_HOPS`] unvalidated payloads at once.
+    ///
+    /// Reads the store only and writes only the Beacon API's verdict rows,
+    /// which consensus never reads. Called by the chain actor alone, so the
+    /// cursor's read and rewrite never race. A failed read ends a walk with
+    /// what it collected and records where it stopped as the cursor, as the
+    /// bound does, so a later walk retries the read and finishes the
+    /// promotion; a row that never reads keeps the cursor, and so the
+    /// [`Self::durable_verdicts_may_lag`] gate, until it is rewritten. A
+    /// cursor row that does not read is never rewritten or deleted: the
+    /// promotion it records is unknown, and replacing it could strand that
+    /// promotion's `NotValidated` ancestors for good. The walk from `root`
+    /// still promotes what it reaches, written without touching the row,
+    /// which counts as an unfinished promotion (so the gate stays open), and
+    /// a later call resumes from it once it reads again. A failed write is
+    /// logged: the records are the API's, and a missing promotion reads as
+    /// optimistic, the cautious answer.
+    pub fn promote_durable_ancestors(&self, root: H256) {
+        self.promote_durable_ancestors_within(root, MAX_DURABLE_PROMOTION_HOPS);
+    }
+
+    /// [`Self::promote_durable_ancestors`] with `max_hops` per walk, so tests
+    /// can cross the bound with a short chain.
+    pub(crate) fn promote_durable_ancestors_within(&self, root: H256, max_hops: usize) {
+        if self.chain != Chain::Beacon {
+            return;
+        }
+        // A cursor row that does not read is kept as it is: whatever
+        // promotion it records is still unfinished, as far as this call can
+        // tell.
+        let cursor_row = self.api_promotion_cursor();
+        let pending = match &cursor_row {
+            Ok(pending) => *pending,
+            Err(err) => {
+                tracing::warn!(%err, "Reading the execution promotion cursor failed; keeping it");
+                None
+            }
+        };
+        let mut cursor = None;
+        let mut promoted = Vec::new();
+        if let Some(resume) = pending {
+            let walk = self.unvalidated_ancestors(resume, max_hops);
+            promoted.extend(walk.promoted);
+            cursor = walk.resume_from;
+        }
+        if pending != Some(root) {
+            let walk = self.unvalidated_ancestors(root, max_hops);
+            promoted.extend(walk.promoted);
+            let another_unfinished = cursor.is_some() || cursor_row.is_err();
+            match (another_unfinished, walk.resume_from) {
+                (false, resume_from) => cursor = resume_from,
+                (true, Some(resume_from)) => tracing::warn!(
+                    %resume_from,
+                    "Another execution verdict promotion is unfinished; this one's older payloads stay optimistic"
+                ),
+                (true, None) => {}
+            }
+        }
+
+        let update = match cursor_row {
+            Err(_) if promoted.is_empty() => return,
+            Err(_) => CursorUpdate::Keep,
+            Ok(pending) if promoted.is_empty() && cursor == pending => return,
+            Ok(_) => match cursor {
+                Some(resume_from) => CursorUpdate::Set(resume_from),
+                None => CursorUpdate::Clear,
+            },
+        };
+        if let Err(err) = self.write_promotions(&promoted, update) {
+            tracing::warn!(%err, %root, "Persisting promoted execution verdicts failed");
+        }
+    }
+
+    /// The `NotValidated` payloads `from`'s payload builds on, nearest first,
+    /// up to `max_hops` of them, and, when more are left past the bound,
+    /// where to resume: the last one collected (or `from`, with none
+    /// collected), whose ancestors come next. A failed read ends the walk
+    /// with what it collected and resumes the same way, since what it could
+    /// not read may still be `NotValidated`.
+    fn unvalidated_ancestors(&self, from: H256, max_hops: usize) -> AncestorWalk {
+        let mut promoted = Vec::new();
+        let mut cursor = from;
+        loop {
+            let next = self.durable_el_parent(cursor).and_then(|parent| {
+                parent
+                    .map(|parent| Ok((parent, self.api_execution_verdict(&parent)?)))
+                    .transpose()
+            });
+            let resume_from = match next {
+                Ok(Some((parent, Some(ExecutionVerdict::NotValidated)))) => {
+                    if promoted.len() < max_hops {
+                        promoted.push(parent);
+                        cursor = parent;
+                        continue;
+                    }
+                    Some(cursor)
+                }
+                Ok(Some((_, Some(ExecutionVerdict::Valid | ExecutionVerdict::Invalid) | None)))
+                | Ok(None) => None,
+                Err(err) => {
+                    tracing::warn!(%err, %cursor, "Reading an ancestor to promote its execution verdict failed; resuming from it later");
+                    Some(cursor)
+                }
+            };
+            return AncestorWalk {
+                promoted,
+                resume_from,
+            };
+        }
+    }
+
+    /// Whether a `VALID` verdict may have to be carried below finality: a
+    /// promotion is unfinished (its cursor is recorded), or the finalized
+    /// block's persisted record is not `Valid`. The cheap gate for a caller
+    /// whose scratch holds nothing left to validate. With no promotion
+    /// unfinished and the finalized block's payload `Valid`, its own
+    /// ancestors were promoted when it was; a payload the chain skipped at
+    /// the finalized block is judged by the same record of its parent, which
+    /// the finalized block's bid names. A read that fails says yes, so the
+    /// walk decides.
+    pub fn durable_verdicts_may_lag(&self) -> bool {
+        if !matches!(self.api_promotion_cursor(), Ok(None)) {
+            return true;
+        }
+        let Ok(finalized) = self.latest_finalized() else {
+            return true;
+        };
+        !matches!(
+            self.api_execution_verdict(&finalized.root),
+            Ok(Some(ExecutionVerdict::Valid))
+        )
+    }
+
+    /// The block whose payload `root`'s payload builds on, read from stored
+    /// blocks alone so it works below finality: the parent block for a
+    /// pre-gloas block (from its index summary, no block decode), and for a
+    /// gloas block the nearest ancestor whose payload hash its bid names.
+    /// `None` when there is none to find: a zero parent hash, a block this
+    /// store does not hold, or a pre-gloas ancestor that is not the one named
+    /// (a pre-gloas payload is its own block's, so nothing older can be).
+    fn durable_el_parent(&self, root: H256) -> Result<Option<H256>, Error> {
+        let Some(summary) = self.api_block_summary(&root)? else {
+            return Ok(None);
+        };
+        if summary.fork < ForkName::Gloas {
+            return Ok(Some(summary.parent_root));
+        }
+        let Some(SignedBeaconBlock::Gloas(block)) = self.get_signed_block(&root)? else {
+            return Ok(None);
+        };
+        let wanted = block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .parent_block_hash;
+        if wanted.is_zero() {
+            return Ok(None);
+        }
+        let mut cursor = block.message.parent_root;
+        for _ in 0..MAX_DURABLE_PROMOTION_HOPS {
+            let Some(ancestor) = self.get_signed_block(&cursor)? else {
+                return Ok(None);
+            };
+            let hash = match &ancestor {
+                SignedBeaconBlock::Gloas(gloas) => Some(
+                    gloas
+                        .message
+                        .body
+                        .signed_execution_payload_bid
+                        .message
+                        .block_hash,
+                ),
+                other => other.execution_block_hash_if_execution_block(),
+            };
+            if hash == Some(wanted) {
+                return Ok(Some(cursor));
+            }
+            if !matches!(ancestor, SignedBeaconBlock::Gloas(_)) {
+                return Ok(None);
+            }
+            cursor = ancestor.parent_root();
+        }
+        Ok(None)
+    }
+
+    /// The answer for a block the scratch no longer covers: `None` above the
+    /// finalized slot, where the scratch is authoritative; otherwise the
+    /// persisted verdict, or with none, whether the block is off the
+    /// finalized chain. A read that fails is optimistic.
+    fn below_finality_verdict(&self, root: H256) -> Option<bool> {
+        let Ok(finalized) = self.latest_finalized() else {
+            return Some(true);
+        };
+        let Ok(Some(summary)) = self.api_block_summary(&root) else {
+            return Some(true);
+        };
+        if summary.slot > finalized.slot {
+            return None;
+        }
+        // A block before bellatrix carries no execution payload to doubt.
+        if summary.fork < ForkName::Bellatrix {
+            return Some(false);
+        }
+        match self.api_execution_verdict(&root) {
+            Ok(Some(verdict)) => Some(verdict != ExecutionVerdict::Valid),
+            Ok(None) => Some(
+                !self
+                    .is_beacon_block_finalized(&root, summary.slot)
+                    .unwrap_or(false),
+            ),
+            Err(_) => Some(true),
         }
     }
 }

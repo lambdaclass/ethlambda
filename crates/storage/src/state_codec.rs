@@ -47,6 +47,16 @@ pub(crate) fn decode_state_value(bytes: &[u8]) -> Result<BeaconState, String> {
     BeaconState::from_ssz(fork, ssz).map_err(|err| format!("not a valid {fork} state: {err}"))
 }
 
+/// The slot of a beacon `States` value, read at its fixed offset without
+/// decoding the state. `None` for a value that is not a tagged beacon state.
+pub(crate) fn snapshot_state_slot(bytes: &[u8]) -> Option<u64> {
+    let (tag, ssz) = bytes.split_first()?;
+    match ForkName::from_selector(*tag)? {
+        ForkName::Lean => None,
+        _ => BeaconState::slot_from_ssz(ssz).ok(),
+    }
+}
+
 /// [`decode_state_value`] for the lean reader, which has no beacon shape to do
 /// anything with: a beacon value in a lean directory is as corrupt as one
 /// that does not decode, since a data directory holds one chain.

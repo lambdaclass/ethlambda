@@ -8,7 +8,9 @@
 //! [`super::fork_choice`], and the matrix helpers `compute_matrix` and
 //! `recover_matrix` are deliberately absent, since both exist for
 //! reconstruction and reconstruction needs half the matrix while this node
-//! holds [`constants::CUSTODY_REQUIREMENT`]'s worth of it.
+//! holds [`constants::CUSTODY_REQUIREMENT`]'s worth of it. The Beacon API's
+//! blob endpoint rebuilds single rows when a node does hold half of it
+//! ([`super::blob_recovery`]).
 //!
 //! Two properties of [`get_custody_groups`] are load-bearing and both are
 //! covered by fixtures. The selection is an *extension*, not a reshuffle: a

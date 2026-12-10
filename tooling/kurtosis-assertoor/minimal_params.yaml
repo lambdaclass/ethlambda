@@ -1,0 +1,40 @@
+# Fast minimal-preset Kurtosis + Assertoor devnet for ethlambda + ethrex.
+#
+# Uses the minimal preset (6 s slots, 8-slot epochs = 48 s/epoch) so finality
+# arrives in ~2-3 minutes instead of ~30 minutes on mainnet preset. ethlambda
+# selects the minimal preset dynamically from PRESET_BASE using the same image.
+#
+# Participants:
+#   1. lighthouse + ethrex (bootnode + lighthouse VC).
+#   2. ethlambda + ethrex, validated by ethlambda VC.
+#   3. ethlambda + ethrex, validated by external lighthouse VC (Validator API
+#      cross-client interop).
+participants:
+  - el_type: ethrex
+    cl_type: lighthouse
+  - el_type: ethrex
+    cl_type: ethlambda
+    cl_image: ghcr.io/lambdaclass/ethlambda:unstable
+    vc_type: ethlambda
+    vc_image: ghcr.io/lambdaclass/ethlambda:unstable
+  - el_type: ethrex
+    cl_type: ethlambda
+    cl_image: ghcr.io/lambdaclass/ethlambda:unstable
+    vc_type: lighthouse
+network_params:
+  preset: minimal
+  electra_fork_epoch: 0
+  fulu_fork_epoch: 0
+additional_services:
+  - assertoor
+assertoor_params:
+  image: ethpandaops/assertoor:master-87bbbd6
+  tests:
+    - file: https://raw.githubusercontent.com/ethpandaops/assertoor/87bbbd6c4efbe88be2cd2d0f40ca828d9e8f7088/playbooks/stable/stability-check.yaml
+      timeout: 25m
+    - file: https://raw.githubusercontent.com/ethpandaops/assertoor/87bbbd6c4efbe88be2cd2d0f40ca828d9e8f7088/playbooks/stable/block-proposal-check.yaml
+      timeout: 20m
+    - file: https://raw.githubusercontent.com/ethpandaops/assertoor/87bbbd6c4efbe88be2cd2d0f40ca828d9e8f7088/playbooks/dev/synchronized-check.yaml
+      timeout: 15m
+    - file: https://raw.githubusercontent.com/ethpandaops/assertoor/87bbbd6c4efbe88be2cd2d0f40ca828d9e8f7088/playbooks/stable/blob-transactions-test.yaml
+      timeout: 20m

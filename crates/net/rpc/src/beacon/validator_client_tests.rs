@@ -218,6 +218,114 @@ async fn spawn_server_sharing(
     (client, network, payload_pool, address)
 }
 
+/// The builder configuration a validator client sends with `produceBlockV4`
+/// is exactly what this node's decoder reads.
+///
+/// The client side is the real one: a key's stored configuration resolved
+/// against the client's defaults, each entry's `BuilderRequestAuth` signed by
+/// its `SigningContext`, the request posted by `HttpBeaconNode`. The node side
+/// is `decode_builder_config`, the function `produceBlockV4` decodes its body
+/// with. The entries come out whole, usable for the slot, and their
+/// authorizations verify under the builder-request-auth domain, which is what
+/// a builder checks before it answers.
+#[tokio::test]
+async fn the_validator_clients_builder_config_is_what_the_node_decodes() {
+    use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
+    use ethlambda_types::beacon::builder::{BuilderRequestAuth, SignedBuilderRequestAuth};
+    use ethlambda_types::beacon::config::Config;
+    use ethlambda_types::beacon::signing::compute_builder_request_auth_domain;
+    use ethlambda_validator::builder_config::{
+        BuilderConfigBody, BuilderDefaults, StoredBuilderConfig, resolve,
+    };
+
+    // The node, reduced to recording what reaches the route.
+    let seen: Arc<std::sync::Mutex<Option<(HeaderMap, Bytes)>>> = Arc::default();
+    let recorded = seen.clone();
+    let router = Router::new().route(
+        "/eth/v4/validator/blocks/{slot}",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let recorded = recorded.clone();
+            async move {
+                *recorded.lock().unwrap() = Some((headers, body));
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let slot = 12_345;
+    let mut keys = ValidatorStore::new();
+    let pubkey = keys
+        .insert_secret("test", &secret_key_for(0).to_bytes())
+        .expect("the test secret is a valid key");
+    let keys = RwLock::new(keys);
+    let context = SigningContext::new(Config::mainnet(), ethlambda_types::primitives::H256::ZERO);
+    let body: BuilderConfigBody = serde_json::from_value(serde_json::json!({
+        "min_bid": "9",
+        "builders": [
+            { "url": "https://User:pw@Builder.Example.com:8443/relay", "max_execution_payment": "5" },
+            { "url": "https://[::ffff:192.0.2.1]/", "auth_data": "0xBEEF", "builder_boost_factor": "0" },
+        ],
+    }))
+    .expect("a keymanager body");
+    let stored = StoredBuilderConfig::from_body(&body).expect("valid");
+    let resolved = resolve(Some(&stored), &BuilderDefaults::default());
+    let mut builders = Vec::new();
+    for entry in &resolved.builders {
+        let message = BuilderRequestAuth {
+            data: entry.auth_data.clone().try_into().unwrap(),
+            slot,
+        };
+        let signature = context
+            .sign_builder_request_auth(&keys, &pubkey, &message)
+            .await
+            .expect("signs");
+        let auth = SignedBuilderRequestAuth { message, signature };
+        builders.push(entry.to_wire(auth).expect("fits the wire bounds"));
+    }
+    let request = BlockRequest {
+        slot,
+        fork: ForkName::Gloas,
+        proposer_index: 0,
+        randao_reveal: BlsSignature::default(),
+        graffiti: None,
+        builder_boost_factor: Some(resolved.builder_boost_factor),
+        builder_min_bid: resolved.min_bid,
+        builders: builders.clone(),
+    };
+    let client = HttpBeaconNode::new(format!("http://{address}")).unwrap();
+    // The recording node answers 503; what matters is what it received.
+    let _ = client.produce_block(&request).await;
+
+    let (headers, body) = seen.lock().unwrap().clone().expect("the request arrived");
+    let decoded = crate::beacon::builder_config::decode_builder_config(&headers, &body)
+        .expect("the node decodes the client's body");
+    assert_eq!(decoded.min_bid, 9);
+    assert_eq!(decoded.builder_boost_factor, 100);
+    assert_eq!(decoded.builders.to_vec(), builders);
+    assert_eq!(
+        crate::beacon::builder_config::usable_entries(&decoded, slot),
+        2
+    );
+    assert_eq!(
+        decoded.builders[0].auth.message.data.as_ref(),
+        b"builder.example.com",
+        "the default auth data, derived from the url's host"
+    );
+    assert_eq!(
+        decoded.builders[1].auth.message.data.as_ref(),
+        &[0xbe, 0xef]
+    );
+    assert_eq!(decoded.builders[1].builder_boost_factor, 0);
+    let domain = compute_builder_request_auth_domain(Config::mainnet().genesis_fork_version);
+    for entry in decoded.builders.iter() {
+        let root = compute_signing_root(entry.auth.message.hash_tree_root(), domain);
+        assert!(bls::verify(&pubkey, root, &entry.auth.signature));
+    }
+}
+
 /// A key store holding the test registry's secret for each of `indices`.
 fn keys_for(state: &BeaconState, indices: &[u64]) -> RwLock<ValidatorStore> {
     let mut keys = ValidatorStore::new();
@@ -601,6 +709,7 @@ async fn block_production_without_an_execution_client_is_retryable() {
         graffiti: Default::default(),
         builder_boost_factor: None,
         builder_min_bid: 0,
+        builders: Vec::new(),
     };
     let err = client.produce_block(&request).await.unwrap_err();
     assert!(matches!(err, Error::BeaconNodeSyncing), "got {err:?}");
@@ -843,6 +952,7 @@ async fn produce_with_pool(
         graffiti: Some(ethlambda_types::primitives::H256(graffiti)),
         builder_boost_factor: None,
         builder_min_bid: 0,
+        builders: Vec::new(),
     };
     let produced = client.produce_block(&request).await.unwrap();
     assert_eq!(produced.slot(), slot);
@@ -1027,6 +1137,7 @@ async fn a_node_failing_block_production_behind_blobber_is_still_syncing() {
         graffiti: Default::default(),
         builder_boost_factor: None,
         builder_min_bid: 0,
+        builders: Vec::new(),
     };
     let err = through_blobber.produce_block(&request).await.unwrap_err();
     assert_eq!(*relayed.lock().unwrap(), [crate::JSON_CONTENT_TYPE]);
@@ -1468,6 +1579,7 @@ async fn the_validator_client_can_serve_on_the_sync_committee() {
         graffiti: Default::default(),
         builder_boost_factor: None,
         builder_min_bid: 0,
+        builders: Vec::new(),
     };
     let produced = client.produce_block(&request).await.unwrap();
     let block_domain = get_domain(&advanced, DOMAIN_BEACON_PROPOSER, Some(epoch));
@@ -2187,6 +2299,7 @@ mod builder_flow {
                 graffiti: Some(ethlambda_types::primitives::H256([0; 32])),
                 builder_boost_factor,
                 builder_min_bid: 0,
+                builders: Vec::new(),
             };
             self.client.produce_block(&request).await.unwrap()
         }
@@ -2290,7 +2403,9 @@ mod builder_flow {
 
         let (producer, body) = h.signed_blinded().await;
         let published = h.publish_blinded(producer, &body).await.expect("handed");
-        assert_eq!(published, Published::HandedToBuilder);
+        // Handed to the builder, but nothing brings the block back over
+        // gossip here, so the node has not imported it: a 202.
+        assert_eq!(published, Published::BroadcastNotImported);
 
         let full = h.produce(None).await;
         assert!(!full.is_blinded());
@@ -2333,7 +2448,8 @@ mod builder_flow {
             .publish_blinded_block(producer, ForkName::Fulu, &body)
             .await
             .expect("the node hands the block to its builder");
-        assert_eq!(published, Published::HandedToBuilder);
+        // Not imported by the node within its wait: a 202.
+        assert_eq!(published, Published::BroadcastNotImported);
 
         let signed = SignedBlindedBeaconBlock::from_ssz_bytes(&body).unwrap();
         assert_eq!(h.world.relay.blinded_blocks(), [signed]);
@@ -2364,7 +2480,8 @@ mod builder_flow {
             .publish_blinded(producer, &body)
             .await
             .expect("the node hands the block to its builder");
-        assert_eq!(published, Published::HandedToBuilder);
+        // Not imported by the node within its wait: a 202.
+        assert_eq!(published, Published::BroadcastNotImported);
         let signed = SignedBlindedBeaconBlock::from_ssz_bytes(&body).unwrap();
         assert_eq!(h.world.relay.blinded_blocks(), [signed]);
     }

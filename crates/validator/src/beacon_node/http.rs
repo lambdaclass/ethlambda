@@ -200,21 +200,46 @@ fn is_media_type(content_type: &str, media_type: &str) -> bool {
         .is_some_and(|named| named.trim().eq_ignore_ascii_case(media_type))
 }
 
-/// The body `produceBlockV4` requires: the node decodes it, as the
-/// specification demands, even when it builds locally.
+/// The body `produceBlockV4` requires, beacon-APIs' `BuilderConfig`: the node
+/// decodes it, as the specification demands, even when it builds locally.
 ///
-/// `builders` stays empty, since the builder API (relay or `builder_pubkeys`
-/// bids) is a later phase. The top-level `min_bid` and factor govern the pooled
-/// p2p bids. The proposal service always sets a gloas request's factor
-/// (`--builder-boost-factor`, 100 unless given, with or without
+/// The top-level `min_bid` and factor govern the pooled p2p bids, and
+/// `builders` names the builders to ask for a bid over HTTP, each with the
+/// proposer's `BuilderRequestAuth` signed for the slot (`request.builders`,
+/// the validator's resolved builder configuration). The proposal service
+/// always sets a gloas request's factor (the key's, else
+/// `--builder-boost-factor`, 100 unless given, with or without
 /// `--builder-proposals`), so such a bid can win on value; `None` sends `0`,
 /// the local payload unless it cannot be built, as beacon-APIs defines `0`.
-/// `min_bid` is `--builder-min-bid`, in gwei, the floor below which no p2p bid
-/// is taken. `--self-build-only` sends a factor of `0` and a `min_bid` of
-/// `u64::MAX` (see `proposal.rs`'s module doc).
-fn builder_config(boost_factor: Option<u64>, min_bid: u64) -> String {
-    let factor = boost_factor.unwrap_or(0);
-    format!(r#"{{"min_bid":"{min_bid}","builder_boost_factor":"{factor}","builders":[]}}"#)
+/// `min_bid` is the key's, else `--builder-min-bid`, in gwei, the floor below
+/// which no p2p bid is taken. `--self-build-only` sends a factor of `0`, a
+/// `min_bid` of `u64::MAX` and no builders (see `proposal.rs`'s module doc).
+///
+/// Serialized from the shared container, so it is exactly what the node's
+/// decoder reads; quoted integers and `0x` hex, as the Beacon API writes them.
+fn builder_config(request: &BlockRequest) -> Result<String> {
+    // Neither failure can happen for a request the proposal service built
+    // (validation caps a key's builders at the list's limit); refused rather
+    // than sent truncated, and not retried, since a retry would build the same
+    // body.
+    let refused = |reason: String| Error::ProposalRefused {
+        slot: request.slot,
+        reason,
+    };
+    let builders = request.builders.clone().try_into().map_err(|_| {
+        refused(format!(
+            "{} builder entries exceed the block request's limit of {}",
+            request.builders.len(),
+            ethlambda_types::beacon::builder::MAX_BUILDER_ENTRIES
+        ))
+    })?;
+    let config = ethlambda_types::beacon::builder::BuilderConfig {
+        min_bid: request.builder_min_bid,
+        builder_boost_factor: request.builder_boost_factor.unwrap_or(0),
+        builders,
+    };
+    serde_json::to_string(&config)
+        .map_err(|err| refused(format!("could not encode the builder config: {err}")))
 }
 
 /// A block request's `&graffiti=` parameter, or nothing when the request
@@ -831,11 +856,7 @@ impl HttpBeaconNode {
             graffiti_param(request),
         );
         let response = self
-            .post_json_for_ssz(
-                &path,
-                builder_config(request.builder_boost_factor, request.builder_min_bid),
-                request.fork.as_str(),
-            )
+            .post_json_for_ssz(&path, builder_config(request)?, request.fork.as_str())
             .await?;
         if response.fork != ForkName::Gloas {
             return Err(Error::InconsistentResponse(format!(
@@ -1229,9 +1250,9 @@ impl BeaconNodeApi for HttpBeaconNode {
     }
 
     /// Maps the answer as the trait's contract says: 2xx is handed to the
-    /// builder (202 is the node's broadcast-without-import, as for a full
-    /// block); a 4xx, a 503 and a connection that was never established are
-    /// definite; every other 5xx, and any failure once connected, is
+    /// builder (200 once the node imported the builder's block, 202 while it
+    /// has not yet); a 4xx, a 503 and a connection that was never established
+    /// are definite; every other 5xx, and any failure once connected, is
     /// [`Error::BlindedUnconfirmed`].
     ///
     /// A connect error covers a connection refused and one that timed out
@@ -1983,20 +2004,87 @@ mod tests {
         }
     }
 
-    /// The body `produceBlockV4` requires: no builders, the boost factor
-    /// being the configured one or `0`, and the minimum bid as given.
+    /// The body `produceBlockV4` requires: the boost factor being the
+    /// configured one or `0`, the minimum bid as given, and no builders when
+    /// the request names none.
     #[test]
     fn the_builder_config_carries_the_factor_or_zero_and_the_min_bid() {
         for (factor, expected) in [(None, "0"), (Some(250), "250"), (Some(0), "0")] {
+            let request = block_request(factor);
             let value: serde_json::Value =
-                serde_json::from_str(&builder_config(factor, 0)).expect("valid json");
+                serde_json::from_str(&builder_config(&request).expect("encodes"))
+                    .expect("valid json");
             assert_eq!(value["min_bid"], "0");
             assert_eq!(value["builder_boost_factor"], expected, "{factor:?}");
             assert_eq!(value["builders"], serde_json::json!([]));
         }
+        let request = BlockRequest {
+            builder_min_bid: u64::MAX,
+            ..block_request(Some(100))
+        };
         let value: serde_json::Value =
-            serde_json::from_str(&builder_config(Some(100), u64::MAX)).expect("valid json");
+            serde_json::from_str(&builder_config(&request).expect("encodes")).expect("valid json");
         assert_eq!(value["min_bid"], u64::MAX.to_string(), "quoted, as a Gwei");
+    }
+
+    /// A signed builder entry goes into the body whole, in the Beacon API's
+    /// JSON form, and the body decodes back into the shared container the
+    /// node reads it with.
+    #[test]
+    fn the_builder_config_carries_signed_builder_entries() {
+        use ethlambda_types::beacon::builder::{
+            BuilderConfig, BuilderEntry, BuilderRequestAuth, SignedBuilderRequestAuth,
+        };
+        let entry = BuilderEntry {
+            url: b"https://builder.example.com".to_vec().try_into().unwrap(),
+            auth: SignedBuilderRequestAuth {
+                message: BuilderRequestAuth {
+                    data: b"builder.example.com".to_vec().try_into().unwrap(),
+                    slot: 5,
+                },
+                signature: ethlambda_types::beacon::primitives::BlsSignature([0x5a; 96]),
+            },
+            builder_pubkeys: Vec::new().try_into().unwrap(),
+            max_execution_payment: 250_000_000,
+            min_bid: 10,
+            builder_boost_factor: 90,
+        };
+        let request = BlockRequest {
+            fork: ForkName::Gloas,
+            builder_min_bid: 7,
+            builders: vec![entry.clone()],
+            ..block_request(Some(100))
+        };
+        let body = builder_config(&request).expect("encodes");
+        let value: serde_json::Value = serde_json::from_str(&body).expect("valid json");
+        let builder = &value["builders"][0];
+        assert_eq!(builder["url"], "https://builder.example.com");
+        assert_eq!(
+            builder["auth"]["message"]["data"],
+            format!("0x{}", hex::encode(b"builder.example.com"))
+        );
+        assert_eq!(builder["auth"]["message"]["slot"], "5");
+        assert_eq!(builder["max_execution_payment"], "250000000");
+        assert_eq!(builder["min_bid"], "10");
+        assert_eq!(builder["builder_boost_factor"], "90");
+        let decoded: BuilderConfig = serde_json::from_str(&body).expect("decodes");
+        assert_eq!(decoded.min_bid, 7);
+        assert_eq!(decoded.builder_boost_factor, 100);
+        assert_eq!(decoded.builders.to_vec(), vec![entry]);
+    }
+
+    /// More entries than the list holds are refused, never sent truncated.
+    #[test]
+    fn too_many_builder_entries_are_refused() {
+        use ethlambda_types::beacon::builder::{BuilderEntry, MAX_BUILDER_ENTRIES};
+        let request = BlockRequest {
+            builders: vec![BuilderEntry::default(); MAX_BUILDER_ENTRIES + 1],
+            ..block_request(Some(100))
+        };
+        assert!(matches!(
+            builder_config(&request),
+            Err(Error::ProposalRefused { slot: 5, .. })
+        ));
     }
 
     /// The body reaches the wire: a gloas production request posts it.
@@ -2097,6 +2185,7 @@ mod tests {
             graffiti: Default::default(),
             builder_boost_factor: factor,
             builder_min_bid: 0,
+            builders: Vec::new(),
         }
     }
 

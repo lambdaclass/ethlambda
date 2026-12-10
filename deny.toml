@@ -1,0 +1,180 @@
+# Supply-chain security, license, and source policy enforced by `cargo-deny`
+# in `.github/workflows/security_audit.yml`.
+#
+# Run locally:
+#   cargo deny --locked check
+#   cargo deny --locked --manifest-path tooling/event-monitor/Cargo.toml check
+
+[graph]
+# Inspect every optional dependency, including `include-ethrex`, `rocksdb`,
+# `beacon-spec-tests`, and `shadow-integration`.
+all-features = true
+
+[advisories]
+# Pre-existing transitive advisories tracked for remediation in #1049.
+# Any NEW security vulnerability (not listed here) fails CI immediately.
+# Remove entries as dependencies are upgraded under `make update`.
+ignore = [
+    # Fixed upstream in a semver-compatible release that is still inside the
+    # 14-day publish-age cooldown; drop once `make update` can select it.
+    { id = "RUSTSEC-2026-0626", reason = "snow 0.10.0 via libp2p-noise; fixed in 0.10.2, still inside the publish-age cooldown; tracked in #1049" },
+    { id = "RUSTSEC-2026-0649", reason = "serde_json 1.0.154; fixed in 1.0.157, still inside the publish-age cooldown; tracked in #1049" },
+    { id = "RUSTSEC-2026-0650", reason = "serde_json 1.0.154; fixed in 1.0.157, still inside the publish-age cooldown; tracked in #1049" },
+    { id = "RUSTSEC-2026-0659", reason = "serde_json 1.0.154; fixed in 1.0.156, still inside the publish-age cooldown; tracked in #1049" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 5.0.0 via libp2p-identity's ed25519-dalek (fixed in 5.1.0, still inside the publish-age cooldown) and 4.1.3 via snow 0.10.0 (no 4.x fix; needs snow off dalek 4); tracked in #1049" },
+    # Fixed only in a semver-incompatible release, which needs a manifest bump
+    # here or upstream.
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via ethrex-crypto's k256/p256 0.13; fixed only in 0.7.6, blocked on ethrex; tracked in #1049" },
+    { id = "RUSTSEC-2026-0183", reason = "git2 0.20.4 build-dep (direct and via vergen-git2 9); fixed only in 0.21.0; tracked in #1049" },
+    { id = "RUSTSEC-2026-0184", reason = "git2 0.20.4 build-dep (direct and via vergen-git2 9); fixed only in 0.21.0; tracked in #1049" },
+    { id = "RUSTSEC-2026-0253", reason = "lru 0.16.4 direct dependency; fixed only in 0.18.2; tracked in #1049" },
+]
+# Warn on yanked crates rather than breaking unrelated PRs; vulnerabilities and
+# new direct-dependency unsound/unmaintained advisories remain hard errors.
+yanked = "warn"
+unmaintained = "workspace"
+unsound = "workspace"
+
+[licenses]
+# Permissive OSI / standard licenses permitted across the dependency tree.
+# Introducing a GPL/AGPL or proprietary dependency fails CI.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+# Existing transitive crates with non-permissive or custom licenses.
+exceptions = [
+    # Transitive via ethrex/sp1 arithmetic crates.
+    { allow = ["LGPL-3.0-only"], crate = "malachite" },
+    { allow = ["LGPL-3.0-only"], crate = "malachite-base" },
+    { allow = ["LGPL-3.0-only"], crate = "malachite-nz" },
+    { allow = ["LGPL-3.0-only"], crate = "malachite-q" },
+    # Transitive via jemalloc_pprof -> pprof_util -> ethlambda-rpc.
+    { allow = ["CDDL-1.0"], crate = "inferno" },
+]
+
+[licenses.private]
+ignore = true
+
+# Workspace crates declare `license = "LICENSE"` (required by pr_lint_license.yaml),
+# which is not an SPDX token; clarify them to the root MIT LICENSE file.
+[[licenses.clarify]]
+name = "ethlambda"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-blockchain"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-crypto"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-engine"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-ethrex"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-fork-choice"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-metrics"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-network-api"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-p2p"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-rpc"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-ssz-tree"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-state-transition"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-storage"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-telemetry"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-test-fixtures"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-types"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+name = "ethlambda-validator"
+expression = "MIT"
+license-files = []
+
+[bans]
+# Large multi-protocol workspace (libp2p + ethrex + sp1); multiple versions are
+# expected and tracked separately.
+multiple-versions = "allow"
+# Workspace crates inherit path-only entries via `.workspace = true`, which
+# cargo-deny 0.19 reports as unresolved wildcard entries if set to "deny".
+wildcards = "allow"
+
+[sources]
+# Refuse dependencies from unknown registries or unreviewed git repositories.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/lambdaclass/ethrex",
+    "https://github.com/lambdaclass/libssz",
+    "https://github.com/leanEthereum/leanVM.git",
+    "https://github.com/sigp/xdelta3-rs",
+]

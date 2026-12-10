@@ -79,11 +79,23 @@ impl ObservedLiveness {
 
     /// Whether `validator` was recorded for `epoch`.
     pub fn is_live(&self, epoch: Epoch, validator: ValidatorIndex) -> bool {
+        self.are_live(epoch, &[validator])[0]
+    }
+
+    /// [`Self::is_live`] for every one of `validators`, in order, under one
+    /// lock: a liveness request names up to the whole set a validator client
+    /// runs, and taking the lock once per index would contend with every
+    /// gossip aggregate recording its attesters meanwhile.
+    pub fn are_live(&self, epoch: Epoch, validators: &[ValidatorIndex]) -> Vec<bool> {
         let epochs = self.0.lock().expect("liveness lock poisoned");
-        epochs
-            .get(&epoch)
-            .and_then(|bits| bits.get((validator / 64) as usize))
-            .is_some_and(|word| word & (1 << (validator % 64)) != 0)
+        let bits = epochs.get(&epoch);
+        validators
+            .iter()
+            .map(|&validator| {
+                bits.and_then(|bits| bits.get((validator / 64) as usize))
+                    .is_some_and(|word| word & (1 << (validator % 64)) != 0)
+            })
+            .collect()
     }
 }
 
@@ -138,5 +150,23 @@ mod tests {
         let observed = ObservedLiveness::default();
         observed.record(5, MAX_TRACKED_INDEX);
         assert!(!observed.is_live(5, MAX_TRACKED_INDEX));
+    }
+
+    /// The batch answers each index in order, repeats included, exactly as
+    /// one `is_live` per index would, for a recorded epoch and an unrecorded
+    /// one alike.
+    #[test]
+    fn are_live_answers_each_index_as_is_live_does() {
+        let observed = ObservedLiveness::default();
+        observed.record_all(5, [0, 63, 64, 1_000_000]);
+        let asked = [64, 1, 0, 1_000_000, 6_000_000, 64, MAX_TRACKED_INDEX];
+        let one_by_one: Vec<bool> = asked.iter().map(|&i| observed.is_live(5, i)).collect();
+        assert_eq!(observed.are_live(5, &asked), one_by_one);
+        assert_eq!(
+            observed.are_live(5, &asked),
+            [true, false, true, true, false, true, false]
+        );
+        assert_eq!(observed.are_live(4, &asked), vec![false; asked.len()]);
+        assert!(observed.are_live(5, &[]).is_empty());
     }
 }

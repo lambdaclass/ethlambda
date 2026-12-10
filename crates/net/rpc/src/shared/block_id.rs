@@ -31,7 +31,7 @@ use ethlambda_types::primitives::H256;
 /// asked for. A store that holds nothing at `slot` therefore still answers
 /// `None`, rather than the nearest checkpoint. At most three index reads, and
 /// only on a miss.
-fn anchored_root_at_slot(store: &Store, slot: u64) -> Option<H256> {
+pub(crate) fn anchored_root_at_slot(store: &Store, slot: u64) -> Option<H256> {
     let named = [
         store
             .latest_finalized()
@@ -68,6 +68,30 @@ pub(crate) enum IdError {
     Malformed,
     /// Well-formed, but nothing is stored under it. 404.
     NotFound,
+    /// The store could not be read. 500: a failed read is not an absence.
+    Storage,
+}
+
+/// The genesis block's root, when this directory holds the real one: the
+/// canonical slot-0 block (or, in a directory bootstrapped before the anchor
+/// was indexed, a named root whose block sits at slot 0). A directory
+/// checkpoint-synced past genesis has none, and its anchor is never passed
+/// off as genesis.
+pub(crate) fn genesis_root(store: &Store) -> Result<Option<H256>, IdError> {
+    let candidate = match store
+        .canonical_root_at_slot(0)
+        .map_err(|_| IdError::Storage)?
+    {
+        Some(root) => Some(root),
+        None => anchored_root_at_slot(store, 0),
+    };
+    let Some(root) = candidate else {
+        return Ok(None);
+    };
+    let summary = store
+        .api_block_summary(&root)
+        .map_err(|_| IdError::Storage)?;
+    Ok(summary.filter(|summary| summary.slot == 0).map(|_| root))
 }
 
 impl BlockId {
@@ -99,8 +123,8 @@ impl BlockId {
 
     /// Resolve to a block root against a **beacon** store.
     ///
-    /// `genesis` is always refused; see the `BlockId::Genesis` arm below for
-    /// why.
+    /// `genesis` is the real slot-0 block when this directory holds it, and
+    /// a `NotFound` otherwise (see [`genesis_root`]).
     pub(crate) fn resolve_beacon(&self, store: &Store) -> Result<H256, IdError> {
         match self {
             BlockId::Root(root) => Ok(*root),
@@ -108,23 +132,13 @@ impl BlockId {
                 .beacon_head()
                 .map(|(_slot, root)| root)
                 .ok_or(IdError::NotFound),
-            BlockId::Finalized => Ok(store
-                .latest_finalized()
-                .map_err(|_| IdError::NotFound)?
-                .root),
-            BlockId::Justified => Ok(store
-                .latest_justified()
-                .map_err(|_| IdError::NotFound)?
-                .root),
-            // A beacon store does not answer `genesis`: `BlockRoots` starts at
-            // the store's anchor, and a checkpoint-synced directory has no
-            // genesis block to return. Refusing is better than resolving it to
-            // the anchor and calling that genesis.
-            BlockId::Genesis => Err(IdError::NotFound),
+            BlockId::Finalized => Ok(store.latest_finalized().map_err(|_| IdError::Storage)?.root),
+            BlockId::Justified => Ok(store.latest_justified().map_err(|_| IdError::Storage)?.root),
+            BlockId::Genesis => genesis_root(store)?.ok_or(IdError::NotFound),
             BlockId::Slot(slot) => {
                 if let Some(root) = store
                     .canonical_root_at_slot(*slot)
-                    .map_err(|_| IdError::NotFound)?
+                    .map_err(|_| IdError::Storage)?
                 {
                     return Ok(root);
                 }
@@ -164,15 +178,25 @@ mod tests {
         assert!(BlockId::parse("").is_err());
     }
 
+    /// A checkpoint-synced store holds no genesis block, and its anchor is
+    /// never answered for `genesis`.
     #[test]
-    fn genesis_is_refused_on_a_beacon_store() {
-        // Deliberate, not incidental: see the `BlockId::Genesis` arm of
-        // `resolve_beacon` for why the anchor slot can never be reached
-        // through `BlockRoots`.
+    fn genesis_is_refused_on_a_checkpoint_synced_store() {
         let fixture = crate::test_utils::beacon_fixture(64);
         assert_eq!(
             BlockId::Genesis.resolve_beacon(&fixture.store),
             Err(IdError::NotFound)
+        );
+    }
+
+    /// A store anchored at genesis answers `genesis` with its real slot-0
+    /// block.
+    #[test]
+    fn genesis_resolves_to_a_real_slot_zero_block() {
+        let fixture = crate::test_utils::beacon_fixture(0);
+        assert_eq!(
+            BlockId::Genesis.resolve_beacon(&fixture.store),
+            Ok(fixture.anchor_root)
         );
     }
 }

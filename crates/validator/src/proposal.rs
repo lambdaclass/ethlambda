@@ -107,8 +107,11 @@
 //! than dangerous, but the caller should not be relying on that.
 
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use ethlambda_types::beacon::builder::{
+    BuilderEntry, BuilderRequestAuth, SignedBuilderRequestAuth,
+};
 use ethlambda_types::beacon::constants::BUILDER_INDEX_SELF_BUILD;
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{
@@ -123,6 +126,7 @@ use tracing::{debug, error, info, warn};
 use crate::beacon_node::block_contents::{GloasPayload, Producer, signed_envelope_ssz};
 use crate::beacon_node::dto::{ProposerDutyDto, encode_hex, parse_pubkey};
 use crate::beacon_node::{BeaconNodeApi, BlockRequest, Published, validate_produced_block};
+use crate::builder_config::ResolvedBuilderEntry;
 use crate::error::{Error, Result};
 use crate::keys::ValidatorStore;
 use crate::performance::{CHECK_DELAY_SLOTS, Duty, Outcome, Performance, check_proposal_at};
@@ -205,6 +209,27 @@ async fn before<T>(
     }
 }
 
+/// How long a gloas block request waits for its builders' authorizations.
+///
+/// They are signed alongside the RANDAO reveal, which the request needs
+/// anyway, so this is how much longer than the reveal the request can be held
+/// up: not [`crate::signing::SIGNING_BUDGET`], since the whole proposal,
+/// envelope included, has to fit before the attesters' deadline, a few
+/// seconds into the slot, and an authorization is optional. A local key signs
+/// in well under a millisecond and a healthy remote signer in tens of them; a
+/// builder whose authorization is not in by then is left out of the request,
+/// and the block is asked for without it.
+pub const BUILDER_AUTH_SIGNING_BUDGET: Duration = Duration::from_millis(250);
+
+/// What one block request asks of builders; see [`ProposalService::bid_terms`].
+struct BidTerms {
+    builder_boost_factor: Option<u64>,
+    min_bid: u64,
+    /// Resolved, not yet signed: the authorizations are signed for the slot
+    /// alongside the RANDAO reveal.
+    builders: Vec<ResolvedBuilderEntry>,
+}
+
 pub struct ProposalService<B> {
     beacon_node: Arc<B>,
     context: Arc<SigningContext>,
@@ -221,16 +246,14 @@ pub struct ProposalService<B> {
     /// The `builder_boost_factor` sent with each block request before gloas,
     /// or `None` when builder proposals are off, in which case a blinded
     /// answer is refused.
+    ///
+    /// From gloas the request's factor, `min_bid` and builders are instead
+    /// each validator's resolved builder configuration, read from
+    /// [`Self::settings`] ([`ProposerSettings::resolved_builder_config`]),
+    /// which also holds the client-wide defaults (`--builder-min-bid`, the
+    /// gloas `--builder-boost-factor`, `--self-build-only`): the one place the
+    /// keymanager's `GET builder_config` reads them from too.
     builder_boost_factor: Option<u64>,
-    /// The `builder_boost_factor` sent with each gloas block request, with or
-    /// without builder proposals. [`DEFAULT_BUILDER_BOOST_FACTOR`] unless set.
-    gloas_boost_factor: u64,
-    /// The `min_bid` sent with each gloas block request, in gwei: the floor
-    /// below which the node takes no p2p bid. `0` unless set.
-    builder_min_bid: u64,
-    /// `--self-build-only`: from gloas, ask for no bid at all and refuse a
-    /// block built on one. Overrides the two fields above at gloas.
-    self_build_only: bool,
     /// Where a slot starts, so each block's publication delay is taken as the
     /// node accepts it. `None` observes nothing.
     clock: Option<SlotClock>,
@@ -261,9 +284,6 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             settings,
             protection,
             builder_boost_factor,
-            gloas_boost_factor: DEFAULT_BUILDER_BOOST_FACTOR,
-            builder_min_bid: 0,
-            self_build_only: false,
             clock: None,
             preferences: None,
             tasks: TaskTracker::new(),
@@ -320,46 +340,118 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         })
     }
 
-    /// Send `min_bid` (gwei) with every gloas block request, so the node
-    /// takes no p2p bid below it.
-    pub fn with_builder_min_bid(mut self, min_bid: u64) -> Self {
-        self.builder_min_bid = min_bid;
-        self
-    }
-
-    /// Send `factor` as every gloas block request's `builder_boost_factor`,
-    /// in place of [`DEFAULT_BUILDER_BOOST_FACTOR`]. Builder proposals or
-    /// not: they only decide the factor before gloas.
-    pub fn with_gloas_boost_factor(mut self, factor: u64) -> Self {
-        self.gloas_boost_factor = factor;
-        self
-    }
-
-    /// `--self-build-only` when `on`: every gloas block request asks for no
-    /// bid (a factor of `0` and [`SELF_BUILD_ONLY_MIN_BID`]), and a block
-    /// whose bid names a builder anyway is refused before slashing protection
-    /// records the slot. One switch for the three, so they cannot be set
-    /// apart.
-    pub fn with_self_build_only(mut self, on: bool) -> Self {
-        self.self_build_only = on;
-        self
-    }
-
-    /// The `builder_boost_factor` and `min_bid` a block request at `fork`
-    /// carries.
+    /// What a block request at `fork` for `pubkey` asks of builders.
     ///
     /// Before gloas, builder proposals' factor, or `None` without them, which
-    /// sends `0` and refuses a blinded answer; `min_bid` goes nowhere there.
-    /// From gloas the factor is always sent, in `produceBlockV4`'s body, and
-    /// the answer is never blinded, so `Some` opens no blinded path.
-    fn bid_terms(&self, fork: ForkName) -> (Option<u64>, u64) {
+    /// sends `0` and refuses a blinded answer; `min_bid` and builders go
+    /// nowhere there. From gloas, `pubkey`'s resolved builder configuration:
+    /// the factor is always sent, in `produceBlockV4`'s body, and the answer
+    /// is never blinded, so `Some` opens no blinded path. Under
+    /// `--self-build-only` that is a factor of `0`, [`SELF_BUILD_ONLY_MIN_BID`]
+    /// and no builders, whatever the key stores.
+    fn bid_terms(&self, fork: ForkName, pubkey: &BlsPubkey) -> BidTerms {
         if fork < ForkName::Gloas {
-            return (self.builder_boost_factor, self.builder_min_bid);
+            return BidTerms {
+                builder_boost_factor: self.builder_boost_factor,
+                min_bid: self.settings.builder_defaults().min_bid,
+                builders: Vec::new(),
+            };
         }
-        if self.self_build_only {
-            return (Some(0), SELF_BUILD_ONLY_MIN_BID);
+        let resolved = self.settings.resolved_builder_config(pubkey);
+        BidTerms {
+            builder_boost_factor: Some(resolved.builder_boost_factor),
+            min_bid: resolved.min_bid,
+            builders: resolved.builders,
         }
-        (Some(self.gloas_boost_factor), self.builder_min_bid)
+    }
+
+    /// `builders`, each with `pubkey`'s signed authorization for `slot`, in
+    /// order, ready for `produceBlockV4`'s body.
+    ///
+    /// One signature per distinct `data`, since entries that share it share
+    /// the message: on a remote signer each is a round trip. All of them at
+    /// once, each within [`BUILDER_AUTH_SIGNING_BUDGET`], so a signer that
+    /// hangs costs the entries it owes and never the block, whose request
+    /// waits at most that long for them. An entry whose authorization could
+    /// not be signed in time is left out, with a warning that names neither
+    /// its URL nor its auth data.
+    async fn signed_builders(
+        &self,
+        store: &RwLock<ValidatorStore>,
+        pubkey: &BlsPubkey,
+        slot: Slot,
+        builders: &[ResolvedBuilderEntry],
+    ) -> Vec<BuilderEntry> {
+        if builders.is_empty() {
+            return Vec::new();
+        }
+        let mut distinct: Vec<&[u8]> = Vec::new();
+        for entry in builders {
+            if !distinct.contains(&entry.auth_data.as_slice()) {
+                distinct.push(&entry.auth_data);
+            }
+        }
+        let messages: Vec<Option<BuilderRequestAuth>> = distinct
+            .iter()
+            .map(|data| {
+                let data = data.to_vec().try_into().ok()?;
+                Some(BuilderRequestAuth { data, slot })
+            })
+            .collect();
+        let requests = messages.iter().map(|message| {
+            let request = async move {
+                let message = message.as_ref().ok_or_else(|| Error::Signing {
+                    pubkey: *pubkey,
+                    reason: "the auth data does not fit a builder request".to_string(),
+                })?;
+                self.context
+                    .sign_builder_request_auth(store, pubkey, message)
+                    .await
+            };
+            (*pubkey, request)
+        });
+        let signatures =
+            crate::signing::sign_all_within(BUILDER_AUTH_SIGNING_BUDGET, requests).await;
+
+        let mut signed = Vec::with_capacity(builders.len());
+        for (position, entry) in builders.iter().enumerate() {
+            // Every entry's data was collected above, so this always finds
+            // one; an entry it somehow did not would be left out, not signed.
+            let Some(index) = distinct
+                .iter()
+                .position(|data| *data == entry.auth_data.as_slice())
+            else {
+                continue;
+            };
+            let auth = match (&messages[index], &signatures[index]) {
+                (Some(message), Ok(signature)) => SignedBuilderRequestAuth {
+                    message: message.clone(),
+                    signature: *signature,
+                },
+                (_, Err(err)) => {
+                    warn!(
+                        %slot,
+                        pubkey = %encode_hex(&pubkey.0),
+                        builder = position,
+                        %err,
+                        "Builder request authorization not signed; that builder is left out of \
+                         the block request"
+                    );
+                    continue;
+                }
+                (None, Ok(_)) => continue,
+            };
+            match entry.to_wire(auth) {
+                Some(wire) => signed.push(wire),
+                None => warn!(
+                    %slot,
+                    pubkey = %encode_hex(&pubkey.0),
+                    builder = position,
+                    "Builder entry does not fit the block request's bounds; left out"
+                ),
+            }
+        }
+        signed
     }
 
     /// Give the service the proposer preferences this client published, so
@@ -599,24 +691,35 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         // failed signature ends the proposal at once, without waiting for the
         // file; the file never fails it, since `next_graffiti` goes on to the
         // next source when the read does.
-        let (randao_reveal, graffiti) =
-            tokio::try_join!(self.context.sign_randao(store, &pubkey, epoch), async {
-                Ok::<_, Error>(self.settings.next_graffiti(&pubkey).await)
-            })?;
+        //
+        // The builders' authorizations are signed alongside them too (gloas
+        // only, see `signed_builders`): bounded by their own short budget, and a
+        // failed one only leaves its builder out of the request.
+        let request_fork = self.context.config().fork_at_epoch(epoch);
+        let terms = self.bid_terms(request_fork, &pubkey);
+        let (randao_reveal, graffiti, builders) = tokio::try_join!(
+            self.context.sign_randao(store, &pubkey, epoch),
+            async { Ok::<_, Error>(self.settings.next_graffiti(&pubkey).await) },
+            async {
+                let signed = self
+                    .signed_builders(store, &pubkey, slot, &terms.builders)
+                    .await;
+                Ok::<_, Error>(signed)
+            },
+        )?;
 
         // Read once, before the block is asked for, so the check below
         // compares against the address in force when the request went out.
         let fee_recipient = self.settings.fee_recipient(&pubkey);
-        let request_fork = self.context.config().fork_at_epoch(epoch);
-        let (builder_boost_factor, builder_min_bid) = self.bid_terms(request_fork);
         let request = BlockRequest {
             slot,
             fork: request_fork,
             proposer_index: duty.validator_index,
             randao_reveal,
             graffiti,
-            builder_boost_factor,
-            builder_min_bid,
+            builder_boost_factor: terms.builder_boost_factor,
+            builder_min_bid: terms.min_bid,
+            builders,
         };
         let mut produced = self.beacon_node.produce_block(&request).await?;
 
@@ -653,7 +756,7 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         // above, before slashing protection records the slot, so a refusal
         // leaves the slot unrecorded and unsigned; the duty is then a missed
         // proposal, which is what this mode chooses over a builder's payload.
-        if self.self_build_only
+        if self.settings.builder_defaults().self_build_only
             && let Some(builder_index) = produced.builder_index()
             && builder_index != BUILDER_INDEX_SELF_BUILD
         {
@@ -1069,8 +1172,8 @@ fn blinded_outcome(
                     warn!(
                         %slot,
                         validator,
-                        "Block was broadcast but the beacon node could not import it; \
-                         check that node's execution layer"
+                        "Blinded block was handed to the builder, but the beacon node has not \
+                         imported it yet"
                     );
                     crate::metrics::inc_blocks_broadcast_not_imported();
                 }
@@ -1185,6 +1288,7 @@ mod tests {
     use super::*;
     use crate::beacon_node::block_contents::SignedBlockContents;
     use crate::beacon_node::mock::MockBeaconNode;
+    use crate::builder_config::BuilderDefaults;
     use crate::slashing_protection::SlashingProtection;
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::primitives::{BlsPubkey, Bytes32, H160, Root};
@@ -1712,6 +1816,7 @@ mod tests {
             graffiti: Default::default(),
             builder_boost_factor: None,
             builder_min_bid: 0,
+            builders: Vec::new(),
         };
         let full = full.produce_block(&request).await.expect("produces");
         assert!(ProposalService::<MockBeaconNode>::compares_fee_recipient(
@@ -1743,7 +1848,18 @@ mod tests {
     async fn the_min_bid_goes_with_every_block_request() {
         let (store, pubkey) = store();
         let node = Arc::new(MockBeaconNode::new().with_block(slot(), 7));
-        let service = builder_service(node.clone(), None).with_builder_min_bid(1_000_000);
+        let settings = ProposerSettings::new(Bytes32::repeat_byte(0xab), None)
+            .with_builder_defaults(BuilderDefaults {
+                min_bid: 1_000_000,
+                ..Default::default()
+            });
+        let service = ProposalService::new(
+            node.clone(),
+            context(),
+            Arc::new(settings),
+            SlashingProtection::in_memory(),
+            Some(100),
+        );
 
         service
             .propose(slot(), &duty(&pubkey, 7, slot()), &store)
@@ -2073,7 +2189,12 @@ mod tests {
         {
             let (store, pubkey) = store();
             let node = Arc::new(MockBeaconNode::new().with_block(slot(), 7));
-            let settings = ProposerSettings::new(Bytes32::repeat_byte(0xab), None);
+            let settings = ProposerSettings::new(Bytes32::repeat_byte(0xab), None)
+                .with_builder_defaults(BuilderDefaults {
+                    min_bid: 0,
+                    boost_factor: 250,
+                    self_build_only,
+                });
             ProposalService::new(
                 node.clone(),
                 context(),
@@ -2081,8 +2202,6 @@ mod tests {
                 SlashingProtection::in_memory(),
                 pre_gloas_factor,
             )
-            .with_gloas_boost_factor(250)
-            .with_self_build_only(self_build_only)
             .propose(slot(), &duty(&pubkey, 7, slot()), &store)
             .await
             .expect("proposes");
@@ -2313,6 +2432,8 @@ mod gloas_tests {
     use super::*;
     use crate::beacon_node::block_contents::SignedExecutionPayloadEnvelopeContents;
     use crate::beacon_node::mock::MockBeaconNode;
+    use crate::builder_config::{BuilderConfigBody, BuilderDefaults, StoredBuilderConfig};
+    use crate::proposer_settings::SettingChange;
     use crate::slashing_protection::SlashingProtection;
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::containers::gloas;
@@ -2673,10 +2794,11 @@ mod gloas_tests {
                 BUILDER_INDEX_SELF_BUILD,
                 true,
             ));
-            let settings = ProposerSettings::new(
-                ethlambda_types::beacon::primitives::Bytes32::repeat_byte(0xab),
-                None,
-            );
+            let settings = with_defaults(BuilderDefaults {
+                min_bid: 1_000_000,
+                boost_factor: 250,
+                self_build_only: false,
+            });
             ProposalService::new(
                 node.clone(),
                 context(),
@@ -2684,8 +2806,6 @@ mod gloas_tests {
                 SlashingProtection::in_memory(),
                 pre_gloas_factor,
             )
-            .with_gloas_boost_factor(250)
-            .with_builder_min_bid(1_000_000)
             .propose(slot(), &duty(&pubkey), &store)
             .await
             .expect("proposes");
@@ -2700,12 +2820,37 @@ mod gloas_tests {
         }
     }
 
+    /// Settings whose builder defaults are `defaults`, every key without a
+    /// configuration of its own.
+    fn with_defaults(defaults: BuilderDefaults) -> ProposerSettings {
+        ProposerSettings::new(
+            ethlambda_types::beacon::primitives::Bytes32::repeat_byte(0xab),
+            None,
+        )
+        .with_builder_defaults(defaults)
+    }
+
+    fn service_with(
+        node: Arc<MockBeaconNode>,
+        settings: ProposerSettings,
+    ) -> ProposalService<MockBeaconNode> {
+        ProposalService::new(
+            node,
+            context(),
+            Arc::new(settings),
+            SlashingProtection::in_memory(),
+            None,
+        )
+    }
+
     fn self_build_only(node: Arc<MockBeaconNode>) -> ProposalService<MockBeaconNode> {
         // A factor and a floor set too, to show the opt-out overrides both.
-        service(node)
-            .with_gloas_boost_factor(250)
-            .with_builder_min_bid(5)
-            .with_self_build_only(true)
+        let settings = with_defaults(BuilderDefaults {
+            min_bid: 5,
+            boost_factor: 250,
+            self_build_only: true,
+        });
+        service_with(node, settings)
     }
 
     /// `--self-build-only` asks for no bid: a factor of `0` and a floor no
@@ -2758,5 +2903,208 @@ mod gloas_tests {
         assert_eq!(node.block_requests().len(), 2);
         assert!(node.published_blocks().is_empty());
         assert!(node.published_envelopes().is_empty());
+    }
+
+    /// `pubkey`'s own builder configuration, as the keymanager stores it.
+    fn configure(settings: &ProposerSettings, pubkey: &BlsPubkey, body: serde_json::Value) {
+        let body: BuilderConfigBody = serde_json::from_value(body).expect("a body");
+        let stored = StoredBuilderConfig::from_body(&body).expect("valid");
+        settings.apply(pubkey, SettingChange::BuilderConfig(Some(stored)));
+    }
+
+    /// A key's own configuration reaches the gloas block request: its floor and
+    /// factor, and every builder with the proposer's authorization for this
+    /// slot, signed under builder-specs' domain. Entries sharing auth data
+    /// share the one signature.
+    #[tokio::test]
+    async fn a_keys_builder_config_is_signed_into_the_gloas_block_request() {
+        use ethlambda_types::beacon::signing::{
+            compute_builder_request_auth_domain, compute_signing_root,
+        };
+
+        let (store, pubkey) = store();
+        let node = Arc::new(MockBeaconNode::new().with_gloas_block(
+            slot(),
+            7,
+            BUILDER_INDEX_SELF_BUILD,
+            true,
+        ));
+        let settings = with_defaults(BuilderDefaults::default());
+        configure(
+            &settings,
+            &pubkey,
+            serde_json::json!({
+                "min_bid": "5",
+                "builder_boost_factor": "90",
+                "builders": [
+                    { "url": "https://builder.example.com/", "max_execution_payment": "250" },
+                    { "url": "https://other.example.com", "auth_data": "0xbeef", "min_bid": "6" },
+                    { "url": "https://builder.example.com:9000/relay" },
+                ],
+            }),
+        );
+        service_with(node.clone(), settings)
+            .propose(slot(), &duty(&pubkey), &store)
+            .await
+            .expect("proposes");
+
+        let request = node.block_requests().remove(0);
+        assert_eq!(request.builder_boost_factor, Some(90));
+        assert_eq!(request.builder_min_bid, 5);
+        assert_eq!(request.builders.len(), 3);
+        let domain = compute_builder_request_auth_domain(context().config().genesis_fork_version);
+        for (entry, (url, data, min_bid)) in request.builders.iter().zip([
+            (
+                "https://builder.example.com/",
+                &b"builder.example.com"[..],
+                5,
+            ),
+            ("https://other.example.com", &[0xbe, 0xef][..], 6),
+            (
+                "https://builder.example.com:9000/relay",
+                &b"builder.example.com"[..],
+                5,
+            ),
+        ]) {
+            assert_eq!(entry.url.as_ref(), url.as_bytes());
+            assert_eq!(entry.auth.message.data.as_ref(), data);
+            assert_eq!(entry.auth.message.slot, slot());
+            assert_eq!(entry.min_bid, min_bid);
+            assert_eq!(entry.builder_boost_factor, 90);
+            let root = compute_signing_root(entry.auth.message.hash_tree_root(), domain);
+            assert!(verifies(&pubkey, &entry.auth.signature.0, root), "{url}");
+        }
+        assert_eq!(request.builders[0].max_execution_payment, 250);
+        assert_eq!(request.builders[1].max_execution_payment, 0);
+        assert_eq!(
+            request.builders[0].auth.signature, request.builders[2].auth.signature,
+            "one message, one signature"
+        );
+    }
+
+    /// `--self-build-only` overrides a key's own configuration: no builder is
+    /// asked, whatever the key stores.
+    #[tokio::test]
+    async fn self_build_only_sends_no_builders_whatever_the_key_stores() {
+        let (store, pubkey) = store();
+        let node = Arc::new(MockBeaconNode::new().with_gloas_block(
+            slot(),
+            7,
+            BUILDER_INDEX_SELF_BUILD,
+            true,
+        ));
+        let settings = with_defaults(BuilderDefaults {
+            self_build_only: true,
+            ..Default::default()
+        });
+        configure(
+            &settings,
+            &pubkey,
+            serde_json::json!({ "min_bid": "1", "builders": [{ "url": "https://b.example" }] }),
+        );
+        service_with(node.clone(), settings)
+            .propose(slot(), &duty(&pubkey), &store)
+            .await
+            .expect("proposes");
+
+        let request = node.block_requests().remove(0);
+        assert!(request.builders.is_empty());
+        assert_eq!(request.builder_boost_factor, Some(0));
+        assert_eq!(request.builder_min_bid, SELF_BUILD_ONLY_MIN_BID);
+    }
+
+    /// An authorization that cannot be signed (here, a key the store does not
+    /// hold) leaves its builder out and fails nothing else.
+    #[tokio::test]
+    async fn an_unsigned_authorization_leaves_its_builder_out() {
+        let (store, _pubkey) = store();
+        let settings = with_defaults(BuilderDefaults::default());
+        let stranger = BlsPubkey([0x42; 48]);
+        configure(
+            &settings,
+            &stranger,
+            serde_json::json!({ "builders": [{ "url": "https://b.example" }] }),
+        );
+        let builders = settings.resolved_builder_config(&stranger).builders;
+        assert_eq!(builders.len(), 1);
+        let service = service_with(Arc::new(MockBeaconNode::new()), settings);
+
+        let signed = service
+            .signed_builders(&store, &stranger, slot(), &builders)
+            .await;
+
+        assert!(signed.is_empty());
+    }
+
+    /// A remote signer holding the test key that signs every request at once
+    /// except a builder request authorization, which it holds far past any
+    /// budget. Returns its URL.
+    async fn signer_stalling_on_builder_auth() -> String {
+        use axum::routing::post;
+
+        let app = axum::Router::new().route(
+            "/api/v1/eth2/sign/{pubkey}",
+            post(|body: String| async move {
+                let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+                if json["type"] == "BUILDER_REQUEST_AUTH" {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+                let root = hex::decode(
+                    json["signingRoot"]
+                        .as_str()
+                        .expect("a signing root")
+                        .trim_start_matches("0x"),
+                )
+                .expect("hex");
+                let key = blst::min_pk::SecretKey::from_bytes(&secret()).expect("a key");
+                let signature = hex::encode(key.sign(&root, DST, &[]).to_bytes());
+                format!("{{\"signature\":\"0x{signature}\"}}")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{address}")
+    }
+
+    /// A signer that stalls on builder authorizations costs the proposal at
+    /// most [`BUILDER_AUTH_SIGNING_BUDGET`], not the full signing budget: the
+    /// block is asked for without that builder, signed and published well
+    /// before [`crate::signing::SIGNING_BUDGET`] would have run out.
+    #[tokio::test]
+    async fn a_stalled_builder_authorization_does_not_hold_up_the_block() {
+        let url = signer_stalling_on_builder_auth().await;
+        let pubkey = ValidatorStore::derive_pubkey(&secret()).expect("a valid key");
+        let mut keys = ValidatorStore::new();
+        keys.insert_remote(pubkey, &url).expect("inserts");
+        let store = RwLock::new(keys);
+        let node = Arc::new(MockBeaconNode::new().with_gloas_block(
+            slot(),
+            7,
+            BUILDER_INDEX_SELF_BUILD,
+            true,
+        ));
+        let settings = with_defaults(BuilderDefaults::default());
+        configure(
+            &settings,
+            &pubkey,
+            serde_json::json!({ "builders": [{ "url": "https://b.example" }] }),
+        );
+
+        let started = std::time::Instant::now();
+        let published = service_with(node.clone(), settings)
+            .propose(slot(), &duty(&pubkey), &store)
+            .await
+            .expect("proposes without the builder");
+        let elapsed = started.elapsed();
+
+        assert_eq!(published, Proposed::Full(Published::Imported));
+        assert!(node.block_requests().remove(0).builders.is_empty());
+        assert!(
+            elapsed < crate::signing::SIGNING_BUDGET - BUILDER_AUTH_SIGNING_BUDGET,
+            "the proposal took {elapsed:?}"
+        );
     }
 }

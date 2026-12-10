@@ -351,8 +351,8 @@ In practice the distribution is bimodal and dominated by production rather than 
 | `lean_table_bytes` | Gauge | Estimated byte size of a storage table (key + value bytes) | After each processed block (one update per table); retains its previous value on empty slots | table=`<table_name>` |
 | `lean_state_write_queue_depth` | Gauge | States handed to the background writer but not yet committed | On every hand-off and on every commit | |
 | `lean_state_write_seconds` | Histogram | Time the background writer spends encoding, diffing and committing one state | Per state written | |
-| `lean_state_cache_lookups_total` | Counter | State cache lookups, by the `Store` method that made them, the kind of state asked for, and whether the cache held it | On every `get_state` (and the writer's own parent read), `has_state` and `cached_state` call | method=get_state,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss |
-| `lean_state_rebuilds_total` | Counter | Block states read back from storage after missing the cache and the write buffer, by whether the read did the rebuild or waited on one already under way for that root | On every `get_state` miss (and the writer's own parent read) that reads a state back from storage, or takes the state a rebuild under way read; a miss that finds no state, finds it cached by the time it leads, or fails counts as neither. Both roles are seeded at zero | role=led,joined |
+| `lean_state_cache_lookups_total` | Counter | State cache lookups, by the `Store` method that made them, the kind of state asked for, and whether the cache held it | On every `get_state` (and the writer's own parent read), `get_state_without_caching` (the Beacon API's reads of states it serves), `has_state` and `cached_state` call | method=get_state,get_state_without_caching,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss |
+| `lean_state_rebuilds_total` | Counter | Block states read back from storage after missing the cache and the write buffer, by whether the read did the rebuild or waited on one already under way for that root | On every `get_state` or `get_state_without_caching` miss (and the writer's own parent read) that reads a state back from storage, or takes the state a rebuild under way read; a miss that finds no state, finds it cached by the time it leads, or fails counts as neither. Both roles are seeded at zero | role=led,joined |
 | `lean_beacon_proto_array_rebuilds_total` | Counter | Full rebuilds of the cached beacon fork-choice weights, by what made the cache stale | On a head computation that found the cache stale or not following its inputs | reason=unbuilt,prune,removal,balances,rules,coverage,link,underflow |
 | `lean_beacon_proto_array_rebuild_seconds` | Histogram | Time to rebuild the cached beacon fork-choice weights from every latest message | Per rebuild | |
 
@@ -389,9 +389,10 @@ outstanding.
 **Read `lean_state_cache_lookups_total` per `method`, not summed.**
 `cached_state` with `kind="block"` is gossip validation's lookup of the voted
 or parent block's state, made once per attestation and aggregate, so it runs far
-more often than the other two and a summed rate is mostly its own. A `get_state`
+more often than the others and a summed rate is mostly its own. A `get_state`
 or `has_state` miss means the state was not resident and came from the writer's
-buffer or RocksDB. A `cached_state` miss with `kind="checkpoint"` means fork
+buffer or RocksDB; a `get_state_without_caching` miss the same, except that the
+state it rebuilt was not put in the cache. A `cached_state` miss with `kind="checkpoint"` means fork
 choice's `checkpoint_state` rebuilt the state, running `process_slots` up to the
 epoch boundary when the checkpoint's block precedes it.
 
@@ -780,7 +781,7 @@ spec.
 
 | Name | Type | Usage | Sample collection event | Labels | Buckets |
 |------|------|-------|-------------------------|--------|---------|
-| `lean_data_columns_stored_total` | Counter | Data column sidecars verified and written to `Table::DataColumns` | On the chain actor storing a sidecar the p2p layer verified | | |
+| `lean_data_columns_stored_total` | Counter | Data column sidecars verified and written to `Table::DataColumns` | On the chain actor storing sidecars the p2p layer verified, by the number written in one batch | | |
 | `lean_data_columns_rejected_total` | Counter | Sidecars the p2p layer's chain checks dropped, by reason | On each drop in `beacon::column_checks`, except an already stored sidecar | reason=already_seen,malformed,future_slot,finalized,not_after_parent,unknown_proposer,bad_signature,wrong_proposer,finalized_not_ancestor,parent_not_ready,inclusion_proof,kzg,internal | |
 | `lean_data_column_kzg_verify_seconds` | Histogram | Time spent in one KZG cell-proof batch verification: one sidecar's cells in gossip validation, one sub-batch of at most 16 of one block's sidecars in the chain checks, which for every sub-batch after a block's first is how long it holds its `column_check_permits` permit (see [Data column sidecars](beacon_wire.md#data-column-sidecars)), plus one observation per sidecar if that batch fails and each is re-verified alone | On each KZG batch verification, in gossip validation or the chain checks | | 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0 |
 | `lean_data_column_fetch_failures_total` | Counter | `DataColumnsByRoot` lookups this node gave up on, by reason | On lookup abandonment | reason=no_peers,max_retries,peers_exhausted,no_custodian | |
@@ -796,6 +797,11 @@ spec.
 | `lean_engine_blobs_to_columns_seconds` | Histogram | Time to build custody data column sidecars from execution-client blobs | On each build that reaches the cell computation, off the actor thread | | 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0 |
 | `lean_engine_blob_columns_refused_total` | Counter | Data columns built from execution-client blobs that the chain checks refused, so neither published nor stored | On each built column refused, once; a column another route stored meanwhile is not counted | reason=kzg,wrong_proposer,inclusion_proof,... (the refusing rule's label) | |
 | `lean_data_columns_from_execution_layer_total` | Counter | Data column sidecars built from the execution client's blobs, by what p2p did with them | On each hand-over, once per result, incremented by the column count | result=published,no_digest,already_seen,not_custody | |
+| `lean_data_column_reconstructions_total` | Counter | A supernode's data column reconstructions, per block, by outcome | On scheduling or turning one away, and once per run with how it ended (`read_failed`, `task_failed`, `check_failed` and `lost` are retried, up to three tries per block, as is a `reconstructed` run whose chain checks could not judge some column) | outcome=scheduled,complete,reconstructed,refused,failed,finalized,untracked,busy,read_failed,task_failed,check_failed,lost | |
+| `lean_data_columns_reconstructed_total` | Counter | Data column sidecars rebuilt by reconstruction that passed the chain checks and were handed over | On each reconstruction that rebuilt something, by the column count | | |
+| `lean_data_column_reconstruction_seconds` | Histogram | Time to read a block's stored columns, rebuild the missing ones and check them | On each reconstruction that ran | | 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8 |
+| `lean_reconstructed_columns_refused_total` | Counter | Rebuilt data columns the chain checks refused, so neither published nor stored | On each rebuilt column refused; one stored meanwhile is not counted | reason=kzg,... (the refusing rule's label) | |
+| `lean_data_columns_from_reconstruction_total` | Counter | Rebuilt data column sidecars of a block above the finalized checkpoint, by what p2p did with them | On each hand-over, once per result, incremented by the column count | result=published,no_digest,already_seen,not_custody | |
 
 `lean_engine_get_blobs_total` and its siblings cover the execution-client path
 (`docs/beacon_engine.md`, "Blobs from the execution client"). A high `miss`

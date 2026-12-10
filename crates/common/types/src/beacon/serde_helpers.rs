@@ -121,12 +121,62 @@ pub mod hex_array {
 /// `beacon::primitives`'s hand-written `Serialize` impls for the fixed-width
 /// byte newtypes, the RPC crate's hand-built JSON, and the validator client's
 /// request bodies. Call `.to_string()` on it where a `String` is needed.
+///
+/// The hex is built in a stack buffer, [`HEX_CHUNK_BYTES`] input bytes at a
+/// time, and handed to the formatter one chunk per `write_str` call, the
+/// `0x` riding in the first. Writing one byte per `write!` instead costs a
+/// formatting call per byte, and on serde_json's `collect_str` each of those
+/// calls also runs its escape check: a whole-registry body goes through here
+/// hundreds of millions of times. Every fixed-width type this serves (at most
+/// 96 bytes) is a single call.
 pub struct HexPrefixed<'a>(pub &'a [u8]);
+
+/// Lowercase hexadecimal digits, indexed by nibble.
+///
+/// Public so the RPC crate's direct JSON writers encode with the same table
+/// as [`HexPrefixed`] and [`encode_hex_lower`].
+pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// How many input bytes [`HexPrefixed`] encodes per formatter call.
+const HEX_CHUNK_BYTES: usize = 128;
+
+/// Writes the lowercase hex of `bytes` into `out`, two digits per byte, with
+/// no prefix and no allocation.
+///
+/// # Panics
+///
+/// When `out` is not exactly twice as long as `bytes`: a caller that sized
+/// it wrong would otherwise get some of its digits silently left unwritten.
+pub fn encode_hex_lower(bytes: &[u8], out: &mut [u8]) {
+    assert_eq!(
+        out.len(),
+        bytes.len() * 2,
+        "a hex buffer holds two digits per byte"
+    );
+    for (byte, digits) in bytes.iter().zip(out.chunks_exact_mut(2)) {
+        digits[0] = HEX_LOWER[usize::from(byte >> 4)];
+        digits[1] = HEX_LOWER[usize::from(byte & 0x0f)];
+    }
+}
 
 impl std::fmt::Display for HexPrefixed<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "0x")?;
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        if self.0.is_empty() {
+            return f.write_str("0x");
+        }
+        let mut buffer = [0u8; 2 + HEX_CHUNK_BYTES * 2];
+        buffer[..2].copy_from_slice(b"0x");
+        // Where the first chunk's digits start: after the prefix, which only
+        // the first call carries.
+        let mut start = 2;
+        for chunk in self.0.chunks(HEX_CHUNK_BYTES) {
+            let end = start + chunk.len() * 2;
+            encode_hex_lower(chunk, &mut buffer[start..end]);
+            // Always ASCII, so this never fails; checked rather than assumed.
+            f.write_str(std::str::from_utf8(&buffer[..end]).map_err(|_| std::fmt::Error)?)?;
+            start = 0;
+        }
+        Ok(())
     }
 }
 
@@ -691,6 +741,44 @@ mod tests {
         // an otherwise-empty byte, not an empty string and not an all-zero
         // byte.
         assert_eq!(json["bits"], serde_json::json!("0x01"));
+    }
+
+    /// The chunked encoder writes exactly what `hex::encode` does, at every
+    /// length around a chunk boundary (none of the fixed-width types reaches
+    /// one) and past two of them.
+    #[test]
+    fn hex_prefixed_is_hex_encode_at_every_chunk_boundary() {
+        for len in [0, 1, 2, 47, 48, 96, 127, 128, 129, 255, 256, 257, 300, 1000] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let written = super::HexPrefixed(&bytes).to_string();
+            assert_eq!(written, format!("0x{}", hex::encode(&bytes)), "{len} bytes");
+        }
+        let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+        assert_eq!(
+            super::HexPrefixed(&every_byte).to_string(),
+            format!("0x{}", hex::encode(&every_byte))
+        );
+    }
+
+    /// Through serde_json's `collect_str`, which hands each formatter call
+    /// to its escape check, the chunks join into one string.
+    #[test]
+    fn hex_through_collect_str_is_one_json_string() {
+        struct Hex(Vec<u8>);
+        impl serde::Serialize for Hex {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(&super::HexPrefixed(&self.0))
+            }
+        }
+        let bytes: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
+        let json = serde_json::to_string(&Hex(bytes.clone())).unwrap();
+        assert_eq!(json, format!("\"0x{}\"", hex::encode(&bytes)));
+    }
+
+    #[test]
+    #[should_panic(expected = "two digits per byte")]
+    fn a_hex_buffer_of_the_wrong_size_is_refused() {
+        super::encode_hex_lower(&[1, 2, 3], &mut [0u8; 5]);
     }
 
     #[test]

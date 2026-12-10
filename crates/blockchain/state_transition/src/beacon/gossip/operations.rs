@@ -82,6 +82,39 @@ fn slashed_indices(slashing: &AttesterSlashing) -> Vec<ValidatorIndex> {
 }
 
 impl SeenOperations {
+    /// The validator indices `operation` would be the first valid one for:
+    /// the validator an exit, proposer slashing or BLS change names, unless
+    /// one is recorded for it, and every index an attester slashing slashes
+    /// that no recorded one did. Empty exactly when [`Self::is_new`] is
+    /// `false`. The keys a caller publishing several at once must not let
+    /// two of them hold.
+    pub fn new_indices(&self, operation: &BeaconOperation) -> Vec<ValidatorIndex> {
+        let unless_in = |seen: &HashSet<ValidatorIndex>, index: ValidatorIndex| {
+            if seen.contains(&index) {
+                Vec::new()
+            } else {
+                vec![index]
+            }
+        };
+        match operation {
+            BeaconOperation::VoluntaryExit(exit) => {
+                unless_in(&self.voluntary_exits, exit.message.validator_index)
+            }
+            BeaconOperation::ProposerSlashing(slashing) => unless_in(
+                &self.proposer_slashings,
+                slashing.signed_header_1.message.proposer_index,
+            ),
+            BeaconOperation::AttesterSlashing(slashing) => slashed_indices(slashing)
+                .into_iter()
+                .filter(|index| !self.attester_slashed.contains(index))
+                .collect(),
+            BeaconOperation::BlsToExecutionChange(change) => unless_in(
+                &self.bls_to_execution_changes,
+                change.message.validator_index,
+            ),
+        }
+    }
+
     /// `false` when the specification's IGNORE condition holds.
     pub fn is_new(&self, operation: &BeaconOperation) -> bool {
         match operation {
@@ -480,6 +513,19 @@ mod tests {
         assert!(seen.is_new(&slashing_over(&[3, 4], &[3, 4, 5])));
         // Indices only one side names are not slashed.
         assert!(!seen.is_new(&slashing_over(&[2, 3, 7], &[2, 3])));
+        // The new indices are the unseen overlap, and none exactly when the
+        // slashing is not new.
+        assert_eq!(
+            seen.new_indices(&slashing_over(&[3, 4], &[3, 4, 5])),
+            vec![4]
+        );
+        assert!(
+            seen.new_indices(&slashing_over(&[2, 3, 9], &[2, 3, 10]))
+                .is_empty()
+        );
+        assert_eq!(seen.new_indices(&exit_for(3)), vec![3]);
+        assert!(seen.record(&exit_for(3)));
+        assert!(seen.new_indices(&exit_for(3)).is_empty());
     }
 
     #[test]

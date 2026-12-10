@@ -1,0 +1,52 @@
+name: OpenAPI Conformance
+
+# Verifies that every production Beacon API and Keymanager API route registered
+# by ethlambda matches the pinned official Ethereum OpenAPI specifications
+# (path, path parameter names, HTTP methods, and no duplicate registrations).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/net/rpc/src/beacon/**"
+      - "crates/validator/src/http_api/**"
+      - ".github/scripts/check_openapi.py"
+      - ".github/workflows/openapi_conformance.yml"
+  pull_request:
+    branches: ["**"]
+    paths:
+      - "crates/net/rpc/src/beacon/**"
+      - "crates/validator/src/http_api/**"
+      - ".github/scripts/check_openapi.py"
+      - ".github/workflows/openapi_conformance.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  openapi:
+    name: Beacon & Keymanager OpenAPI routes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Cache pinned OpenAPI specs
+        uses: actions/cache@v5.1.0
+        with:
+          path: ${{ runner.temp }}/openapi-specs
+          key: openapi-specs-${{ hashFiles('.github/scripts/check_openapi.py') }}
+
+      - name: Verify Beacon API and Keymanager API routes
+        env:
+          OPENAPI_CACHE_DIR: ${{ runner.temp }}/openapi-specs
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/check_openapi.py

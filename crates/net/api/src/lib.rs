@@ -78,6 +78,19 @@ pub enum SidecarOrigin {
     /// its subnet if and only if this node is subscribed to it, and record it
     /// in the anti-equivocation (seen) cache.
     ExecutionLayer,
+    /// Rebuilt by this node, a supernode, from at least half of a block's
+    /// stored columns (fulu `das-core.md`, "Reconstruction and
+    /// cross-seeding"), for a block recent enough that its columns are still
+    /// being gossiped.
+    ///
+    /// Already checked, like [`Self::ExecutionLayer`]: the chain actor runs
+    /// every chain check on them, KZG proofs included, before handing them
+    /// over. The specification has a node "expose the new column as if it had
+    /// received it over the network": publish it on its subnet (a supernode
+    /// is subscribed to every one) and record it in the seen cache, which is
+    /// what the p2p layer does with it, exactly as for
+    /// [`Self::ExecutionLayer`].
+    Reconstruction,
 }
 
 /// What one block is missing, from the chain actor's point of view.
@@ -853,15 +866,76 @@ pub enum GossipEvent {
     Operation(Box<BeaconOperation>),
 }
 
+/// Which event-stream topic a [`GossipEvent`] goes out on, known before the
+/// event is built.
+///
+/// The event bus keys its subscriptions by its own topic type, which lives
+/// in the blockchain crate above this one, so the sink is asked about a
+/// topic in these terms and maps them itself. An operation event's topic is
+/// the operation's own: `voluntary_exit`, `proposer_slashing`,
+/// `attester_slashing` or `bls_to_execution_change`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GossipEventKind {
+    ExecutionPayloadGossip,
+    ExecutionPayloadBid,
+    PayloadAttestationMessage,
+    ProposerPreferences,
+    SingleAttestation,
+    VoluntaryExit,
+    ProposerSlashing,
+    AttesterSlashing,
+    BlsToExecutionChange,
+}
+
+impl GossipEventKind {
+    /// The topic an `operation`'s event goes out on.
+    pub fn of_operation(operation: &BeaconOperation) -> Self {
+        match operation {
+            BeaconOperation::VoluntaryExit(_) => Self::VoluntaryExit,
+            BeaconOperation::ProposerSlashing(_) => Self::ProposerSlashing,
+            BeaconOperation::AttesterSlashing(_) => Self::AttesterSlashing,
+            BeaconOperation::BlsToExecutionChange(_) => Self::BlsToExecutionChange,
+        }
+    }
+}
+
+impl GossipEvent {
+    /// The topic this event goes out on.
+    pub fn kind(&self) -> GossipEventKind {
+        match self {
+            Self::ExecutionPayloadGossip { .. } => GossipEventKind::ExecutionPayloadGossip,
+            Self::ExecutionPayloadBid(_) => GossipEventKind::ExecutionPayloadBid,
+            Self::PayloadAttestationMessage(_) => GossipEventKind::PayloadAttestationMessage,
+            Self::ProposerPreferences(_) => GossipEventKind::ProposerPreferences,
+            Self::SingleAttestation(_) => GossipEventKind::SingleAttestation,
+            Self::Operation(operation) => GossipEventKind::of_operation(operation),
+        }
+    }
+}
+
 /// Where `ethlambda-p2p` reports [`GossipEvent`]s.
 ///
 /// Implemented by the event bus in `ethlambda-blockchain`, so the p2p layer
 /// can feed `/eth/v1/events` without depending on the crate that owns it.
 /// Best-effort like the bus itself: `emit` never blocks and never fails.
 pub trait GossipEventSink: Send + Sync {
-    /// Whether anything listens. Asked before building a payload that costs
-    /// a clone, so a node nobody subscribes to pays nothing.
+    /// Whether anything listens, to any topic. For a site that has not
+    /// decided which topic its event is yet; one that has asks
+    /// [`Self::has_subscribers_for`].
     fn has_subscribers(&self) -> bool;
+
+    /// Whether anything would receive an event of `kind`: a subscription
+    /// naming its topic, or one taking every event. Asked before building a
+    /// payload that costs a clone, so a node whose subscribers all follow
+    /// other topics (a validator client's `head` stream, say) pays nothing
+    /// for the high-rate gossip ones.
+    ///
+    /// Defaults to [`Self::has_subscribers`], which never answers no where
+    /// this would answer yes.
+    fn has_subscribers_for(&self, kind: GossipEventKind) -> bool {
+        let _ = kind;
+        self.has_subscribers()
+    }
 
     /// Publish `event` to every current subscriber.
     fn emit(&self, event: GossipEvent);

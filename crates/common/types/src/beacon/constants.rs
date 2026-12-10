@@ -161,6 +161,14 @@ pub const DOMAIN_PTC_ATTESTER: DomainType = [0x0c, 0x00, 0x00, 0x00];
 pub const DOMAIN_PROPOSER_PREFERENCES: DomainType = [0x0d, 0x00, 0x00, 0x00];
 /// Domain for a `BuilderDepositRequest`'s `signature` (gloas).
 pub const DOMAIN_BUILDER_DEPOSIT: DomainType = [0x0e, 0x00, 0x00, 0x00];
+/// Domain for a proposer's `BuilderRequestAuth` (builder-specs
+/// `gloas/builder.md`), which authorizes a bid request or a builder
+/// preferences submission. Like [`DOMAIN_APPLICATION_BUILDER`] it is an
+/// application domain, computed against the genesis fork version and a zero
+/// validators root (`compute_builder_request_auth_domain`).
+///
+/// Not [`DOMAIN_BEACON_BUILDER`], whose first byte it shares.
+pub const DOMAIN_BUILDER_REQUEST_AUTH: DomainType = [0x0b, 0x00, 0x00, 0x01];
 
 // ---------------------------------------------------------------------------
 // Participation flags and incentivization weights (altair)

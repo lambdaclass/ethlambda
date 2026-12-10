@@ -621,6 +621,156 @@ async fn a_bid_won_block_is_served_as_ssz_too() {
     assert_eq!(block.body.signed_execution_payload_bid, bid);
 }
 
+/// A self-built production for [`SLOT`] with a graffiti of its own, so each
+/// builds a block of its own, wanted back bare as SSZ. `flag` is a raw query
+/// suffix such as `&skip_randao_verification`.
+fn graffiti_production(reveal: BlsSignature, flag: &str, graffiti: usize) -> Request<Body> {
+    Request::post(format!(
+        "/eth/v4/validator/blocks/{SLOT}?randao_reveal=0x{}&include_payload=false&graffiti=0x{:02x}{}{flag}",
+        hex::encode(reveal.0),
+        graffiti,
+        "00".repeat(31)
+    ))
+    .header("eth-consensus-version", "gloas")
+    .header("content-type", "application/json")
+    .header("accept", "application/octet-stream")
+    .body(Body::from(builder_config(0, 100)))
+    .unwrap()
+}
+
+fn produced_root(reply: &Reply) -> H256 {
+    BeaconBlock::from_ssz_bytes(&reply.body)
+        .unwrap()
+        .hash_tree_root()
+}
+
+/// The status `GET .../execution_payload_envelopes/{SLOT}/{root}` answers.
+async fn envelope_status(app: &Router, root: H256) -> StatusCode {
+    let request = Request::get(format!(
+        "/eth/v1/validator/execution_payload_envelopes/{SLOT}/{root:?}"
+    ))
+    .body(Body::empty())
+    .unwrap();
+    send(app, request).await.status
+}
+
+/// Once verified productions fill the payload cache (replays of the reveal,
+/// which anyone can make once the proposer's first block of the epoch is
+/// gossiped), another verified one is still a 200 and is cached: it evicts
+/// the oldest verified production, and every other one is still served.
+#[tokio::test]
+async fn a_verified_production_past_the_cache_bound_is_served_and_evicts_the_oldest() {
+    let world = World::proposing();
+    let engine = fake_engine(GWEI, false).await;
+    let app = world.app(Some(&engine));
+    let reveal = randao_reveal(&world.advanced());
+
+    let mut roots = Vec::new();
+    for i in 0..super::MAX_CACHED_PAYLOADS {
+        let reply = send(&app, graffiti_production(reveal, "", i)).await;
+        assert_eq!(reply.status, StatusCode::OK, "production {i}");
+        roots.push(produced_root(&reply));
+    }
+    let distinct: std::collections::HashSet<_> = roots.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        roots.len(),
+        "every production is a block of its own"
+    );
+
+    let past_bound = graffiti_production(reveal, "", super::MAX_CACHED_PAYLOADS);
+    let reply = send(&app, past_bound).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let newest = produced_root(&reply);
+    assert_eq!(envelope_status(&app, newest).await, StatusCode::OK);
+    assert_eq!(
+        envelope_status(&app, roots[0]).await,
+        StatusCode::NOT_FOUND,
+        "the oldest made room"
+    );
+    for root in &roots[1..] {
+        assert_eq!(
+            envelope_status(&app, *root).await,
+            StatusCode::OK,
+            "{root:?} is still served"
+        );
+    }
+}
+
+/// Unverified productions (`skip_randao_verification`, which anyone may ask
+/// for) filling the payload cache do not keep a proposer whose reveal
+/// verifies out, and the ones that follow do not evict its production: they
+/// only rotate among themselves.
+#[tokio::test]
+async fn unverified_productions_cannot_crowd_out_a_verified_one() {
+    use ethlambda_state_transition::beacon::bls::G2_POINT_AT_INFINITY;
+
+    let world = World::proposing();
+    let engine = fake_engine(GWEI, false).await;
+    // One router for every request, so they all share its cache.
+    let app = world.app(Some(&engine));
+    let infinity = BlsSignature(G2_POINT_AT_INFINITY);
+    let skip = "&skip_randao_verification";
+
+    let mut unverified = Vec::new();
+    for i in 0..super::MAX_CACHED_PAYLOADS {
+        let reply = send(&app, graffiti_production(infinity, skip, i)).await;
+        assert_eq!(reply.status, StatusCode::OK, "unverified production {i}");
+        unverified.push(produced_root(&reply));
+    }
+
+    let reveal = randao_reveal(&world.advanced());
+    let reply = send(
+        &app,
+        graffiti_production(reveal, "", super::MAX_CACHED_PAYLOADS),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    let honest = produced_root(&reply);
+    assert_eq!(envelope_status(&app, honest).await, StatusCode::OK);
+    assert_eq!(
+        envelope_status(&app, unverified[0]).await,
+        StatusCode::NOT_FOUND,
+        "the oldest unverified production made room"
+    );
+    assert_eq!(envelope_status(&app, unverified[1]).await, StatusCode::OK);
+
+    // A second flood, every request a block of its own, rotates the first
+    // one out entirely and leaves the verified production served.
+    let mut flood = Vec::new();
+    for i in 1..=super::MAX_CACHED_PAYLOADS {
+        let graffiti = super::MAX_CACHED_PAYLOADS + i;
+        let reply = send(&app, graffiti_production(infinity, skip, graffiti)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "unverified production {graffiti}"
+        );
+        flood.push(produced_root(&reply));
+    }
+    assert_eq!(envelope_status(&app, honest).await, StatusCode::OK);
+    for root in &unverified {
+        assert_eq!(
+            envelope_status(&app, *root).await,
+            StatusCode::NOT_FOUND,
+            "{root:?} was rotated out"
+        );
+    }
+    assert_eq!(
+        envelope_status(&app, flood[0]).await,
+        StatusCode::NOT_FOUND,
+        "the flood's own oldest made room for its last"
+    );
+    for root in &flood[1..] {
+        assert_eq!(envelope_status(&app, *root).await, StatusCode::OK);
+    }
+}
+
 #[tokio::test]
 async fn nothing_is_cached_for_a_bid_block_and_a_self_build_envelope_for_it_is_refused() {
     let world = World::proposing();
@@ -1015,6 +1165,121 @@ async fn a_bid_is_accepted_as_ssz() {
     assert_eq!(*world.network.bids.lock().unwrap(), vec![bid]);
 }
 
+/// #687: a bid whose publish the network actor did not take is never
+/// recorded in the market, so the builder's retry is published rather than
+/// answered from a record of a bid that never went out.
+#[tokio::test]
+async fn a_failed_bid_publish_is_never_recorded_and_the_retry_goes_out() {
+    let world = world_ready_for_bids();
+    let bid = world.bid(5, address(0xaa));
+    let app = world.app(None);
+    world
+        .network
+        .fail_publishes
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let reply = send(&app, bid_request(&bid)).await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!world.market.contains_bid(&bid), "never recorded");
+    assert_eq!(world.market.bid_count(&bid.message), 0);
+
+    world
+        .network
+        .fail_publishes
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let reply = send(&app, bid_request(&bid)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(*world.network.bids.lock().unwrap(), vec![bid.clone()]);
+    assert!(world.market.contains_bid(&bid));
+}
+
+/// A failed publish into a full pool changes nothing: the bid it would have
+/// outranked is not evicted, no count is taken, the bar is not raised, and
+/// the bid is never visible in the market.
+#[tokio::test]
+async fn a_failed_bid_publish_into_a_full_pool_evicts_and_counts_nothing() {
+    use ethlambda_state_transition::beacon::builder_market::MAX_BIDS_PER_PARENT;
+    let world = world_ready_for_bids();
+    let template = world.bid(1, address(0xaa));
+    for builder in 0..MAX_BIDS_PER_PARENT as u64 {
+        let mut held = template.clone();
+        held.message.builder_index = 1_000 + builder;
+        held.message.value = builder + 1;
+        world.prime_bid(&held);
+    }
+    let pooled_before = world.market.bids_for(
+        SLOT,
+        template.message.parent_block_root,
+        template.message.parent_block_hash,
+    );
+    assert_eq!(pooled_before.len(), MAX_BIDS_PER_PARENT);
+
+    let bid = world.bid(5_000, address(0xaa));
+    world
+        .network
+        .fail_publishes
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let reply = send(&world.app(None), bid_request(&bid)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert!(!world.market.contains_bid(&bid));
+    assert_eq!(world.market.bid_count(&bid.message), 0);
+    assert_eq!(
+        world.market.bids_for(
+            SLOT,
+            template.message.parent_block_root,
+            template.message.parent_block_hash,
+        ),
+        pooled_before,
+        "nothing was evicted"
+    );
+    let mut just_above = template.clone();
+    just_above.message.value = MAX_BIDS_PER_PARENT as u64 + 1;
+    assert!(
+        world.market.check_bid_seen(&just_above.message).is_ok(),
+        "the bar was not raised"
+    );
+}
+
+/// A bid adding a new `(parent, builder)` pair to a slot that already holds
+/// as many as the market tracks is refused before it is published: it could
+/// never be recorded.
+#[tokio::test]
+async fn a_bid_for_a_full_slot_is_refused_and_never_published() {
+    use ethlambda_state_transition::beacon::builder_market::MAX_SEEN_BID_KEYS_PER_SLOT;
+    let world = world_ready_for_bids();
+    let template = world.bid(1, address(0xaa));
+    for builder in 0..MAX_SEEN_BID_KEYS_PER_SLOT as u64 {
+        let mut held = template.clone();
+        held.message.builder_index = 1_000 + builder;
+        held.message.value = builder + 1;
+        world.prime_bid(&held);
+    }
+
+    let bid = world.bid(MAX_SEEN_BID_KEYS_PER_SLOT as u64 + 1, address(0xaa));
+    let reply = send(&world.app(None), bid_request(&bid)).await;
+
+    assert_eq!(
+        reply.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert!(
+        world.network.bids.lock().unwrap().is_empty(),
+        "not published"
+    );
+    assert!(!world.market.contains_bid(&bid));
+}
+
 #[tokio::test]
 async fn a_bid_with_a_bad_signature_is_a_400_naming_the_verdict() {
     let world = world_ready_for_bids();
@@ -1071,7 +1336,14 @@ async fn a_bid_with_a_wrong_header_or_content_type_or_body_is_refused() {
         .unwrap();
     assert_eq!(send(&app, wrong_fork).await.status, StatusCode::BAD_REQUEST);
 
+    // The header is required, as the Beacon API specifies.
+    let no_fork = Request::post("/eth/v1/beacon/execution_payload_bids")
+        .body(Body::from(json.clone()))
+        .unwrap();
+    assert_eq!(send(&app, no_fork).await.status, StatusCode::BAD_REQUEST);
+
     let plain = Request::post("/eth/v1/beacon/execution_payload_bids")
+        .header("eth-consensus-version", "gloas")
         .header("content-type", "text/plain")
         .body(Body::from(json.clone()))
         .unwrap();
@@ -1081,21 +1353,25 @@ async fn a_bid_with_a_wrong_header_or_content_type_or_body_is_refused() {
     );
 
     let garbage = Request::post("/eth/v1/beacon/execution_payload_bids")
+        .header("eth-consensus-version", "gloas")
         .body(Body::from("not a bid"))
         .unwrap();
     assert_eq!(send(&app, garbage).await.status, StatusCode::BAD_REQUEST);
+    assert!(world.network.bids.lock().unwrap().is_empty());
 
     let oversized = Request::post("/eth/v1/beacon/execution_payload_bids")
+        .header("eth-consensus-version", "gloas")
         .header("content-type", crate::SSZ_CONTENT_TYPE)
         .body(Body::from(vec![0u8; 196_933]))
         .unwrap();
     assert_eq!(send(&app, oversized).await.status, StatusCode::BAD_REQUEST);
 
-    // No header at all is read leniently.
-    let lenient = Request::post("/eth/v1/beacon/execution_payload_bids")
+    // With the header the same bid goes out.
+    let versioned = Request::post("/eth/v1/beacon/execution_payload_bids")
+        .header("eth-consensus-version", "gloas")
         .body(Body::from(json))
         .unwrap();
-    assert_eq!(send(&app, lenient).await.status, StatusCode::OK);
+    assert_eq!(send(&app, versioned).await.status, StatusCode::OK);
 }
 
 // ---------------------------------------------------------------------------
@@ -1302,13 +1578,13 @@ async fn preferences_signed_by_the_validator_client_pass_this_nodes_gossip_rules
 
 /// The same across a fulu-to-gloas boundary, for a slot in the first gloas
 /// epoch: the one case where the fork of the proposal's epoch (gloas, what
-/// consensus-specs since v1.7.0-beta.4 and every client sign and verify with)
-/// and the fork of the epoch before it (fulu, beta.2's gossip rule) differ.
+/// consensus-specs since v1.7.0-beta.4 signs and verifies with) and the fork
+/// of the epoch before it (fulu, beta.2's gossip rule) differ.
 ///
 /// The signature is also checked against the two domains directly, so the
 /// test says which one the client used rather than only that this node
-/// accepted it: gloas's version, which this node's rule and Lighthouse and the
-/// others demand, and not fulu's, which Lighthouse refused.
+/// accepted it: gloas's version, which consensus-specs since v1.7.0-beta.4
+/// and this node's rule demand, and not fulu's, which that rule refuses.
 #[tokio::test]
 async fn a_first_gloas_epoch_preference_from_the_validator_client_passes_this_nodes_gossip_rules() {
     let world = World::at_the_gloas_fork();
@@ -1517,7 +1793,8 @@ async fn preferences_with_a_bad_header_type_body_or_count_are_refused() {
 // ---------------------------------------------------------------------------
 
 /// Every new route answers something other than a 500 through the layer set
-/// the production server applies, and the phase-2 route does not exist.
+/// the production server applies, `builder_preferences` among them: without
+/// its required `Eth-Consensus-Version` it is the endpoint's own 400.
 #[tokio::test]
 async fn the_new_routes_are_wired_with_the_production_layers() {
     use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
@@ -1558,7 +1835,7 @@ async fn the_new_routes_are_wired_with_the_production_layers() {
             .unwrap(),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -1597,9 +1874,7 @@ async fn the_infinity_reveal_is_produced_only_when_the_flag_skips_its_verificati
 
 /// The events a router layered with the bus published, in order, as
 /// `{topic, body}`.
-fn drained(
-    rx: &mut tokio::sync::broadcast::Receiver<ethlambda_blockchain::ChainEvent>,
-) -> Vec<serde_json::Value> {
+fn drained(rx: &mut ethlambda_blockchain::EventReceiver) -> Vec<serde_json::Value> {
     std::iter::from_fn(|| rx.try_recv().ok())
         .map(|event| {
             serde_json::json!({
