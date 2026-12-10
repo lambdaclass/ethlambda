@@ -61,7 +61,8 @@ ANNOTATION = re.compile(
 MARKER = "spec-ref:"
 MAKEFILE_VERSION = re.compile(r"^CONSENSUS_SPEC_TESTS_VERSION\s*[?:]?=\s*(\S+)\s*$", re.M)
 PY_DEFINITION = re.compile(r"^(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(:]")
-FENCE = re.compile(r"^( *)(```+|~~~+)\s*([A-Za-z0-9_+-]*)")
+# CommonMark: a fence marker has at most three spaces of indentation, never a tab.
+FENCE = re.compile(r"^( {0,3})(```+|~~~+)\s*([A-Za-z0-9_+-]*)")
 HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
 CODE_SPAN = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)")
 LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
@@ -262,8 +263,11 @@ def _without_html_comments(line: str, in_comment: bool) -> tuple[str, bool]:
 
 
 def _is_closing_fence(line: str, fence: str) -> bool:
-    stripped = line.strip()
-    return stripped.startswith(fence[0] * len(fence)) and stripped.strip(fence[0]) == ""
+    """CommonMark closing fence: at most three spaces of indentation (never a tab), the
+    opening fence's character at least as many times as it opened with, then only spaces
+    or tabs. Anything else, a four-space-indented marker included, is content."""
+    pattern = rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*"
+    return re.fullmatch(pattern, line) is not None
 
 
 def _dedent(line: str, width: int) -> str:
@@ -280,6 +284,8 @@ def document_symbols(text: str) -> set[str]:
     """
     symbols: set[str] = set()
     slug_counts: dict[str, int] = {}
+    # Heading anchors only: a python definition sharing a name does not shift a suffix.
+    used_anchors: set[str] = set()
     fence: str | None = None
     fence_indent = 0
     python_block: list[str] | None = None
@@ -304,10 +310,16 @@ def document_symbols(text: str) -> set[str]:
         heading = HEADING.match(line)
         if heading:
             slug = github_slug(heading.group(2))
-            seen = slug_counts.get(slug, 0)
-            slug_counts[slug] = seen + 1
-            # GitHub disambiguates repeated headings with `-1`, `-2`, ...
-            symbols.add(slug if seen == 0 else f"{slug}-{seen}")
+            # GitHub disambiguates a repeated heading with `-1`, `-2`, ..., skipping any
+            # suffix an earlier heading already took as its own anchor (`## section-1`).
+            anchor = slug
+            suffix = slug_counts.get(slug, 0)
+            while anchor in used_anchors:
+                suffix += 1
+                anchor = f"{slug}-{suffix}"
+            slug_counts[slug] = suffix
+            used_anchors.add(anchor)
+            symbols.add(anchor)
     # An unclosed fence runs to the end of the document.
     if python_block is not None:
         symbols |= python_definitions("\n".join(python_block))
@@ -377,6 +389,36 @@ def self_test() -> tuple[list[str], int]:
             "intraword underscores are kept and bold underscores dropped",
             "## modified_process_epoch\n## __bold__ [link](#target)\n",
             {"modified_process_epoch", "bold-link"},
+            set(),
+        ),
+        (
+            "a fence marker indented four spaces inside a fence is content and does not close it",
+            "```text\n    ```\n## hidden_indented\n```\n## shown_indented\n",
+            {"shown_indented"},
+            {"hidden_indented"},
+        ),
+        (
+            "a tab-indented fence marker inside a fence does not close it",
+            "```text\n\t```\n## hidden_tab\n```\n## shown_tab\n",
+            {"shown_tab"},
+            {"hidden_tab"},
+        ),
+        (
+            "a closing fence needs the opening character, at least as many times, and nothing after",
+            "````text\n```\n~~~~\n```` text\n## hidden_fence\n````\n## shown_fence\n",
+            {"shown_fence"},
+            {"hidden_fence"},
+        ),
+        (
+            "a fence marker indented three spaces closes; one indented four spaces opens nothing",
+            "```text\n   ```  \n## shown_three\n    ```text\n## shown_four\n",
+            {"shown_three", "shown_four"},
+            set(),
+        ),
+        (
+            "a repeated heading skips a suffix an earlier heading already took",
+            "## section\n## section-1\n## section\n",
+            {"section", "section-1", "section-2"},
             set(),
         ),
     ]
