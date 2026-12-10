@@ -36,7 +36,8 @@
 //! held at once. (A sidecar request naming a few
 //! columns, a headers list of a few blocks, and a list of up to
 //! [`MAX_IDS_WITHOUT_MEMORY_GATE`] validators are bounded by what they name
-//! and skip both gates.) Either way the body is encoded under a `jobs` permit
+//! and skip both gates; a list of up to [`MAX_IDS_FOR_MEDIUM_GATE`] is a
+//! medium body.) Either way the body is encoded under a `jobs` permit
 //! (a blob recovery's under a `blob_reconstructions` one), released once it
 //! is encoded, while the memory permit is taken before the encoding and
 //! released only once the body has been sent. Both permits move into the
@@ -310,16 +311,29 @@ fn half_the_cores(parallelism: usize) -> usize {
 }
 
 /// The most validators a request may name and still have its body encoded
-/// without the large-response gate: about 2 MiB of JSON for that many
+/// under a `jobs` permit alone: about 512 KiB of JSON for that many
 /// validators, a tenth of that for balances or identities, which a `jobs`
-/// permit bounds well enough. Past this a list of ids can cover as much of
-/// the registry as a request naming none does, so it is gated the same way.
-pub(crate) const MAX_IDS_WITHOUT_MEMORY_GATE: usize = 4096;
+/// permit bounds well enough.
+pub(crate) const MAX_IDS_WITHOUT_MEMORY_GATE: usize = 1024;
+
+/// The most validators a request may name and still have its body held under
+/// the medium-response gate rather than the large one: about 2 MiB of JSON
+/// for that many validators, a medium body. Past this a list of ids can cover
+/// as much of the registry as a request naming none does, so it is gated the
+/// same way.
+pub(crate) const MAX_IDS_FOR_MEDIUM_GATE: usize = 4096;
 
 /// Whether a request naming `ids` validators (none: every one) can answer
 /// with a body large enough to go through [`RpcAdmission::run_large_body`].
 pub(crate) fn may_cover_registry(ids: usize) -> bool {
-    ids == 0 || ids > MAX_IDS_WITHOUT_MEMORY_GATE
+    ids == 0 || ids > MAX_IDS_FOR_MEDIUM_GATE
+}
+
+/// Whether a request naming `ids` validators answers with a body held under
+/// [`RpcAdmission::run_medium_body`]: more than a `jobs` permit alone bounds,
+/// but not enough to cover the registry.
+pub(crate) fn needs_medium_gate(ids: usize) -> bool {
+    ids > MAX_IDS_WITHOUT_MEMORY_GATE && ids <= MAX_IDS_FOR_MEDIUM_GATE
 }
 
 /// How many requests may queue behind a busy gate.
@@ -864,16 +878,29 @@ mod tests {
         assert_eq!(admission.medium_responses.available(), 1);
     }
 
-    /// Up to `MAX_IDS_WITHOUT_MEMORY_GATE` ids is bounded by what it names;
-    /// none, or more, can cover the registry.
+    /// Up to `MAX_IDS_WITHOUT_MEMORY_GATE` ids needs no memory gate, up to
+    /// `MAX_IDS_FOR_MEDIUM_GATE` the medium one and never the large one;
+    /// none, or more, can cover the registry and needs the large one only.
     #[test]
-    fn only_a_request_that_can_cover_the_registry_needs_the_large_gate() {
-        assert_eq!(MAX_IDS_WITHOUT_MEMORY_GATE, 4096);
-        assert!(may_cover_registry(0));
-        assert!(!may_cover_registry(1));
-        assert!(!may_cover_registry(2000));
-        assert!(!may_cover_registry(MAX_IDS_WITHOUT_MEMORY_GATE));
-        assert!(may_cover_registry(MAX_IDS_WITHOUT_MEMORY_GATE + 1));
+    fn an_id_list_needs_the_memory_gate_its_length_names() {
+        assert_eq!(MAX_IDS_WITHOUT_MEMORY_GATE, 1024);
+        assert_eq!(MAX_IDS_FOR_MEDIUM_GATE, 4096);
+        for ids in [1, 1000, MAX_IDS_WITHOUT_MEMORY_GATE] {
+            assert!(!needs_medium_gate(ids), "{ids}");
+            assert!(!may_cover_registry(ids), "{ids}");
+        }
+        for ids in [
+            MAX_IDS_WITHOUT_MEMORY_GATE + 1,
+            2000,
+            MAX_IDS_FOR_MEDIUM_GATE,
+        ] {
+            assert!(needs_medium_gate(ids), "{ids}");
+            assert!(!may_cover_registry(ids), "{ids}");
+        }
+        for ids in [0, MAX_IDS_FOR_MEDIUM_GATE + 1] {
+            assert!(!needs_medium_gate(ids), "{ids}");
+            assert!(may_cover_registry(ids), "{ids}");
+        }
     }
 
     /// The medium gate admits as many bodies as `jobs` runs encodings, and

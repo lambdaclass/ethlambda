@@ -742,11 +742,12 @@ enum BodySize {
     Small,
     /// Many records, usually a few megabytes (an epoch's committees, about
     /// 7.5 MiB of JSON on mainnet; a pending queue, whose deposit queue can
-    /// hold hundreds of thousands of entries at its worst): held under the
+    /// hold hundreds of thousands of entries at its worst; a list of up to
+    /// `MAX_IDS_FOR_MEDIUM_GATE` validators): held under the
     /// medium-response gate until sent (`RpcAdmission::run_medium_body`).
     Medium,
     /// As long as the registry (every validator's balance or identity: no
-    /// ids, or more than `MAX_IDS_WITHOUT_MEMORY_GATE`): held under the
+    /// ids, or more than `MAX_IDS_FOR_MEDIUM_GATE`): held under the
     /// large-response gate until sent (`RpcAdmission::run_large_body`).
     Large,
 }
@@ -756,6 +757,8 @@ impl BodySize {
     fn of_registry_list(ids: usize) -> Self {
         if crate::beacon::admission::may_cover_registry(ids) {
             Self::Large
+        } else if crate::beacon::admission::needs_medium_gate(ids) {
+            Self::Medium
         } else {
             Self::Small
         }
@@ -1168,37 +1171,40 @@ mod tests {
     const COUNT: usize = 64;
 
     /// A whole-registry body goes through the large-response gate whether
-    /// the request names no ids or more than `MAX_IDS_WITHOUT_MEMORY_GATE`,
-    /// so a long id list cannot route a registry-sized body around it; a
-    /// short list does not need the gate.
+    /// the request names no ids or more than `MAX_IDS_FOR_MEDIUM_GATE`, so a
+    /// long id list cannot route a registry-sized body around it; a list of
+    /// more than `MAX_IDS_WITHOUT_MEMORY_GATE` ids but no more than that goes
+    /// through the medium-response gate and never the large one; a short list
+    /// needs neither. For balances and identities alike.
     #[tokio::test]
-    async fn every_registry_sized_request_needs_memory_admission() {
+    async fn every_id_list_needs_the_memory_admission_its_length_names() {
         use crate::beacon::admission::{
-            AdmissionLimits, MAX_IDS_WITHOUT_MEMORY_GATE, RpcAdmission,
+            AdmissionLimits, Gate, MAX_IDS_FOR_MEDIUM_GATE, MAX_IDS_WITHOUT_MEMORY_GATE,
+            RpcAdmission,
         };
         let fixture = beacon_fixture(64);
-        let admission = RpcAdmission::new(AdmissionLimits {
-            large_responses: 1,
-            ..AdmissionLimits::default()
-        });
-        // The gate is full, and its queue waits out at once in this test.
-        let saturated = RpcAdmission {
-            large_responses: crate::beacon::admission::Gate::new(
-                "test",
-                1,
-                0,
-                std::time::Duration::ZERO,
-            ),
-            ..admission
+        // Each gate is full, and its queue waits out at once in this test.
+        let full = || Gate::new("test", 1, 0, std::time::Duration::ZERO);
+        let large_full = RpcAdmission {
+            large_responses: full(),
+            ..RpcAdmission::new(AdmissionLimits::default())
         };
-        let _held = saturated.large_responses.try_enter().unwrap();
-        let post = |ids: String| {
+        let _large_held = large_full.large_responses.try_enter().unwrap();
+        let medium_full = RpcAdmission {
+            medium_responses: full(),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let _medium_held = medium_full.medium_responses.try_enter().unwrap();
+        let post = |admission: &RpcAdmission, route: &'static str, count: usize| {
             let app = routes()
                 .with_state(fixture.store.clone())
-                .layer(axum::Extension(saturated.clone()));
+                .layer(axum::Extension(admission.clone()));
+            let ids =
+                serde_json::to_string(&(0..count).map(|id| id.to_string()).collect::<Vec<_>>())
+                    .unwrap();
             async move {
                 app.oneshot(
-                    Request::post("/eth/v1/beacon/states/head/validator_balances")
+                    Request::post(format!("/eth/v1/beacon/states/head/{route}"))
                         .header("content-type", "application/json")
                         .body(Body::from(ids))
                         .unwrap(),
@@ -1208,17 +1214,45 @@ mod tests {
                 .status()
             }
         };
-        let ids = |count: usize| {
-            serde_json::to_string(&(0..count).map(|id| id.to_string()).collect::<Vec<_>>()).unwrap()
-        };
-        assert_eq!(post(ids(0)).await, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            post(ids(MAX_IDS_WITHOUT_MEMORY_GATE + 1)).await,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a long id list is gated like no ids"
-        );
-        assert_eq!(post(ids(MAX_IDS_WITHOUT_MEMORY_GATE)).await, StatusCode::OK);
-        assert_eq!(post(ids(3)).await, StatusCode::OK);
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        for route in ["validator_balances", "validator_identities"] {
+            for count in [0, MAX_IDS_FOR_MEDIUM_GATE + 1] {
+                assert_eq!(
+                    post(&large_full, route, count).await,
+                    unavailable,
+                    "{route} {count}"
+                );
+                assert_eq!(
+                    post(&medium_full, route, count).await,
+                    StatusCode::OK,
+                    "{route} {count}"
+                );
+            }
+            for count in [MAX_IDS_WITHOUT_MEMORY_GATE + 1, MAX_IDS_FOR_MEDIUM_GATE] {
+                assert_eq!(
+                    post(&medium_full, route, count).await,
+                    unavailable,
+                    "{route} {count}"
+                );
+                assert_eq!(
+                    post(&large_full, route, count).await,
+                    StatusCode::OK,
+                    "{route} {count}"
+                );
+            }
+            for count in [3, MAX_IDS_WITHOUT_MEMORY_GATE] {
+                assert_eq!(
+                    post(&large_full, route, count).await,
+                    StatusCode::OK,
+                    "{route} {count}"
+                );
+                assert_eq!(
+                    post(&medium_full, route, count).await,
+                    StatusCode::OK,
+                    "{route} {count}"
+                );
+            }
+        }
     }
 
     /// Committees not pinned to one by both `slot` and `index` (unfiltered,

@@ -1495,7 +1495,7 @@ both full at once can use every core:
 | `/eth/v1/events` subscribers, held for the stream's life | 64 |
 | Blob reconstructions (`/eth/v1/beacon/blobs`) | 1 |
 | Registry-sized response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids or more than 4096; `beacon/blobs` with any blob to serve; `debug/beacon/heads` and both `debug/fork_choice` routes), held until the body is sent | 2 |
-| Medium response bodies in memory, many records but usually a few megabytes (`committees` unless both `slot` and `index` pin one committee; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`; `GET headers` listing more than 16 blocks; `debug/beacon/data_column_sidecars`), held until the body is sent | half the cores, rounded up, 1 to 6 |
+| Medium response bodies in memory, many records but usually a few megabytes (`committees` unless both `slot` and `index` pin one committee; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`; `GET headers` listing more than 16 blocks; `debug/beacon/data_column_sidecars`; `validators`, `validator_balances`, `validator_identities` naming 1025 to 4096 ids), held until the body is sent | half the cores, rounded up, 1 to 6 |
 
 Block, blinded block and envelope publishing (decoding, the parent's state,
 every check and the envelope's wait for its block) runs on the blocking pool
@@ -1522,7 +1522,8 @@ under the medium gate, so two whole-registry exports being read never refuse
 it. A few of those can run larger at their worst (every column of a block
 with many blobs, the unfiltered pool at its byte budget, a long deposit
 queue), so up to as many as that gate admits can be held at once. A list of
-up to 4096 validators (about 2 MiB of JSON) needs neither. A blob
+up to 1024 validators (about 512 KiB of JSON) needs neither; one of up to
+4096 (about 2 MiB) is held under the medium gate, never the large one. A blob
 recovery takes the large memory permit before its own, and releases its own
 once the blobs exist, so a slow reader never holds back another caller's
 recovery. The job permit and the memory permit both travel with the

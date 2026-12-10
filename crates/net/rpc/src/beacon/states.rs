@@ -643,9 +643,11 @@ fn parse_filters(
 ///
 /// The selection and the encoding run on the blocking pool under the API's
 /// job gate, whose permit is released once the body is encoded. A request
-/// naming no ids, or more than `MAX_IDS_WITHOUT_MEMORY_GATE`, can answer with
+/// naming no ids, or more than `MAX_IDS_FOR_MEDIUM_GATE`, can answer with
 /// the whole registry, so its body is also held under the API's
-/// large-response gate until it has been sent (`RpcAdmission::run_large_body`).
+/// large-response gate until it has been sent (`RpcAdmission::run_large_body`);
+/// one naming more than `MAX_IDS_WITHOUT_MEMORY_GATE` but no more than that is
+/// held under the medium-response gate instead (`RpcAdmission::run_medium_body`).
 async fn validators_response(
     store: &Store,
     admission: Option<Extension<RpcAdmission>>,
@@ -669,6 +671,7 @@ async fn validators_body(
     let resolved = resolve(store, &admission, state_id).await?;
     let store = store.clone();
     let whole_registry = super::admission::may_cover_registry(ids.len());
+    let medium = super::admission::needs_medium_gate(ids.len());
     let encode = move || {
         let state = resolved.state.as_ref();
         // Checked before anything is encoded, so a mismatch is this `500`
@@ -698,9 +701,12 @@ async fn validators_body(
     // The job permit is released once the body is encoded: a client that
     // reads it slowly must not hold one of the gate's few permits, which the
     // submission endpoints need too. A whole-registry body is held under the
-    // large-response gate instead, until it has been sent.
+    // large-response gate instead, and a long id list's under the medium one,
+    // until it has been sent.
     let body = if whole_registry {
         admission.run_large_body(encode).await?
+    } else if medium {
+        admission.run_medium_body(encode).await?
     } else {
         axum::body::Body::from(admission.jobs.run_blocking(encode).await??)
     };
@@ -1191,6 +1197,57 @@ mod tests {
             app.oneshot(Request::get(uri).body(Body::empty()).unwrap())
                 .await
                 .unwrap()
+        }
+
+        /// No ids, or more than `MAX_IDS_FOR_MEDIUM_GATE`, needs the
+        /// large-response gate only; more than `MAX_IDS_WITHOUT_MEMORY_GATE`
+        /// but no more than that, the medium one only; fewer, neither.
+        #[tokio::test]
+        async fn an_id_list_needs_the_memory_admission_its_length_names() {
+            use crate::beacon::admission::{
+                AdmissionLimits, Gate, MAX_IDS_FOR_MEDIUM_GATE, MAX_IDS_WITHOUT_MEMORY_GATE,
+            };
+            let state = with_signing_validators_at(ForkName::Fulu, COUNT);
+            let (store, _root) = beacon_store_at(state);
+            // Each gate is full, and its queue waits out at once in this test.
+            let full = || Gate::new("test", 1, 0, std::time::Duration::ZERO);
+            let large_full = RpcAdmission {
+                large_responses: full(),
+                ..RpcAdmission::new(AdmissionLimits::default())
+            };
+            let _large_held = large_full.large_responses.try_enter().unwrap();
+            let medium_full = RpcAdmission {
+                medium_responses: full(),
+                ..RpcAdmission::new(AdmissionLimits::default())
+            };
+            let _medium_held = medium_full.medium_responses.try_enter().unwrap();
+            let post = |admission: &RpcAdmission, count: usize| {
+                let app = routes()
+                    .with_state(store.clone())
+                    .layer(axum::Extension(admission.clone()));
+                let ids: Vec<String> = (0..count).map(|id| id.to_string()).collect();
+                let body = serde_json::json!({ "ids": ids }).to_string();
+                async move {
+                    let request = Request::post("/eth/v1/beacon/states/head/validators")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap();
+                    app.oneshot(request).await.unwrap().status()
+                }
+            };
+            let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+            for count in [0, MAX_IDS_FOR_MEDIUM_GATE + 1] {
+                assert_eq!(post(&large_full, count).await, unavailable, "{count}");
+                assert_eq!(post(&medium_full, count).await, StatusCode::OK, "{count}");
+            }
+            for count in [MAX_IDS_WITHOUT_MEMORY_GATE + 1, MAX_IDS_FOR_MEDIUM_GATE] {
+                assert_eq!(post(&medium_full, count).await, unavailable, "{count}");
+                assert_eq!(post(&large_full, count).await, StatusCode::OK, "{count}");
+            }
+            for count in [3, MAX_IDS_WITHOUT_MEMORY_GATE] {
+                assert_eq!(post(&large_full, count).await, StatusCode::OK, "{count}");
+                assert_eq!(post(&medium_full, count).await, StatusCode::OK, "{count}");
+            }
         }
 
         /// What a validator client may resolve each key's index with.
