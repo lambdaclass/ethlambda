@@ -2895,7 +2895,15 @@ async fn handle_beacon_blocks_by_root_request(
 
     let requested = request.roots.len();
     let mut blocks = Vec::new();
-    for root in request.roots.iter().take(MAX_REQUEST_BLOCKS_DENEB as usize) {
+    // A root named twice is answered once: the wire list allows repeats, and
+    // without this one request could ask for the same block a hundred times.
+    let mut seen = HashSet::new();
+    let roots = request
+        .roots
+        .iter()
+        .take(MAX_REQUEST_BLOCKS_DENEB as usize)
+        .filter(|root| seen.insert(**root));
+    for root in roots {
         match server.store.get_signed_block(root) {
             Ok(Some(SignedBeaconBlock::Lean(_))) => error!(
                 %root,
@@ -2918,8 +2926,28 @@ async fn handle_beacon_blocks_by_root_request(
     respond(server, channel, ResponsePayload::Blocks(blocks));
 }
 
+/// Each `(block_root, column)` a by-root request names, once, in the order
+/// first named.
+///
+/// The wire list allows the same root and the same column to be named over
+/// and over, so without this one request could be answered with the same
+/// sidecar thousands of times.
+fn distinct_column_ids(identifiers: &[DataColumnsByRootIdentifier]) -> Vec<(H256, u64)> {
+    let mut seen = HashSet::new();
+    identifiers
+        .iter()
+        .flat_map(|identifier| {
+            identifier
+                .columns
+                .iter()
+                .map(move |&column| (identifier.block_root, column))
+        })
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
 /// Answer `data_column_sidecars_by_root/1` with whichever of the named
-/// sidecars this node custodies.
+/// sidecars this node custodies, each once ([`distinct_column_ids`]).
 ///
 /// The counterpart of [`handle_beacon_blocks_by_root_request`], and the same
 /// per-item leniency: a column this node never custodied is left out rather
@@ -2949,9 +2977,15 @@ async fn handle_data_column_sidecars_by_root_request(
         .iter()
         .map(|identifier| identifier.columns.len())
         .sum();
-    let named = identifiers
-        .into_iter()
-        .map(|identifier| (identifier.block_root, identifier.columns.to_vec()));
+    let wanted = distinct_column_ids(&identifiers);
+    let distinct = wanted.len();
+    let mut named: Vec<(H256, Vec<u64>)> = Vec::new();
+    for (root, column) in wanted {
+        match named.last_mut() {
+            Some((last, columns)) if *last == root => columns.push(column),
+            _ => named.push((root, vec![column])),
+        }
+    }
     let limit = usize::try_from(max_request_data_column_sidecars()).unwrap_or(usize::MAX);
     let answer = match server.store.data_column_sidecars_of(named, limit) {
         Ok(answer) => answer,
@@ -2970,6 +3004,7 @@ async fn handle_data_column_sidecars_by_root_request(
     trace!(
         %peer,
         requested,
+        distinct,
         planned = answer.remaining(),
         "Responding to DataColumnSidecarsByRoot request"
     );
@@ -4401,6 +4436,45 @@ pub(crate) mod tests {
         ));
         assert_eq!(pending.columns, vec![1]);
         assert!(pending.failed_peers.is_empty());
+    }
+
+    /// The widest request the wire list allows, naming one column of one
+    /// block in every slot, asks for that sidecar once.
+    #[test]
+    fn a_by_root_request_naming_one_column_over_and_over_asks_for_it_once() {
+        let root = H256::repeat_byte(0x11);
+        let same_column =
+            ColumnIndices::try_from(vec![0; ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS])
+                .expect("a full list of columns");
+        let identifiers = vec![
+            DataColumnsByRootIdentifier {
+                block_root: root,
+                columns: same_column,
+            };
+            MAX_REQUEST_BLOCKS_DENEB as usize
+        ];
+
+        assert_eq!(distinct_column_ids(&identifiers), vec![(root, 0)]);
+    }
+
+    #[test]
+    fn distinct_column_ids_keep_the_order_first_named() {
+        let a = H256::repeat_byte(0xa);
+        let b = H256::repeat_byte(0xb);
+        let identifier = |block_root, columns: Vec<u64>| DataColumnsByRootIdentifier {
+            block_root,
+            columns: columns.try_into().expect("within NUMBER_OF_COLUMNS"),
+        };
+        let identifiers = vec![
+            identifier(a, vec![3, 1, 3]),
+            identifier(b, vec![1]),
+            identifier(a, vec![1, 2]),
+        ];
+
+        assert_eq!(
+            distinct_column_ids(&identifiers),
+            vec![(a, 3), (a, 1), (b, 1), (a, 2)]
+        );
     }
 
     /// A beacon server with `peers` connected, each with the custody it has
