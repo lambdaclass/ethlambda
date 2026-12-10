@@ -20,8 +20,8 @@ mod target_balance_cache;
 
 pub use active_balance_cache::{ActiveBalanceCache, ActiveBalanceKey};
 pub use api::{
-    ALL_TABLES, Entry as StorageEntry, StorageBackend, StorageReadView, StorageReadViewExt,
-    StorageWriteBatch, Table,
+    ALL_TABLES, Entry as StorageEntry, KeyResult as StorageKeyResult, StorageBackend,
+    StorageReadView, StorageReadViewExt, StorageWriteBatch, Table,
 };
 pub use committee_cache::{
     AttesterAssignment, AttesterDutyIndex, CommitteeCache, Lookup, ShufflingKey,
@@ -40,5 +40,5 @@ pub use state_writer::CacheKey;
 pub use store::{
     CanonicalEnvelopes, Chain, CustodyRecord, DB_VERSION, EnvelopesOfBlocks, ForkCheckpoints,
     GetForkchoiceStoreError, HeadVoteWindow, MAX_RESUMABLE_DB_STATE_AGE, NEW_PAYLOAD_CAP,
-    PendingProposersIncomplete, Store, StoredEnvelope,
+    PendingProposersIncomplete, Store, StoredDataColumn, StoredDataColumns, StoredEnvelope,
 };

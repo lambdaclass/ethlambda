@@ -981,10 +981,10 @@ can serve every slot it has custodied:
 | Protocol | Served from |
 | --- | --- |
 | `data_column_sidecars_by_root/1` | a point lookup per identifier: the slot is recovered from `BlockHeaders` off the named root, then each requested column is read straight out of `Table::DataColumns` |
-| `data_column_sidecars_by_range/1` | a prefix scan over the slot range, restricted to each slot's canonical root (`BlockRoots`) and filtered to the requested columns |
+| `data_column_sidecars_by_range/1` | a point lookup per requested column of each slot's canonical root (`BlockRoots`, read through one RocksDB snapshot so a reorg mid-plan cannot mix branches), every requested column inside the matrix, custodied today or not |
 
 Restricting the range answer to the canonical root matters because
-`Table::DataColumns` is never pruned and gossip only asks that a sidecar's
+`Table::DataColumns` keeps every branch's columns until retention prunes them, and gossip only asks that a sidecar's
 block name a known, finalized-descendant parent, not a canonical one: a live
 fork can leave both siblings' columns stored at the same slot, and an
 unscoped scan would leak the losing side into every future range answer
@@ -1000,9 +1000,15 @@ or before the later slot from which a custody set grown at startup is complete
 merely-empty answer, the same
 distinction the block-range handler draws and for the same reason: an empty
 window this node's canonical chain skipped is normal, but a window below where
-this node's chain begins cannot be served from any point onward. That floor is
-the same value `Status` advertises as `earliest_available_slot`, so the refusal
-and the advertisement cannot disagree.
+this node's chain begins cannot be served from any point onward. That floor
+(`beacon::handler::column_availability_floor`, also raised by retention
+pruning) is what `Status` advertises as `earliest_available_slot` while it
+falls inside the column retention window; once every column of the window is
+held, `Status` names the earliest block instead (see the `Status` paragraph
+below). A request arriving while the retention prune's floor cannot be read
+(a failed read, a corrupt row) gets `SERVER_ERROR`; `Status` leaves that
+floor out, which changes nothing there, since the prune never passes the
+window's first slot.
 `max_request_data_column_sidecars()` (`MAX_REQUEST_BLOCKS_DENEB *
 NUMBER_OF_COLUMNS`) bounds what one request may ask for; an answer over that
 is truncated, not refused, matching how the block protocols treat a peer
@@ -1138,17 +1144,81 @@ custodies. At mainnet's
 `CUSTODY_REQUIREMENT` a peer holds 8 of 128 columns, so this is the difference
 between a request that can be answered and one that usually cannot.
 
-What this node deliberately does not do with its own slice of the matrix: it
-does not run `compute_matrix` or `recover_matrix` to reconstruct the rest of a
-block's data from it, since reconstruction needs half of
-`NUMBER_OF_CUSTODY_GROUPS` and this node never holds more than its own
-sampling size; and, over req/resp, it does not cross-seed a verified column to
-a peer that never asked for it: every sidecar this node sends over
+What a node does with its own slice of the matrix depends on its size. A node
+custodying fewer than half the columns cannot rebuild the rest (that needs half
+of `NUMBER_OF_COLUMNS`), so it does not try. A supernode, which custodies every
+column (`--supernode`, `--custody-group-count 128`, or validators that raised
+it there), does: fulu `das-core.md`'s "Reconstruction and cross-seeding" has a
+node holding half of a block's columns rebuild the rest and expose them as if
+they had arrived over the network. A node custodying 64 to 127 columns could
+rebuild too, but is not subscribed to every column subnet, so it does not (see
+[spec_deviations.md](./spec_deviations.md)). The chain actor schedules it the
+first time a block's stored columns reach 64, and again from the per-slot
+redrive of a held block or envelope, which is what picks up a block whose
+columns were stored before a restart. A block gets one job at a time; a job
+that ends for good (rebuilt, complete by then, refused, unrecoverable) ends
+its tries, and one that fails for a reason that may pass (a store read, the
+blocking task, the hand-over) gives it another, up to three in all. At most
+64 jobs are queued or running at once; a block turned away for a full queue
+keeps its tries. Finality cancels the jobs of every block it passed, except
+the finalized block's own:
+
+- It waits until a sixth of the slot has gone by (2 s on mainnet), and at
+  least a twelfth of a slot (1 s) after half the columns were in, so healthy
+  gossip can deliver the rest first, including columns published late in the
+  slot by design (gloas's travel with the payload envelope, due half a slot
+  in); a block more than `MAX_ASK_AGE_SLOTS` behind the clock (range sync) is
+  rebuilt at once. After the wait, and after taking one of two permits, a
+  block finality has passed meanwhile, or whose 128 columns have all arrived,
+  is skipped with no work done.
+- On the blocking pool it reads the stored columns, recovers every blob's
+  cells and proofs with `recover_cells_and_kzg_proofs` (one blob per rayon
+  task, `state_transition::beacon::column_reconstruction`), and builds the
+  missing sidecars in the block's own shape (fulu: its header, commitments and
+  inclusion proof; gloas: its root and slot).
+- The rebuilt sidecars go through the chain checks a fetched column gets, KZG
+  proofs included (in parallel 16-column sub-batches), before anything else
+  sees them; a column that arrived meanwhile is dropped there.
+- A block above the finalized checkpoint's epoch start, the bound below
+  which the column gossip rule ignores a sidecar, hands them to p2p as
+  `SidecarOrigin::Reconstruction`, which records them in the seen cache,
+  publishes them on their subnets and forwards them to the chain actor, as for
+  the execution client's columns. That holds however far behind the clock the
+  block is: gossip has no other age bound. The finalized block's own columns
+  (a checkpoint anchor's, whose envelope waits on them) go straight to the
+  chain actor's own mailbox: stored and the held envelope released, with
+  nothing gossiped.
+
+Counted in `lean_data_column_reconstructions_total{outcome}`,
+`lean_data_columns_reconstructed_total`, `lean_data_column_reconstruction_seconds`,
+`lean_reconstructed_columns_refused_total{reason}` and, for what p2p did with
+them, `lean_data_columns_from_reconstruction_total{result}`.
+
+Over req/resp this node does not cross-seed a verified column to a peer that
+never asked for it: every sidecar it sends over
 `data_column_sidecars_by_{root,range}` leaves in direct answer to that peer's
 own request. Gossip is the one path where the same column *is* an
 unsolicited push by design: an Accept verdict (see [Gossip](#gossip) above)
 both hands the sidecar to the chain actor and re-propagates it to every mesh
 peer, whether or not any of them asked for it.
+
+Answers to both protocols are streamed from the store: the handler plans which
+stored rows answer the request (canonical root per slot for a range, the named
+roots for by-root, at most `MAX_REQUEST_DATA_COLUMN_SIDECARS` sidecars) without
+reading one, and the codec reads the rows by key, as stored, under the context
+bytes of each row's own slot. It reads them in batches of at most 16 rows (and
+128 lookups, for a request that mostly misses) on the blocking pool, at most
+eight batches at once across every peer, each permit given back before the
+batch's chunks are written; the next batch is read once the peer has taken
+this one. Every row is decoded there as its slot's fork and checked to name
+the slot, block root and column it is keyed under. A row that fails to read,
+fails that check, or is too large for one chunk ends the answer: the chunks
+before it go out, then one `SERVER_ERROR` chunk (a terminal error after
+success chunks, which the phase0 responder rules allow), and the stream
+closes, so a corrupt row never goes out as `SUCCESS`. A column this node does
+not hold is left out. The range floor is the anchor, raised by the custody
+record and by retention pruning (see
+[data_storage.md](./data_storage.md#datacolumns)).
 
 ### What is not wired yet
 
@@ -1228,7 +1298,16 @@ checkpoint from `Store::beacon_finalized_checkpoint`, and
 window above its anchor and the epoch's first slot is not necessarily one it
 holds. A start that custodies more groups than the data directory held moves it
 later, to the slot after that start's head: the new groups' columns are held
-only from there (see [Validator custody](#validator-custody)). Naming that slot tells a peer not to ask for anything older; naming zero
+only from there (see [Validator custody](#validator-custody)), and so does
+retention pruning. Both apply only while that column floor is inside the
+column retention window (`max(current_epoch -
+MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS, FULU_FORK_EPOCH)` on): fulu's
+`Status` v2 names the earliest available block, unless the node cannot serve
+every sidecar of the window, in which case it names the slot it can serve them
+from. So once every column of the window is held, `Status` names the anchor
+again, and pruning columns that have left the window does not move it, while
+`data_column_sidecars_by_range` still refuses below the column floor. Naming
+that slot tells a peer not to ask for anything older; naming zero
 would claim genesis is in reach. There is one window where `beacon_head` answers
 `None`, between `init_beacon` seeding `KEY_HEAD` and fork choice inserting the
 block that root names, and every field but the fork digest falls back to zero
@@ -1306,7 +1385,9 @@ Known gaps:
   which understates nothing a peer relies on: a peer reading only the record
   asks this node for fewer columns than it holds.
 - **No backfill.** After a start that grew the set, `earliest_available_slot`
-  stays at that start's slot rather than moving back as a backfill would let it.
+  stays at that start's slot (until the retention window has moved past it)
+  rather than moving back as a backfill would let it. A later start that grows
+  the set again never moves the recorded slot back either.
 
 ## Metrics
 

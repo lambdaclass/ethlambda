@@ -321,16 +321,9 @@ fn report(shared: &SharedVerdicts, verdicts: impl IntoIterator<Item = (u64, Colu
 }
 
 /// The most columns one KZG batch verifies. A block's columns past this are
-/// split into near-equal sub-batches, each on a permit of its own.
-///
-/// One batch costs about 3 ms plus 0.55 ms per column (9 blobs,
-/// `bench_kzg_batch_against_separate_calls`: one column 3.2 ms, 8 columns
-/// 7.9 ms, 16 columns 12.6 ms, 128 columns 73 ms, on one core). Computed from
-/// those, at 16: the 8 columns a node samples are one batch, a third of the CPU
-/// of eight separate checks; a supernode's 128 are 8 batches, about 13 ms of
-/// wall-clock with 8 permits free where one batch takes 73 ms; and a failed
-/// batch's one-by-one re-check covers 16 columns at most.
-const KZG_BATCH_COLUMNS: usize = 16;
+/// split into near-equal sub-batches, each on a permit of its own; see
+/// [`column::KZG_BATCH_COLUMNS`] for why 16.
+const KZG_BATCH_COLUMNS: usize = column::KZG_BATCH_COLUMNS;
 
 /// A sidecar every rule before the KZG proofs passed, with what its proofs
 /// are checked against.

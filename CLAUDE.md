@@ -366,6 +366,22 @@ actual_slot = finalized_slot + 1 + relative_index
   - A subnet attestation or aggregate whose vote block is not imported yet (`UnknownBlock`/`StateUnavailable`) is parked with its verdict withheld (`p2p/src/beacon/parked_votes.rs`, lighthouse's reprocess queue) and checked once more when the chain actor's import sends `block_state_ready`; past 2.5 s, or with 16,384 held (parked, or released and not checked again yet; 2,048 of them aggregates; votes for a block not stored yet, whose root any peer can make up, at most half of each), it gets its first verdict instead. Rechecks run on their own permit pool (`recheck_permits`), not the attestation pool
   - Beacon peer scoring: lighthouse's parameters ported in `p2p/src/beacon/scoring.rs` (block, aggregate, 64 attestation subnets, exits, slashings; columns and sync contributions unscored), refreshed every slot from the head's active validator count. Mesh-delivery scoring (P3) is gated off while the head lags more than 4 slots and for an epoch after, because a catching-up node `Ignore`s every aggregate and would otherwise graylist its own mesh. Every held fork digest is parametrized before `transition::apply` joins it (gossipsub never scores a mesh grafted before its topic had parameters); the previous digest's weights are zeroed at the switch, and the switch restarts the P3 warmup. The swarm disconnects peers below the graylist (-16000) every 10 s, and peers gossipsub reported as `SlowPeer` in every check for a minute (a disabled gossipsub handler never drains its send queue, so the queue's message copies stay in memory until the connection closes). Gossipsub reports an expired forward like a full queue, so our own saturated uplink makes every peer look slow: a report counts only above `SLOW_PEER_REPORT_THRESHOLD` failures (Lighthouse's cut), and one check disconnects at most `MAX_SLOW_PEER_DISCONNECTS_PER_CHECK` peers. Lean runs unscored. See [`docs/beacon_wire.md`](docs/beacon_wire.md#peer-scoring)
   - Data columns: every check runs in p2p. A column gossip did not accept (`Queue`/`Overloaded`), every fetched column, and parked columns replayed after their parent imports go through the chain checks in `p2p/src/beacon/column_checks.rs`, grouped by block with each `(block, index)` kept once. A group's rules before the KZG proofs run through one `column::ChainPrechecks`, which judges what the block's sidecars share (the fulu signed header's rules, the gloas block lookup) once; the proofs then go through `column::kzg_verdicts` in sub-batches of at most 16 columns, each on its own `column_check_permits` permit, a failed batch re-verified column by column. Each sidecar gets the verdict `column::chain_checks_for` gives it alone. The chain actor stores what it gets unchecked; only debug builds re-run `chain_checks_for` there. A gloas sidecar gossip queued keeps its gossipsub verdict held (`p2p/src/beacon/deferred_columns.rs`) until these checks decide, so a late `Accept` relays it, as gloas's deferred-validation rule asks (a late `Reject` charges no one, column topics being unscored); past the 3.5 s gossipsub is sure to hold a message it is reported with its `Queue`. A held fulu block's custody columns, and the sampled columns a gloas envelope waits on, can also come from the execution client (`engine_getBlobsV2`, `crates/blockchain/src/beacon_blobs.rs`; asked only for a block at most `MAX_ASK_AGE_SLOTS` behind the clock, so not during range sync; gloas asks on the envelope's first column hold, with the bid's commitments), put through the same `ChainPrechecks` and `kzg_verdicts` in the chain actor's blocking task (the spec lets a node skip that, this one does not: a stored column keeps every other copy out, and import trusts it), and handed to p2p as `SidecarOrigin::ExecutionLayer` through `check_data_column_sidecars`, which records them seen, publishes them on their subnets and forwards them; see `docs/beacon_engine.md`
+  - Supernode (custody of all 128 columns: `--supernode`, `--custody-group-count 128`, or validator
+    custody; a 64-127 custody set never reconstructs, see `docs/spec_deviations.md`): once a block's
+    stored columns reach 64, the chain actor schedules a reconstruction (`beacon_reconstruction`)
+    that waits until a sixth of the slot and a twelfth of a slot past the threshold (no wait for an
+    old block), skips a block complete or finalized by then, rebuilds the missing columns on the
+    blocking pool (`column_reconstruction`, rayon across blobs), runs them through
+    `beacon_blobs::check_built`, and hands them to p2p as `SidecarOrigin::Reconstruction`
+    (published like the execution client's) while the block is above the finalized epoch start
+    (the column gossip bound, whatever its age), else (the finalized block itself) to its own
+    mailbox with no gossip. `Reconstructions` gives a block one job at a time: a settled outcome
+    ends its tries, a transient one (store read, blocking task, hand-over, a read inside a rebuilt
+    column's chain checks, the columns that passed still handed over) allows up to
+    `MAX_RECONSTRUCTION_ATTEMPTS` (3); at most `MAX_QUEUED_RECONSTRUCTIONS` (64) queued or
+    running, each reporting through a drop guard; finality aborts the jobs of blocks it passed but
+    keeps the finalized root's record. `ColumnMasks` caches only complete key scans
+    (`data_column_indices_for_strict`), and `add` reloads an evicted block before adding to it
   - Beacon subscribes seven global topics plus two node-id-derived subnet families: custody
     columns and backbone attestation subnets. One of the seven is
     `sync_committee_contribution_and_proof`; the four `sync_committee_{0..3}` subnets are
@@ -428,8 +444,9 @@ actual_slot = finalized_slot + 1 + relative_index
     `custody_group_count` rises (seq bump), never past the startup `sampling_size`, and a
     larger requirement waits for a restart, so the node never advertises what it does not
     hold. Same **known gap** as `eth2`: the ENR's `cgc` keeps its startup value. A start that
-    holds more groups than the directory's `CustodyRecord` moves `Status`'s
-    `earliest_available_slot` to the slot after the highest stored block (no backfill); the
+    holds more groups than the directory's `CustodyRecord` moves the column floor (and, while it
+    is inside the retention window, `Status`'s `earliest_available_slot`) to the slot after the
+    highest stored block, never below the recorded slot (no backfill); the
     record is written just before the chain actor spawns, so a failed start leaves it alone
   - `voluntary_exit`, `proposer_slashing`, `attester_slashing` and `bls_to_execution_change`
     validate in p2p like aggregates (`gossip::operations`, against the unadvanced head state,
@@ -444,7 +461,8 @@ actual_slot = finalized_slot + 1 + relative_index
   - Beacon adds `beacon_blocks_by_{range,root}/2` alongside its Status/Ping/MetaData/Goodbye set.
     Both serve from the checkpoint-anchored store, and `build_status` advertises it
     (head, finalized checkpoint, and as `earliest_available_slot` the anchor's slot, or the
-    later slot a custody set grown at startup is complete from), so peers
+    column floor (`beacon::handler::column_availability_floor`: anchor, custody record, retention
+    prune) while that floor is inside the column retention window), so peers
     have a reason to ask. Asking runs too: a peer's Status starts a range session from the
     higher of `P2PServer::range_fetched_through` (the highest slot a range answer handed to
     the chain actor, since the store's head trails a delivered batch by the whole actor
@@ -1331,6 +1349,26 @@ behavior.
   processed, so a network scheduling a fork does not cost its nodes their
   directories. A resume that passes writes the file's config over the stored
   one (`Store::replace_config`), since the node runs on the stored config.
+- `DataColumns` (and `PendingDataColumns`) keep their values in blob files.
+  `DataColumns` is pruned at finality below the retention window
+  (`config.min_epochs_for_data_column_sidecars_requests`, the same field the
+  availability gate reads; held below the finalized block's own slot, which a
+  skipped epoch boundary puts below the checkpoint's epoch start; no prune
+  while that block's slot cannot be read) by one range delete
+  (`Store::prune_data_columns_before`), and the floor is the additive `Metadata`
+  row `data_columns_pruned_below`, the by-range refusal floor; the chain actor
+  never writes a sidecar below it (`store_checked_columns`). No
+  `DB_VERSION` bump for either. The chain actor, the table's only writer, keeps
+  each block's stored columns as a `u128` mask (`beacon_reconstruction::ColumnMasks`)
+  and checks presence there, not in the table: a test that writes columns
+  straight into the store after the actor looked at the block must
+  `column_masks.forget` it. The column req/resp handlers plan by key (a range
+  through `StorageBackend::begin_snapshot_read`, every requested column, not
+  only today's custody set) and the codec streams stored rows as they are
+  (`StoredDataColumns::next_checked_batch`: batches of 16 rows on the blocking
+  pool under 8 global reader permits, each row decoded and checked against its
+  key; a failed read, corrupt or oversized row ends the answer with a
+  `SERVER_ERROR` chunk).
 - `PendingDataColumns` holds *unverified* sidecars parked until their block's
   parent has a post-state. `data_column_indices_for` reads `DataColumns` only,
   which is what keeps a parked column from satisfying the availability gate.

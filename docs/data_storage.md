@@ -132,7 +132,7 @@ The thirteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
 | `StateDiffs`       | slot ‖ root                 | `StateDiff`                               | yes: finalized snapshot intervals |
 | `Metadata`         | string                      | SSZ scalars                               | never                            |
 | `LiveChain`        | slot ‖ root                 | `parent_root`                             | yes: below finalized             |
-| `DataColumns`      | slot ‖ root ‖ column_index  | `DataColumnSidecar` (SSZ-encoded)         | no (see [DataColumns](#datacolumns) below) |
+| `DataColumns`      | slot ‖ root ‖ column_index  | `DataColumnSidecar` (SSZ-encoded)         | yes: below the retention window, at finality (see [DataColumns](#datacolumns) below) |
 | `PendingDataColumns` | slot ‖ root ‖ column_index | `DataColumnSidecar` (SSZ-encoded), unverified | yes: on replay, below finalized, and wholly at startup |
 | `ExecutionPayloadEnvelopes` | slot ‖ root          | gloas `SignedExecutionPayloadEnvelope` (SSZ), verified only | no: beacon block rows are kept too |
 | `BlockTimeliness`  | root                        | one byte per timeliness deadline (0 or 1), gloas blocks only | no |
@@ -159,9 +159,10 @@ Four key layouts are used:
   `slot ‖ root` prefix with an 8-byte big-endian `column_index`, via
   `data_column_key`. A block's own sidecars therefore share one lexicographic
   run under their `slot ‖ root`, so a prefix scan over just that pair (what
-  `data_column_indices_for` and the by-range handler both do; see
+  `data_column_indices_for` does, reading keys only; see
   [DataColumns](#datacolumns)) recovers every column of one block without
-  touching any other block's.
+  touching any other block's, and everything below a slot is one key range
+  the retention pruner drops with a single range delete.
 - **Slot-only** (`BlockRoots`) uses `encode_block_root_key`: just the 8-byte
   big-endian slot, since the value already holds the root. This table is
   never pruned, so the ordering buys nothing here; it is kept only for
@@ -585,9 +586,10 @@ availability and answer `data_column_sidecars_by_{root,range}/1` for peers;
 see [beacon_wire.md](./beacon_wire.md#data-column-sidecars) for the wire side
 and how a node's custody set is selected.
 
-Keyed slot-first, ahead of the root, for the same reason `BlockProof` is: it
-gives a by-range answer a prefix scan per slot instead of a full-table scan,
-and gives a future pruner a scan that stops early once it passes its cutoff.
+Keyed slot-first, ahead of the root, for the same reason `BlockProof` is: a
+by-range answer looks up each slot's canonical block and that block's rows
+instead of scanning the table, and the pruner drops every slot below its cutoff
+with one range delete.
 Every writer and reader already has the slot in hand — an arriving sidecar
 carries `signed_block_header.message.slot`, and the availability check and the
 held-block release path both start from the block itself — so the slot prefix
@@ -606,26 +608,76 @@ re-fetching and re-verifying them. The same property is what lets block import
 gate checks presence only and hands fork choice `DataAvailability::ColumnsVerified`,
 so the stored sidecars are not decoded and their KZG proofs are not checked a second
 time. A row damaged on disk after it was written therefore does not stop an import;
-it shows up when the by-root or by-range handler serves it, as a logged read or decode
-error, with that column left out of the answer. One consequence: a sidecar is stored for
+the by-root and by-range handlers serve the stored bytes as they are, so it shows up on
+the requesting peer's side, as a chunk that does not decode, and a read error ends the
+answer where it is, logged. One consequence: a sidecar is stored for
 any block whose header, parent and proposer check out, whether or not that
 block ever actually imports — an equivocation or an orphaned fork's sidecars
 land here too, since gossip only requires a known, unfinalized parent, not a
-canonical one. `data_column_sidecars_in_range` (the by-range handler's source)
+canonical one. `canonical_data_column_sidecars` (the by-range handler's source)
 compensates by restricting each slot's answer to that slot's canonical root
 via `BlockRoots`, so a losing sibling's columns are stored but never served.
 
-`DataColumns` is the one table in the enum with **no pruning rule at all**,
-not even the finalized-window pruning `LiveChain` and `BlockProof` get: every
-sidecar this node has ever custodied is kept forever, by design, until a
-pruner is written (`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS` is the
-epoch depth spec gives a future one permission to prune below). That makes it
-the one table whose size a long-running node must actually watch rather than
-assume bounded: at the blob cap this is roughly 360 KB per slot across the
-columns this node custodies, nearer 1 GB per day at current mainnet blob
-counts. `lean_table_bytes{table="data_columns"}` (see [metrics.md](./metrics.md))
-is that growth made visible; watch it, and size the disk against however long
-the node runs unattended before a pruner exists.
+Values live in blob files (RocksDB BlobDB), like the states': a supernode
+writes every column of every block, and inline those sidecars would be
+rewritten by every compaction of their level. A directory written before
+opens unchanged; RocksDB moves the old values out as compaction rewrites them,
+so no `DB_VERSION` bump. The trade is that a RocksDB iterator resolves a blob
+value when it lands on its entry (the C API rust-rocksdb wraps offers no way
+to defer that), so a prefix scan over a block's rows reads its sidecars even
+when only the keys are wanted. Two things keep that off the hot paths:
+
+- **The chain actor keeps every block's stored columns as a `u128` mask**
+  (bit `i` for column `i`), loaded from the keys the first time it looks at a
+  block and updated as it writes, since it is the only writer of this table.
+  Duplicate checks, the custody completeness check and the reconstruction
+  threshold read the mask, not the table. A mask is only ever made from a
+  complete key scan (`data_column_indices_for_strict`): a scan that fails
+  partway keeps no entry, and the next look reads again. New columns are
+  written in one `WriteBatch` per delivery (`Store::put_data_columns`), never
+  below the retention prune's floor.
+- **The two request handlers plan, then read by key.** `canonical_data_column_sidecars`
+  and `data_column_sidecars_of` decide which `(slot, root, column)` keys answer
+  a request without touching a row (a range reads its `BlockRoots` rows through
+  one RocksDB snapshot, so a reorg mid-plan cannot mix two branches); the
+  codec then reads the rows with point lookups, in batches of at most 16 rows
+  on the blocking pool, and writes the stored bytes as they are, never
+  re-encoded (`StoredDataColumns::next_checked_batch`). Each row is decoded
+  there only to check it names the slot, block root and column it is keyed
+  under; a row that does not, or fails to read, ends the answer with a
+  `SERVER_ERROR` chunk. A column this node does not hold is a miss and is left
+  out. The answer is never in memory whole, where a supernode's full range
+  answer (`MAX_REQUEST_DATA_COLUMN_SIDECARS`, 16,384 sidecars) used to be
+  read, decoded and held on the p2p actor.
+
+**Pruning.** At every finality check (after every tick and import, like the
+finalized states), the chain actor drops every sidecar of a slot below the
+retention cutoff: the first slot of epoch
+`current_epoch - MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`, the window
+peers MUST serve, read from the network's config (4096 epochs on mainnet, about
+18 days), and never past the finalized block's own slot (which is below the
+finalized checkpoint's epoch start when the boundary slots were skipped; with
+no readable slot for it, nothing is pruned). The same config value bounds the
+availability gate (`da_check_required_for_slot`), so the node never insists on
+a column it would itself have pruned. `Store::prune_data_columns_before` does
+it with one range delete over the slot-major key and records the cutoff in the
+`Metadata` row `data_columns_pruned_below`, in the same batch; a call with an
+unchanged cutoff is one metadata read. That floor is part of what
+`DataColumnSidecarsByRange` refuses below with `RESOURCE_UNAVAILABLE`, beside
+the anchor and the custody record, so a node never serves a range it pruned.
+`Status` advertises it as `earliest_available_slot` only while it falls inside
+the retention window; pruning only drops columns that have left the window, so
+once the window is whole `Status` names the earliest block instead. The chain
+actor drops a checked sidecar below the floor rather than write it, since
+finality can move it between the p2p checks and the write, and a row below it
+would escape every later prune, which starts at the floor. The row is
+additive: an older directory has none, and nothing was pruned there, so no
+`DB_VERSION` bump.
+
+Size: the window times the columns custodied. At the blob cap this is roughly
+360 KB per slot for the 8 columns a default node samples, and sixteen times
+that for a supernode's 128; `lean_table_bytes{table="data_columns"}` (see
+[metrics.md](./metrics.md)) shows it, blob files included.
 
 ### ExecutionPayloadEnvelopes and BlockTimeliness
 
@@ -976,12 +1028,10 @@ historical record (and the slot lookup every state read depends on); only the
 proof blobs, the finalized states and the (non-finalized) fork choice index are
 disposable.
 
-**Not pruned yet, unlike the six above:** `DataColumns`. It is not part of the
-historical-record set above; it simply has no pruning rule written for it,
-which is a gap rather than a decision — see [DataColumns](#datacolumns) for
-what bounds it in the meantime (`lean_table_bytes{table="data_columns"}`) and
-where a future pruner is meant to land
-(`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`).
+**Pruned by retention, not by finality alone:** `DataColumns`, below the
+window peers must serve (`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`, from
+the network's config), held below the finalized slot; see
+[DataColumns](#datacolumns).
 
 ## In-Memory Only (Lost on Restart)
 

@@ -304,6 +304,17 @@ const KEY_CUSTODIED_GROUP_COUNT: &[u8] = b"custodied_group_count";
 /// it's SSZ-encoded. Both rows are absent in a directory written before they
 /// existed, which did not bump [`DB_VERSION`] either.
 const KEY_CUSTODY_SINCE_SLOT: &[u8] = b"custody_since_slot";
+/// The slot below which `Table::DataColumns` has been pruned: every verified
+/// sidecar of an earlier slot is gone. Its value has type [`u64`] and it's
+/// SSZ-encoded; absent means nothing has been pruned yet.
+///
+/// Written in the same batch as the range delete it describes, like
+/// [`KEY_STATES_PRUNED_BELOW`], so consecutive prunes stay adjacent and the
+/// floor the node advertises (`Status`'s `earliest_available_slot`) and
+/// refuses `DataColumnSidecarsByRange` below never claims a pruned slot, across
+/// restarts included. Adding it did not bump [`DB_VERSION`]: an older
+/// directory simply has no row, and nothing was pruned there.
+const KEY_DATA_COLUMNS_PRUNED_BELOW: &[u8] = b"data_columns_pruned_below";
 /// The on-disk format this build reads and writes.
 ///
 /// Bumped whenever a table's key or value layout changes. `from_db_state`
@@ -1667,20 +1678,309 @@ impl std::fmt::Debug for CanonicalEnvelopes {
     }
 }
 
-/// Reads a beacon block's slot straight out of a `BlockHeaders` value, without
-/// decoding the block.
+/// One stored data column sidecar, as it goes on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDataColumn {
+    /// The slot of the block the sidecar belongs to: what its chunk's context
+    /// bytes are computed from, and the fork its bytes are shaped by.
+    pub slot: u64,
+    /// The root of the block the row is keyed under.
+    pub root: H256,
+    /// The column the row is keyed under.
+    pub index: u64,
+    /// The sidecar's SSZ encoding, exactly as stored.
+    ///
+    /// Not checked against the key it was read from: a caller serving it
+    /// decodes it and compares its slot, column and block root with
+    /// [`Self::slot`], [`Self::index`] and [`Self::root`] before it goes out,
+    /// since a row corrupted at rest would otherwise be served as a valid
+    /// answer.
+    pub ssz: Vec<u8>,
+}
+
+/// One block's share of a [`StoredDataColumns`] answer: the columns still to
+/// look up for it, from `next` on.
+#[derive(Debug, Clone)]
+struct BlockColumns {
+    slot: u64,
+    root: H256,
+    columns: Arc<[u64]>,
+    next: usize,
+}
+
+/// What one lookup of a [`StoredDataColumns`] answer found.
+enum ColumnLookup {
+    /// Nothing is left to look up, or the limit is spent.
+    Done,
+    /// The column is not stored, and is passed over.
+    Miss,
+    /// A stored row, or the read that failed.
+    Row(Result<StoredDataColumn, Error>),
+}
+
+/// The stored sidecars a data column request names, read from the store as
+/// they go on the wire.
 ///
-/// The value is a fork selector byte followed by the SSZ of a
-/// `SignedBeaconBlock`, which is `{ message: BeaconBlock (variable), signature }`:
-/// its fixed part opens with a 4-byte little-endian offset to `message`, and
-/// `BeaconBlock`'s first field is `slot: u64`. The offset is read rather than
-/// assumed, so a fork that grows the fixed part of the signed block keeps this
-/// correct. A full decode would materialise the whole body just to learn eight
-/// bytes, and this runs on every state read.
-pub(crate) fn peek_beacon_block_slot(value: &[u8]) -> u64 {
-    let (_, ssz) = value.split_first().expect("value is never empty");
-    let offset = u32::from_le_bytes(ssz[..4].try_into().expect("offset bytes")) as usize;
-    u64::from_le_bytes(ssz[offset..offset + 8].try_into().expect("slot bytes"))
+/// What [`Store::canonical_data_column_sidecars`] and
+/// [`Store::data_column_sidecars_of`] return. The planner fixes which blocks
+/// and which columns answer the request, from one view, without reading a
+/// single sidecar; this then reads them by point lookup, a bounded batch at a
+/// time ([`Self::next_batch`]) or one per [`Iterator::next`]. So the answer is
+/// never in memory whole (a full range is up to
+/// `MAX_REQUEST_DATA_COLUMN_SIDECARS` sidecars, hundreds of megabytes), a
+/// caller that stops early never reads the rest, and no row is encoded again:
+/// the bytes go out as stored.
+///
+/// A column this node does not hold is a miss, and is passed over: the answer
+/// carries what is stored, as the protocols allow. At most `limit` sidecars
+/// come out, the request's `MAX_REQUEST_DATA_COLUMN_SIDECARS` bound.
+///
+/// Rows are read after the planning view is gone, which is sound because a
+/// row is never rewritten with other bytes: its key names the block and the
+/// column, and only a sidecar verified against that block is stored under it.
+/// A row pruned since is a miss like any other.
+///
+/// Reading never panics: an answer is read on the stream's own task, where a
+/// panic takes the swarm down. A row that fails to read comes out as an
+/// `Err`, and ends the answer: nothing after it is looked up.
+#[derive(Clone)]
+pub struct StoredDataColumns {
+    backend: Arc<dyn StorageBackend>,
+    /// The store's config, whose fork schedule tells which fork a row's
+    /// bytes are shaped by ([`Self::next_checked_batch`]).
+    config: Arc<Config>,
+    blocks: VecDeque<BlockColumns>,
+    /// How many more sidecars may come out.
+    limit: usize,
+}
+
+impl StoredDataColumns {
+    fn new(
+        backend: Arc<dyn StorageBackend>,
+        config: Arc<Config>,
+        blocks: VecDeque<BlockColumns>,
+        limit: usize,
+    ) -> Self {
+        Self {
+            backend,
+            config,
+            blocks,
+            limit,
+        }
+    }
+
+    /// How many lookups are still to be made, capped by what may still come
+    /// out: the most this can still yield, since any lookup may miss.
+    pub fn remaining(&self) -> usize {
+        let lookups: usize = self
+            .blocks
+            .iter()
+            .map(|block| block.columns.len().saturating_sub(block.next))
+            .sum();
+        lookups.min(self.limit)
+    }
+
+    /// Whether nothing more can come out.
+    pub fn is_exhausted(&self) -> bool {
+        self.remaining() == 0
+    }
+
+    /// Move the rest of the answer out, leaving an exhausted one in its
+    /// place: for a caller holding it by `&mut` that reads it on another
+    /// thread and puts what is left back.
+    ///
+    /// Not named `take`: by value, `Iterator::take` would win method
+    /// resolution over an inherent `&mut self` method of that name.
+    pub fn take_remaining(&mut self) -> Self {
+        let exhausted = Self::new(
+            Arc::clone(&self.backend),
+            Arc::clone(&self.config),
+            VecDeque::new(),
+            0,
+        );
+        std::mem::replace(self, exhausted)
+    }
+
+    /// Up to `max_rows` stored rows, from at most `max_lookups` lookups, all
+    /// through one read view.
+    ///
+    /// Both bounds hold whatever is stored: `max_rows` bounds what the batch
+    /// holds in memory, and `max_lookups` bounds the work of a batch that
+    /// mostly misses (a node asked for columns it never custodied). A batch
+    /// ends at the first read that fails, which comes last and ends the
+    /// answer. An empty batch with [`Self::is_exhausted`] false is a run of
+    /// misses: ask again.
+    pub fn next_batch(
+        &mut self,
+        max_rows: usize,
+        max_lookups: usize,
+    ) -> Vec<Result<StoredDataColumn, Error>> {
+        let mut rows = Vec::new();
+        if self.is_exhausted() || max_rows == 0 || max_lookups == 0 {
+            return rows;
+        }
+        let backend = Arc::clone(&self.backend);
+        let view = match backend.begin_read() {
+            Ok(view) => view,
+            Err(err) => {
+                self.limit = 0;
+                rows.push(Err(Error::Storage(err)));
+                return rows;
+            }
+        };
+        for _ in 0..max_lookups {
+            match self.lookup(view.as_ref()) {
+                ColumnLookup::Done => break,
+                ColumnLookup::Miss => {}
+                ColumnLookup::Row(row) => {
+                    let failed = row.is_err();
+                    rows.push(row);
+                    if failed || rows.len() >= max_rows {
+                        break;
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// [`Self::next_batch`], with every row checked before it is handed out:
+    /// it must decode as the fork its slot names
+    /// ([`Error::UndecodableDataColumn`] otherwise), and the sidecar it holds
+    /// must name the slot, block root and column it is keyed under
+    /// ([`Error::MisplacedDataColumn`] otherwise).
+    ///
+    /// For a caller serving the rows to a peer: a row corrupted at rest, or
+    /// written under another key, would otherwise go out as a valid answer
+    /// and cost this node the peer's score. Each row is decoded on its own
+    /// and dropped once checked, so the batch holds the stored bytes only.
+    /// A row that fails the check comes last, as a failed read does, and ends
+    /// the answer.
+    pub fn next_checked_batch(
+        &mut self,
+        max_rows: usize,
+        max_lookups: usize,
+    ) -> Vec<Result<StoredDataColumn, Error>> {
+        let mut rows = self.next_batch(max_rows, max_lookups);
+        for position in 0..rows.len() {
+            // A failed read is already the batch's last row, and has already
+            // ended the answer.
+            let Ok(row) = &rows[position] else {
+                break;
+            };
+            if let Err(failure) = check_stored_column(&self.config, row) {
+                rows[position] = Err(failure);
+                rows.truncate(position + 1);
+                self.limit = 0;
+                break;
+            }
+        }
+        rows
+    }
+
+    /// Make the next lookup through `view`.
+    fn lookup(&mut self, view: &dyn StorageReadView) -> ColumnLookup {
+        loop {
+            if self.limit == 0 {
+                return ColumnLookup::Done;
+            }
+            let Some(block) = self.blocks.front_mut() else {
+                return ColumnLookup::Done;
+            };
+            let Some(&index) = block.columns.get(block.next) else {
+                self.blocks.pop_front();
+                continue;
+            };
+            block.next += 1;
+            let (slot, root) = (block.slot, block.root);
+            return match view.get(Table::DataColumns, &data_column_key(slot, &root, index)) {
+                Ok(Some(ssz)) => {
+                    self.limit -= 1;
+                    ColumnLookup::Row(Ok(StoredDataColumn {
+                        slot,
+                        root,
+                        index,
+                        ssz,
+                    }))
+                }
+                Ok(None) => ColumnLookup::Miss,
+                Err(err) => {
+                    // The answer ends at a failed read: nothing after it is
+                    // looked up.
+                    self.limit = 0;
+                    ColumnLookup::Row(Err(Error::Storage(err)))
+                }
+            };
+        }
+    }
+}
+
+/// Decode a stored sidecar row as the fork `slot`'s epoch names under
+/// `config`'s schedule: what [`Store::decode_data_column_sidecar`] does, for a
+/// caller holding only the config.
+fn decode_column_row(
+    config: &Config,
+    slot: u64,
+    encoded: &[u8],
+) -> Result<DataColumnSidecar, Error> {
+    let fork = config.fork_at_epoch(slot / slots_per_epoch());
+    DataColumnSidecar::from_ssz(fork, encoded)
+        .map_err(|_| Error::UndecodableDataColumn { slot, fork })
+}
+
+/// Whether `row` holds a sidecar that decodes and names the slot, block root
+/// and column it is keyed under: [`StoredDataColumns::next_checked_batch`]'s
+/// check.
+fn check_stored_column(config: &Config, row: &StoredDataColumn) -> Result<(), Error> {
+    let sidecar = decode_column_row(config, row.slot, &row.ssz)?;
+    if sidecar.slot() != row.slot
+        || sidecar.index() != row.index
+        || sidecar.block_root() != row.root
+    {
+        return Err(Error::MisplacedDataColumn {
+            slot: row.slot,
+            root: row.root,
+            index: row.index,
+        });
+    }
+    Ok(())
+}
+
+impl Iterator for StoredDataColumns {
+    type Item = Result<StoredDataColumn, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.is_exhausted() {
+            return None;
+        }
+        let backend = Arc::clone(&self.backend);
+        let view = match backend.begin_read() {
+            Ok(view) => view,
+            Err(err) => {
+                self.limit = 0;
+                return Some(Err(Error::Storage(err)));
+            }
+        };
+        loop {
+            match self.lookup(view.as_ref()) {
+                ColumnLookup::Done => return None,
+                ColumnLookup::Miss => continue,
+                ColumnLookup::Row(row) => return Some(row),
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.remaining()))
+    }
+}
+
+impl std::fmt::Debug for StoredDataColumns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredDataColumns")
+            .field("remaining", &self.remaining())
+            .finish_non_exhaustive()
+    }
 }
 
 /// `root`'s slot on a beacon chain, read without a `Store`, for the writer
@@ -1722,39 +2022,82 @@ fn unvalidated_pre_gloas_payload(view: &dyn StorageReadView, root: &H256) -> boo
     }
 }
 
-/// [`peek_beacon_block_slot`] for a row that may be corrupt: `None` when the
-/// row is too short to hold the offset it names or the slot behind it.
+/// The fixed part of a `SignedBeaconBlock`'s SSZ in every fork so far: the
+/// four-byte offset to `message`, then the 96-byte signature. The offset a
+/// well-formed row names is at least this, and a fork that grows the fixed
+/// part only raises it.
+const SIGNED_BEACON_BLOCK_MIN_FIXED_LEN: usize = 4 + 96;
+
+/// Reads a beacon block's slot straight out of a `BlockHeaders` value, without
+/// decoding the block.
+///
+/// The value is a fork selector byte followed by the SSZ of a
+/// `SignedBeaconBlock`, which is `{ message: BeaconBlock (variable), signature }`:
+/// its fixed part opens with a 4-byte little-endian offset to `message`, and
+/// `BeaconBlock`'s first field is `slot: u64`. The offset is read rather than
+/// assumed, so a fork that grows the fixed part of the signed block keeps this
+/// correct. A full decode would materialise the whole body just to learn eight
+/// bytes, and this runs on every state read.
+///
+/// `None` for a row that is corrupt: when the fork selector names no beacon
+/// fork, when the offset to `message` points inside the fixed part, or when
+/// the row is too short to hold the offset or the slot behind it. Every bound
+/// is checked before it is used, so no row makes this panic.
 fn try_peek_beacon_block_slot(value: &[u8]) -> Option<u64> {
-    let (_, ssz) = value.split_first()?;
+    let (&selector, ssz) = value.split_first()?;
+    match ForkName::from_selector(selector) {
+        Some(ForkName::Lean) | None => return None,
+        Some(_) => {}
+    }
     let offset = u32::from_le_bytes(ssz.get(..4)?.try_into().ok()?) as usize;
+    if offset < SIGNED_BEACON_BLOCK_MIN_FIXED_LEN {
+        return None;
+    }
     let slot = ssz.get(offset..offset.checked_add(8)?)?;
     Some(u64::from_le_bytes(slot.try_into().ok()?))
 }
 
 /// `root`'s block slot, for the reads the Beacon API makes: a failed read is
-/// [`Error::Storage`] and a row too short to name a slot is
+/// [`Error::Storage`] and a row that cannot name a slot is
 /// [`Error::CorruptBlock`], never a panic on a request path. `None` when no
-/// block is on record. Lean rows keep [`block_slot`]'s reading.
+/// block is on record.
 pub(crate) fn try_block_slot(
     backend: &dyn StorageBackend,
     chain: Chain,
     root: &H256,
 ) -> Result<Option<u64>, Error> {
     let view = backend.begin_read().map_err(Error::Storage)?;
-    match chain {
-        Chain::Beacon => match view
-            .read_with(
-                Table::BlockHeaders,
-                &root.to_ssz(),
-                try_peek_beacon_block_slot,
-            )
-            .map_err(Error::Storage)?
-        {
-            Some(Some(slot)) => Ok(Some(slot)),
-            Some(None) => Err(Error::CorruptBlock(*root)),
-            None => Ok(None),
-        },
-        Chain::Lean => try_block_slot_in(view.as_ref(), chain, root).map_err(Error::Storage),
+    checked_block_slot_in(view.as_ref(), chain, root)
+}
+
+/// [`try_block_slot`] through a view the caller already holds (see
+/// [`block_slot_in`] for why a walk must not open a second one): a failed
+/// read is [`Error::Storage`], and a row that cannot name a slot, beacon or
+/// lean, is [`Error::CorruptBlock`]. For the paths a peer's request reaches,
+/// where a corrupt row must be answered with an error rather than panic the
+/// task serving it.
+pub(crate) fn checked_block_slot_in(
+    view: &dyn StorageReadView,
+    chain: Chain,
+    root: &H256,
+) -> Result<Option<u64>, Error> {
+    let slot = match chain {
+        Chain::Beacon => view.read_with(
+            Table::BlockHeaders,
+            &root.to_ssz(),
+            try_peek_beacon_block_slot,
+        ),
+        Chain::Lean => view.read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
+            BlockHeader::from_ssz_bytes(bytes)
+                .ok()
+                .map(|header| header.slot)
+        }),
+    }
+    .map_err(Error::Storage)?;
+    match slot {
+        Some(Some(slot)) => Ok(Some(slot)),
+        Some(None) => Err(Error::CorruptBlock(*root)),
+        None => Ok(None),
     }
 }
 
@@ -1785,21 +2128,19 @@ pub(crate) fn block_slot_in(view: &dyn StorageReadView, chain: Chain, root: &H25
 
 /// [`block_slot_in`], returning a failed read rather than panicking on it,
 /// for the state rebuild in `read_state`, whose callers handle a storage error.
+///
+/// A block row that cannot name a slot (truncated or corrupt at rest) is an
+/// error too, not a panic: [`checked_block_slot_in`] reads it, and its
+/// [`Error::CorruptBlock`] comes back as the backend's error type.
 pub(crate) fn try_block_slot_in(
     view: &dyn StorageReadView,
     chain: Chain,
     root: &H256,
 ) -> Result<Option<u64>, crate::api::Error> {
-    match chain {
-        Chain::Beacon => {
-            view.read_with(Table::BlockHeaders, &root.to_ssz(), peek_beacon_block_slot)
-        }
-        Chain::Lean => view.read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
-            BlockHeader::from_ssz_bytes(bytes)
-                .expect("valid header")
-                .slot
-        }),
-    }
+    checked_block_slot_in(view, chain, root).map_err(|err| match err {
+        Error::Storage(err) => err,
+        other => Box::new(other) as crate::api::Error,
+    })
 }
 
 /// Fork choice store backed by a pluggable storage backend.
@@ -6628,10 +6969,11 @@ impl Store {
     /// pay a second SSZ pass on the hot gossip path for nothing.
     ///
     /// No earliest-slot bookkeeping rides along. The floor the by-range handler
-    /// refuses below is [`Store::anchor_slot`], which is where this directory's
-    /// chain begins and so is where custody could have begun; deriving it from
-    /// the sidecars actually written would make a hot-path read-decide-write
-    /// span out of a value that is fixed for the life of the directory.
+    /// refuses below is where this directory's chain begins, raised by the
+    /// custody record and by retention pruning
+    /// ([`Self::data_columns_pruned_below`]); deriving it from the sidecars
+    /// actually written would make a hot-path read-decide-write span out of a
+    /// value that only moves at startup and at finality.
     ///
     /// `&self` rather than `&mut self`, unlike most other writers in this
     /// file, matching `set_metadata`: nothing here mutates a `Store` field
@@ -6705,9 +7047,7 @@ impl Store {
         slot: u64,
         encoded: &[u8],
     ) -> Result<DataColumnSidecar, Error> {
-        let fork = self.config.fork_at_epoch(slot / slots_per_epoch());
-        DataColumnSidecar::from_ssz(fork, encoded)
-            .map_err(|_| Error::UndecodableDataColumn { slot, fork })
+        decode_column_row(&self.config, slot, encoded)
     }
 
     /// [`Self::put_data_column_sidecar`], for a sidecar in hand.
@@ -6718,6 +7058,29 @@ impl Store {
             sidecar.index(),
             sidecar.to_ssz(),
         )
+    }
+
+    /// Store several verified sidecars in one write batch.
+    ///
+    /// [`Self::put_data_column`] for each, committed together: a supernode
+    /// takes up to `NUMBER_OF_COLUMNS` sidecars of one block in one delivery,
+    /// and one commit per sidecar paid a WAL write and a memtable insert
+    /// round each. Either every row lands or none does.
+    pub fn put_data_columns(&self, sidecars: &[&DataColumnSidecar]) -> Result<(), Error> {
+        if sidecars.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = sidecars
+            .iter()
+            .map(|sidecar| {
+                let key = data_column_key(sidecar.slot(), &sidecar.block_root(), sidecar.index());
+                (key, sidecar.to_ssz())
+            })
+            .collect();
+        let mut batch = self.backend.begin_write()?;
+        batch.put_batch(Table::DataColumns, entries)?;
+        batch.commit()?;
+        Ok(())
     }
 
     /// [`Self::put_pending_data_column_sidecar`], for a sidecar in hand.
@@ -6848,10 +7211,10 @@ impl Store {
     ///
     /// A point `get` on the same key [`Self::put_data_column_sidecar`] writes,
     /// unlike [`Self::data_column_indices_for`]'s prefix scan: a RocksDB
-    /// iterator loads every value it walks past, so scanning a whole block's
-    /// columns just to ask about one of them reads every sibling sidecar this
-    /// node custodies, which is too costly to pay inline for every incoming
-    /// gossip column.
+    /// iterator resolves every value it walks past that sits in a blob file,
+    /// so scanning a whole block's columns just to ask about one of them reads
+    /// every sibling sidecar this node custodies, which is too costly to pay
+    /// inline for every incoming gossip column.
     pub fn has_data_column(&self, slot: u64, root: &H256, index: u64) -> bool {
         let view = self.backend.begin_read().expect("read view");
         view.contains(Table::DataColumns, &data_column_key(slot, root, index))
@@ -6880,11 +7243,11 @@ impl Store {
         let view = self.backend.begin_read().map_err(Error::Storage)?;
         let prefix = data_column_block_prefix(slot, block_root);
         let mut indices = Vec::new();
-        for entry in view
-            .prefix_iterator(Table::DataColumns, &prefix)
+        for key in view
+            .prefix_keys(Table::DataColumns, &prefix)
             .map_err(Error::Storage)?
         {
-            let (key, _) = entry.map_err(Error::Storage)?;
+            let key = key.map_err(Error::Storage)?;
             let index_bytes: [u8; 8] = key
                 .get(key.len().saturating_sub(8)..)
                 .and_then(|bytes| bytes.try_into().ok())
@@ -6954,14 +7317,17 @@ impl Store {
         Ok(rows)
     }
 
+    /// Which columns of one block this node holds, ascending, from the keys
+    /// alone ([`StorageReadView::prefix_keys`]): no sidecar is copied out of
+    /// the backend to answer it.
     pub fn data_column_indices_for(&self, slot: u64, block_root: &H256) -> Result<Vec<u64>, Error> {
         let view = self.backend.begin_read().expect("read view");
         let prefix = data_column_block_prefix(slot, block_root);
         let mut indices: Vec<u64> = view
-            .prefix_iterator(Table::DataColumns, &prefix)
+            .prefix_keys(Table::DataColumns, &prefix)
             .expect("iterator")
             .filter_map(|res| res.ok())
-            .map(|(key, _)| {
+            .map(|key| {
                 let index_bytes: [u8; 8] = key[key.len() - 8..]
                     .try_into()
                     .expect("a column key ends in an eight-byte index");
@@ -6972,81 +7338,175 @@ impl Store {
         Ok(indices)
     }
 
-    /// Every sidecar in `[start_slot, end_slot)` whose column is in `columns`,
-    /// restricted to each slot's canonical block, in slot then column order.
+    /// The canonical chain's sidecars in `[start_slot, end_slot)` whose column
+    /// is in `columns`, in slot then column order, at most `limit` of them:
+    /// what the `DataColumnSidecarsByRange` handler serves, planned here and
+    /// read as the answer is written ([`StoredDataColumns`]).
     ///
-    /// What the by-range handler serves from. The specification asks a
+    /// Restricted to each slot's canonical block. The specification asks a
     /// response to be "consistent from a single chain within the context of
     /// the request", but gossip import only requires a sidecar's block to
     /// name a known, finalized-descendant parent, not a canonical one: a live
-    /// fork can leave both siblings' columns stored at one slot, and
-    /// `Table::DataColumns` is never pruned, so an orphaned sidecar would
-    /// otherwise sit there forever and leak into every future range answer
-    /// covering that slot. `Table::BlockRoots` is the canonical slot-to-root
-    /// index [`Self::get_signed_blocks_by_slot_range`] and the block-range
-    /// handler already key off, kept current by
+    /// fork can leave both siblings' columns stored at one slot, and an
+    /// orphaned sidecar would otherwise leak into every range answer covering
+    /// that slot until it is pruned. `Table::BlockRoots` is the canonical
+    /// slot-to-root index [`Self::get_signed_blocks_by_slot_range`] and the
+    /// block-range handler already key off, kept current by
     /// [`Self::update_checkpoints`] on both chains; a slot with no entry
-    /// there has no canonical block; per the same "no block is returned for
-    /// an empty slot" rule the block-range handler applies, it contributes no
-    /// sidecars either.
+    /// there has no canonical block, and per the same "no block is returned
+    /// for an empty slot" rule the block-range handler applies, it contributes
+    /// no sidecars either.
     ///
-    /// One [`StorageReadView::prefix_iterator`] call per slot rather than a
-    /// single range read, because [`StorageReadView`] offers only
-    /// exact-prefix iteration, with no range-iterator counterpart to
-    /// [`StorageWriteBatch::delete_range`]; a per-slot prefix is the closest
-    /// match this interface can express. The per-slot shape is right on its
-    /// own terms regardless, and should not change even if a range iterator
-    /// existed: this table is never pruned, so a whole-table scan would
-    /// degrade forever, while these indexed per-slot seeks stay bounded by
-    /// the requested range.
-    pub fn data_column_sidecars_in_range(
+    /// The plan reads one `BlockRoots` row per slot and no `DataColumns` row:
+    /// the requested columns are looked up by key as the answer goes out,
+    /// rather than found by a prefix scan here, since a scan over blob-file
+    /// rows resolves each one. `columns` is taken ascending and once each,
+    /// whatever its order or repeats.
+    ///
+    /// The `BlockRoots` rows are read through one
+    /// [`StorageBackend::begin_snapshot_read`] view, so a head change that
+    /// rewrites the index while the plan is being made (a reorg's
+    /// `update_checkpoints` batch) is seen whole or not at all: every slot of
+    /// one answer comes from the same branch. A plain RocksDB view reads each
+    /// row at the moment it is asked for, and could take the lower slots from
+    /// the old branch and the higher ones from the new.
+    pub fn canonical_data_column_sidecars(
         &self,
         start_slot: u64,
         end_slot: u64,
         columns: &[u64],
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        Ok(self
-            .data_column_rows_in_range(start_slot, end_slot, columns)?
-            .into_iter()
-            .map(|(_, encoded)| encoded)
-            .collect())
-    }
-
-    /// [`Self::data_column_sidecars_in_range`] with each row's slot beside its
-    /// bytes, which is what [`Self::decode_data_column_sidecar`] needs to pick
-    /// the fork a range spanning one boundary decodes each row as.
-    pub fn data_column_rows_in_range(
-        &self,
-        start_slot: u64,
-        end_slot: u64,
-        columns: &[u64],
-    ) -> Result<Vec<(u64, Vec<u8>)>, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        let mut found = Vec::new();
-        for slot in start_slot..end_slot {
-            let Some(root) = view
-                .read_with(Table::BlockRoots, &encode_block_root_key(slot), |bytes| {
-                    H256::from_ssz_bytes(bytes).expect("valid block root")
-                })
-                .expect("read block root")
-            else {
-                continue;
-            };
-            let prefix = data_column_block_prefix(slot, &root);
-            let entries = view
-                .prefix_iterator(Table::DataColumns, &prefix)
-                .expect("iterator")
-                .filter_map(|res| res.ok());
-            for (key, value) in entries {
-                let index_bytes: [u8; 8] = key[key.len() - 8..]
-                    .try_into()
-                    .expect("a column key ends in an eight-byte index");
-                if columns.contains(&u64::from_be_bytes(index_bytes)) {
-                    found.push((slot, value.to_vec()));
-                }
+        limit: usize,
+    ) -> Result<StoredDataColumns, Error> {
+        let mut columns = columns.to_vec();
+        columns.sort_unstable();
+        columns.dedup();
+        let columns: Arc<[u64]> = columns.into();
+        let view = self.backend.begin_snapshot_read()?;
+        let mut blocks = VecDeque::new();
+        if !columns.is_empty() {
+            for slot in start_slot..end_slot {
+                let Some(root) = view.get(Table::BlockRoots, &encode_block_root_key(slot))? else {
+                    continue;
+                };
+                let root = H256::from_ssz_bytes(&root)
+                    .map_err(|_| Error::CorruptIndex(format!("block root of slot {slot}")))?;
+                blocks.push_back(BlockColumns {
+                    slot,
+                    root,
+                    columns: Arc::clone(&columns),
+                    next: 0,
+                });
             }
         }
-        Ok(found)
+        Ok(StoredDataColumns::new(
+            self.backend.clone(),
+            Arc::clone(&self.config),
+            blocks,
+            limit,
+        ))
+    }
+
+    /// The stored sidecars `identifiers` name, each a block root and the
+    /// columns asked of it, in the order asked, at most `limit` of them: what
+    /// the `DataColumnSidecarsByRoot` handler serves, read as the answer is
+    /// written ([`StoredDataColumns`]).
+    ///
+    /// The store keys a sidecar by slot, root and column, but the wire names
+    /// only the root, so each root's slot is read from its block row; a root
+    /// this node holds no block for is passed over whole, and a block row
+    /// that cannot name a slot (truncated or corrupt at rest) is
+    /// [`Error::CorruptBlock`] rather than a panic, since a peer's request
+    /// reaches this. No `DataColumns` row is read here.
+    pub fn data_column_sidecars_of(
+        &self,
+        identifiers: impl IntoIterator<Item = (H256, Vec<u64>)>,
+        limit: usize,
+    ) -> Result<StoredDataColumns, Error> {
+        let view = self.backend.begin_read()?;
+        let mut blocks = VecDeque::new();
+        for (root, columns) in identifiers {
+            if columns.is_empty() {
+                continue;
+            }
+            let Some(slot) = checked_block_slot_in(view.as_ref(), self.chain, &root)? else {
+                continue;
+            };
+            blocks.push_back(BlockColumns {
+                slot,
+                root,
+                columns: columns.into(),
+                next: 0,
+            });
+        }
+        Ok(StoredDataColumns::new(
+            self.backend.clone(),
+            Arc::clone(&self.config),
+            blocks,
+            limit,
+        ))
+    }
+
+    /// The slot of the block stored under `root`, read from its row without
+    /// decoding the block: `None` when no block is on record, and
+    /// [`Error::CorruptBlock`] for a row that cannot name a slot.
+    ///
+    /// For a caller that needs one block's own slot often (the chain actor's
+    /// retention prune, after every tick), where [`Self::block_entry`] would
+    /// decode the whole block each time.
+    pub fn stored_block_slot(&self, root: &H256) -> Result<Option<u64>, Error> {
+        try_block_slot(self.backend.as_ref(), self.chain, root)
+    }
+
+    /// The slot below which every verified sidecar has been pruned
+    /// ([`Self::prune_data_columns_before`]); zero before the first prune.
+    ///
+    /// Part of the floor `DataColumnSidecarsByRange` refuses below, beside
+    /// where the chain begins and where the custody set became complete.
+    /// `Status` advertises that floor only while it is inside the column
+    /// retention window (see the p2p crate's `earliest_available_slot`).
+    ///
+    /// Read on the network's request path and in the chain actor, so a failed
+    /// read or a row that is not an SSZ `u64` is an error, never a panic.
+    pub fn data_columns_pruned_below(&self) -> Result<u64, Error> {
+        let view = self.backend.begin_read()?;
+        let row = view.read_with(Table::Metadata, KEY_DATA_COLUMNS_PRUNED_BELOW, |bytes| {
+            u64::from_ssz_bytes(bytes).ok()
+        })?;
+        match row {
+            None => Ok(0),
+            Some(Some(floor)) => Ok(floor),
+            Some(None) => Err(Error::CorruptMetadata("data_columns_pruned_below")),
+        }
+    }
+
+    /// Delete every verified sidecar of a slot below `cutoff_slot`, and record
+    /// `cutoff_slot` as the new floor. Returns the slots dropped, or `None`
+    /// when `cutoff_slot` is not above the floor already recorded.
+    ///
+    /// One range delete over the slot-major key: a key is the slot (eight
+    /// bytes, big-endian), the block root and the column, so every key of a
+    /// slot below `cutoff_slot` sorts before `cutoff_slot`'s eight bytes and
+    /// every key of `cutoff_slot` itself sorts after them (it extends them).
+    /// The half-open `[floor, cutoff_slot)` range therefore covers exactly the
+    /// slots `floor..cutoff_slot`, and never `cutoff_slot` or anything later.
+    /// The floor is written in the same batch, so it and the tombstone cannot
+    /// disagree. The caller picks the cutoff (the chain actor's retention
+    /// window, held below the finalized slot); nothing here reads the clock.
+    pub fn prune_data_columns_before(&self, cutoff_slot: u64) -> Result<Option<Range<u64>>, Error> {
+        let floor = self.data_columns_pruned_below()?;
+        if cutoff_slot <= floor {
+            return Ok(None);
+        }
+        let mut batch = self.backend.begin_write()?;
+        batch.delete_range(
+            Table::DataColumns,
+            &floor.to_be_bytes(),
+            &cutoff_slot.to_be_bytes(),
+        )?;
+        let floor_entries = vec![(KEY_DATA_COLUMNS_PRUNED_BELOW.to_vec(), cutoff_slot.to_ssz())];
+        batch.put_batch(Table::Metadata, floor_entries)?;
+        batch.commit()?;
+        Ok(Some(floor..cutoff_slot))
     }
 
     /// The slot this store's chain begins at.
@@ -13181,7 +13641,7 @@ mod tests {
     /// back from the old head to find the common ancestor with the new one,
     /// and that walk needs a block entry for whatever root it starts from.
     /// The data-column range tests below need to move the head, since
-    /// `data_column_sidecars_in_range` now reads `Table::BlockRoots` to learn
+    /// `canonical_data_column_sidecars` reads `Table::BlockRoots` to learn
     /// each slot's canonical root.
     fn beacon_test_store_with_anchor() -> Store {
         let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
@@ -13224,7 +13684,7 @@ mod tests {
                 .put_data_column_sidecar(slot, &root, 0, sidecar_bytes(slot as u8))
                 .unwrap();
         }
-        let found = store.data_column_sidecars_in_range(1, 3, &[0]).unwrap();
+        let found = range_ssz(&store, 1, 3, &[0], usize::MAX);
         assert_eq!(found.len(), 2, "the range is half open: [1, 3)");
         assert_eq!(found[0], sidecar_bytes(1));
         assert_eq!(found[1], sidecar_bytes(2));
@@ -13243,9 +13703,10 @@ mod tests {
                 .unwrap();
         }
 
-        let found = store.data_column_sidecars_in_range(9, 10, &[1, 2]).unwrap();
+        let found = range_ssz(&store, 9, 10, &[2, 1, 2], usize::MAX);
 
-        // Columns 0 and 3 must not appear at all.
+        // Columns 0 and 3 must not appear at all, and the requested ones come
+        // back ascending and once each, whatever order and repeats asked.
         assert_eq!(found, vec![sidecar_bytes(0x11), sidecar_bytes(0x12)]);
     }
 
@@ -13283,8 +13744,449 @@ mod tests {
             .put_data_column_sidecar(9, &sibling_root, 1, sidecar_bytes(0xbb))
             .unwrap();
 
-        let found = store.data_column_sidecars_in_range(9, 10, &[1]).unwrap();
+        let found = range_ssz(&store, 9, 10, &[1], usize::MAX);
         assert_eq!(found, vec![sidecar_bytes(0xaa)]);
+    }
+
+    /// Every sidecar of a [`StoredDataColumns`] answer, bytes only.
+    fn collect_ssz(answer: StoredDataColumns) -> Vec<Vec<u8>> {
+        answer
+            .map(|row| row.expect("an in-memory read does not fail").ssz)
+            .collect()
+    }
+
+    fn range_ssz(
+        store: &Store,
+        start: u64,
+        end: u64,
+        columns: &[u64],
+        limit: usize,
+    ) -> Vec<Vec<u8>> {
+        collect_ssz(
+            store
+                .canonical_data_column_sidecars(start, end, columns, limit)
+                .expect("plan"),
+        )
+    }
+
+    #[test]
+    fn a_range_answer_reads_no_row_until_asked_and_stops_at_its_limit() {
+        let mut store = beacon_test_store_with_anchor();
+        let root = make_canonical(&mut store, beacon_test_block(9, H256::ZERO));
+        for index in [1, 3, 5] {
+            store
+                .put_data_column_sidecar(9, &root, index, sidecar_bytes(index as u8))
+                .unwrap();
+        }
+
+        // Five lookups planned (columns 1 to 5), at most three can be stored.
+        let mut answer = store
+            .canonical_data_column_sidecars(9, 10, &[1, 2, 3, 4, 5], usize::MAX)
+            .unwrap();
+        assert_eq!(answer.remaining(), 5);
+        // A row written after the plan is still served: the plan names keys,
+        // not bytes.
+        store
+            .put_data_column_sidecar(9, &root, 2, sidecar_bytes(2))
+            .unwrap();
+        let first = answer.next().unwrap().unwrap();
+        assert_eq!(
+            first,
+            StoredDataColumn {
+                slot: 9,
+                root,
+                index: 1,
+                ssz: sidecar_bytes(1)
+            }
+        );
+        let rest: Vec<Vec<u8>> = collect_ssz(answer);
+        assert_eq!(
+            rest,
+            vec![sidecar_bytes(2), sidecar_bytes(3), sidecar_bytes(5)]
+        );
+
+        // The limit counts sidecars served, not lookups: the misses before
+        // it do not spend it.
+        assert_eq!(
+            range_ssz(&store, 9, 10, &[0, 1, 2, 3, 4, 5], 2),
+            vec![sidecar_bytes(1), sidecar_bytes(2)]
+        );
+        assert!(range_ssz(&store, 9, 10, &[], usize::MAX).is_empty());
+    }
+
+    /// A batch holds at most its row bound, makes at most its lookup bound
+    /// (a run of misses is an empty batch, not the end), and reads through
+    /// one view.
+    #[test]
+    fn a_batch_stops_at_its_row_bound_and_its_lookup_bound() {
+        let mut store = beacon_test_store_with_anchor();
+        let root = make_canonical(&mut store, beacon_test_block(9, H256::ZERO));
+        for index in [0, 1, 2, 120, 121] {
+            store
+                .put_data_column_sidecar(9, &root, index, sidecar_bytes(index as u8))
+                .unwrap();
+        }
+        let all: Vec<u64> = (0..128).collect();
+        let mut answer = store
+            .canonical_data_column_sidecars(9, 10, &all, usize::MAX)
+            .unwrap();
+
+        let indices = |batch: Vec<Result<StoredDataColumn, Error>>| -> Vec<u64> {
+            batch.into_iter().map(|row| row.unwrap().index).collect()
+        };
+        assert_eq!(indices(answer.next_batch(2, 100)), vec![0, 1]);
+        // Lookups 2..=11: one hit, then misses up to the lookup bound.
+        assert_eq!(indices(answer.next_batch(16, 10)), vec![2]);
+        let mut misses = 0;
+        loop {
+            let batch = answer.next_batch(16, 10);
+            if !batch.is_empty() {
+                assert_eq!(indices(batch), vec![120, 121]);
+                break;
+            }
+            assert!(!answer.is_exhausted(), "a run of misses is not the end");
+            misses += 1;
+        }
+        assert_eq!(misses, 10, "lookups 12..=111 come back as empty batches");
+        assert!(answer.next_batch(16, 10).is_empty());
+        assert!(answer.is_exhausted());
+        assert!(answer.next_batch(16, 10).is_empty());
+    }
+
+    /// `take` hands the rest of the answer over and leaves an exhausted one,
+    /// so a caller can read it elsewhere and put back what is left.
+    #[test]
+    fn taking_an_answer_leaves_nothing_behind() {
+        let mut store = beacon_test_store_with_anchor();
+        let root = make_canonical(&mut store, beacon_test_block(9, H256::ZERO));
+        store
+            .put_data_column_sidecar(9, &root, 4, sidecar_bytes(4))
+            .unwrap();
+        let mut answer = store
+            .canonical_data_column_sidecars(9, 10, &[4], usize::MAX)
+            .unwrap();
+        let mut taken = answer.take_remaining();
+        assert!(answer.is_exhausted());
+        assert!(answer.next().is_none());
+        assert_eq!(taken.remaining(), 1);
+        assert_eq!(collect_ssz(taken.take_remaining()), vec![sidecar_bytes(4)]);
+    }
+
+    /// A checked batch hands a row out only once it decodes as its slot's
+    /// fork and names the slot, block and column it is keyed under. A row
+    /// that does not comes after the good rows before it, as an error, and
+    /// ends the answer: nothing after it is read.
+    #[test]
+    fn a_checked_batch_ends_the_answer_at_a_row_that_is_not_what_its_key_names() {
+        let mut store = gloas_scheduled_store();
+        let slot = 2 * slots_per_epoch() + 3;
+        let root = H256::repeat_byte(7);
+        let other = H256::repeat_byte(8);
+        for block_root in [root, other] {
+            store
+                .insert_signed_block(block_root, beacon_test_block(slot, H256::ZERO))
+                .unwrap();
+        }
+        store
+            .put_data_column(&gloas_sidecar_at(slot, 0, root))
+            .unwrap();
+        store
+            .put_data_column(&gloas_sidecar_at(slot, 4, root))
+            .unwrap();
+        // Column 1's key holds column 2's sidecar.
+        let misplaced = gloas_sidecar_at(slot, 2, root).to_ssz();
+        store
+            .put_data_column_sidecar(slot, &root, 1, misplaced)
+            .unwrap();
+        // Column 3's key holds bytes that decode as no sidecar.
+        store
+            .put_data_column_sidecar(slot, &root, 3, vec![0xff; 7])
+            .unwrap();
+        // Another block's column 0 holds this block's.
+        let foreign = gloas_sidecar_at(slot, 0, root).to_ssz();
+        store
+            .put_data_column_sidecar(slot, &other, 0, foreign)
+            .unwrap();
+        let plan = |identifiers: Vec<(H256, Vec<u64>)>| {
+            store
+                .data_column_sidecars_of(identifiers, usize::MAX)
+                .unwrap()
+        };
+
+        // Well-formed rows pass, and a miss (column 2) is passed over.
+        let mut answer = plan(vec![(root, vec![0, 2, 4])]);
+        let served: Vec<u64> = answer
+            .next_checked_batch(16, 16)
+            .into_iter()
+            .map(|row| row.unwrap().index)
+            .collect();
+        assert_eq!(served, vec![0, 4]);
+
+        let mut answer = plan(vec![(root, vec![0, 1, 4])]);
+        let batch = answer.next_checked_batch(16, 16);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].as_ref().unwrap().index, 0);
+        assert!(matches!(
+            batch[1],
+            Err(Error::MisplacedDataColumn { index: 1, .. })
+        ));
+        assert!(answer.is_exhausted(), "column 4 is never read");
+
+        let mut answer = plan(vec![(root, vec![3, 4])]);
+        let batch = answer.next_checked_batch(16, 16);
+        assert!(matches!(
+            batch.as_slice(),
+            [Err(Error::UndecodableDataColumn { .. })]
+        ));
+        assert!(answer.is_exhausted());
+
+        let mut answer = plan(vec![(other, vec![0]), (root, vec![0])]);
+        let batch = answer.next_checked_batch(16, 16);
+        assert!(matches!(
+            batch.as_slice(),
+            [Err(Error::MisplacedDataColumn { root: misplaced_root, index: 0, .. })]
+                if *misplaced_root == other
+        ));
+        assert!(answer.is_exhausted());
+    }
+
+    /// A by-root plan reads each root's slot out of its block row, so a row
+    /// truncated or corrupt at rest is an error the request handler answers
+    /// with `SERVER_ERROR`, never a panic on the swarm's task: too short for
+    /// the offset, an offset pointing past the row or inside the fixed part,
+    /// and a selector naming no beacon fork.
+    #[test]
+    fn a_corrupt_block_row_is_an_error_when_planning_by_root() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = beacon_test_store(Arc::clone(&backend));
+        let good = beacon_test_block(9, H256::ZERO);
+        let good_root = good.message_hash_tree_root();
+        let mut store_mut = store.clone();
+        store_mut.insert_signed_block(good_root, good).unwrap();
+        let good_row = backend
+            .begin_read()
+            .unwrap()
+            .get(Table::BlockHeaders, &good_root.to_ssz())
+            .unwrap()
+            .expect("the block row");
+
+        let mut far_offset = good_row.clone();
+        far_offset[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut inside_fixed_part = good_row.clone();
+        inside_fixed_part[1..5].copy_from_slice(&4u32.to_le_bytes());
+        let mut lean_selector = good_row.clone();
+        lean_selector[0] = 255;
+        let mut unknown_selector = good_row.clone();
+        unknown_selector[0] = 200;
+        let corrupt_rows: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0],
+            vec![0, 100, 0],
+            good_row[..good_row.len().min(104)].to_vec(),
+            far_offset,
+            inside_fixed_part,
+            lean_selector,
+            unknown_selector,
+        ];
+        for (n, row) in corrupt_rows.into_iter().enumerate() {
+            let root = H256::repeat_byte(0x40 + n as u8);
+            let mut batch = backend.begin_write().unwrap();
+            batch
+                .put_batch(Table::BlockHeaders, vec![(root.to_ssz(), row)])
+                .unwrap();
+            batch.commit().unwrap();
+            assert!(
+                matches!(
+                    store.data_column_sidecars_of(vec![(root, vec![0])], usize::MAX),
+                    Err(Error::CorruptBlock(corrupt)) if corrupt == root
+                ),
+                "corrupt row {n} is an error"
+            );
+            assert!(matches!(
+                store.stored_block_slot(&root),
+                Err(Error::CorruptBlock(corrupt)) if corrupt == root
+            ));
+            // The state rebuild's slot read fails the read rather than
+            // panicking on the row.
+            let view = backend.begin_read().unwrap();
+            assert!(try_block_slot_in(view.as_ref(), Chain::Beacon, &root).is_err());
+        }
+
+        // The well-formed row still plans, and an unknown root is skipped.
+        let plan = store
+            .data_column_sidecars_of(
+                vec![(H256::repeat_byte(0x99), vec![0]), (good_root, vec![0])],
+                usize::MAX,
+            )
+            .unwrap();
+        assert_eq!(plan.remaining(), 1);
+        assert_eq!(store.stored_block_slot(&good_root).unwrap(), Some(9));
+        assert_eq!(
+            store.stored_block_slot(&H256::repeat_byte(0x99)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_root_answer_follows_the_order_asked_and_skips_unknown_roots() {
+        let mut store = beacon_test_store_with_anchor();
+        let block_9 = beacon_test_block(9, H256::ZERO);
+        let root_9 = block_9.message_hash_tree_root();
+        store.insert_signed_block(root_9, block_9).expect("insert");
+        let root_10 = make_canonical(&mut store, beacon_test_block(10, root_9));
+        for (slot, root) in [(9, root_9), (10, root_10)] {
+            for index in [0, 7] {
+                store
+                    .put_data_column_sidecar(
+                        slot,
+                        &root,
+                        index,
+                        sidecar_bytes(slot as u8 + index as u8),
+                    )
+                    .unwrap();
+            }
+        }
+
+        let identifiers = vec![
+            (root_10, vec![7, 0]),
+            (H256::repeat_byte(0x55), vec![0]),
+            (root_9, vec![3, 0]),
+        ];
+        let answer = store
+            .data_column_sidecars_of(identifiers.clone(), usize::MAX)
+            .unwrap();
+        let rows: Vec<StoredDataColumn> = answer.map(Result::unwrap).collect();
+        let found: Vec<(u64, Vec<u8>)> = rows.into_iter().map(|row| (row.slot, row.ssz)).collect();
+        assert_eq!(
+            found,
+            vec![
+                (10, sidecar_bytes(17)),
+                (10, sidecar_bytes(10)),
+                (9, sidecar_bytes(9)),
+            ]
+        );
+
+        let limited = store.data_column_sidecars_of(identifiers, 1).unwrap();
+        assert_eq!(collect_ssz(limited), vec![sidecar_bytes(17)]);
+    }
+
+    #[test]
+    fn many_sidecars_are_written_in_one_batch() {
+        let store = gloas_scheduled_store();
+        let root = H256::repeat_byte(4);
+        let slot = 2 * slots_per_epoch() + 1;
+        let sidecars: Vec<DataColumnSidecar> = [9, 2, 64]
+            .into_iter()
+            .map(|index| gloas_sidecar_at(slot, index, root))
+            .collect();
+        let refs: Vec<&DataColumnSidecar> = sidecars.iter().collect();
+        store.put_data_columns(&refs).unwrap();
+        store.put_data_columns(&[]).unwrap();
+
+        assert_eq!(
+            store.data_column_indices_for(slot, &root).unwrap(),
+            vec![2, 9, 64]
+        );
+        assert_eq!(
+            store.data_column_indices_for_strict(slot, &root).unwrap(),
+            vec![2, 9, 64]
+        );
+        for sidecar in &sidecars {
+            assert_eq!(
+                store
+                    .get_data_column(slot, &root, sidecar.index())
+                    .unwrap()
+                    .as_ref(),
+                Some(sidecar)
+            );
+        }
+    }
+
+    #[test]
+    fn pruning_drops_exactly_the_slots_below_the_cutoff_and_records_the_floor() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = beacon_test_store(Arc::clone(&backend));
+        let roots = [H256::repeat_byte(1), H256::repeat_byte(0xff)];
+        for slot in [0, 5, 6, 7, u64::from(u32::MAX) + 6] {
+            for root in &roots {
+                for index in [0, 127] {
+                    store
+                        .put_data_column_sidecar(slot, root, index, sidecar_bytes(slot as u8))
+                        .unwrap();
+                }
+            }
+        }
+        // A parked row is not the pruner's: finality and startup handle those.
+        store
+            .put_pending_data_column_sidecar(1, &roots[0], 0, sidecar_bytes(1))
+            .unwrap();
+        let held = |slot: u64| -> Vec<u64> {
+            roots
+                .iter()
+                .flat_map(|root| store.data_column_indices_for(slot, root).unwrap())
+                .collect()
+        };
+        assert_eq!(store.data_columns_pruned_below().unwrap(), 0);
+
+        assert_eq!(store.prune_data_columns_before(6).unwrap(), Some(0..6));
+        assert!(held(0).is_empty());
+        assert!(
+            held(5).is_empty(),
+            "every root and column of a pruned slot goes"
+        );
+        assert_eq!(
+            held(6),
+            vec![0, 127, 0, 127],
+            "the cutoff slot itself stays"
+        );
+        assert_eq!(held(7), vec![0, 127, 0, 127]);
+        assert_eq!(store.data_columns_pruned_below().unwrap(), 6);
+        assert_eq!(
+            store
+                .take_pending_data_column_sidecar(1, &roots[0], 0)
+                .unwrap(),
+            Some(sidecar_bytes(1))
+        );
+
+        // Not above the floor: nothing to do.
+        assert_eq!(store.prune_data_columns_before(6).unwrap(), None);
+        assert_eq!(store.prune_data_columns_before(3).unwrap(), None);
+        assert_eq!(store.data_columns_pruned_below().unwrap(), 6);
+
+        // The next prune starts where the last one stopped, and a slot whose
+        // big-endian bytes share a prefix with the cutoff's is judged by its
+        // whole value.
+        assert_eq!(store.prune_data_columns_before(8).unwrap(), Some(6..8));
+        assert!(held(6).is_empty() && held(7).is_empty());
+        assert_eq!(held(u64::from(u32::MAX) + 6), vec![0, 127, 0, 127]);
+
+        // The floor is on disk, not in this `Store`.
+        let reopened = beacon_test_store(backend);
+        assert_eq!(reopened.data_columns_pruned_below().unwrap(), 8);
+    }
+
+    /// A prune floor row that is not an SSZ `u64` (a short or long value) is
+    /// an error from the read and from the prune that starts at it, never a
+    /// panic: the read sits on the network's request path.
+    #[test]
+    fn a_corrupt_prune_floor_is_an_error_not_a_panic() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = beacon_test_store(backend.clone());
+        for corrupt in [vec![1u8, 2, 3], vec![0u8; 9]] {
+            let row = vec![(KEY_DATA_COLUMNS_PRUNED_BELOW.to_vec(), corrupt)];
+            let mut batch = backend.begin_write().unwrap();
+            batch.put_batch(Table::Metadata, row).unwrap();
+            batch.commit().unwrap();
+
+            assert!(matches!(
+                store.data_columns_pruned_below(),
+                Err(Error::CorruptMetadata("data_columns_pruned_below"))
+            ));
+            assert!(matches!(
+                store.prune_data_columns_before(8),
+                Err(Error::CorruptMetadata(_))
+            ));
+        }
     }
 
     #[test]
@@ -13384,8 +14286,8 @@ mod tests {
         for block in blocks {
             let value = encode_beacon_block_value(&block);
             assert_eq!(
-                peek_beacon_block_slot(&value),
-                decode_beacon_block_value(&value).slot(),
+                try_peek_beacon_block_slot(&value),
+                Some(decode_beacon_block_value(&value).slot()),
                 "fork {:?}",
                 block.fork_name()
             );

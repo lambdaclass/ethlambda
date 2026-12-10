@@ -121,6 +121,7 @@ from a normal build.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--custody-group-count` | `CUSTODY_REQUIREMENT` (4) | The fewest custody groups this node custodies, advertised as the ENR's `cgc` and `MetaData`'s `custody_group_count`. Validator custody can raise it (see below) |
+| `--supernode` | off | Custody every custody group (`NUMBER_OF_CUSTODY_GROUPS`, 128): subscribe to all 128 `data_column_sidecar` subnets, advertise `cgc=128`, store and serve every column, and rebuild a block's missing columns from half of them (see [beacon_wire.md](./beacon_wire.md#data-column-sidecars)). The same as `--custody-group-count 128`, and refused together with it. A node at 128 groups reconstructs whichever way it got there |
 | `--execution-endpoint` | none | Base URL of the execution client's Engine API endpoint, e.g. `http://127.0.0.1:8551`. Must be given together with `--execution-jwt-secret` |
 | `--execution-jwt-secret` | none | File holding the 32-byte hex JWT secret shared with the execution client |
 | `--ethrex.*` | see [Embedded ethrex](./ethrex.md#flags) | Only in a build with the `include-ethrex` feature: configure the ethrex that build runs in-process when `--execution-endpoint` is not given (data directory, network, sync mode, devp2p ports and bootnodes, the optional execution JSON-RPC and metrics servers), and are refused together with it |
@@ -151,9 +152,12 @@ Changing it changes which columns this node custodies, since the custody set is
 a function of the node id *and* the count. Sidecars already on disk belong to
 the old set: nothing is corrupted, and nothing backfills the difference, so a
 start with more groups than the data directory held records the slot after the
-highest block it holds (the head's or a side branch's) and reports it in
-`Status` as `earliest_available_slot` (peers do not ask it for older columns of
-the new groups). The record is written only once the start is past its last
+highest block it holds (the head's or a side branch's), never earlier than the
+slot already recorded, and reports it in `Status` as `earliest_available_slot`
+while that slot is inside the column retention window (peers do not ask it for
+older columns of the new groups). Columns of groups a smaller count drops stay
+on disk, and are served by root and by range, until retention prunes them.
+The record is written only once the start is past its last
 fallible step, just before the chain actor spawns, so a start that fails
 earlier leaves it as it was.
 

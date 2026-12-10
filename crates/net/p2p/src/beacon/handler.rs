@@ -10,11 +10,13 @@
 use std::time::{Duration, Instant};
 
 use ethlambda_network_api::AdvertisedMetaData;
-use ethlambda_storage::Store;
+use ethlambda_storage::{Error as StorageError, Store};
+use ethlambda_types::beacon::config::Config;
+use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::Root;
 use libp2p::PeerId;
 use libssz::SszEncode;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::messages::{
     AttnetsBits, BeaconMetaData, BeaconStatus, MetaDataV1, MetaDataV2, MetaDataV3, StatusV1,
@@ -64,11 +66,75 @@ pub fn build_status_v2(store: &Store, wire: &BeaconWire) -> StatusV2 {
 }
 
 /// The first slot from which this node holds every column it custodies: the
-/// later of where its chain begins and where its custody set became complete
-/// (see [`BeaconWire::custody_since_slot`]). What `Status` v2 advertises, and
-/// the floor `DataColumnSidecarsByRange` refuses below, so the two agree.
+/// latest of where its chain begins, where its custody set became complete
+/// (see [`BeaconWire::custody_since_slot`]), and where retention pruning left
+/// off ([`Store::data_columns_pruned_below`]).
+///
+/// The floor `DataColumnSidecarsByRange` refuses below. `Status` v2 does not
+/// always advertise it: see [`earliest_available_slot`].
+///
+/// An error when the retention prune's floor cannot be read: no floor below
+/// it is a safe stand-in, since it would claim columns already pruned.
+pub fn column_availability_floor(store: &Store, wire: &BeaconWire) -> Result<u64, StorageError> {
+    let pruned_below = store.data_columns_pruned_below()?;
+    Ok(store
+        .anchor_slot()
+        .max(wire.custody_since_slot)
+        .max(pruned_below))
+}
+
+/// The first slot of the data column retention window at `current_slot`:
+/// `max(current_epoch - MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS,
+/// FULU_FORK_EPOCH)`'s first slot, the range peers must be able to serve
+/// columns on (fulu `p2p-interface.md`, `DataColumnSidecarsByRange`). The
+/// window is the network's config value, the one the chain actor prunes by.
+fn column_retention_start(config: &Config, current_slot: u64) -> u64 {
+    let current_epoch = current_slot / preset::slots_per_epoch();
+    current_epoch
+        .saturating_sub(config.min_epochs_for_data_column_sidecars_requests)
+        .max(config.fulu_fork_epoch)
+        .saturating_mul(preset::slots_per_epoch())
+}
+
+/// `Status` v2's `earliest_available_slot`, at the wall clock's slot: see
+/// [`earliest_available_slot_at`].
 pub fn earliest_available_slot(store: &Store, wire: &BeaconWire) -> u64 {
-    store.anchor_slot().max(wire.custody_since_slot)
+    earliest_available_slot_at(store, wire, wire.wall_slot())
+}
+
+/// `Status` v2's `earliest_available_slot` at `current_slot`.
+///
+/// Fulu `p2p-interface.md`, "Status v2": the field is the slot of the
+/// earliest available block, except that a node able to serve every block
+/// but not every sidecar of the retention window advertises the earliest
+/// slot it can serve every sidecar from. So:
+///
+/// - Every custodied column held across the whole column retention window
+///   ([`column_availability_floor`] at or before the window's first slot):
+///   the earliest block this directory holds, its anchor (nothing below it
+///   was ever written, and blocks above it are never pruned). Pruning columns
+///   that have left the window, which moves the column floor, does not move
+///   this.
+/// - Otherwise (a node anchored inside the window, or whose custody set grew
+///   inside it): the column floor.
+///
+/// The sidecar half of the rule also names the blob retention window. This
+/// node serves no blob sidecars, so only the column window is weighed.
+///
+/// When the retention prune's floor cannot be read, the answer is worked
+/// out without it, and is the same: the chain actor's prune cutoff never
+/// passes the retention window's first slot, so that floor never decides
+/// between the two cases above.
+pub fn earliest_available_slot_at(store: &Store, wire: &BeaconWire, current_slot: u64) -> u64 {
+    let columns_from = column_availability_floor(store, wire).unwrap_or_else(|err| {
+        warn!(%err, "Failed to read the data column prune floor; leaving it out of Status");
+        store.anchor_slot().max(wire.custody_since_slot)
+    });
+    if columns_from <= column_retention_start(&wire.config, current_slot) {
+        store.anchor_slot()
+    } else {
+        columns_from
+    }
 }
 
 /// [`build_status_v2`] off a head already read through
@@ -85,9 +151,10 @@ pub fn status_at_head(store: &Store, wire: &BeaconWire, head: Option<(u64, Root)
                 // from the anchor and would understate, by a growing margin,
                 // the range this node can still serve.
                 //
-                // And no earlier than its custody set is complete: a node
-                // started with more custody groups than its directory held
-                // has the new groups' columns only from then on, and nothing
+                // And no earlier than its custody set is complete while that
+                // falls inside the column retention window: a node started
+                // with more custody groups than its directory held has the
+                // new groups' columns only from then on, and nothing
                 // backfills the older ones.
                 let earliest_available_slot = earliest_available_slot(store, wire);
                 (
@@ -389,6 +456,7 @@ mod tests {
     use super::*;
     use crate::beacon::{constants, topics};
     use ethlambda_storage::backend::InMemoryBackend;
+    use ethlambda_storage::{StorageBackend, Table};
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::containers::{SignedBeaconBlock, phase0};
     use ethlambda_types::beacon::fork::ForkName;
@@ -444,6 +512,12 @@ mod tests {
     /// from it. Returns the store alongside the anchor's slot and root, which
     /// `init_beacon` also seeds as the finalized (and justified) checkpoint.
     fn anchored_store() -> (Store, u64, Root) {
+        anchored_store_on(Arc::new(InMemoryBackend::default()))
+    }
+
+    /// [`anchored_store`] on `backend`, for a test that writes rows the store
+    /// would not.
+    fn anchored_store_on(backend: Arc<dyn StorageBackend>) -> (Store, u64, Root) {
         let anchor_slot = 2 * slots_per_epoch();
         let block = SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {
             message: phase0::BeaconBlock {
@@ -467,7 +541,7 @@ mod tests {
         let anchor_root = block.message_hash_tree_root();
 
         let mut store = Store::init_beacon(
-            Arc::new(InMemoryBackend::default()),
+            backend,
             1_606_824_023,
             Config::mainnet(),
             anchor_root,
@@ -589,6 +663,10 @@ mod tests {
     fn earliest_available_slot_waits_for_the_custody_set() {
         let (store, anchor_slot, _) = anchored_store();
         let mut wire = wire();
+        // Columns from genesis on, and a window reaching back past every
+        // slot, so every column the chain has is one a peer may ask for.
+        wire.config.fulu_fork_epoch = 0;
+        wire.config.min_epochs_for_data_column_sidecars_requests = u64::MAX;
 
         wire.custody_since_slot = anchor_slot + 100;
         let status = build_status_v2(&store, &wire);
@@ -597,6 +675,118 @@ mod tests {
         wire.custody_since_slot = anchor_slot.saturating_sub(1);
         let status = build_status_v2(&store, &wire);
         assert_eq!(status.earliest_available_slot, anchor_slot);
+    }
+
+    /// The floor `DataColumnSidecarsByRange` refuses below is the latest of
+    /// the anchor, the custody record and retention pruning: a node never
+    /// serves a range whose columns it dropped or never custodied.
+    #[test]
+    fn the_column_floor_rises_with_the_custody_record_and_retention_pruning() {
+        let (store, anchor_slot, _) = anchored_store();
+        let mut wire = wire();
+        wire.custody_since_slot = anchor_slot + 10;
+        assert_eq!(
+            column_availability_floor(&store, &wire).unwrap(),
+            anchor_slot + 10
+        );
+
+        // A prune that stops below what the custody record says changes
+        // nothing.
+        store
+            .prune_data_columns_before(anchor_slot + 5)
+            .expect("prune");
+        assert_eq!(
+            column_availability_floor(&store, &wire).unwrap(),
+            anchor_slot + 10
+        );
+
+        store
+            .prune_data_columns_before(anchor_slot + 1_000)
+            .expect("prune");
+        assert_eq!(
+            column_availability_floor(&store, &wire).unwrap(),
+            anchor_slot + 1_000
+        );
+    }
+
+    /// Fulu's Status v2: while the columns this node custodies do not reach
+    /// back across the whole retention window, it advertises the slot they
+    /// start at; once they do, the earliest block it holds, which retention
+    /// pruning of the columns that have left the window does not move.
+    #[test]
+    fn status_advertises_the_earliest_block_once_the_column_window_is_whole() {
+        let (store, anchor_slot, _) = anchored_store();
+        let spe = slots_per_epoch();
+        let mut wire = wire();
+        wire.config.fulu_fork_epoch = 0;
+        wire.config.min_epochs_for_data_column_sidecars_requests = 4;
+        wire.custody_since_slot = anchor_slot + 10;
+        let at =
+            |current_epoch: u64| earliest_available_slot_at(&store, &wire, current_epoch * spe);
+
+        // Epoch 3: the window starts at the fork (slot 0), before the custody
+        // set was complete, so the columns' floor is what a peer can get.
+        assert_eq!(at(3), anchor_slot + 10);
+        // Epoch 100: the window starts at epoch 96, long after the custody
+        // set was complete, so every column of it is held: the earliest
+        // block.
+        assert_eq!(at(100), anchor_slot);
+
+        // Pruning the columns that left the window raises the refusal floor,
+        // but not what Status advertises.
+        store.prune_data_columns_before(96 * spe).expect("prune");
+        assert_eq!(column_availability_floor(&store, &wire).unwrap(), 96 * spe);
+        assert_eq!(at(100), anchor_slot);
+        // A floor past the window's start (columns dropped that a peer may
+        // still ask for) is advertised as it is.
+        store
+            .prune_data_columns_before(96 * spe + 1)
+            .expect("prune");
+        assert_eq!(at(100), 96 * spe + 1);
+
+        // Before any of it: a node anchored inside the window advertises its
+        // anchor either way.
+        let (fresh, fresh_anchor, _) = anchored_store();
+        wire.custody_since_slot = 0;
+        assert_eq!(
+            earliest_available_slot_at(&fresh, &wire, 3 * spe),
+            fresh_anchor
+        );
+        assert_eq!(
+            earliest_available_slot_at(&fresh, &wire, 100 * spe),
+            fresh_anchor
+        );
+    }
+
+    /// A prune floor that cannot be read is an error for the by-range
+    /// handler (which answers `SERVER_ERROR`), and `Status` leaves it out,
+    /// which changes nothing there: a prune never passes the window's start.
+    /// Neither panics.
+    #[test]
+    fn an_unreadable_prune_floor_is_left_out_of_status() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::default());
+        let (store, anchor_slot, _) = anchored_store_on(backend.clone());
+        let mut wire = wire();
+        wire.config.fulu_fork_epoch = 0;
+        wire.config.min_epochs_for_data_column_sidecars_requests = 4;
+        let current_slot = 100 * slots_per_epoch();
+        // A custody set grown inside the window (epoch 96 on).
+        let grown_at = 98 * slots_per_epoch();
+        let status_at = |wire: &BeaconWire| earliest_available_slot_at(&store, wire, current_slot);
+        assert_eq!(status_at(&wire), anchor_slot);
+        wire.custody_since_slot = grown_at;
+        assert_eq!(status_at(&wire), grown_at);
+
+        // Not an SSZ `u64`.
+        let row = vec![(b"data_columns_pruned_below".to_vec(), vec![1u8, 2, 3])];
+        let mut batch = backend.begin_write().unwrap();
+        batch.put_batch(Table::Metadata, row).unwrap();
+        batch.commit().unwrap();
+
+        assert!(column_availability_floor(&store, &wire).is_err());
+        assert_eq!(status_at(&wire), grown_at);
+        wire.custody_since_slot = 0;
+        assert_eq!(status_at(&wire), anchor_slot);
     }
 
     #[test]

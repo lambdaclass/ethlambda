@@ -222,7 +222,10 @@ pub fn startup_custody(store: &Store, flag: u64) -> StartupCustody {
 /// - More groups than recorded: the new groups' columns are held only for
 ///   blocks imported from now on, so from `next_slot` (the slot after the
 ///   highest stored block; range sync and the availability check fetch and
-///   require the whole new set for every block past it).
+///   require the whole new set for every block past it), and never earlier
+///   than the record's own slot: a directory whose stored blocks reach no
+///   further than that slot (a restart before anything new was imported)
+///   still holds nothing complete below it.
 /// - As many or fewer: the record's slot stands. Fewer groups are a subset of
 ///   the recorded ones, since a larger count extends the same selection.
 pub fn custody_since_slot(
@@ -233,7 +236,7 @@ pub fn custody_since_slot(
 ) -> Slot {
     match previous {
         None => anchor_slot,
-        Some(record) if held > record.group_count => next_slot,
+        Some(record) if held > record.group_count => record.since_slot.max(next_slot),
         Some(record) => record.since_slot,
     }
 }
@@ -425,6 +428,18 @@ mod tests {
             since_slot: 100,
         };
         assert_eq!(custody_since_slot(Some(previous), 32, 100, 500), 500);
+    }
+
+    /// A set grown again over a record whose slot is past every stored block
+    /// (the previous growth was recorded, then the node restarted before it
+    /// imported anything) keeps that slot: the floor never moves back.
+    #[test]
+    fn a_grown_custody_set_never_moves_its_slot_back() {
+        let previous = CustodyRecord {
+            group_count: 8,
+            since_slot: 700,
+        };
+        assert_eq!(custody_since_slot(Some(previous), 32, 100, 500), 700);
     }
 
     #[test]
