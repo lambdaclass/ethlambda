@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-93de23dc.js";
+            window.path_to_searchindex_js = "searchindex-be2a0948.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -636,7 +636,12 @@ every parked block, and also a block on a branch that lost whose <code>LiveChain
 entry and state finality pruned before the index existed; a block imported
 since is indexed by its import’s own batch. A reader of a block summary falls back to
 decoding the block row when the summary is missing, so an unindexed block is
-never reported absent.</p>
+never reported absent. <code>Store::block_entry</code> and
+<code>Store::block_slot_and_state_root</code>, which fork choice and block import read,
+never use the summary: they decode the block row, so a summary row that
+disagrees with its block cannot reach consensus. Only the head’s own fields
+are kept in memory against its root by <code>Store::beacon_head</code>, read from that
+same block row.</p>
 <p>An older build writing into an indexed directory leaves its blocks without
 summaries while the index still reads complete.
 <code>Store::reconcile_beacon_api_index</code>, run once before the Beacon API serves,

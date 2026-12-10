@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-93de23dc.js";
+            window.path_to_searchindex_js = "searchindex-be2a0948.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -589,8 +589,8 @@ samples nothing and publishes no series here.</p>
 <tr><td><code>lean_table_bytes</code></td><td>Gauge</td><td>Estimated byte size of a storage table (key + value bytes)</td><td>After each processed block (one update per table); retains its previous value on empty slots</td><td>table=<code>&lt;table_name&gt;</code></td></tr>
 <tr><td><code>lean_state_write_queue_depth</code></td><td>Gauge</td><td>States handed to the background writer but not yet committed</td><td>On every hand-off and on every commit</td><td></td></tr>
 <tr><td><code>lean_state_write_seconds</code></td><td>Histogram</td><td>Time the background writer spends encoding, diffing and committing one state</td><td>Per state written</td><td></td></tr>
-<tr><td><code>lean_state_cache_lookups_total</code></td><td>Counter</td><td>State cache lookups, by the <code>Store</code> method that made them, the kind of state asked for, and whether the cache held it</td><td>On every <code>get_state</code> (and the writer’s own parent read), <code>has_state</code> and <code>cached_state</code> call</td><td>method=get_state,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss</td></tr>
-<tr><td><code>lean_state_rebuilds_total</code></td><td>Counter</td><td>Block states read back from storage after missing the cache and the write buffer, by whether the read did the rebuild or waited on one already under way for that root</td><td>On every <code>get_state</code> miss (and the writer’s own parent read) that reads a state back from storage, or takes the state a rebuild under way read; a miss that finds no state, finds it cached by the time it leads, or fails counts as neither. Both roles are seeded at zero</td><td>role=led,joined</td></tr>
+<tr><td><code>lean_state_cache_lookups_total</code></td><td>Counter</td><td>State cache lookups, by the <code>Store</code> method that made them, the kind of state asked for, and whether the cache held it</td><td>On every <code>get_state</code> (and the writer’s own parent read), <code>get_state_without_caching</code> (the Beacon API’s reads of states it serves), <code>has_state</code> and <code>cached_state</code> call</td><td>method=get_state,get_state_without_caching,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss</td></tr>
+<tr><td><code>lean_state_rebuilds_total</code></td><td>Counter</td><td>Block states read back from storage after missing the cache and the write buffer, by whether the read did the rebuild or waited on one already under way for that root</td><td>On every <code>get_state</code> or <code>get_state_without_caching</code> miss (and the writer’s own parent read) that reads a state back from storage, or takes the state a rebuild under way read; a miss that finds no state, finds it cached by the time it leads, or fails counts as neither. Both roles are seeded at zero</td><td>role=led,joined</td></tr>
 <tr><td><code>lean_beacon_proto_array_rebuilds_total</code></td><td>Counter</td><td>Full rebuilds of the cached beacon fork-choice weights, by what made the cache stale</td><td>On a head computation that found the cache stale or not following its inputs</td><td>reason=unbuilt,prune,removal,balances,rules,coverage,link,underflow</td></tr>
 <tr><td><code>lean_beacon_proto_array_rebuild_seconds</code></td><td>Histogram</td><td>Time to rebuild the cached beacon fork-choice weights from every latest message</td><td>Per rebuild</td><td></td></tr>
 </tbody>
@@ -626,9 +626,10 @@ outstanding.</p>
 <p><strong>Read <code>lean_state_cache_lookups_total</code> per <code>method</code>, not summed.</strong>
 <code>cached_state</code> with <code>kind="block"</code> is gossip validation’s lookup of the voted
 or parent block’s state, made once per attestation and aggregate, so it runs far
-more often than the other two and a summed rate is mostly its own. A <code>get_state</code>
+more often than the others and a summed rate is mostly its own. A <code>get_state</code>
 or <code>has_state</code> miss means the state was not resident and came from the writer’s
-buffer or RocksDB. A <code>cached_state</code> miss with <code>kind="checkpoint"</code> means fork
+buffer or RocksDB; a <code>get_state_without_caching</code> miss the same, except that the
+state it rebuilt was not put in the cache. A <code>cached_state</code> miss with <code>kind="checkpoint"</code> means fork
 choice’s <code>checkpoint_state</code> rebuilt the state, running <code>process_slots</code> up to the
 epoch boundary when the checkpoint’s block precedes it.</p>
 <p><strong><code>lean_state_rebuilds_total{role="led"}</code> is the number of states actually
