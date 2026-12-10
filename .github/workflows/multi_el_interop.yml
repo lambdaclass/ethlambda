@@ -205,9 +205,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: multi-el-${{ matrix.el }}-dump-${{ github.run_id }}
+          name: multi-el-${{ matrix.el }}-dump-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/dump
           if-no-files-found: warn
+          overwrite: true
 
       - name: Remove the enclave
         if: always()
