@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
+use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     builder_market::{BidRefusal, SharedBuilderMarket},
     gossip::{
@@ -199,7 +199,11 @@ async fn post_bid(
             );
         }
     };
-    let for_event = copy_if_listened(events.as_deref(), &bid);
+    let for_event = copy_if_listened(
+        events.as_deref(),
+        GossipEventKind::ExecutionPayloadBid,
+        &bid,
+    );
     if p2p.publish_execution_payload_bid(bid).is_err() {
         // Dropping the reservation leaves the market as it was.
         drop(reservation);
@@ -214,9 +218,11 @@ async fn post_bid(
         );
     }
     if let Some(bid) = for_event {
-        emit_accepted(events.as_deref(), || {
-            GossipEvent::ExecutionPayloadBid(Box::new(bid))
-        });
+        emit_accepted(
+            events.as_deref(),
+            GossipEventKind::ExecutionPayloadBid,
+            || GossipEvent::ExecutionPayloadBid(Box::new(bid)),
+        );
     }
     debug!(
         slot,

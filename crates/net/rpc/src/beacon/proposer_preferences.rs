@@ -19,7 +19,7 @@ use axum::{
     routing::{get, post},
 };
 use ethlambda_blockchain::EventBus;
-use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
+use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     builder_market::SharedBuilderMarket,
     gossip::{IgnoreReason, Outcome, proposer_preferences::validate},
@@ -228,11 +228,11 @@ fn submit(
             });
             continue;
         }
-        let for_event = copy_if_listened(events, &signed);
+        let for_event = copy_if_listened(events, GossipEventKind::ProposerPreferences, &signed);
         match p2p.publish_proposer_preferences(signed) {
             Ok(()) => {
                 if let Some(signed) = for_event {
-                    emit_accepted(events, || {
+                    emit_accepted(events, GossipEventKind::ProposerPreferences, || {
                         GossipEvent::ProposerPreferences(Box::new(signed))
                     });
                 }

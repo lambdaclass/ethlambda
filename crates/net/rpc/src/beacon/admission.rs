@@ -77,6 +77,14 @@
 //! client asking for its duties never queues behind registry reads filling
 //! `jobs`, and a flood of duty requests is still bounded and refused like the
 //! rest.
+//!
+//! Block production is admitted apart from the duties. `produceBlockV3` and
+//! `produceBlockV4` (the head state's advance, then the packing, the build
+//! and the encoding) and the execution payload envelope `GET` that follows a
+//! gloas proposal run under a `proposal_jobs` permit, never a `duty_jobs`
+//! one, so a flood of duty or `liveness` requests filling `duty_jobs` can
+//! neither delay nor `503` a proposal. Sized and bounded like
+//! `publish_jobs`, so a flood of productions is still refused.
 
 use std::{
     convert::Infallible,
@@ -155,6 +163,23 @@ impl Gate {
     /// A permit, waiting in the queue for one if none is free; a `503` when
     /// the queue is full or the wait runs past its deadline.
     pub(crate) async fn enter(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        self.enter_within(self.max_wait).await
+    }
+
+    /// [`Self::enter`], queuing no later than `deadline` either: a request
+    /// with a deadline of its own is refused at whichever bound comes first,
+    /// never held in the queue past the point its answer is due. A permit
+    /// free now is taken even past `deadline`.
+    pub(crate) async fn enter_by(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<OwnedSemaphorePermit, ApiError> {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.enter_within(self.max_wait.min(left)).await
+    }
+
+    /// [`Self::enter`], queuing at most `wait`.
+    async fn enter_within(&self, wait: Duration) -> Result<OwnedSemaphorePermit, ApiError> {
         if let Ok(permit) = Arc::clone(&self.semaphore).try_acquire_owned() {
             return Ok(permit);
         }
@@ -163,8 +188,7 @@ impl Gate {
             return Err(self.saturated());
         }
         let _waiting = Waiting(Arc::clone(&self.waiting));
-        match tokio::time::timeout(self.max_wait, Arc::clone(&self.semaphore).acquire_owned()).await
-        {
+        match tokio::time::timeout(wait, Arc::clone(&self.semaphore).acquire_owned()).await {
             Ok(Ok(permit)) => Ok(permit),
             Ok(Err(_)) | Err(_) => Err(self.saturated()),
         }
@@ -178,6 +202,37 @@ impl Gate {
         T: Send + 'static,
     {
         let permit = self.enter().await?;
+        self.run_admitted(permit, work).await
+    }
+
+    /// [`Self::run_blocking`], queuing for its permit no later than
+    /// `deadline` ([`Self::enter_by`]) and waiting for `work`'s answer no
+    /// later than `deadline` either: past it the caller gets this gate's
+    /// `503`, while `work` runs to the end under the permit, which stays
+    /// occupied until it returns.
+    pub(crate) async fn run_blocking_by<T, F>(
+        &self,
+        deadline: tokio::time::Instant,
+        work: F,
+    ) -> Result<T, ApiError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self.enter_by(deadline).await?;
+        tokio::time::timeout_at(deadline, self.run_admitted(permit, work))
+            .await
+            .map_err(|_| self.saturated())?
+    }
+
+    /// Run `work` on the blocking pool under `permit`, which moves into the
+    /// task and is released when `work` returns, even if the caller stops
+    /// waiting for it first.
+    async fn run_admitted<T, F>(&self, permit: OwnedSemaphorePermit, work: F) -> Result<T, ApiError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             work()
@@ -253,6 +308,9 @@ pub(crate) struct AdmissionLimits {
     /// Concurrent block, blinded block and execution payload envelope
     /// publishes, from the body's decode to the last check.
     pub(crate) publish_jobs: usize,
+    /// Concurrent block productions (`produceBlockV3` and `V4`, each half of
+    /// one) and execution payload envelope reads for a proposal.
+    pub(crate) proposal_jobs: usize,
     /// Concurrent submission checks: attestations, aggregates, payload
     /// attestations, pool operations and execution payload bids, signature
     /// checks included.
@@ -288,6 +346,7 @@ impl Default for AdmissionLimits {
             jobs: half_the_cores(parallelism),
             duty_jobs: half_the_cores(parallelism),
             publish_jobs: 2,
+            proposal_jobs: 2,
             submission_jobs: parallelism.clamp(1, 4),
             event_subscribers: 64,
             blob_reconstructions: 1,
@@ -361,6 +420,7 @@ pub(crate) struct RpcAdmission {
     pub(crate) jobs: Gate,
     pub(crate) duty_jobs: Gate,
     pub(crate) publish_jobs: Gate,
+    pub(crate) proposal_jobs: Gate,
     pub(crate) submission_jobs: Gate,
     pub(crate) event_subscribers: Gate,
     pub(crate) blob_reconstructions: Gate,
@@ -387,6 +447,7 @@ impl RpcAdmission {
             jobs: Gate::new("jobs", limits.jobs, MAX_READ_WAITING, MAX_WAIT),
             duty_jobs: Gate::new("duty_jobs", limits.duty_jobs, MAX_READ_WAITING, MAX_WAIT),
             publish_jobs: Gate::new("publish_jobs", limits.publish_jobs, MAX_WAITING, MAX_WAIT),
+            proposal_jobs: Gate::new("proposal_jobs", limits.proposal_jobs, MAX_WAITING, MAX_WAIT),
             submission_jobs: Gate::new(
                 "submission_jobs",
                 limits.submission_jobs,
@@ -657,6 +718,41 @@ mod tests {
         panic!("the permit was never released");
     }
 
+    /// A deadline-bounded blocking task answers its caller at the deadline,
+    /// not when the work ends, while the work keeps its permit until it
+    /// returns.
+    #[tokio::test]
+    async fn a_deadline_bounded_task_answers_at_the_deadline_and_keeps_its_permit() {
+        let gate = Gate::new("test", 1, 0, Duration::from_secs(60));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(50);
+        let answer = gate
+            .run_blocking_by(deadline, move || {
+                release_rx.recv().unwrap();
+            })
+            .await;
+        let waited = started.elapsed();
+        let refused = answer.expect_err("the work outlived the deadline");
+        assert_eq!(
+            axum::response::IntoResponse::into_response(refused).status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "answered {waited:?} after the start, not at the deadline"
+        );
+        assert_eq!(gate.available(), 0, "the unfinished work holds its permit");
+        release_tx.send(()).unwrap();
+        for _ in 0..100 {
+            if gate.available() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the permit was never released");
+    }
+
     /// A whole-registry body releases its `jobs` permit once encoded and
     /// holds its `large_responses` permit until it has been read; with that
     /// gate full, another such request is refused without touching `jobs`.
@@ -785,6 +881,45 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the permits were never released");
+    }
+
+    /// With `duty_jobs` saturated (every permit held and its queue full, as
+    /// a flood of duty or `liveness` requests leaves it), a block production
+    /// still gets a `proposal_jobs` permit and runs at once; with
+    /// `proposal_jobs` saturated, a production is refused while duties still
+    /// run.
+    #[tokio::test]
+    async fn a_saturated_duty_gate_does_not_hold_back_a_proposal() {
+        let saturated = RpcAdmission {
+            duty_jobs: Gate::new("duty_jobs", 1, 0, Duration::ZERO),
+            proposal_jobs: Gate::new("proposal_jobs", 1, 0, Duration::ZERO),
+            ..RpcAdmission::default()
+        };
+        let duty = saturated.duty_jobs.try_enter().unwrap();
+        assert!(
+            saturated.duty_jobs.enter().await.is_err(),
+            "duties saturated"
+        );
+
+        let produced = tokio::time::timeout(
+            Duration::from_secs(1),
+            saturated.proposal_jobs.run_blocking(|| 7),
+        )
+        .await
+        .expect("a production is not queued behind duties");
+        assert_eq!(produced.unwrap(), 7);
+        assert_eq!(saturated.duty_jobs.available(), 0, "duties still held");
+        assert_eq!(saturated.proposal_jobs.available(), 1, "released once done");
+
+        // And the other way round: a full proposal gate is the production's
+        // `503`, and leaves `duty_jobs` alone.
+        let _proposal = saturated.proposal_jobs.try_enter().unwrap();
+        assert!(matches!(
+            saturated.proposal_jobs.run_blocking(|| 7).await,
+            Err(ApiError::ServiceUnavailable(_))
+        ));
+        drop(duty);
+        assert_eq!(saturated.duty_jobs.run_blocking(|| 1).await.unwrap(), 1);
     }
 
     /// A submission never waits on the job gate: with every `jobs` permit
@@ -968,6 +1103,8 @@ mod tests {
         assert_eq!(admission.medium_responses.max_wait, MAX_WAIT);
         assert_eq!(admission.blob_reconstructions.max_waiting, 4);
         assert_eq!(admission.publish_jobs.max_waiting, MAX_WAITING);
+        assert_eq!(admission.proposal_jobs.max_waiting, MAX_WAITING);
+        assert_eq!(admission.proposal_jobs.max_wait, MAX_WAIT);
         assert_eq!(admission.state_reconstructions.max_waiting, MAX_WAITING);
     }
 

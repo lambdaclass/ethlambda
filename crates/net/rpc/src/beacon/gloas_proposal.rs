@@ -63,7 +63,7 @@ use axum::{
     routing::{get, post},
 };
 use ethlambda_blockchain::{
-    BuildAttributes, EventBus, FeeRecipients, PreparedPayloads, SyncStatusController,
+    BuildAttributes, EventBus, FeeRecipients, PreparedPayloads, SyncStatusController, Topic,
     metrics::SyncStatus,
     payload_attributes::{
         FeeRecipientSource, GloasProposal, ProposalError, building_forkchoice_state,
@@ -73,7 +73,7 @@ use ethlambda_blockchain::{
 use ethlambda_engine::{
     CustodyColumns, EngineClient, building::BuiltGloasPayload, types::ClientVersionV1,
 };
-use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
+use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     block_production::{
         Operations, empty_sync_aggregate, pack_operations, verified_sync_aggregate,
@@ -140,7 +140,7 @@ use crate::beacon::{
     ptc::require_gloas_or_absent,
     validator::head,
 };
-use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
+use crate::shared::content::{Encoding, with_consensus_version};
 // The node's custody set as the Beacon API's handles carry it, renamed so it
 // cannot be confused with the engine's bitfield of the same name.
 use crate::CustodyColumns as NodeCustodyColumns;
@@ -154,6 +154,12 @@ use crate::CustodyColumns as NodeCustodyColumns;
 /// first.
 const BLOCK_WAIT: Duration = Duration::from_secs(4);
 const BLOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long loading a block the wait found (its decode and its post-state)
+/// may queue and run for, at least, however close to [`BLOCK_WAIT`]'s end the
+/// block was found: a block found by the wait's last look still gets this long
+/// to load rather than being refused because the wait's own deadline has
+/// passed. The whole wait is bounded by `BLOCK_WAIT + BLOCK_LOAD_GRACE`.
+const BLOCK_LOAD_GRACE: Duration = Duration::from_secs(2);
 
 /// The most productions [`PayloadCache`] holds at once. A validator client
 /// asks once per proposal, so the current and previous slot need two; the
@@ -436,6 +442,7 @@ async fn post_produce_block(
     Extension(OwnVersion(own_version)): Extension<OwnVersion>,
     Extension(sync_status): Extension<SyncStatusController>,
     ahead: Option<Extension<PreparedPayloads>>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -501,8 +508,16 @@ async fn post_produce_block(
     }
 
     let graffiti = query.graffiti.unwrap_or(Bytes32::ZERO);
+    let answer = AnswerPlan {
+        encoding,
+        include_payload: query.include_payload,
+        verified: matches!(randao, RandaoVerification::Verify),
+        cache,
+        slot,
+    };
     let produced = produce(
         &store,
+        &RpcAdmission::of(admission),
         engine.as_ref(),
         &market,
         &builder_config,
@@ -516,20 +531,72 @@ async fn post_produce_block(
         query.randao_reveal,
         randao,
         graffiti,
+        answer,
     )
     .await;
-    let produced = match produced {
-        Ok(produced) => produced,
+    let Answer {
+        body,
+        included,
+        payload_value,
+    } = match produced {
+        Ok(answer) => answer,
         Err(err) => return err.into_response(),
     };
-    let (mut response, included, payload_value) = match produced {
+    let content_type = match encoding {
+        Encoding::Ssz => crate::SSZ_CONTENT_TYPE,
+        Encoding::Json => crate::JSON_CONTENT_TYPE,
+    };
+    let mut response = crate::beacon::body_response(body.into(), content_type);
+    let response_headers = response.headers_mut();
+    response_headers.insert(
+        "eth-execution-payload-included",
+        HeaderValue::from_static(if included { "true" } else { "false" }),
+    );
+    if let Ok(value) = HeaderValue::from_str(&payload_value) {
+        response_headers.insert("eth-execution-payload-value", value);
+    }
+    // Not computed: nothing here reads it, and the bid comparison compares
+    // execution payload values only.
+    response_headers.insert("eth-consensus-block-value", HeaderValue::from_static("0"));
+    with_consensus_version(response, ForkName::Gloas)
+}
+
+/// How `produceBlockV4` answers once the block is built: what it is encoded
+/// as, whether the payload goes with it, and where a self-built payload is
+/// kept for the envelope routes.
+struct AnswerPlan {
+    encoding: Encoding,
+    include_payload: bool,
+    /// Whether the reveal was verified, which decides what a cached
+    /// production may displace (see `PayloadCache::insert`).
+    verified: bool,
+    cache: PayloadCache,
+    slot: Slot,
+}
+
+/// `produceBlockV4`'s body and the headers it sets.
+struct Answer {
+    body: Vec<u8>,
+    included: bool,
+    payload_value: String,
+}
+
+/// The answer for `production`, encoded as `plan` says. A self-built
+/// production is kept in the payload cache first. Blocking: the body can run
+/// to megabytes of blobs.
+fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> {
+    match production {
         Production::Bid { block, bid } => {
             let payload_value = bid_payload_value(&bid);
-            let response = match encoding {
-                Encoding::Ssz => ssz_response(block.to_ssz()),
-                Encoding::Json => block_json(&payload_value, false, &block),
+            let body = match plan.encoding {
+                Encoding::Ssz => block.to_ssz(),
+                Encoding::Json => block_json(&payload_value, false, &block)?,
             };
-            (response, false, payload_value)
+            Ok(Answer {
+                body,
+                included: false,
+                payload_value,
+            })
         }
         Production::Local(Produced {
             built,
@@ -547,23 +614,28 @@ async fn post_produce_block(
             // (see `PayloadCache::insert`). One the cache cannot hold is still
             // served: the caller then has the envelope and blobs only if it
             // asked for them, and must send them back with the envelope.
-            let verified = matches!(randao, RandaoVerification::Verify);
-            if !cache.insert(slot, block_root, cached.clone(), verified) {
+            let slot = plan.slot;
+            let verified = plan.verified;
+            if !plan
+                .cache
+                .insert(slot, block_root, cached.clone(), verified)
+            {
                 warn!(
                     %slot,
                     verified,
-                    include_payload = query.include_payload,
+                    include_payload = plan.include_payload,
                     "Payload cache has no room for this production; serving it uncached"
                 );
             }
-            let included = query.include_payload;
-            let response = if included {
+            let included = plan.include_payload;
+            let body = if included {
                 let (Ok(kzg_proofs), Ok(blobs)) = (
                     CellKzgProofs::try_from(cached.cell_proofs.clone()),
                     blobs_list(cached.blobs.clone()),
                 ) else {
-                    return ApiError::Internal("the blobs bundle exceeds the block's bounds")
-                        .into_response();
+                    return Err(ApiError::Internal(
+                        "the blobs bundle exceeds the block's bounds",
+                    ));
                 };
                 let contents = GloasBlockContents {
                     block,
@@ -571,31 +643,23 @@ async fn post_produce_block(
                     kzg_proofs,
                     blobs,
                 };
-                match encoding {
-                    Encoding::Ssz => ssz_response(contents.to_ssz()),
-                    Encoding::Json => block_json(&payload_value, true, &contents),
+                match plan.encoding {
+                    Encoding::Ssz => contents.to_ssz(),
+                    Encoding::Json => block_json(&payload_value, true, &contents)?,
                 }
             } else {
-                match encoding {
-                    Encoding::Ssz => ssz_response(block.to_ssz()),
-                    Encoding::Json => block_json(&payload_value, false, &block),
+                match plan.encoding {
+                    Encoding::Ssz => block.to_ssz(),
+                    Encoding::Json => block_json(&payload_value, false, &block)?,
                 }
             };
-            (response, included, payload_value)
+            Ok(Answer {
+                body,
+                included,
+                payload_value,
+            })
         }
-    };
-    let response_headers = response.headers_mut();
-    response_headers.insert(
-        "eth-execution-payload-included",
-        HeaderValue::from_static(if included { "true" } else { "false" }),
-    );
-    if let Ok(value) = HeaderValue::from_str(&payload_value) {
-        response_headers.insert("eth-execution-payload-value", value);
     }
-    // Not computed: nothing here reads it, and the bid comparison compares
-    // execution payload values only.
-    response_headers.insert("eth-consensus-block-value", HeaderValue::from_static("0"));
-    with_consensus_version(response, ForkName::Gloas)
 }
 
 /// A bid's total payment in Wei, the unit `Eth-Execution-Payload-Value` is in.
@@ -603,14 +667,32 @@ fn bid_payload_value(bid: &SignedExecutionPayloadBid) -> String {
     (u128::from(bid_total_gwei(&bid.message)) * 1_000_000_000).to_string()
 }
 
-fn block_json<T: serde::Serialize>(payload_value: &str, included: bool, data: &T) -> Response {
-    crate::json_response(serde_json::json!({
-        "version": ForkName::Gloas.as_str(),
-        "consensus_block_value": "0",
-        "execution_payload_value": payload_value,
-        "execution_payload_included": included,
-        "data": data,
-    }))
+/// `produceBlockV4`'s JSON body, its fields in the order the `json!` value it
+/// replaced wrote them (sorted by name).
+#[derive(serde::Serialize)]
+struct ProducedBlockJson<'a, T> {
+    consensus_block_value: &'static str,
+    data: &'a T,
+    execution_payload_included: bool,
+    execution_payload_value: &'a str,
+    version: &'static str,
+}
+
+/// `produceBlockV4`'s JSON body, written straight from the typed block,
+/// without an intermediate `serde_json::Value` of the whole block and its
+/// blobs.
+fn block_json<T: serde::Serialize>(
+    payload_value: &str,
+    included: bool,
+    data: &T,
+) -> Result<Vec<u8>, ApiError> {
+    crate::beacon::to_json_bytes(&ProducedBlockJson {
+        consensus_block_value: "0",
+        data,
+        execution_payload_included: included,
+        execution_payload_value: payload_value,
+        version: ForkName::Gloas.as_str(),
+    })
 }
 
 fn blobs_list(blobs: Vec<Vec<u8>>) -> Result<Blobs, ()> {
@@ -669,11 +751,29 @@ struct Prepared {
     /// proposal resolves execution requests and the sync committee through
     /// (a fresh one would ingest the whole registry each time).
     pubkey_indices: Arc<PubkeyIndexCache>,
+    /// The store's shared total-active-balance cache, which applying the
+    /// parent payload's requests reads its churn limits through (a fresh one
+    /// would walk the whole registry for a total block import already knows).
+    active_balances: Arc<ActiveBalanceCache>,
 }
 
+/// The block for `slot`, encoded as `plan` says.
+///
+/// The CPU-heavy halves run on the blocking pool under the proposal gate
+/// (`RpcAdmission::proposal_jobs`), so block production never queues behind
+/// the registry reads and large bodies the other gates admit, nor behind a
+/// flood of duty or `liveness` requests filling the duty gate: preparing the
+/// proposal (the head state advanced to the slot), and then, once the
+/// execution client's payload and the market's bids are in, everything else
+/// in one task: the pools' candidates copied out under their locks and
+/// aggregated after, the block assembled (packing checks every operation's
+/// signature, and the state transition computes the state root), and the
+/// answer encoded. No permit is held across the engine's build or the bids'
+/// wait.
 #[allow(clippy::too_many_arguments)]
 async fn produce(
     store: &Store,
+    admission: &RpcAdmission,
     engine: Option<&EngineClient>,
     market: &SharedBuilderMarket,
     builder_config: &BuilderConfig,
@@ -687,14 +787,14 @@ async fn produce(
     randao_reveal: BlsSignature,
     randao: RandaoVerification,
     graffiti: Bytes32,
-) -> Result<Production, ApiError> {
+    plan: AnswerPlan,
+) -> Result<Answer, ApiError> {
     let prepare_store = store.clone();
     let prepare_market = market.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
-        prepare(&prepare_store, &prepare_market, slot, randao_reveal, randao)
-    })
-    .await
-    .map_err(|_| ApiError::Internal("preparing the block failed"))??;
+    let prepared = admission
+        .proposal_jobs
+        .run_blocking(move || prepare(&prepare_store, &prepare_market, slot, randao_reveal, randao))
+        .await??;
 
     // The local build first: bids keep arriving while the engine works, and
     // are read once it is done. The execution client's version is asked
@@ -744,12 +844,46 @@ async fn produce(
         builder_config.builder_boost_factor,
     );
 
+    let store = store.clone();
+    let (ptc_pool, sync_pool) = (ptc_pool.clone(), sync_pool.clone());
+    admission
+        .proposal_jobs
+        .run_blocking(move || {
+            let candidates =
+                gather_candidates(&store, &ptc_pool, &sync_pool, slot, prepared.head_root);
+            let production = assemble_production(
+                &store.config(),
+                &prepared,
+                choice,
+                local,
+                local_error,
+                candidates,
+                randao_reveal,
+                graffiti,
+                slot,
+            )?;
+            answer(production, plan)
+        })
+        .await?
+}
+
+/// Every pool's candidates for a block at `slot` on `head_root`: each copied
+/// out under its pool's lock, the attestation buckets' BLS aggregation and
+/// the sync aggregate's run after the attestation pool's lock is released.
+/// Blocking.
+fn gather_candidates(
+    store: &Store,
+    ptc_pool: &SharedPayloadAttestationPool,
+    sync_pool: &SharedSyncCommitteePool,
+    slot: Slot,
+    head_root: H256,
+) -> Candidates {
     // The pool's lock is held only for the copy: every bucket's BLS
     // aggregation runs after the guard is dropped, so gossip inserts and API
     // reads never wait on it.
     let snapshot = store.attestation_pool().snapshot_block_candidates();
-    let candidates = snapshot.aggregate();
-    let operation_candidates = {
+    let attestations = snapshot.aggregate();
+    let operations = {
         let pool = store.operation_pool();
         Operations {
             proposer_slashings: pool.proposer_slashings(),
@@ -758,46 +892,68 @@ async fn produce(
             bls_to_execution_changes: pool.bls_to_execution_changes(),
         }
     };
-    let messages = ptc_pool
+    let payload_attestations = ptc_pool
         .lock()
         .expect("payload attestation pool lock poisoned")
-        .messages_for(slot.saturating_sub(1), prepared.head_root);
+        .messages_for(slot.saturating_sub(1), head_root);
     // What the committee signed at the previous slot over this block's parent;
     // `assemble` verifies it against the block's own pre-state.
-    let sync_candidate = sync_pool
+    let sync_aggregate = sync_pool
         .lock()
         .expect("sync committee pool lock poisoned")
-        .sync_aggregate(slot.saturating_sub(1), prepared.head_root);
-    let config = store.config();
-    let prepared = Arc::new(prepared);
+        .sync_aggregate(slot.saturating_sub(1), head_root);
+    Candidates {
+        attestations,
+        operations,
+        payload_attestations,
+        sync_aggregate,
+    }
+}
 
+/// The block `choice` names, built from `candidates`: on the winning bid,
+/// falling back to the local payload when that block fails to build, or on
+/// the local payload. Blocking: packing and the block's state transition.
+#[allow(clippy::too_many_arguments)]
+fn assemble_production(
+    config: &Config,
+    prepared: &Prepared,
+    choice: Option<PayloadChoice>,
+    local: Option<LocalBuild>,
+    local_error: Option<ApiError>,
+    candidates: Candidates,
+    randao_reveal: BlsSignature,
+    graffiti: Bytes32,
+    slot: Slot,
+) -> Result<Production, ApiError> {
+    // Moved into the local block's assembly when no bid wins, cloned only
+    // for a bid block that a failed bid may yet hand back to the local one.
+    let mut candidates = Some(candidates);
     if let Some(PayloadChoice::Bid(bid)) = choice {
         let builder_index = bid.message.builder_index;
         let value_gwei = bid_total_gwei(&bid.message);
-        let assembled = {
-            let (config, prepared, bid) = (config.clone(), prepared.clone(), bid.clone());
-            let (candidates, messages) = (candidates.clone(), messages.clone());
-            let (operation_candidates, sync_candidate) =
-                (operation_candidates.clone(), sync_candidate.clone());
-            tokio::task::spawn_blocking(move || {
+        let for_bid = if local.is_some() {
+            candidates.clone()
+        } else {
+            candidates.take()
+        };
+        // Isolated, as its own task used to be: a bid block that panics in
+        // its assembly falls back to the local payload rather than taking
+        // the local block down with it.
+        let assembled = for_bid.and_then(|for_bid| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 assemble_on_bid(
-                    &config,
-                    &prepared,
-                    bid,
-                    Candidates {
-                        attestations: candidates,
-                        operations: operation_candidates,
-                        payload_attestations: messages,
-                        sync_aggregate: sync_candidate,
-                    },
+                    config,
+                    prepared,
+                    bid.clone(),
+                    for_bid,
                     randao_reveal,
                     graffiti,
                 )
-            })
-            .await
-        };
+            }))
+            .ok()
+        });
         match assembled {
-            Ok(Ok(block)) => {
+            Some(Ok(block)) => {
                 info!(
                     %slot,
                     builder_index,
@@ -806,10 +962,10 @@ async fn produce(
                 );
                 return Ok(Production::Bid { block, bid });
             }
-            Ok(Err(_)) | Err(_) if local.is_some() => {
+            _ if local.is_some() => {
                 warn!(%slot, builder_index, "The winning bid failed to build; using the local payload");
             }
-            Ok(Err(_)) | Err(_) => {
+            _ => {
                 return Err(ApiError::ServiceUnavailable(
                     "the winning bid failed to build",
                 ));
@@ -827,28 +983,16 @@ async fn produce(
         execution_requests,
     } = local;
     let payload_value = decimal(&built.block_value);
-    let assembled = {
-        let built = built.clone();
-        tokio::task::spawn_blocking(move || {
-            assemble(
-                &config,
-                &prepared,
-                built,
-                execution_requests,
-                Candidates {
-                    attestations: candidates,
-                    operations: operation_candidates,
-                    payload_attestations: messages,
-                    sync_aggregate: sync_candidate,
-                },
-                randao_reveal,
-                graffiti,
-            )
-        })
-        .await
-        .map_err(|_| ApiError::Internal("assembling the block failed"))??
-    };
-    let GloasProduced { block, envelope } = assembled;
+    let candidates = candidates.ok_or(ApiError::Internal("the block's candidates were lost"))?;
+    let GloasProduced { block, envelope } = assemble(
+        config,
+        prepared,
+        &built,
+        execution_requests,
+        candidates,
+        randao_reveal,
+        graffiti,
+    )?;
     info!(
         %slot,
         proposer = block.proposer_index,
@@ -940,6 +1084,7 @@ fn prepare(
             ..Default::default()
         },
         pubkey_indices,
+        active_balances: store.active_balance_cache(),
     })
 }
 
@@ -1090,6 +1235,7 @@ async fn build_payload(
 
 /// What the pools offer a block, before it is checked against the block's
 /// pre-state.
+#[derive(Clone)]
 struct Candidates {
     attestations: Vec<containers::electra::Attestation>,
     /// Slashings, exits and credential changes, in the pool's electra shapes.
@@ -1180,11 +1326,14 @@ fn parent_payload_applied(config: &Config, prepared: &Prepared) -> Option<Beacon
         return None;
     }
     let mut applied = prepared.state.clone();
+    // The shared cache is sound here: `prepared.state` is advanced to the
+    // block's slot, as block processing's states are (see
+    // `active_balance_key`).
     apply_parent_execution_payload(
         &mut applied,
         &prepared.parent_requests,
         config,
-        &ActiveBalanceCache::default(),
+        &prepared.active_balances,
         &prepared.pubkey_indices,
     )
     .inspect_err(|err| warn!(%err, "Applying the parent payload's requests failed"))
@@ -1194,10 +1343,14 @@ fn parent_payload_applied(config: &Config, prepared: &Prepared) -> Option<Beacon
 
 /// The pure half: the pooled operations and the built payload into a block and
 /// its envelope.
+///
+/// Takes the built payload by reference: its blobs bundle stays with the
+/// caller, which keeps it for the envelope routes, and only the payload and
+/// the commitments the block carries are copied into it.
 fn assemble(
     config: &Config,
     prepared: &Prepared,
-    built: BuiltGloasPayload,
+    built: &BuiltGloasPayload,
     execution_requests: ExecutionRequests,
     candidates: Candidates,
     randao_reveal: BlsSignature,
@@ -1210,7 +1363,7 @@ fn assemble(
         pubkey_indices,
         ..
     } = prepared;
-    let commitments = built.blobs_bundle.commitments;
+    let commitments = &built.blobs_bundle.commitments;
     let inputs = |packed: Packed| GloasBlockInputs {
         sync_aggregate: packed.sync_aggregate,
         randao_reveal,
@@ -1295,9 +1448,16 @@ fn assemble_on_bid(
 }
 
 /// `GET /eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}`.
+///
+/// The envelope carries a whole execution payload, so it is encoded on the
+/// blocking pool under the proposal gate (`RpcAdmission::proposal_jobs`), a
+/// `503` when that gate and its queue are full: the proposer's next step,
+/// never queued behind registry reads or a flood of duty requests. A malformed path, a production the cache
+/// does not hold and an unacceptable `Accept` are answered before it.
 async fn get_envelope(
     Path((slot, block_root)): Path<(String, String)>,
     Extension(cache): Extension<PayloadCache>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
     let Ok(slot) = slot.parse::<Slot>() else {
@@ -1314,14 +1474,36 @@ async fn get_envelope(
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
-    let response = match encoding {
-        Encoding::Ssz => ssz_response(cached.envelope.to_ssz()),
-        Encoding::Json => crate::json_response(serde_json::json!({
-            "version": ForkName::Gloas.as_str(),
-            "data": cached.envelope,
-        })),
+    let encoded = RpcAdmission::of(admission)
+        .proposal_jobs
+        .run_blocking(move || match encoding {
+            Encoding::Ssz => Ok(cached.envelope.to_ssz()),
+            Encoding::Json => crate::beacon::to_json_bytes(&EnvelopeJson {
+                data: &cached.envelope,
+                version: ForkName::Gloas.as_str(),
+            }),
+        })
+        .await;
+    let body = match encoded {
+        Ok(Ok(body)) => body,
+        Ok(Err(err)) | Err(err) => return err.into_response(),
     };
-    with_consensus_version(response, ForkName::Gloas)
+    let content_type = match encoding {
+        Encoding::Ssz => crate::SSZ_CONTENT_TYPE,
+        Encoding::Json => crate::JSON_CONTENT_TYPE,
+    };
+    with_consensus_version(
+        crate::beacon::body_response(body.into(), content_type),
+        ForkName::Gloas,
+    )
+}
+
+/// The envelope route's JSON body, its fields in the order the `json!` value
+/// it replaced wrote them (sorted by name).
+#[derive(serde::Serialize)]
+struct EnvelopeJson<'a> {
+    data: &'a ExecutionPayloadEnvelope,
+    version: &'static str,
 }
 
 /// The blobs and cell proofs an envelope's data columns are built from: the
@@ -1366,23 +1548,101 @@ pub(crate) fn parse_root(text: &str) -> Option<H256> {
 /// waits and is never refused by a busy gate for a look that found nothing. A
 /// gate that refuses the load is the caller's `503`; a failed read is a look
 /// that found nothing.
+///
+/// `timeout` bounds the wait for the block to appear. The load of a block
+/// found is bounded by its own deadline, the wait's or [`BLOCK_LOAD_GRACE`]
+/// after the look that found it, whichever is later: it queues for its permit
+/// no later than that ([`Gate::run_blocking_by`](crate::beacon::admission::Gate::run_blocking_by)),
+/// so a busy gate refuses then (the same `503`, the block being stored)
+/// rather than holding the request for the gate's own, longer, bound, and a
+/// load still running then is the same `503`, its task running on to the end
+/// and holding the permit until it returns. So a block found by the wait's
+/// last look still loads, and the whole wait ends within `timeout +
+/// BLOCK_LOAD_GRACE`.
+///
+/// With an event bus, the wait also wakes on every `block` event, which the
+/// chain actor publishes once an import has stored the block and its
+/// post-state, so the envelope is checked the moment its block lands rather
+/// than at the next poll. The subscription is taken before the first look,
+/// so an import between a look and the wait still wakes it. The poll stays as
+/// a fallback, for an import the bus says nothing of (a block already stored
+/// whose post-state arrives later) or one whose event the subscription
+/// missed, and the deadline is the same either way.
 async fn wait_for_block(
     store: &Store,
     admission: &RpcAdmission,
+    events: Option<&EventBus>,
     root: H256,
     timeout: Duration,
 ) -> Result<Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>, ApiError> {
-    let deadline = Instant::now() + timeout;
+    wait_for_block_polling(store, admission, events, root, timeout, BLOCK_POLL_INTERVAL).await
+}
+
+/// [`wait_for_block`], looking again every `poll` at most, and never past the
+/// deadline.
+async fn wait_for_block_polling(
+    store: &Store,
+    admission: &RpcAdmission,
+    events: Option<&EventBus>,
+    root: H256,
+    timeout: Duration,
+    poll: Duration,
+) -> Result<Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>, ApiError> {
+    let bounds = WaitBounds {
+        timeout,
+        poll,
+        load_grace: BLOCK_LOAD_GRACE,
+    };
+    wait_for_block_loading(store, admission, events, root, bounds, load_block_and_state).await
+}
+
+/// The bounds of [`wait_for_block_loading`]: how long the block may take to
+/// appear, how often to look, and how long a found block's load may take at
+/// least.
+#[derive(Clone, Copy)]
+struct WaitBounds {
+    timeout: Duration,
+    poll: Duration,
+    load_grace: Duration,
+}
+
+/// The block and its post-state for `root`, as stored.
+fn load_block_and_state(
+    store: &Store,
+    root: H256,
+) -> Option<(containers::SignedBeaconBlock, Arc<BeaconState>)> {
+    match (store.get_signed_block(&root), store.get_state(&root)) {
+        (Ok(Some(block)), Ok(Some(state))) => Some((block, state)),
+        _ => None,
+    }
+}
+
+/// [`wait_for_block_polling`] within `bounds`, a found block loaded by
+/// `load` on the blocking pool.
+async fn wait_for_block_loading<L>(
+    store: &Store,
+    admission: &RpcAdmission,
+    events: Option<&EventBus>,
+    root: H256,
+    bounds: WaitBounds,
+    load: L,
+) -> Result<Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>, ApiError>
+where
+    L: Fn(&Store, H256) -> Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>
+        + Clone
+        + Send
+        + 'static,
+{
+    let deadline = Instant::now() + bounds.timeout;
+    let mut imports = events.map(|events| events.subscribe_topics(&[Topic::Block]));
     loop {
         if store.try_has_block(&root).unwrap_or(false) && store.has_state(&root).unwrap_or(false) {
-            let reader = store.clone();
+            let load_deadline = deadline.max(Instant::now() + bounds.load_grace);
+            let (reader, load) = (store.clone(), load.clone());
             let found = admission
                 .publish_jobs
-                .run_blocking(move || {
-                    match (reader.get_signed_block(&root), reader.get_state(&root)) {
-                        (Ok(Some(block)), Ok(Some(state))) => Some((block, state)),
-                        _ => None,
-                    }
+                .run_blocking_by(tokio::time::Instant::from_std(load_deadline), move || {
+                    load(&reader, root)
                 })
                 .await?;
             if found.is_some() {
@@ -1392,7 +1652,22 @@ async fn wait_for_block(
         if Instant::now() >= deadline {
             return Ok(None);
         }
-        tokio::time::sleep(BLOCK_POLL_INTERVAL).await;
+        let next_look = (Instant::now() + bounds.poll).min(deadline);
+        let poll = tokio::time::sleep_until(tokio::time::Instant::from_std(next_look));
+        match imports.as_mut() {
+            Some(subscription) => {
+                tokio::select! {
+                    received = subscription.recv() => {
+                        // A closed bus wakes nothing again: back to polling.
+                        if received.is_none() {
+                            imports = None;
+                        }
+                    }
+                    () = poll => {}
+                }
+            }
+            None => poll.await,
+        }
     }
 }
 
@@ -1557,7 +1832,7 @@ async fn post_envelope_emitting(
 
     let block_root = signed.message.beacon_block_root;
     let Some((block, post_state)) =
-        (match wait_for_block(store, admission, block_root, block_wait).await {
+        (match wait_for_block(store, admission, events, block_root, block_wait).await {
             Ok(found) => found,
             Err(err) => return err.into_response(),
         })
@@ -1689,7 +1964,7 @@ async fn post_envelope_emitting(
     {
         return ApiError::Internal("the network actor is not running").into_response();
     }
-    emit_accepted(events, || accepted);
+    emit_accepted(events, GossipEventKind::ExecutionPayloadGossip, || accepted);
     // `200` once this node has verified the envelope too, `202` when it went
     // out but was not integrated in time.
     import_status(|| store.has_verified_payload(&block_root))
@@ -2635,6 +2910,332 @@ mod tests {
         }
     }
 
+    /// The envelope's wait for its block wakes on the `block` event the
+    /// import publishes, not on its next poll. With a poll an hour apart and
+    /// a minute's deadline, a block and post-state stored with their event
+    /// are found long before either; stored without it, they are found by
+    /// the next poll and not before; and with a short poll they are found
+    /// without the event.
+    #[tokio::test]
+    async fn the_wait_for_a_block_wakes_on_its_import_event() {
+        use crate::test_utils::{beacon_store_at, phase0_beacon_block};
+        use ethlambda_blockchain::ChainEvent;
+        const RARELY: Duration = Duration::from_secs(3_600);
+        const LONG: Duration = Duration::from_secs(60);
+        const SHORT: Duration = Duration::from_millis(300);
+        let state = with_signing_validators_at(ForkName::Fulu, 8);
+        let slot = state.slot();
+        let admission = RpcAdmission::default();
+        // `(emit the event, poll interval, deadline)`.
+        let cases = [
+            (true, RARELY, LONG),
+            (false, SHORT, LONG),
+            (false, Duration::from_millis(5), LONG),
+        ];
+        for (emit, poll, timeout) in cases {
+            let (mut store, anchor) = beacon_store_at(state.clone());
+            let block = phase0_beacon_block(slot + 1, anchor);
+            let root = block.message_hash_tree_root();
+            let bus = EventBus::new(8);
+            let (ready, wait_started) = tokio::sync::oneshot::channel();
+            let started = Instant::now();
+            let waiting = {
+                let (store, admission, bus) = (store.clone(), admission.clone(), bus.clone());
+                tokio::spawn(async move {
+                    let looking =
+                        wait_for_block_polling(&store, &admission, Some(&bus), root, timeout, poll);
+                    tokio::pin!(looking);
+                    // The first look finds nothing; the wait has subscribed.
+                    let first = futures_util::poll!(looking.as_mut());
+                    assert!(first.is_pending(), "nothing is stored yet");
+                    ready.send(()).unwrap();
+                    looking.await
+                })
+            };
+            wait_started.await.unwrap();
+            store.insert_signed_block(root, block).unwrap();
+            store.insert_state(root, state.clone()).unwrap();
+            if emit {
+                bus.emit(ChainEvent::Block {
+                    slot: slot + 1,
+                    block: root,
+                });
+            }
+            let answer = waiting.await.unwrap().unwrap();
+            let waited = started.elapsed();
+            assert!(answer.is_some(), "emit {emit}, poll {poll:?}");
+            if poll == RARELY && emit {
+                assert!(waited < LONG / 2, "woken by the event: {waited:?}");
+            } else if poll == SHORT {
+                assert!(waited >= SHORT, "found only by the next poll: {waited:?}");
+            }
+        }
+    }
+
+    /// A store, and a block on its anchor with the post-state it is stored
+    /// with, both put in the store only when `stored`.
+    fn stored_block(stored: bool) -> (Store, H256, containers::SignedBeaconBlock, BeaconState) {
+        use crate::test_utils::{beacon_store_at, phase0_beacon_block};
+        let state = with_signing_validators_at(ForkName::Fulu, 8);
+        let slot = state.slot();
+        let (mut store, anchor) = beacon_store_at(state.clone());
+        let block = phase0_beacon_block(slot + 1, anchor);
+        let root = block.message_hash_tree_root();
+        if stored {
+            store.insert_signed_block(root, block.clone()).unwrap();
+            store.insert_state(root, state.clone()).unwrap();
+        }
+        (store, root, block, state)
+    }
+
+    /// The load's deadline bounds its admission too: with the publish gate's
+    /// one permit held elsewhere and the gate's own queue bound a minute off,
+    /// a block already stored is answered with the gate's `503` at the load's
+    /// deadline, the later of the wait's own deadline and the grace after the
+    /// look that found it, rather than held for that minute: the grace when
+    /// the block is found near the wait's end, the wait's deadline when it is
+    /// found early in a longer wait. With the permit free again, the block is
+    /// found.
+    #[tokio::test]
+    async fn the_wait_for_a_block_queues_for_its_load_no_later_than_the_load_deadline() {
+        use crate::beacon::admission::Gate;
+        // `(the wait's timeout, the load's grace)`.
+        let cases = [
+            (Duration::from_millis(100), Duration::from_millis(300)),
+            (Duration::from_millis(300), Duration::from_millis(50)),
+        ];
+        for (timeout, grace) in cases {
+            let (store, root, _, _) = stored_block(true);
+            let admission = RpcAdmission {
+                publish_jobs: Gate::new("publish_jobs", 1, 4, Duration::from_secs(60)),
+                ..RpcAdmission::default()
+            };
+            let bounds = WaitBounds {
+                timeout,
+                poll: BLOCK_POLL_INTERVAL,
+                load_grace: grace,
+            };
+
+            let held_elsewhere = admission.publish_jobs.try_enter().unwrap();
+            let started = Instant::now();
+            let answer = wait_for_block_loading(
+                &store,
+                &admission,
+                None,
+                root,
+                bounds,
+                load_block_and_state,
+            )
+            .await;
+            let waited = started.elapsed();
+            match answer {
+                Err(ApiError::ServiceUnavailable(_)) => {}
+                Err(other) => panic!("expected the gate's 503, got {other:?}"),
+                Ok(found) => panic!("expected the gate's 503, got a load: {}", found.is_some()),
+            }
+            let load_deadline = timeout.max(grace);
+            assert!(
+                waited >= load_deadline / 2 && waited < Duration::from_secs(10),
+                "refused at the load's deadline ({load_deadline:?}), not the gate's: {waited:?}"
+            );
+            assert_eq!(admission.publish_jobs.waiting(), 0, "left the queue");
+
+            drop(held_elsewhere);
+            let found = wait_for_block(&store, &admission, None, root, Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert!(found.is_some(), "a freed gate admits the load");
+        }
+    }
+
+    /// A block stored while the wait sleeps toward its deadline is found only
+    /// by the look at that deadline, past which the wait itself would have
+    /// no time left: the load still gets `BLOCK_LOAD_GRACE`, so the block is
+    /// answered rather than refused with a `503`, within the grace.
+    #[tokio::test]
+    async fn a_block_found_by_the_last_look_still_loads_within_the_grace() {
+        const DEADLINE: Duration = Duration::from_millis(200);
+        let (mut store, root, block, state) = stored_block(false);
+        let admission = RpcAdmission::default();
+        let (ready, wait_started) = tokio::sync::oneshot::channel();
+        let started = Instant::now();
+        let waiting = {
+            let (store, admission) = (store.clone(), admission.clone());
+            tokio::spawn(async move {
+                // No bus and a poll an hour apart: after the first look, the
+                // next is the one at the deadline.
+                let looking = wait_for_block_polling(
+                    &store,
+                    &admission,
+                    None,
+                    root,
+                    DEADLINE,
+                    Duration::from_secs(3_600),
+                );
+                tokio::pin!(looking);
+                let first = futures_util::poll!(looking.as_mut());
+                assert!(first.is_pending(), "nothing is stored yet");
+                ready.send(()).unwrap();
+                looking.await
+            })
+        };
+        wait_started.await.unwrap();
+        store.insert_signed_block(root, block).unwrap();
+        store.insert_state(root, state).unwrap();
+
+        let answer = waiting.await.unwrap();
+        let waited = started.elapsed();
+        let found = answer.expect("loaded within the grace, not refused at the deadline");
+        assert!(found.is_some(), "the block is answered");
+        assert!(
+            waited >= DEADLINE && waited < DEADLINE + BLOCK_LOAD_GRACE,
+            "found by the last look and loaded within the grace: {waited:?}"
+        );
+        assert_eq!(admission.publish_jobs.available(), 2, "the permit returned");
+    }
+
+    /// A load that outlasts its grace is the gate's `503` at the load's
+    /// deadline, and its task runs on to the end holding its permit, which
+    /// is released only once the load returns.
+    #[tokio::test]
+    async fn a_load_past_its_grace_is_a_503_and_keeps_its_permit_until_it_ends() {
+        use crate::beacon::admission::Gate;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const GRACE: Duration = Duration::from_millis(100);
+        const SLOW_LOAD: Duration = Duration::from_millis(800);
+        let (store, root, _, _) = stored_block(true);
+        let admission = RpcAdmission {
+            publish_jobs: Gate::new("publish_jobs", 1, 4, Duration::from_secs(60)),
+            ..RpcAdmission::default()
+        };
+        let bounds = WaitBounds {
+            timeout: Duration::from_millis(10),
+            poll: BLOCK_POLL_INTERVAL,
+            load_grace: GRACE,
+        };
+        let finished = Arc::new(AtomicBool::new(false));
+        let slow_load = {
+            let finished = Arc::clone(&finished);
+            move |store: &Store, root: H256| {
+                std::thread::sleep(SLOW_LOAD);
+                let found = load_block_and_state(store, root);
+                finished.store(true, Ordering::SeqCst);
+                found
+            }
+        };
+
+        let started = Instant::now();
+        let answer =
+            wait_for_block_loading(&store, &admission, None, root, bounds, slow_load).await;
+        let waited = started.elapsed();
+        match answer {
+            Err(ApiError::ServiceUnavailable(_)) => {}
+            Err(other) => panic!("expected the gate's 503, got {other:?}"),
+            Ok(found) => panic!("expected the gate's 503, got a load: {}", found.is_some()),
+        }
+        assert!(
+            waited >= GRACE && waited < SLOW_LOAD,
+            "refused at the load's deadline, not the load's end: {waited:?}"
+        );
+        assert!(!finished.load(Ordering::SeqCst), "the load still runs");
+        assert_eq!(
+            admission.publish_jobs.available(),
+            0,
+            "and keeps its permit"
+        );
+
+        let ended = Instant::now() + Duration::from_secs(10);
+        while admission.publish_jobs.available() == 0 {
+            assert!(Instant::now() < ended, "the permit was never released");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "released once the load ended"
+        );
+    }
+
+    /// `produceBlockV4` and the envelope read run under the proposal gate and
+    /// no other: with it full each is a `503`, while with the duty gate full
+    /// (a flood of duty or `liveness` requests) or `jobs` full each answers.
+    /// Both bodies are the values the `json!` bodies they replaced wrote: the
+    /// production's five fields and its contents, the envelope's version and
+    /// the envelope.
+    #[tokio::test]
+    async fn production_and_the_envelope_read_are_admitted_through_the_proposal_gate() {
+        use crate::beacon::admission::Gate;
+        let node = producing_node().await;
+        let slot = node.head.slot() + 1;
+        let full = || Gate::new("full", 1, 0, Duration::ZERO);
+        let proposals_full = RpcAdmission {
+            proposal_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let duties_full = RpcAdmission {
+            duty_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let jobs_full = RpcAdmission {
+            jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let _proposal = proposals_full.proposal_jobs.try_enter().unwrap();
+        let _duty = duties_full.duty_jobs.try_enter().unwrap();
+        let _job = jobs_full.jobs.try_enter().unwrap();
+        let produce = || {
+            Request::post(format!(
+                "/eth/v4/validator/blocks/{slot}?randao_reveal=0x{}&include_payload=true&skip_randao_verification",
+                hex::encode(bls::G2_POINT_AT_INFINITY)
+            ))
+            .header("eth-consensus-version", "gloas")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(EMPTY_CONFIG))
+            .unwrap()
+        };
+        let with = |admission: &RpcAdmission| node.app.clone().layer(Extension(admission.clone()));
+
+        let (status, _) = respond(with(&proposals_full), produce()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, json) = respond(with(&duties_full), produce()).await;
+        assert_eq!(status, StatusCode::OK, "a full duty gate: {json}");
+        let (status, json) = respond(with(&jobs_full), produce()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let contents: GloasBlockContents =
+            serde_json::from_value(json["data"].clone()).expect("the block contents");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "version": "gloas",
+                "consensus_block_value": "0",
+                "execution_payload_value": json["execution_payload_value"],
+                "execution_payload_included": true,
+                "data": contents,
+            })
+        );
+
+        let envelope = || {
+            Request::get(format!(
+                "/eth/v1/validator/execution_payload_envelopes/{slot}/0x{}",
+                hex::encode(contents.block.hash_tree_root().0)
+            ))
+            .body(Body::empty())
+            .unwrap()
+        };
+        let (status, _) = respond(with(&proposals_full), envelope()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, json) = respond(with(&duties_full), envelope()).await;
+        assert_eq!(status, StatusCode::OK, "a full duty gate: {json}");
+        let (status, json) = respond(with(&jobs_full), envelope()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "version": "gloas",
+                "data": contents.execution_payload_envelope,
+            })
+        );
+    }
+
     /// Over HTTP: [`MAX_CACHED_PAYLOADS`] productions made with a slot's
     /// verified reveal before its proposer asks (anyone can replay it once
     /// the proposer's first block of the epoch is gossiped) keep the proposer
@@ -2941,11 +3542,12 @@ mod tests {
             preferences: None,
             options: BlockProcessingOptions::default(),
             pubkey_indices: Default::default(),
+            active_balances: Default::default(),
         };
         assemble(
             &config(),
             &prepared,
-            built,
+            &built,
             requests,
             candidates,
             randao_reveal(state),
@@ -3101,6 +3703,7 @@ mod tests {
                 preferences: None,
                 options: BlockProcessingOptions::default(),
                 pubkey_indices: Default::default(),
+                active_balances: Default::default(),
             };
             let candidates = Candidates {
                 attestations: Vec::new(),

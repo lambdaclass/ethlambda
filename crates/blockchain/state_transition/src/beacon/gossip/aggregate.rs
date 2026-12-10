@@ -55,6 +55,7 @@ use std::num::NonZeroUsize;
 
 use lru::LruCache;
 
+use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
     verify_attestation_payload_status,
@@ -376,6 +377,87 @@ pub fn stateful_checks(
     store: &Store,
     aggregate: &SignedAggregateAndProof,
 ) -> Result<Vec<ValidatorIndex>, Outcome> {
+    let verified = aggregator_checks_with(store, aggregate, &mut VerifyNow)?;
+    committee_checks_with(store, &verified, aggregate, &mut VerifyNow)
+}
+
+/// Proof that an aggregate's aggregator authenticated itself (its selection
+/// proof and its signature over the envelope verified) against the vote
+/// block's state, which it carries: what [`committee_checks`] takes, so
+/// nothing derives a committee or reads an attester's key for an aggregate
+/// whose aggregator has not. Only [`aggregator_checks`], or
+/// [`aggregator_checks_unverified`] once [`super::signatures::settle`] has
+/// verified it, gives one.
+pub struct AggregatorVerified {
+    state: std::sync::Arc<crate::beacon::containers::BeaconState>,
+}
+
+/// The first stage of [`stateful_checks`], up to and including the
+/// aggregator's two signatures: the vote block and its state are held, the
+/// aggregator is known, and its selection proof and envelope signature
+/// verify. Its failure is the exact verdict.
+pub fn aggregator_checks(
+    store: &Store,
+    aggregate: &SignedAggregateAndProof,
+) -> Result<AggregatorVerified, Outcome> {
+    aggregator_checks_with(store, aggregate, &mut VerifyNow)
+}
+
+/// [`aggregator_checks`] for a submitted aggregate, its two signature checks
+/// collected rather than run, for the Beacon API to verify a whole batch's
+/// aggregators together ([`super::signatures::settle`]) before any aggregate
+/// goes on to [`committee_checks`]. That keeps an unauthenticated aggregate
+/// from costing a committee derivation or its attesters' keys, as the order
+/// [`stateful_checks`] runs its rules in does.
+///
+/// An `Err` is not always the exact verdict: the selection proof this
+/// skipped may fail before an envelope signature that does not decode. The
+/// caller runs [`aggregator_checks`] for such an aggregate (see
+/// [`super::signatures`]).
+pub fn aggregator_checks_unverified(
+    store: &Store,
+    aggregate: &SignedAggregateAndProof,
+) -> Result<Unverified<AggregatorVerified>, Outcome> {
+    let mut signatures = Collect::default();
+    let verified = aggregator_checks_with(store, aggregate, &mut signatures)?;
+    Ok(signatures.hold(verified))
+}
+
+/// The second stage of [`stateful_checks`], for an aggregate whose
+/// aggregator authenticated itself: the committee, the aggregator's place
+/// in it, the aggregate's own signature over its attesters, ancestry, and
+/// gloas's payload-status rule. `Ok` carries the attesting indices.
+pub fn committee_checks(
+    store: &Store,
+    verified: &AggregatorVerified,
+    aggregate: &SignedAggregateAndProof,
+) -> Result<Vec<ValidatorIndex>, Outcome> {
+    committee_checks_with(store, verified, aggregate, &mut VerifyNow)
+}
+
+/// [`committee_checks`] with the aggregate's signature check collected
+/// rather than run, for the Beacon API to verify a whole batch's aggregate
+/// signatures together ([`super::signatures::settle`]).
+///
+/// An `Err` is not the exact verdict: the signature this skipped may be what
+/// fails first. The caller runs [`committee_checks`] for such an aggregate
+/// (see [`super::signatures`]).
+pub fn committee_checks_unverified(
+    store: &Store,
+    verified: &AggregatorVerified,
+    aggregate: &SignedAggregateAndProof,
+) -> Result<Unverified<Vec<ValidatorIndex>>, Outcome> {
+    let mut signatures = Collect::default();
+    let attesting_indices = committee_checks_with(store, verified, aggregate, &mut signatures)?;
+    Ok(signatures.hold(attesting_indices))
+}
+
+/// [`aggregator_checks`], its signature checks run by `signatures`.
+fn aggregator_checks_with(
+    store: &Store,
+    aggregate: &SignedAggregateAndProof,
+    signatures: &mut impl Signatures,
+) -> Result<AggregatorVerified, Outcome> {
     let data = aggregate.data();
     let beacon_block_root = data.beacon_block_root;
 
@@ -383,9 +465,10 @@ pub fn stateful_checks(
     if !store.has_block(&beacon_block_root) {
         return Err(Outcome::Ignore(IgnoreReason::UnknownBlock));
     }
-    // See this function's own documentation for why this state, and the
+    // See [`stateful_checks`]'s documentation for why this state, and the
     // module documentation for why an uncached state is `IGNORE` rather than
-    // the specification's `REJECT`.
+    // the specification's `REJECT`. The second stage reads the same one,
+    // carried in [`AggregatorVerified`].
     let Some(state) = store.cached_state(CacheKey::BlockState(beacon_block_root)) else {
         return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     };
@@ -408,21 +491,41 @@ pub fn stateful_checks(
     let selection_domain =
         get_domain_from_schedule(&config, &state, DOMAIN_SELECTION_PROOF, target_epoch);
     let selection_signing_root = compute_signing_root(data.slot.hash_tree_root(), selection_domain);
-    if !bls::verify(&aggregator_pubkey, selection_signing_root, &selection_proof) {
-        return Err(Outcome::Reject(RejectReason::SelectionProof));
-    }
+    // `bls::verify`'s check.
+    signatures.check(
+        bls::SignatureSet::single(&aggregator_pubkey, selection_signing_root, &selection_proof),
+        Outcome::Reject(RejectReason::SelectionProof),
+    )?;
     // [REJECT] The aggregator's own signature, over the whole envelope.
     let aggregator_domain =
         get_domain_from_schedule(&config, &state, DOMAIN_AGGREGATE_AND_PROOF, target_epoch);
     let aggregator_signing_root =
         compute_signing_root(aggregate_and_proof_root(aggregate), aggregator_domain);
-    if !bls::verify(
-        &aggregator_pubkey,
-        aggregator_signing_root,
-        &aggregate.signature(),
-    ) {
-        return Err(Outcome::Reject(RejectReason::AggregatorSignature));
-    }
+    signatures.check(
+        bls::SignatureSet::single(
+            &aggregator_pubkey,
+            aggregator_signing_root,
+            &aggregate.signature(),
+        ),
+        Outcome::Reject(RejectReason::AggregatorSignature),
+    )?;
+    Ok(AggregatorVerified { state })
+}
+
+/// [`committee_checks`], its signature check run by `signatures`.
+fn committee_checks_with(
+    store: &Store,
+    verified: &AggregatorVerified,
+    aggregate: &SignedAggregateAndProof,
+    signatures: &mut impl Signatures,
+) -> Result<Vec<ValidatorIndex>, Outcome> {
+    let state = std::sync::Arc::clone(&verified.state);
+    let data = aggregate.data();
+    let beacon_block_root = data.beacon_block_root;
+    let target_epoch = data.target.epoch;
+    let config = store.config();
+    let aggregator_index = aggregate.aggregator_index();
+    let selection_proof = aggregate.selection_proof();
 
     // Committees for the target epoch, through the shared cache.
     let committees = store.committee_cache();
@@ -512,11 +615,12 @@ pub fn stateful_checks(
         &aggregate_signature,
         Some(attester_domain),
     );
-    if !signature_set.is_some_and(|set| set.verify()) {
-        return Err(Outcome::Reject(RejectReason::AggregateSignature));
-    }
+    signatures.check(
+        signature_set,
+        Outcome::Reject(RejectReason::AggregateSignature),
+    )?;
 
-    // Ancestry, via the vote state's own history; see this function's
+    // Ancestry, via the vote state's own history; see [`stateful_checks`]'s
     // documentation for why this state can always answer both questions.
     let (target_checkpoint_epoch, target_root) = aggregate.target();
     let target_start_slot = compute_start_slot_at_epoch(target_checkpoint_epoch);

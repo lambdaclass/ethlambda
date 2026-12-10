@@ -25,6 +25,7 @@ use std::num::NonZeroUsize;
 use ethlambda_storage::CacheKey;
 use lru::LruCache;
 
+use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
 use super::{IgnoreReason, Outcome, RejectReason, is_current_slot};
 use crate::beacon::bls;
 use crate::beacon::config::Config;
@@ -215,6 +216,17 @@ pub fn check_message(
     message: &SyncCommitteeMessage,
     subnet_id: Option<u64>,
 ) -> Result<Vec<(u64, usize)>, Outcome> {
+    check_message_with(state, config, message, subnet_id, &mut VerifyNow)
+}
+
+/// [`check_message`], its signature check run by `signatures`.
+fn check_message_with(
+    state: &BeaconState,
+    config: &Config,
+    message: &SyncCommitteeMessage,
+    subnet_id: Option<u64>,
+    signatures: &mut impl Signatures,
+) -> Result<Vec<(u64, usize)>, Outcome> {
     // [REJECT] The validator index is valid.
     let Ok(validator) = state.validator(message.validator_index) else {
         return Err(Outcome::Reject(RejectReason::UnknownValidator));
@@ -251,9 +263,11 @@ pub fn check_message(
         index: message.validator_index,
         pubkey: validator.pubkey,
     };
-    if !bls::verify(&validator, signing_root, &message.signature) {
-        return Err(Outcome::Reject(RejectReason::BadSignature));
-    }
+    // `bls::verify`'s check.
+    signatures.check(
+        bls::SignatureSet::single(&validator, signing_root, &message.signature),
+        Outcome::Reject(RejectReason::BadSignature),
+    )?;
     Ok(seats)
 }
 
@@ -270,6 +284,26 @@ pub fn check_submitted_message(
         return Err(Outcome::Ignore(IgnoreReason::NotCurrentSlot));
     }
     check_message(state, config, message, None)
+}
+
+/// [`check_submitted_message`] with the signature check collected rather than
+/// run, for the Beacon API to verify a whole batch's signatures together
+/// ([`super::signatures::settle`]). The signature is the message's last
+/// check, so an `Err` here is the exact verdict, except for a signature or
+/// key that does not decode, which the caller learns by running
+/// [`check_submitted_message`] for it (see [`super::signatures`]).
+pub fn check_submitted_message_unverified(
+    state: &BeaconState,
+    config: &Config,
+    message: &SyncCommitteeMessage,
+    now_ms: u64,
+) -> Result<Unverified<Vec<(u64, usize)>>, Outcome> {
+    if !is_current_slot(config, message.slot, now_ms) {
+        return Err(Outcome::Ignore(IgnoreReason::NotCurrentSlot));
+    }
+    let mut signatures = Collect::default();
+    let seats = check_message_with(state, config, message, None, &mut signatures)?;
+    Ok(signatures.hold(seats))
 }
 
 /// [`message_cheap_checks`] then [`message_stateful_checks`], for callers with
@@ -333,24 +367,54 @@ pub fn check_contribution(
     config: &Config,
     signed: &SignedContributionAndProof,
 ) -> Outcome {
+    match check_contribution_with(state, config, signed, &mut VerifyNow) {
+        Ok(()) => Outcome::Accept,
+        Err(outcome) => outcome,
+    }
+}
+
+/// [`check_contribution`] with its three signature checks collected rather
+/// than run, for the Beacon API to verify a whole batch's signatures together
+/// ([`super::signatures::settle`]). The signatures are the contribution's
+/// last checks, so an `Err` here is the exact verdict, except for a
+/// signature or key that does not decode, which the caller learns by running
+/// [`check_contribution`] for it (see [`super::signatures`]).
+pub fn check_contribution_unverified(
+    state: &BeaconState,
+    config: &Config,
+    signed: &SignedContributionAndProof,
+) -> Result<Unverified<()>, Outcome> {
+    let mut signatures = Collect::default();
+    check_contribution_with(state, config, signed, &mut signatures)?;
+    Ok(signatures.hold(()))
+}
+
+/// [`check_contribution`], its signature checks run by `signatures`; `Ok` is
+/// `Accept`.
+fn check_contribution_with(
+    state: &BeaconState,
+    config: &Config,
+    signed: &SignedContributionAndProof,
+    signatures: &mut impl Signatures,
+) -> Result<(), Outcome> {
     let message = &signed.message;
     let contribution = &message.contribution;
     let gvr = state.genesis_validators_root();
     // [REJECT] The aggregator's validator index is valid.
     let Ok(aggregator) = state.validator(message.aggregator_index) else {
-        return Outcome::Reject(RejectReason::UnknownValidator);
+        return Err(Outcome::Reject(RejectReason::UnknownValidator));
     };
     if contribution.subcommittee_index >= SYNC_COMMITTEE_SUBNET_COUNT as u64 {
-        return Outcome::Reject(RejectReason::SubcommitteeIndex);
+        return Err(Outcome::Reject(RejectReason::SubcommitteeIndex));
     }
     let Ok(pubkeys) =
         get_sync_subcommittee_pubkeys(state, contribution.slot, contribution.subcommittee_index)
     else {
-        return Outcome::Ignore(IgnoreReason::SyncCommitteeUnavailable);
+        return Err(Outcome::Ignore(IgnoreReason::SyncCommitteeUnavailable));
     };
     // [REJECT] The aggregator is in the subcommittee.
     if !pubkeys.contains(&aggregator.pubkey) {
-        return Outcome::Reject(RejectReason::NotInCommittee);
+        return Err(Outcome::Reject(RejectReason::NotInCommittee));
     }
     // [REJECT] The selection proof is valid.
     let selection_root = sync_selection_proof_signing_root(
@@ -363,14 +427,17 @@ pub fn check_contribution(
         index: message.aggregator_index,
         pubkey: aggregator.pubkey,
     };
-    if !bls::verify(&aggregator_pubkey, selection_root, &message.selection_proof) {
-        return Outcome::Reject(RejectReason::SelectionProof);
-    }
+    // `bls::verify`'s check, as are the envelope's below.
+    signatures.check(
+        bls::SignatureSet::single(&aggregator_pubkey, selection_root, &message.selection_proof),
+        Outcome::Reject(RejectReason::SelectionProof),
+    )?;
     // [REJECT] The aggregator's signature over the envelope is valid.
     let envelope_root = contribution_and_proof_signing_root(config, gvr, message);
-    if !bls::verify(&aggregator_pubkey, envelope_root, &signed.signature) {
-        return Outcome::Reject(RejectReason::AggregatorSignature);
-    }
+    signatures.check(
+        bls::SignatureSet::single(&aggregator_pubkey, envelope_root, &signed.signature),
+        Outcome::Reject(RejectReason::AggregatorSignature),
+    )?;
     // [REJECT] The aggregate signature is valid over the participants.
     let participants: Vec<_> = pubkeys
         .iter()
@@ -384,10 +451,11 @@ pub fn check_contribution(
         contribution.slot,
         contribution.beacon_block_root,
     );
-    if !bls::eth_fast_aggregate_verify(&participants, signing_root, &contribution.signature) {
-        return Outcome::Reject(RejectReason::AggregateSignature);
-    }
-    Outcome::Accept
+    // `bls::eth_fast_aggregate_verify`'s check.
+    signatures.check_eth_fast_aggregate(
+        bls::SignatureSet::eth_fast_aggregate(&participants, signing_root, &contribution.signature),
+        Outcome::Reject(RejectReason::AggregateSignature),
+    )
 }
 
 /// [`contribution_cheap_checks`] then [`contribution_stateful_checks`], for

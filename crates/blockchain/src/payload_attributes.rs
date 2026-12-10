@@ -998,7 +998,7 @@ impl BlockChainServer {
         let builds = self.engine.is_some()
             && (preparation.always_prepare || preparation.fee_recipients.any_prepared());
         if !may_publish(
-            self.events.has_subscribers() || builds,
+            self.events.listens_for_payload_attributes() || builds,
             self.sync_status.is_syncing(),
             past_lookahead,
         ) {
@@ -1030,7 +1030,7 @@ impl BlockChainServer {
         // A subscriber that arrived after this key's worker ran for the build
         // (nobody listening then) gets the event now, whether or not the
         // worker below runs.
-        let listening = self.events.has_subscribers();
+        let listening = self.events.listens_for_payload_attributes();
         if let Some(event) = self.payload_attributes.held_event(key, listening) {
             debug!(
                 proposal_slot = key.proposal_slot,
@@ -1201,7 +1201,7 @@ impl Handler<PayloadAttributesComputed> for BlockChainServer {
                 // With nobody subscribed the event is held for the first
                 // re-check that finds a subscriber; the build starts either
                 // way.
-                let listening = self.events.has_subscribers();
+                let listening = self.events.listens_for_payload_attributes();
                 if let Some(event) = self
                     .payload_attributes
                     .event_computed(key, event, listening)
@@ -1789,6 +1789,51 @@ mod tests {
         // A worker run again for the key (its build aborted, say) does not
         // send it a second time.
         assert_eq!(publisher.event_computed(key(10), event(10), true), None);
+    }
+
+    /// The guards read only a `payload_attributes` listener: a subscriber to
+    /// other topics alone neither starts a worker that would only publish
+    /// (no build needs one) nor releases an event held for a listener. A
+    /// subscription naming the topic does both, and so does an every-event
+    /// receiver; a listener gone is no listener.
+    #[test]
+    fn only_a_payload_attributes_listener_opens_the_guards() {
+        use crate::events::{ChainEvents, EventBus, Topic};
+        let (store, _, _) = fulu_store();
+        let bus = EventBus::new(8);
+        let events = ChainEvents::new(bus.clone(), &store);
+        let mut publisher = idle_publisher();
+        publisher.in_flight = Some(key(10));
+        assert!(publisher.finish(key(10), true, true));
+        let listening = events.listens_for_payload_attributes();
+        assert!(!listening);
+        assert_eq!(
+            publisher.event_computed(key(10), event(10), listening),
+            None
+        );
+
+        let others = bus.subscribe_topics(&[Topic::Head, Topic::Block, Topic::Attestation]);
+        assert!(bus.has_subscribers(), "something is subscribed");
+        let listening = events.listens_for_payload_attributes();
+        assert!(!listening, "but not to payload_attributes");
+        assert!(!may_publish(listening, false, || true), "no worker");
+        assert_eq!(publisher.held_event(key(10), listening), None, "held");
+
+        let listener = bus.subscribe_topics(&[Topic::PayloadAttributes]);
+        let listening = events.listens_for_payload_attributes();
+        assert!(listening);
+        assert!(may_publish(listening, false, || true));
+        assert_eq!(
+            publisher.held_event(key(10), listening),
+            Some(event(10)),
+            "released to the listener"
+        );
+
+        drop(listener);
+        assert!(!events.listens_for_payload_attributes(), "gone");
+        let everything = bus.subscribe();
+        assert!(events.listens_for_payload_attributes(), "every event");
+        drop((everything, others));
     }
 
     /// With a subscriber, the event goes out as soon as it is computed and is

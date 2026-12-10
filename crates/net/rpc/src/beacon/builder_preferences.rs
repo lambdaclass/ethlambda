@@ -31,10 +31,11 @@
 //!   [`MAX_CONCURRENT_REQUESTS`] entries at a time, and a whole batch gets
 //!   [`BATCH_DEADLINE`]: an entry not done by then fails as timed out.
 //!   A builder's host name is resolved once per batch, when its first entry
-//!   is submitted, and only the checked addresses are kept, for the batch
-//!   alone. Each submission builds its own client, which keeps no idle
-//!   connection, so at most [`MAX_CONCURRENT_REQUESTS`] connections exist per
-//!   batch and none outlives its request; nothing is cached across requests.
+//!   is submitted, and one client is built for it from the checked
+//!   addresses, shared by every entry for that builder and kept for the batch
+//!   alone. The client keeps no idle connection, so at most
+//!   [`MAX_CONCURRENT_REQUESTS`] connections exist per batch and none
+//!   outlives its request; nothing is cached across requests.
 //!   A slow name holds up only its own builder's entries. System DNS lookups
 //!   run on blocking threads, at most [`MAX_CONCURRENT_DNS_LOOKUPS`] at once
 //!   process-wide, each counted until its thread is done, so lookups that
@@ -522,20 +523,19 @@ pub(crate) async fn forward(
     }
 
     let deadline = tokio::time::Instant::now() + egress.batch_deadline;
-    // Each builder's checked addresses, resolved when its first entry is
-    // submitted and shared by the rest; dropped with the batch.
-    let checked = CheckedAddresses::default();
+    // Each builder's client, built from its checked addresses when its first
+    // entry is submitted and shared by the rest; dropped with the batch.
+    let clients = BuilderClients::default();
     let run = async {
         // Consumed by value: a closure over borrowed items makes the handler's
         // future fail to be `Send` (a higher-ranked lifetime axum cannot name).
         let mut submissions = stream::iter(pending)
             .map(|(index, target)| {
                 let entry = &entries[index];
-                let checked = &checked;
+                let clients = &clients;
                 async move {
                     let outcome = async {
-                        let addresses = checked.of(egress, &target.authority).await?;
-                        let client = client_for(egress, &target.authority, &addresses)?;
+                        let client = clients.of(egress, &target.authority).await?;
                         submit(client, target.endpoint, entry).await
                     }
                     .await;
@@ -649,31 +649,40 @@ fn host_of(host: &str) -> AuthorityHost {
     }
 }
 
-/// One batch's checked addresses per builder, each resolved and checked once,
-/// on first use, by [`check_addresses`]. A failure is kept too, so a builder
-/// whose name does not resolve is not asked about again for every entry.
+/// One batch's HTTP client per builder, each built once, on first use: its
+/// host resolved and checked by [`check_addresses`], then the client pinned
+/// to the addresses that passed ([`client_for`]). Every other entry for the
+/// same builder shares it, rather than building a client of its own. A
+/// failure is kept too, so a builder whose name does not resolve is not
+/// asked about again for every entry.
 ///
-/// Holds addresses only, never a client or a connection, and lives no longer
-/// than its batch: at most one entry per distinct builder in it.
+/// Lives no longer than its batch: at most one entry per distinct builder in
+/// it, and its clients, which keep no idle connection, are dropped with it.
 #[derive(Default)]
-struct CheckedAddresses(Mutex<HashMap<Authority, Arc<OnceCell<CheckedAddressesOf>>>>);
+struct BuilderClients(Mutex<HashMap<Authority, Arc<OnceCell<ClientOf>>>>);
 
 /// The addresses a builder may be connected to (empty for an IP literal,
 /// which is connected to as it is), or why it may not be.
 type CheckedAddressesOf = Result<Vec<SocketAddr>, Cow<'static, str>>;
 
-impl CheckedAddresses {
-    /// `authority`'s checked addresses. The first entry for a builder does
-    /// the lookup, and the others for it wait on that one; entries for other
-    /// builders do not.
-    async fn of(&self, egress: &BuilderEgress, authority: &Authority) -> CheckedAddressesOf {
+/// A builder's client for one batch, or why its entries cannot be submitted.
+type ClientOf = Result<reqwest::Client, Cow<'static, str>>;
+
+impl BuilderClients {
+    /// `authority`'s client. The first entry for a builder does the lookup
+    /// and builds the client, and the others for it wait on that one;
+    /// entries for other builders do not.
+    async fn of(&self, egress: &BuilderEgress, authority: &Authority) -> ClientOf {
         let cell = {
             let mut cells = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             cells.entry(authority.clone()).or_default().clone()
         };
-        cell.get_or_init(|| check_addresses(egress, authority))
-            .await
-            .clone()
+        cell.get_or_init(|| async {
+            let addresses = check_addresses(egress, authority).await?;
+            client_for(egress, authority, &addresses)
+        })
+        .await
+        .clone()
     }
 }
 
@@ -711,12 +720,12 @@ async fn check_addresses(egress: &BuilderEgress, authority: &Authority) -> Check
     }
 }
 
-/// An HTTP client for one request to `authority`, pinned to `addresses`, the
-/// ones [`check_addresses`] passed for its host.
+/// An HTTP client for one batch's requests to `authority`, pinned to
+/// `addresses`, the ones [`check_addresses`] passed for its host.
 ///
-/// Keeps no idle connection (`pool_max_idle_per_host(0)`), so the connection
-/// closes once its answer is read rather than lingering in a pool, and is
-/// dropped with its request.
+/// Keeps no idle connection (`pool_max_idle_per_host(0)`), so each request's
+/// connection closes once its answer is read rather than lingering in a
+/// pool; the client itself is dropped with its batch ([`BuilderClients`]).
 fn client_for(
     egress: &BuilderEgress,
     authority: &Authority,
@@ -1485,6 +1494,52 @@ mod tests {
         for name in ["a.test", "b.test", "unknown.test"] {
             assert_eq!(lookups[name], 1, "{name}");
         }
+    }
+
+    /// A batch builds one client per builder, on its first entry, and every
+    /// later entry for that builder gets that same client rather than a new
+    /// one: one cell per authority, whatever the number of entries, a
+    /// resolver asked once each, and a failure kept like a client.
+    #[tokio::test]
+    async fn a_batch_builds_one_client_per_builder() {
+        let lookups: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let counted = lookups.clone();
+        let resolver: Resolver = Arc::new(move |host: String, port: u16| {
+            *counted.lock().unwrap().entry(host.clone()).or_default() += 1;
+            Box::pin(async move {
+                if host == "unknown.test" {
+                    return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "unknown"));
+                }
+                Ok(vec![SocketAddr::new(loopback(), port)])
+            })
+        });
+        let policy = BuilderEgress {
+            resolver,
+            ..BuilderEgress::new(true)
+        };
+        let authority = |host: &str| Authority {
+            scheme: "http".to_owned(),
+            host: host_of(host),
+            port: 18_550,
+        };
+        let clients = BuilderClients::default();
+        for _ in 0..4 {
+            assert!(clients.of(&policy, &authority("a.test")).await.is_ok());
+            assert!(clients.of(&policy, &authority("b.test")).await.is_ok());
+            assert!(clients.of(&policy, &authority("127.0.0.1")).await.is_ok());
+            assert!(
+                clients
+                    .of(&policy, &authority("unknown.test"))
+                    .await
+                    .is_err()
+            );
+        }
+        let cells = clients.0.lock().unwrap();
+        assert_eq!(cells.len(), 4, "one cell per builder");
+        assert!(cells.values().all(|cell| cell.initialized()));
+        let lookups = lookups.lock().unwrap();
+        assert_eq!(lookups.len(), 3, "a literal is never resolved");
+        assert!(lookups.values().all(|&count| count == 1), "{lookups:?}");
     }
 
     /// The connection a submission opens is closed once its answer is read,

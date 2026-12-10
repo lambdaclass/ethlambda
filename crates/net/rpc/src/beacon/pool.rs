@@ -26,6 +26,7 @@
 //! without publishing it again.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use axum::{
     Extension, Router,
@@ -37,15 +38,15 @@ use axum::{
 };
 use ethlambda_blockchain::EventBus;
 use ethlambda_engine::EngineClient;
-use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
+use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::gossip::{
-    IgnoreReason, Outcome, RejectReason, aggregate, attestation,
+    IgnoreReason, Outcome, RejectReason, aggregate, attestation, signatures,
 };
 use ethlambda_storage::{CacheKey, Store};
 use ethlambda_types::{
     beacon::{
         containers::{
-            SignedAggregateAndProof,
+            BeaconState, SignedAggregateAndProof,
             electra::{self, SingleAttestation},
             gloas,
         },
@@ -63,7 +64,7 @@ use crate::beacon::{
     ApiError,
     admission::RpcAdmission,
     decode_list, emit_accepted,
-    submissions::{Kind, Reservation, SubmissionLedger},
+    submissions::{self, Kind, Reservation, SubmissionLedger, TryClaim},
     validator::{require_execution_client, require_validated},
 };
 use crate::shared::content::{Encoding, with_consensus_version};
@@ -111,36 +112,46 @@ async fn post_pool_attestations(
     };
     let ledger = SubmissionLedger::of(ledger);
     let admission = RpcAdmission::of(admission);
+    let events = events.as_deref();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0);
 
     // The checks that read only the message and the clock, and the ledger's
-    // record of what this API already published, before anything costs a
-    // pairing.
+    // record of what this API already published (read under one lock for the
+    // whole batch), before anything costs a pairing.
+    let data_roots: Vec<Root> = attestations
+        .iter()
+        .map(|attestation| attestation.data.hash_tree_root())
+        .collect();
+    let held = ledger.check_all(
+        Kind::Attestation,
+        attestations
+            .iter()
+            .zip(&data_roots)
+            .map(|(attestation, root)| {
+                let key = (attestation.data.target.epoch, attestation.attester_index);
+                (key.0, key.1, *root)
+            }),
+    );
     let mut failures = Vec::new();
     let mut pending = Vec::new();
-    for (index, attestation) in attestations.into_iter().enumerate() {
+    for (index, ((attestation, data_root), held)) in attestations
+        .into_iter()
+        .zip(data_roots)
+        .zip(held)
+        .enumerate()
+    {
         let slot = attestation.data.slot;
         let validator = attestation.attester_index;
-        let data_root = attestation.data.hash_tree_root();
         let cheap = if header_matches_slot(&store, header_fork, slot) {
             attestation::cheap_checks(&no_seen_votes(), &store, &attestation, now_ms)
                 .map_err(failure_message)
         } else {
             Err("Eth-Consensus-Version does not match the attestation slot's fork".into())
         };
-        let held = cheap.and_then(|()| {
-            ledger
-                .check(
-                    Kind::Attestation,
-                    attestation.data.target.epoch,
-                    validator,
-                    data_root,
-                )
-                .map_err(Cow::Borrowed)
-        });
+        let held = cheap.and_then(|()| held.map_err(Cow::Borrowed));
         match held {
             Ok(Reservation::Fresh(_)) => pending.push((index, attestation, data_root, false)),
             // Published by an earlier request but not pooled (the pool had no
@@ -162,8 +173,10 @@ async fn post_pool_attestations(
         }
     }
 
-    // The checks against the voted block's state, signature first, on the
-    // blocking pool under the API's submission gate.
+    // The checks against the voted blocks' states, on the blocking pool under
+    // the API's submission gate, every signature of a window of the batch
+    // (at most `MAX_BATCH_STATES` voted blocks) verified together
+    // (`check_against_vote_states`).
     let checked = {
         let store = store.clone();
         let batch: Vec<_> = pending
@@ -172,12 +185,7 @@ async fn post_pool_attestations(
             .collect();
         admission
             .submission_jobs
-            .run_blocking(move || {
-                batch
-                    .iter()
-                    .map(|attestation| check_against_vote_state(&store, attestation))
-                    .collect::<Vec<_>>()
-            })
+            .run_blocking(move || check_against_vote_states(&store, &batch))
             .await
     };
     let checked = match checked {
@@ -185,97 +193,330 @@ async fn post_pool_attestations(
         Err(err) => return err.into_response(),
     };
 
-    // Claim, check the pool has room, publish, commit, with no `.await` once
-    // the claim exists, so neither a failed publish, a full pool nor a
-    // cancelled request leaves a claim behind; only then is the attestation
-    // pooled, marked live and reported. Taking the claim may await another
-    // request's in-flight publish of the identical attestation, before this
-    // one holds anything.
+    // What the checks passed, in request order. A repeat of a published
+    // attestation is a success, whatever its checks say now; it is only
+    // pooled. Every other one is claimed, published and pooled.
+    let mut later_failures = Vec::new();
+    let mut steps = std::collections::VecDeque::new();
     for ((index, attestation, data_root, published), verdict) in pending.into_iter().zip(checked) {
         let slot = attestation.data.slot;
         let validator = attestation.attester_index;
-        let epoch = attestation.data.target.epoch;
         let checked = match verdict {
             Ok(checked) => checked,
-            // A repeat of a published attestation is a success, whatever its
-            // checks say now; it is only not pooled.
             Err(message) if published => {
                 debug!(%slot, validator, reason = %message, "Published attestation not pooled on retry");
                 continue;
             }
             Err(message) => {
                 warn!(%slot, validator, reason = %message, "Refused a submitted attestation");
-                failures.push(Failure { index, message });
+                later_failures.push(Failure { index, message });
                 continue;
             }
         };
         if published {
             debug!(%slot, validator, "Attestation already published; pooling it only");
-            pool_published_attestation(&store, &attestation, &checked);
-            continue;
-        }
-        let claim = match ledger
-            .claim(Kind::Attestation, epoch, validator, data_root)
-            .await
-        {
-            Ok(Reservation::Fresh(Some(claim))) => claim,
-            Ok(Reservation::Fresh(None) | Reservation::AlreadyPublished) => {
-                debug!(%slot, validator, "Attestation already published; not republishing");
-                pool_published_attestation(&store, &attestation, &checked);
-                continue;
-            }
-            Err(message) => {
-                failures.push(Failure {
-                    index,
-                    message: message.into(),
-                });
-                continue;
-            }
-        };
-        // A pool with no room for the vote refuses it before it goes out:
-        // published but never pooled, this node's aggregators and blocks
-        // would miss it, and the ledger would answer every retry as done.
-        // Dropping the claim gives the key back.
-        if !store
-            .attestation_pool()
-            .has_budget_for_attestation(&attestation, checked.committee_len)
-        {
-            drop(claim);
-            warn!(%slot, validator, "Refused a submitted attestation: the attestation pool is full");
-            failures.push(Failure {
+            steps.push_back((index, AttestationStep::PoolOnly(attestation, checked)));
+        } else {
+            steps.push_back((
                 index,
-                message: POOL_FULL.into(),
-            });
-            continue;
+                AttestationStep::Claim(attestation, data_root, checked),
+            ));
         }
-        if p2p
-            .publish_beacon_attestation(checked.subnet_id, attestation.clone())
-            .is_err()
-        {
-            failures.push(Failure {
-                index,
-                message: "the network actor is not running".into(),
-            });
-            continue;
-        }
-        claim.commit();
-        // Live for liveness too: gossip never delivers this node its own
-        // validator clients' messages, so this is where it sees them.
-        store.observed_liveness().record(epoch, validator);
-        // Pooled as well as published, for the same reason: without this an
-        // aggregator served by this node would miss its own client's votes.
-        pool_published_attestation(&store, &attestation, &checked);
-        // The `(from P2P or API)` half of `single_attestation`.
-        emit_accepted(events.as_deref(), || {
-            GossipEvent::SingleAttestation(Box::new(attestation))
-        });
-        debug!(%slot, validator, "Accepted attestation for gossip");
     }
 
+    // Settled strictly in request order, so the pool's room and the ledger's
+    // go to the earlier attestation, as with one attestation at a time. The
+    // attestations are taken in runs: up to (not including) the first that
+    // repeats an `(target epoch, attester)` of its run, whose earlier vote
+    // must settle first. A run's claims are taken under one lock of the
+    // ledger, up to the first one that cannot be answered without waiting
+    // (the identical vote in flight for another request, or a full ledger).
+    // Everything before that one settles under one lock of the pool, its
+    // claims committed or given back; only then, holding no claim, does that
+    // one take the one-at-a-time path, which may wait for the other request,
+    // and the rest of its run follows. Every step's ledger key is taken once,
+    // and each pass claims from a slice of them, so a ledger that refuses
+    // every run's first claim still costs one look per step, not a rescan of
+    // the rest of the batch.
+    let keys: Vec<_> = steps.iter().map(|(_, step)| step.claim_key()).collect();
+    let mut cursor = 0;
+    let mut run_end = 0;
+    while !steps.is_empty() {
+        // What is left of a run after its blocked step repeats no key of its
+        // own, so a run is measured only once it has been settled whole.
+        if cursor == run_end {
+            run_end = cursor
+                + submissions::distinct_run_len(
+                    keys[cursor..]
+                        .iter()
+                        .map(|key| key.map(|(epoch, validator, _)| (epoch, validator))),
+                );
+        }
+        let run_keys = keys[cursor..run_end].iter().flatten().copied();
+        let mut claims = ledger
+            .try_claim_prefix(Kind::Attestation, run_keys)
+            .into_iter();
+        let mut batch = Vec::new();
+        let mut blocked = None;
+        while cursor < run_end {
+            let Some((index, step)) = steps.pop_front() else {
+                break;
+            };
+            cursor += 1;
+            let AttestationStep::Claim(attestation, data_root, checked) = step else {
+                batch.push((index, step));
+                continue;
+            };
+            let slot = attestation.data.slot;
+            let validator = attestation.attester_index;
+            match claims.next() {
+                Some(TryClaim::Settled(Ok(Reservation::Fresh(Some(claim))))) => {
+                    batch.push((index, AttestationStep::Publish(attestation, checked, claim)));
+                }
+                Some(TryClaim::Settled(Ok(
+                    Reservation::Fresh(None) | Reservation::AlreadyPublished,
+                ))) => {
+                    debug!(%slot, validator, "Attestation already published; not republishing");
+                    batch.push((index, AttestationStep::PoolOnly(attestation, checked)));
+                }
+                Some(TryClaim::Settled(Err(message))) => {
+                    later_failures.push(Failure {
+                        index,
+                        message: message.into(),
+                    });
+                }
+                Some(TryClaim::InFlight | TryClaim::Full) | None => {
+                    blocked = Some((index, attestation, data_root, checked));
+                    break;
+                }
+            }
+        }
+
+        // Check the pool has room, publish and pool, under one lock of the
+        // pool for the run, with no `.await` while a claim exists; then the
+        // claims committed together and every accepted attester marked live
+        // under one lock. Each budget check sees the run's earlier inserts,
+        // and no gossip insert can fill the pool between a check and its
+        // insert.
+        let accepted = publish_attestation_batch(&store, &p2p, batch, &mut later_failures);
+        for attestation in accepted {
+            // The `(from P2P or API)` half of `single_attestation`.
+            emit_accepted(events, GossipEventKind::SingleAttestation, || {
+                GossipEvent::SingleAttestation(Box::new(attestation))
+            });
+        }
+
+        if let Some((index, attestation, data_root, checked)) = blocked
+            && let Err(failure) = claim_and_publish_attestation(
+                &store,
+                &p2p,
+                &ledger,
+                events,
+                index,
+                attestation,
+                data_root,
+                checked,
+            )
+            .await
+        {
+            later_failures.push(failure);
+        }
+    }
+
+    // The checks' failures in request order after the cheap ones, as one
+    // attestation at a time would list them.
+    later_failures.sort_by_key(|failure| failure.index);
+    failures.extend(later_failures);
     batch_response(
         failures,
         "some attestations failed validation and were not published",
     )
+}
+
+/// What [`post_pool_attestations`] does with one checked attestation.
+enum AttestationStep {
+    /// Already published: pooled, never republished.
+    PoolOnly(SingleAttestation, attestation::CheckedAttestation),
+    /// To be claimed with the rest of its run, by its data root.
+    Claim(SingleAttestation, Root, attestation::CheckedAttestation),
+    /// Claimed: to be published and pooled.
+    Publish(
+        SingleAttestation,
+        attestation::CheckedAttestation,
+        crate::beacon::submissions::Claim,
+    ),
+}
+
+impl AttestationStep {
+    /// The ledger key `(target epoch, attester, data root)` this step is
+    /// still to claim, if any.
+    fn claim_key(&self) -> Option<(u64, ValidatorIndex, Root)> {
+        match self {
+            Self::Claim(attestation, data_root, _) => Some((
+                attestation.data.target.epoch,
+                attestation.attester_index,
+                *data_root,
+            )),
+            Self::PoolOnly(..) | Self::Publish(..) => None,
+        }
+    }
+}
+
+/// The pool's half of [`post_pool_attestations`] for a batch whose claims
+/// are taken, in request order, under one lock of the pool: a claimed
+/// attestation the pool has room for is published and pooled, one it has no
+/// room for is refused before it goes out, and an already published one is
+/// only pooled. Then, with the pool released, the claims of everything
+/// published are committed together, refused claims are given back, and
+/// every published attester is marked live, one lock per target epoch.
+///
+/// Returns what was published, in request order, for its events.
+fn publish_attestation_batch(
+    store: &Store,
+    p2p: &RpcToP2PRef,
+    batch: Vec<(usize, AttestationStep)>,
+    failures: &mut Vec<Failure>,
+) -> Vec<SingleAttestation> {
+    let mut committed = Vec::new();
+    let mut given_back = Vec::new();
+    let mut accepted = Vec::new();
+    {
+        let mut pool = store.attestation_pool();
+        for (index, step) in batch {
+            match step {
+                AttestationStep::PoolOnly(attestation, checked) => {
+                    pool_into(&mut pool, &attestation, &checked);
+                }
+                AttestationStep::Publish(attestation, checked, claim) => {
+                    let slot = attestation.data.slot;
+                    let validator = attestation.attester_index;
+                    // A pool with no room for the vote refuses it before it
+                    // goes out: published but never pooled, this node's
+                    // aggregators and blocks would miss it, and the ledger
+                    // would answer every retry as done. Giving the claim back
+                    // frees the key.
+                    if !pool.has_budget_for_attestation(&attestation, checked.committee_len) {
+                        given_back.push(claim);
+                        warn!(%slot, validator, "Refused a submitted attestation: the attestation pool is full");
+                        failures.push(Failure {
+                            index,
+                            message: POOL_FULL.into(),
+                        });
+                        continue;
+                    }
+                    if p2p
+                        .publish_beacon_attestation(checked.subnet_id, attestation.clone())
+                        .is_err()
+                    {
+                        given_back.push(claim);
+                        failures.push(Failure {
+                            index,
+                            message: "the network actor is not running".into(),
+                        });
+                        continue;
+                    }
+                    // Pooled as well as published: without this an aggregator
+                    // served by this node would miss its own client's votes.
+                    // The room was checked under this same lock.
+                    pool.insert(
+                        &attestation,
+                        checked.committee_position,
+                        checked.committee_len,
+                    );
+                    committed.push(claim);
+                    debug!(%slot, validator, "Accepted attestation for gossip");
+                    accepted.push(attestation);
+                }
+                AttestationStep::Claim(..) => {}
+            }
+        }
+    }
+    // Outside the pool's lock: both take the ledger's.
+    drop(given_back);
+    crate::beacon::submissions::Claim::commit_all(committed);
+    // Live for liveness too: gossip never delivers this node its own
+    // validator clients' messages, so this is where it sees them.
+    let mut by_epoch: std::collections::BTreeMap<u64, Vec<ValidatorIndex>> = Default::default();
+    for attestation in &accepted {
+        by_epoch
+            .entry(attestation.data.target.epoch)
+            .or_default()
+            .push(attestation.attester_index);
+    }
+    for (epoch, validators) in by_epoch {
+        store.observed_liveness().record_all(epoch, validators);
+    }
+    accepted
+}
+
+/// One attestation's claim, room check, publish and acceptance, on its own:
+/// for one its run could not claim without waiting, because another request
+/// holds the identical vote in flight or the ledger had no room until the
+/// claims before it settled. Taking the claim may await the identical
+/// attestation's in-flight publish, before this request holds any claim;
+/// from the claim on there is no `.await`, so neither a failed publish, a
+/// full pool nor a cancelled request leaves a claim behind.
+#[allow(clippy::too_many_arguments)]
+async fn claim_and_publish_attestation(
+    store: &Store,
+    p2p: &RpcToP2PRef,
+    ledger: &SubmissionLedger,
+    events: Option<&EventBus>,
+    index: usize,
+    attestation: SingleAttestation,
+    data_root: Root,
+    checked: attestation::CheckedAttestation,
+) -> Result<(), Failure> {
+    let slot = attestation.data.slot;
+    let validator = attestation.attester_index;
+    let epoch = attestation.data.target.epoch;
+    let claim = match ledger
+        .claim(Kind::Attestation, epoch, validator, data_root)
+        .await
+    {
+        Ok(Reservation::Fresh(Some(claim))) => claim,
+        Ok(Reservation::Fresh(None) | Reservation::AlreadyPublished) => {
+            debug!(%slot, validator, "Attestation already published; not republishing");
+            pool_published_attestation(store, &attestation, &checked);
+            return Ok(());
+        }
+        Err(message) => {
+            return Err(Failure {
+                index,
+                message: message.into(),
+            });
+        }
+    };
+    // A pool with no room for the vote refuses it before it goes out (see
+    // `publish_attestation_batch`). Dropping the claim gives the key back.
+    if !store
+        .attestation_pool()
+        .has_budget_for_attestation(&attestation, checked.committee_len)
+    {
+        drop(claim);
+        warn!(%slot, validator, "Refused a submitted attestation: the attestation pool is full");
+        return Err(Failure {
+            index,
+            message: POOL_FULL.into(),
+        });
+    }
+    if p2p
+        .publish_beacon_attestation(checked.subnet_id, attestation.clone())
+        .is_err()
+    {
+        return Err(Failure {
+            index,
+            message: "the network actor is not running".into(),
+        });
+    }
+    claim.commit();
+    store.observed_liveness().record(epoch, validator);
+    pool_published_attestation(store, &attestation, &checked);
+    emit_accepted(events, GossipEventKind::SingleAttestation, || {
+        GossipEvent::SingleAttestation(Box::new(attestation))
+    });
+    debug!(%slot, validator, "Accepted attestation for gossip");
+    Ok(())
 }
 
 /// The failure a submission gets when the attestation pool has no room for
@@ -294,9 +535,16 @@ fn pool_published_attestation(
     attestation: &SingleAttestation,
     checked: &attestation::CheckedAttestation,
 ) {
-    let mut pool = store.attestation_pool();
+    pool_into(&mut store.attestation_pool(), attestation, checked);
+}
+
+/// [`pool_published_attestation`] into a pool whose lock the caller holds.
+fn pool_into(
+    pool: &mut ethlambda_storage::pools::AttestationPool,
+    attestation: &SingleAttestation,
+    checked: &attestation::CheckedAttestation,
+) {
     if !pool.has_budget_for_attestation(attestation, checked.committee_len) {
-        drop(pool);
         let slot = attestation.data.slot;
         let validator = attestation.attester_index;
         warn!(
@@ -319,15 +567,202 @@ fn no_seen_votes() -> attestation::SeenAttestations {
     attestation::SeenAttestations::new(std::num::NonZeroUsize::MIN)
 }
 
-/// Gossip's stateful rules for `attestation`, against the voted block's own
-/// post-state: the one in memory, or rebuilt from storage. A vote whose
-/// target epoch is past that state's lookahead is refused rather than judged
-/// by committees the state cannot give yet.
-fn check_against_vote_state(
+/// Gossip's stateful rules for every attestation of a batch, in order, each
+/// against the voted block's own post-state: the one in memory, or rebuilt
+/// from storage, read once per voted block within a window of the batch
+/// however many attestations vote for it. A vote whose target epoch is past
+/// that state's lookahead is refused rather than judged by committees the
+/// state cannot give yet.
+///
+/// The batch is checked in windows naming at most [`MAX_BATCH_STATES`]
+/// voted blocks each ([`state_windows`]), and a window's states are dropped
+/// before the next window loads any, so however many blocks a batch votes
+/// for, it holds at most that many states at once. An honest batch votes for
+/// one or two blocks and is one window.
+///
+/// Within a window, in two stages, as gossip orders its rules: first every
+/// attester's signature, all verified together (`signatures::settle`: one
+/// random-weighted pairing batch, falling back to one check at a time only
+/// when it fails); then, only for the attestations whose signature verified,
+/// the committee, subnet, ancestry and payload-status rules, which check no
+/// signature. So a forged attestation costs no committee derivation, and
+/// each verdict is exactly the one [`attestation::checks_against_vote_state`]
+/// gives one attestation at a time.
+fn check_against_vote_states(
     store: &Store,
-    attestation: &SingleAttestation,
-) -> Result<attestation::CheckedAttestation, Cow<'static, str>> {
-    let root = attestation.data.beacon_block_root;
+    attestations: &[SingleAttestation],
+) -> Vec<Result<attestation::CheckedAttestation, Cow<'static, str>>> {
+    let mut verdicts: Vec<Option<Result<attestation::CheckedAttestation, Cow<'static, str>>>> =
+        attestations.iter().map(|_| None).collect();
+    let roots = attestations
+        .iter()
+        .map(|attestation| attestation.data.beacon_block_root);
+    for window in state_windows(roots) {
+        check_window_against_vote_states(store, attestations, window, &mut verdicts);
+    }
+    verdicts
+        .into_iter()
+        .map(|verdict| {
+            verdict.unwrap_or_else(|| Err("the attestation's checks did not complete".into()))
+        })
+        .collect()
+}
+
+/// [`check_against_vote_states`] for the attestations at `window`'s
+/// positions, which vote for at most [`MAX_BATCH_STATES`] blocks. Every
+/// state it loads is dropped when it returns.
+fn check_window_against_vote_states(
+    store: &Store,
+    attestations: &[SingleAttestation],
+    window: std::ops::Range<usize>,
+    verdicts: &mut [Option<Result<attestation::CheckedAttestation, Cow<'static, str>>>],
+) {
+    let mut states: BatchStateCache<Result<Arc<BeaconState>, Cow<'static, str>>> =
+        BatchStateCache::new();
+    let mut unverified = Vec::new();
+    let mut waiting = Vec::new();
+    for position in window {
+        let attestation = &attestations[position];
+        let root = attestation.data.beacon_block_root;
+        let state = match states.get(&root) {
+            Some(state) => state.clone(),
+            None => {
+                let state = vote_state(store, root);
+                states.insert(root, state.clone());
+                state
+            }
+        };
+        let state = match state {
+            Ok(state) => state,
+            Err(message) => {
+                verdicts[position] = Some(Err(message));
+                continue;
+            }
+        };
+        if attestation.data.target.epoch > compute_epoch_at_slot(state.slot()) + 1 {
+            verdicts[position] = Some(Err(
+                "the voted block is too far behind the target epoch to check".into(),
+            ));
+            continue;
+        }
+        match attestation::attester_signature_unverified(store, &state, attestation) {
+            Ok(held) => {
+                unverified.push(held);
+                waiting.push((position, state));
+            }
+            // Failed before its signature was checked; checked again where
+            // the rule stands, for the exact verdict.
+            Err(_) => {
+                verdicts[position] = Some(
+                    attestation::attester_signature(store, &state, attestation)
+                        .and_then(|verified| {
+                            attestation::checks_after_signature(
+                                store,
+                                &state,
+                                attestation,
+                                verified,
+                                None,
+                            )
+                        })
+                        .map_err(failure_message),
+                );
+            }
+        }
+    }
+    for ((position, state), verified) in waiting.into_iter().zip(signatures::settle(unverified)) {
+        let attestation = &attestations[position];
+        verdicts[position] = Some(
+            verified
+                .and_then(|verified| {
+                    attestation::checks_after_signature(store, &state, attestation, verified, None)
+                })
+                .map_err(failure_message),
+        );
+    }
+}
+
+/// The most voted-block states one submission batch holds at once.
+///
+/// The store keeps a bounded cache of the states consensus needs; a batch
+/// that kept every voted block's state it read until its last check would
+/// pin as many as it names, cached or rebuilt, outside that bound, on behalf
+/// of a request nobody has authenticated yet. An honest batch votes for the
+/// head, or for the head and its parent around a slot boundary, so this
+/// bound costs it nothing.
+pub(crate) const MAX_BATCH_STATES: usize = 4;
+
+/// The consecutive windows of a batch whose items name `roots`, in order,
+/// each naming at most [`MAX_BATCH_STATES`] distinct roots: a window ends
+/// before the item that would name one more. Together they cover every
+/// position once; an empty batch has none.
+fn state_windows(roots: impl IntoIterator<Item = Root>) -> Vec<std::ops::Range<usize>> {
+    let mut windows = Vec::new();
+    let mut named: Vec<Root> = Vec::with_capacity(MAX_BATCH_STATES);
+    let mut start = 0;
+    let mut len = 0;
+    for (position, root) in roots.into_iter().enumerate() {
+        if !named.contains(&root) {
+            if named.len() == MAX_BATCH_STATES {
+                windows.push(start..position);
+                named.clear();
+                start = position;
+            }
+            named.push(root);
+        }
+        len = position + 1;
+    }
+    if start < len {
+        windows.push(start..len);
+    }
+    windows
+}
+
+/// A request's voted-block states (or why one could not be read), by block
+/// root, never more than [`MAX_BATCH_STATES`] of them: inserting another
+/// evicts the oldest. Used for one [`state_windows`] window at a time, which
+/// never names more, so within a window nothing is evicted and every block is
+/// read once.
+struct BatchStateCache<V> {
+    /// Oldest first.
+    entries: Vec<(Root, V)>,
+}
+
+impl<V> BatchStateCache<V> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(MAX_BATCH_STATES),
+        }
+    }
+
+    fn get(&self, root: &Root) -> Option<&V> {
+        self.entries
+            .iter()
+            .find(|(held, _)| held == root)
+            .map(|(_, value)| value)
+    }
+
+    /// Holds `value` for `root`, replacing what `root` held, and otherwise
+    /// evicting the oldest entry when [`MAX_BATCH_STATES`] are held already.
+    fn insert(&mut self, root: Root, value: V) {
+        if let Some(entry) = self.entries.iter_mut().find(|(held, _)| *held == root) {
+            entry.1 = value;
+            return;
+        }
+        if self.entries.len() == MAX_BATCH_STATES {
+            self.entries.remove(0);
+        }
+        self.entries.push((root, value));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// The voted block's post-state for an attestation's checks: the one in
+/// memory, or rebuilt from storage.
+fn vote_state(store: &Store, root: Root) -> Result<Arc<BeaconState>, Cow<'static, str>> {
     let held = store.try_has_block(&root).map_err(|err| {
         warn!(%err, "Reading a voted block failed");
         Cow::Borrowed("the voted block could not be read")
@@ -335,21 +770,16 @@ fn check_against_vote_state(
     if !held {
         return Err("the voted block is unknown to this node".into());
     }
-    let state = match store.cached_state(CacheKey::BlockState(root)) {
-        Some(state) => state,
+    match store.cached_state(CacheKey::BlockState(root)) {
+        Some(state) => Ok(state),
         None => store
             .get_state(&root)
             .map_err(|err| {
                 warn!(%err, "Reading a voted block's state failed");
                 Cow::Borrowed("the voted block's state could not be read")
             })?
-            .ok_or("the voted block's state is not available")?,
-    };
-    if attestation.data.target.epoch > compute_epoch_at_slot(state.slot()) + 1 {
-        return Err("the voted block is too far behind the target epoch to check".into());
+            .ok_or_else(|| "the voted block's state is not available".into()),
     }
-    attestation::checks_against_vote_state(store, &state, attestation, None)
-        .map_err(failure_message)
 }
 
 /// Why a submitted attestation failed a gossip rule, in words a validator
@@ -473,9 +903,13 @@ pub(crate) fn batch_response(failures: Vec<Failure>, message: &'static str) -> R
 /// aggregator for the same target epoch is refused before it goes out.
 ///
 /// The body is decoded and every aggregate checked (three signatures each)
-/// on the blocking pool under the API's submission gate. Then, per aggregate,
-/// claim, publish and only then accept (`beacon::submissions`): only once the
-/// publish was handed to the network actor is the claim committed, the
+/// on the blocking pool under the API's submission gate, every signature of
+/// a window of the batch (at most [`MAX_BATCH_STATES`] voted blocks; one for
+/// an honest batch) verified together, each refusal still the one an
+/// aggregate checked alone gets. Then claim, publish and only then accept
+/// (`beacon::submissions`), the batch's claims under one lock of the ledger
+/// and its publishes and pool inserts under one lock of the pool: only once
+/// the publish was handed to the network actor is the claim committed, the
 /// aggregator and its attesters marked live and the aggregate pooled for
 /// block production, so a failed publish leaves nothing behind and a retry
 /// is published afresh. An aggregate the attestation pool has no room for is
@@ -508,100 +942,311 @@ async fn post_aggregate_and_proofs(
         Ok(Err(err)) | Err(err) => return err.into_response(),
     };
 
+    // What the checks passed, in request order: an aggregate already
+    // published is only pooled, every other valid one claimed, published
+    // and pooled.
     let mut failures = Vec::new();
-    for (index, aggregate, verdict) in checked {
+    let mut steps = std::collections::VecDeque::new();
+    for (index, aggregate, root, verdict) in checked {
         let slot = aggregate.slot();
         let aggregator = aggregate.aggregator_index();
-        let attesting_indices = match verdict {
-            AggregateVerdict::Valid(attesting_indices) => attesting_indices,
+        match verdict {
             // The ledger knows an aggregate by its signed container's root, so
             // this is byte for byte the one validated and published: pooled
             // if it is not yet (the pool had no room then), never republished.
             AggregateVerdict::AlreadyPublished => {
                 debug!(%slot, aggregator, "Aggregate already published; not republishing");
-                pool_published_aggregate(&store, &aggregate);
-                continue;
+                steps.push_back((index, AggregateStep::PoolOnly(aggregate)));
             }
-            AggregateVerdict::Refused(message) => {
-                failures.push(Failure {
-                    index,
-                    message: message.into(),
-                });
-                continue;
-            }
-        };
-        let (epoch, _root) = aggregate.target();
-        // Gossip's first aggregate per aggregator and target epoch, across
-        // this API's requests: a different aggregate from the same
-        // aggregator is refused before it goes out, the identical one is
-        // answered as published. Claim, publish, commit, with no `.await`
-        // once the claim exists.
-        let root = aggregate_root(&aggregate);
-        let claim = match ledger.claim(Kind::Aggregate, epoch, aggregator, root).await {
-            Ok(Reservation::Fresh(Some(claim))) => claim,
-            Ok(Reservation::Fresh(None) | Reservation::AlreadyPublished) => {
-                debug!(%slot, aggregator, "Aggregate already published; not republishing");
-                pool_published_aggregate(&store, &aggregate);
-                continue;
-            }
-            Err(message) => {
-                warn!(%slot, aggregator, reason = message, "Refused a submitted aggregate");
-                failures.push(Failure {
-                    index,
-                    message: message.into(),
-                });
-                continue;
-            }
-        };
-        // The pool holds electra's shape, which a gloas aggregate converts
-        // to. Taken before the publish, which consumes the aggregate.
-        let pooled = pooled_shape(&aggregate);
-        // A pool with no room for the aggregate refuses it before it goes
-        // out: published but never pooled, this node's blocks would miss it,
-        // and the ledger would answer every retry as done. Dropping the
-        // claim gives the key back.
-        if pooled
-            .as_ref()
-            .is_some_and(|pooled| !store.attestation_pool().has_budget_for_aggregate(pooled))
-        {
-            drop(claim);
-            warn!(%slot, aggregator, "Refused a submitted aggregate: the attestation pool is full");
-            failures.push(Failure {
+            AggregateVerdict::Refused(message) => failures.push(Failure {
                 index,
-                message: POOL_FULL.into(),
-            });
-            continue;
+                message: message.into(),
+            }),
+            AggregateVerdict::Valid(attesting_indices) => {
+                steps.push_back((
+                    index,
+                    AggregateStep::Claim(aggregate, attesting_indices, root),
+                ));
+            }
         }
-        // The chain actor applies the attesting indices the checks resolved,
-        // once the network actor hands them over with the aggregate.
-        if p2p
-            .publish_beacon_aggregate(aggregate, attesting_indices.clone())
-            .is_err()
-        {
-            // Dropping the claim gives the key back: a retry is published.
-            drop(claim);
-            failures.push(Failure {
-                index,
-                message: "the network actor is not running".into(),
-            });
-            continue;
-        }
-        claim.commit();
-        // Published: the aggregator and every attester its signature
-        // verified are live, as when P2P accepts a gossip aggregate, and the
-        // aggregate is recorded for block production, which packs the
-        // aggregates this node has validated.
-        let live = std::iter::once(aggregator).chain(attesting_indices.iter().copied());
-        store.observed_liveness().record_all(epoch, live);
-        if let Some(pooled) = pooled {
-            pool_aggregate(&store, pooled, slot, aggregator);
-        }
-        debug!(%slot, aggregator, "Accepted aggregate for gossip");
     }
+
+    // Settled strictly in request order, in runs, as `post_pool_attestations`
+    // settles its votes: a run ends before the first aggregate repeating an
+    // `(target epoch, aggregator)` of its own, its claims are taken under one
+    // lock of the ledger up to the first one that cannot be answered without
+    // waiting, everything before that one settles under one lock of the
+    // pool, and only then, holding no claim, does that one take the
+    // one-at-a-time path, the rest of its run following it. The keys are
+    // taken once and sliced per pass, as there, so a full ledger costs one
+    // look per aggregate.
+    let keys: Vec<_> = steps.iter().map(|(_, step)| step.claim_key()).collect();
+    let mut cursor = 0;
+    let mut run_end = 0;
+    while !steps.is_empty() {
+        if cursor == run_end {
+            run_end = cursor
+                + submissions::distinct_run_len(
+                    keys[cursor..]
+                        .iter()
+                        .map(|key| key.map(|(epoch, aggregator, _)| (epoch, aggregator))),
+                );
+        }
+        let run_keys = keys[cursor..run_end].iter().flatten().copied();
+        let mut claims = ledger
+            .try_claim_prefix(Kind::Aggregate, run_keys)
+            .into_iter();
+        let mut claimed = Vec::new();
+        let mut blocked = None;
+        while cursor < run_end {
+            let Some((index, step)) = steps.pop_front() else {
+                break;
+            };
+            cursor += 1;
+            let AggregateStep::Claim(aggregate, attesting_indices, root) = step else {
+                claimed.push((index, step));
+                continue;
+            };
+            let slot = aggregate.slot();
+            let aggregator = aggregate.aggregator_index();
+            match claims.next() {
+                Some(TryClaim::Settled(Ok(Reservation::Fresh(Some(claim))))) => {
+                    claimed.push((
+                        index,
+                        AggregateStep::Publish(aggregate, attesting_indices, claim),
+                    ));
+                }
+                Some(TryClaim::Settled(Ok(
+                    Reservation::Fresh(None) | Reservation::AlreadyPublished,
+                ))) => {
+                    debug!(%slot, aggregator, "Aggregate already published; not republishing");
+                    claimed.push((index, AggregateStep::PoolOnly(aggregate)));
+                }
+                Some(TryClaim::Settled(Err(message))) => {
+                    warn!(%slot, aggregator, reason = message, "Refused a submitted aggregate");
+                    failures.push(Failure {
+                        index,
+                        message: message.into(),
+                    });
+                }
+                Some(TryClaim::InFlight | TryClaim::Full) | None => {
+                    blocked = Some((index, aggregate, attesting_indices, root));
+                    break;
+                }
+            }
+        }
+        publish_aggregate_batch(&store, &p2p, claimed, &mut failures);
+        if let Some((index, aggregate, attesting_indices, root)) = blocked
+            && let Err(failure) = claim_and_publish_aggregate(
+                &store,
+                &p2p,
+                &ledger,
+                index,
+                aggregate,
+                attesting_indices,
+                root,
+            )
+            .await
+        {
+            failures.push(failure);
+        }
+    }
+    // In request order, as one aggregate at a time would list them.
+    failures.sort_by_key(|failure| failure.index);
     batch_response(
         failures,
         "some aggregates failed validation and were not published",
     )
+}
+
+/// What [`post_aggregate_and_proofs`] does with one checked aggregate.
+enum AggregateStep {
+    /// Already published: pooled, never republished.
+    PoolOnly(SignedAggregateAndProof),
+    /// To be claimed with the rest of its run; the attesting indices its
+    /// checks resolved, and its root ([`aggregate_root`]), hashed with them
+    /// on the blocking pool.
+    Claim(SignedAggregateAndProof, Vec<ValidatorIndex>, Root),
+    /// Claimed: to be published and pooled.
+    Publish(
+        SignedAggregateAndProof,
+        Vec<ValidatorIndex>,
+        crate::beacon::submissions::Claim,
+    ),
+}
+
+impl AggregateStep {
+    /// The ledger key `(target epoch, aggregator, root)` this step is still
+    /// to claim, if any.
+    fn claim_key(&self) -> Option<(u64, ValidatorIndex, Root)> {
+        match self {
+            Self::Claim(aggregate, _, root) => {
+                let (epoch, _) = aggregate.target();
+                Some((epoch, aggregate.aggregator_index(), *root))
+            }
+            Self::PoolOnly(_) | Self::Publish(..) => None,
+        }
+    }
+}
+
+/// The pool's half of [`post_aggregate_and_proofs`] for a batch whose claims
+/// are taken, in request order, under one lock of the pool: a claimed
+/// aggregate the pool has room for is published (with the attesting indices
+/// the chain actor applies) and pooled, one it has no room for is refused
+/// before it goes out, and an already published one is only pooled. Then,
+/// with the pool released, the claims of everything published are committed
+/// together, refused ones given back, and every aggregator and attester
+/// marked live, one lock per target epoch.
+fn publish_aggregate_batch(
+    store: &Store,
+    p2p: &RpcToP2PRef,
+    batch: Vec<(usize, AggregateStep)>,
+    failures: &mut Vec<Failure>,
+) {
+    let mut committed = Vec::new();
+    let mut given_back = Vec::new();
+    let mut live: std::collections::BTreeMap<u64, Vec<ValidatorIndex>> = Default::default();
+    {
+        let mut pool = store.attestation_pool();
+        for (index, step) in batch {
+            match step {
+                AggregateStep::PoolOnly(aggregate) => {
+                    if let Some(pooled) = pooled_shape(&aggregate) {
+                        pool_aggregate_into(
+                            &mut pool,
+                            pooled,
+                            aggregate.slot(),
+                            aggregate.aggregator_index(),
+                        );
+                    }
+                }
+                AggregateStep::Publish(aggregate, attesting_indices, claim) => {
+                    let slot = aggregate.slot();
+                    let aggregator = aggregate.aggregator_index();
+                    let (epoch, _) = aggregate.target();
+                    // The pool holds electra's shape, which a gloas aggregate
+                    // converts to. Taken before the publish, which consumes
+                    // the aggregate. A pool with no room for it refuses it
+                    // before it goes out: published but never pooled, this
+                    // node's blocks would miss it, and the ledger would
+                    // answer every retry as done.
+                    let pooled = pooled_shape(&aggregate);
+                    if pooled
+                        .as_ref()
+                        .is_some_and(|pooled| !pool.has_budget_for_aggregate(pooled))
+                    {
+                        given_back.push(claim);
+                        warn!(%slot, aggregator, "Refused a submitted aggregate: the attestation pool is full");
+                        failures.push(Failure {
+                            index,
+                            message: POOL_FULL.into(),
+                        });
+                        continue;
+                    }
+                    // The chain actor applies the attesting indices the
+                    // checks resolved, once the network actor hands them over
+                    // with the aggregate.
+                    if p2p
+                        .publish_beacon_aggregate(aggregate, attesting_indices.clone())
+                        .is_err()
+                    {
+                        given_back.push(claim);
+                        failures.push(Failure {
+                            index,
+                            message: "the network actor is not running".into(),
+                        });
+                        continue;
+                    }
+                    // Recorded for block production, which packs the
+                    // aggregates this node has validated. The room was
+                    // checked under this same lock.
+                    if let Some(pooled) = pooled {
+                        pool.insert_aggregate(pooled);
+                    }
+                    committed.push(claim);
+                    // Published: the aggregator and every attester its
+                    // signature verified are live, as when P2P accepts a
+                    // gossip aggregate.
+                    let validators = live.entry(epoch).or_default();
+                    validators.push(aggregator);
+                    validators.extend(attesting_indices);
+                    debug!(%slot, aggregator, "Accepted aggregate for gossip");
+                }
+                AggregateStep::Claim(..) => {}
+            }
+        }
+    }
+    // Outside the pool's lock: both take the ledger's.
+    drop(given_back);
+    crate::beacon::submissions::Claim::commit_all(committed);
+    for (epoch, validators) in live {
+        store.observed_liveness().record_all(epoch, validators);
+    }
+}
+
+/// One aggregate's claim, room check, publish and acceptance, on its own:
+/// for one its run could not claim without waiting, because another request
+/// holds the identical aggregate in flight or the ledger had no room until
+/// the claims before it settled. Claim, publish, commit, with no `.await`
+/// once the claim exists.
+async fn claim_and_publish_aggregate(
+    store: &Store,
+    p2p: &RpcToP2PRef,
+    ledger: &SubmissionLedger,
+    index: usize,
+    aggregate: SignedAggregateAndProof,
+    attesting_indices: Vec<ValidatorIndex>,
+    root: Root,
+) -> Result<(), Failure> {
+    let slot = aggregate.slot();
+    let aggregator = aggregate.aggregator_index();
+    let (epoch, _root) = aggregate.target();
+    let claim = match ledger.claim(Kind::Aggregate, epoch, aggregator, root).await {
+        Ok(Reservation::Fresh(Some(claim))) => claim,
+        Ok(Reservation::Fresh(None) | Reservation::AlreadyPublished) => {
+            debug!(%slot, aggregator, "Aggregate already published; not republishing");
+            pool_published_aggregate(store, &aggregate);
+            return Ok(());
+        }
+        Err(message) => {
+            warn!(%slot, aggregator, reason = message, "Refused a submitted aggregate");
+            return Err(Failure {
+                index,
+                message: message.into(),
+            });
+        }
+    };
+    let pooled = pooled_shape(&aggregate);
+    if pooled
+        .as_ref()
+        .is_some_and(|pooled| !store.attestation_pool().has_budget_for_aggregate(pooled))
+    {
+        drop(claim);
+        warn!(%slot, aggregator, "Refused a submitted aggregate: the attestation pool is full");
+        return Err(Failure {
+            index,
+            message: POOL_FULL.into(),
+        });
+    }
+    if p2p
+        .publish_beacon_aggregate(aggregate, attesting_indices.clone())
+        .is_err()
+    {
+        // Dropping the claim gives the key back: a retry is published.
+        drop(claim);
+        return Err(Failure {
+            index,
+            message: "the network actor is not running".into(),
+        });
+    }
+    claim.commit();
+    let live = std::iter::once(aggregator).chain(attesting_indices.iter().copied());
+    store.observed_liveness().record_all(epoch, live);
+    if let Some(pooled) = pooled {
+        pool_aggregate(store, pooled, slot, aggregator);
+    }
+    debug!(%slot, aggregator, "Accepted aggregate for gossip");
+    Ok(())
 }
 
 /// The electra-shaped attestation the pool holds for `aggregate`: its own
@@ -623,9 +1268,17 @@ fn pooled_shape(aggregate: &SignedAggregateAndProof) -> Option<electra::Attestat
 /// published but unpooled, which is logged, and a retry once room frees up
 /// pools it without publishing it again.
 fn pool_aggregate(store: &Store, pooled: electra::Attestation, slot: Slot, aggregator: u64) {
-    let mut pool = store.attestation_pool();
+    pool_aggregate_into(&mut store.attestation_pool(), pooled, slot, aggregator);
+}
+
+/// [`pool_aggregate`] into a pool whose lock the caller holds.
+fn pool_aggregate_into(
+    pool: &mut ethlambda_storage::pools::AttestationPool,
+    pooled: electra::Attestation,
+    slot: Slot,
+    aggregator: u64,
+) {
     if !pool.has_budget_for_aggregate(&pooled) {
-        drop(pool);
         warn!(
             %slot,
             aggregator,
@@ -658,8 +1311,9 @@ enum AggregateVerdict {
     Refused(&'static str),
 }
 
-/// One submitted aggregate's position, the aggregate, and its verdict.
-type CheckedAggregate = (usize, SignedAggregateAndProof, AggregateVerdict);
+/// One submitted aggregate's position, the aggregate, its root
+/// ([`aggregate_root`]), and its verdict.
+type CheckedAggregate = (usize, SignedAggregateAndProof, Root, AggregateVerdict);
 
 /// The identity of a submitted aggregate: its signed container's root.
 fn aggregate_root(aggregate: &SignedAggregateAndProof) -> Root {
@@ -672,9 +1326,10 @@ fn aggregate_root(aggregate: &SignedAggregateAndProof) -> Root {
 
 /// [`post_aggregate_and_proofs`]'s decode and checks, on the blocking pool.
 /// A body that does not decode fails the request; an aggregate that fails a
-/// check fails only itself. The ledger is read first, so an aggregate this
-/// API already published costs no check, and a different one from the same
-/// aggregator for the same target epoch is refused before any.
+/// check fails only itself. The ledger is read first, under one lock for the
+/// batch, so an aggregate this API already published costs no check, and a
+/// different one from the same aggregator for the same target epoch is
+/// refused before any.
 fn check_aggregates(
     store: &Store,
     ledger: &SubmissionLedger,
@@ -699,48 +1354,162 @@ fn check_aggregates(
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0);
     let capacity = std::num::NonZeroUsize::MIN;
+    // Every aggregate's root, hashed once here, on the blocking pool, and
+    // handed back with its verdict for the claims.
+    let roots: Vec<Root> = aggregates.iter().map(aggregate_root).collect();
+    // The ledger's record of every aggregate, under one lock.
+    let held = ledger.check_all(
+        Kind::Aggregate,
+        aggregates
+            .iter()
+            .zip(&roots)
+            .map(|(aggregate, root)| {
+                let (epoch, _) = aggregate.target();
+                (epoch, aggregate.aggregator_index(), *root)
+            })
+            .collect::<Vec<_>>(),
+    );
+    // The stateful checks resolve each aggregate's bits to the validators
+    // behind them, in two stages, as gossip orders its rules. First every
+    // aggregator's selection proof and envelope signature, all verified
+    // together (`signatures::settle`); then, only for the aggregates whose
+    // aggregator verified, the committee rules and the aggregate's own
+    // signature, verified together again. So a forged aggregator costs no
+    // committee derivation and no attester key. An aggregate whose stage
+    // fails with its signatures unverified is checked again with each
+    // signature verified where its rule stands, since one of them may be
+    // what fails first: each verdict is the one an aggregate checked alone
+    // gets.
+    //
+    // An aggregator that authenticated carries its vote block's state into
+    // the second stage, so the aggregates that pass the cheap checks go
+    // through both stages in windows naming at most `MAX_BATCH_STATES` vote
+    // blocks each (`state_windows`), one window's states dropped before the
+    // next's are read: however many blocks a batch votes for, it holds at
+    // most that many states at once.
+    let mut verdicts: Vec<Option<AggregateVerdict>> = aggregates.iter().map(|_| None).collect();
+    let mut stateful = Vec::new();
+    for (position, (aggregate, held)) in aggregates.iter().zip(held).enumerate() {
+        let slot = aggregate.slot();
+        let aggregator = aggregate.aggregator_index();
+        let seen = aggregate::SeenAggregates::new(capacity, capacity);
+        verdicts[position] = match held {
+            Ok(Reservation::AlreadyPublished) => Some(AggregateVerdict::AlreadyPublished),
+            Err(message) => {
+                warn!(%slot, aggregator, reason = message, "Refused a submitted aggregate");
+                Some(AggregateVerdict::Refused(message))
+            }
+            Ok(Reservation::Fresh(_)) if !header_matches_slot(store, header_fork, slot) => {
+                Some(AggregateVerdict::Refused(
+                    "Eth-Consensus-Version does not match the aggregate slot's fork",
+                ))
+            }
+            Ok(Reservation::Fresh(_)) => {
+                match aggregate::cheap_checks(&seen, store, aggregate, now_ms) {
+                    Ok(()) => {
+                        stateful.push(position);
+                        None
+                    }
+                    Err(outcome) => Some(aggregate_verdict(aggregate, Err(outcome))),
+                }
+            }
+        };
+    }
+    let vote_roots = stateful
+        .iter()
+        .map(|&position| aggregates[position].data().beacon_block_root);
+    for window in state_windows(vote_roots) {
+        check_aggregate_window(store, &aggregates, &stateful[window], &mut verdicts);
+    }
     Ok(aggregates
         .into_iter()
+        .zip(roots)
+        .zip(verdicts)
         .enumerate()
-        .map(|(index, aggregate)| {
-            let slot = aggregate.slot();
-            let aggregator = aggregate.aggregator_index();
-            let seen = aggregate::SeenAggregates::new(capacity, capacity);
-            let (epoch, _) = aggregate.target();
-            let held = ledger.check(
-                Kind::Aggregate,
-                epoch,
-                aggregator,
-                aggregate_root(&aggregate),
-            );
-            // The stateful checks resolve the aggregate's bits to the
-            // validators behind them.
-            let verdict = match held {
-                Ok(Reservation::AlreadyPublished) => AggregateVerdict::AlreadyPublished,
-                Err(message) => {
-                    warn!(%slot, aggregator, reason = message, "Refused a submitted aggregate");
-                    AggregateVerdict::Refused(message)
-                }
-                Ok(Reservation::Fresh(_)) if !header_matches_slot(store, header_fork, slot) => {
-                    AggregateVerdict::Refused(
-                        "Eth-Consensus-Version does not match the aggregate slot's fork",
-                    )
-                }
-                Ok(Reservation::Fresh(_)) => {
-                    match aggregate::cheap_checks(&seen, store, &aggregate, now_ms)
-                        .and_then(|()| aggregate::stateful_checks(store, &aggregate))
-                    {
-                        Ok(attesting_indices) => AggregateVerdict::Valid(attesting_indices),
-                        Err(outcome) => {
-                            warn!(%slot, aggregator, ?outcome, "Refused a submitted aggregate");
-                            AggregateVerdict::Refused("aggregate failed validation")
-                        }
-                    }
-                }
-            };
-            (index, aggregate, verdict)
+        .map(|(index, ((aggregate, root), verdict))| {
+            let verdict = verdict.unwrap_or(AggregateVerdict::Refused(
+                "the aggregate's checks did not complete",
+            ));
+            (index, aggregate, root, verdict)
         })
         .collect())
+}
+
+/// Both stateful stages of [`check_aggregates`] for the aggregates at
+/// `positions`, which passed the cheap checks and vote for at most
+/// [`MAX_BATCH_STATES`] blocks. Every state an authenticated aggregator
+/// carries is dropped when it returns.
+fn check_aggregate_window(
+    store: &Store,
+    aggregates: &[SignedAggregateAndProof],
+    positions: &[usize],
+    verdicts: &mut [Option<AggregateVerdict>],
+) {
+    let mut unverified = Vec::new();
+    let mut waiting = Vec::new();
+    let mut authenticated = Vec::new();
+    for &position in positions {
+        let aggregate = &aggregates[position];
+        match aggregate::aggregator_checks_unverified(store, aggregate) {
+            Ok(held) => {
+                unverified.push(held);
+                waiting.push(position);
+            }
+            // The cheap checks passed already, and read only the aggregate
+            // and the same clock: checked again with every signature
+            // verified where its rule stands, for the exact verdict.
+            Err(_) => match aggregate::aggregator_checks(store, aggregate) {
+                Ok(verified) => authenticated.push((position, verified)),
+                Err(outcome) => {
+                    verdicts[position] = Some(aggregate_verdict(aggregate, Err(outcome)));
+                }
+            },
+        }
+    }
+    for (position, settled) in waiting.into_iter().zip(signatures::settle(unverified)) {
+        match settled {
+            Ok(verified) => authenticated.push((position, verified)),
+            Err(outcome) => {
+                verdicts[position] = Some(aggregate_verdict(&aggregates[position], Err(outcome)));
+            }
+        }
+    }
+    let mut unverified = Vec::new();
+    let mut waiting = Vec::new();
+    for (position, verified) in authenticated {
+        let aggregate = &aggregates[position];
+        match aggregate::committee_checks_unverified(store, &verified, aggregate) {
+            Ok(held) => {
+                unverified.push(held);
+                waiting.push(position);
+            }
+            Err(_) => {
+                verdicts[position] = Some(aggregate_verdict(
+                    aggregate,
+                    aggregate::committee_checks(store, &verified, aggregate),
+                ));
+            }
+        }
+    }
+    for (position, settled) in waiting.into_iter().zip(signatures::settle(unverified)) {
+        verdicts[position] = Some(aggregate_verdict(&aggregates[position], settled));
+    }
+}
+
+/// What the checks' answer for `aggregate` makes of it.
+fn aggregate_verdict(
+    aggregate: &SignedAggregateAndProof,
+    checked: Result<Vec<ValidatorIndex>, Outcome>,
+) -> AggregateVerdict {
+    match checked {
+        Ok(attesting_indices) => AggregateVerdict::Valid(attesting_indices),
+        Err(outcome) => {
+            let slot = aggregate.slot();
+            let aggregator = aggregate.aggregator_index();
+            warn!(%slot, aggregator, ?outcome, "Refused a submitted aggregate");
+            AggregateVerdict::Refused("aggregate failed validation")
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1226,6 +1995,111 @@ mod tests {
         assert_eq!(json["failures"][0]["index"], 0);
         assert_eq!(json["failures"][0]["message"], "invalid signature");
         assert!(fixture.network.published.lock().unwrap().is_empty());
+    }
+
+    /// `attestation` with its data's source moved and signed again by its
+    /// attester: a different, equally valid vote for the same target epoch.
+    fn another_vote_of(fixture: &Fixture, attestation: &SingleAttestation) -> SingleAttestation {
+        let mut other = attestation.clone();
+        other.data.source.epoch += 1;
+        let domain = get_domain_from_schedule(
+            &fixture.store.config(),
+            &fixture.state,
+            DOMAIN_BEACON_ATTESTER,
+            other.data.target.epoch,
+        );
+        let signing_root = compute_signing_root(other.data.hash_tree_root(), domain);
+        other.signature = sign_for(other.attester_index as usize, signing_root);
+        other
+    }
+
+    /// The batch's signatures are verified together, and each failure is
+    /// still named exactly, at its own index: a forged signature among valid
+    /// ones, one that does not even decode, and one on an attestation that
+    /// would fail a later rule too (an attester outside its committee),
+    /// which reports its signature, the rule it fails first, as one
+    /// attestation at a time does. The valid ones are published and pooled.
+    #[tokio::test]
+    async fn a_batch_names_each_bad_signature_exactly() {
+        let fixture = fixture();
+        let good = attestation(&fixture, 0, 0);
+        let other = attestation(&fixture, 0, 1);
+        let mut forged = other.clone();
+        forged.signature = good.signature;
+        let mut undecodable = other.clone();
+        undecodable.signature = Default::default();
+        let committee = get_beacon_committee(&fixture.state, good.data.slot, 0).unwrap();
+        let outsider = (0..64u64)
+            .find(|index| !committee.contains(index))
+            .expect("a 64-validator epoch spreads validators over several slots");
+        let mut forged_outsider = good.clone();
+        forged_outsider.attester_index = outsider;
+
+        let (status, json) = submit(
+            &fixture,
+            &[forged, good.clone(), undecodable, forged_outsider],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let failures: Vec<(u64, String)> = json["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failure| {
+                (
+                    failure["index"].as_u64().unwrap(),
+                    failure["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        let invalid = "invalid signature".to_owned();
+        assert_eq!(
+            failures,
+            [(0, invalid.clone()), (2, invalid.clone()), (3, invalid)]
+        );
+        let published: Vec<SingleAttestation> = fixture
+            .network
+            .published
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, attestation)| attestation.clone())
+            .collect();
+        assert_eq!(published, std::slice::from_ref(&good));
+        assert!(fixture.store.attestation_pool().holds_vote(&good));
+        assert!(
+            fixture
+                .store
+                .observed_liveness()
+                .is_live(good.data.target.epoch, good.attester_index)
+        );
+
+        // The failures held nothing: the attester's own vote goes out next.
+        let (status, _) = submit(&fixture, std::slice::from_ref(&other)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fixture.network.published.lock().unwrap().len(), 2);
+    }
+
+    /// Two votes from one attester for one target epoch in one request are
+    /// judged in request order, as one request each would be: the identical
+    /// one again is a success that publishes nothing, a different one is
+    /// refused, and only the first goes out.
+    #[tokio::test]
+    async fn a_request_repeating_an_attester_is_judged_in_order() {
+        let fixture = fixture();
+        let first = attestation(&fixture, 0, 0);
+        let different = another_vote_of(&fixture, &first);
+        let (status, json) = submit(&fixture, &[first.clone(), first.clone(), different]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["failures"].as_array().unwrap().len(), 1);
+        assert_eq!(json["failures"][0]["index"], 2);
+        assert_eq!(
+            json["failures"][0]["message"],
+            "the validator already attested to this target epoch"
+        );
+        let published = fixture.network.published.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].1, first);
     }
 
     #[tokio::test]
@@ -1851,6 +2725,126 @@ mod tests {
         assert_eq!(attesting, members);
     }
 
+    /// The batch's signatures, three per aggregate, are verified together,
+    /// and each forgery is still refused alone at its own index: a forged
+    /// envelope signature and a forged aggregate signature beside a valid
+    /// aggregate leave the valid one published, with its aggregator and
+    /// attesters marked live, and nothing else.
+    #[tokio::test]
+    async fn a_batch_of_aggregates_refuses_each_forgery_alone() {
+        let fixture = fixture();
+        let slot = fixture.state.slot();
+        let committee = get_beacon_committee(&fixture.state, slot, 0).unwrap();
+        let votes: Vec<SingleAttestation> = (0..committee.len())
+            .map(|position| attestation(&fixture, 0, position))
+            .collect();
+        submit(&fixture, &votes).await;
+        let aggregate = fixture
+            .store
+            .attestation_pool()
+            .aggregate(votes[0].data.hash_tree_root(), slot, 0)
+            .unwrap();
+
+        let valid = signed_aggregate(&fixture, committee[1], aggregate.clone());
+        let mut forged_envelope = signed_aggregate(&fixture, committee[0], aggregate.clone());
+        forged_envelope.signature = valid.signature;
+        let mut wrong_signature = aggregate.clone();
+        wrong_signature.signature = votes[0].signature;
+        let forged_aggregate = signed_aggregate(&fixture, committee[0], wrong_signature);
+
+        let (status, json) = submit_aggregates(
+            &fixture,
+            &[forged_envelope, valid.clone(), forged_aggregate],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let indices: Vec<u64> = json["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failure| failure["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(indices, [0, 2]);
+        let published = fixture.network.aggregates.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].0, SignedAggregateAndProof::Electra(valid));
+        let epoch = aggregate.data.target.epoch;
+        for validator in &committee {
+            assert!(fixture.store.observed_liveness().is_live(epoch, *validator));
+        }
+    }
+
+    /// A batch of aggregates voting for more blocks than one window holds is
+    /// judged window by window, each aggregate exactly as it would be alone:
+    /// those voting for unknown blocks and the one failing a cheap check are
+    /// refused at their own positions, and the two valid aggregates, one in
+    /// each window, are both published.
+    #[tokio::test]
+    async fn a_batch_of_aggregates_voting_for_many_blocks_is_judged_window_by_window() {
+        let fixture = fixture();
+        let slot = fixture.state.slot();
+        let committee = get_beacon_committee(&fixture.state, slot, 0).unwrap();
+        let votes: Vec<SingleAttestation> = (0..committee.len())
+            .map(|position| attestation(&fixture, 0, position))
+            .collect();
+        submit(&fixture, &votes).await;
+        let aggregate = fixture
+            .store
+            .attestation_pool()
+            .aggregate(votes[0].data.hash_tree_root(), slot, 0)
+            .unwrap();
+        let first = signed_aggregate(&fixture, committee[0], aggregate.clone());
+        let second = signed_aggregate(&fixture, committee[1], aggregate.clone());
+        let unknown = |byte: u8| {
+            let mut voting_elsewhere = aggregate.clone();
+            voting_elsewhere.data.beacon_block_root = Root::from([byte; 32]);
+            signed_aggregate(&fixture, 32 + u64::from(byte), voting_elsewhere)
+        };
+        let mut nonzero_index = aggregate.clone();
+        nonzero_index.data.index = 1;
+        let cheap_failure = signed_aggregate(&fixture, 48, nonzero_index);
+        let batch = [
+            unknown(1),
+            unknown(2),
+            first.clone(),
+            unknown(3),
+            cheap_failure,
+            unknown(4),
+            unknown(5),
+            unknown(6),
+            second.clone(),
+        ];
+        let stateful_roots = batch
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| *position != 4)
+            .map(|(_, signed)| signed.message.aggregate.data.beacon_block_root);
+        assert_eq!(state_windows(stateful_roots).len(), 2, "two windows");
+
+        let (status, json) = submit_aggregates(&fixture, &batch).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let refused: Vec<u64> = failure_list(&json)
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(refused, vec![0, 1, 3, 4, 5, 6, 7]);
+        let published: Vec<SignedAggregateAndProof> = fixture
+            .network
+            .aggregates
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(aggregate, _)| aggregate.clone())
+            .collect();
+        assert_eq!(
+            published,
+            vec![
+                SignedAggregateAndProof::Electra(first),
+                SignedAggregateAndProof::Electra(second),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn an_aggregate_signed_by_someone_else_is_refused() {
         let fixture = fixture();
@@ -2193,6 +3187,359 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(fixture.network.published.lock().unwrap().len(), 1);
+    }
+
+    /// Each failure of a batch response as `(index, message)`.
+    fn failure_list(json: &serde_json::Value) -> Vec<(u64, String)> {
+        json["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failure| {
+                (
+                    failure["index"].as_u64().unwrap(),
+                    failure["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// Every attestation published so far, in order.
+    fn published_votes(fixture: &Fixture) -> Vec<SingleAttestation> {
+        fixture
+            .network
+            .published
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, attestation)| attestation.clone())
+            .collect()
+    }
+
+    /// An attestation pool with room for exactly one data and committee
+    /// entry, the size `vote`'s takes.
+    fn one_entry_pool(
+        fixture: &Fixture,
+        vote: &SingleAttestation,
+    ) -> ethlambda_storage::pools::AttestationPool {
+        use ethlambda_storage::pools::AttestationPool;
+        let committee_len =
+            get_beacon_committee(&fixture.state, vote.data.slot, vote.committee_index)
+                .unwrap()
+                .len();
+        let mut probe = AttestationPool::default();
+        assert!(probe.insert(vote, 0, committee_len));
+        AttestationPool::with_byte_budget(probe.bytes())
+    }
+
+    /// A router keeping `ledger` between requests, as the served API does.
+    fn app_with_ledger(fixture: &Fixture, ledger: &SubmissionLedger) -> Router {
+        let network: RpcToP2PRef = fixture.network.clone();
+        routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network))
+            .layer(Extension(ledger.clone()))
+    }
+
+    /// A request's votes settle strictly in request order, so the pool's last
+    /// room goes to the earlier vote, as with one vote at a time: the
+    /// attester's first vote fails to publish (its key given back), its second
+    /// vote for the epoch, repeating the key, goes out and takes the room,
+    /// and only then is a later attester's vote, for other data, refused for
+    /// the full pool. Settled out of order, the later vote took the room and
+    /// the repeat was the one refused.
+    #[tokio::test]
+    async fn a_repeated_attester_settles_before_the_votes_after_it_near_a_full_pool() {
+        let fixture = fixture();
+        let first = attestation(&fixture, 0, 0);
+        let again = another_vote_of(&fixture, &first);
+        let later = attestation(&fixture, 0, 1);
+        assert_ne!(again.data, later.data, "two pool entries");
+        *fixture.store.attestation_pool() = one_entry_pool(&fixture, &first);
+        fixture
+            .network
+            .fail_next_publishes
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let app = ledgered_app(&fixture, None);
+
+        let votes = [first, again.clone(), later.clone()];
+        let (status, json) = submit_through(&app, &votes, fixture.version).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(
+            failure_list(&json),
+            [
+                (0, "the network actor is not running".to_owned()),
+                (2, POOL_FULL.to_owned())
+            ]
+        );
+        assert_eq!(published_votes(&fixture), std::slice::from_ref(&again));
+        assert!(fixture.store.attestation_pool().holds_vote(&again));
+        assert!(!fixture.store.attestation_pool().holds_vote(&later));
+    }
+
+    /// A vote whose identical copy another request has in flight settles
+    /// before anything after it in its request: nothing behind it goes out
+    /// while it waits, and once the other request gives its claim back (its
+    /// publish failed) the vote takes the pool's last room, and the later
+    /// vote is the one refused, as with one vote at a time.
+    #[tokio::test]
+    async fn a_vote_in_flight_elsewhere_settles_before_the_votes_after_it() {
+        let fixture = fixture();
+        let first = attestation(&fixture, 0, 0);
+        let later = another_vote_of(&fixture, &attestation(&fixture, 0, 1));
+        assert_ne!(first.data, later.data, "two pool entries");
+        *fixture.store.attestation_pool() = one_entry_pool(&fixture, &first);
+        let ledger = SubmissionLedger::default();
+        let app = app_with_ledger(&fixture, &ledger);
+        let elsewhere = match ledger
+            .claim(
+                Kind::Attestation,
+                first.data.target.epoch,
+                first.attester_index,
+                first.data.hash_tree_root(),
+            )
+            .await
+        {
+            Ok(Reservation::Fresh(Some(claim))) => claim,
+            other => panic!("expected a fresh claim, got {other:?}"),
+        };
+
+        let request = {
+            let votes = [first.clone(), later.clone()];
+            let version = fixture.version;
+            tokio::spawn(async move { submit_through(&app, &votes, version).await })
+        };
+        // Long enough for the request's checks to finish and its first vote
+        // to wait on the claim, well within the claim's own wait bound.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            published_votes(&fixture).is_empty(),
+            "nothing after the waiting vote went out"
+        );
+        drop(elsewhere);
+
+        let (status, json) = request.await.unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(failure_list(&json), [(1, POOL_FULL.to_owned())]);
+        assert_eq!(published_votes(&fixture), std::slice::from_ref(&first));
+        assert!(fixture.store.attestation_pool().holds_vote(&first));
+    }
+
+    /// Near the ledger's bound, the claim of a vote whose publish failed is
+    /// room for the next vote of the same request: the later vote is
+    /// published, never refused as one too many while the earlier one held
+    /// the room it then gave back.
+    #[tokio::test]
+    async fn a_failed_publish_near_the_ledgers_bound_leaves_room_for_the_next_vote() {
+        let fixture = fixture();
+        let first = attestation(&fixture, 0, 0);
+        let second = attestation(&fixture, 0, 1);
+        let ledger = SubmissionLedger::default();
+        let room = ledger.room_for_test(Kind::Attestation);
+        ledger.fill_for_test(
+            Kind::Attestation,
+            first.data.target.epoch,
+            1_000_000,
+            room - 1,
+        );
+        fixture
+            .network
+            .fail_next_publishes
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let app = app_with_ledger(&fixture, &ledger);
+
+        let votes = [first, second.clone()];
+        let (status, json) = submit_through(&app, &votes, fixture.version).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(
+            failure_list(&json),
+            [(0, "the network actor is not running".to_owned())]
+        );
+        assert_eq!(published_votes(&fixture), std::slice::from_ref(&second));
+        assert_eq!(
+            ledger.room_for_test(Kind::Attestation),
+            0,
+            "the later vote took the last room"
+        );
+    }
+
+    /// A full ledger refuses every vote of a batch, a repeated attester in
+    /// the middle included, each with the ledger's refusal and in request
+    /// order: each run's first claim is the one-at-a-time path's, and the
+    /// rest of the run follows it without the batch's keys taken again.
+    #[tokio::test]
+    async fn a_full_ledger_refuses_a_whole_batch_in_request_order() {
+        const TOO_MANY: &str = "the node is handling too many attestations; retry later";
+        let fixture = fixture();
+        let first = attestation(&fixture, 0, 0);
+        let second = attestation(&fixture, 0, 1);
+        let ledger = SubmissionLedger::default();
+        let room = ledger.room_for_test(Kind::Attestation);
+        ledger.fill_for_test(Kind::Attestation, first.data.target.epoch, 1_000_000, room);
+        let app = app_with_ledger(&fixture, &ledger);
+
+        let votes = [first.clone(), second.clone(), first, second];
+        let (status, json) = submit_through(&app, &votes, fixture.version).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let expected: Vec<_> = (0..votes.len() as u64)
+            .map(|index| (index, TOO_MANY.to_owned()))
+            .collect();
+        assert_eq!(failure_list(&json), expected);
+        assert!(published_votes(&fixture).is_empty(), "nothing went out");
+        assert_eq!(ledger.room_for_test(Kind::Attestation), 0);
+    }
+
+    /// [`a_failed_publish_near_the_ledgers_bound_leaves_room_for_the_next_vote`]
+    /// for aggregates: two aggregators' aggregates near the ledger's bound,
+    /// the first failing to publish, and the second published.
+    #[tokio::test]
+    async fn a_failed_aggregate_publish_near_the_ledgers_bound_leaves_room_for_the_next() {
+        let fixture = fixture();
+        let slot = fixture.state.slot();
+        let committee = get_beacon_committee(&fixture.state, slot, 0).unwrap();
+        let votes: Vec<SingleAttestation> = (0..committee.len())
+            .map(|position| attestation(&fixture, 0, position))
+            .collect();
+        submit(&fixture, &votes).await;
+        let aggregate = fixture
+            .store
+            .attestation_pool()
+            .aggregate(votes[0].data.hash_tree_root(), slot, 0)
+            .unwrap();
+        let first = signed_aggregate(&fixture, committee[0], aggregate.clone());
+        let second = signed_aggregate(&fixture, committee[1], aggregate.clone());
+        let ledger = SubmissionLedger::default();
+        let room = ledger.room_for_test(Kind::Aggregate);
+        ledger.fill_for_test(
+            Kind::Aggregate,
+            aggregate.data.target.epoch,
+            1_000_000,
+            room - 1,
+        );
+        fixture
+            .network
+            .fail_next_publishes
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+
+        let (status, json) =
+            submit_aggregates_to(&fixture, &ledger, &[first, second.clone()]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(
+            failure_list(&json),
+            [(0, "the network actor is not running".to_owned())]
+        );
+        let published = fixture.network.aggregates.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].0, SignedAggregateAndProof::Electra(second));
+        assert_eq!(ledger.room_for_test(Kind::Aggregate), 0);
+    }
+
+    /// Whether the store's committee cache already held `epoch`'s committees
+    /// as the fixture's state names them. Probing fills it, so ask once per
+    /// fixture.
+    fn committees_were_derived(fixture: &Fixture, epoch: u64) -> bool {
+        use ethlambda_state_transition::beacon::helpers::accessors::{
+            build_epoch_committees, get_block_root_at_slot,
+        };
+        use ethlambda_storage::{Lookup, ShufflingKey};
+        let decision_slot = compute_start_slot_at_epoch(epoch.saturating_sub(1)).saturating_sub(1);
+        let key = ShufflingKey {
+            epoch,
+            decision_root: get_block_root_at_slot(&fixture.state, decision_slot).unwrap(),
+        };
+        let (_, lookup) = fixture
+            .store
+            .committee_cache()
+            .get_or_init(key, || build_epoch_committees(&fixture.state, epoch));
+        lookup == Lookup::Hit
+    }
+
+    /// An aggregate of the fixture's whole first committee, built by hand
+    /// rather than through the pool, so building it derives no committee
+    /// through the store; its signature is the first vote's, valid for no
+    /// aggregate of two.
+    fn unpooled_aggregate(fixture: &Fixture) -> electra::Attestation {
+        use ethlambda_types::beacon::containers::electra::{AggregationBits, CommitteeBits};
+        let slot = fixture.state.slot();
+        let committee = get_beacon_committee(&fixture.state, slot, 0).unwrap();
+        let first = attestation(fixture, 0, 0);
+        let mut aggregation_bits = AggregationBits::with_length(committee.len()).unwrap();
+        for position in 0..committee.len() {
+            aggregation_bits.set(position, true).unwrap();
+        }
+        let mut committee_bits = CommitteeBits::default();
+        committee_bits.set(0, true).unwrap();
+        electra::Attestation {
+            aggregation_bits,
+            data: first.data,
+            signature: first.signature,
+            committee_bits,
+        }
+    }
+
+    /// An aggregator that does not authenticate itself (a selection proof,
+    /// or an envelope signature, that does not verify) is refused on its
+    /// signatures alone: no committee is derived for it and no attester key
+    /// read, as gossip's order of rules has it. The control, an aggregator
+    /// that does authenticate itself with an aggregate signature that does
+    /// not verify, is refused only after its committee was derived.
+    #[tokio::test]
+    async fn an_unauthenticated_aggregator_is_refused_before_any_committee_is_derived() {
+        for forge in ["selection proof", "envelope signature"] {
+            let forging = fixture();
+            let aggregate = unpooled_aggregate(&forging);
+            let epoch = aggregate.data.target.epoch;
+            let committee = get_beacon_committee(&forging.state, aggregate.data.slot, 0).unwrap();
+            let mut forged = signed_aggregate(&forging, committee[0], aggregate);
+            match forge {
+                "selection proof" => {
+                    forged.message.selection_proof = forged.signature;
+                }
+                _ => forged.signature = forged.message.selection_proof,
+            }
+            let (status, json) = submit_aggregates(&forging, &[forged]).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{forge}: {json}");
+            assert_eq!(json["failures"][0]["index"], 0, "{forge}");
+            assert!(forging.network.aggregates.lock().unwrap().is_empty());
+            assert!(
+                !committees_were_derived(&forging, epoch),
+                "{forge}: refused before any committee was derived"
+            );
+        }
+
+        let control = fixture();
+        let aggregate = unpooled_aggregate(&control);
+        let epoch = aggregate.data.target.epoch;
+        let committee = get_beacon_committee(&control.state, aggregate.data.slot, 0).unwrap();
+        let authenticated = signed_aggregate(&control, committee[0], aggregate);
+        let (status, json) = submit_aggregates(&control, &[authenticated]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(control.network.aggregates.lock().unwrap().is_empty());
+        assert!(
+            committees_were_derived(&control, epoch),
+            "an authenticated aggregator reaches the committee rules"
+        );
+    }
+
+    /// An attestation whose signature does not verify is refused on it
+    /// alone, before any committee is derived for it; one whose signature
+    /// verifies reaches the committee rules.
+    #[tokio::test]
+    async fn an_unauthenticated_attestation_is_refused_before_any_committee_is_derived() {
+        let forging = fixture();
+        let mut forged = attestation(&forging, 0, 0);
+        forged.signature = attestation(&forging, 0, 1).signature;
+        let epoch = forged.data.target.epoch;
+        let (status, json) = submit(&forging, &[forged]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["failures"][0]["message"], "invalid signature");
+        assert!(!committees_were_derived(&forging, epoch));
+
+        let control = fixture();
+        let valid = attestation(&control, 0, 0);
+        let (status, _) = submit(&control, &[valid]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(committees_were_derived(&control, epoch));
     }
 
     /// An aggregate the pool has no room for is refused before it is
@@ -2869,5 +4216,100 @@ mod tests {
             assert_eq!(headers.get("eth-consensus-version").unwrap(), "phase0");
             assert_eq!(body["data"], serde_json::json!([]));
         }
+    }
+
+    /// However many blocks a batch votes for, its windows name at most
+    /// `MAX_BATCH_STATES` of them each, keep the request order, and cover
+    /// every position exactly once; an honest batch, voting for the head
+    /// and its parent, is one window.
+    #[test]
+    fn a_batch_is_checked_in_windows_of_at_most_four_voted_blocks() {
+        let root = |byte: u8| Root::from([byte; 32]);
+        assert!(state_windows(Vec::<Root>::new()).is_empty());
+        let honest: Vec<Root> = (0..64u8).map(|i| root(i % 2)).collect();
+        assert_eq!(state_windows(honest), vec![0..64]);
+        let named: Vec<Root> = [1, 2, 1, 3, 4, 4, 5, 1, 6, 7, 8, 9, 9].map(root).to_vec();
+        assert_eq!(state_windows(named), vec![0..6, 6..10, 10..13]);
+
+        let every_vote_distinct: Vec<Root> = (0..=200u8).map(root).collect();
+        let windows = state_windows(every_vote_distinct.clone());
+        let mut next = 0;
+        for window in windows {
+            assert_eq!(window.start, next, "contiguous, in request order");
+            assert!(!window.is_empty());
+            let distinct: std::collections::HashSet<_> =
+                every_vote_distinct[window.clone()].iter().collect();
+            assert!(distinct.len() <= MAX_BATCH_STATES, "{window:?}");
+            next = window.end;
+        }
+        assert_eq!(next, every_vote_distinct.len(), "every position covered");
+    }
+
+    /// Fed more distinct blocks than `MAX_BATCH_STATES`, the cache never
+    /// holds more than that many, evicts the oldest first, and releases what
+    /// it evicts; holding a block again replaces its entry and evicts
+    /// nothing.
+    #[test]
+    fn the_batch_state_cache_never_holds_more_than_four_states() {
+        let root = |byte: u8| Root::from([byte; 32]);
+        let state = Arc::new(());
+        let mut cache = BatchStateCache::new();
+        for byte in 0..10u8 {
+            cache.insert(root(byte), Arc::clone(&state));
+            assert!(cache.len() <= MAX_BATCH_STATES);
+            assert!(
+                Arc::strong_count(&state) - 1 <= MAX_BATCH_STATES,
+                "an evicted state is released"
+            );
+        }
+        assert_eq!(cache.len(), MAX_BATCH_STATES);
+        assert!(cache.get(&root(5)).is_none(), "the oldest went first");
+        for byte in 6..10u8 {
+            assert!(cache.get(&root(byte)).is_some());
+        }
+        cache.insert(root(6), Arc::clone(&state));
+        assert_eq!(cache.len(), MAX_BATCH_STATES);
+        assert!(cache.get(&root(9)).is_some(), "a repeat evicts nothing");
+    }
+
+    /// A batch voting for more blocks than one window holds is judged window
+    /// by window, each vote exactly as it would be alone: the votes for
+    /// unknown blocks are refused at their own positions, and the valid
+    /// votes, one in each window, are both published.
+    #[tokio::test]
+    async fn a_batch_voting_for_many_blocks_is_judged_window_by_window() {
+        let fixture = fixture();
+        let first = attestation(&fixture, 0, 0);
+        let second = attestation(&fixture, 0, 1);
+        let unknown = |byte: u8| {
+            let mut vote = first.clone();
+            vote.data.beacon_block_root = Root::from([byte; 32]);
+            vote.attester_index = 32 + u64::from(byte);
+            vote
+        };
+        let batch = [
+            unknown(1),
+            unknown(2),
+            first.clone(),
+            unknown(3),
+            unknown(4),
+            unknown(5),
+            unknown(6),
+            second.clone(),
+        ];
+        let roots = batch.iter().map(|vote| vote.data.beacon_block_root);
+        assert_eq!(state_windows(roots).len(), 2, "two windows");
+
+        let (status, json) = submit(&fixture, &batch).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let refused: Vec<u64> = failure_list(&json)
+            .into_iter()
+            .map(|(index, message)| {
+                assert_eq!(message, "the voted block is unknown to this node");
+                index
+            })
+            .collect();
+        assert_eq!(refused, vec![0, 1, 3, 4, 5, 6]);
+        assert_eq!(published_votes(&fixture), vec![first, second]);
     }
 }

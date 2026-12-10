@@ -23,13 +23,16 @@ use axum::{
 use ethlambda_blockchain::metrics::SyncStatus;
 use ethlambda_blockchain::{EventBus, SyncStatusController};
 use ethlambda_engine::EngineClient;
-use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
+use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     fork_choice::get_payload_due_ms,
     gloas_block_production::aggregate_payload_attestations,
     gossip::{
-        Outcome, is_future_slot,
-        payload_attestation::{SeenPayloadAttestations, cheap_checks, stateful_checks},
+        IgnoreReason, Outcome, is_future_slot,
+        payload_attestation::{
+            SeenPayloadAttestations, cheap_checks, stateful_checks, stateful_checks_unverified,
+        },
+        signatures,
     },
     helpers::{accessors::get_block_root_at_slot, gloas::get_ptc_assignments},
     payload_attestation_pool::SharedPayloadAttestationPool,
@@ -56,7 +59,7 @@ use crate::{
     CustodyColumns,
     beacon::{
         ApiError, decode_list, emit_accepted,
-        submissions::{Kind, Reservation, SubmissionLedger},
+        submissions::{self, Kind, Reservation, SubmissionLedger, TryClaim},
         validator::{head, require_execution_client, require_validated, state_for_epoch},
     },
     shared::content::{Encoding, ssz_response, with_consensus_version},
@@ -471,24 +474,46 @@ async fn post_pool_payload_attestations(
         Err(err) => return err.into_response(),
     };
     let ledger = SubmissionLedger::of(ledger);
+    let events = events.as_deref();
 
     // Before any check: what this API already published, and what the pool
-    // already holds (from this API or from gossip).
+    // already holds (from this API or from gossip), each read under one lock
+    // for the whole batch.
+    let pooled: Vec<bool> = {
+        let pool = pool.lock().expect("payload attestation pool lock poisoned");
+        messages
+            .iter()
+            .map(|message| pool.contains(message))
+            .collect()
+    };
+    let roots: Vec<_> = messages
+        .iter()
+        .map(|message| message.hash_tree_root())
+        .collect();
+    let held = ledger.check_all(
+        Kind::PayloadAttestation,
+        messages
+            .iter()
+            .zip(&roots)
+            .map(|(message, root)| (message.data.slot, message.validator_index, *root))
+            .collect::<Vec<_>>(),
+    );
     let mut failures = Vec::new();
     let mut pending = Vec::new();
-    for (index, message) in messages.into_iter().enumerate() {
+    for (index, (((message, root), pooled), held)) in messages
+        .into_iter()
+        .zip(roots)
+        .zip(pooled)
+        .zip(held)
+        .enumerate()
+    {
         let slot = message.data.slot;
         let validator = message.validator_index;
-        let pooled = pool
-            .lock()
-            .expect("payload attestation pool lock poisoned")
-            .contains(&message);
         if pooled {
             debug!(%slot, validator, "Payload attestation already pooled; not republishing");
             continue;
         }
-        let root = message.hash_tree_root();
-        match ledger.check(Kind::PayloadAttestation, slot, validator, root) {
+        match held {
             Ok(Reservation::AlreadyPublished) => {
                 debug!(%slot, validator, "Payload attestation already published; not republishing");
             }
@@ -508,7 +533,8 @@ async fn post_pool_payload_attestations(
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0);
     // Not P2P's seen cache: that holds what peers sent, and says nothing about
-    // what this node's own validators submit. The ledger covers those.
+    // what this node's own validators submit. The ledger covers those. Every
+    // signature of the batch is verified together (`check_messages`).
     let verdicts = {
         let store = store.clone();
         let batch: Vec<PayloadAttestationMessage> = pending
@@ -517,18 +543,7 @@ async fn post_pool_payload_attestations(
             .collect();
         crate::beacon::admission::RpcAdmission::of(admission)
             .submission_jobs
-            .run_blocking(move || {
-                let seen = SeenPayloadAttestations::new(std::num::NonZeroUsize::MIN);
-                batch
-                    .iter()
-                    .map(
-                        |message| match cheap_checks(&seen, &store, message, now_ms) {
-                            Ok(()) => stateful_checks(&store, message),
-                            Err(outcome) => outcome,
-                        },
-                    )
-                    .collect::<Vec<_>>()
-            })
+            .run_blocking(move || check_messages(&store, &batch, now_ms))
             .await
     };
     let verdicts = match verdicts {
@@ -536,7 +551,9 @@ async fn post_pool_payload_attestations(
         Err(err) => return err.into_response(),
     };
 
-    // Claim, publish, commit, with no `.await` once the claim exists.
+    // What the checks passed, in request order, each to be claimed,
+    // published and pooled.
+    let mut accepted_by_checks = std::collections::VecDeque::new();
     for ((index, message, root), verdict) in pending.into_iter().zip(verdicts) {
         let slot = message.data.slot;
         let validator = message.validator_index;
@@ -549,6 +566,104 @@ async fn post_pool_payload_attestations(
             });
             continue;
         }
+        accepted_by_checks.push_back((index, message, root));
+    }
+
+    // Settled strictly in request order, in runs, as the attestation pool's
+    // submissions are (`pool::post_pool_attestations`): a run ends before
+    // the first message repeating a `(slot, validator)` of its own, its
+    // claims are taken under one lock of the ledger up to the first one that
+    // cannot be answered without waiting (the identical message in flight
+    // for another request, or a full ledger), everything before that one is
+    // published, committed and pooled, and only then, holding no claim, does
+    // that one take the one-at-a-time path, which may wait.
+    // Each run is scanned once: the messages after a blocked one are still
+    // distinct, so they go on as the rest of the same run.
+    let mut left_in_run = 0;
+    while !accepted_by_checks.is_empty() {
+        if left_in_run == 0 {
+            left_in_run = submissions::distinct_run_len(
+                accepted_by_checks
+                    .iter()
+                    .map(|(_, message, _)| Some((message.data.slot, message.validator_index))),
+            )
+            .max(1);
+        }
+        let keys = accepted_by_checks
+            .iter()
+            .take(left_in_run)
+            .map(|(_, message, root)| (message.data.slot, message.validator_index, *root));
+        let mut claims = ledger
+            .try_claim_prefix(Kind::PayloadAttestation, keys)
+            .into_iter();
+        let mut committed = Vec::new();
+        let mut accepted = Vec::new();
+        let mut blocked = None;
+        while left_in_run > 0 {
+            let Some((index, message, root)) = accepted_by_checks.pop_front() else {
+                break;
+            };
+            left_in_run -= 1;
+            let slot = message.data.slot;
+            let validator = message.validator_index;
+            let claim = match claims.next() {
+                Some(TryClaim::Settled(Ok(Reservation::Fresh(Some(claim))))) => claim,
+                Some(TryClaim::Settled(Ok(
+                    Reservation::Fresh(None) | Reservation::AlreadyPublished,
+                ))) => {
+                    debug!(%slot, validator, "Payload attestation already published; not republishing");
+                    continue;
+                }
+                Some(TryClaim::Settled(Err(reason))) => {
+                    warn!(%slot, validator, reason, "Refused a submitted payload attestation");
+                    failures.push(Failure {
+                        index,
+                        message: reason.to_owned(),
+                    });
+                    continue;
+                }
+                Some(TryClaim::InFlight | TryClaim::Full) | None => {
+                    blocked = Some((index, message, root));
+                    break;
+                }
+            };
+            if p2p
+                .publish_payload_attestation_message(message.clone())
+                .is_err()
+            {
+                // Dropping the claim gives the key back: a retry is published.
+                drop(claim);
+                failures.push(Failure {
+                    index,
+                    message: "the network actor is not running".to_string(),
+                });
+                continue;
+            }
+            committed.push(claim);
+            accepted.push(message);
+        }
+        crate::beacon::submissions::Claim::commit_all(committed);
+        {
+            let mut pool = pool.lock().expect("payload attestation pool lock poisoned");
+            for message in &accepted {
+                pool.insert(message.clone());
+            }
+        }
+        for message in accepted {
+            let (slot, validator) = (message.data.slot, message.validator_index);
+            emit_accepted(events, GossipEventKind::PayloadAttestationMessage, || {
+                GossipEvent::PayloadAttestationMessage(message)
+            });
+            debug!(%slot, validator, "Accepted payload attestation for gossip");
+        }
+
+        // One at a time: claim, publish, commit, with no `.await` once the
+        // claim exists, and none held by this request while it waits.
+        let Some((index, message, root)) = blocked else {
+            continue;
+        };
+        let slot = message.data.slot;
+        let validator = message.validator_index;
         let claim = match ledger
             .claim(Kind::PayloadAttestation, slot, validator, root)
             .await
@@ -571,7 +686,6 @@ async fn post_pool_payload_attestations(
             .publish_payload_attestation_message(message.clone())
             .is_err()
         {
-            // Dropping the claim gives the key back: a retry is published.
             drop(claim);
             failures.push(Failure {
                 index,
@@ -583,7 +697,7 @@ async fn post_pool_payload_attestations(
         pool.lock()
             .expect("payload attestation pool lock poisoned")
             .insert(message.clone());
-        emit_accepted(events.as_deref(), || {
+        emit_accepted(events, GossipEventKind::PayloadAttestationMessage, || {
             GossipEvent::PayloadAttestationMessage(message)
         });
         debug!(%slot, validator, "Accepted payload attestation for gossip");
@@ -601,6 +715,45 @@ async fn post_pool_payload_attestations(
     let mut response = crate::json_response(body);
     *response.status_mut() = StatusCode::BAD_REQUEST;
     response
+}
+
+/// Every message's checks ([`cheap_checks`], then [`stateful_checks`]), in
+/// order, with every signature of the batch verified together
+/// (`signatures::settle`). A message whose checks fail with its signature
+/// unverified is checked again with the signature verified where its rule
+/// stands, so each verdict is the one a message checked alone gets.
+fn check_messages(
+    store: &Store,
+    messages: &[PayloadAttestationMessage],
+    now_ms: u64,
+) -> Vec<Outcome> {
+    let seen = SeenPayloadAttestations::new(std::num::NonZeroUsize::MIN);
+    let mut verdicts: Vec<Option<Outcome>> = messages.iter().map(|_| None).collect();
+    let mut unverified = Vec::new();
+    let mut positions = Vec::new();
+    for (position, message) in messages.iter().enumerate() {
+        if let Err(outcome) = cheap_checks(&seen, store, message, now_ms) {
+            verdicts[position] = Some(outcome);
+            continue;
+        }
+        match stateful_checks_unverified(store, message) {
+            Ok(held) => {
+                unverified.push(held);
+                positions.push(position);
+            }
+            Err(_) => verdicts[position] = Some(stateful_checks(store, message)),
+        }
+    }
+    for (position, verdict) in positions.into_iter().zip(signatures::settle(unverified)) {
+        verdicts[position] = Some(match verdict {
+            Ok(()) => Outcome::Accept,
+            Err(outcome) => outcome,
+        });
+    }
+    verdicts
+        .into_iter()
+        .map(|verdict| verdict.unwrap_or(Outcome::Ignore(IgnoreReason::Internal)))
+        .collect()
 }
 
 /// `Eth-Consensus-Version` is optional here, and must name gloas when given:
@@ -1504,6 +1657,32 @@ mod tests {
         assert_eq!(*network.payload_attestations.lock().unwrap(), vec![good]);
     }
 
+    /// The batch's signatures are verified together, and a vote whose
+    /// signature decodes but does not verify (it signs other data) is still
+    /// refused alone, at its own index, as a bad signature, while the valid
+    /// vote beside it is pooled and published.
+    #[tokio::test]
+    async fn a_forged_vote_in_a_batch_is_refused_alone() {
+        let state = gloas_state();
+        let state_epoch = compute_epoch_at_slot(state.slot());
+        let member = window_index(state_epoch, state_epoch, 0);
+        let (store, root) = store_with_head(state.clone(), gloas_config(), 0);
+        let good = vote(&state, root, member, true);
+        let mut forged = good.clone();
+        forged.data.payload_present = false;
+
+        let (reply, pool, network) = submit_to(store, &[forged, good.clone()], Some("gloas")).await;
+
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        let json = reply.json();
+        let failures = json["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["index"], 0);
+        assert_eq!(failures[0]["message"], "reject: bad_signature");
+        assert_eq!(pool.lock().unwrap().all(None), vec![good.clone()]);
+        assert_eq!(*network.payload_attestations.lock().unwrap(), vec![good]);
+    }
+
     #[tokio::test]
     async fn a_vote_for_another_slot_is_refused() {
         let state = gloas_state();
@@ -1621,6 +1800,73 @@ mod tests {
         let (status, body) = post(vec![present.clone()]).await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
         assert_eq!(*network.payload_attestations.lock().unwrap(), vec![present]);
+    }
+
+    /// A vote its run cannot claim without waiting is claimed on its own once
+    /// the request holds no claim: with the ledger at its bound it is refused
+    /// as one too many, and behind the identical vote in flight for another
+    /// request it waits, publishing nothing meanwhile, and goes out once that
+    /// request gives its claim back.
+    #[tokio::test]
+    async fn a_vote_the_ledger_cannot_take_at_once_is_claimed_on_its_own() {
+        let state = gloas_state();
+        let state_epoch = compute_epoch_at_slot(state.slot());
+        let member = window_index(state_epoch, state_epoch, 0);
+        let (store, root) = store_with_head(state.clone(), gloas_config(), 0);
+        let message = vote(&state, root, member, true);
+        let post = |ledger: &SubmissionLedger, network: &Arc<RecordingNetwork>| {
+            let p2p: RpcToP2PRef = network.clone();
+            let app = routes()
+                .with_state(store.clone())
+                .layer(Extension(p2p))
+                .layer(Extension(SharedPayloadAttestationPool::default()))
+                .layer(Extension(ledger.clone()));
+            let messages = vec![message.clone()];
+            async move {
+                let response = app.oneshot(submit(&messages, Some("gloas"))).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, body)
+            }
+        };
+
+        let full = SubmissionLedger::default();
+        let room = full.room_for_test(Kind::PayloadAttestation);
+        full.fill_for_test(Kind::PayloadAttestation, message.data.slot, 1_000_000, room);
+        let network = Arc::new(RecordingNetwork::default());
+        let (status, body) = post(&full, &network).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["failures"][0]["message"],
+            "the node is handling too many payload attestations; retry later"
+        );
+        assert!(network.payload_attestations.lock().unwrap().is_empty());
+
+        let ledger = SubmissionLedger::default();
+        let elsewhere = match ledger
+            .claim(
+                Kind::PayloadAttestation,
+                message.data.slot,
+                member,
+                message.hash_tree_root(),
+            )
+            .await
+        {
+            Ok(Reservation::Fresh(Some(claim))) => claim,
+            other => panic!("expected a fresh claim, got {other:?}"),
+        };
+        let network = Arc::new(RecordingNetwork::default());
+        let request = tokio::spawn(post(&ledger, &network));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            network.payload_attestations.lock().unwrap().is_empty(),
+            "waiting on the other request"
+        );
+        drop(elsewhere);
+        let (status, body) = request.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(*network.payload_attestations.lock().unwrap(), vec![message]);
     }
 
     /// The header is required and must name gloas.

@@ -15,6 +15,7 @@ pub mod execution_payload_bid;
 pub mod operations;
 pub mod payload_attestation;
 pub mod proposer_preferences;
+pub mod signatures;
 pub mod sync_committee;
 #[cfg(test)]
 pub(crate) mod test_support;

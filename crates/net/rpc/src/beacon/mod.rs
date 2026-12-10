@@ -360,12 +360,23 @@ fn encoding_failed(err: serde_json::Error) -> ApiError {
 /// without one (the handlers' own tests) still serves.
 pub(crate) fn emit_accepted(
     events: Option<&ethlambda_blockchain::EventBus>,
+    kind: ethlambda_network_api::GossipEventKind,
     event: impl FnOnce() -> ethlambda_network_api::GossipEvent,
 ) {
     use ethlambda_network_api::GossipEventSink;
-    if let Some(events) = events.filter(|events| events.has_subscribers()) {
+    if let Some(events) = events.filter(|events| is_listened(events, kind)) {
         GossipEventSink::emit(events, event());
     }
+}
+
+/// Whether anything would receive an event of `kind`: a subscriber to its
+/// own topic, or to every event. A subscriber to other topics alone is not
+/// one, so it costs no copy.
+fn is_listened(
+    events: &ethlambda_blockchain::EventBus,
+    kind: ethlambda_network_api::GossipEventKind,
+) -> bool {
+    ethlambda_network_api::GossipEventSink::has_subscribers_for(events, kind)
 }
 
 /// A copy of `object` for [`emit_accepted`], made only when the node has an
@@ -376,10 +387,11 @@ pub(crate) fn emit_accepted(
 /// no subscriber to pay a bid's KZG commitments for.
 pub(crate) fn copy_if_listened<T: Clone>(
     events: Option<&ethlambda_blockchain::EventBus>,
+    kind: ethlambda_network_api::GossipEventKind,
     object: &T,
 ) -> Option<T> {
     events
-        .is_some_and(|events| events.has_subscribers())
+        .is_some_and(|events| is_listened(events, kind))
         .then(|| object.clone())
 }
 
