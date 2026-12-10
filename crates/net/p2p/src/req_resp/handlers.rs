@@ -3573,6 +3573,38 @@ fn take_column_answer(
     None
 }
 
+/// Check that a range answer is what `BeaconBlocksByRange` promises: blocks
+/// "in consecutive order", strictly ascending by slot, each one's
+/// `parent_root` the root of the block before it.
+///
+/// Ascending slots within the range requested also make the blocks unique and
+/// at most `count` of them. The parent link is what keeps a peer from handing
+/// over blocks that each build on some older block this node holds, every one
+/// of which would cost a transition from that block's state. Every block's
+/// root but the last is computed, once each.
+fn check_range_chain<B>(
+    blocks: &[B],
+    slot: impl Fn(&B) -> u64,
+    parent_root: impl Fn(&B) -> H256,
+    root: impl Fn(&B) -> H256,
+) -> Result<(), String> {
+    for pair in blocks.windows(2) {
+        let [previous, next] = pair else {
+            unreachable!("windows(2) yields pairs")
+        };
+        let (previous_slot, next_slot) = (slot(previous), slot(next));
+        if next_slot <= previous_slot {
+            return Err(format!("slot {next_slot} follows slot {previous_slot}"));
+        }
+        if parent_root(next) != root(previous) {
+            return Err(format!(
+                "the block at slot {next_slot} does not build on the one at slot {previous_slot}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Take delivery of a range answer, checking it against what was asked for,
 /// and forward whatever passes to the chain actor.
 ///
@@ -3581,9 +3613,10 @@ fn take_column_answer(
 /// [`handle_blocks_by_root_response`] answers for both wires. A block outside
 /// the range is dropped on its own rather than failing the batch, since the
 /// rest of the answer may still be what was requested; an answer with no
-/// block in the range fails it, like an empty one. The chunk-level checks
-/// that *do* fail the whole answer, on the fork digest and the SSZ shape,
-/// already ran in the codec.
+/// block in the range fails it, like an empty one, and so does one whose
+/// blocks in the range are not a single chain in slot order
+/// ([`check_range_chain`]). The chunk-level checks that fail the whole answer,
+/// on the fork digest and the SSZ shape, already ran in the codec.
 async fn handle_beacon_blocks_by_range_response(
     server: &mut P2PServer,
     peer: PeerId,
@@ -3610,6 +3643,29 @@ async fn handle_beacon_blocks_by_range_response(
     if blocks.is_empty() {
         fail_range_request(server, &peer, end_slot);
         debug!(%peer, start_slot, end_slot, "Received no block in the requested range");
+        return;
+    }
+
+    // Refused whole, before any block reaches the chain actor: each block
+    // forwarded costs a state transition there, advanced across every slot
+    // skipped since its parent before its signature can be checked, so a
+    // block repeated, or one more that does not build on the block before
+    // it, is a transition the peer gets this node to pay for nothing.
+    if let Err(reason) = check_range_chain(
+        &blocks,
+        SignedBeaconBlock::slot,
+        SignedBeaconBlock::parent_root,
+        SignedBeaconBlock::message_hash_tree_root,
+    ) {
+        debug!(
+            %peer,
+            start_slot,
+            end_slot,
+            received,
+            %reason,
+            "Refusing a BeaconBlocksByRange answer that is not one chain in slot order"
+        );
+        fail_range_request(server, &peer, end_slot);
         return;
     }
 
@@ -3650,9 +3706,7 @@ async fn handle_beacon_blocks_by_range_response(
         // No block root in the failure log: reaching it means the actor
         // mailbox send failed, which `%peer` and `%slot` already identify,
         // and `message_hash_tree_root` is a whole-block merkleization
-        // (execution payload included) that would then be paid for every
-        // block on the sync path. [`handle_blocks_by_root_response`] computes
-        // one because it has an answer to check; a range batch does not.
+        // (execution payload included).
         let handed_over = blockchain
             .new_block(
                 block,
@@ -4475,6 +4529,62 @@ pub(crate) mod tests {
             distinct_column_ids(&identifiers),
             vec![(a, 3), (a, 1), (b, 1), (a, 2)]
         );
+    }
+
+    /// A stand-in block for [`check_range_chain`]: `(slot, parent_root,
+    /// root)`, its root named outright.
+    type Linked = (u64, H256, H256);
+
+    fn chain_check(blocks: &[Linked]) -> Result<(), String> {
+        check_range_chain(blocks, |b| b.0, |b| b.1, |b| b.2)
+    }
+
+    /// Roots `0x01`, `0x02`, ... for slots `slots`, each built on the one
+    /// before, the first on `0xff`.
+    fn linked(slots: &[u64]) -> Vec<Linked> {
+        let mut parent = H256::repeat_byte(0xff);
+        slots
+            .iter()
+            .enumerate()
+            .map(|(i, &slot)| {
+                let root = H256::repeat_byte(i as u8 + 1);
+                let block = (slot, parent, root);
+                parent = root;
+                block
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_chain_in_slot_order_with_skipped_slots_passes() {
+        assert_eq!(chain_check(&linked(&[10, 11, 14, 20])), Ok(()));
+        assert_eq!(chain_check(&linked(&[10])), Ok(()));
+        assert_eq!(chain_check(&[]), Ok(()));
+    }
+
+    /// The report's answer: one block, repeated in every chunk.
+    #[test]
+    fn the_same_block_over_and_over_is_refused() {
+        let block = (100, H256::repeat_byte(0xff), H256::repeat_byte(1));
+        assert!(chain_check(&vec![block; MAX_REQUEST_BLOCKS_DENEB as usize]).is_err());
+    }
+
+    #[test]
+    fn blocks_out_of_slot_order_are_refused() {
+        let mut blocks = linked(&[10, 11, 12]);
+        blocks.swap(1, 2);
+        assert!(chain_check(&blocks).is_err());
+    }
+
+    /// Distinct, ascending slots, but every block built on the same older
+    /// block: each would be a transition from that block's state.
+    #[test]
+    fn blocks_that_do_not_build_on_each_other_are_refused() {
+        let old = H256::repeat_byte(0xee);
+        let blocks: Vec<Linked> = (0..4)
+            .map(|i| (10 + i, old, H256::repeat_byte(i as u8 + 1)))
+            .collect();
+        assert!(chain_check(&blocks).is_err());
     }
 
     /// A beacon server with `peers` connected, each with the custody it has
