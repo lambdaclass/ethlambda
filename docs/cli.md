@@ -8,7 +8,7 @@
 | `ethlambda beacon <flags>` | The Ethereum Beacon Chain, as a gossip follower |
 | `ethlambda <flags>` | `node`: the subcommand is injected |
 
-Four subcommands follow no chain. `ethlambda replay-era` replays real chain
+Six subcommands follow no chain. `ethlambda replay-era` replays real chain
 history from `.era` files and checks it against the states stored in them; see
 [`era_replay.md`](./era_replay.md) for its flags and checks. `ethlambda benchmark` is the offline
 benchmarking harness, covering block building (`benchmark synthetic`, run
@@ -23,12 +23,15 @@ validator's voluntary exit and hands it to a beacon node; see
 [its section](#voluntary-exit) below. `ethlambda slashing-protection`
 moves that client's EIP-3076 history in and out of its directory, offline; see
 [its section](#slashing-protection) below.
+`ethlambda keygen` generates the validator keys and manifest used by a lean
+genesis; see [its section](#keygen) below.
 
 ## `node` is the default
 
 clap has no native default subcommand, so the binary rewrites its own argv
 before parsing. If the first argument is not `node`, `beacon`, `benchmark`,
-`replay-era`, `validator`, `help`, `-h`, `--help`, `-V`, or `--version`, then `node` is
+`replay-era`, `validator`, `voluntary-exit`, `slashing-protection`, `keygen`,
+`help`, `-h`, `--help`, `-V`, or `--version`, then `node` is
 inserted ahead of it. The function is `inject_default_subcommand` in
 `bin/ethlambda/src/command.rs`. Every subcommand has to be listed there: a
 missing one would have `node` inserted ahead of it and become unreachable.
@@ -48,6 +51,34 @@ devnet-runner skill all pass bare flags.
 
 `ethlambda` with no arguments at all is left alone, so it prints the subcommand
 listing rather than a missing-flag error for `node`.
+
+## `keygen`
+
+Generate the validator key set before creating a lean genesis. Using the same
+`ethlambda` revision for generation and for the nodes keeps the keys on the
+node's pinned leanVM signature scheme. This command writes files and exits;
+it does not start a node or require the `node` flags.
+
+```sh
+ethlambda keygen --output-dir ./validator-keys --num-validators 4
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--output-dir` | required | Directory for the keys and manifest; created if absent |
+| `--num-validators` | `1` | Number of validators, at least `1`; each gets independent proposer and attester keys |
+| `--log-num-active-epochs` | `18` | Log2 of the signable slot count, counted from slot `0`; accepts `1` through `32` |
+| `--create-manifest` | `true` | Write `validator-keys-manifest.yaml`; pass `--create-manifest false` to omit it |
+| `--distributed` | off | Name validators from the first and last three bytes of the proposer public key rather than their index |
+| `--force` | off | Replace existing key files; only use once no validator is still signing with that key set |
+
+By default, each validator is named `validator_<i>`. Each validator writes
+`<name>_proposer_key_pk.ssz` / `<name>_proposer_key_sk.ssz` and
+`<name>_attester_key_pk.ssz` / `<name>_attester_key_sk.ssz`. Public keys use SSZ;
+secret keys use postcard despite the `.ssz` extension. The manifest records
+the scheme and the pinned `leanvm_rev`, alongside the validator public keys.
+Pass this directory to the node's `--hash-sig-keys-dir` after creating its
+genesis and validator registry.
 
 ## Common flags
 
