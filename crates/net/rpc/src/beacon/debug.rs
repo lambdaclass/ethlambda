@@ -16,7 +16,7 @@
 //! API's large-response admission before anything is built from the snapshot
 //! (the fork-choice routes' description of every node included), is encoded
 //! on the blocking pool, and holds the permit until it has been sent
-//! (`RpcAdmission::run_held_large_body_with`): a `503` while that gate is
+//! (`RpcAdmission::run_held_body_with`): a `503` while that gate is
 //! full, with nothing read or allocated for the tree.
 //!
 //! Before gloas a block is one fork-choice node, `full`. From gloas a block is
@@ -131,8 +131,10 @@ const MAX_STATE_READS_PER_REQUEST: usize = 4;
 /// Import records both. A block imported before a restart has its hashes
 /// recorded on resume but not its checkpoints, which only its post-state
 /// holds: that state is read here, from memory when resident (free) and
-/// otherwise rebuilt under the API's reconstruction gate, and the answer
-/// recorded, so each such block is read once for the life of the process. At
+/// otherwise rebuilt under the API's reconstruction gate without entering the
+/// store's state cache (a debug read must not evict a state consensus is
+/// about to need), and the answer recorded, so each such block is read once
+/// for the life of the process. At
 /// most [`MAX_STATE_READS_PER_REQUEST`] states are rebuilt per request: while
 /// blocks remain unfilled past that, the request is a `503` to retry, and each
 /// retry fills the next few, so no one request reads the whole window.
@@ -211,7 +213,7 @@ async fn describe<'a>(
                             "state_reconstructions",
                             reconstruction,
                             held,
-                            move || reader.get_state(&root),
+                            move || reader.get_state_without_caching(&root),
                         )
                         .await?;
                         held = returned;
@@ -340,7 +342,7 @@ where
     T: Serialize,
 {
     let (body, ()) = admission
-        .run_held_large_body_with(held, move || Ok((to_json_bytes(&build()?)?, ())))
+        .run_held_body_with(held, move || Ok((to_json_bytes(&build()?)?, ())))
         .await?;
     Ok(encoded_body_response(body, Encoding::Json))
 }

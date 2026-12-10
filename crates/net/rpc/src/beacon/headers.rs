@@ -82,13 +82,16 @@ fn storage_failed<E: std::fmt::Display>(err: E) -> ApiError {
 /// every entry: optimistic when any entry is, finalized when every entry is
 /// (and so not when there are none).
 ///
-/// Every filter, and no filter (the head's slot), can list any number of
-/// branches' blocks, so the body goes through the large-response gate
-/// (`RpcAdmission::run_large_body`): a `503` when that gate is full, and held
-/// under it until it has been sent. The query is parsed before, so a
-/// malformed one is a `400` either way. The index scans, the summary reads
-/// and the encoding run on the blocking pool under the API's job gate,
-/// released once the body exists.
+/// The index is read first, on the blocking pool under the API's job gate.
+/// The usual answer is a block or two at one slot, a few kilobytes, so with
+/// at most [`MAX_HEADERS_WITHOUT_MEMORY_GATE`] blocks found the summaries are
+/// read and the body encoded in that same task, whose permit is released
+/// once the body exists. Every filter, and no filter (the head's slot), can
+/// still find any number of branches' blocks, so a listing past that many
+/// gives its permit back and is encoded under the medium-response gate
+/// (`RpcAdmission::run_medium_body`) instead: a `503` when that gate is full,
+/// and held under it until the body has been sent. The query is parsed
+/// before, so a malformed one is a `400` either way.
 async fn get_headers(
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
@@ -100,6 +103,20 @@ async fn get_headers(
     }
 }
 
+/// The most blocks a `GET /eth/v1/beacon/headers` listing may hold and still
+/// be encoded without the medium-response gate: each entry is about 500 bytes
+/// of JSON, so this bounds such a body to a few kilobytes. One slot almost
+/// always holds one block, or none, or a couple on competing branches.
+const MAX_HEADERS_WITHOUT_MEMORY_GATE: usize = 16;
+
+/// What the index lookup under the job gate hands back: the finished body,
+/// or, for a listing too long to encode without the medium-response gate,
+/// the roots it found.
+enum Listing {
+    Encoded(Vec<u8>),
+    Large(Vec<H256>),
+}
+
 async fn headers(
     store: Store,
     admission: Option<Extension<RpcAdmission>>,
@@ -107,24 +124,46 @@ async fn headers(
 ) -> Result<Response, ApiError> {
     let slot = query_u64(pairs, "slot")?;
     let parent_root = parse_root(pairs, "parent_root")?;
-    let body = RpcAdmission::of(admission)
-        .run_large_body(move || headers_body(&store, slot, parent_root))
-        .await?;
+    let admission = RpcAdmission::of(admission);
+    let lookup_store = store.clone();
+    // The lookup's job permit is released when this task returns, before a
+    // long listing waits for its medium-response permit: holding one while
+    // waiting on the other could leave a one-permit job gate stalled behind
+    // a full medium-response gate.
+    let listing = admission
+        .jobs
+        .run_blocking(move || {
+            let roots = header_roots(&lookup_store, slot, parent_root)?;
+            if roots.len() > MAX_HEADERS_WITHOUT_MEMORY_GATE {
+                return Ok(Listing::Large(roots));
+            }
+            headers_body(&lookup_store, roots).map(Listing::Encoded)
+        })
+        .await??;
+    let body = match listing {
+        Listing::Encoded(bytes) => axum::body::Body::from(bytes),
+        Listing::Large(roots) => {
+            admission
+                .run_medium_body(move || headers_body(&store, roots))
+                .await?
+        }
+    };
     Ok(body_response(body, crate::JSON_CONTENT_TYPE))
 }
 
-/// The encoded list [`get_headers`] answers with.
-fn headers_body(
+/// The roots of every block [`get_headers`] lists for its filters, from the
+/// all-branch index; a `503` while that index is still being built.
+fn header_roots(
     store: &Store,
     slot: Option<u64>,
     parent_root: Option<H256>,
-) -> Result<Vec<u8>, ApiError> {
+) -> Result<Vec<H256>, ApiError> {
     if !store.api_index_state().map_err(storage_failed)?.complete {
         return Err(ApiError::ServiceUnavailable(
             "the block index is still being built; retry later",
         ));
     }
-    let roots: Vec<H256> = match (slot, parent_root) {
+    Ok(match (slot, parent_root) {
         (slot, Some(parent)) => store
             .api_block_children(&parent)
             .map_err(storage_failed)?
@@ -141,8 +180,11 @@ fn headers_body(
                 .map_err(storage_failed)?,
             None => Vec::new(),
         },
-    };
+    })
+}
 
+/// The encoded list [`get_headers`] answers with, for the blocks at `roots`.
+fn headers_body(store: &Store, roots: Vec<H256>) -> Result<Vec<u8>, ApiError> {
     let mut entries = Vec::with_capacity(roots.len());
     let mut execution_optimistic = false;
     let mut finalized = !roots.is_empty();
@@ -649,54 +691,146 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
-    /// Every list query, filtered or not, can name any number of branches'
-    /// blocks, so each needs memory admission: a `503` while that gate is
-    /// full, the same query a `200` once it is free, and a malformed query a
-    /// `400` either way.
-    #[tokio::test]
-    async fn the_list_needs_memory_admission() {
-        use crate::beacon::admission::{AdmissionLimits, Gate};
-        let (store, fixture, _) = store_with_sibling();
+    /// The fixture's store with `count` siblings of its head beside it, at
+    /// the head's slot and on the anchor, each its own block.
+    fn store_with_siblings(
+        count: u64,
+    ) -> (ethlambda_storage::Store, crate::test_utils::BeaconFixture) {
+        let fixture = beacon_fixture(ANCHOR_SLOT);
+        let mut store = fixture.store.clone();
+        for proposer in 1..=count {
+            let SignedBeaconBlock::Phase0(mut sibling) =
+                phase0_beacon_block(fixture.head_slot, fixture.anchor_root)
+            else {
+                unreachable!("the helper builds a phase0 block");
+            };
+            sibling.message.proposer_index = proposer;
+            let sibling = SignedBeaconBlock::Phase0(sibling);
+            store
+                .insert_signed_block(sibling.message_hash_tree_root(), sibling)
+                .unwrap();
+        }
         store.backfill_beacon_api_index(usize::MAX).unwrap();
+        (store, fixture)
+    }
+
+    /// A listing of at most `MAX_HEADERS_WITHOUT_MEMORY_GATE` blocks is
+    /// encoded under the job gate alone, so every query, filtered or not, is
+    /// a `200` while the medium-response gate is full. One block more can
+    /// only come from many branches at one slot, and needs that gate (never
+    /// the large-response one, held full throughout): a `503` while it is
+    /// full, the same query a `200` once it is free. A malformed query is a
+    /// `400` either way. On a one-permit job gate, the lookup's permit is
+    /// free again before the long body asks for one.
+    #[tokio::test]
+    async fn only_a_long_listing_needs_memory_admission() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
         let admission = RpcAdmission {
+            medium_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
             large_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
-            ..RpcAdmission::new(AdmissionLimits::default())
+            ..RpcAdmission::new(AdmissionLimits {
+                jobs: 1,
+                ..AdmissionLimits::default()
+            })
         };
-        let get = |query: String| {
+        let _large_held = admission.large_responses.try_enter().unwrap();
+        let get = |store: &ethlambda_storage::Store, query: String| {
             let app = routes()
                 .with_state(store.clone())
                 .layer(Extension(admission.clone()));
             async move {
                 let uri = format!("/eth/v1/beacon/headers{query}");
-                app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                let response = app
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
                     .await
-                    .unwrap()
-                    .status()
+                    .unwrap();
+                let status = response.status();
+                (status, body_json(response).await)
             }
         };
-        let anchor = format!("0x{:x}", fixture.anchor_root);
-        let queries = [
-            String::new(),
-            format!("?slot={}", fixture.head_slot),
-            format!("?parent_root={anchor}"),
-            format!("?slot={}&parent_root={anchor}", fixture.head_slot),
-        ];
+        let queries = |fixture: &crate::test_utils::BeaconFixture| {
+            let anchor = format!("0x{:x}", fixture.anchor_root);
+            [
+                String::new(),
+                format!("?slot={}", fixture.head_slot),
+                format!("?parent_root={anchor}"),
+                format!("?slot={}&parent_root={anchor}", fixture.head_slot),
+            ]
+        };
+        let bound = MAX_HEADERS_WITHOUT_MEMORY_GATE as u64;
 
-        let held = admission.large_responses.try_enter().unwrap();
-        for query in &queries {
+        // The head and its siblings: exactly the bound, then one past it.
+        let (at_bound, at_bound_fixture) = store_with_siblings(bound - 1);
+        let (past_bound, past_bound_fixture) = store_with_siblings(bound);
+
+        let held = admission.medium_responses.try_enter().unwrap();
+        for query in queries(&at_bound_fixture) {
+            let (status, json) = get(&at_bound, query.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{query}");
             assert_eq!(
-                get(query.clone()).await,
-                StatusCode::SERVICE_UNAVAILABLE,
+                json["data"].as_array().unwrap().len(),
+                MAX_HEADERS_WITHOUT_MEMORY_GATE,
                 "{query}"
             );
         }
-        assert_eq!(get("?slot=x".to_owned()).await, StatusCode::BAD_REQUEST);
+        for query in queries(&past_bound_fixture) {
+            let (status, _) = get(&past_bound, query.clone()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{query}");
+        }
+        assert_eq!(
+            get(&past_bound, "?slot=x".to_owned()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(admission.jobs.available(), 1, "no job permit is kept");
 
         drop(held);
-        for query in &queries {
-            assert_eq!(get(query.clone()).await, StatusCode::OK, "{query}");
+        for query in queries(&past_bound_fixture) {
+            let (status, json) = get(&past_bound, query.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+            assert_eq!(
+                json["data"].as_array().unwrap().len(),
+                MAX_HEADERS_WITHOUT_MEMORY_GATE + 1,
+                "{query}"
+            );
         }
-        assert_eq!(admission.large_responses.available(), 1);
+        assert_eq!(admission.medium_responses.available(), 1);
+        assert_eq!(admission.jobs.available(), 1);
+    }
+
+    /// An empty slot is a `200` with an empty list under full memory gates
+    /// too, and the index still being built is still a `503`.
+    #[tokio::test]
+    async fn an_empty_listing_and_an_unbuilt_index_need_no_memory_admission() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+        let admission = RpcAdmission {
+            medium_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            large_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let _medium_held = admission.medium_responses.try_enter().unwrap();
+        let _large_held = admission.large_responses.try_enter().unwrap();
+        let fixture = beacon_fixture(ANCHOR_SLOT);
+        let get = |query: &str| {
+            let app = routes()
+                .with_state(fixture.store.clone())
+                .layer(Extension(admission.clone()));
+            let uri = format!("/eth/v1/beacon/headers{query}");
+            async move {
+                let response = app
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                (status, body_json(response).await)
+            }
+        };
+        let empty_slot = format!("?slot={}", fixture.head_slot + 10);
+        assert_eq!(get(&empty_slot).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        fixture.store.backfill_beacon_api_index(usize::MAX).unwrap();
+        let (status, json) = get(&empty_slot).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"], serde_json::json!([]));
+        assert_eq!(json["finalized"], false);
     }
 
     /// Every branch is listed, each entry with its own `canonical`, filtered

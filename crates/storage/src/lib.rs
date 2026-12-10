@@ -23,13 +23,15 @@ pub use api::{
     ALL_TABLES, Entry as StorageEntry, StorageBackend, StorageReadView, StorageReadViewExt,
     StorageWriteBatch, Table,
 };
-pub use committee_cache::{CommitteeCache, Lookup, ShufflingKey};
+pub use committee_cache::{
+    AttesterAssignment, AttesterDutyIndex, CommitteeCache, Lookup, ShufflingKey,
+};
 /// Error type returned by the fallible [`Store`] operations, exported so
 /// callers can match on it (e.g. to distinguish [`Error::DbVersionMismatch`]).
 pub use error::Error;
 pub use liveness::ObservedLiveness;
 pub use proto_array::{ProtoArrayError, WeightRules};
-pub use pubkey_index_cache::PubkeyIndexCache;
+pub use pubkey_index_cache::{PubkeyIndexCache, PubkeyIndexReader};
 pub use target_balance_cache::{TargetBalanceCache, TargetBalances};
 // `CacheKey` lives in `state_writer` (beside the `StateCache` it keys), not
 // `store`; re-exported here so the public path (`ethlambda_storage::CacheKey`)

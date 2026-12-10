@@ -201,11 +201,13 @@ Valid values are exactly the event names above: `head`, `block`, `justified_chec
 | `200` | Stream opened for the listed topics |
 | `400` | `topics` is missing or empty, or any listed name is not a known topic (body names the offending value) |
 
-Events are fanned out over a single bounded broadcast channel shared by all topics. A client that reads too slowly skips past the events it missed: they are dropped for that subscriber rather than back-pressured onto the actor, so treat the stream as best-effort and re-sync via the blocks endpoints after a gap. A client that falls behind receives an SSE comment line `: error - dropped N messages` marking the gap (wire-compatible with Lighthouse) before the stream continues; re-sync via the blocks endpoints rather than trusting the skipped range. Keep-alive comments are sent periodically to hold idle connections open.
+Each topic has its own bounded broadcast channel, and a stream subscribes to the channels of the topics it lists alone, so events of other topics never wake it. Across its topics a stream writes events in the order the node emitted them (a `block` before the `head` it made). A client that reads too slowly skips past the events it missed: they are dropped for that subscriber rather than back-pressured onto the actor, so treat the stream as best-effort and re-sync via the blocks endpoints after a gap. A client that falls behind receives an SSE comment line `: error - dropped N messages` marking the gap, written ahead of the events after it, before the stream continues; re-sync via the blocks endpoints rather than trusting the skipped range. A keep-alive comment (`:`) is sent after 15 seconds without an event to hold idle connections open.
+
+Each event is encoded and framed once, however many clients stream it, and every client writes those same bytes. Events already queued for a client when it is written to (a burst of attestations, say) go out together, up to 16 events or 32 KiB per write, so a burst costs a few writes rather than one per event.
 
 The stream ends when the node shuts down; expect the connection to close and reconnect once the node is back. A client that has stopped reading can still stall its response, as it can any other, so the HTTP servers wait at most `HTTP_DRAIN_TIMEOUT` (`crates/net/rpc/src/lib.rs`) for responses still in flight before they stop waiting. The bound applies to every response, one still being read included: a long download, such as a whole state, is cut off if it has not finished by then.
 
-Because the ring buffer is shared, the high-rate `attestation` events (roughly one per validator per slot) dominate its occupancy: a subscriber's tolerable stall is `capacity / total_event_rate`, not per-topic, so filtering with `?topics=` narrows what you receive but does **not** widen the lag window against an attestation flood. Subscribers that only need low-rate topics (`head`, `finalized_checkpoint`, …) are still evicted at the aggregate rate. If real usage shows this biting, the fix is a per-topic channel split behind the event bus (the `subscribe(TopicSet)` API is unaffected).
+Because each topic has its own ring, a subscriber's tolerable stall is `capacity / rate` of the topics it listed: the high-rate `attestation`, `aggregate`, `single_attestation`, `data_column_sidecar`, `blob_sidecar`, `execution_payload_bid` and `payload_attestation_message` rings hold 8192 events each, every other topic's 512 (many epochs of a handful of events a slot), so an attestation flood never evicts a `head` or `finalized_checkpoint` subscriber.
 
 ### `GET /lean/v0/blocks/{block_id}` and `/header`
 
@@ -402,8 +404,13 @@ the chain actor writes, so no request waits on the actor.
   before the epoch for v1 proposer duties, and the last block before the
   previous epoch for v2 proposer duties and attester duties. v2's is the block
   fulu's lookahead depends on, so it changes only on reorgs that can change the
-  duties. Proposer duties v2 is a `503` while syncing. Attester duties walk
-  every committee of the epoch, a full shuffle per request on mainnet. Gloas
+  duties. Proposer duties v2 is a `503` while syncing. Attester duties read
+  the epoch's shuffling from the shared committee cache, and each requested
+  validator from that shuffling's attester index (its committee and position,
+  4 bytes per validator index, built on the epoch's first attester-duties
+  request and evicted with the shuffling), so a request costs what it names
+  rather than a walk over every committee; a validator named twice has one
+  duty, and the duties are listed by slot, committee and position. Gloas
   epochs are served like fulu ones: gloas keeps fulu's `proposer_lookahead` and
   `upgrade_to_gloas` carries it over, so a fulu head already answers proposer
   duties (v1 and v2) for the first gloas epoch, and a gloas head answers from
@@ -521,7 +528,11 @@ the chain actor writes, so no request waits on the actor.
   `406`. A missing or malformed query parameter is a `400` in the Beacon
   API's shape. `404` when nothing is held, and `503` when the
   block the votes name is optimistic, whether or not it is the head, or when
-  no execution client is configured.
+  no execution client is configured. The work runs under the duty gate (see
+  [admission](#admission-and-bounds)), a `503` when that is full; the pool's lock is held
+  only to copy the bucket's votes out, and the BLS aggregation runs after it
+  is released, as block production's does for every bucket, so gossip
+  inserts never wait on either.
 - **`aggregate_and_proofs`** checks each aggregate with the same
   `beacon_aggregate_and_proof` gossip conditions this node applies to its
   peers' aggregates (`gossip::aggregate`), signatures included, against a
@@ -1249,7 +1260,11 @@ a state the shared resolver names, with its flags:
 - **`/committees`** reads one epoch's shuffling, computed once through the
   shared committee cache. The epoch (default: the state's) must be the state's
   previous, current or next; a `slot` outside it, or an `index` at or past the
-  epoch's committees per slot, is a `400`.
+  epoch's committees per slot, is a `400`. Every value in the body is a quoted
+  integer, which JSON never escapes, so it is written as bytes into one buffer
+  sized from the members it lists, the same bytes serde_json writes for it (as
+  is the `/validators` list, whose values are integers, hex, booleans and
+  status names).
 - **`/sync_committees`** lists one index per seat, so a validator seated twice
   is listed twice, and the same list cut into the `SYNC_COMMITTEE_SUBNET_COUNT`
   subcommittees. A state before altair, or an epoch outside the state's
@@ -1282,7 +1297,18 @@ both, the blocks matching both; an unknown parent is an empty list. While the
 index is still being backfilled over a directory written before it existed,
 the list could leave blocks out, so it is a `503` instead. The one top-level
 `execution_optimistic` is set when any entry is optimistic, and `finalized`
-when every entry is finalized (so not for an empty list).
+when every entry is finalized (so not for an empty list). The index is read
+under the job gate, and a list of up to 16 blocks (the usual one, a block or
+two at a slot) is encoded there too; only a longer one, which takes many
+branches at one slot, is held under the medium-response gate until it has
+been sent, so a `503` when that gate is full (see
+[Admission and bounds](#admission-and-bounds)).
+
+`GET /eth/v2/beacon/blocks/{block_id}` with `Accept:
+application/octet-stream` serves the block's SSZ as it is stored, never
+decoded and encoded again: the stored row is the block's fork selector and
+then its SSZ, so the answer is those bytes, under the fork the selector names.
+A row whose selector names no beacon fork is a `500`.
 
 `GET /eth/v2/beacon/blocks/{block_id}/attestations` serves phase0's container
 through deneb, electra's in electra and fulu, and gloas's from gloas.
@@ -1302,7 +1328,8 @@ header, is the fork of `slot`, or of the current slot without one. The pool
 takes only electra-shaped votes, so an earlier fork's answer is an empty
 list; a gloas answer carries gloas's container. The pool's lock is held only
 to copy the matching entries; the signatures are aggregated afterwards, on the
-blocking pool.
+blocking pool, and the copy and the body are held under the medium-response
+gate until the body has been sent.
 
 ### Data columns and blobs
 
@@ -1310,10 +1337,13 @@ Both read only verified sidecars (`Table::DataColumns`); a parked, unverified
 one is never served or counted.
 `GET /eth/v1/debug/beacon/data_column_sidecars/{block_id}` lists the sidecars
 held for the block, ascending by column, narrowed by `indices` (each below
-`NUMBER_OF_COLUMNS`, else a `400`); a block before fulu is a `400`. Every
-request, filtered or not, is held under the large-response gate until its
-body has been sent, so a `503` when that gate is full (see
-[Admission and bounds](#admission-and-bounds)).
+`NUMBER_OF_COLUMNS`, else a `400`); a block before fulu is a `400`. The
+columns named are read by key, one lookup each, rather than by reading every
+column held. A request naming no columns, or more than 8, is held under the
+medium-response gate until its body has been sent, so a `503` when that gate
+is full (see [Admission and bounds](#admission-and-bounds)); one naming 8 or
+fewer (counted once each) is bounded by them and runs under the job gate
+alone.
 
 `GET /eth/v1/beacon/blobs/{block_id}` rebuilds blobs: no blob is stored as
 such. Without `versioned_hashes`, every commitment position is served (a
@@ -1333,9 +1363,19 @@ blobs, or to none of the hashes asked for, is an empty list. Otherwise:
 Every rebuilt blob is checked against the block's commitment before it is
 served. One reconstruction runs at a time (the blob gate above), under a
 large-response permit taken before it and held until the body has been sent
-(the blob gate's own is released once the blobs are encoded), and nothing is
-fetched from peers to answer. The `404` for too few columns is this node's
-policy; see [Spec Deviations](./spec_deviations.md).
+(the blob gate's own is released once the blobs exist, and the body is
+encoded under the job gate), and nothing is fetched from peers to answer.
+The `404` for too few columns is this node's policy; see
+[Spec Deviations](./spec_deviations.md).
+
+Checked blobs are kept, up to 16 MiB of them (`BLOB_CACHE_MAX_BYTES`, about
+128 blobs), oldest first out, keyed by block root and commitment position. A
+request whose blobs are all kept is encoded from memory, with no blob permit
+and no column read; otherwise concurrent requests for the same block and
+positions share one reconstruction (one takes the blob permit, the others
+wait for its answer without one), which rebuilds only the positions not kept
+by then. Failures, the `404` for too few columns included, are never kept:
+columns keep arriving after their block, so the next request tries again.
 
 ### Fork-choice debug
 
@@ -1360,7 +1400,9 @@ computation they are a `503`.
   before gloas.
 - **Checkpoints** are the block's post-state justified and finalized
   checkpoints, recorded at import. A block imported before a restart has
-  them read from its state once, off the actor, and recorded.
+  them read from its state once, off the actor, and recorded; a state rebuilt
+  for that is not kept in the store's state cache, so the debug route never
+  evicts a state consensus is about to need.
 - **Heads** are the `empty` and `full` nodes no retained block builds on, so a
   gloas block can be two heads. **The v1 projection** is one node per block:
   a gloas block's `pending` node.
@@ -1433,20 +1475,22 @@ saturated, with a short queue full or waited out, is a `503`. The two read
 gates (blocking jobs and validator duties) queue up to 128 requests, each for
 up to 10 s, so a burst of millisecond reads from a busy client pool waits its
 turn rather than being refused; the memory-heavy gates (state exports, blob
-reconstructions, registry-sized bodies) keep a queue of 4. Each read gate
-alone leaves half the cores free; both full at once can use every core:
+reconstructions, registry-sized bodies) keep a queue of 4, and the
+medium-body gate one of 32. Each read gate alone leaves half the cores free;
+both full at once can use every core:
 
 | Work | Concurrent |
 |---|---|
 | State rebuilds and slot advances | 2 |
 | Full state exports (`debug/beacon/states`), held until the body is sent | 1 |
 | Blocking jobs: registry scans, large encodings, block and blob reads | half the cores, rounded up, 1 to 6 |
-| Validator duties (proposer v1 and v2, attester, sync committee) | half the cores, rounded up, 1 to 6 |
+| Validator duties (proposer v1 and v2, attester, sync committee, `aggregate_attestation`) | half the cores, rounded up, 1 to 6 |
 | Block, blinded block and execution payload envelope publishes | 2 |
 | Submission checks, signatures included: attestations, aggregates, payload attestations, pool operations, execution payload bids | `min(4, cores)` |
 | `/eth/v1/events` subscribers, held for the stream's life | 64 |
 | Blob reconstructions (`/eth/v1/beacon/blobs`) | 1 |
-| Registry-sized response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids or more than 1024; `committees` unless both `slot` and `index` pin one committee; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`; `GET headers`; `debug/beacon/data_column_sidecars`; `beacon/blobs` with any blob to serve; `debug/beacon/heads` and both `debug/fork_choice` routes), held until the body is sent | 2 |
+| Registry-sized response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids or more than 4096; `beacon/blobs` with any blob to serve; `debug/beacon/heads` and both `debug/fork_choice` routes), held until the body is sent | 2 |
+| Medium response bodies in memory, many records but usually a few megabytes (`committees` unless both `slot` and `index` pin one committee; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`; `GET headers` listing more than 16 blocks; `debug/beacon/data_column_sidecars` naming no columns or more than 8), held until the body is sent | half the cores, rounded up, 1 to 6 |
 
 Block, blinded block and envelope publishing (decoding, the parent's state,
 every check and the envelope's wait for its block) runs on the blocking pool
@@ -1465,13 +1509,35 @@ fork-choice debug routes' block reads, and the parsing of a `POST` body of ids
 run on the blocking pool under the job gate. A state's root is computed only for
 `.../root` and a `0x` state id, and then on the blocking pool too. A job
 permit is released once its body is encoded, so slow readers cannot hold the
-job gate; a body that may cover the whole registry is held under its own
-memory gate instead, taken before the encoding and released once the body has
-been sent. A blob recovery takes that memory permit before its own, and
-releases its own once the blobs are encoded, so a slow reader never holds back
-another caller's recovery. Both permits travel with the blocking task, so a
-client that hangs up mid-encoding or mid-recovery releases neither while that
-work still runs.
+job gate; a body that may cover the whole registry is held
+under its own memory gate instead, taken before the encoding and released
+once the body has been sent; a body of many records that is usually a few
+megabytes (an epoch's committees, about 7.5 MiB of JSON on mainnet) is held
+under the medium gate, so two whole-registry exports being read never refuse
+it. A few of those can run larger at their worst (every column of a block
+with many blobs, the unfiltered pool at its byte budget, a long deposit
+queue), so up to as many as that gate admits can be held at once. A list of
+up to 4096 validators (about 2 MiB of JSON) needs neither. A blob
+recovery takes the large memory permit before its own, and releases its own
+once the blobs exist, so a slow reader never holds back another caller's
+recovery. The job permit and the memory permit both travel with the
+blocking task that encodes the body, so a client that hangs up mid-encoding
+releases neither while that work still runs.
+
+A state a `state_id` names that the store does not hold in memory (the
+finalized state, two epochs behind the head, usually is not) is rebuilt with
+`Store::get_state_without_caching`, which leaves the store's own state cache,
+the one consensus reads, as it was. The API keeps the last 4 states it
+rebuilt or advanced (`RPC_STATE_CACHE_CAPACITY`, keyed by block root and
+target slot), so the finalized and justified states stay resident through
+their epoch; a state the store already holds (the head) takes none of those
+entries. Concurrent requests for one state share one rebuild or advance:
+only the request leading it takes a reconstruction permit, and the others
+wait, up to that gate's deadline, for its answer without one, so a burst for
+the new finalized state is one rebuild and no `503`s. A leader that goes away
+once its rebuild is running still finishes it for the others; one that goes
+away while still queued for its permit hands the lead to one of them. Errors
+are handed to the requests waiting on them and never kept.
 Validator ids are found through the shared pubkey index and sets, never one
 registry pass per id; `statuses` filters are folded into one bit per status
 before the scan, so repeating a name costs nothing; an unknown `status`
@@ -1573,8 +1639,8 @@ connected is a `404`.
 
 The Beacon API eventstream: the same Server-Sent Events stream as
 [`/lean/v0/events`](#get-leanv0events) (topic on the `event:` line, payload on
-`data:`, one shared best-effort ring, `: error - dropped N messages` on a gap,
-ended at shutdown),
+`data:`, a best-effort ring per topic, `: error - dropped N messages` on a gap,
+queued events coalesced into one write, ended at shutdown),
 with the Beacon API's own topics and payloads. The response also sets
 `X-Accel-Buffering: no`, so a reverse proxy does not hold events back.
 
@@ -1601,7 +1667,7 @@ these are ever sent:
 | `finalized_checkpoint` | `{"block":"0x…", "state":"0x…", "epoch":"2", "execution_optimistic":false}` | The finalized checkpoint advanced |
 | `chain_reorg` | `{"slot":"200", "depth":"50", "old_head_block":"0x…", "new_head_block":"0x…", "old_head_state":"0x…", "new_head_state":"0x…", "epoch":"2", "execution_optimistic":false}` | The new head does not descend from the previous one |
 | `attestation` | the aggregate's `Attestation` | An aggregate passed the `beacon_aggregate_and_proof` rules: accepted from gossip, or submitted through `POST /eth/v2/validator/aggregate_and_proofs` |
-| `single_attestation` | `{"committee_index":"1", "attester_index":"1", "data":<AttestationData>, "signature":"0x…"}` | A subnet attestation passed the `beacon_attestation_{subnet_id}` gossip rules, or was accepted by `POST /eth/v2/beacon/pool/attestations`. This is the highest-rate topic (every attestation on the node's backbone subnets). Nothing is built while no client is connected, but a client subscribed to any topic turns it on: all topics share one ring, so a client that stalls lags that much sooner |
+| `single_attestation` | `{"committee_index":"1", "attester_index":"1", "data":<AttestationData>, "signature":"0x…"}` | A subnet attestation passed the `beacon_attestation_{subnet_id}` gossip rules, or was accepted by `POST /eth/v2/beacon/pool/attestations`. This is the highest-rate topic (every attestation on the node's backbone subnets). Nothing is built while no client is connected, but a client subscribed to any topic turns on the copy p2p hands the bus. Each topic has its own ring, so the event goes only into `single_attestation`'s: a client subscribed to other topics is neither woken by it nor made to lag, while a `single_attestation` subscriber has the busiest ring to keep up with |
 | `data_column_sidecar` | `{"block_root":"0x…", "index":"1", "slot":"1"}` | A column this node custodies is stored, from any source |
 | `fast_confirmation` | `{"block":"0x…", "slot":"1", "current_slot":"2"}` | The Fast Confirmation Rule ran, once per slot at the slot's tick, whether or not the confirmed block changed. `block` and `slot` are the most recent confirmed block's (after a restart or a slot without a run, the restored one while it wins), `current_slot` the slot of the run. Not sent while the head is more than 32 slots behind the wall clock, nor for a slot whose tick ran past its attestation deadline (the rule is not run then) |
 | `execution_payload` | `{"slot":"10", "builder_index":"42", "block_hash":"0x…", "block_root":"0x…", "execution_optimistic":false}` | The chain actor imported a gloas envelope (from gossip, req/resp or `POST /eth/v1/beacon/execution_payload_envelopes`). `execution_optimistic` is the envelope rule of "`execution_optimistic` under gloas": true when the execution client answered `SYNCING` or `ACCEPTED` |

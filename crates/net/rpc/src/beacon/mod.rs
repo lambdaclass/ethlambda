@@ -26,6 +26,7 @@ pub(crate) mod builder_config;
 pub(crate) mod builder_flow;
 pub(crate) mod builder_preferences;
 pub(crate) mod builders;
+pub(crate) mod coalesce;
 pub(crate) mod config;
 pub(crate) mod debug;
 pub(crate) mod envelopes;
@@ -35,6 +36,7 @@ pub(crate) mod gloas_proposal;
 pub(crate) mod gloas_states;
 pub(crate) mod graffiti;
 pub(crate) mod headers;
+pub(crate) mod json_bytes;
 pub(crate) mod node;
 pub(crate) mod operations;
 pub(crate) mod pool;
@@ -151,7 +153,10 @@ pub(crate) fn encoded_body_response(
 /// `{"code": …, "message": …}`, deliberately not the lean surface's
 /// `{"error": …}`: they are two different APIs and each external consumer
 /// parses the shape its own specification names.
-#[derive(Debug)]
+///
+/// `Clone` so one shared computation's error can be handed to every request
+/// that waited on it (`coalesce::SingleFlight`).
+#[derive(Debug, Clone)]
 pub(crate) enum ApiError {
     BadRequest(&'static str),
     /// A 400 whose message names the offending input, which a fixed string
@@ -338,18 +343,6 @@ pub(crate) fn body_response(body: axum::body::Body, content_type: &'static str) 
 /// `value` as JSON bytes, or a `500` naming nothing about it.
 pub(crate) fn to_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, ApiError> {
     serde_json::to_vec(value).map_err(encoding_failed)
-}
-
-/// [`to_json_bytes`] into a buffer that starts with room for `capacity`
-/// bytes, for a body whose size is known roughly beforehand, so it is not
-/// grown (and copied) one doubling at a time from empty.
-pub(crate) fn to_json_bytes_with_capacity<T: Serialize>(
-    value: &T,
-    capacity: usize,
-) -> Result<Vec<u8>, ApiError> {
-    let mut bytes = Vec::with_capacity(capacity);
-    serde_json::to_writer(&mut bytes, value).map_err(encoding_failed)?;
-    Ok(bytes)
 }
 
 fn encoding_failed(err: serde_json::Error) -> ApiError {

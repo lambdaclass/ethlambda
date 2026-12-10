@@ -28,15 +28,17 @@ use ethlambda_types::beacon::{
     primitives::{BlsPubkey, Epoch, Gwei, ValidatorIndex},
     signing::compute_epoch_at_slot,
 };
-use serde::{
-    Deserialize, Serialize,
-    ser::{Error as _, SerializeSeq as _},
-};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     beacon::{
-        ApiError, Envelope, Flagged, accepted_encoding, admission::RpcAdmission, body_response,
-        to_json_bytes, to_json_bytes_with_capacity,
+        ApiError, Envelope, accepted_encoding,
+        admission::RpcAdmission,
+        body_response,
+        json_bytes::{
+            push_bool, push_flagged_head, push_hex_quoted, push_name_quoted, push_u64_quoted,
+        },
+        to_json_bytes,
     },
     shared::{
         content::{Encoding, with_consensus_version},
@@ -381,11 +383,15 @@ const PRESIZED_VALIDATOR_ENTRIES: usize = 32_768;
 
 /// The `data` list of a validators response: the entries at `indices`
 /// (ascending, or every validator when `None`) whose status `statuses`
-/// selects, each serialized straight from the state as it is found.
+/// selects, each written straight from the state as it is found.
 ///
 /// Nothing is collected first: the whole registry on mainnet is millions of
 /// entries, and building them as a list (or, worse, a `serde_json::Value`
-/// tree) before encoding cost far more than the encoding itself.
+/// tree) before encoding cost far more than the encoding itself. Nor does it
+/// go through serde_json: every value in an entry is a quoted integer, hex,
+/// a boolean or a status name, none of which JSON escapes, so
+/// [`push_validator_entry`] appends the bytes serde_json would have written
+/// for a [`ValidatorEntry`] without its per-character escape check.
 struct ValidatorsView<'a> {
     state: &'a BeaconState,
     indices: Option<&'a BTreeSet<u64>>,
@@ -393,54 +399,115 @@ struct ValidatorsView<'a> {
     epoch: Epoch,
 }
 
-impl<'a> ValidatorsView<'a> {
-    /// The entry for the validator at `index`, if the filter keeps it.
-    fn entry(
+impl ValidatorsView<'_> {
+    /// Appends the entry for the validator at `index`, with a leading comma
+    /// unless it is the list's first, if the filter keeps it.
+    fn push_if_selected(
         &self,
+        out: &mut Vec<u8>,
+        first: &mut bool,
         index: ValidatorIndex,
-        validator: &'a Validator,
+        validator: &Validator,
         balance: Gwei,
-    ) -> Option<ValidatorEntry<'a>> {
+    ) {
         let status = ValidatorStatus::of(validator, balance, self.epoch);
-        self.statuses.selects(status).then_some(ValidatorEntry {
-            index,
-            balance,
-            status: status.name(),
-            validator,
-        })
+        if !self.statuses.selects(status) {
+            return;
+        }
+        if !std::mem::take(first) {
+            out.push(b',');
+        }
+        push_validator_entry(out, index, balance, status, validator);
+    }
+
+    /// Appends the list, `[` to `]`.
+    fn push_json(&self, out: &mut Vec<u8>) -> Result<(), ApiError> {
+        out.push(b'[');
+        let mut first = true;
+        match self.indices {
+            None => {
+                let every = self
+                    .state
+                    .iter_validators()
+                    .zip(self.state.iter_balances())
+                    .enumerate();
+                for (index, (validator, balance)) in every {
+                    self.push_if_selected(
+                        out,
+                        &mut first,
+                        index as ValidatorIndex,
+                        validator,
+                        balance,
+                    );
+                }
+            }
+            Some(indices) => {
+                for &index in indices {
+                    // `validators_body` checks the two lengths agree before
+                    // encoding, and every index here is below the registry's
+                    // length, so this only fires on a state that breaks both.
+                    let (Ok(validator), Ok(balance)) =
+                        (self.state.validator(index), self.state.balance(index))
+                    else {
+                        return Err(ApiError::Internal(
+                            "the registry and balances disagree in length",
+                        ));
+                    };
+                    self.push_if_selected(out, &mut first, index, validator, balance);
+                }
+            }
+        }
+        out.push(b']');
+        Ok(())
     }
 }
 
-impl Serialize for ValidatorsView<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Some(indices) = self.indices else {
-            let every = self
-                .state
-                .iter_validators()
-                .zip(self.state.iter_balances())
-                .enumerate();
-            return serializer.collect_seq(every.filter_map(|(index, (validator, balance))| {
-                self.entry(index as ValidatorIndex, validator, balance)
-            }));
-        };
-        let mut seq = serializer.serialize_seq(None)?;
-        for &index in indices {
-            // `validators_body` checks the two lengths agree before encoding,
-            // and every index here is below the registry's length, so this
-            // only fires on a state that breaks both.
-            let (Ok(validator), Ok(balance)) =
-                (self.state.validator(index), self.state.balance(index))
-            else {
-                return Err(S::Error::custom(
-                    "the registry and balances disagree in length",
-                ));
-            };
-            if let Some(entry) = self.entry(index, validator, balance) {
-                seq.serialize_element(&entry)?;
-            }
-        }
-        seq.end()
-    }
+/// Appends one entry, byte for byte what serde_json writes for the
+/// [`ValidatorEntry`] of the same values: the keys in declaration order,
+/// integers quoted, the public key and credentials as `0x` hex.
+///
+/// `Validator` is destructured whole, so a field added to it is a compile
+/// error here rather than a field silently missing from the list.
+fn push_validator_entry(
+    out: &mut Vec<u8>,
+    index: ValidatorIndex,
+    balance: Gwei,
+    status: ValidatorStatus,
+    validator: &Validator,
+) {
+    let Validator {
+        pubkey,
+        withdrawal_credentials,
+        effective_balance,
+        slashed,
+        activation_eligibility_epoch,
+        activation_epoch,
+        exit_epoch,
+        withdrawable_epoch,
+    } = validator;
+    out.extend_from_slice(b"{\"index\":");
+    push_u64_quoted(out, index);
+    out.extend_from_slice(b",\"balance\":");
+    push_u64_quoted(out, balance);
+    out.extend_from_slice(b",\"status\":");
+    push_name_quoted(out, status.name());
+    out.extend_from_slice(b",\"validator\":{\"pubkey\":");
+    push_hex_quoted(out, &pubkey.0);
+    out.extend_from_slice(b",\"withdrawal_credentials\":");
+    push_hex_quoted(out, &withdrawal_credentials.0);
+    out.extend_from_slice(b",\"effective_balance\":");
+    push_u64_quoted(out, *effective_balance);
+    out.extend_from_slice(b",\"slashed\":");
+    push_bool(out, *slashed);
+    out.extend_from_slice(b",\"activation_eligibility_epoch\":");
+    push_u64_quoted(out, *activation_eligibility_epoch);
+    out.extend_from_slice(b",\"activation_epoch\":");
+    push_u64_quoted(out, *activation_epoch);
+    out.extend_from_slice(b",\"exit_epoch\":");
+    push_u64_quoted(out, *exit_epoch);
+    out.extend_from_slice(b",\"withdrawable_epoch\":");
+    push_u64_quoted(out, *withdrawable_epoch);
+    out.extend_from_slice(b"}}");
 }
 
 /// `GET .../validators?id=…&status=…`. Each parameter may repeat, and each
@@ -502,12 +569,14 @@ async fn post_validators(
 /// The registry indices `ids` name in `state`, ascending and without repeats;
 /// an id naming no validator is left out.
 ///
-/// An index is taken as given and checked against the registry length. A
-/// public key goes through the shared pubkey cache, whose candidates are
-/// verified against `state` itself; the keys it cannot place (not registered,
-/// or registered differently on another branch than the one the cache was
-/// filled from) are found together, in one pass over the registry. Never one
-/// pass per id.
+/// An index is taken as given and checked against the registry length. The
+/// public keys go through the shared pubkey cache as one batch, under one
+/// read of it per chunk of keys and with no allocation per key, and its
+/// candidates are verified against `state` itself. The keys it cannot place
+/// (not registered, or registered differently on another branch than the
+/// one the cache was filled from) are found together, in one pass over the
+/// registry, never one pass per id, and every one found is recorded in the
+/// cache, so the next request naming it is answered without the pass.
 pub(crate) fn selected_indices(
     store: &Store,
     state: &BeaconState,
@@ -516,27 +585,35 @@ pub(crate) fn selected_indices(
     let count = state.validator_count() as u64;
     let cache = store.pubkey_index_cache();
     let mut indices = BTreeSet::new();
-    let mut unplaced: HashSet<BlsPubkey> = HashSet::new();
+    let mut pubkeys: Vec<&BlsPubkey> = Vec::new();
     for id in ids {
         match id {
             ValidatorId::Index(index) if *index < count => {
                 indices.insert(*index);
             }
             ValidatorId::Index(_) => {}
-            ValidatorId::Pubkey(pubkey) => match cache.verified_index(state, pubkey) {
-                Some(index) => {
-                    indices.insert(index);
-                }
-                None => {
-                    unplaced.insert(*pubkey);
-                }
-            },
+            ValidatorId::Pubkey(pubkey) => pubkeys.push(pubkey),
+        }
+    }
+    let placed = cache.verified_indices(state, &pubkeys);
+    let mut unplaced: HashSet<BlsPubkey> = HashSet::new();
+    for (pubkey, index) in pubkeys.iter().zip(placed) {
+        match index {
+            Some(index) => {
+                indices.insert(index);
+            }
+            None => {
+                unplaced.insert(**pubkey);
+            }
         }
     }
     if !unplaced.is_empty() {
         for (index, validator) in state.iter_validators().enumerate() {
             if unplaced.remove(&validator.pubkey) {
                 indices.insert(index as u64);
+                // Verified by the pass itself: kept as a candidate, so the
+                // next lookup of this key on this chain is a cache hit.
+                cache.insert(&validator.pubkey, index as u64);
                 if unplaced.is_empty() {
                     break;
                 }
@@ -606,19 +683,17 @@ async fn validators_body(
             .as_ref()
             .map_or(state.validator_count(), BTreeSet::len);
         let capacity = expected.min(PRESIZED_VALIDATOR_ENTRIES) * VALIDATOR_ENTRY_JSON_BYTES;
-        to_json_bytes_with_capacity(
-            &Flagged {
-                execution_optimistic: resolved.execution_optimistic,
-                finalized: resolved.finalized,
-                data: ValidatorsView {
-                    state,
-                    indices: selected.as_ref(),
-                    statuses,
-                    epoch: compute_epoch_at_slot(state.slot()),
-                },
-            },
-            capacity,
-        )
+        let mut body = Vec::with_capacity(capacity);
+        push_flagged_head(&mut body, resolved.execution_optimistic, resolved.finalized);
+        ValidatorsView {
+            state,
+            indices: selected.as_ref(),
+            statuses,
+            epoch: compute_epoch_at_slot(state.slot()),
+        }
+        .push_json(&mut body)?;
+        body.push(b'}');
+        Ok(body)
     };
     // The job permit is released once the body is encoded: a client that
     // reads it slowly must not hold one of the gate's few permits, which the
@@ -1253,15 +1328,13 @@ mod tests {
             state
         }
 
-        /// What the list endpoint answered before it streamed: the matching
-        /// entries collected, then encoded through a `serde_json::json!`
-        /// tree. Kept as the reference the streamed body must parse equal to.
-        fn collected(
-            state: &BeaconState,
+        /// The entries the list endpoint must answer with: the matching ones,
+        /// collected, in registry order.
+        fn expected_entries<'a>(
+            state: &'a BeaconState,
             ids: Option<&[u64]>,
             statuses: &[&str],
-            flags: &serde_json::Value,
-        ) -> serde_json::Value {
+        ) -> Vec<ValidatorEntry<'a>> {
             let statuses = statuses
                 .iter()
                 .map(|name| name.to_string())
@@ -1280,7 +1353,7 @@ mod tests {
                     .collect(),
                 None => (0..count).collect(),
             };
-            let entries: Vec<ValidatorEntry> = indices
+            indices
                 .into_iter()
                 .filter_map(|index| {
                     let validator = state.validator(index).unwrap();
@@ -1293,30 +1366,61 @@ mod tests {
                         validator,
                     })
                 })
-                .collect();
+                .collect()
+        }
+
+        /// What the list endpoint answered before it streamed: the matching
+        /// entries collected, then encoded through a `serde_json::json!`
+        /// tree. Kept as the reference the streamed body must parse equal to.
+        fn collected(
+            state: &BeaconState,
+            ids: Option<&[u64]>,
+            statuses: &[&str],
+            flags: &serde_json::Value,
+        ) -> serde_json::Value {
             serde_json::json!({
                 "execution_optimistic": flags["execution_optimistic"],
                 "finalized": flags["finalized"],
-                "data": entries,
+                "data": expected_entries(state, ids, statuses),
             })
+        }
+
+        /// What serde_json writes for the typed body, the bytes the direct
+        /// writer must reproduce exactly.
+        fn typed_bytes(
+            state: &BeaconState,
+            ids: Option<&[u64]>,
+            statuses: &[&str],
+            flags: &serde_json::Value,
+        ) -> Vec<u8> {
+            serde_json::to_vec(&crate::beacon::Flagged {
+                execution_optimistic: flags["execution_optimistic"].as_bool().unwrap(),
+                finalized: flags["finalized"].as_bool().unwrap(),
+                data: expected_entries(state, ids, statuses),
+            })
+            .unwrap()
         }
 
         /// The streamed list parses to exactly what the collected encoding
         /// gave, for the whole registry and for named ids, filtered and not.
         /// Only the order of an object's keys differs: the typed encoding
-        /// writes them as declared, the `json!` tree sorted them.
+        /// writes them as declared, the `json!` tree sorted them. Its bytes
+        /// are, byte for byte, serde_json's encoding of the typed entries.
         #[tokio::test]
         async fn the_streamed_list_is_the_json_the_collected_one_was() {
             let state = state_with_every_status();
             let (store, _root) = beacon_store_at(state.clone());
             let app = routes().with_state(store);
-            let cases: [(Option<&[u64]>, &[&str]); 6] = [
+            let cases: [(Option<&[u64]>, &[&str]); 8] = [
                 (None, &[]),
                 (None, &["pending"]),
                 (None, &["active_exiting", "withdrawal"]),
                 (None, &["exited_slashed"]),
                 (Some(&[7, 1, 3, 1, 99]), &[]),
                 (Some(&[0, 2, 4, 6]), &["active"]),
+                // Nothing selected: an empty list either way.
+                (Some(&[0]), &["exited"]),
+                (None, &["withdrawal_possible"]),
             ];
             let mut statuses_seen = HashSet::new();
             for (ids, statuses) in cases {
@@ -1336,10 +1440,16 @@ mod tests {
                     response.headers().get("content-type").unwrap(),
                     crate::JSON_CONTENT_TYPE
                 );
-                let json = body_json(response).await;
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(
                     json,
                     collected(&state, ids, statuses, &json),
+                    "{ids:?} {statuses:?}"
+                );
+                assert_eq!(
+                    String::from_utf8(body.to_vec()).unwrap(),
+                    String::from_utf8(typed_bytes(&state, ids, statuses, &json)).unwrap(),
                     "{ids:?} {statuses:?}"
                 );
                 for entry in json["data"].as_array().unwrap() {
@@ -1492,6 +1602,77 @@ mod tests {
                 .map(|entry| entry["index"].as_str().unwrap())
                 .collect();
             assert_eq!(indices, ["2", "6"]);
+        }
+
+        /// A store whose shared pubkey cache was fed from another fork's
+        /// registry, where index 4 holds a different key, so this state's own
+        /// key at 4 is nowhere in it: the case the fallback pass exists for.
+        fn store_fed_from_another_fork() -> (Store, BeaconState) {
+            let state = with_signing_validators_at(ForkName::Fulu, COUNT);
+            let (store, _root) = beacon_store_at(state.clone());
+            let cache = store.pubkey_index_cache();
+            assert_eq!(cache.covered_len(), 0, "the cache starts empty");
+            let mut other_fork = state.clone();
+            let foreign = BlsPubkey([0xCD; 48]);
+            other_fork.validator_mut(4).unwrap().pubkey = foreign;
+            assert_eq!(cache.verified_index(&other_fork, &foreign), Some(4));
+            (store, state)
+        }
+
+        /// The batched selection answers what a registry scan answers for a
+        /// mix of ids: indices, pubkeys, repeats, an index past the registry,
+        /// a key not registered, another fork's key, and this state's key
+        /// that the cache holds at another fork's layout.
+        #[test]
+        fn selected_indices_agree_with_a_registry_scan() {
+            let (store, state) = store_fed_from_another_fork();
+            let key = |index: u64| state.validator(index).unwrap().pubkey;
+            let ids = [
+                ValidatorId::Pubkey(key(2)),
+                ValidatorId::Pubkey(key(4)),
+                ValidatorId::Pubkey(BlsPubkey([0xCD; 48])),
+                ValidatorId::Pubkey(BlsPubkey([0xEE; 48])),
+                ValidatorId::Index(1),
+                ValidatorId::Index(COUNT as u64),
+                ValidatorId::Pubkey(key(2)),
+                ValidatorId::Pubkey(key(7)),
+            ];
+            let scanned: BTreeSet<u64> = ids
+                .iter()
+                .filter_map(|id| match id {
+                    ValidatorId::Index(index) => {
+                        (*index < state.validator_count() as u64).then_some(*index)
+                    }
+                    ValidatorId::Pubkey(pubkey) => state
+                        .iter_validators()
+                        .position(|validator| validator.pubkey == *pubkey)
+                        .map(|index| index as u64),
+                })
+                .collect();
+            assert_eq!(scanned, BTreeSet::from([1, 2, 4, 7]));
+            assert_eq!(selected_indices(&store, &state, &ids), scanned);
+        }
+
+        /// A key the cache could not place is found by the registry pass and
+        /// recorded there, so the next request naming it is answered from
+        /// the cache without covering another position; a key the registry
+        /// does not hold is not recorded.
+        #[test]
+        fn a_key_found_by_the_fallback_pass_is_kept_in_the_cache() {
+            let (store, state) = store_fed_from_another_fork();
+            let cache = store.pubkey_index_cache();
+            let own = state.validator(4).unwrap().pubkey;
+            assert_eq!(cache.verified_index(&state, &own), None, "not placed");
+            let covered = cache.covered_len();
+
+            let found = selected_indices(&store, &state, &[ValidatorId::Pubkey(own)]);
+            assert_eq!(found, BTreeSet::from([4]));
+            assert_eq!(cache.verified_index(&state, &own), Some(4), "kept");
+            assert_eq!(cache.covered_len(), covered);
+
+            let unknown = BlsPubkey([0xEE; 48]);
+            assert!(selected_indices(&store, &state, &[ValidatorId::Pubkey(unknown)]).is_empty());
+            assert!(cache.candidates(&unknown).is_empty(), "nothing kept");
         }
 
         #[test]

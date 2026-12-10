@@ -54,7 +54,9 @@ use crate::{
     beacon::{
         ApiError, Envelope, Flagged, accepted_encoding,
         admission::RpcAdmission,
-        body_response, encoded_response, query_u64, query_values, require_json_content_type,
+        body_response, encoded_response,
+        json_bytes::{push_flagged_head, push_u64_quoted, push_u64_quoted_array},
+        query_u64, query_values, require_json_content_type,
         states::{MAX_GET_VALIDATOR_IDS, ValidatorId, selected_indices},
         to_json_bytes,
     },
@@ -170,13 +172,64 @@ impl Serialize for QuotedIndices<'_> {
     }
 }
 
-#[derive(Serialize)]
+/// One committee of a `committees` answer: its index within the slot, the
+/// slot, and its members, a slice of the cached shuffling.
+#[derive(Clone, Copy)]
 struct CommitteeEntry<'a> {
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
     index: u64,
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
     slot: u64,
-    validators: QuotedIndices<'a>,
+    validators: &'a [ValidatorIndex],
+}
+
+/// Bytes a `committees` body is pre-sized by per member (a quoted index of up
+/// to seven digits and its comma) and per committee (its index, slot and
+/// keys).
+const COMMITTEE_MEMBER_JSON_BYTES: usize = 10;
+const COMMITTEE_JSON_BYTES: usize = 64;
+
+/// The `committees` body for `entries`: byte for byte what serde_json writes
+/// for a [`Flagged`] list of `{index, slot, validators}` objects, every
+/// integer quoted, written directly.
+///
+/// A whole epoch on mainnet is every active validator's index (~735,000 of
+/// them at ~2,048 committees), and every one of them is a quoted decimal that
+/// JSON never escapes, so this skips serde_json's escape check and `Display`
+/// adapter per index, and writes each index with its comma and quotes as one
+/// copy. `entries` is walked twice and collected never: once to size the
+/// body from the members it lists (and meet any error before writing), so a
+/// whole epoch is written into one allocation, then once to write it.
+fn committees_json<'a, I>(
+    execution_optimistic: bool,
+    finalized: bool,
+    entries: I,
+) -> Result<Vec<u8>, ApiError>
+where
+    I: Iterator<Item = Result<CommitteeEntry<'a>, ApiError>> + Clone,
+{
+    let (mut members, mut count) = (0usize, 0usize);
+    for entry in entries.clone() {
+        members += entry?.validators.len();
+        count += 1;
+    }
+    let capacity = members * COMMITTEE_MEMBER_JSON_BYTES + count * COMMITTEE_JSON_BYTES + 64;
+    let mut out = Vec::with_capacity(capacity);
+    push_flagged_head(&mut out, execution_optimistic, finalized);
+    out.push(b'[');
+    for (position, entry) in entries.enumerate() {
+        let entry = entry?;
+        if position > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"index\":");
+        push_u64_quoted(&mut out, entry.index);
+        out.extend_from_slice(b",\"slot\":");
+        push_u64_quoted(&mut out, entry.slot);
+        out.extend_from_slice(b",\"validators\":");
+        push_u64_quoted_array(&mut out, entry.validators);
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"]}");
+    Ok(out)
 }
 
 /// `GET .../committees?epoch=&index=&slot=`.
@@ -220,11 +273,16 @@ async fn committees(
     }
     let cache = store.committee_cache();
     // Unless both filters pin one committee, the body lists every committee
-    // of a slot (a 32nd of the registry), one index's committee in every slot
-    // of the epoch (a `committees_per_slot`th of it) or every committee of
-    // the epoch (all of it): each runs with the registry, so only a single
-    // committee is answered without the large-response gate.
-    let large = slot.is_none() || index.is_none();
+    // of a slot (a 32nd of the active set), one index's committee in every
+    // slot of the epoch (a `committees_per_slot`th of it) or every committee
+    // of the epoch (all of it, ~7.5 MiB of JSON on mainnet): each is bounded
+    // by the active set, so only a single committee is answered without the
+    // medium-response gate.
+    let size = if slot.is_none() || index.is_none() {
+        BodySize::Medium
+    } else {
+        BodySize::Small
+    };
     let encode = move || {
         let committees = cache.committees(&resolved.state, epoch);
         let per_slot = committees.committees_per_slot();
@@ -233,37 +291,39 @@ async fn committees(
                 "index is not below the epoch's committees per slot",
             ));
         }
-        let first = compute_start_slot_at_epoch(epoch);
-        let slots: Vec<u64> = match slot {
-            Some(slot) => vec![slot],
-            None => (first..first + preset::slots_per_epoch()).collect(),
+        // The slots and indices listed, each as its first value and a count,
+        // walked in place rather than collected.
+        let (first_slot, slot_count) = match slot {
+            Some(slot) => (slot, 1),
+            None => (
+                compute_start_slot_at_epoch(epoch),
+                preset::slots_per_epoch(),
+            ),
         };
-        let indices: Vec<u64> = match index {
-            Some(index) => vec![index],
-            None => (0..per_slot).collect(),
+        let (first_index, index_count) = match index {
+            Some(index) => (index, 1),
+            None => (0, per_slot),
         };
         // Every committee is a slice of the one cached shuffling, borrowed
         // rather than copied.
-        let mut data: Vec<CommitteeEntry<'_>> = Vec::with_capacity(slots.len() * indices.len());
-        for &slot in &slots {
-            for &index in &indices {
-                let validators = committees
+        let committees = &committees;
+        let entries = (0..slot_count).flat_map(move |slot_offset| {
+            let slot = first_slot + slot_offset;
+            (0..index_count).map(move |index_offset| {
+                let index = first_index + index_offset;
+                committees
                     .committee(slot, index)
-                    .map_err(|_| ApiError::Internal("a committee was out of range"))?;
-                data.push(CommitteeEntry {
-                    index,
-                    slot,
-                    validators: QuotedIndices(validators),
-                });
-            }
-        }
-        to_json_bytes(&Flagged {
-            execution_optimistic: resolved.execution_optimistic,
-            finalized: resolved.finalized,
-            data,
-        })
+                    .map(|validators| CommitteeEntry {
+                        index,
+                        slot,
+                        validators,
+                    })
+                    .map_err(|_| ApiError::Internal("a committee was out of range"))
+            })
+        });
+        committees_json(resolved.execution_optimistic, resolved.finalized, entries)
     };
-    registry_response(&admission, large, Encoding::Json, encode).await
+    registry_response(&admission, size, Encoding::Json, encode).await
 }
 
 // ---------------------------------------------------------------------------
@@ -370,21 +430,22 @@ fn indices_of<'a>(
     pubkeys: impl Iterator<Item = &'a BlsPubkey>,
 ) -> Result<Vec<ValidatorIndex>, ApiError> {
     let cache = store.pubkey_index_cache();
-    let mut placed: Vec<Option<ValidatorIndex>> = Vec::new();
-    let mut unplaced: HashMap<BlsPubkey, Option<ValidatorIndex>> = HashMap::new();
     let keys: Vec<&BlsPubkey> = pubkeys.collect();
-    for pubkey in &keys {
-        let index = cache.verified_index(state, pubkey);
-        if index.is_none() {
-            unplaced.insert(**pubkey, None);
-        }
-        placed.push(index);
-    }
+    // Placed as a batch, under one read of the cache per chunk of keys.
+    let placed = cache.verified_indices(state, &keys);
+    let mut unplaced: HashMap<BlsPubkey, Option<ValidatorIndex>> = keys
+        .iter()
+        .zip(&placed)
+        .filter(|(_, index)| index.is_none())
+        .map(|(pubkey, _)| (**pubkey, None))
+        .collect();
     if !unplaced.is_empty() {
         let mut remaining = unplaced.len();
         for (index, validator) in state.iter_validators().enumerate() {
             if let Some(slot @ None) = unplaced.get_mut(&validator.pubkey) {
                 *slot = Some(index as ValidatorIndex);
+                // Recorded, so the next lookup of this key is a cache hit.
+                cache.insert(&validator.pubkey, index as ValidatorIndex);
                 remaining -= 1;
                 if remaining == 0 {
                     break;
@@ -651,7 +712,7 @@ async fn balances(
     let admission = RpcAdmission::of(admission);
     let resolved = resolve(store, &admission, state_id).await?;
     let store = store.clone();
-    let whole_registry = crate::beacon::admission::may_cover_registry(ids.len());
+    let size = BodySize::of_registry_list(ids.len());
     let encode = move || {
         let state = resolved.state.as_ref();
         let selection = Selection::of(&store, state, &ids);
@@ -668,31 +729,59 @@ async fn balances(
             }),
         }
     };
-    registry_response(&admission, whole_registry, encoding, encode).await
+    registry_response(&admission, size, encoding, encode).await
+}
+
+/// How much memory a body can hold until it has been sent, which picks the
+/// gate besides `jobs` it is admitted through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodySize {
+    /// Bounded by what the request names (one committee, a list of up to
+    /// `MAX_IDS_WITHOUT_MEMORY_GATE` validators, the proposer lookahead):
+    /// encoded under the job gate alone.
+    Small,
+    /// Many records, usually a few megabytes (an epoch's committees, about
+    /// 7.5 MiB of JSON on mainnet; a pending queue, whose deposit queue can
+    /// hold hundreds of thousands of entries at its worst): held under the
+    /// medium-response gate until sent (`RpcAdmission::run_medium_body`).
+    Medium,
+    /// As long as the registry (every validator's balance or identity: no
+    /// ids, or more than `MAX_IDS_WITHOUT_MEMORY_GATE`): held under the
+    /// large-response gate until sent (`RpcAdmission::run_large_body`).
+    Large,
+}
+
+impl BodySize {
+    /// The size of a registry list naming `ids` validators (none: every one).
+    fn of_registry_list(ids: usize) -> Self {
+        if crate::beacon::admission::may_cover_registry(ids) {
+            Self::Large
+        } else {
+            Self::Small
+        }
+    }
 }
 
 /// A response whose body `encode` builds on the blocking pool under the job
-/// gate. With `large` the body can run as long as the registry (every
-/// validator: no ids, or more than `MAX_IDS_WITHOUT_MEMORY_GATE`; committees
-/// not pinned to one by both `slot` and `index`; a pending queue), or a
-/// fixed share of it, so it is also held under the
-/// large-response gate until it has been sent
-/// (`RpcAdmission::run_large_body`); either way the job permit is released
-/// once the bytes exist.
+/// gate, whose permit is released once the bytes exist, and held until it
+/// has been sent under the memory gate its `size` names, if any.
 async fn registry_response<F>(
     admission: &RpcAdmission,
-    large: bool,
+    size: BodySize,
     encoding: Encoding,
     encode: F,
 ) -> Result<Response, ApiError>
 where
     F: FnOnce() -> Result<Vec<u8>, ApiError> + Send + 'static,
 {
-    if !large {
-        let bytes = admission.jobs.run_blocking(encode).await??;
-        return Ok(encoded_response(bytes, encoding));
-    }
-    let body = admission.run_large_body(encode).await?;
+    let body = match size {
+        BodySize::Small => {
+            let bytes = admission.jobs.run_blocking(encode).await??;
+            return Ok(encoded_response(bytes, encoding));
+        }
+        BodySize::Medium => admission.run_medium_body(encode).await?,
+        BodySize::Large => admission.run_large_body(encode).await?,
+    };
     let content_type = match encoding {
         Encoding::Json => crate::JSON_CONTENT_TYPE,
         Encoding::Ssz => crate::SSZ_CONTENT_TYPE,
@@ -801,7 +890,7 @@ async fn identities(
     let admission = RpcAdmission::of(admission);
     let resolved = resolve(store, &admission, state_id).await?;
     let store = store.clone();
-    let whole_registry = crate::beacon::admission::may_cover_registry(ids.len());
+    let size = BodySize::of_registry_list(ids.len());
     let encode = move || {
         let state = resolved.state.as_ref();
         let selection = Selection::of(&store, state, &ids);
@@ -818,7 +907,7 @@ async fn identities(
             }),
         }
     };
-    registry_response(&admission, whole_registry, encoding, encode).await
+    registry_response(&admission, size, encoding, encode).await
 }
 
 // ---------------------------------------------------------------------------
@@ -845,16 +934,17 @@ impl QueueField {
         }
     }
 
-    /// Whether the field's body can run long enough to need the
-    /// large-response gate: every pending queue, bounded only by its list
-    /// limit (the deposit queue's is 2^27). The lookahead is a few epochs of
+    /// How much memory the field's body can hold: a pending queue runs to
+    /// many records, bounded only by its list limit (the deposit queue's is
+    /// 2^27, and it can hold hundreds of thousands of entries), so it is
+    /// held under the medium-response gate; the lookahead is a few epochs of
     /// indices.
-    fn may_be_large(self) -> bool {
+    fn body_size(self) -> BodySize {
         match self {
             Self::PendingDeposits
             | Self::PendingConsolidations
-            | Self::PendingPartialWithdrawals => true,
-            Self::ProposerLookahead => false,
+            | Self::PendingPartialWithdrawals => BodySize::Medium,
+            Self::ProposerLookahead => BodySize::Small,
         }
     }
 
@@ -947,7 +1037,7 @@ impl Serialize for QueueView<'_> {
 /// `field` of the state `state_id` names, JSON (versioned) or SSZ, tagged
 /// with the state's fork in both. A state from before the field's fork is a
 /// `400`, as the Beacon API requires. Encoded on the blocking pool, and a
-/// pending queue's body held under the large-response gate until it has
+/// pending queue's body held under the medium-response gate until it has
 /// been sent: the deposit queue can hold hundreds of thousands of entries,
 /// and the others are bounded only by their lists' limits.
 async fn queue(
@@ -976,7 +1066,7 @@ async fn queue(
             }),
         }
     };
-    let response = registry_response(&admission, field.may_be_large(), encoding, encode).await?;
+    let response = registry_response(&admission, field.body_size(), encoding, encode).await?;
     Ok(with_consensus_version(response, fork))
 }
 
@@ -1132,24 +1222,32 @@ mod tests {
     }
 
     /// Committees not pinned to one by both `slot` and `index` (unfiltered,
-    /// slot-only, index-only) and every pending queue are bodies that grow
-    /// with the registry, so they need memory admission; one committee, and
-    /// the proposer lookahead, do not.
+    /// slot-only, index-only) and every pending queue are bodies of many
+    /// records, so they need medium-response admission, and only that: with
+    /// the large-response gate full they are served, with the medium one
+    /// full they are refused. One committee, and the proposer lookahead,
+    /// need neither.
     #[tokio::test]
-    async fn committees_and_pending_queues_need_memory_admission() {
+    async fn committees_and_pending_queues_need_medium_memory_admission() {
         use crate::beacon::admission::{AdmissionLimits, Gate, RpcAdmission};
         let state = with_signing_validators_at(ForkName::Fulu, COUNT);
         let (store, _) = beacon_store_at(state.clone());
         let slot = state.slot();
-        let saturated = RpcAdmission {
-            large_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+        let full = || Gate::new("test", 1, 0, std::time::Duration::ZERO);
+        let medium_full = RpcAdmission {
+            medium_responses: full(),
             ..RpcAdmission::new(AdmissionLimits::default())
         };
-        let _held = saturated.large_responses.try_enter().unwrap();
-        let get = |uri: String| {
+        let _medium_held = medium_full.medium_responses.try_enter().unwrap();
+        let large_full = RpcAdmission {
+            large_responses: full(),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let _large_held = large_full.large_responses.try_enter().unwrap();
+        let get = |admission: &RpcAdmission, uri: String| {
             let app = routes()
                 .with_state(store.clone())
-                .layer(axum::Extension(saturated.clone()));
+                .layer(axum::Extension(admission.clone()));
             async move {
                 app.oneshot(Request::get(uri).body(Body::empty()).unwrap())
                     .await
@@ -1168,9 +1266,14 @@ mod tests {
         ] {
             let uri = format!("{state_route}/{path}");
             assert_eq!(
-                get(uri.clone()).await,
+                get(&medium_full, uri.clone()).await,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "{uri}"
+            );
+            assert_eq!(
+                get(&large_full, uri.clone()).await,
+                StatusCode::OK,
+                "{uri} takes nothing from the large-response gate"
             );
         }
         for path in [
@@ -1178,8 +1281,40 @@ mod tests {
             "proposer_lookahead".to_owned(),
         ] {
             let uri = format!("{state_route}/{path}");
-            assert_eq!(get(uri.clone()).await, StatusCode::OK, "{uri}");
+            assert_eq!(
+                get(&medium_full, uri.clone()).await,
+                StatusCode::OK,
+                "{uri}"
+            );
+            assert_eq!(get(&large_full, uri.clone()).await, StatusCode::OK, "{uri}");
         }
+    }
+
+    /// A list of validator balances naming up to
+    /// `MAX_IDS_WITHOUT_MEMORY_GATE` ids is served with both memory gates
+    /// full; the whole registry needs the large one, never the medium one.
+    #[tokio::test]
+    async fn a_whole_registry_list_needs_the_large_gate_not_the_medium_one() {
+        use crate::beacon::admission::{AdmissionLimits, Gate, RpcAdmission};
+        let fixture = beacon_fixture(64);
+        let medium_full = RpcAdmission {
+            medium_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let _held = medium_full.medium_responses.try_enter().unwrap();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(axum::Extension(medium_full.clone()));
+        let status = app
+            .oneshot(
+                Request::get("/eth/v1/beacon/states/head/validator_balances")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::OK);
     }
 
     struct Reply {
@@ -1346,6 +1481,84 @@ mod tests {
         assert_eq!(nodes[1]["validity"], "valid");
     }
 
+    /// The typed `committees` entry the body used to be serialized from,
+    /// kept as the reference the direct writer must reproduce.
+    #[derive(Serialize)]
+    struct TypedCommitteeEntry<'a> {
+        #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+        index: u64,
+        #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+        slot: u64,
+        validators: QuotedIndices<'a>,
+    }
+
+    /// The direct writer is, byte for byte, serde_json's encoding of the
+    /// typed list: a whole epoch with several committees per slot, one
+    /// committee, an empty committee, no committees, large indices, and the
+    /// flags set and not.
+    #[test]
+    fn the_committees_body_is_the_typed_encoding_byte_for_byte() {
+        use ethlambda_types::beacon::committees::EpochCommittees;
+
+        // A synthetic shuffling of 10,000 validators, four committees a slot.
+        let epoch = 7;
+        let shuffled: Vec<ValidatorIndex> = (0..10_000).map(|i| (i * 7_919) % 10_000).collect();
+        let committees = EpochCommittees::new(epoch, shuffled, 4);
+        let first_slot = compute_start_slot_at_epoch(epoch);
+        let whole_epoch: Vec<CommitteeEntry<'_>> = (first_slot
+            ..first_slot + preset::slots_per_epoch())
+            .flat_map(|slot| (0..committees.committees_per_slot()).map(move |index| (slot, index)))
+            .map(|(slot, index)| CommitteeEntry {
+                index,
+                slot,
+                validators: committees.committee(slot, index).unwrap(),
+            })
+            .collect();
+        let large = [0, 9, 10, u64::MAX, 1_234_567, 99_999_999];
+        let cases: Vec<Vec<CommitteeEntry<'_>>> = vec![
+            whole_epoch.clone(),
+            whole_epoch[..1].to_vec(),
+            vec![CommitteeEntry {
+                index: 63,
+                slot: u64::MAX,
+                validators: &[],
+            }],
+            Vec::new(),
+            vec![CommitteeEntry {
+                index: 5,
+                slot: 12_345,
+                validators: &large,
+            }],
+        ];
+        for entries in &cases {
+            for (optimistic, finalized) in [(false, false), (true, false), (false, true)] {
+                let typed: Vec<TypedCommitteeEntry<'_>> = entries
+                    .iter()
+                    .map(|entry| TypedCommitteeEntry {
+                        index: entry.index,
+                        slot: entry.slot,
+                        validators: QuotedIndices(entry.validators),
+                    })
+                    .collect();
+                let expected = serde_json::to_vec(&Flagged {
+                    execution_optimistic: optimistic,
+                    finalized,
+                    data: typed,
+                })
+                .unwrap();
+                let written =
+                    committees_json(optimistic, finalized, entries.iter().copied().map(Ok))
+                        .unwrap();
+                assert_eq!(
+                    String::from_utf8(written).unwrap(),
+                    String::from_utf8(expected).unwrap(),
+                    "{} committees",
+                    entries.len()
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn committees_are_the_epochs_shuffling_sliced_and_filtered() {
         let state = with_signing_validators_at(ForkName::Fulu, COUNT);
@@ -1404,6 +1617,69 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    /// Every filter's committees match the specification's per-member
+    /// derivation, in slot-major order, with two committees per slot so both
+    /// the slots and the indices are walked.
+    #[tokio::test]
+    async fn every_committees_filter_lists_the_specifications_committees() {
+        use ethlambda_state_transition::beacon::helpers::test_state::with_validators_at;
+        // 2 * SLOTS_PER_EPOCH * TARGET_COMMITTEE_SIZE: two committees a slot.
+        let state = with_validators_at(ForkName::Fulu, 8192);
+        let (store, _) = beacon_store_at(state.clone());
+        let first = compute_start_slot_at_epoch(compute_epoch_at_slot(state.slot()));
+        let slots = first..first + preset::slots_per_epoch();
+        let slot = first + 5;
+        let entry = |(slot, index): (u64, u64)| {
+            let validators: Vec<String> = get_beacon_committee(&state, slot, index)
+                .unwrap()
+                .iter()
+                .map(u64::to_string)
+                .collect();
+            serde_json::json!({
+                "index": index.to_string(),
+                "slot": slot.to_string(),
+                "validators": validators,
+            })
+        };
+        let cases: Vec<(String, Vec<(u64, u64)>)> = vec![
+            (
+                String::new(),
+                slots
+                    .clone()
+                    .flat_map(|slot| [(slot, 0), (slot, 1)])
+                    .collect(),
+            ),
+            (format!("?slot={slot}"), vec![(slot, 0), (slot, 1)]),
+            ("?index=1".to_owned(), slots.map(|slot| (slot, 1)).collect()),
+            (format!("?slot={slot}&index=1"), vec![(slot, 1)]),
+        ];
+        for (query, pairs) in cases {
+            let uri = format!("/eth/v1/beacon/states/head/committees{query}");
+            let reply = get(&store, &uri).await;
+            assert_eq!(reply.status, StatusCode::OK, "{uri}");
+            let expected: Vec<serde_json::Value> = pairs.into_iter().map(entry).collect();
+            assert_eq!(reply.json()["data"], serde_json::json!(expected), "{uri}");
+        }
+        let past = get(&store, "/eth/v1/beacon/states/head/committees?index=2").await;
+        assert_eq!(past.status, StatusCode::BAD_REQUEST);
+    }
+
+    /// An entry that fails is the body's error, never a body cut short.
+    #[test]
+    fn a_failed_committee_fails_the_whole_body() {
+        let members = [1u64, 2];
+        let entries = [
+            Ok(CommitteeEntry {
+                index: 0,
+                slot: 1,
+                validators: &members,
+            }),
+            Err(ApiError::Internal("a committee was out of range")),
+        ];
+        let written = committees_json(false, false, entries.iter().cloned());
+        assert!(matches!(written, Err(ApiError::Internal(_))));
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@
 //! the shared `Store` the chain actor writes: the head row is refreshed on each
 //! import and tick, so no message to the actor is needed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::{
@@ -16,9 +16,10 @@ use axum::{
 };
 use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
 use ethlambda_engine::EngineClient;
-use ethlambda_storage::Store;
+use ethlambda_storage::{AttesterAssignment, AttesterDutyIndex, Store};
 use ethlambda_types::{
     beacon::{
+        committees::EpochCommittees,
         containers::{
             BeaconState,
             shared::{AttestationData, Checkpoint},
@@ -853,9 +854,12 @@ struct AttesterDutiesResponse {
 /// underflow), per the endpoint's definition: the last block that could still
 /// change this epoch's shuffling.
 ///
-/// Every committee of the epoch is derived to find the requested validators,
-/// which on a small registry is nothing but on mainnet is a full shuffle per
-/// request. Caching the epoch's shuffle is a later optimization.
+/// The epoch's shuffling comes from the shared committee cache, and each
+/// requested validator is looked up in its attester index (built once per
+/// shuffling, on the first such request), so a request costs what it names
+/// rather than a walk over every committee. Where no index can be had (an
+/// unkeyable state, an evicted shuffling, one too large to pack) the
+/// committees are scanned, which answers the same.
 async fn post_attester_duties(
     Path(epoch): Path<String>,
     State(store): State<Store>,
@@ -870,7 +874,7 @@ fn attester_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec
     let wanted = indices
         .iter()
         .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<std::collections::HashSet<_>, _>>()
+        .collect::<Result<HashSet<_>, _>>()
         .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
     let (head_root, head_state) = head(store)?;
 
@@ -889,34 +893,30 @@ fn attester_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec
         head_state.clone()
     };
 
-    let committees = store.committee_cache().committees(&state, epoch);
+    let cache = store.committee_cache();
+    let committees = cache.committees(&state, epoch);
     let committees_at_slot = committees.committees_per_slot();
-    let first_slot = compute_start_slot_at_epoch(epoch);
-    let mut duties = Vec::new();
-    for slot in first_slot..first_slot + preset::slots_per_epoch() {
-        for committee_index in 0..committees_at_slot {
-            let committee = committees
-                .committee(slot, committee_index)
-                .map_err(|_| ApiError::Internal("committee computation failed"))?;
-            for (position, &validator_index) in committee.iter().enumerate() {
-                if !wanted.contains(&validator_index) {
-                    continue;
-                }
-                let validator = state
-                    .validator(validator_index)
-                    .map_err(|_| ApiError::Internal("committee names an unknown validator"))?;
-                duties.push(AttesterDuty {
-                    pubkey: validator.pubkey,
-                    validator_index,
-                    committee_index,
-                    committee_length: committee.len() as u64,
-                    committees_at_slot,
-                    validator_committee_index: position as u64,
-                    slot,
-                });
-            }
-        }
-    }
+    let assignments = match cache.attester_index(&state, epoch) {
+        Some(index) => indexed_assignments(&index, &wanted),
+        None => scanned_assignments(&committees, epoch, &wanted)?,
+    };
+    let duties = assignments
+        .into_iter()
+        .map(|(validator_index, assignment)| {
+            let validator = state
+                .validator(validator_index)
+                .map_err(|_| ApiError::Internal("committee names an unknown validator"))?;
+            Ok(AttesterDuty {
+                pubkey: validator.pubkey,
+                validator_index,
+                committee_index: assignment.committee_index,
+                committee_length: assignment.committee_length,
+                committees_at_slot,
+                validator_committee_index: assignment.validator_committee_index,
+                slot: assignment.slot,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
 
     let dependent_slot = compute_start_slot_at_epoch(epoch.saturating_sub(1)).saturating_sub(1);
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent_slot)?;
@@ -925,6 +925,63 @@ fn attester_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec
         execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, head_root),
         data: duties,
     })
+}
+
+/// The assignments of the `wanted` validators that sit on a committee, read
+/// from the epoch's attester index: one lookup per validator asked for.
+///
+/// In the order [`scanned_assignments`] finds them (slot, then committee,
+/// then position), which is the order the duties have always been listed
+/// in, rather than the request's or the set's own.
+fn indexed_assignments(
+    index: &AttesterDutyIndex,
+    wanted: &HashSet<ValidatorIndex>,
+) -> Vec<(ValidatorIndex, AttesterAssignment)> {
+    let mut found: Vec<(ValidatorIndex, AttesterAssignment)> = wanted
+        .iter()
+        .filter_map(|&validator| Some((validator, index.assignment(validator)?)))
+        .collect();
+    found.sort_unstable_by_key(|(_, assignment)| {
+        (
+            assignment.slot,
+            assignment.committee_index,
+            assignment.validator_committee_index,
+        )
+    });
+    found
+}
+
+/// The assignments of the `wanted` validators that sit on a committee, by
+/// walking every committee of `epoch`: the fallback for a shuffling with no
+/// attester index.
+fn scanned_assignments(
+    committees: &EpochCommittees,
+    epoch: Epoch,
+    wanted: &HashSet<ValidatorIndex>,
+) -> Result<Vec<(ValidatorIndex, AttesterAssignment)>, ApiError> {
+    let first_slot = compute_start_slot_at_epoch(epoch);
+    let mut found = Vec::new();
+    for slot in first_slot..first_slot + preset::slots_per_epoch() {
+        for committee_index in 0..committees.committees_per_slot() {
+            let committee = committees
+                .committee(slot, committee_index)
+                .map_err(|_| ApiError::Internal("committee computation failed"))?;
+            for (position, &validator) in committee.iter().enumerate() {
+                if wanted.contains(&validator) {
+                    found.push((
+                        validator,
+                        AttesterAssignment {
+                            slot,
+                            committee_index,
+                            committee_length: committee.len() as u64,
+                            validator_committee_index: position as u64,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1561,6 +1618,99 @@ mod tests {
             assert_eq!(duty["committee_length"], committee.len().to_string());
             assert_eq!(compute_epoch_at_slot(slot), epoch);
         }
+    }
+
+    /// The fixture with validator 3 exited and validator 5 not active yet in
+    /// its own epoch, so the shuffling leaves both out.
+    fn fulu_state_with_inactive_validators() -> BeaconState {
+        let mut state = fulu_state();
+        let epoch = compute_epoch_at_slot(state.slot());
+        state.validator_mut(3).unwrap().exit_epoch = epoch;
+        state.validator_mut(5).unwrap().activation_epoch = epoch + 5;
+        state.apply_pending_mutations();
+        state
+    }
+
+    /// The attester index answers exactly what the committee scan finds, in
+    /// the same order, for active, inactive, out-of-range and repeated
+    /// validators, in the state's own epoch and the next. The fixture's
+    /// epochs are keyable, so the index really is built: the comparison is
+    /// never the scan against itself.
+    #[test]
+    fn the_attester_index_answers_what_the_committee_scan_finds() {
+        use ethlambda_storage::CommitteeCache;
+
+        let state = fulu_state_with_inactive_validators();
+        let count = state.validator_count() as u64;
+        let all: Vec<u64> = (0..count + 3).collect();
+        let requests: [&[u64]; 8] = [
+            &[],
+            &[0],
+            &[3],
+            &[5],
+            &[count, count + 100, u64::MAX],
+            &[17, 3, 17, 0, 5, count, 0, 63],
+            &[63, 62, 61, 1, 2],
+            &all,
+        ];
+        let current = compute_epoch_at_slot(state.slot());
+        for epoch in [current, current + 1] {
+            let cache = CommitteeCache::default();
+            let committees = cache.committees(&state, epoch);
+            let index = cache
+                .attester_index(&state, epoch)
+                .expect("the fixture's epochs are keyable");
+            for ids in requests {
+                let wanted: HashSet<u64> = ids.iter().copied().collect();
+                let indexed = indexed_assignments(&index, &wanted);
+                let scanned = scanned_assignments(&committees, epoch, &wanted).unwrap();
+                assert_eq!(indexed, scanned, "epoch {epoch}, {ids:?}");
+            }
+            let every = indexed_assignments(&index, &all.iter().copied().collect());
+            assert_eq!(every.len() as u64, count - 2, "all but the two inactive");
+            for absent in [3, 5, count, u64::MAX] {
+                assert!(index.assignment(absent).is_none(), "{absent}");
+            }
+        }
+    }
+
+    /// Through the endpoint: one duty per validator named however often,
+    /// none for an inactive or unknown one, listed by slot, then committee,
+    /// then position, whatever order the request names them in.
+    #[tokio::test]
+    async fn attester_duties_list_each_active_validator_once_in_committee_order() {
+        use ethlambda_storage::CommitteeCache;
+
+        let state = fulu_state_with_inactive_validators();
+        let epoch = compute_epoch_at_slot(state.slot());
+        let ids = ["17", "3", "17", "63", "5", "100000", "0", "63", "1"];
+        let (status, json) = post(
+            state.clone(),
+            &format!("/eth/v1/validator/duties/attester/{epoch}"),
+            serde_json::json!(ids),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let wanted: HashSet<u64> = ids.iter().map(|id| id.parse().unwrap()).collect();
+        let committees = CommitteeCache::default().committees(&state, epoch);
+        let expected: Vec<serde_json::Value> = scanned_assignments(&committees, epoch, &wanted)
+            .unwrap()
+            .into_iter()
+            .map(|(validator_index, assignment)| {
+                serde_json::json!({
+                    "pubkey": state.validator(validator_index).unwrap().pubkey,
+                    "validator_index": validator_index.to_string(),
+                    "committee_index": assignment.committee_index.to_string(),
+                    "committee_length": assignment.committee_length.to_string(),
+                    "committees_at_slot": committees.committees_per_slot().to_string(),
+                    "validator_committee_index": assignment.validator_committee_index.to_string(),
+                    "slot": assignment.slot.to_string(),
+                })
+            })
+            .collect();
+        assert_eq!(expected.len(), 4, "17, 63, 0 and 1");
+        assert_eq!(json["data"], serde_json::json!(expected));
     }
 
     #[tokio::test]

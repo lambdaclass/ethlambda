@@ -264,26 +264,27 @@ impl AttestationPool {
     /// The best single-committee aggregate held for every data and
     /// committee, for block production to pack: whichever of the aggregate
     /// built from the pooled votes and a recorded aggregate covers more.
+    ///
+    /// Aggregates every bucket while the caller holds the pool's lock; a
+    /// caller that does not need that should take
+    /// [`Self::snapshot_block_candidates`] under the lock and aggregate after
+    /// releasing it.
     pub fn block_candidates(&self) -> Vec<Attestation> {
-        let keys: std::collections::HashSet<_> = self
-            .votes
-            .keys()
-            .chain(self.aggregates.keys())
-            .copied()
-            .collect();
-        keys.into_iter()
-            .filter_map(|(data_root, committee_index)| {
-                let from_votes = self
-                    .votes
-                    .get(&(data_root, committee_index))
-                    .and_then(|votes| self.aggregate(data_root, votes.data.slot, committee_index));
-                let recorded = self.aggregates.get(&(data_root, committee_index)).cloned();
-                match (from_votes, recorded) {
-                    (Some(a), Some(b)) => Some(if set_bits(&a) >= set_bits(&b) { a } else { b }),
-                    (a, b) => a.or(b),
-                }
-            })
-            .collect()
+        self.snapshot_block_candidates().aggregate()
+    }
+
+    /// Every data and committee the pool holds votes or an aggregate for,
+    /// copied out for block production: [`BlockCandidatesSnapshot::aggregate`]
+    /// then turns them into [`Self::block_candidates`]' answer without the
+    /// pool's lock, so gossip inserts and API reads never wait on the BLS
+    /// aggregation of every bucket.
+    ///
+    /// Bind the snapshot with its own `let` before aggregating it, so the
+    /// guard `store.attestation_pool()` returns is dropped at the end of that
+    /// statement; chaining `.aggregate()` onto the same expression would hold
+    /// the lock through the aggregation.
+    pub fn snapshot_block_candidates(&self) -> BlockCandidatesSnapshot {
+        BlockCandidatesSnapshot(self.snapshot(None, None))
     }
 
     /// Drop everything more than an epoch older than `slot`.
@@ -316,34 +317,101 @@ impl AttestationPool {
     ///
     /// `None` if nothing is held for that data and committee, or if the data
     /// is not for `slot`, which the endpoint also names.
+    ///
+    /// Aggregates while the caller holds the pool's lock; a caller that does
+    /// not need that should take [`Self::snapshot_votes`] under the lock and
+    /// aggregate after releasing it.
     pub fn aggregate(
         &self,
         data_root: Root,
         slot: Slot,
         committee_index: CommitteeIndex,
     ) -> Option<Attestation> {
+        self.snapshot_votes(data_root, slot, committee_index)?
+            .aggregate()
+    }
+
+    /// The votes [`Self::aggregate`] would combine for `data_root` from
+    /// `committee_index`'s committee at `slot`, copied out so the BLS
+    /// aggregation runs after the pool's lock is released
+    /// ([`VoteBucketSnapshot::aggregate`]).
+    ///
+    /// Copies only the positions that voted. `None` exactly when
+    /// [`Self::aggregate`] finds no bucket: nothing held for that data and
+    /// committee, or data that is not for `slot`. Recorded aggregates are not
+    /// consulted, as [`Self::aggregate`] never did.
+    pub fn snapshot_votes(
+        &self,
+        data_root: Root,
+        slot: Slot,
+        committee_index: CommitteeIndex,
+    ) -> Option<VoteBucketSnapshot> {
         let votes = self.votes.get(&(data_root, committee_index))?;
         if votes.data.slot != slot {
             return None;
         }
-
-        let mut aggregation_bits = AggregationBits::with_length(votes.signatures.len()).ok()?;
-        let mut signatures = Vec::new();
-        for (position, signature) in votes.signatures.iter().enumerate() {
-            if let Some(signature) = signature {
-                aggregation_bits.set(position, true).ok()?;
-                signatures.push(*signature);
-            }
-        }
-        let mut committee_bits = CommitteeBits::default();
-        committee_bits.set(committee_index as usize, true).ok()?;
-
-        Some(Attestation {
-            aggregation_bits,
+        Some(VoteBucketSnapshot {
             data: votes.data,
-            signature: bls::aggregate(&signatures).ok()?,
-            committee_bits,
+            committee_index,
+            committee_len: votes.signatures.len(),
+            votes: voted_positions(&votes.signatures),
         })
+    }
+}
+
+/// The positions holding a vote, with their signatures, in position order.
+fn voted_positions(signatures: &[Option<BlsSignature>]) -> Vec<(usize, BlsSignature)> {
+    signatures
+        .iter()
+        .enumerate()
+        .filter_map(|(position, signature)| signature.map(|signature| (position, signature)))
+        .collect()
+}
+
+/// One data and committee's pooled votes, copied out of the pool by
+/// [`AttestationPool::snapshot_votes`] so the aggregation that turns them
+/// into an `Attestation` runs without the pool's lock.
+#[derive(Debug, Clone)]
+pub struct VoteBucketSnapshot {
+    data: AttestationData,
+    committee_index: CommitteeIndex,
+    /// The committee's length, the aggregation bitlist's.
+    committee_len: usize,
+    /// The positions holding a vote, with their signatures.
+    votes: Vec<(usize, BlsSignature)>,
+}
+
+impl VoteBucketSnapshot {
+    /// The votes aggregated into electra's single-committee `Attestation`,
+    /// exactly as [`AttestationPool::aggregate`] answers: `None` when no
+    /// signature aggregates (no position voted, or one does not decode).
+    /// Aggregates BLS signatures, so call it off the lock and off an async
+    /// worker.
+    pub fn aggregate(self) -> Option<Attestation> {
+        aggregate_votes(
+            &self.data,
+            self.committee_index,
+            self.committee_len,
+            &self.votes,
+        )
+    }
+}
+
+/// Every data and committee the pool holds, copied out by
+/// [`AttestationPool::snapshot_block_candidates`] so block production
+/// aggregates them without the pool's lock.
+#[derive(Debug, Clone)]
+pub struct BlockCandidatesSnapshot(Vec<PoolEntrySnapshot>);
+
+impl BlockCandidatesSnapshot {
+    /// The best aggregate of every entry, as
+    /// [`AttestationPool::block_candidates`] answers. Aggregates BLS
+    /// signatures, so call it off the lock and off an async worker.
+    pub fn aggregate(self) -> Vec<Attestation> {
+        self.0
+            .into_iter()
+            .filter_map(PoolEntrySnapshot::into_best_aggregate)
+            .collect()
     }
 }
 
@@ -369,20 +437,45 @@ impl PoolEntrySnapshot {
     /// [`AttestationPool::block_candidates`] picks. Aggregates BLS signatures,
     /// so call it off the lock and off an async worker.
     pub fn best_aggregate(&self) -> Option<Attestation> {
-        let from_votes = (!self.votes.is_empty())
-            .then(|| {
-                aggregate_votes(
-                    &self.data,
-                    self.committee_index,
-                    self.committee_len,
-                    &self.votes,
-                )
-            })
-            .flatten();
-        match (from_votes, self.recorded.clone()) {
-            (Some(a), Some(b)) => Some(if set_bits(&a) >= set_bits(&b) { a } else { b }),
-            (a, b) => a.or(b),
+        better_covered(self.votes_aggregate(), self.recorded.clone())
+    }
+
+    /// [`Self::best_aggregate`], taking the entry so the recorded aggregate
+    /// is moved rather than cloned.
+    pub fn into_best_aggregate(self) -> Option<Attestation> {
+        let from_votes = self.votes_aggregate();
+        better_covered(from_votes, self.recorded)
+    }
+
+    /// The pooled votes aggregated, `None` when none voted.
+    fn votes_aggregate(&self) -> Option<Attestation> {
+        if self.votes.is_empty() {
+            return None;
         }
+        aggregate_votes(
+            &self.data,
+            self.committee_index,
+            self.committee_len,
+            &self.votes,
+        )
+    }
+}
+
+/// Whichever of the aggregate built from pooled votes and a recorded one
+/// covers more members, the votes' on a tie.
+fn better_covered(
+    from_votes: Option<Attestation>,
+    recorded: Option<Attestation>,
+) -> Option<Attestation> {
+    match (from_votes, recorded) {
+        (Some(from_votes), Some(recorded)) => {
+            Some(if set_bits(&from_votes) >= set_bits(&recorded) {
+                from_votes
+            } else {
+                recorded
+            })
+        }
+        (from_votes, recorded) => from_votes.or(recorded),
     }
 }
 
@@ -438,12 +531,7 @@ impl AttestationPool {
                     data: votes.data,
                     committee_index: committee,
                     committee_len: votes.signatures.len(),
-                    votes: votes
-                        .signatures
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(position, signature)| signature.map(|s| (position, s)))
-                        .collect(),
+                    votes: voted_positions(&votes.signatures),
                     recorded: None,
                 },
             );
@@ -728,6 +816,110 @@ mod tests {
         let aggregate = one[0].best_aggregate().unwrap();
         assert_eq!(set_bits(&aggregate), 2);
         assert!(pool.snapshot(Some(9), None).is_empty());
+    }
+
+    /// A vote bucket copied out of the pool aggregates, after the pool is
+    /// gone, to the attestation built by hand from the same votes: the bits
+    /// of the positions that voted and the BLS aggregate of their signatures.
+    /// `None` exactly where the pool has no bucket, and a recorded aggregate
+    /// is never answered in place of the votes.
+    #[test]
+    fn a_vote_bucket_snapshot_aggregates_outside_the_pool() {
+        let mut pool = AttestationPool::default();
+        let (first, second) = (vote(5, 2, 10), vote(5, 2, 11));
+        pool.insert(&first, 1, 4);
+        pool.insert(&second, 3, 4);
+        let root = data(5).hash_tree_root();
+
+        let snapshot = pool.snapshot_votes(root, 5, 2).unwrap();
+        // A recorded aggregate covering more does not change the bucket's
+        // answer.
+        let mut wide = snapshot.clone().aggregate().unwrap();
+        wide.aggregation_bits.set(0, true).unwrap();
+        assert!(pool.insert_aggregate(wide));
+        drop(pool);
+
+        let aggregate = snapshot.aggregate().unwrap();
+        let mut expected_bits = AggregationBits::with_length(4).unwrap();
+        expected_bits.set(1, true).unwrap();
+        expected_bits.set(3, true).unwrap();
+        let mut expected_committee = CommitteeBits::default();
+        expected_committee.set(2, true).unwrap();
+        let expected = Attestation {
+            aggregation_bits: expected_bits,
+            data: data(5),
+            signature: bls::aggregate(&[first.signature, second.signature]).unwrap(),
+            committee_bits: expected_committee,
+        };
+        assert_eq!(aggregate, expected);
+
+        let mut pool = AttestationPool::default();
+        pool.insert(&first, 1, 4);
+        assert!(pool.snapshot_votes(root, 6, 2).is_none(), "another slot");
+        assert!(
+            pool.snapshot_votes(root, 5, 3).is_none(),
+            "another committee"
+        );
+        assert!(
+            pool.snapshot_votes(data(6).hash_tree_root(), 5, 2)
+                .is_none(),
+            "other data"
+        );
+    }
+
+    /// A bucket whose only insert named a position outside the committee
+    /// holds no vote: its snapshot exists, as the bucket does, and
+    /// aggregates to nothing, as the pool's own answer always did.
+    #[test]
+    fn a_bucket_without_a_vote_aggregates_to_nothing() {
+        let mut pool = AttestationPool::default();
+        assert!(!pool.insert(&vote(5, 0, 10), 7, 2), "position out of range");
+        let root = data(5).hash_tree_root();
+        let snapshot = pool.snapshot_votes(root, 5, 0).unwrap();
+        assert!(snapshot.aggregate().is_none());
+        assert!(pool.aggregate(root, 5, 0).is_none());
+        assert!(pool.block_candidates().is_empty());
+    }
+
+    /// The block-candidate snapshot is taken under the lock and aggregated
+    /// after it is released; meanwhile the pool takes new votes, which the
+    /// snapshot does not see. Each candidate matches a hand-built aggregate
+    /// of the votes the snapshot copied, and a recorded aggregate covering
+    /// more wins its committee.
+    #[test]
+    fn block_candidates_aggregate_from_a_snapshot_taken_under_the_lock() {
+        let pool = std::sync::Mutex::new(AttestationPool::default());
+        let (a, b, c) = (vote(5, 0, 10), vote(5, 0, 11), vote(5, 1, 12));
+        {
+            let mut held = pool.lock().unwrap();
+            held.insert(&a, 0, 3);
+            held.insert(&b, 2, 3);
+            held.insert(&c, 1, 2);
+            let mut recorded = held.aggregate(data(5).hash_tree_root(), 5, 1).unwrap();
+            recorded.aggregation_bits.set(0, true).unwrap();
+            assert!(held.insert_aggregate(recorded));
+        }
+
+        let snapshot = pool.lock().unwrap().snapshot_block_candidates();
+        // The guard is gone: the pool takes a new vote while the snapshot
+        // aggregates, and the snapshot does not see it.
+        assert!(pool.lock().unwrap().insert(&vote(5, 0, 13), 1, 3));
+        let mut candidates = snapshot.aggregate();
+        candidates.sort_by_key(single_committee);
+
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(
+            candidates[0].signature,
+            bls::aggregate(&[a.signature, b.signature]).unwrap()
+        );
+        assert_eq!(set_bits(&candidates[0]), 2, "the later vote is not in it");
+        assert_eq!(single_committee(&candidates[1]), Some(1));
+        assert_eq!(set_bits(&candidates[1]), 2, "the recorded aggregate wins");
+        assert_eq!(
+            pool.lock().unwrap().block_candidates().len(),
+            2,
+            "the pool's own answer still covers both committees"
+        );
     }
 
     /// A recorded aggregate covering more members than the pooled votes wins,

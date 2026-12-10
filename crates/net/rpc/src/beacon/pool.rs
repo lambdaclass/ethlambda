@@ -66,7 +66,7 @@ use crate::beacon::{
     submissions::{Kind, Reservation, SubmissionLedger},
     validator::{require_execution_client, require_validated},
 };
-use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
+use crate::shared::content::{Encoding, with_consensus_version};
 
 pub(crate) fn routes() -> Router<Store> {
     Router::new()
@@ -766,9 +766,20 @@ struct AggregateQuery {
 /// the body is the bare SSZ attestation (gloas's container at a gloas slot,
 /// electra's before). Both carry `Eth-Consensus-Version`. An `Accept` that
 /// refuses both, or names neither, is a 406 ([`Encoding::negotiate`]).
+///
+/// An aggregator's duty, so the work runs on the blocking pool under the
+/// duty gate (`RpcAdmission::duty_jobs`): a `503` when that gate and its
+/// queue are full, never held back by registry reads filling `jobs`. The
+/// pool's lock is held only to copy the one bucket's votes out
+/// ([`AttestationPool::snapshot_votes`]); the BLS aggregation, the
+/// validation check and the encoding all run after it is released, so
+/// gossip inserts never wait on them.
+///
+/// [`AttestationPool::snapshot_votes`]: ethlambda_storage::pools::AttestationPool::snapshot_votes
 async fn get_aggregate_attestation(
     State(store): State<Store>,
     Extension(engine): Extension<Option<EngineClient>>,
+    admission: Option<Extension<RpcAdmission>>,
     query: Result<Query<AggregateQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
@@ -794,37 +805,66 @@ async fn get_aggregate_attestation(
     let fork = store
         .config()
         .fork_at_epoch(compute_epoch_at_slot(query.slot));
-    let aggregate = store.attestation_pool().aggregate(
+    let encoded = RpcAdmission::of(admission)
+        .duty_jobs
+        .run_blocking(move || encode_aggregate(&store, &query, fork, encoding))
+        .await;
+    match encoded {
+        Ok(Ok(body)) => {
+            let content_type = match encoding {
+                Encoding::Ssz => crate::SSZ_CONTENT_TYPE,
+                Encoding::Json => crate::JSON_CONTENT_TYPE,
+            };
+            with_consensus_version(
+                crate::beacon::body_response(body.into(), content_type),
+                fork,
+            )
+        }
+        Ok(Err(err)) | Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /eth/v2/validator/aggregate_attestation`'s body for `query`, in
+/// `encoding`, tagged `fork`: the votes copied out of the pool under its lock,
+/// aggregated after it is released. A 404 when the pool holds no vote for
+/// the query, a 503 when the voted block is unvalidated.
+///
+/// Blocking: aggregates BLS signatures.
+fn encode_aggregate(
+    store: &Store,
+    query: &AggregateQuery,
+    fork: ForkName,
+    encoding: Encoding,
+) -> Result<Vec<u8>, ApiError> {
+    let not_found = || ApiError::NotFound("no matching attestations to aggregate");
+    // Bound on its own line, so the pool's guard is dropped here, before the
+    // aggregation below.
+    let snapshot = store.attestation_pool().snapshot_votes(
         query.attestation_data_root,
         query.slot,
         query.committee_index,
     );
-    let Some(aggregate) = aggregate else {
-        return ApiError::NotFound("no matching attestations to aggregate").into_response();
-    };
-    if let Err(err) = require_validated(&store, aggregate.data.beacon_block_root) {
-        return err.into_response();
-    }
+    let aggregate = snapshot
+        .ok_or_else(not_found)?
+        .aggregate()
+        .ok_or_else(not_found)?;
+    require_validated(store, aggregate.data.beacon_block_root)?;
     // The pool holds electra-shaped votes; a gloas slot is served the same
     // vote in gloas's container, whose JSON is the same shape and whose SSZ is
     // gloas's own.
     let gloas = fork == ForkName::Gloas;
-    let response = match encoding {
-        Encoding::Ssz if gloas => ssz_response(gloas::Attestation::from(&aggregate).to_ssz()),
-        Encoding::Ssz => ssz_response(aggregate.to_ssz()),
-        Encoding::Json => {
-            let data = if gloas {
-                serde_json::json!(gloas::Attestation::from(&aggregate))
-            } else {
-                serde_json::json!(aggregate)
-            };
-            crate::json_response(serde_json::json!({
-                "version": fork.as_str(),
-                "data": data,
-            }))
-        }
-    };
-    with_consensus_version(response, fork)
+    match encoding {
+        Encoding::Ssz if gloas => Ok(gloas::Attestation::from(&aggregate).to_ssz()),
+        Encoding::Ssz => Ok(aggregate.to_ssz()),
+        Encoding::Json if gloas => crate::beacon::to_json_bytes(&Versioned {
+            version: fork.as_str(),
+            data: gloas::Attestation::from(&aggregate),
+        }),
+        Encoding::Json => crate::beacon::to_json_bytes(&Versioned {
+            version: fork.as_str(),
+            data: aggregate,
+        }),
+    }
 }
 
 /// A fork-versioned body without the optimistic and finalized flags, which
@@ -846,8 +886,8 @@ struct Versioned<T> {
 /// gloas's container, whose JSON has the same shape. The pool's lock is held
 /// only to copy the matching entries out; the copy and the aggregation run
 /// on the blocking pool under the job gate, and the copy and the body are
-/// held under the large-response gate until the body has been sent
-/// (`RpcAdmission::run_large_body`), so a `503` when that gate is full.
+/// held under the medium-response gate until the body has been sent
+/// (`RpcAdmission::run_medium_body`), so a `503` when that gate is full.
 async fn get_pool_attestations(
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
@@ -871,12 +911,12 @@ async fn get_pool_attestations(
         .config()
         .fork_at_epoch(compute_epoch_at_slot(fork_slot));
     let admission = RpcAdmission::of(admission);
-    // Held under the large-response gate from the copy until the body has
+    // Held under the medium-response gate from the copy until the body has
     // been sent: unfiltered, the copy and the body run to the pool's byte
     // budget, and even one slot's entries can be many, so concurrent readers
     // never hold more than that gate's count of them at once.
     let encoded = admission
-        .run_large_body(move || {
+        .run_medium_body(move || {
             // The copy runs here too, off the async workers: unfiltered, it
             // copies up to the pool's byte budget.
             let snapshot = if fork >= ForkName::Electra && fork != ForkName::Lean {
@@ -1478,6 +1518,166 @@ mod tests {
         let (status, _) =
             get_aggregate(&fixture, Root::repeat_byte(7), fixture.state.slot(), 0).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// The aggregate endpoint's raw answer to `uri` with `accept`, from a
+    /// router whose admission is `admission`.
+    async fn get_aggregate_admitted(
+        fixture: &Fixture,
+        uri: &str,
+        accept: Option<&str>,
+        admission: RpcAdmission,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(idle_engine()))
+            .layer(Extension(admission));
+        let mut request = Request::get(uri);
+        if let Some(accept) = accept {
+            request = request.header(header::ACCEPT, accept);
+        }
+        let response = app
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, body)
+    }
+
+    /// Both encodings carry exactly the aggregate built by hand from the
+    /// submitted votes, at fulu and at gloas: the SSZ byte for byte, and the
+    /// JSON equal to what the endpoint answered before its body was typed (the
+    /// same container through `serde_json::json!` under `version` and
+    /// `data`), with the same content type and `Eth-Consensus-Version`.
+    #[tokio::test]
+    async fn the_aggregate_body_is_the_hand_built_aggregate_in_both_encodings() {
+        use ethlambda_types::beacon::containers::electra::{AggregationBits, CommitteeBits};
+        for fork in [ForkName::Fulu, ForkName::Gloas] {
+            let fixture = fixture_at(fork, 0);
+            let committee = get_beacon_committee(&fixture.state, fixture.state.slot(), 0).unwrap();
+            let votes = [attestation(&fixture, 0, 0), attestation(&fixture, 0, 1)];
+            let (status, _) = submit(&fixture, &votes).await;
+            assert_eq!(status, StatusCode::OK, "{fork:?}");
+            let data = votes[0].data;
+
+            // The oracle, built from the votes rather than read from the pool.
+            let mut aggregation_bits = AggregationBits::with_length(committee.len()).unwrap();
+            aggregation_bits.set(0, true).unwrap();
+            aggregation_bits.set(1, true).unwrap();
+            let mut committee_bits = CommitteeBits::default();
+            committee_bits.set(0, true).unwrap();
+            let signatures = [votes[0].signature, votes[1].signature];
+            let expected = electra::Attestation {
+                aggregation_bits,
+                data,
+                signature: ethlambda_state_transition::beacon::bls::aggregate(&signatures).unwrap(),
+                committee_bits,
+            };
+            let gloas_fork = fork == ForkName::Gloas;
+            let (expected_data, expected_ssz) = if gloas_fork {
+                let attestation = gloas::Attestation::from(&expected);
+                (serde_json::json!(attestation), attestation.to_ssz())
+            } else {
+                (serde_json::json!(expected), expected.to_ssz())
+            };
+            let expected_json = serde_json::json!({
+                "version": fork.as_str(),
+                "data": expected_data,
+            });
+
+            let uri = format!(
+                "/eth/v2/validator/aggregate_attestation?attestation_data_root={}&slot={}&committee_index=0",
+                data.hash_tree_root(),
+                data.slot
+            );
+            let (status, headers, body) =
+                get_aggregate_admitted(&fixture, &uri, None, RpcAdmission::default()).await;
+            assert_eq!(status, StatusCode::OK, "{fork:?}");
+            assert_eq!(headers[header::CONTENT_TYPE], crate::JSON_CONTENT_TYPE);
+            assert_eq!(headers["eth-consensus-version"], fork.as_str());
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json, expected_json, "{fork:?}");
+
+            let (status, headers, body) = get_aggregate_admitted(
+                &fixture,
+                &uri,
+                Some("application/octet-stream"),
+                RpcAdmission::default(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{fork:?}");
+            assert_eq!(headers[header::CONTENT_TYPE], crate::SSZ_CONTENT_TYPE);
+            assert_eq!(headers["eth-consensus-version"], fork.as_str());
+            assert_eq!(body.as_ref(), expected_ssz.as_slice(), "{fork:?}");
+        }
+    }
+
+    /// The aggregate is an aggregator's duty and is admitted through the duty
+    /// gate and nothing else: with `duty_jobs` full it is a `503`, and with
+    /// `jobs` full instead (what registry reads saturate) it still answers.
+    /// A malformed query and an unacceptable `Accept` are refused before the
+    /// gate; a query matching no votes is a 404 from inside it.
+    #[tokio::test]
+    async fn the_aggregate_is_admitted_through_the_duty_gate() {
+        use crate::beacon::admission::Gate;
+        let fixture = fixture();
+        let votes = [attestation(&fixture, 0, 0), attestation(&fixture, 0, 1)];
+        let (status, _) = submit(&fixture, &votes).await;
+        assert_eq!(status, StatusCode::OK);
+        let data = votes[0].data;
+        let uri = format!(
+            "/eth/v2/validator/aggregate_attestation?attestation_data_root={}&slot={}&committee_index=0",
+            data.hash_tree_root(),
+            data.slot
+        );
+
+        let full = || Gate::new("full", 1, 0, std::time::Duration::ZERO);
+        let duties_full = RpcAdmission {
+            duty_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let jobs_full = RpcAdmission {
+            jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let _duty = duties_full.duty_jobs.try_enter().unwrap();
+        let _job = jobs_full.jobs.try_enter().unwrap();
+
+        let (status, _, body) =
+            get_aggregate_admitted(&fixture, &uri, None, duties_full.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], 503);
+        // Refused before the gate: a malformed query and an unacceptable
+        // `Accept` answer as ever with the duty gate full.
+        let (status, _, _) = get_aggregate_admitted(
+            &fixture,
+            "/eth/v2/validator/aggregate_attestation?slot=1",
+            None,
+            duties_full.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) =
+            get_aggregate_admitted(&fixture, &uri, Some("text/html"), duties_full).await;
+        assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
+
+        for accept in [None, Some("application/octet-stream")] {
+            let (status, _, _) =
+                get_aggregate_admitted(&fixture, &uri, accept, jobs_full.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{accept:?}");
+        }
+        let missing = format!(
+            "/eth/v2/validator/aggregate_attestation?attestation_data_root={}&slot={}&committee_index=0",
+            Root::repeat_byte(7),
+            data.slot
+        );
+        let (status, _, _) =
+            get_aggregate_admitted(&fixture, &missing, None, jobs_full.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(jobs_full.jobs.available(), 0, "jobs stayed full throughout");
     }
 
     /// A `SignedAggregateAndProof` from `aggregator` over `aggregate`, signed
@@ -2552,17 +2752,21 @@ mod tests {
             (status, headers, serde_json::from_slice(&body).unwrap())
         }
 
-        /// Every pool listing holds memory admission from its copy until its
-        /// body has been sent: with that gate full, a `503`, filtered or not.
+        /// Every pool listing holds medium-response admission from its copy
+        /// until its body has been sent: with that gate full, a `503`,
+        /// filtered or not. The large-response gate, held full throughout,
+        /// is never asked.
         #[tokio::test]
         async fn a_pool_listing_needs_memory_admission() {
             use crate::beacon::admission::{AdmissionLimits, Gate, RpcAdmission};
             let store = store_with_votes(ForkName::Electra);
             let saturated = RpcAdmission {
+                medium_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
                 large_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
                 ..RpcAdmission::new(AdmissionLimits::default())
             };
-            let held = saturated.large_responses.try_enter().unwrap();
+            let _large_held = saturated.large_responses.try_enter().unwrap();
+            let held = saturated.medium_responses.try_enter().unwrap();
             let status = |query: &'static str| {
                 let app = routes()
                     .with_state(store.clone())
