@@ -369,6 +369,7 @@ The Dockerfile accepts build arguments for customizing the build:
 | `NO_DEFAULT_FEATURES` | `""` | Set to `--no-default-features` to drop default features |
 | `LOCKED` | `--locked` | Set empty to build without `--locked` |
 | `SHADOW` | `""` | Set to `1` to inject the Shadow simulator's Cargo patch |
+| `SOURCE_DATE_EPOCH` | `0` | Reproducible-builds timestamp exported to build scripts that embed a date (e.g. `$(git log -1 --format=%ct)`) |
 
 Example with custom args:
 

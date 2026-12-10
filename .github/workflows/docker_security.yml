@@ -55,7 +55,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -155,7 +155,7 @@ jobs:
           set -euo pipefail
           trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
             --exit-code 0 --format json --output "$RUNNER_TEMP/trivy-report.json" -- "$IMAGE"
-          trivy convert --scanners vuln --format table -- "$RUNNER_TEMP/trivy-report.json" \
+          trivy convert --format table -- "$RUNNER_TEMP/trivy-report.json" \
             || echo "::warning::Could not render the report as a table; the JSON artifact has it"
 
       - name: Write summary
