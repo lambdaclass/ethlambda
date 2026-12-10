@@ -478,12 +478,7 @@ pub async fn start_beacon_rpc_server(
 /// Build the debug router for profiling endpoints.
 fn build_debug_router() -> Router {
     use axum::routing::get;
-    Router::new()
-        .route("/debug/pprof/allocs", get(heap_profiling::handle_get_heap))
-        .route(
-            "/debug/pprof/allocs/flamegraph",
-            get(heap_profiling::handle_get_heap_flamegraph),
-        )
+    Router::new().route("/debug/jemalloc/heap", get(heap_profiling::handle_get_heap))
 }
 
 #[cfg(test)]

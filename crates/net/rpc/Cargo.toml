@@ -32,7 +32,9 @@ serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true
 tracing.workspace = true
-jemalloc_pprof.workspace = true
+# `/debug/jemalloc/heap`: jemalloc's `prof.dump` writes to a file path.
+tikv-jemalloc-ctl.workspace = true
+tempfile = "3"
 reqwest.workspace = true
 thiserror.workspace = true
 futures-util = "0.3"

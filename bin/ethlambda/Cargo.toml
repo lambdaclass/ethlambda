@@ -83,6 +83,13 @@ tempfile = "3"
 # asset has to be deliberate. Tests only: nothing in the binary hashes it.
 sha2.workspace = true
 
+# `tests/protobuf_nesting.rs` drives libp2p's Noise responder and prost's
+# decoder directly. All three are already in the graph through `ethlambda-p2p`
+# with these features, so naming them adds nothing to it.
+futures = "0.3"
+libp2p = { version = "0.57.1", features = ["ed25519", "noise"] }
+prost = "0.14"
+
 [build-dependencies]
 vergen-git2.workspace = true
 git2.workspace = true
