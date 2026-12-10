@@ -4,10 +4,10 @@ Starts a mainnet-preset devnet in kurtosis and runs [assertoor](https://github.c
 checks against every client pair, ethlambda included.
 
 ```
-participant 1  lighthouse + geth                       lighthouse validator   (bootnode)
-participant 2  lighthouse + geth                       ethlambda validator
-participant 3  ethlambda beacon (supernode) + geth     ethlambda validator
-participant 4  ethlambda beacon + geth                 lighthouse validator
+participant 1  lighthouse + ethrex                     lighthouse validator   (bootnode)
+participant 2  lighthouse + ethrex                     ethlambda validator
+participant 3  ethlambda beacon (supernode) + ethrex   ethlambda validator
+participant 4  ethlambda beacon + ethrex               lighthouse validator
 ```
 
 | Check | Playbook | What passing shows |
