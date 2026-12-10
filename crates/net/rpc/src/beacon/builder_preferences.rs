@@ -732,6 +732,8 @@ fn client_for(
     addresses: &[SocketAddr],
 ) -> Result<reqwest::Client, Cow<'static, str>> {
     let builder = reqwest::Client::builder()
+        // rustls, not whatever backend reqwest's unified features pick (#944).
+        .use_rustls_tls()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .pool_max_idle_per_host(0)

@@ -1248,9 +1248,10 @@ or a fragment.
 The signer is reached over HTTP or HTTPS. HTTPS is verified against the
 operating system's trust store plus the Mozilla root store bundled into the
 binary (`webpki-roots`), as is every HTTPS request ethlambda itself makes
-(checkpoint sync, the Engine API, a builder relay, the beacon node API,
-ClickHouse telemetry; embedded ethrex's own requests read the system store
-alone). A signer behind an internal CA is therefore reached once
+(checkpoint sync, the Engine API, a builder relay, the builders that builder
+preferences are forwarded to, the beacon node API, ClickHouse telemetry;
+embedded ethrex's own requests read the system store alone). A signer behind
+an internal CA is therefore reached once
 that CA is in the system store: on Debian or Ubuntu (the image included), a
 certificate under `/usr/local/share/ca-certificates/` and a run of
 `update-ca-certificates`. `SSL_CERT_FILE` (a PEM file) or `SSL_CERT_DIR` (a
