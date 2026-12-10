@@ -9,12 +9,13 @@
 //! # What bounds this
 //!
 //! A fulu sidecar carries a signed header, which the p2p checks verify against
-//! the head state before it is ever sent here. A gloas sidecar carries no
-//! signature at all, so a peer can invent `(slot, root, index)` triples as fast
-//! as it can send them. Gloas sidecars are therefore parked only when their shape
-//! passes
+//! the head state before it is ever sent here, when that state is cached and
+//! names the header's proposer. A gloas sidecar carries no signature at all,
+//! so a peer can invent `(slot, root, index)` triples as fast as it can send
+//! them. Gloas sidecars are therefore parked only when their shape passes
 //! [`is_parkable_gloas`](ethlambda_state_transition::beacon::gossip::column::is_parkable_gloas),
-//! and at most [`MAX_PARKED_GLOAS_ROOTS_PER_SLOT`] distinct roots per slot.
+//! and sidecars of either fork for at most [`MAX_PARKED_ROOTS_PER_SLOT`]
+//! distinct block roots per slot.
 
 use std::collections::{HashMap, HashSet};
 
@@ -41,14 +42,15 @@ pub(crate) struct ParkedColumn {
     pub(crate) index: u64,
 }
 
-/// How many distinct gloas block roots may have sidecars parked at one slot.
+/// How many distinct block roots may have sidecars parked at one slot.
 ///
 /// A slot has one canonical block, and a short fork or an equivocating
 /// proposer adds a few more, so a handful covers every honest case. A gloas
-/// sidecar names its block by an unsigned root, so past this cap the extra
-/// roots at a slot are ones nobody can vouch for, and the node stops keeping
-/// rows for them.
-pub(crate) const MAX_PARKED_GLOAS_ROOTS_PER_SLOT: usize = 4;
+/// sidecar names its block by an unsigned root, and a fulu sidecar's header
+/// goes unchecked when no cached state names its proposer, so past this cap
+/// the extra roots at a slot are ones nobody can vouch for, and the node stops
+/// keeping rows for them.
+pub(crate) const MAX_PARKED_ROOTS_PER_SLOT: usize = 4;
 
 /// The bookkeeping that bounds the parking lot, beside the map it bounds.
 #[derive(Default)]
@@ -57,14 +59,16 @@ pub(crate) struct ColumnParking {
     /// one is parked, drained or evicted, so publishing it is not a walk over
     /// every parked root.
     pub(crate) count: usize,
-    /// The gloas roots with sidecars parked, by the slot they were parked at.
-    pub(crate) gloas_roots: HashMap<u64, HashSet<H256>>,
-    /// The slot each root in [`Self::gloas_roots`] was parked at, kept as its
+    /// The block roots with sidecars parked, by the slot they were parked at:
+    /// a sidecar's own block root, which is the awaited root for a gloas
+    /// sidecar and a child of it for a fulu one.
+    pub(crate) roots_by_slot: HashMap<u64, HashSet<H256>>,
+    /// The slot each root in [`Self::roots_by_slot`] was parked at, kept as its
     /// own map rather than read back off any parked sidecar: the parked set
     /// for a root is keyed by the awaited root alone, so a fulu sidecar whose
     /// parent is a gloas root shares it, and its slot says nothing about the
     /// gloas root's.
-    pub(crate) gloas_root_slots: HashMap<H256, u64>,
+    pub(crate) root_slots: HashMap<H256, u64>,
 }
 
 /// The root whose post-state `sidecar` cannot be checked without.
@@ -154,8 +158,8 @@ impl BlockChainServer {
     /// deadlock invisible in the metrics (every column read as
     /// `rejected{reason="unknown_parent"}` while the real fault was upstream).
     ///
-    /// Nothing is refused here. The queue used to hold whole sidecars and so
-    /// carried a count cap, which a follower behind the tip hit constantly:
+    /// There is no count cap. The queue used to hold whole sidecars and so
+    /// carried one, which a follower behind the tip hit constantly:
     /// it receives gossip for the tip continuously, so the queue filled with
     /// sidecars for blocks it would not reach for minutes and then refused
     /// the ones for the block it was about to import. Measured on the eth-4
@@ -165,7 +169,7 @@ impl BlockChainServer {
     /// and this function had thrown away. Evicting the furthest-ahead entry
     /// instead of the newest fixed which sidecar was lost, not that one was.
     ///
-    /// The cap is gone now that the sidecars live in
+    /// The count cap is gone now that the sidecars live in
     /// `Table::PendingDataColumns` and only their keys are held here, so what
     /// grows is disk rather than this actor's memory.
     /// [`Self::evict_sidecars_awaiting_parent_at_or_below_finality`] is what
@@ -178,13 +182,16 @@ impl BlockChainServer {
     /// head state is already cached *and* the header's `proposer_index` names
     /// a validator in it: with no cached head state, or a proposer index that
     /// names none (`u64::MAX`, say), that check is skipped and a made-up
-    /// header still reaches here and parks a row. A peer exploiting either
-    /// gap can still park rows as fast as it can invent a slot, proposer and
-    /// index, until finality catches up.
+    /// header still reaches here. A gloas sidecar has no header to check at
+    /// all.
     ///
-    /// A gloas sidecar has no header to check at all, so it is bounded
-    /// instead: every sidecar parked under a root must share that root's slot,
-    /// and a slot keeps at most [`MAX_PARKED_GLOAS_ROOTS_PER_SLOT`] roots.
+    /// So both are bounded by their own block root instead: every sidecar
+    /// parked for a root must share that root's slot, and a slot keeps at most
+    /// [`MAX_PARKED_ROOTS_PER_SLOT`] roots, roots of blocks this actor holds
+    /// exempt. A fulu sidecar's root is its header's, so inventing parents
+    /// does not get past the bound. Unlike the old count cap, this does not
+    /// starve a follower behind the tip: an honest slot has one root, or a
+    /// few on a fork, however many slots ahead of the head it is.
     pub(crate) fn queue_sidecar_awaiting_parent(
         &mut self,
         awaited: H256,
@@ -212,13 +219,11 @@ impl BlockChainServer {
             return;
         }
 
-        if matches!(sidecar, DataColumnSidecar::Gloas(_))
-            && !self.gloas_root_fits(awaited, parked.slot)
-        {
+        if !self.root_fits(parked.block_root, parked.slot) {
             trace!(
                 slot = parked.slot,
-                block_root = %ShortRoot(&awaited.0),
-                "Dropping a gloas data column sidecar: its root does not fit the slot's bound"
+                block_root = %ShortRoot(&parked.block_root.0),
+                "Dropping a data column sidecar: its root does not fit the slot's bound"
             );
             return;
         }
@@ -236,16 +241,14 @@ impl BlockChainServer {
             awaited = %ShortRoot(&awaited.0),
             "Queueing a data column sidecar until the block it is judged against has a post-state"
         );
-        if matches!(sidecar, DataColumnSidecar::Gloas(_)) {
-            self.column_parking
-                .gloas_roots
-                .entry(parked.slot)
-                .or_default()
-                .insert(awaited);
-            self.column_parking
-                .gloas_root_slots
-                .insert(awaited, parked.slot);
-        }
+        self.column_parking
+            .roots_by_slot
+            .entry(parked.slot)
+            .or_default()
+            .insert(parked.block_root);
+        self.column_parking
+            .root_slots
+            .insert(parked.block_root, parked.slot);
         let inserted = self
             .sidecars_awaiting_parent
             .entry(awaited)
@@ -257,29 +260,29 @@ impl BlockChainServer {
         self.publish_sidecars_awaiting_parent();
     }
 
-    /// Whether a gloas sidecar for `root` at `slot` may be parked: the root is
-    /// not already parked at another slot, and this slot has room for it.
+    /// Whether a sidecar of the block `root` at `slot` may be parked: the root
+    /// is not already parked at another slot, and this slot has room for it.
     ///
     /// A root this actor already holds as a pending or held block is exempt
     /// from the per-slot cap: an honest block is known, so
-    /// [`MAX_PARKED_GLOAS_ROOTS_PER_SLOT`] forged roots at its slot cannot shut
+    /// [`MAX_PARKED_ROOTS_PER_SLOT`] forged roots at its slot cannot shut
     /// its columns out. It still has to match the slot
     /// it was first parked at.
-    fn gloas_root_fits(&self, root: H256, slot: u64) -> bool {
+    fn root_fits(&self, root: H256, slot: u64) -> bool {
         if self
             .column_parking
-            .gloas_root_slots
+            .root_slots
             .get(&root)
             .is_some_and(|&parked_slot| parked_slot != slot)
         {
             return false;
         }
         self.column_parking
-            .gloas_roots
+            .roots_by_slot
             .get(&slot)
             .is_none_or(|roots| {
                 roots.contains(&root)
-                    || roots.len() < MAX_PARKED_GLOAS_ROOTS_PER_SLOT
+                    || roots.len() < MAX_PARKED_ROOTS_PER_SLOT
                     || self.holds_block(&root)
             })
     }
@@ -317,12 +320,22 @@ impl BlockChainServer {
             .column_parking
             .count
             .saturating_sub(parked_columns.len());
-        if let Some(slot) = self.column_parking.gloas_root_slots.remove(&block_root)
-            && let Some(roots) = self.column_parking.gloas_roots.get_mut(&slot)
-        {
-            roots.remove(&block_root);
-            if roots.is_empty() {
-                self.column_parking.gloas_roots.remove(&slot);
+        // The slot bound counts each parked sidecar's own block root: the
+        // awaited root itself for a gloas sidecar, a child of it for a fulu
+        // one. Every sidecar of one block names the same parent, so a root
+        // drained here has nothing left parked elsewhere.
+        let drained_roots: HashSet<H256> = parked_columns
+            .iter()
+            .map(|parked| parked.block_root)
+            .collect();
+        for root in drained_roots {
+            if let Some(slot) = self.column_parking.root_slots.remove(&root)
+                && let Some(roots) = self.column_parking.roots_by_slot.get_mut(&slot)
+            {
+                roots.remove(&root);
+                if roots.is_empty() {
+                    self.column_parking.roots_by_slot.remove(&slot);
+                }
             }
         }
         self.publish_sidecars_awaiting_parent();
@@ -376,10 +389,10 @@ impl BlockChainServer {
         // sidecars were all replayed or refused leaves its bookkeeping behind,
         // and nothing else would clear it.
         self.column_parking
-            .gloas_roots
+            .roots_by_slot
             .retain(|slot, _| *slot > finalized_slot);
         self.column_parking
-            .gloas_root_slots
+            .root_slots
             .retain(|_, slot| *slot > finalized_slot);
 
         if self.sidecars_awaiting_parent.is_empty() {
@@ -565,7 +578,7 @@ mod tests {
 
         assert!(server.sidecars_awaiting_parent.is_empty());
         assert_eq!(server.column_parking.count, 0);
-        assert!(server.column_parking.gloas_roots.is_empty());
+        assert!(server.column_parking.roots_by_slot.is_empty());
         assert!(
             server
                 .store
@@ -642,14 +655,14 @@ mod tests {
             gloas_sidecar_at(10, root, 1),
         ]);
 
-        assert_eq!(server.column_parking.gloas_root_slots.get(&root), Some(&10));
+        assert_eq!(server.column_parking.root_slots.get(&root), Some(&10));
         assert_eq!(server.sidecars_awaiting_parent[&root].len(), 3);
 
         // Draining the root frees its bookkeeping even though the first parked
         // element was the fulu one.
         server.drain_sidecars_awaiting_parent(root);
-        assert!(server.column_parking.gloas_roots.is_empty());
-        assert!(server.column_parking.gloas_root_slots.is_empty());
+        assert!(server.column_parking.roots_by_slot.is_empty());
+        assert!(server.column_parking.root_slots.is_empty());
     }
 
     #[test]
@@ -677,21 +690,21 @@ mod tests {
         let root = H256::repeat_byte(5);
         server
             .column_parking
-            .gloas_roots
+            .roots_by_slot
             .insert(10, HashSet::from([root]));
-        server.column_parking.gloas_root_slots.insert(root, 10);
+        server.column_parking.root_slots.insert(root, 10);
         assert!(server.sidecars_awaiting_parent.is_empty());
 
         server.evict_sidecars_awaiting_parent_at_or_below_finality();
 
-        assert!(server.column_parking.gloas_roots.is_empty());
-        assert!(server.column_parking.gloas_root_slots.is_empty());
+        assert!(server.column_parking.roots_by_slot.is_empty());
+        assert!(server.column_parking.root_slots.is_empty());
     }
 
     #[test]
     fn a_root_the_actor_already_holds_as_a_block_is_exempt_from_the_slot_cap() {
         let (mut server, _p2p) = gloas_server();
-        for byte in 1..=MAX_PARKED_GLOAS_ROOTS_PER_SLOT as u8 {
+        for byte in 1..=MAX_PARKED_ROOTS_PER_SLOT as u8 {
             server.park_data_columns(vec![gloas_sidecar_at(10, H256::repeat_byte(byte), 0)]);
         }
         let honest = H256::repeat_byte(0xaa);
@@ -707,6 +720,62 @@ mod tests {
         assert!(!server.sidecars_awaiting_parent.contains_key(&forged));
         assert!(server.sidecars_awaiting_parent.contains_key(&honest));
         assert_count_matches(&server);
+    }
+
+    /// Fulu sidecars count against the same per-slot bound, by their own
+    /// block's root: a header whose signature check was skipped (no cached
+    /// head state, or a proposer index outside it) cannot park rows without
+    /// limit by naming a new parent each time. A block this actor holds for
+    /// its columns is exempt, so forged roots cannot crowd out its sidecars.
+    #[test]
+    fn fulu_sidecars_at_one_slot_park_no_more_block_roots_than_the_cap() {
+        let (mut server, _p2p) = gloas_server();
+        let sidecars: Vec<ethlambda_types::beacon::containers::fulu::DataColumnSidecar> = (1
+            ..=MAX_PARKED_ROOTS_PER_SLOT as u8 + 1)
+            .map(|byte| sidecar_at(10, H256::repeat_byte(byte)))
+            .collect();
+        for sidecar in &sidecars {
+            server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar.clone())]);
+        }
+
+        let (admitted, refused) = sidecars.split_at(MAX_PARKED_ROOTS_PER_SLOT);
+        for sidecar in admitted {
+            let parent = sidecar.signed_block_header.message.parent_root;
+            assert!(server.sidecars_awaiting_parent.contains_key(&parent));
+        }
+        let refused = &refused[0];
+        let refused_root = DataColumnSidecar::Fulu(refused.clone()).block_root();
+        assert!(
+            !server
+                .sidecars_awaiting_parent
+                .contains_key(&refused.signed_block_header.message.parent_root)
+        );
+        assert!(
+            server
+                .store
+                .take_pending_data_column(10, &refused_root, 0)
+                .expect("DB read should succeed")
+                .is_none(),
+            "a refused root leaves no row on disk"
+        );
+        assert_count_matches(&server);
+
+        // The same sidecar once its block is held for columns.
+        server.blocks_awaiting_columns.insert(refused_root, 10);
+        server.park_data_columns(vec![DataColumnSidecar::Fulu(refused.clone())]);
+        assert!(
+            server
+                .sidecars_awaiting_parent
+                .contains_key(&refused.signed_block_header.message.parent_root)
+        );
+        assert_count_matches(&server);
+
+        // Draining a parent releases its child's root from the slot's bound.
+        let first_parent = admitted[0].signed_block_header.message.parent_root;
+        let first_root = DataColumnSidecar::Fulu(admitted[0].clone()).block_root();
+        server.drain_sidecars_awaiting_parent(first_parent);
+        assert!(!server.column_parking.root_slots.contains_key(&first_root));
+        assert!(!server.column_parking.roots_by_slot[&10].contains(&first_root));
     }
 
     #[test]
@@ -738,16 +807,16 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_parks_no_more_gloas_roots_than_the_cap() {
+    fn a_slot_parks_no_more_roots_than_the_cap() {
         let (mut server, _p2p) = gloas_server();
-        let roots: Vec<H256> = (1..=MAX_PARKED_GLOAS_ROOTS_PER_SLOT as u8 + 1)
+        let roots: Vec<H256> = (1..=MAX_PARKED_ROOTS_PER_SLOT as u8 + 1)
             .map(H256::repeat_byte)
             .collect();
         for &root in &roots {
             server.park_data_columns(vec![gloas_sidecar_at(10, root, 0)]);
         }
 
-        let (admitted, refused) = roots.split_at(MAX_PARKED_GLOAS_ROOTS_PER_SLOT);
+        let (admitted, refused) = roots.split_at(MAX_PARKED_ROOTS_PER_SLOT);
         for root in admitted {
             assert!(server.sidecars_awaiting_parent.contains_key(root));
         }
@@ -762,7 +831,7 @@ mod tests {
                 "a refused root leaves no row on disk"
             );
         }
-        assert_eq!(server.column_parking.count, MAX_PARKED_GLOAS_ROOTS_PER_SLOT);
+        assert_eq!(server.column_parking.count, MAX_PARKED_ROOTS_PER_SLOT);
 
         // A root already parked keeps taking its other columns, and another
         // slot has a cap of its own.
@@ -803,7 +872,7 @@ mod tests {
     }
 
     #[test]
-    fn eviction_frees_the_gloas_roots_and_the_count_of_a_finalized_slot() {
+    fn eviction_frees_the_roots_and_the_count_of_a_finalized_slot() {
         // Populated directly, as `parked_sidecars_are_dropped_once_finality_
         // passes_their_slot` is: the finalized slot is fixed at init.
         let mut server = beacon_server(beacon_store(GENESIS_TIME, 10));
@@ -819,14 +888,14 @@ mod tests {
         server.column_parking.count = 1;
         server
             .column_parking
-            .gloas_roots
+            .roots_by_slot
             .insert(10, HashSet::from([root]));
 
         server.evict_sidecars_awaiting_parent_at_or_below_finality();
 
         assert!(server.sidecars_awaiting_parent.is_empty());
         assert_eq!(server.column_parking.count, 0);
-        assert!(server.column_parking.gloas_roots.is_empty());
+        assert!(server.column_parking.roots_by_slot.is_empty());
     }
 
     #[test]

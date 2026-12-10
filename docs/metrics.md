@@ -844,10 +844,11 @@ precisely a block with no post-state, so the two gauges rise together while the
 gate waits: held blocks on one, their children's columns on the other. Both
 returning to zero is a recovered hold. `lean_sidecars_awaiting_parent` climbing
 without coming back down while `lean_blocks_held_for_columns` stays above zero
-is the signature of a gate that is not recovering. The parked queue is
-uncapped, so that gauge is also the only warning that a peer is parking
-sidecars under parents it never means to supply: each one holds a
-`Table::PendingDataColumns` row until finality passes its slot.
+is the signature of a gate that is not recovering. The parked queue has no
+count cap (a slot keeps sidecars for at most four block roots), so that gauge is
+also the warning that a peer is parking sidecars under parents it never means
+to supply: each one holds a `Table::PendingDataColumns` row until finality
+passes its slot.
 
 ### Beacon Aggregate Attestations
 

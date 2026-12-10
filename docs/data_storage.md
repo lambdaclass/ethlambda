@@ -730,21 +730,22 @@ The chain actor keeps one key per parked row in memory
 bytes here, because a sidecar carries a cell per blob and the queue's size is
 chosen by whichever peer is gossiping.
 
-Nothing caps that queue. The finality sweep that evicts held blocks also
+No count caps that queue. The finality sweep that evicts held blocks also
 deletes the rows of parked sidecars at or below the finalized slot, and that is
-the only thing reclaiming them, so it bounds how *long* a row lives but not how
-fast rows arrive. The chain checks do not require a sidecar's
-`parent_root` to name a block this node knows. Every parked sidecar, gossiped
-or fetched, has had its header's signature checked against the head state
-before it gets this far, but only when a head state is already cached *and*
-the header's `proposer_index` names a validator in it: with no cached head
-state, or a proposer index that names none (`u64::MAX`, say), the checks skip
-that step and a made-up header still reaches here. A peer exploiting either
-gap can still park rows as fast as it can invent a slot, proposer and index.
-Watch
-`lean_sidecars_awaiting_parent`: it is the only signal that this is
-happening, and unlike `DataColumns` these rows were written on a peer's
-say-so.
+the only thing reclaiming them, so it bounds how *long* a row lives. How fast
+rows arrive is bounded per slot instead: a slot keeps sidecars for at most
+`MAX_PARKED_ROOTS_PER_SLOT` (4) distinct block roots, roots of blocks the chain
+actor already holds exempt. The chain checks do not require a sidecar's
+`parent_root` to name a block this node knows. Every parked fulu sidecar,
+gossiped or fetched, has had its header's signature checked against the head
+state before it gets this far, but only when a head state is already cached
+*and* the header's `proposer_index` names a validator in it: with no cached
+head state, or a proposer index that names none (`u64::MAX`, say), the checks
+skip that step and a made-up header still reaches here. A gloas sidecar carries
+no signature at all. The per-slot bound is what limits both: a fulu sidecar
+counts by its own header's root, so inventing parents does not get past it.
+Watch `lean_sidecars_awaiting_parent`: unlike `DataColumns` these rows were
+written on a peer's say-so.
 
 That in-memory map is also the *only* index into this table, and it does not
 survive a restart, so `start_actor` clears the table outright before building

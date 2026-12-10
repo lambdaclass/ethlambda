@@ -272,9 +272,10 @@ pub async fn handle_req_resp_message(
                                 Some(PendingRequestKind::ColumnRange {
                                     start_slot,
                                     end_slot,
+                                    columns,
                                 }) => {
                                     handle_data_column_sidecars_range_response(
-                                        server, peer, start_slot, end_slot, sidecars,
+                                        server, peer, start_slot, end_slot, &columns, sidecars,
                                     )
                                     .await;
                                 }
@@ -555,6 +556,7 @@ pub async fn handle_req_resp_message(
                 Some(PendingRequestKind::ColumnRange {
                     start_slot,
                     end_slot,
+                    ..
                 }) => {
                     debug!(
                         %peer,
@@ -3328,7 +3330,7 @@ pub(crate) async fn request_beacon_data_columns_by_range(
     let end_slot = start_slot.saturating_add(count - 1);
     let mut sent = false;
     for (peer, columns) in by_peer {
-        let Ok(column_indices) = ColumnIndices::try_from(columns) else {
+        let Ok(column_indices) = ColumnIndices::try_from(columns.clone()) else {
             // This node's own custody set is bounded by NUMBER_OF_COLUMNS, so
             // a subset of it cannot overflow the request's list.
             error!("This node's custody set does not fit one DataColumnsByRange request");
@@ -3357,6 +3359,7 @@ pub(crate) async fn request_beacon_data_columns_by_range(
             PendingRequestKind::ColumnRange {
                 start_slot,
                 end_slot,
+                columns,
             },
         );
         sent = true;
@@ -3403,16 +3406,20 @@ pub async fn request_beacon_block_by_root(
 /// (or by root, when a block turns out to need one), not that an attempt was
 /// spent. Retrying here would re-request a whole range over a single gap.
 ///
-/// A sidecar outside the requested span is dropped on its own rather than
-/// failing the batch, the same way a block outside its range is: the rest of
-/// the answer may still be what was asked for. Every other check is the chain
-/// checks' (`beacon::column_checks`), the same ones a fetched-by-root sidecar
-/// passes through.
+/// A sidecar outside the requested span, or at a column that was not asked
+/// for, is dropped on its own rather than failing the batch, the same way a
+/// block outside its range is: the rest of the answer may still be what was
+/// asked for. Nothing downstream re-asks whether a sidecar was wanted, and an
+/// unrequested one would otherwise be parked or stored on the peer's say-so
+/// (see [`retain_requested_columns`] for the by-root counterpart). Every other
+/// check is the chain checks' (`beacon::column_checks`), the same ones a
+/// fetched-by-root sidecar passes through.
 async fn handle_data_column_sidecars_range_response(
     server: &mut P2PServer,
     peer: PeerId,
     start_slot: u64,
     end_slot: u64,
+    columns: &[u64],
     sidecars: Vec<DataColumnSidecar>,
 ) {
     let received_at = Instant::now();
@@ -3427,10 +3434,17 @@ async fn handle_data_column_sidecars_range_response(
     let in_range: Vec<DataColumnSidecar> = sidecars
         .into_iter()
         .filter(|sidecar| {
-            let slot = sidecar.slot();
-            let keep = slot >= start_slot && slot <= end_slot;
+            let (slot, column) = (sidecar.slot(), sidecar.index());
+            let keep = answers_range_request(sidecar, start_slot, end_slot, columns);
             if !keep {
-                debug!(%peer, slot, start_slot, end_slot, "Dropping an out-of-range data column sidecar");
+                debug!(
+                    %peer,
+                    slot,
+                    column,
+                    start_slot,
+                    end_slot,
+                    "Dropping a data column sidecar the DataColumnsByRange request did not ask for"
+                );
             }
             keep
         })
@@ -3453,6 +3467,17 @@ async fn handle_data_column_sidecars_range_response(
         in_range,
         column_checks::ColumnArrival::received("by_range", received_at),
     );
+}
+
+/// Whether `sidecar` answers a `DataColumnsByRange` request for `columns`
+/// over `start_slot..=end_slot`.
+fn answers_range_request(
+    sidecar: &DataColumnSidecar,
+    start_slot: u64,
+    end_slot: u64,
+    columns: &[u64],
+) -> bool {
+    (start_slot..=end_slot).contains(&sidecar.slot()) && columns.contains(&sidecar.index())
 }
 
 /// Keep the sidecars of `sidecars` that answer the request: the requested
@@ -4600,6 +4625,18 @@ pub(crate) mod tests {
             }
         }
         server
+    }
+
+    /// A range answer's sidecar has to be at a requested column as well as
+    /// inside the requested slots.
+    #[test]
+    fn a_range_answer_keeps_only_requested_columns_in_the_requested_slots() {
+        let (sidecar, _) = sidecar_of(3);
+        assert!(answers_range_request(&sidecar, 5, 5, &[3]));
+        assert!(answers_range_request(&sidecar, 0, 10, &[1, 3, 9]));
+        assert!(!answers_range_request(&sidecar, 0, 10, &[1, 9]));
+        assert!(!answers_range_request(&sidecar, 6, 10, &[3]));
+        assert!(!answers_range_request(&sidecar, 0, 4, &[3]));
     }
 
     /// A shaped fulu sidecar of `index`, with the root of the block it names.

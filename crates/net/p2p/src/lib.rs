@@ -521,6 +521,9 @@ pub(crate) enum PendingRequestKind {
     ColumnRange {
         start_slot: u64,
         end_slot: u64,
+        /// The column indices asked for; an answer's other sidecars are
+        /// dropped.
+        columns: Vec<u64>,
     },
     /// An `ExecutionPayloadEnvelopesByRoot` lookup for this block root's
     /// envelope. Its attempts and failed peers live in
