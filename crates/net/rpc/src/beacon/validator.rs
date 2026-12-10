@@ -1104,9 +1104,9 @@ impl From<AttestationFlightError> for ApiError {
 /// computation on a blocking thread. That thread holds the permit until the
 /// computation ends, not the request, so callers that give up cannot free it
 /// early and let computations pile up in the blocking pool. However the
-/// computation ends, its entry is removed then, so nothing is kept for a
-/// later request, which computes afresh (from fork choice's checkpoint-state
-/// cache when it can).
+/// computation ends, its entry is removed then, before its answer is
+/// published, so nothing is kept for a later request, which computes afresh
+/// (from fork choice's checkpoint-state cache when it can).
 #[derive(Clone)]
 pub(crate) struct AttestationDataFlight(Arc<FlightState>);
 
@@ -1161,6 +1161,7 @@ impl AttestationDataFlight {
                 state: self.0.clone(),
                 key,
                 sender,
+                removed: false,
                 _permit: permit,
             };
             tokio::task::spawn_blocking(move || flight.publish(compute()));
@@ -1178,27 +1179,56 @@ impl AttestationDataFlight {
 
 /// A started computation's hold on its entry and its permit.
 ///
-/// However the computation ends (an answer, a panic, or never running), the
-/// drop answers whoever waits with [`AttestationFlightError::Abandoned`] if
-/// nothing was published, then removes the entry, and only then is the
-/// permit freed, as the last field dropped.
+/// Its entry is removed before any answer is published, so a request made
+/// after some request got this computation's answer can never join it: it
+/// starts a computation of its own, which sees whatever changed since. A
+/// request that joined earlier holds the channel already and still gets the
+/// answer. However the computation ends (an answer, a panic, or never
+/// running), the drop answers whoever waits with
+/// [`AttestationFlightError::Abandoned`] if nothing was published, and only
+/// then is the permit freed, as the last field dropped.
 struct Flight {
     state: Arc<FlightState>,
     key: (H256, Slot),
     sender: watch::Sender<SharedAnswer>,
+    /// Whether this flight's entry is out of `in_flight` already. Once it
+    /// is, a later request may have inserted a flight of its own under the
+    /// same key, which this one must leave in place.
+    removed: bool,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Flight {
-    fn publish(self, computed: Result<AttestationData, AttestationFlightError>) {
+    fn publish(mut self, computed: Result<AttestationData, AttestationFlightError>) {
+        self.answer_with(computed);
+    }
+
+    /// Removes the entry, then publishes `computed` to whoever joined.
+    fn answer_with(&mut self, computed: Result<AttestationData, AttestationFlightError>) {
+        self.remove_entry();
         self.sender.send_replace(Some(computed));
+    }
+
+    /// Takes this flight's own entry out of `in_flight`, at most once.
+    fn remove_entry(&mut self) {
+        if self.removed {
+            return;
+        }
+        self.state
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+        self.removed = true;
     }
 }
 
 impl Drop for Flight {
     fn drop(&mut self) {
-        // Answered before the entry is removed, so a request that joins in
-        // between still gets this answer rather than waiting on nothing.
+        // Removed before the answer, as in `answer_with`: whoever joined did
+        // so while the entry was there and holds the channel, so still gets
+        // this answer rather than waiting on nothing.
+        self.remove_entry();
         self.sender.send_if_modified(|shared| {
             if shared.is_some() {
                 return false;
@@ -1206,11 +1236,6 @@ impl Drop for Flight {
             *shared = Some(Err(AttestationFlightError::Abandoned));
             true
         });
-        self.state
-            .in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.key);
     }
 }
 
@@ -2076,6 +2101,90 @@ mod tests {
         let afresh = flight.answer(key, gated(&runs, &gate, 64)).await;
         assert_eq!(afresh.unwrap(), data_at(64));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// A flight for `key` started by hand, as `answer` starts one, with the
+    /// channel a request joining it holds.
+    fn start_by_hand(
+        flight: &AttestationDataFlight,
+        key: (H256, Slot),
+    ) -> (Flight, watch::Receiver<SharedAnswer>) {
+        let permit = flight.0.permits.clone().try_acquire_owned().unwrap();
+        let (sender, answer) = watch::channel(None);
+        flight
+            .0
+            .in_flight
+            .lock()
+            .unwrap()
+            .insert(key, answer.clone());
+        let started = Flight {
+            state: flight.0.clone(),
+            key,
+            sender,
+            removed: false,
+            _permit: permit,
+        };
+        (started, answer)
+    }
+
+    /// Once a computation has published its answer, its entry is gone even
+    /// while its thread still holds the permit: a request for the same pair
+    /// made after that answer starts a computation of its own, which sees
+    /// what changed meanwhile, rather than joining the ended one and getting
+    /// its stale answer. The ended flight's drop then leaves the new entry in
+    /// place.
+    #[tokio::test]
+    async fn a_request_after_an_answer_never_joins_the_computation_that_gave_it() {
+        let flight = AttestationDataFlight::default();
+        let key = (H256::repeat_byte(1), 64);
+        let (mut ended, mut joined) = start_by_hand(&flight, key);
+        ended.answer_with(Ok(data_at(64)));
+        let shared = joined.wait_for(Option::is_some).await.map(|shared| *shared);
+        assert_eq!(
+            shared.unwrap(),
+            Some(Ok(data_at(64))),
+            "who joined is answered"
+        );
+        assert!(
+            in_flight(&flight).is_empty(),
+            "the ended flight is not joinable"
+        );
+        assert_eq!(free_permits(&flight), MAX_CONCURRENT_ATTESTATION_DATA - 1);
+
+        // The state changed after that answer, as a head whose payload became
+        // FULL changes the gloas payload signal.
+        let updated = AttestationData {
+            index: 1,
+            ..data_at(64)
+        };
+        let runs = Arc::new(AtomicUsize::new(0));
+        let gate = Gate::default();
+        let fresh = {
+            let (runs, gate) = (runs.clone(), gate.clone());
+            move || {
+                runs.fetch_add(1, Ordering::SeqCst);
+                gate.wait();
+                Ok(updated)
+            }
+        };
+        let mut afresh = Box::pin(flight.answer(key, fresh));
+        assert!((&mut afresh).now_or_never().is_none(), "it computes afresh");
+        assert_eq!(in_flight(&flight), vec![key]);
+        assert_eq!(free_permits(&flight), MAX_CONCURRENT_ATTESTATION_DATA - 2);
+
+        drop(ended);
+        assert_eq!(
+            in_flight(&flight),
+            vec![key],
+            "the ended flight's drop leaves the new entry in place"
+        );
+        assert_eq!(free_permits(&flight), MAX_CONCURRENT_ATTESTATION_DATA - 1);
+
+        until(|| runs.load(Ordering::SeqCst) == 1).await;
+        gate.open();
+        assert_eq!(afresh.await.unwrap(), updated);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        settle(&flight).await;
     }
 
     /// A runtime whose only blocking thread is parked until the returned gate
