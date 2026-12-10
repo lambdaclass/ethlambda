@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -2283,6 +2283,9 @@ pub struct Store {
     /// `beacon::helpers::accessors::PubkeyIndexCacheExt` for the state-aware
     /// half. Always empty on lean.
     pubkey_index_cache: Arc<PubkeyIndexCache>,
+    /// Set while a gossip check reads a state back from storage; see
+    /// [`Self::begin_gossip_state_load`].
+    gossip_state_load: Arc<AtomicBool>,
     /// Beacon fork-choice scratch. Empty and untouched on a lean chain.
     pub(crate) beacon: Arc<Mutex<BeaconScratch>>,
     /// The last head [`Store::beacon_head`] resolved, as its root and its
@@ -2983,6 +2986,7 @@ impl Store {
             active_balance_cache: Arc::new(ActiveBalanceCache::default()),
             target_balance_cache: Arc::new(TargetBalanceCache::default()),
             pubkey_index_cache: Arc::new(PubkeyIndexCache::default()),
+            gossip_state_load: Arc::new(AtomicBool::new(false)),
             beacon: Default::default(),
             head_block_fields: Default::default(),
             validated_raw_blocks: Default::default(),
@@ -4953,6 +4957,21 @@ impl Store {
     /// An owned `Arc` for the same reason as [`Self::committee_cache`].
     pub fn pubkey_index_cache(&self) -> Arc<PubkeyIndexCache> {
         Arc::clone(&self.pubkey_index_cache)
+    }
+
+    /// The one slot, shared by every clone of this store, for a gossip check
+    /// that reads an evicted state back from storage, or `None` while another
+    /// holds it.
+    ///
+    /// Rebuilding a state is expensive and gossip arrives at a peer's pace, so
+    /// such reads run one at a time; a check that finds the slot taken goes on
+    /// without the state. The slot is free again when the guard drops, a panic
+    /// included.
+    pub fn begin_gossip_state_load(&self) -> Option<GossipStateLoad> {
+        self.gossip_state_load
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            .then(|| GossipStateLoad(Arc::clone(&self.gossip_state_load)))
     }
 
     /// Returns whether a state is available for the given block root.
@@ -7632,6 +7651,16 @@ fn write_signed_block(
         .expect("put block proof");
 
     block
+}
+
+/// Holds [`Store::begin_gossip_state_load`]'s slot until dropped.
+#[must_use = "the slot is released as soon as the guard drops"]
+pub struct GossipStateLoad(Arc<AtomicBool>);
+
+impl Drop for GossipStateLoad {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(test)]

@@ -32,7 +32,7 @@ use ethlambda_state_transition::beacon::gossip::{
 use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCache;
 use ethlambda_state_transition::beacon::primitives::Root;
 use ethlambda_state_transition::beacon::stf::ExecutionEngine;
-use ethlambda_storage::ForkCheckpoints;
+use ethlambda_storage::{CacheKey, ForkCheckpoints};
 use ethlambda_types::beacon::containers::{capella, shared};
 use ethlambda_types::beacon::operation::BeaconOperation;
 use libssz::SszDecode;
@@ -559,6 +559,62 @@ fn check(message: &GossipMessage, outcome: Outcome) -> Result<(), String> {
     ))
 }
 
+/// A valid aggregate whose vote block's post-state has left the state cache
+/// gets it back from storage: `load_evicted_vote_state`, which the p2p
+/// recheck calls before checking such an aggregate again, finds the state
+/// stored, passes its gates for a real aggregator's signatures, and leaves it
+/// cached for the validation that follows. One whose aggregator signatures do
+/// not verify (`should_load` false) gets nothing read back: the state is
+/// restored here afterwards, so the validation that follows sees the store
+/// as the vector built it.
+///
+/// The gates name the aggregator from a state that is still cached. These
+/// vectors' stores hold one block, the head and the vote block at once, so
+/// evicting its state would leave none; a running node keeps the justified
+/// checkpoint's state cached for fork choice, and that is set up here, under
+/// its own key, for the length of the check.
+fn check_evicted_vote_state_reload(
+    store: &Store,
+    aggregate: &SignedAggregateAndProof,
+    should_load: bool,
+) -> Result<(), String> {
+    let root = aggregate.data().beacon_block_root;
+    let key = CacheKey::BlockState(root);
+    let Some(vote_state) = store.cached_state(key) else {
+        // Nothing to evict: the vote block's state is not one this node
+        // would read back.
+        return Ok(());
+    };
+    if !store.has_state(&root).unwrap_or(false) {
+        return Ok(());
+    }
+    let justified = store.beacon_justified_checkpoint();
+    let justified_key = CacheKey::CheckpointState {
+        epoch: justified.epoch,
+        root: justified.root,
+    };
+    let added_justified = store.cached_state(justified_key).is_none();
+    if added_justified {
+        store.cache_state(justified_key, Arc::clone(&vote_state));
+    }
+
+    store.uncache_state(key);
+    let reloaded = rules::aggregate::load_evicted_vote_state(store, aggregate);
+    let cached = store.cached_state(key).is_some();
+    if added_justified {
+        store.uncache_state(justified_key);
+    }
+    if !cached {
+        store.cache_state(key, Arc::clone(&vote_state));
+    }
+    match (should_load, reloaded, cached) {
+        (true, true, true) | (false, false, false) => Ok(()),
+        (true, false, _) => Err("a valid aggregate's evicted vote state was not read back".into()),
+        (true, true, false) => Err("the vote state was read back but not cached".into()),
+        (false, ..) => Err("an aggregate with a bad aggregator signature read a state back".into()),
+    }
+}
+
 /// The four operation topics share one verdict-then-record shape.
 fn validate_operation(
     seen: &mut SeenOperations,
@@ -657,6 +713,14 @@ fn run_case(case: &Case) -> Result<(), String> {
             }
             "beacon_aggregate_and_proof" => {
                 let aggregate = decode_signed_aggregate(case, &message.message)?;
+                let bad_aggregator_signature = matches!(
+                    message.reason.as_deref(),
+                    Some("invalid selection proof signature" | "invalid aggregator signature")
+                );
+                if message.expected == "valid" || bad_aggregator_signature {
+                    let should_load = !bad_aggregator_signature;
+                    check_evicted_vote_state_reload(&store, &aggregate, should_load)?;
+                }
                 let outcome = match rules::aggregate::validate(
                     &seen_aggregates,
                     &store,

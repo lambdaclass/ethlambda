@@ -52,6 +52,7 @@
 //! `Accept`; see that method's own documentation for the race it closes.
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use lru::LruCache;
 
@@ -61,11 +62,12 @@ use super::{
     verify_attestation_payload_status,
 };
 use crate::beacon::bls;
+use crate::beacon::config::Config;
 use crate::beacon::constants::{
     DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_BEACON_ATTESTER, DOMAIN_SELECTION_PROOF,
     TARGET_AGGREGATORS_PER_COMMITTEE,
 };
-use crate::beacon::containers::SignedAggregateAndProof;
+use crate::beacon::containers::{BeaconState, SignedAggregateAndProof};
 use crate::beacon::fork_choice::Store;
 use crate::beacon::hash::hash;
 use crate::beacon::helpers::accessors::{CommitteeCacheExt, get_domain_from_schedule};
@@ -473,11 +475,22 @@ fn aggregator_checks_with(
         return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     };
 
-    let target_epoch = data.target.epoch;
-    let config = store.config();
-
     // Pubkey-only signatures, before any committee derivation; see the
     // module documentation for why this order.
+    check_aggregator_signatures(&store.config(), &state, aggregate, signatures)?;
+    Ok(AggregatorVerified { state })
+}
+
+/// The two checks that need only the aggregator's pubkey, from `state`'s
+/// registry: its selection proof, and its signature over the whole envelope.
+fn check_aggregator_signatures(
+    config: &Config,
+    state: &BeaconState,
+    aggregate: &SignedAggregateAndProof,
+    signatures: &mut impl Signatures,
+) -> Result<(), Outcome> {
+    let data = aggregate.data();
+    let target_epoch = data.target.epoch;
     let aggregator_index = aggregate.aggregator_index();
     let Ok(aggregator) = state.validator(aggregator_index) else {
         return Err(Outcome::Reject(RejectReason::UnknownValidator));
@@ -489,7 +502,7 @@ fn aggregator_checks_with(
     // [REJECT] The selection proof selects the validator as an aggregator.
     let selection_proof = aggregate.selection_proof();
     let selection_domain =
-        get_domain_from_schedule(&config, &state, DOMAIN_SELECTION_PROOF, target_epoch);
+        get_domain_from_schedule(config, state, DOMAIN_SELECTION_PROOF, target_epoch);
     let selection_signing_root = compute_signing_root(data.slot.hash_tree_root(), selection_domain);
     // `bls::verify`'s check.
     signatures.check(
@@ -498,7 +511,7 @@ fn aggregator_checks_with(
     )?;
     // [REJECT] The aggregator's own signature, over the whole envelope.
     let aggregator_domain =
-        get_domain_from_schedule(&config, &state, DOMAIN_AGGREGATE_AND_PROOF, target_epoch);
+        get_domain_from_schedule(config, state, DOMAIN_AGGREGATE_AND_PROOF, target_epoch);
     let aggregator_signing_root =
         compute_signing_root(aggregate_and_proof_root(aggregate), aggregator_domain);
     signatures.check(
@@ -508,8 +521,73 @@ fn aggregator_checks_with(
             &aggregate.signature(),
         ),
         Outcome::Reject(RejectReason::AggregatorSignature),
-    )?;
-    Ok(AggregatorVerified { state })
+    )
+}
+
+/// A cached state whose registry can name an aggregator: the head's, else
+/// the justified or the finalized checkpoint's, under either cache key. Every
+/// validator that can aggregate is in each of them: a validator is activated
+/// only once the epoch it became eligible in is finalized, so it is in the
+/// finalized registry already. The head's state is normally resident.
+fn cached_registry_state(store: &Store) -> Option<Arc<BeaconState>> {
+    let head = store.head().ok().map(CacheKey::BlockState);
+    let checkpoints = [
+        store.beacon_justified_checkpoint(),
+        store.beacon_finalized_checkpoint(),
+    ]
+    .into_iter()
+    .flat_map(|checkpoint| {
+        [
+            CacheKey::CheckpointState {
+                epoch: checkpoint.epoch,
+                root: checkpoint.root,
+            },
+            CacheKey::BlockState(checkpoint.root),
+        ]
+    });
+    head.into_iter()
+        .chain(checkpoints)
+        .find_map(|key| store.cached_state(key))
+}
+
+/// Bring an imported vote block's post-state back into the state cache, for
+/// an aggregate whose [`stateful_checks`] found it evicted. Returns whether it
+/// is cached now; the caller then runs [`stateful_checks`] again.
+///
+/// The cache holds a few dozen states, and every import passes through it, so
+/// a block a few dozen imports back has a stored state but no cached one, and
+/// a valid vote for it would otherwise be ignored and never reach fork choice.
+///
+/// Reading a state back means rebuilding it from a snapshot and its diffs,
+/// and it runs before the aggregate's own signatures can be checked against
+/// it. So it is gated, to keep a peer from making this node rebuild states at
+/// will:
+///
+/// - The aggregator's two signatures must verify first, against a cached
+///   state's registry ([`cached_registry_state`]). A validator's pubkey never
+///   changes once its index is assigned, so a real aggregator passes; a
+///   message that fails is left ignored rather than rejected, since that
+///   registry is not the vote state's. A load therefore takes a validator's
+///   key to cause.
+/// - One load runs at a time ([`Store::begin_gossip_state_load`]); a second
+///   finds the slot taken and is left ignored.
+pub fn load_evicted_vote_state(store: &Store, aggregate: &SignedAggregateAndProof) -> bool {
+    let root = aggregate.data().beacon_block_root;
+    if store.cached_state(CacheKey::BlockState(root)).is_some() {
+        return true;
+    }
+    let Some(registry) = cached_registry_state(store) else {
+        return false;
+    };
+    let signatures =
+        check_aggregator_signatures(&store.config(), &registry, aggregate, &mut VerifyNow);
+    if signatures.is_err() {
+        return false;
+    }
+    let Some(_loading) = store.begin_gossip_state_load() else {
+        return false;
+    };
+    store.get_state(&root).is_ok_and(|state| state.is_some())
 }
 
 /// [`committee_checks`], its signature check run by `signatures`.

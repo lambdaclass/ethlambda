@@ -1112,6 +1112,13 @@ pub(crate) fn spawn_stateful_checks(
                 return outcome;
             }
             check = Check::Repeated;
+            // An aggregate's votes go to fork choice, so for one the evicted
+            // state is read back from storage first, under the gates
+            // `load_evicted_vote_state` documents. A subnet attestation is
+            // only relayed, and is not worth a load.
+            if let Validated::Aggregate { aggregate, .. } = &object {
+                gossip::aggregate::load_evicted_vote_state(&store, aggregate);
+            }
             object.stateful_checks(&store)
         });
         let _ = actor
