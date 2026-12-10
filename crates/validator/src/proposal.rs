@@ -88,9 +88,12 @@
 //!
 //! The duty loop gives a proposal until the point attesters stop waiting for
 //! the block ([`ProposalService::propose_by`]). Everything up to a full
-//! block's publish ends there, and so does a gloas envelope's publish after
-//! it, though a deadline there fails the envelope, not the proposal: the block
-//! is out by then. A signed blinded block's publish does not end there: it
+//! block's publish ends there, and so does the signing of a gloas envelope
+//! after it, though a deadline there fails the envelope, not the proposal: the
+//! block is out by then. The envelope's publish runs on its own task until the
+//! payload timeliness committee's deadline, later in the slot, and the
+//! proposal stops waiting for it at its own deadline (see
+//! `ProposalService::reveal`). A signed blinded block's publish does not end there: it
 //! runs on its own task, since the beacon node waits up to 5 s for the relay,
 //! and past the deadline the proposal returns
 //! [`BlindedOutcome::StillPublishing`] while the task reports the outcome.
@@ -207,6 +210,19 @@ async fn before<T>(
             .unwrap_or(Err(Error::ProposalDeadline { slot })),
         None => future.await,
     }
+}
+
+/// Log and count a self-built payload's reveal that failed after its block
+/// went out.
+fn report_envelope_failure(slot: Slot, validator: u64, block_root: Root, err: &Error) {
+    error!(
+        %slot,
+        validator,
+        block_root = %ethlambda_types::ShortRoot(&block_root.0),
+        %err,
+        "Block published but its envelope was not; the slot's payload is withheld"
+    );
+    crate::metrics::inc_envelope_failures();
 }
 
 /// How long a gloas block request waits for its builders' authorizations.
@@ -587,13 +603,15 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
     ///
     /// # What the deadline cuts
     ///
-    /// Production and signing, and a full block's publish (with its envelope
-    /// from gloas), end at the deadline with [`Error::ProposalDeadline`]: a
-    /// full block that late has lost most of its value, and every further
-    /// second comes out of the slot's attestations. A self-built gloas block's
-    /// envelope is published by the same deadline, but a deadline there is
-    /// the envelope's failure, logged and counted as any other, not the
-    /// proposal's: the block is out by then.
+    /// Production and signing, and a full block's publish, end at the
+    /// deadline with [`Error::ProposalDeadline`]: a full block that late has
+    /// lost most of its value, and every further second comes out of the
+    /// slot's attestations. A self-built gloas block's envelope is signed by
+    /// the same deadline, but a deadline there is the envelope's failure,
+    /// logged and counted as any other, not the proposal's: the block is out
+    /// by then. Its publish is not cut there: it goes on, on its own task,
+    /// until the payload timeliness committee's deadline ([`Self::reveal`]),
+    /// and this returns once the deadline passes whether or not it is done.
     ///
     /// A signed blinded block's publish is not cut: the beacon node may wait
     /// several seconds on the relay, and the block may already be out. It runs
@@ -875,9 +893,10 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
     /// Publish a signed full block, then, for a self-built gloas payload, its
     /// envelope.
     ///
-    /// Both by `deadline`. The block's publish cut there is the proposal's
-    /// [`Error::ProposalDeadline`]; the envelope's is the envelope's failure,
-    /// since the block is out by then.
+    /// The block by `deadline`: its publish cut there is the proposal's
+    /// [`Error::ProposalDeadline`]. The envelope is signed by `deadline` and
+    /// published by the payload timeliness committee's ([`Self::reveal`]); a
+    /// failure of either is the envelope's, since the block is out by then.
     async fn publish_full(
         &self,
         slot: Slot,
@@ -913,25 +932,10 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
 
         // Only a self-built payload is this client's to reveal.
         if builder_index == Some(BUILDER_INDEX_SELF_BUILD) {
-            // Logged and counted rather than propagated. The block is out and
-            // the proposal did happen; what failed is the reveal, which has its
-            // own series because it is the failure that costs the payload.
-            let reveal = self.publish_envelope(
-                slot, validator, &pubkey, block_root, producer, payload, store,
-            );
-            let _ = before(deadline, slot, reveal)
-                .await
-                .inspect(|()| crate::metrics::inc_envelopes_published())
-                .inspect_err(|err| {
-                    tracing::error!(
-                        %slot,
-                        validator,
-                        block_root = %ethlambda_types::ShortRoot(&block_root.0),
-                        %err,
-                        "Block published but its envelope was not; the slot's payload is withheld"
-                    );
-                    crate::metrics::inc_envelope_failures();
-                });
+            self.reveal(
+                slot, validator, &pubkey, block_root, producer, payload, store, deadline,
+            )
+            .await;
         } else if let Some(builder_index) = builder_index {
             info!(
                 %slot,
@@ -942,19 +946,32 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         Ok(published)
     }
 
-    /// Reveal the self-built payload of the block just published.
+    /// Reveal the self-built payload of the block just published: sign its
+    /// envelope by `deadline`, then publish it by the payload timeliness
+    /// committee's deadline.
     ///
-    /// `payload` is what `produceBlockV4` returned with the block, or `None`
-    /// when the node did not include it, in which case it is fetched by
-    /// `(slot, block_root)` from the node's cache. Either way it is checked to
-    /// be for this block and this self-build before it is signed: the signature
-    /// covers the envelope as it stands, so one for another block would be a
-    /// valid signature on the wrong payload.
+    /// # Two deadlines
     ///
-    /// `producer` is the node that built the block, which the fallback sends
-    /// the envelope to first under `--broadcast blocks`.
+    /// The envelope only has to reach the committee before it votes, at
+    /// `PAYLOAD_ATTESTATION_DUE_BPS` into the slot, well after the attester
+    /// offset `deadline` stands for. Its publish is also the slow part: with
+    /// the blobs in the body, the node verifies every column's cell proofs
+    /// before it gossips anything, which takes seconds at a few blobs. Cut at
+    /// `deadline`, as the rest of the proposal is, a blob-carrying payload
+    /// would be withheld at nearly every slot.
+    ///
+    /// So the publish runs on a task of its own (on [`Self::tasks`], which a
+    /// shutdown waits for), bounded by the committee's deadline, and the
+    /// proposal waits for it only while `deadline` lasts: the duty loop's
+    /// attestations are not held up by it. A publish still running then goes
+    /// on, and reports its own outcome. Signing stays under `deadline`, as it
+    /// borrows the key store, and takes milliseconds.
+    ///
+    /// Failures are logged and counted rather than propagated. The block is
+    /// out and the proposal did happen; what failed is the reveal, which has
+    /// its own series because it is the failure that costs the payload.
     #[allow(clippy::too_many_arguments)]
-    async fn publish_envelope(
+    async fn reveal(
         &self,
         slot: Slot,
         validator: u64,
@@ -963,7 +980,69 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         producer: Producer,
         payload: Option<GloasPayload>,
         store: &RwLock<ValidatorStore>,
-    ) -> Result<()> {
+        deadline: Option<Instant>,
+    ) {
+        let signing = self.sign_envelope(slot, pubkey, block_root, payload, store);
+        let (body, included) = match before(deadline, slot, signing).await {
+            Ok(signed) => signed,
+            Err(err) => return report_envelope_failure(slot, validator, block_root, &err),
+        };
+
+        let beacon_node = self.beacon_node.clone();
+        let reveal_by = self
+            .clock
+            .as_ref()
+            .map(|clock| Instant::now() + clock.until_payload_attestation(slot, SystemTime::now()));
+        let publish = self.tasks.spawn(async move {
+            let publish =
+                beacon_node.publish_execution_payload_envelope_produced_by(producer, &body, included);
+            let published = match reveal_by {
+                Some(reveal_by) => tokio::time::timeout_at(reveal_by, publish)
+                    .await
+                    .unwrap_or(Err(Error::RevealDeadline { slot })),
+                None => publish.await,
+            };
+            match published {
+                Ok(()) => {
+                    info!(%slot, validator, bytes = body.len(), blob_data_included = included, "Envelope published");
+                    crate::metrics::inc_envelopes_published();
+                }
+                Err(err) => report_envelope_failure(slot, validator, block_root, &err),
+            }
+        });
+
+        let waited = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, publish).await.ok(),
+            None => Some(publish.await),
+        };
+        if waited.is_none() {
+            debug!(
+                %slot,
+                validator,
+                "Envelope publish outlived the proposal budget and continues until the payload \
+                 timeliness committee's deadline"
+            );
+        }
+    }
+
+    /// Sign the envelope of the self-built payload of the block just
+    /// published, returning the body to publish and whether it carries the
+    /// blobs (`Eth-Blob-Data-Included`).
+    ///
+    /// `payload` is what `produceBlockV4` returned with the block, or `None`
+    /// when the node did not include it, in which case it is fetched by
+    /// `(slot, block_root)` from the node's cache. Either way it is checked to
+    /// be for this block and this self-build before it is signed: the signature
+    /// covers the envelope as it stands, so one for another block would be a
+    /// valid signature on the wrong payload.
+    async fn sign_envelope(
+        &self,
+        slot: Slot,
+        pubkey: &BlsPubkey,
+        block_root: Root,
+        payload: Option<GloasPayload>,
+        store: &RwLock<ValidatorStore>,
+    ) -> Result<(Vec<u8>, bool)> {
         let included = payload.is_some();
         let envelope = match &payload {
             Some(payload) => payload.envelope.clone(),
@@ -992,17 +1071,13 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             .context
             .sign_execution_payload_envelope(store, pubkey, &envelope, slot)
             .await?;
+        // Signed once, here; under `--broadcast blocks` the same body goes to
+        // every node, the block's producer first.
         let body = match payload {
             Some(payload) => payload.into_signed_contents_ssz(signature),
             None => signed_envelope_ssz(envelope, signature),
         };
-        // Signed once, above; under `--broadcast blocks` the same body goes to
-        // every node, the block's producer first.
-        self.beacon_node
-            .publish_execution_payload_envelope_produced_by(producer, &body, included)
-            .await?;
-        info!(%slot, validator, bytes = body.len(), blob_data_included = included, "Envelope published");
-        Ok(())
+        Ok((body, included))
     }
 
     /// Send a signed blinded block to the node that produced it.
@@ -2580,16 +2655,19 @@ mod gloas_tests {
         assert_eq!(request.graffiti, Some(Bytes32::repeat_byte(0xcd)));
     }
 
-    /// A deadline that passes while the envelope is being published fails the
-    /// envelope, not the proposal: the block is already out, and counting it
-    /// as a missed proposal too would put one block in both series.
+    /// The proposal's deadline, the attester offset, does not cut the
+    /// envelope's publish: the node may still be verifying the blobs' cell
+    /// proofs then, and the payload is not due until the committee votes. The
+    /// proposal returns at its deadline with the block counted, and the
+    /// envelope goes out once the node takes it.
     #[tokio::test]
-    async fn a_deadline_during_the_envelope_publish_fails_only_the_envelope() {
+    async fn an_envelope_publish_outlives_the_proposal_deadline() {
         let (store, pubkey) = store();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let node = Arc::new(
             MockBeaconNode::new()
                 .with_gloas_block(slot(), 7, BUILDER_INDEX_SELF_BUILD, true)
-                .with_envelope_publish_gate(Arc::new(tokio::sync::Semaphore::new(0))),
+                .with_envelope_publish_gate(gate.clone()),
         );
         let service = service(node.clone());
 
@@ -2608,6 +2686,40 @@ mod gloas_tests {
             .await
             .expect("the block went out before the deadline");
         tokio::time::resume();
+
+        assert_eq!(proposed, Proposed::Full(Published::Imported));
+        assert_eq!(node.published_blocks().len(), 1);
+        assert!(
+            node.published_envelopes().is_empty(),
+            "the node has not taken it yet"
+        );
+
+        gate.add_permits(1);
+        service.tasks.close();
+        service.tasks.wait().await;
+        assert_eq!(node.published_envelopes().len(), 1);
+    }
+
+    /// Past the payload timeliness committee's deadline the committee has
+    /// voted, and the publish is given up: it fails the envelope, not the
+    /// proposal.
+    #[tokio::test]
+    async fn an_envelope_publish_is_given_up_at_the_committees_deadline() {
+        let (store, pubkey) = store();
+        let node = Arc::new(
+            MockBeaconNode::new()
+                .with_gloas_block(slot(), 7, BUILDER_INDEX_SELF_BUILD, true)
+                .with_envelope_publish_gate(Arc::new(tokio::sync::Semaphore::new(0))),
+        );
+        // Genesis at the epoch: every slot of the test, and its committee
+        // deadline, is long past.
+        let clock = SlotClock::new(0, 12_000, 3_333, 6_667);
+        let service = service(node.clone()).with_clock(clock);
+
+        let proposed = service
+            .propose(slot(), &duty(&pubkey), &store)
+            .await
+            .expect("the block was published");
 
         assert_eq!(proposed, Proposed::Full(Published::Imported));
         assert_eq!(node.published_blocks().len(), 1);

@@ -1028,8 +1028,10 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   [`docs/beacon_engine.md`](docs/beacon_engine.md).
   The validator client (`crates/validator`) at a gloas slot runs: propose at the
   boundary (block published bare, then the proposer-signed envelope with
-  `Eth-Blob-Data-Included: true`, both inside the proposal's attester-offset
-  budget; an envelope failure is logged and counted, not a failed proposal),
+  `Eth-Blob-Data-Included: true`; the envelope signed within the proposal's
+  attester-offset budget and published on its own task until
+  `PAYLOAD_ATTESTATION_DUE_BPS`, since the node verifies the blobs' cell proofs
+  first; an envelope failure is logged and counted, not a failed proposal),
   attest on the slot's block (a node's `head` event) or at `ATTESTATION_DUE_BPS_GLOAS`
   at the latest, aggregate at `AGGREGATE_DUE_BPS_GLOAS`, and, beside those rather
   than after them, the PTC vote on its payload (`execution_payload_available`) or at
