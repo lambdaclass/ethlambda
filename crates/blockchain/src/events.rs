@@ -26,6 +26,8 @@
 //! surface accepts its own set of [`Topic`] names ([`Topic::LEAN`],
 //! [`Topic::BEACON`]).
 
+use std::sync::Arc;
+
 use ethlambda_engine::building::{PayloadAttributesV3, PayloadAttributesV4};
 use ethlambda_network_api::{BlockAnnouncement, GossipEvent, GossipEventSink};
 use ethlambda_state_transition::beacon::helpers::accessors::get_block_root_at_slot;
@@ -756,7 +758,72 @@ const CHAIN_EVENT_CHANNEL_CAPACITY: usize = 8192;
 /// never construct a live bus.
 #[derive(Clone)]
 pub struct EventBus {
-    tx: broadcast::Sender<ChainEvent>,
+    tx: broadcast::Sender<SharedEvent>,
+}
+
+/// One emitted event as every subscriber receives it: behind an `Arc`, so the
+/// ring buffer and each receiver hold a pointer rather than a copy of the
+/// payload, with its topic beside it, so a subscriber filters before it
+/// touches the payload, and its JSON encoded at most once, by the first
+/// subscriber that wants it, however many want it.
+#[derive(Clone)]
+pub struct SharedEvent(Arc<SharedEventInner>);
+
+struct SharedEventInner {
+    topic: Topic,
+    event: ChainEvent,
+    /// `None` once encoding was tried and failed.
+    json: std::sync::OnceLock<Option<Arc<str>>>,
+}
+
+impl SharedEvent {
+    pub fn new(event: ChainEvent) -> Self {
+        Self(Arc::new(SharedEventInner {
+            topic: event.topic(),
+            event,
+            json: std::sync::OnceLock::new(),
+        }))
+    }
+
+    pub fn topic(&self) -> Topic {
+        self.0.topic
+    }
+
+    pub fn event(&self) -> &ChainEvent {
+        &self.0.event
+    }
+
+    /// The event's encoded payload: `encode`'s answer the first time any
+    /// subscriber asks, shared after that, so however many subscribers want
+    /// it, it is encoded once. `None` when the event does not encode.
+    ///
+    /// Every subscriber asks for the same encoding (the event stream's JSON
+    /// `data:` line), which is what makes caching the first answer sound.
+    pub fn encoded_with(
+        &self,
+        encode: impl FnOnce(&ChainEvent) -> Option<String>,
+    ) -> Option<Arc<str>> {
+        self.0
+            .json
+            .get_or_init(|| encode(&self.0.event).map(Arc::from))
+            .clone()
+    }
+}
+
+/// A receiver that hands out each event as an owned [`ChainEvent`], for the
+/// consumers that want the value itself rather than the shared form (the
+/// actor's own tests among them). The event stream reads
+/// [`EventBus::subscribe_shared`] instead, which copies nothing.
+pub struct EventReceiver(broadcast::Receiver<SharedEvent>);
+
+impl EventReceiver {
+    pub async fn recv(&mut self) -> Result<ChainEvent, broadcast::error::RecvError> {
+        self.0.recv().await.map(|shared| shared.event().clone())
+    }
+
+    pub fn try_recv(&mut self) -> Result<ChainEvent, broadcast::error::TryRecvError> {
+        self.0.try_recv().map(|shared| shared.event().clone())
+    }
 }
 
 impl EventBus {
@@ -773,11 +840,19 @@ impl EventBus {
         if self.tx.receiver_count() == 0 {
             return;
         }
-        let _ = self.tx.send(event);
+        let _ = self.tx.send(SharedEvent::new(event));
     }
 
-    /// Subscribe a new receiver observing every event emitted from now on.
-    pub fn subscribe(&self) -> broadcast::Receiver<ChainEvent> {
+    /// Subscribe a new receiver observing every event emitted from now on,
+    /// as owned values.
+    pub fn subscribe(&self) -> EventReceiver {
+        EventReceiver(self.tx.subscribe())
+    }
+
+    /// Subscribe a new receiver observing every event emitted from now on, in
+    /// the shared form: what the event stream reads, filtering by
+    /// [`SharedEvent::topic`] before it touches the payload.
+    pub fn subscribe_shared(&self) -> broadcast::Receiver<SharedEvent> {
         self.tx.subscribe()
     }
 
@@ -878,7 +953,7 @@ impl ChainEvents {
     }
 
     #[cfg(test)]
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<ChainEvent> {
+    pub(crate) fn subscribe(&self) -> EventReceiver {
         self.bus.subscribe()
     }
 
@@ -1117,9 +1192,9 @@ impl ChainEvents {
 /// many historical heads on its way to the tip, and none of those are
 /// interesting to a live subscriber. Consumers that need to track sync
 /// progress should watch `block` events instead, which are never gated on
-/// recency. Mirrors Lighthouse's recency filter on its head SSE event
-/// (`EARLY_ATTESTER_CACHE_HISTORIC_SLOTS`), but with a wider window since a
-/// lagging head is far more common here during multi-slot catch-up ticks.
+/// recency. The window is a whole mainnet epoch because a head lagging the
+/// clock by several slots is ordinary here during multi-slot catch-up ticks,
+/// and such a head is still the live one.
 pub(crate) const HEAD_EVENT_RECENCY_SLOTS: u64 = 32;
 
 /// The head and checkpoints the chain events last reported on, kept by

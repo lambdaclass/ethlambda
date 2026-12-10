@@ -664,9 +664,8 @@ async fn get_proposer_duties(Path(epoch): Path<String>, State(store): State<Stor
 /// Fulu fixes an epoch's proposers one epoch ahead (EIP-7917's lookahead), so
 /// they depend on the chain as of the end of epoch `epoch - 2`, not
 /// `epoch - 1` as v1 has it. A validator client that compares v1's root
-/// across fetches sees a spurious reorg every epoch; Lighthouse asks for v2
-/// by default and does not fall back to v1. `503` while syncing, as the
-/// Beacon API lists.
+/// across fetches sees a spurious reorg every epoch, which is why v2 exists.
+/// `503` while syncing, as the Beacon API lists.
 async fn get_proposer_duties_v2(
     Path(epoch): Path<String>,
     State(store): State<Store>,
@@ -1026,7 +1025,7 @@ fn attestation_data_for_head(
     };
 
     let index = if store.config().fork_at_epoch(epoch) == ForkName::Gloas {
-        payload_present_index(store, &state, slot)?
+        payload_present_index(store, head_root, &state, slot)?
     } else {
         0
     };
@@ -1245,15 +1244,19 @@ impl Drop for Flight {
 /// cannot have been revealed yet, else `1` iff this node's fork choice holds
 /// the head block's payload as FULL.
 ///
-/// The head's payload status is the one fork choice recorded with its head
-/// ([`Store::head_payload_status`]); it is `None` until this process has
-/// computed a head, or while the recorded node is not the current head, and
-/// then the walk is run once to find out. A pre-gloas head counts as FULL, the
-/// boundary rule this node's fork choice applies too
-/// (`docs/spec_deviations.md`), so the first gloas slots vote for the last
-/// fulu block's payload.
+/// The status read is the one fork choice recorded for `head_root`, the head
+/// the caller captured along with `head_state`
+/// ([`Store::payload_status_of_head`]), never a status recorded since for a
+/// head that moved on. With none recorded for it (this process has computed
+/// no head yet, or the head moved between the capture and this read), the
+/// walk is run once, and its status counts only if it still picks
+/// `head_root`; otherwise the payload is not known to be present, which
+/// votes `0`. A pre-gloas head counts as FULL, the boundary rule this node's
+/// fork choice applies too (`docs/spec_deviations.md`), so the first gloas
+/// slots vote for the last fulu block's payload.
 fn payload_present_index(
     store: &Store,
+    head_root: H256,
     head_state: &BeaconState,
     slot: Slot,
 ) -> Result<u64, ApiError> {
@@ -1263,15 +1266,15 @@ fn payload_present_index(
     if !matches!(head_state, BeaconState::Gloas(_)) {
         return Ok(1);
     }
-    let status = match store.head_payload_status() {
-        Some(status) => status,
+    let status = match store.payload_status_of_head(head_root) {
+        Some(status) => Some(status),
         None => {
-            get_head_node(store, &store.config())
-                .map_err(|_| ApiError::Internal("fork choice head lookup failed"))?
-                .payload_status
+            let walked = get_head_node(store, &store.config())
+                .map_err(|_| ApiError::Internal("fork choice head lookup failed"))?;
+            (walked.root == head_root).then_some(walked.payload_status)
         }
     };
-    Ok(u64::from(status == PayloadStatus::Full))
+    Ok(u64::from(status == Some(PayloadStatus::Full)))
 }
 
 #[cfg(test)]
@@ -2598,6 +2601,33 @@ mod tests {
         let (status, json) = gloas_index(store, state.slot() + 1).await;
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["data"]["index"], "0");
+    }
+
+    /// The status read is the one recorded for the head the caller captured:
+    /// a FULL status recorded since for another head (the head moved between
+    /// the capture and the read) is not the captured head's, so its vote does
+    /// not claim a payload it was never told of.
+    #[test]
+    fn a_status_recorded_for_a_later_head_is_not_the_captured_heads() {
+        // This bare store has no fork choice for the fallback walk to run on,
+        // so where nothing is recorded for the captured root the answer is an
+        // error; what matters is that it is never the other head's FULL.
+        let (store, state) = gloas_head(1, None);
+        let captured = store.head().unwrap();
+        let moved_to = H256::repeat_byte(0x77);
+        store.set_head_payload_status(moved_to, PayloadStatus::Full);
+        let answer = payload_present_index(&store, captured, &state, state.slot() + 1);
+        assert!(!matches!(answer, Ok(1)), "{answer:?}");
+        store.set_head_payload_status(captured, PayloadStatus::Full);
+        assert_eq!(
+            payload_present_index(&store, captured, &state, state.slot() + 1).ok(),
+            Some(1)
+        );
+        let answer = payload_present_index(&store, moved_to, &state, state.slot() + 1);
+        assert!(
+            !matches!(answer, Ok(1)),
+            "not the status recorded for another head: {answer:?}"
+        );
     }
 
     #[tokio::test]

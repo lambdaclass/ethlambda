@@ -28,6 +28,7 @@ mod tests {
 
     use super::*;
     use crate::test_utils::{beacon_fixture, gloas_fixture};
+    use ethlambda_storage::beacon_api_index::ExecutionVerdict;
 
     #[test]
     fn a_pre_gloas_block_reads_the_optimistic_set() {
@@ -111,5 +112,186 @@ mod tests {
         let before = fixture.store.payload_link(&g2);
         block_is_optimistic(&fixture.store, g2);
         assert_eq!(fixture.store.payload_link(&g2), before);
+    }
+
+    /// A fulu block at `slot` on `parent`, its proposer set so siblings
+    /// differ.
+    fn fulu_block(
+        slot: u64,
+        parent: H256,
+        proposer_index: u64,
+    ) -> ethlambda_types::beacon::containers::SignedBeaconBlock {
+        use ethlambda_types::beacon::containers::{SignedBeaconBlock, electra};
+        SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index,
+                parent_root: parent,
+                state_root: H256::ZERO,
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        })
+    }
+
+    /// The gloas verdict outlives the scratch map's finality prune: a block
+    /// built on a payload once judged `VALID` stays not optimistic.
+    #[test]
+    fn a_valid_gloas_verdict_survives_the_scratch_prune() {
+        let mut fixture = gloas_fixture();
+        let (g1, g1_slot) = fixture.g1;
+        let (g2, _) = fixture.g2;
+        fixture
+            .store
+            .insert_beacon_block_payload_status(g1, g1_slot, PayloadStatusEnum::Valid);
+        fixture.store.prune_beacon_block_payload_statuses(u64::MAX);
+        assert!(!fixture.store.has_beacon_block_payload_status(g1));
+        assert!(!block_is_optimistic(&fixture.store, g2));
+        assert!(!envelope_is_optimistic(&fixture.store, g1));
+    }
+
+    /// Below finality, with no verdict on record, a block on the finalized
+    /// chain is not optimistic and one on a branch that lost is; a verdict on
+    /// record decides either way, and outlives the optimistic set's prune.
+    #[test]
+    fn below_finality_the_finalized_chain_and_the_record_decide() {
+        let fixture = beacon_fixture(64);
+        let mut store = fixture.store;
+        let canonical = fulu_block(fixture.head_slot + 1, fixture.head_root, 0);
+        let canonical_root = canonical.message_hash_tree_root();
+        let losing = fulu_block(fixture.head_slot + 1, fixture.head_root, 1);
+        let losing_root = losing.message_hash_tree_root();
+        store
+            .insert_signed_block(canonical_root, canonical)
+            .unwrap();
+        store.insert_signed_block(losing_root, losing).unwrap();
+        crate::test_utils::finalize_at(&mut store, canonical_root, canonical_root, 96);
+
+        assert!(!block_is_optimistic(&store, canonical_root));
+        assert!(block_is_optimistic(&store, losing_root));
+
+        store.record_execution_verdict(losing_root, ExecutionVerdict::Valid);
+        assert!(!block_is_optimistic(&store, losing_root));
+
+        // Imported optimistically, then pruned below finality without an
+        // answer: still optimistic, from the record.
+        store.record_execution_verdict(losing_root, ExecutionVerdict::Invalid);
+        store.insert_beacon_optimistic_root(canonical_root, fixture.head_slot + 1);
+        assert!(block_is_optimistic(&store, canonical_root));
+        store.prune_beacon_optimistic_roots(u64::MAX, H256::ZERO);
+        assert!(!store.is_beacon_optimistic(canonical_root));
+        assert!(block_is_optimistic(&store, canonical_root));
+        assert!(block_is_optimistic(&store, losing_root));
+    }
+
+    /// Imported while the execution client answered `SYNCING`, then pruned
+    /// with finality before its answer came: a later `VALID` for a
+    /// descendant still clears the ancestors' records, so historical
+    /// responses, and a restarted node, report them validated.
+    #[tokio::test]
+    async fn a_valid_descendant_clears_ancestors_pruned_below_finality() {
+        use axum::http::Request;
+        use ethlambda_storage::{ForkCheckpoints, StorageBackend, backend::InMemoryBackend};
+        use ethlambda_types::{
+            beacon::{config::Config, containers::BeaconState},
+            checkpoint::Checkpoint,
+        };
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+
+        let backend: std::sync::Arc<dyn StorageBackend> =
+            std::sync::Arc::new(InMemoryBackend::default());
+        let anchor_block = crate::test_utils::phase0_beacon_block(64, H256::ZERO);
+        let anchor = anchor_block.message_hash_tree_root();
+        let mut store = Store::init_beacon(
+            std::sync::Arc::clone(&backend),
+            1_606_824_023,
+            Config::mainnet(),
+            anchor,
+            Checkpoint {
+                root: anchor,
+                slot: 64,
+            },
+            64,
+        );
+        store.insert_signed_block(anchor, anchor_block).unwrap();
+        store.index_beacon_anchor(anchor).unwrap();
+        store
+            .insert_state(
+                anchor,
+                BeaconState::Phase0(crate::test_utils::phase0_beacon_state(64, H256::ZERO)),
+            )
+            .unwrap();
+
+        // Two blocks imported on `SYNCING`, then a third.
+        let mut parent = anchor;
+        let mut roots = Vec::new();
+        for slot in 65..=67 {
+            let block = fulu_block(slot, parent, 0);
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block).unwrap();
+            roots.push(root);
+            parent = root;
+        }
+        let (b1, b2, b3) = (roots[0], roots[1], roots[2]);
+        store.insert_beacon_optimistic_root(b1, 65);
+        store.insert_beacon_optimistic_root(b2, 66);
+        store
+            .update_checkpoints(ForkCheckpoints::new(
+                b3,
+                None,
+                Some(Checkpoint { root: b2, slot: 66 }),
+            ))
+            .unwrap();
+        // Finality prunes the scratch set and the live index below it.
+        store.prune_beacon_optimistic_roots(66, H256::ZERO);
+        store.delete_live_chain_entries(&[(65, b1)]);
+        assert!(!store.is_beacon_optimistic(b1));
+        assert!(block_is_optimistic(&store, b1), "the record still says so");
+
+        ethlambda_state_transition::beacon::fork_choice::mark_validated(&mut store, b3);
+        for root in [b1, b2, b3] {
+            assert!(!block_is_optimistic(&store, root), "{root}");
+        }
+
+        let header_flag = |store: Store, root: H256| async move {
+            let app = crate::build_beacon_api_router(store, "ethlambda/test", "peer".into());
+            let response = app
+                .oneshot(
+                    Request::get(format!("/eth/v1/beacon/headers/0x{root:x}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            json["execution_optimistic"].clone()
+        };
+        assert_eq!(header_flag(store.clone(), b1).await, false);
+
+        // A restart reads the records back, with no scratch at all.
+        drop(store);
+        let reopened = Store::from_db_state(backend)
+            .expect("reopen")
+            .expect("a populated directory");
+        for root in [b1, b2] {
+            assert!(!block_is_optimistic(&reopened, root), "{root}");
+        }
+        assert_eq!(header_flag(reopened, b1).await, false);
+    }
+
+    /// Above finality the scratch is authoritative: a fulu block with no
+    /// record anywhere is not optimistic, exactly as before the record
+    /// existed.
+    #[test]
+    fn above_finality_a_block_with_no_record_reads_the_scratch() {
+        let fixture = beacon_fixture(64);
+        let mut store = fixture.store;
+        let block = fulu_block(fixture.head_slot + 1, fixture.head_root, 0);
+        let root = block.message_hash_tree_root();
+        store.insert_signed_block(root, block).unwrap();
+        assert_eq!(store.api_execution_verdict(&root).unwrap(), None);
+        assert!(!block_is_optimistic(&store, root));
     }
 }

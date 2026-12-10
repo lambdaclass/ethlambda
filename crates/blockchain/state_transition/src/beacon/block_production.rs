@@ -771,25 +771,7 @@ pub fn assemble_blinded_block(
         return Err(Error::SpecAssert("blinded block production is fulu only"));
     }
     let header = inputs.execution_payload_header;
-
-    let expected_withdrawals: capella::Withdrawals = stf::electra::get_expected_withdrawals(state)?
-        .0
-        .try_into()
-        .map_err(|_| {
-            Error::SpecAssert("len(expected_withdrawals) <= MAX_WITHDRAWALS_PER_PAYLOAD")
-        })?;
-    verify(
-        header.withdrawals_root == expected_withdrawals.hash_tree_root(),
-        "header.withdrawals_root == hash_tree_root(get_expected_withdrawals(state))",
-    )?;
-
-    let stand_in = ExecutionPayload {
-        parent_hash: header.parent_hash,
-        prev_randao: header.prev_randao,
-        timestamp: header.timestamp,
-        withdrawals: expected_withdrawals,
-        ..BeaconBlockBody::empty().execution_payload
-    };
+    let stand_in = stand_in_payload(state, &header)?;
     let body = full_body(
         state,
         BlockInputs {
@@ -804,15 +786,107 @@ pub fn assemble_blinded_block(
         },
     )?;
     let block = unsigned_block(state, body)?;
-    let mut post = post_state(state, &block, config, pubkey_indices, options)?;
+    let post = post_state(state, &block, config, pubkey_indices, options)?;
 
     let mut blinded = BlindedBeaconBlock::from_parts(block, header);
-    let fields = fulu_state(&mut post, "assemble_blinded_block")?;
+    blinded.state_root = blinded_post_state_root(post, &blinded)?;
+    Ok(blinded)
+}
+
+/// The payload [`assemble_blinded_block`] and [`check_blinded_block`] run the
+/// state transition on in place of the builder's: `header`'s three checked
+/// fields and the state's expected withdrawals, after checking the header's
+/// `withdrawals_root` names those withdrawals (see the table on
+/// [`assemble_blinded_block`]).
+fn stand_in_payload(
+    state: &BeaconState,
+    header: &ExecutionPayloadHeader,
+) -> Result<ExecutionPayload> {
+    let expected_withdrawals: capella::Withdrawals = stf::electra::get_expected_withdrawals(state)?
+        .0
+        .try_into()
+        .map_err(|_| {
+            Error::SpecAssert("len(expected_withdrawals) <= MAX_WITHDRAWALS_PER_PAYLOAD")
+        })?;
+    verify(
+        header.withdrawals_root == expected_withdrawals.hash_tree_root(),
+        "header.withdrawals_root == hash_tree_root(get_expected_withdrawals(state))",
+    )?;
+    Ok(ExecutionPayload {
+        parent_hash: header.parent_hash,
+        prev_randao: header.prev_randao,
+        timestamp: header.timestamp,
+        withdrawals: expected_withdrawals,
+        ..BeaconBlockBody::empty().execution_payload
+    })
+}
+
+/// The root of `post`, the state the stand-in payload produced, once the two
+/// fields that depend on the payload itself are `blinded`'s.
+fn blinded_post_state_root(mut post: BeaconState, blinded: &BlindedBeaconBlock) -> Result<Root> {
+    let fields = fulu_state(&mut post, "blinded_post_state_root")?;
     fields.latest_execution_payload_header = blinded.body.execution_payload_header.clone();
     fields.latest_block_header.body_root = blinded.body.hash_tree_root();
     post.apply_pending_mutations();
-    blinded.state_root = post.hash_tree_root();
-    Ok(blinded)
+    Ok(post.hash_tree_root())
+}
+
+/// Whether `block`, a proposer's signed blinded block, passes the state
+/// transition on `state` (its parent's state advanced to its slot) exactly
+/// as signed: the `consensus` level of the Beacon API's
+/// `broadcast_validation` for `publishBlindedBlockV2`.
+///
+/// Every body field is the block's own (`eth1_data`, `deposits`, the
+/// operations, the sync aggregate, the commitments and requests), so a
+/// block is judged as `process_block` judges it and not as this node would
+/// have built it: an `eth1_data` vote or deposits other than the ones local
+/// production would pick are still valid. Only the payload is a stand-in,
+/// as in [`assemble_blinded_block`], whose table says which post-state fields
+/// are then patched from the header; the post-state root that comes out
+/// must be the block's `state_root`. The proposer signature is not checked
+/// here; the RANDAO reveal and every operation's signature are, unless
+/// `options` skips the reveal.
+///
+/// Fulu only, like [`assemble_blinded_block`].
+pub fn check_blinded_block(
+    state: &BeaconState,
+    block: &BlindedBeaconBlock,
+    config: &Config,
+    pubkey_indices: &PubkeyIndexCache,
+    options: stf::block::BlockProcessingOptions,
+) -> Result<()> {
+    if !matches!(state, BeaconState::Fulu(_)) {
+        return Err(Error::SpecAssert("blinded blocks are fulu only"));
+    }
+    let blinded = &block.body;
+    let execution_payload = stand_in_payload(state, &blinded.execution_payload_header)?;
+    let body = BeaconBlockBody {
+        randao_reveal: blinded.randao_reveal,
+        eth1_data: blinded.eth1_data.clone(),
+        graffiti: blinded.graffiti,
+        proposer_slashings: blinded.proposer_slashings.clone(),
+        attester_slashings: blinded.attester_slashings.clone(),
+        attestations: blinded.attestations.clone(),
+        deposits: blinded.deposits.clone(),
+        voluntary_exits: blinded.voluntary_exits.clone(),
+        sync_aggregate: blinded.sync_aggregate.clone(),
+        execution_payload,
+        bls_to_execution_changes: blinded.bls_to_execution_changes.clone(),
+        blob_kzg_commitments: blinded.blob_kzg_commitments.clone(),
+        execution_requests: blinded.execution_requests.clone(),
+    };
+    let full = BeaconBlock {
+        slot: block.slot,
+        proposer_index: block.proposer_index,
+        parent_root: block.parent_root,
+        state_root: block.state_root,
+        body,
+    };
+    let post = post_state(state, &full, config, pubkey_indices, options)?;
+    verify(
+        blinded_post_state_root(post, block)? == block.state_root,
+        "block.state_root == hash_tree_root(state)",
+    )
 }
 
 #[cfg(test)]
@@ -827,7 +901,8 @@ mod tests {
     use crate::beacon::stf::block::{BlockProcessingOptions, RandaoVerification};
     use ethlambda_types::beacon::containers::bellatrix::Transaction;
     use ethlambda_types::beacon::containers::shared::{
-        AttestationData, BeaconBlockHeader, Checkpoint, SignedBeaconBlockHeader, VoluntaryExit,
+        AttestationData, BeaconBlockHeader, Checkpoint, Eth1Data, SignedBeaconBlockHeader,
+        VoluntaryExit,
     };
     use ethlambda_types::beacon::primitives::{BlsPubkey, ExecutionAddress};
 
@@ -1604,6 +1679,64 @@ mod tests {
         assert_eq!(blinded.state_root, full.state_root);
         assert_eq!(blinded.hash_tree_root(), full.hash_tree_root());
         assert_eq!(blinded, BlindedBeaconBlock::from(full));
+    }
+
+    /// The `consensus` check runs the state transition on the blinded block
+    /// as signed: a block assembled locally passes, and so does one carrying
+    /// an `eth1_data` vote other than the state's own (which local production
+    /// never picks, but `process_eth1_data` accepts), while a wrong
+    /// post-state root, or a vote changed after the root was computed, fails.
+    #[test]
+    fn a_blinded_block_is_checked_with_its_own_body_fields() {
+        let state = state_with_a_withdrawal_due();
+        let config = Config::mainnet();
+        let check = |block: &BlindedBeaconBlock| {
+            check_blinded_block(
+                &state,
+                block,
+                &config,
+                &PubkeyIndexCache::default(),
+                BlockProcessingOptions::default(),
+            )
+        };
+        let full = assemble_block(
+            &state,
+            full_inputs(&state),
+            &config,
+            &PubkeyIndexCache::default(),
+            BlockProcessingOptions::default(),
+        )
+        .unwrap();
+        check(&BlindedBeaconBlock::from(full.clone())).unwrap();
+
+        let mut voting = full.clone();
+        voting.body.eth1_data = Eth1Data {
+            deposit_root: Root::repeat_byte(0x99),
+            deposit_count: state.eth1_data().deposit_count,
+            block_hash: Root::repeat_byte(0x98),
+        };
+        assert_ne!(&voting.body.eth1_data, state.eth1_data());
+        let mut post = post_state(
+            &state,
+            &voting,
+            &config,
+            &PubkeyIndexCache::default(),
+            BlockProcessingOptions::default(),
+        )
+        .unwrap();
+        post.apply_pending_mutations();
+        voting.state_root = post.hash_tree_root();
+        check(&BlindedBeaconBlock::from(voting.clone())).unwrap();
+
+        let mut wrong_root = BlindedBeaconBlock::from(voting.clone());
+        wrong_root.state_root = Root::repeat_byte(7);
+        assert!(check(&wrong_root).is_err());
+        let mut stale_vote = BlindedBeaconBlock::from(voting);
+        stale_vote.body.eth1_data = state.eth1_data().clone();
+        assert!(
+            check(&stale_vote).is_err(),
+            "the submitted vote is the one judged"
+        );
     }
 
     /// The specification condition a refused blinded block failed.

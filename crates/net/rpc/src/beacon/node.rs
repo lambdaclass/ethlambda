@@ -2,22 +2,33 @@
 
 use axum::{
     Extension, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
 };
 use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
+use ethlambda_engine::EngineClient;
 use ethlambda_network_api::{ConnectedPeer, PeerDirection, PeerTableController};
 use ethlambda_storage::Store;
+use serde::Deserialize;
 
 use super::ApiError;
 
 pub(crate) fn routes(version: &'static str, peer_id: String) -> Router<Store> {
     Router::new()
         .route("/eth/v1/node/syncing", get(get_syncing))
-        .route("/eth/v1/node/health", get(get_health))
         .route("/eth/v1/node/version", get(move || get_version(version)))
+        .route(
+            "/eth/v2/node/version",
+            get(
+                move |own: Option<Extension<super::graffiti::OwnVersion>>,
+                      engine: Option<Extension<Option<EngineClient>>>,
+                      cache: Option<Extension<ExecutionVersionCache>>| {
+                    get_version_v2(version, own, engine, cache)
+                },
+            ),
+        )
         .route(
             "/eth/v1/node/identity",
             get(move |identity: Option<Extension<crate::BeaconIdentity>>| {
@@ -30,6 +41,10 @@ pub(crate) fn routes(version: &'static str, peer_id: String) -> Router<Store> {
         .route("/eth/v1/node/peers", get(get_peers))
         .route("/eth/v1/node/peers/{peer_id}", get(get_peer))
         .route("/eth/v1/node/peer_count", get(get_peer_count))
+        // Every route above answers JSON only; health, added after, has no
+        // body to negotiate.
+        .route_layer(axum::middleware::from_fn(super::json_only))
+        .route("/eth/v1/node/health", get(get_health))
 }
 
 /// The wall-clock slot, from genesis and the configured slot duration.
@@ -60,9 +75,19 @@ fn head_is_optimistic(store: &Store) -> bool {
         .is_some_and(|(_slot, root)| crate::shared::optimistic::block_is_optimistic(store, root))
 }
 
+/// Whether the node's execution client failed to answer its most recent call
+/// (`EngineClient::is_offline`). `false` without an execution client: there
+/// is none to be offline, and the follower's other answers say so already.
+fn el_offline(engine: Option<&Extension<Option<EngineClient>>>) -> bool {
+    engine
+        .and_then(|Extension(engine)| engine.as_ref())
+        .is_some_and(EngineClient::is_offline)
+}
+
 async fn get_syncing(
     State(store): State<Store>,
     Extension(sync_status): Extension<SyncStatusController>,
+    engine: Option<Extension<Option<EngineClient>>>,
 ) -> Response {
     // `beacon_head`, not `head_slot`: the latter is lean-only and panics here.
     let head_slot = store.beacon_head().map(|(slot, _root)| slot).unwrap_or(0);
@@ -74,24 +99,55 @@ async fn get_syncing(
             "sync_distance": sync_distance.to_string(),
             "is_syncing": sync_status.get() == SyncStatus::Syncing,
             "is_optimistic": head_is_optimistic(&store),
-            "el_offline": false,
+            "el_offline": el_offline(engine.as_ref()),
         }
     }))
 }
 
+/// `GET /eth/v1/node/health`'s query.
+#[derive(Debug, Deserialize)]
+struct HealthQuery {
+    syncing_status: Option<String>,
+}
+
+/// The status a degraded node answers with: `syncing_status` when the caller
+/// names one (any status code, 100 to 599), else 206. Anything else is a
+/// `400`, as the Beacon API specifies.
+fn degraded_status(query: Option<&str>) -> Result<StatusCode, ApiError> {
+    let Some(raw) = query else {
+        return Ok(StatusCode::PARTIAL_CONTENT);
+    };
+    raw.parse::<u16>()
+        .ok()
+        .filter(|code| (100..=599).contains(code))
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .ok_or(ApiError::BadRequest(
+            "syncing_status must be a status code from 100 to 599",
+        ))
+}
+
+/// 200 when ready; 206 (or `syncing_status`) while syncing, tracking an
+/// optimistic head, or with the execution client offline: the Beacon API's
+/// "data served may be incorrect". 503 would mean uninitialized, and a store
+/// that answers at all is initialized.
 async fn get_health(
     State(store): State<Store>,
     Extension(sync_status): Extension<SyncStatusController>,
+    engine: Option<Extension<Option<EngineClient>>>,
+    query: Result<Query<HealthQuery>, QueryRejection>,
 ) -> Response {
-    // 206 while syncing or tracking an optimistic head, 200 otherwise: the
-    // Beacon API's 206 is "syncing, or its execution node is optimistic or
-    // offline, so data served may be incorrect". The offline half is not
-    // detected: nothing tracks the execution client's liveness, which is also
-    // why `/node/syncing` reports `el_offline` as false. 503 would mean
-    // uninitialized, and a store that answers at all is initialized.
-    let degraded = sync_status.get() == SyncStatus::Syncing || head_is_optimistic(&store);
+    let Ok(Query(query)) = query else {
+        return ApiError::BadRequest("invalid query").into_response();
+    };
+    let degraded_as = match degraded_status(query.syncing_status.as_deref()) {
+        Ok(status) => status,
+        Err(err) => return err.into_response(),
+    };
+    let degraded = sync_status.get() == SyncStatus::Syncing
+        || head_is_optimistic(&store)
+        || el_offline(engine.as_ref());
     let status = if degraded {
-        StatusCode::PARTIAL_CONTENT
+        degraded_as
     } else {
         StatusCode::OK
     };
@@ -100,6 +156,170 @@ async fn get_health(
 
 async fn get_version(version: &'static str) -> Response {
     crate::json_response(serde_json::json!({ "data": { "version": version } }))
+}
+
+/// How long a cached execution client version is served before it is asked
+/// for again, in the background.
+const EL_VERSION_REFRESH: std::time::Duration = std::time::Duration::from_secs(300);
+/// How soon a fetch that got no version is retried: an execution client that
+/// was not up yet at startup is named shortly after it is.
+const EL_VERSION_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long one background ask may take.
+const EL_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The execution client's version as `/eth/v2/node/version` reports it,
+/// fetched with `engine_getClientVersionV1` off the request path.
+///
+/// A request reads whatever was fetched last and, once the next fetch is due
+/// ([`EL_VERSION_REFRESH`] after one that got a version, [`EL_VERSION_RETRY`]
+/// after one that did not), starts one refresh in the background (never more
+/// than one at a time); it never waits for the execution client.
+/// So the first request after startup, or after the execution client stopped
+/// answering, reports no execution client, and a later one does.
+#[derive(Clone, Default)]
+pub(crate) struct ExecutionVersionCache {
+    inner: std::sync::Arc<std::sync::Mutex<VersionCacheState>>,
+}
+
+#[derive(Default)]
+struct VersionCacheState {
+    version: Option<ethlambda_engine::types::ClientVersionV1>,
+    /// When the next background fetch is due; `None` before the first.
+    next_fetch: Option<std::time::Instant>,
+    refreshing: bool,
+}
+
+impl ExecutionVersionCache {
+    /// The version fetched last, if the last fetch got one.
+    pub(crate) fn current(&self) -> Option<ethlambda_engine::types::ClientVersionV1> {
+        self.inner
+            .lock()
+            .expect("version cache lock poisoned")
+            .version
+            .clone()
+    }
+
+    /// Ask `engine` once and keep the **first** version it reports, as the
+    /// Beacon API specifies for an execution client that answers with
+    /// several (a multiplexer in front of more than one). An error, a timeout
+    /// or an empty answer clears the version: an execution client that
+    /// stopped answering is not reported as the one that last did.
+    pub(crate) async fn refresh(
+        &self,
+        engine: &EngineClient,
+        ours: &ethlambda_engine::types::ClientVersionV1,
+    ) {
+        let fetched = tokio::time::timeout(EL_VERSION_TIMEOUT, engine.client_version(ours)).await;
+        let version = match fetched {
+            Ok(Ok(versions)) => versions.into_iter().next(),
+            Ok(Err(err)) => {
+                tracing::debug!(%err, "The execution client did not report its version");
+                None
+            }
+            Err(_) => {
+                tracing::debug!("The execution client's version did not arrive in time");
+                None
+            }
+        };
+        let mut state = self.inner.lock().expect("version cache lock poisoned");
+        let wait = if version.is_some() {
+            EL_VERSION_REFRESH
+        } else {
+            EL_VERSION_RETRY
+        };
+        state.version = version;
+        state.next_fetch = Some(std::time::Instant::now() + wait);
+        state.refreshing = false;
+    }
+
+    /// Start a [`Self::refresh`] on its own task when the cached version is
+    /// missing or stale and no refresh is under way. Returns at once.
+    pub(crate) fn refresh_in_background(
+        &self,
+        engine: EngineClient,
+        ours: std::sync::Arc<ethlambda_engine::types::ClientVersionV1>,
+    ) {
+        {
+            let mut state = self.inner.lock().expect("version cache lock poisoned");
+            let fresh = state
+                .next_fetch
+                .is_some_and(|due| std::time::Instant::now() < due);
+            if fresh || state.refreshing {
+                return;
+            }
+            state.refreshing = true;
+        }
+        // Clears `refreshing` however the task ends: a refresh that panicked
+        // or was cancelled (its runtime shutting down, even before the task
+        // first ran) must not leave the flag set, or no refresh would ever
+        // start again. Made here and moved in, so dropping the task unrun
+        // drops it too.
+        let refreshing = RefreshGuard(self.clone());
+        let cache = self.clone();
+        tokio::spawn(async move {
+            let _refreshing = refreshing;
+            cache.refresh(&engine, &ours).await;
+        });
+    }
+}
+
+/// Clears [`VersionCacheState::refreshing`] when dropped.
+struct RefreshGuard(ExecutionVersionCache);
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.refreshing = false;
+    }
+}
+
+#[derive(serde::Serialize)]
+struct VersionV2 {
+    beacon_node: ethlambda_engine::types::ClientVersionV1,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_client: Option<ethlambda_engine::types::ClientVersionV1>,
+}
+
+/// `GET /eth/v2/node/version`: this node's `ClientVersionV1` and, when it has
+/// an execution client that reported one, that client's (see
+/// [`ExecutionVersionCache`]). Without an execution client, or before its
+/// version has been fetched, `execution_client` is omitted, as the Beacon
+/// API allows.
+///
+/// A router built without the node's own version (the handlers' tests) names
+/// this client by its code and the version string alone.
+async fn get_version_v2(
+    version: &'static str,
+    own: Option<Extension<super::graffiti::OwnVersion>>,
+    engine: Option<Extension<Option<EngineClient>>>,
+    cache: Option<Extension<ExecutionVersionCache>>,
+) -> Response {
+    let own = own.map(|Extension(own)| own.0).unwrap_or_else(|| {
+        std::sync::Arc::new(ethlambda_engine::types::ClientVersionV1 {
+            code: "LA".to_owned(),
+            name: "ethlambda".to_owned(),
+            version: version.to_owned(),
+            commit: "0x00000000".to_owned(),
+        })
+    });
+    let engine = engine.and_then(|Extension(engine)| engine);
+    let execution_client = match (engine, cache) {
+        (Some(engine), Some(Extension(cache))) => {
+            cache.refresh_in_background(engine, std::sync::Arc::clone(&own));
+            cache.current()
+        }
+        _ => None,
+    };
+    crate::json_response(serde_json::json!({
+        "data": VersionV2 {
+            beacon_node: (*own).clone(),
+            execution_client,
+        }
+    }))
 }
 
 /// `GET /eth/v1/node/identity`: the peer id, the node's ENR, and the
@@ -348,6 +568,83 @@ mod tests {
         assert_eq!(json["data"]["is_syncing"], false);
         assert_eq!(json["data"]["is_optimistic"], false);
         assert_eq!(json["data"]["el_offline"], false);
+    }
+
+    /// `syncing_status` replaces the degraded code, and anything outside
+    /// 100..=599 (or not a number) is a 400 whether or not the node is
+    /// degraded.
+    #[tokio::test]
+    async fn health_honors_syncing_status_and_refuses_a_bad_one() {
+        let syncing = || SyncStatusController::new(SyncStatus::Syncing);
+        let synced = SyncStatusController::default;
+        for (uri, sync, expected) in [
+            (
+                "/eth/v1/node/health",
+                syncing(),
+                StatusCode::PARTIAL_CONTENT,
+            ),
+            (
+                "/eth/v1/node/health?syncing_status=200",
+                syncing(),
+                StatusCode::OK,
+            ),
+            (
+                "/eth/v1/node/health?syncing_status=503",
+                syncing(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                "/eth/v1/node/health?syncing_status=503",
+                synced(),
+                StatusCode::OK,
+            ),
+            (
+                "/eth/v1/node/health?syncing_status=99",
+                synced(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/eth/v1/node/health?syncing_status=600",
+                syncing(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/eth/v1/node/health?syncing_status=abc",
+                synced(),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            assert_eq!(get_with(uri, sync).await.status(), expected, "{uri}");
+        }
+    }
+
+    /// An execution client that did not answer its last call makes the node
+    /// degraded and is reported as `el_offline`.
+    #[tokio::test]
+    async fn an_offline_execution_client_is_reported_and_degrades_health() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let engine =
+            EngineClient::new(endpoint, ethlambda_engine::JwtSecret::new([1; 32])).unwrap();
+        assert!(engine.exchange_capabilities(&[]).await.is_err());
+        assert!(engine.is_offline());
+
+        let app = routes("ethlambda/test", "test-peer".to_string())
+            .with_state(beacon_fixture(ANCHOR_SLOT).store)
+            .layer(Extension(SyncStatusController::default()))
+            .layer(Extension(Some(engine)));
+        let request = |uri: &str| Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let json = body_json(
+            app.clone()
+                .oneshot(request("/eth/v1/node/syncing"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(json["data"]["el_offline"], true);
+        let health = app.oneshot(request("/eth/v1/node/health")).await.unwrap();
+        assert_eq!(health.status(), StatusCode::PARTIAL_CONTENT);
     }
 
     #[tokio::test]
@@ -745,5 +1042,150 @@ mod tests {
                 "disconnecting": "0",
             })
         );
+    }
+
+    mod version_v2 {
+        use super::*;
+        use ethlambda_engine::types::ClientVersionV1;
+        use std::sync::Arc;
+
+        fn version(code: &str, name: &str) -> ClientVersionV1 {
+            ClientVersionV1 {
+                code: code.to_owned(),
+                name: name.to_owned(),
+                version: "v1.0.0".to_owned(),
+                commit: "0x01020304".to_owned(),
+            }
+        }
+
+        /// A refresh task that panics, or is cancelled, still clears the
+        /// in-progress flag, so the next request can start another.
+        #[tokio::test]
+        async fn a_refresh_that_dies_still_clears_the_in_progress_flag() {
+            let cache = ExecutionVersionCache::default();
+            cache.inner.lock().unwrap().refreshing = true;
+            let dying = cache.clone();
+            let panicked = tokio::spawn(async move {
+                let _refreshing = RefreshGuard(dying);
+                panic!("the refresh died");
+            })
+            .await;
+            assert!(panicked.is_err());
+            assert!(!cache.inner.lock().unwrap().refreshing);
+
+            // Cancelled before it ever ran, as a runtime shutting down does.
+            cache.inner.lock().unwrap().refreshing = true;
+            let refreshing = RefreshGuard(cache.clone());
+            let task = tokio::spawn(async move {
+                let _refreshing = refreshing;
+                std::future::pending::<()>().await;
+            });
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert!(!cache.inner.lock().unwrap().refreshing);
+        }
+
+        /// An execution client that reports two versions, as a multiplexer
+        /// in front of two clients does.
+        async fn two_client_engine() -> EngineClient {
+            use axum::{Json, routing::post};
+            let handler = |Json(request): Json<serde_json::Value>| async move {
+                let result = match request["method"].as_str() {
+                    Some("engine_getClientVersionV1") => serde_json::json!([
+                        { "code": "RH", "name": "reth", "version": "v1.0.0", "commit": "0x1a2b5c6d" },
+                        { "code": "GE", "name": "geth", "version": "v1.14.0", "commit": "0x0a0b0c0d" },
+                    ]),
+                    _ => serde_json::Value::Null,
+                };
+                Json(serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }))
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let router = axum::Router::new().route("/", post(handler));
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            EngineClient::new(
+                format!("http://{address}"),
+                ethlambda_engine::JwtSecret::new([0x0f; 32]),
+            )
+            .unwrap()
+        }
+
+        async fn get(
+            engine: Option<EngineClient>,
+            cache: Option<ExecutionVersionCache>,
+        ) -> serde_json::Value {
+            let own = crate::beacon::graffiti::OwnVersion(Arc::new(version("LA", "ethlambda")));
+            let mut app = routes("ethlambda/test", "test-peer".to_string())
+                .with_state(beacon_fixture(ANCHOR_SLOT).store)
+                .layer(Extension(engine))
+                .layer(Extension(own));
+            if let Some(cache) = cache {
+                app = app.layer(Extension(cache));
+            }
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/eth/v2/node/version")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        #[tokio::test]
+        async fn without_an_execution_client_only_this_node_is_named() {
+            let json = get(None, Some(ExecutionVersionCache::default())).await;
+            assert_eq!(json["data"]["beacon_node"]["code"], "LA");
+            assert_eq!(json["data"]["beacon_node"]["name"], "ethlambda");
+            assert!(json["data"].get("execution_client").is_none());
+        }
+
+        /// The first entry an execution client reports is the one named, and
+        /// a request never waits for it: the first read starts a background
+        /// fetch and answers without it, a later read has it.
+        #[tokio::test]
+        async fn the_first_execution_client_is_named_once_fetched() {
+            let engine = two_client_engine().await;
+            let cache = ExecutionVersionCache::default();
+            let first = get(Some(engine.clone()), Some(cache.clone())).await;
+            assert!(first["data"]["beacon_node"].is_object());
+            let mut named = None;
+            for _ in 0..200 {
+                if let Some(version) = cache.current() {
+                    named = Some(version);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(named.expect("the background fetch landed").code, "RH");
+            let later = get(Some(engine.clone()), Some(cache.clone())).await;
+            assert_eq!(later["data"]["execution_client"]["code"], "RH");
+            assert_eq!(later["data"]["execution_client"]["name"], "reth");
+
+            // Asked directly, the same first entry.
+            let direct = ExecutionVersionCache::default();
+            direct.refresh(&engine, &version("LA", "ethlambda")).await;
+            assert_eq!(direct.current().unwrap().code, "RH");
+        }
+
+        /// An execution client that does not answer is not named, and the
+        /// request does not wait on it.
+        #[tokio::test]
+        async fn an_unreachable_execution_client_is_omitted() {
+            let engine = crate::test_utils::idle_engine();
+            let cache = ExecutionVersionCache::default();
+            let started = std::time::Instant::now();
+            let json = get(engine.clone(), Some(cache.clone())).await;
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            assert!(json["data"].get("execution_client").is_none());
+            cache
+                .refresh(engine.as_ref().unwrap(), &version("LA", "ethlambda"))
+                .await;
+            assert!(cache.current().is_none());
+        }
     }
 }

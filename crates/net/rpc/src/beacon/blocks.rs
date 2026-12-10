@@ -1,17 +1,27 @@
-//! `/eth/v2/beacon/blocks/{block_id}` and its `/root` sibling.
+//! `/eth/v2/beacon/blocks/{block_id}`, its `/root` and `/attestations`
+//! siblings, and the blinded form `/eth/v1/beacon/blinded_blocks/{block_id}`.
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, State},
-    http::{HeaderMap, header},
+    http::HeaderMap,
     response::{IntoResponse, Response},
     routing::get,
 };
 use ethlambda_storage::Store;
-use ethlambda_types::{beacon::containers::SignedBeaconBlock, primitives::H256};
+use ethlambda_types::{
+    beacon::{
+        blinded::BlindedBlock, containers::SignedBeaconBlock, fork::ForkName, serde_helpers::seq,
+    },
+    primitives::H256,
+};
+use serde::{Serialize, ser::Error as _};
 
 use crate::{
-    beacon::{ApiError, Envelope},
+    beacon::{
+        ApiError, Envelope, accepted_encoding, admission::RpcAdmission, encoded_response,
+        to_json_bytes,
+    },
     shared::{
         block_id::BlockId,
         content::{Encoding, ssz_response, with_consensus_version},
@@ -19,9 +29,147 @@ use crate::{
 };
 
 pub(crate) fn routes() -> Router<Store> {
+    // The root and the attestations answer JSON only.
     Router::new()
-        .route("/eth/v2/beacon/blocks/{block_id}", get(get_block))
         .route("/eth/v1/beacon/blocks/{block_id}/root", get(get_block_root))
+        .route(
+            "/eth/v2/beacon/blocks/{block_id}/attestations",
+            get(get_block_attestations),
+        )
+        .route_layer(axum::middleware::from_fn(super::json_only))
+        .route("/eth/v2/beacon/blocks/{block_id}", get(get_block))
+        .route(
+            "/eth/v1/beacon/blinded_blocks/{block_id}",
+            get(get_blinded_block),
+        )
+}
+
+/// A block's attestations in its own fork's shape: phase0's through deneb,
+/// electra's (committee bits) in electra and fulu, gloas's progressive list
+/// of the same container. Serialized straight from the block.
+struct BlockAttestations<'a>(&'a SignedBeaconBlock);
+
+impl Serialize for BlockAttestations<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            SignedBeaconBlock::Phase0(block) => {
+                seq::serialize(&block.message.body.attestations, serializer)
+            }
+            SignedBeaconBlock::Altair(block) => {
+                seq::serialize(&block.message.body.attestations, serializer)
+            }
+            SignedBeaconBlock::Bellatrix(block) => {
+                seq::serialize(&block.message.body.attestations, serializer)
+            }
+            SignedBeaconBlock::Capella(block) => {
+                seq::serialize(&block.message.body.attestations, serializer)
+            }
+            SignedBeaconBlock::Deneb(block) => {
+                seq::serialize(&block.message.body.attestations, serializer)
+            }
+            SignedBeaconBlock::Electra(block) | SignedBeaconBlock::Fulu(block) => {
+                seq::serialize(&block.message.body.attestations, serializer)
+            }
+            SignedBeaconBlock::Gloas(block) => {
+                seq::serialize(&block.message.body.attestations, serializer)
+            }
+            SignedBeaconBlock::Lean(_) => Err(S::Error::custom("a lean block in a beacon store")),
+        }
+    }
+}
+
+/// Run `answer`, which reads and decodes a block, on the blocking pool under
+/// the API's job gate: every route here decodes the whole block, which can
+/// run to megabytes, and none of it runs on the async runtime.
+async fn on_blocking_pool<F>(admission: Option<Extension<RpcAdmission>>, answer: F) -> Response
+where
+    F: FnOnce() -> Response + Send + 'static,
+{
+    match RpcAdmission::of(admission).jobs.run_blocking(answer).await {
+        Ok(response) => response,
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /eth/v2/beacon/blocks/{block_id}/attestations`: the attestations the
+/// block carries, versioned by its fork. JSON only, as specified.
+async fn get_block_attestations(
+    Path(block_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+) -> Response {
+    on_blocking_pool(admission, move || block_attestations(&store, &block_id)).await
+}
+
+fn block_attestations(store: &Store, block_id: &str) -> Response {
+    let (root, block) = match load(store, block_id) {
+        Ok(found) => found,
+        Err(err) => return err.into_response(),
+    };
+    let finalized = match is_finalized(store, root, block.slot()) {
+        Ok(finalized) => finalized,
+        Err(err) => return err.into_response(),
+    };
+    let fork = block.fork_name();
+    let response = crate::json_response(Envelope {
+        version: fork.as_str(),
+        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, root),
+        finalized,
+        data: BlockAttestations(&block),
+    });
+    with_consensus_version(response, fork)
+}
+
+/// `GET /eth/v1/beacon/blinded_blocks/{block_id}`: the stored block with its
+/// execution payload replaced by the payload's header, JSON or SSZ, tagged
+/// with its fork. Phase0 and altair blocks have no payload and are served
+/// whole. A gloas block has no blinded form, so is a `400`, as the
+/// deprecated endpoint's own description has it (through fulu only).
+///
+/// The block is read, its payload hashed into a header and the answer encoded
+/// on the blocking pool under the API's job gate: blinding hashes every
+/// transaction of the payload.
+async fn get_blinded_block(
+    Path(block_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
+) -> Response {
+    let encoding = match accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
+    let encoded = RpcAdmission::of(admission)
+        .jobs
+        .run_blocking(move || blinded_block_body(&store, &block_id, encoding))
+        .await;
+    match encoded {
+        Ok(Ok((bytes, fork))) => with_consensus_version(encoded_response(bytes, encoding), fork),
+        Ok(Err(err)) | Err(err) => err.into_response(),
+    }
+}
+
+/// [`get_blinded_block`]'s body and the fork it was encoded under.
+fn blinded_block_body(
+    store: &Store,
+    block_id: &str,
+    encoding: Encoding,
+) -> Result<(Vec<u8>, ForkName), ApiError> {
+    let (root, block) = load(store, block_id)?;
+    let blinded = BlindedBlock::of(&block).ok_or(ApiError::BadRequest(
+        "blocks from Gloas on have no blinded form",
+    ))?;
+    let fork = blinded.fork_name();
+    let bytes = match encoding {
+        Encoding::Ssz => blinded.to_ssz(),
+        Encoding::Json => to_json_bytes(&Envelope {
+            version: fork.as_str(),
+            execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, root),
+            finalized: is_finalized(store, root, block.slot())?,
+            data: &blinded,
+        })?,
+    };
+    Ok((bytes, fork))
 }
 
 /// Resolve `block_id` and load the block it names.
@@ -33,7 +181,10 @@ pub(crate) fn load(store: &Store, block_id: &str) -> Result<(H256, SignedBeaconB
     let root = id.resolve_beacon(store)?;
     let block = store
         .get_signed_block(&root)
-        .map_err(|_| ApiError::Internal("store read failed"))?
+        .map_err(|err| {
+            tracing::warn!(%err, %root, "Reading a block for the Beacon API failed");
+            ApiError::Internal("store read failed")
+        })?
         .ok_or(ApiError::NotFound("block not found"))?;
     Ok((root, block))
 }
@@ -41,51 +192,79 @@ pub(crate) fn load(store: &Store, block_id: &str) -> Result<(H256, SignedBeaconB
 async fn get_block(
     Path(block_id): Path<String>,
     State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
-    let (root, block) = match load(&store, &block_id) {
+    let encoding = match accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
+    on_blocking_pool(admission, move || {
+        block_response(&store, &block_id, encoding)
+    })
+    .await
+}
+
+fn block_response(store: &Store, block_id: &str, encoding: Encoding) -> Response {
+    let (root, block) = match load(store, block_id) {
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
     let fork = block.fork_name();
 
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let response = match Encoding::from_accept(accept) {
+    let response = match encoding {
         Encoding::Ssz => ssz_response(block.to_ssz()),
-        Encoding::Json => crate::json_response(Envelope {
-            version: fork.as_str(),
-            execution_optimistic: crate::shared::optimistic::block_is_optimistic(&store, root),
-            finalized: is_finalized(&store, block.slot()),
-            data: block,
-        }),
+        Encoding::Json => {
+            let finalized = match is_finalized(store, root, block.slot()) {
+                Ok(finalized) => finalized,
+                Err(err) => return err.into_response(),
+            };
+            crate::json_response(Envelope {
+                version: fork.as_str(),
+                execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, root),
+                finalized,
+                data: block,
+            })
+        }
     };
 
     with_consensus_version(response, fork)
 }
 
-async fn get_block_root(Path(block_id): Path<String>, State(store): State<Store>) -> Response {
-    let (root, block) = match load(&store, &block_id) {
+async fn get_block_root(
+    Path(block_id): Path<String>,
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+) -> Response {
+    on_blocking_pool(admission, move || block_root_response(&store, &block_id)).await
+}
+
+fn block_root_response(store: &Store, block_id: &str) -> Response {
+    let (root, block) = match load(store, block_id) {
         Ok(found) => found,
+        Err(err) => return err.into_response(),
+    };
+    let finalized = match is_finalized(store, root, block.slot()) {
+        Ok(finalized) => finalized,
         Err(err) => return err.into_response(),
     };
 
     crate::json_response(serde_json::json!({
-        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(&store, root),
-        "finalized": is_finalized(&store, block.slot()),
+        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, root),
+        "finalized": finalized,
         "data": { "root": root },
     }))
 }
 
-/// Whether a block at `slot` is at or below the finalized checkpoint.
-///
-/// `latest_finalized` is slot-denominated on both chains: a beacon
-/// checkpoint's epoch is stored as that epoch's own start slot, which is what
-/// `Store::as_beacon_checkpoint` converts back from.
-pub(crate) fn is_finalized(store: &Store, slot: u64) -> bool {
-    store
-        .latest_finalized()
-        .map(|finalized| slot <= finalized.slot)
-        .unwrap_or(false)
+/// Whether the block `root` at `slot` is finalized: at or below the finalized
+/// checkpoint **and** on the finalized chain (`Store::is_beacon_block_finalized`).
+/// A block on a branch that lost stays in storage below finality, and is not
+/// finalized however old it gets. A failed read is a `500`.
+pub(crate) fn is_finalized(store: &Store, root: H256, slot: u64) -> Result<bool, ApiError> {
+    store.is_beacon_block_finalized(&root, slot).map_err(|err| {
+        tracing::warn!(%err, %root, "Reading finality for the Beacon API failed");
+        ApiError::Internal("store read failed")
+    })
 }
 
 #[cfg(test)]
@@ -220,5 +399,210 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(json["data"]["root"].as_str().unwrap().starts_with("0x"));
+    }
+
+    async fn send(
+        store: &Store,
+        uri: &str,
+        accept: Option<&str>,
+    ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+        let mut request = Request::builder().uri(uri);
+        if let Some(accept) = accept {
+            request = request.header("accept", accept);
+        }
+        let response = routes()
+            .with_state(store.clone())
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        (
+            status,
+            headers,
+            response.into_body().collect().await.unwrap().to_bytes(),
+        )
+    }
+
+    fn json(body: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(body).unwrap()
+    }
+
+    fn electra_block(fulu: bool, attestations: usize) -> SignedBeaconBlock {
+        use ethlambda_types::beacon::containers::electra;
+        let mut body = electra::BeaconBlockBody::empty();
+        body.execution_payload.block_hash = H256::repeat_byte(0x10);
+        let attestation = electra::Attestation {
+            aggregation_bits: electra::AggregationBits::with_length(3).unwrap(),
+            data: Default::default(),
+            signature: Default::default(),
+            committee_bits: {
+                let mut bits = electra::CommitteeBits::default();
+                bits.set(2, true).unwrap();
+                bits
+            },
+        };
+        body.attestations = vec![attestation; attestations].try_into().unwrap();
+        let signed = electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot: 70,
+                proposer_index: 3,
+                parent_root: H256::repeat_byte(1),
+                state_root: H256::repeat_byte(2),
+                body,
+            },
+            signature: Default::default(),
+        };
+        if fulu {
+            SignedBeaconBlock::Fulu(signed)
+        } else {
+            SignedBeaconBlock::Electra(signed)
+        }
+    }
+
+    /// One block of each fork from bellatrix to fulu, payload set apart.
+    fn payload_blocks() -> Vec<SignedBeaconBlock> {
+        use ethlambda_types::beacon::containers::{bellatrix, capella, deneb};
+        let mut bellatrix_body = bellatrix::BeaconBlockBody::empty();
+        bellatrix_body.execution_payload.block_hash = H256::repeat_byte(0xb1);
+        let mut capella_body = capella::BeaconBlockBody::empty();
+        capella_body.execution_payload.block_hash = H256::repeat_byte(0xc1);
+        let mut deneb_body = deneb::BeaconBlockBody::empty();
+        deneb_body.execution_payload.block_hash = H256::repeat_byte(0xd1);
+        deneb_body.blob_kzg_commitments = vec![Default::default()].try_into().unwrap();
+        vec![
+            SignedBeaconBlock::Bellatrix(bellatrix::SignedBeaconBlock {
+                message: bellatrix::BeaconBlock {
+                    slot: 66,
+                    proposer_index: 0,
+                    parent_root: H256::repeat_byte(1),
+                    state_root: H256::ZERO,
+                    body: bellatrix_body,
+                },
+                signature: Default::default(),
+            }),
+            SignedBeaconBlock::Capella(capella::SignedBeaconBlock {
+                message: capella::BeaconBlock {
+                    slot: 67,
+                    proposer_index: 0,
+                    parent_root: H256::repeat_byte(1),
+                    state_root: H256::ZERO,
+                    body: capella_body,
+                },
+                signature: Default::default(),
+            }),
+            SignedBeaconBlock::Deneb(deneb::SignedBeaconBlock {
+                message: deneb::BeaconBlock {
+                    slot: 68,
+                    proposer_index: 0,
+                    parent_root: H256::repeat_byte(1),
+                    state_root: H256::ZERO,
+                    body: deneb_body,
+                },
+                signature: Default::default(),
+            }),
+            electra_block(false, 0),
+            electra_block(true, 0),
+        ]
+    }
+
+    #[tokio::test]
+    async fn block_attestations_come_in_their_forks_shape() {
+        let fixture = beacon_fixture(ANCHOR_SLOT);
+        let mut store = fixture.store;
+        let (status, headers, body) =
+            send(&store, "/eth/v2/beacon/blocks/head/attestations", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("eth-consensus-version").unwrap(), "phase0");
+        let phase0 = json(&body);
+        assert_eq!(phase0["version"], "phase0");
+        assert_eq!(phase0["data"], serde_json::json!([]));
+        assert_eq!(phase0["finalized"], false);
+
+        let electra = electra_block(false, 2);
+        let root = electra.message_hash_tree_root();
+        store.insert_signed_block(root, electra).unwrap();
+        let (_, headers, body) = send(
+            &store,
+            &format!("/eth/v2/beacon/blocks/0x{root:x}/attestations"),
+            None,
+        )
+        .await;
+        assert_eq!(headers.get("eth-consensus-version").unwrap(), "electra");
+        let electra = json(&body);
+        assert_eq!(electra["data"].as_array().unwrap().len(), 2);
+        assert!(
+            electra["data"][0]["committee_bits"].is_string(),
+            "electra's container: {}",
+            electra["data"][0]
+        );
+
+        let gloas = crate::test_utils::gloas_fixture();
+        let (g1, _) = gloas.g1;
+        let (_, headers, body) = send(
+            &gloas.store,
+            &format!("/eth/v2/beacon/blocks/0x{g1:x}/attestations"),
+            None,
+        )
+        .await;
+        assert_eq!(headers.get("eth-consensus-version").unwrap(), "gloas");
+        assert_eq!(json(&body)["version"], "gloas");
+    }
+
+    /// Bellatrix through fulu come back with their payload's header in its
+    /// place, JSON or SSZ, keeping the block's root; phase0 whole; gloas is a
+    /// `400`.
+    #[tokio::test]
+    async fn blinded_blocks_carry_the_payload_header_through_fulu() {
+        let fixture = beacon_fixture(ANCHOR_SLOT);
+        let mut store = fixture.store;
+        for block in payload_blocks() {
+            let root = block.message_hash_tree_root();
+            let fork = block.fork_name();
+            let expected_hash = block.execution_block_hash().unwrap();
+            let blinded = ethlambda_types::beacon::blinded::BlindedBlock::of(&block).unwrap();
+            store.insert_signed_block(root, block).unwrap();
+            let uri = format!("/eth/v1/beacon/blinded_blocks/0x{root:x}");
+
+            let (status, headers, body) = send(&store, &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{fork}");
+            assert_eq!(headers.get("eth-consensus-version").unwrap(), fork.as_str());
+            let body = json(&body);
+            assert_eq!(body["version"], fork.as_str());
+            let message = &body["data"]["message"];
+            assert_eq!(
+                message["body"]["execution_payload_header"]["block_hash"],
+                format!("0x{expected_hash:x}"),
+                "{fork}"
+            );
+            assert!(message["body"].get("execution_payload").is_none(), "{fork}");
+
+            let (status, headers, ssz) = send(&store, &uri, Some("application/octet-stream")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers.get("eth-consensus-version").unwrap(), fork.as_str());
+            assert_eq!(ssz.as_ref(), blinded.to_ssz().as_slice(), "{fork}");
+            assert_eq!(blinded.message_hash_tree_root(), root, "{fork}");
+        }
+
+        let (status, _, body) = send(&store, "/eth/v1/beacon/blinded_blocks/head", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["version"], "phase0", "served whole");
+        let (status, _, _) = send(
+            &store,
+            "/eth/v1/beacon/blinded_blocks/head",
+            Some("text/html"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
+
+        let gloas = crate::test_utils::gloas_fixture();
+        let (g1, _) = gloas.g1;
+        let (status, _, _) = send(
+            &gloas.store,
+            &format!("/eth/v1/beacon/blinded_blocks/0x{g1:x}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

@@ -12,7 +12,9 @@ use ethlambda_types::beacon::serde_helpers::HexPrefixed;
 use crate::beacon::ApiError;
 
 pub(crate) fn routes() -> Router<Store> {
-    Router::new().route("/eth/v1/beacon/genesis", get(get_genesis))
+    Router::new()
+        .route("/eth/v1/beacon/genesis", get(get_genesis))
+        .route_layer(axum::middleware::from_fn(super::json_only))
 }
 
 async fn get_genesis(State(store): State<Store>) -> Response {
@@ -21,15 +23,14 @@ async fn get_genesis(State(store): State<Store>) -> Response {
     // `genesis_validators_root` is a property of the chain carried by every
     // state, so the finalized anchor answers it whether or not this directory
     // holds the genesis block itself. A checkpoint-synced one does not, which
-    // is why this does not go looking for slot 0.
-    let root = match store.latest_finalized() {
-        Ok(checkpoint) => checkpoint.root,
-        Err(_) => return ApiError::Internal("no anchor").into_response(),
-    };
-    let genesis_validators_root = match store.get_state(&root) {
-        Ok(Some(state)) => state.genesis_validators_root(),
-        Ok(None) => return ApiError::Internal("no anchor state").into_response(),
-        Err(_) => return ApiError::Internal("store read failed").into_response(),
+    // is why this does not go looking for slot 0. The store reads it once and
+    // keeps it, so this does not load a state per request.
+    let genesis_validators_root = match store.beacon_genesis_validators_root() {
+        Ok(root) => root,
+        Err(err) => {
+            tracing::warn!(%err, "Reading the genesis validators root failed");
+            return ApiError::Internal("store read failed").into_response();
+        }
     };
 
     crate::json_response(serde_json::json!({

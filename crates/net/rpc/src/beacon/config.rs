@@ -2,9 +2,9 @@
 //!
 //! The Beacon API asks for three things in one flat object: the network's
 //! configuration, the preset the node was built against, and the
-//! specification's constants. Validator clients read all three: lighthouse's,
-//! for one, refuses a beacon node whose `PRESET_BASE` does not match its own,
-//! and an absent key counts as a mismatch.
+//! specification's constants. Validator clients read all three, and compare
+//! what they read (`PRESET_BASE` above all) against their own before using a
+//! node, so an absent key can cost the node its validator clients.
 //!
 //! The configuration, `PRESET_BASE` and `CONFIG_NAME` included, comes straight
 //! off the `Config` the store was bootstrapped with, so a node started with
@@ -20,18 +20,22 @@
 //! timing and churn keys), since `Config` holds them and this serializes the
 //! whole of it. That includes `GAS_LIMIT_SCHEDULE` (EIP-8261), a list of
 //! `{"EPOCH", "GAS_LIMIT"}` entries with quoted values, ascending by epoch, as
-//! `BLOB_SCHEDULE` is reported and as lighthouse reports it. It is reported
-//! empty when the network schedules nothing, where lighthouse leaves the key
-//! out while gloas is unscheduled: the specification's own `config.yaml`s
-//! carry it empty, and this endpoint echoes every key a `config.yaml` carries.
-//! A validator client takes its default gas limit from it. The preset and constant keys are the ones lighthouse reports
-//! plus gloas's own, from `presets/*/gloas.yaml` and `beacon-chain.md`'s
-//! constants (`PTC_SIZE`, `DOMAIN_BEACON_BUILDER`, ...), less keys the
-//! specification does not define at all (`GAS_LIMIT_ADJUSTMENT_FACTOR`,
-//! `RESP_TIMEOUT`, `TTFB_TIMEOUT`). Constants lighthouse leaves out, such as
-//! `JUSTIFICATION_BITS_LENGTH`, are left out here too. Gloas's `MAX_*_SIZE`
-//! preset keys bound gossip message sizes, which the node does not run on, so
-//! they are left out as well.
+//! `BLOB_SCHEDULE` is reported. It is reported empty when the network
+//! schedules nothing: the specification's own `config.yaml`s carry it empty,
+//! and this endpoint echoes every key a `config.yaml` carries.
+//! A validator client takes its default gas limit from it.
+//!
+//! The preset keys are every key of the specification's `presets/*/*.yaml`
+//! for phase0 through gloas (consensus-specs v1.7.0-beta.5), gloas's
+//! `MAX_*_SIZE` message bounds included, at the active preset's values;
+//! `every_preset_key_of_the_pinned_specification_is_reported` pins the set.
+//! The constant keys are the domains, prefixes, request types and the other
+//! `beacon-chain.md` and `validator.md` constants a validator client reads,
+//! plus `CONFIRMATION_BYZANTINE_THRESHOLD`, the Fast Confirmation Rule's
+//! `config.yaml` key, which the node runs on as a constant. Keys of forks
+//! the node does not know (heze, and the EIP feature forks the
+//! specification's `config.yaml` schedules) are not reported: the Beacon API
+//! asks for the forks known to the node.
 
 use axum::{Router, extract::State, response::Response, routing::get};
 use ethlambda_storage::Store;
@@ -43,13 +47,14 @@ pub(crate) fn routes() -> Router<Store> {
         .route("/eth/v1/config/spec", get(get_spec))
         .route("/eth/v1/config/fork_schedule", get(get_fork_schedule))
         .route("/eth/v1/config/deposit_contract", get(get_deposit_contract))
+        .route_layer(axum::middleware::from_fn(super::json_only))
 }
 
 /// `GET /eth/v1/config/fork_schedule`: every fork of the node's `Config`
 /// that is scheduled, oldest first.
 ///
-/// Validator clients compare this against their own schedule at startup (nimbus
-/// refuses a node that cannot answer it).
+/// Validator clients compare this against their own schedule at startup, and
+/// may refuse a node that cannot answer it.
 async fn get_fork_schedule(State(store): State<Store>) -> Response {
     crate::json_response(serde_json::json!({ "data": fork_schedule(store.config().as_ref()) }))
 }
@@ -220,6 +225,9 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
                 MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,
+                MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE,
+                MAX_ATTESTER_SLASHING_SIZE,
+                MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE,
             )
         };
     }
@@ -262,7 +270,7 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
     );
 
     // `VERSIONED_HASH_VERSION_KZG` is a `Bytes1` like the withdrawal prefixes,
-    // but it goes out as a decimal, which is how lighthouse reports it.
+    // but it goes out as a decimal, as validator clients read it.
     let other_constants = entries!(decimal; constants:
         TARGET_AGGREGATORS_PER_COMMITTEE,
         TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE,
@@ -277,11 +285,21 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         PAYLOAD_BUILDER_VERSION,
     );
 
+    // The Fast Confirmation Rule's `config.yaml` key, which the node runs on
+    // as a compile-time constant.
+    let fast_confirmation = [(
+        "CONFIRMATION_BYZANTINE_THRESHOLD",
+        decimal(
+            ethlambda_state_transition::beacon::fast_confirmation::CONFIRMATION_BYZANTINE_THRESHOLD,
+        ),
+    )];
+
     preset
         .into_iter()
         .chain(domains)
         .chain(one_byte_constants)
         .chain(other_constants)
+        .chain(fast_confirmation)
 }
 
 /// A quoted decimal, the Beacon API's encoding for every integer.
@@ -334,6 +352,104 @@ mod tests {
         );
     }
 
+    /// Every key of the specification's `presets/mainnet/{phase0,..,gloas}.yaml`
+    /// at consensus-specs v1.7.0-beta.5, the release the node's fixtures are
+    /// pinned to, plus the Fast Confirmation Rule's `config.yaml` key.
+    #[tokio::test]
+    async fn every_preset_key_of_the_pinned_specification_is_reported() {
+        let json = get_spec_json().await;
+        let data = json["data"].as_object().unwrap();
+        let expected = [
+            "BASE_REWARD_FACTOR",
+            "BYTES_PER_LOGS_BLOOM",
+            "CELLS_PER_EXT_BLOB",
+            "EFFECTIVE_BALANCE_INCREMENT",
+            "EPOCHS_PER_ETH1_VOTING_PERIOD",
+            "EPOCHS_PER_HISTORICAL_VECTOR",
+            "EPOCHS_PER_SLASHINGS_VECTOR",
+            "EPOCHS_PER_SYNC_COMMITTEE_PERIOD",
+            "FIELD_ELEMENTS_PER_BLOB",
+            "FIELD_ELEMENTS_PER_CELL",
+            "FIELD_ELEMENTS_PER_EXT_BLOB",
+            "HISTORICAL_ROOTS_LIMIT",
+            "HYSTERESIS_DOWNWARD_MULTIPLIER",
+            "HYSTERESIS_QUOTIENT",
+            "HYSTERESIS_UPWARD_MULTIPLIER",
+            "INACTIVITY_PENALTY_QUOTIENT",
+            "INACTIVITY_PENALTY_QUOTIENT_ALTAIR",
+            "INACTIVITY_PENALTY_QUOTIENT_BELLATRIX",
+            "KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH",
+            "KZG_COMMITMENT_INCLUSION_PROOF_DEPTH",
+            "MAX_ATTESTATIONS",
+            "MAX_ATTESTATIONS_ELECTRA",
+            "MAX_ATTESTER_SLASHINGS",
+            "MAX_ATTESTER_SLASHINGS_ELECTRA",
+            "MAX_ATTESTER_SLASHING_SIZE",
+            "MAX_BLOB_COMMITMENTS_PER_BLOCK",
+            "MAX_BLS_TO_EXECUTION_CHANGES",
+            "MAX_BUILDERS_PER_WITHDRAWALS_SWEEP",
+            "MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD",
+            "MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD",
+            "MAX_BYTES_PER_TRANSACTION",
+            "MAX_COMMITTEES_PER_SLOT",
+            "MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD",
+            "MAX_DEPOSITS",
+            "MAX_DEPOSIT_REQUESTS_PER_PAYLOAD",
+            "MAX_EFFECTIVE_BALANCE",
+            "MAX_EFFECTIVE_BALANCE_ELECTRA",
+            "MAX_EXTRA_DATA_BYTES",
+            "MAX_PAYLOAD_ATTESTATIONS",
+            "MAX_PENDING_DEPOSITS_PER_EPOCH",
+            "MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP",
+            "MAX_PROPOSER_SLASHINGS",
+            "MAX_SEED_LOOKAHEAD",
+            "MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE",
+            "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE",
+            "MAX_TRANSACTIONS_PER_PAYLOAD",
+            "MAX_VALIDATORS_PER_COMMITTEE",
+            "MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP",
+            "MAX_VOLUNTARY_EXITS",
+            "MAX_WITHDRAWALS_PER_PAYLOAD",
+            "MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD",
+            "MIN_ACTIVATION_BALANCE",
+            "MIN_ATTESTATION_INCLUSION_DELAY",
+            "MIN_DEPOSIT_AMOUNT",
+            "MIN_EPOCHS_TO_INACTIVITY_PENALTY",
+            "MIN_SEED_LOOKAHEAD",
+            "MIN_SLASHING_PENALTY_QUOTIENT",
+            "MIN_SLASHING_PENALTY_QUOTIENT_ALTAIR",
+            "MIN_SLASHING_PENALTY_QUOTIENT_BELLATRIX",
+            "MIN_SLASHING_PENALTY_QUOTIENT_ELECTRA",
+            "MIN_SYNC_COMMITTEE_PARTICIPANTS",
+            "NUMBER_OF_COLUMNS",
+            "PENDING_CONSOLIDATIONS_LIMIT",
+            "PENDING_DEPOSITS_LIMIT",
+            "PENDING_PARTIAL_WITHDRAWALS_LIMIT",
+            "PROPORTIONAL_SLASHING_MULTIPLIER",
+            "PROPORTIONAL_SLASHING_MULTIPLIER_ALTAIR",
+            "PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX",
+            "PROPOSER_REWARD_QUOTIENT",
+            "PTC_SIZE",
+            "SHUFFLE_ROUND_COUNT",
+            "SLOTS_PER_EPOCH",
+            "SLOTS_PER_HISTORICAL_ROOT",
+            "SYNC_COMMITTEE_SIZE",
+            "TARGET_COMMITTEE_SIZE",
+            "UPDATE_TIMEOUT",
+            "VALIDATOR_REGISTRY_LIMIT",
+            "WHISTLEBLOWER_REWARD_QUOTIENT",
+            "WHISTLEBLOWER_REWARD_QUOTIENT_ELECTRA",
+            "CONFIRMATION_BYZANTINE_THRESHOLD",
+        ];
+        let missing: Vec<_> = expected
+            .iter()
+            .filter(|key| !data.contains_key(**key))
+            .collect();
+        assert!(missing.is_empty(), "missing spec keys: {missing:?}");
+        assert_eq!(data["MAX_ATTESTER_SLASHING_SIZE"], "2097616");
+        assert_eq!(data["CONFIRMATION_BYZANTINE_THRESHOLD"], "25");
+    }
+
     #[tokio::test]
     async fn the_spec_is_screaming_snake_case_with_quoted_values() {
         let json = get_spec_json().await;
@@ -360,8 +476,8 @@ mod tests {
         let json = get_spec_json().await;
         let data = &json["data"];
 
-        // What lighthouse's validator client checks before anything else. The
-        // fixture's store is bootstrapped with `Config::mainnet()`.
+        // What a validator client checks before anything else. The fixture's
+        // store is bootstrapped with `Config::mainnet()`.
         assert_eq!(data["PRESET_BASE"], "mainnet");
         assert_eq!(data["CONFIG_NAME"], "mainnet");
 
@@ -379,11 +495,12 @@ mod tests {
         );
     }
 
-    /// What nimbus's validator client (`checkConfig` and
-    /// `getConsensusForkConfig`, v26.10.0) reads off the spec before it will
-    /// use a node: a missing or differing key marks the node incompatible.
+    /// Keys a validator client reads off the spec before it will use a node,
+    /// where a missing or differing key marks the node incompatible: the
+    /// identity and fork schedule, the presets, the timing and churn values,
+    /// the sync committee and blob parameters, and the domain constants.
     #[tokio::test]
-    async fn the_spec_carries_every_key_nimbus_checks() {
+    async fn the_spec_carries_every_key_a_validator_client_checks() {
         let json = get_spec_json().await;
         let data = &json["data"];
 
@@ -510,8 +627,8 @@ mod tests {
         assert_eq!(json["data"]["GAS_LIMIT_SCHEDULE"], serde_json::json!([]));
     }
 
-    /// The shape lighthouse reports and validator clients read: quoted
-    /// values, ascending by epoch.
+    /// The shape validator clients read: quoted values, ascending by epoch,
+    /// as `BLOB_SCHEDULE`'s entries are.
     #[test]
     fn the_spec_reports_the_gas_limit_schedule_as_quoted_entries() {
         use ethlambda_types::beacon::config::GasLimitScheduleEntry;

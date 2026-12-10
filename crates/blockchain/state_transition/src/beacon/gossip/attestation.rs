@@ -169,8 +169,7 @@ pub fn cheap_checks(
 /// vote block's own cached post-state rather than the head's, and why the
 /// pubkey-only signature check runs before any committee derivation.
 pub fn stateful_checks(store: &Store, attestation: &SingleAttestation, subnet_id: u64) -> Outcome {
-    let data = &attestation.data;
-    let beacon_block_root = data.beacon_block_root;
+    let beacon_block_root = attestation.data.beacon_block_root;
 
     // [IGNORE] The block being voted for has been seen.
     if !store.has_block(&beacon_block_root) {
@@ -180,30 +179,64 @@ pub fn stateful_checks(store: &Store, attestation: &SingleAttestation, subnet_id
         return Outcome::Ignore(IgnoreReason::StateUnavailable);
     };
 
+    match checks_against_vote_state(store, &state, attestation, Some(subnet_id)) {
+        Ok(_) => Outcome::Accept,
+        Err(outcome) => outcome,
+    }
+}
+
+/// What [`checks_against_vote_state`] establishes about an attestation it
+/// accepts: the subnet it belongs on, and the attester's place in its
+/// committee, which the attestation pool keys its signature slots by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedAttestation {
+    pub subnet_id: u64,
+    pub committee_position: usize,
+    pub committee_len: usize,
+}
+
+/// [`stateful_checks`] after the voted block's state has been found: the
+/// signature, the committee, the subnet, ancestry to the target and to the
+/// finalized checkpoint, and gloas's payload-status rule, in that order.
+///
+/// Shared with the Beacon API, which validates a validator client's
+/// submissions by the same rules gossip applies to a peer's, so the two
+/// cannot drift. `state` must be `attestation.data.beacon_block_root`'s
+/// post-state. `subnet_id` is the topic a gossip message arrived on, checked
+/// against the computed one; `None` (a submission, which names no topic)
+/// skips that check, and the computed subnet is returned either way.
+pub fn checks_against_vote_state(
+    store: &Store,
+    state: &crate::beacon::containers::BeaconState,
+    attestation: &SingleAttestation,
+    subnet_id: Option<u64>,
+) -> Result<CheckedAttestation, Outcome> {
+    let data = &attestation.data;
+    let beacon_block_root = data.beacon_block_root;
     let target_epoch = data.target.epoch;
     let config = store.config();
 
     // The pubkey-only signature, before any committee derivation, under the
     // schedule's domain: the voted block's state may predate the target's fork.
     let Ok(attester) = state.validator(attestation.attester_index) else {
-        return Outcome::Reject(RejectReason::UnknownValidator);
+        return Err(Outcome::Reject(RejectReason::UnknownValidator));
     };
-    let domain = get_domain_from_schedule(&config, &state, DOMAIN_BEACON_ATTESTER, target_epoch);
+    let domain = get_domain_from_schedule(&config, state, DOMAIN_BEACON_ATTESTER, target_epoch);
     let signing_root = compute_signing_root(data.hash_tree_root(), domain);
     let attester_key = bls::IndexedPubkey {
         index: attestation.attester_index,
         pubkey: attester.pubkey,
     };
     if !bls::verify(&attester_key, signing_root, &attestation.signature) {
-        return Outcome::Reject(RejectReason::BadSignature);
+        return Err(Outcome::Reject(RejectReason::BadSignature));
     }
 
     // Committees for the target epoch, through the shared cache.
     let committees = store.committee_cache();
-    let epoch_committees = committees.committees(&state, target_epoch);
+    let epoch_committees = committees.committees(state, target_epoch);
     // [REJECT] The committee index is within range.
     if attestation.committee_index >= epoch_committees.committees_per_slot() {
-        return Outcome::Reject(RejectReason::CommitteeIndex);
+        return Err(Outcome::Reject(RejectReason::CommitteeIndex));
     }
     // [New in Electra:EIP7549] [REJECT] The correct subnet.
     let expected_subnet = compute_subnet_for_attestation(
@@ -212,48 +245,54 @@ pub fn stateful_checks(store: &Store, attestation: &SingleAttestation, subnet_id
         attestation.committee_index,
         &config,
     );
-    if expected_subnet != subnet_id {
-        return Outcome::Reject(RejectReason::WrongSubnet);
+    if subnet_id.is_some_and(|subnet_id| subnet_id != expected_subnet) {
+        return Err(Outcome::Reject(RejectReason::WrongSubnet));
     }
     let Ok(committee) = epoch_committees.committee(data.slot, attestation.committee_index) else {
         // `committee_index` and `data.slot`'s epoch were both just checked
         // against this same `epoch_committees`, so this cannot fail.
-        return Outcome::Ignore(IgnoreReason::Internal);
+        return Err(Outcome::Ignore(IgnoreReason::Internal));
     };
     // [New in Electra:EIP7549] [REJECT] The attester is a member of the
     // named committee.
-    if !committee.contains(&attestation.attester_index) {
-        return Outcome::Reject(RejectReason::NotInCommittee);
-    }
+    let Some(committee_position) = committee
+        .iter()
+        .position(|&member| member == attestation.attester_index)
+    else {
+        return Err(Outcome::Reject(RejectReason::NotInCommittee));
+    };
+    let committee_len = committee.len();
 
     // Ancestry, via the vote state's own history.
     let target_start_slot = compute_start_slot_at_epoch(target_epoch);
     // [REJECT] The target is the vote block's ancestor at the target epoch.
-    let Some(checkpoint_block) = ancestor_at(&state, beacon_block_root, target_start_slot) else {
-        return Outcome::Ignore(IgnoreReason::AncestryUnknown);
+    let Some(checkpoint_block) = ancestor_at(state, beacon_block_root, target_start_slot) else {
+        return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
     };
     if checkpoint_block != data.target.root {
-        return Outcome::Reject(RejectReason::TargetNotAncestor);
+        return Err(Outcome::Reject(RejectReason::TargetNotAncestor));
     }
     // [IGNORE] The finalized checkpoint is an ancestor of the vote block.
     let finalized = store.beacon_finalized_checkpoint();
     let finalized_start_slot = compute_start_slot_at_epoch(finalized.epoch);
-    let Some(finalized_block) = ancestor_at(&state, beacon_block_root, finalized_start_slot) else {
-        return Outcome::Ignore(IgnoreReason::AncestryUnknown);
+    let Some(finalized_block) = ancestor_at(state, beacon_block_root, finalized_start_slot) else {
+        return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
     };
     if finalized_block != finalized.root {
-        return Outcome::Ignore(IgnoreReason::FinalizedNotAncestor);
+        return Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor));
     }
 
     // [New in Gloas:EIP7732] The attested payload status is consistent with the
     // block's execution payload.
-    if is_gloas_slot(&store.config(), data.slot)
-        && let Err(outcome) = verify_attestation_payload_status(store, data)
-    {
-        return outcome;
+    if is_gloas_slot(&store.config(), data.slot) {
+        verify_attestation_payload_status(store, data)?;
     }
 
-    Outcome::Accept
+    Ok(CheckedAttestation {
+        subnet_id: expected_subnet,
+        committee_position,
+        committee_len,
+    })
 }
 
 /// `cheap_checks` then `stateful_checks`, for callers with no reason to

@@ -8,7 +8,7 @@
 use axum::{
     Router,
     extract::{Path, State},
-    http::{HeaderMap, header},
+    http::HeaderMap,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -17,7 +17,7 @@ use ethlambda_types::beacon::fork::ForkName;
 use libssz::SszEncode;
 
 use crate::{
-    beacon::{ApiError, Envelope as ResponseEnvelope, blocks::is_finalized},
+    beacon::{ApiError, Envelope as ResponseEnvelope, accepted_encoding, blocks::is_finalized},
     shared::{
         block_id::{BlockId, IdError},
         content::{Encoding, ssz_response, with_consensus_version},
@@ -43,11 +43,16 @@ async fn get_envelope(
     State(store): State<Store>,
     headers: HeaderMap,
 ) -> Response {
+    let encoding = match accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
     let not_found = ApiError::NotFound("Execution payload envelope not found");
     let root = match BlockId::parse(&block_id).and_then(|id| id.resolve_beacon(&store)) {
         Ok(root) => root,
         Err(IdError::Malformed) => return ApiError::BadRequest("invalid block id").into_response(),
         Err(IdError::NotFound) => return not_found.into_response(),
+        Err(IdError::Storage) => return ApiError::Internal("store read failed").into_response(),
     };
     let envelope = match store.get_execution_payload_envelope(&root) {
         Ok(Some(envelope)) => envelope,
@@ -57,15 +62,20 @@ async fn get_envelope(
     // Verified against its block's bid, so the payload's slot is the block's.
     let slot = envelope.message.payload.slot_number;
 
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let response = match Encoding::from_accept(accept) {
+    let response = match encoding {
         Encoding::Ssz => ssz_response(envelope.to_ssz()),
-        Encoding::Json => crate::json_response(ResponseEnvelope {
-            version: ForkName::Gloas.as_str(),
-            execution_optimistic: envelope_is_optimistic(&store, root),
-            finalized: is_finalized(&store, slot),
-            data: envelope,
-        }),
+        Encoding::Json => {
+            let finalized = match is_finalized(&store, root, slot) {
+                Ok(finalized) => finalized,
+                Err(err) => return err.into_response(),
+            };
+            crate::json_response(ResponseEnvelope {
+                version: ForkName::Gloas.as_str(),
+                execution_optimistic: envelope_is_optimistic(&store, root),
+                finalized,
+                data: envelope,
+            })
+        }
     };
 
     with_consensus_version(response, ForkName::Gloas)
@@ -127,6 +137,44 @@ mod tests {
             .insert_beacon_block_payload_status(root, slot, PayloadStatusEnum::Valid);
         let json = json_of(get(fixture.store, &url(root), None).await).await;
         assert_eq!(json["execution_optimistic"], false);
+    }
+
+    /// A stored envelope row that does not decode is a `500`, never a panic
+    /// on the request path.
+    #[tokio::test]
+    async fn a_corrupt_envelope_row_is_a_500() {
+        use ethlambda_storage::{StorageBackend, Table, backend::InMemoryBackend};
+        let backend: std::sync::Arc<dyn StorageBackend> =
+            std::sync::Arc::new(InMemoryBackend::default());
+        let mut store = Store::init_beacon(
+            std::sync::Arc::clone(&backend),
+            1_606_824_023,
+            ethlambda_types::beacon::config::Config::mainnet(),
+            H256::ZERO,
+            ethlambda_types::checkpoint::Checkpoint::default(),
+            0,
+        );
+        let slot = 70;
+        let block = crate::test_utils::gloas_beacon_block(
+            slot,
+            H256::repeat_byte(1),
+            H256::repeat_byte(2),
+            H256::repeat_byte(3),
+        );
+        let root = block.message_hash_tree_root();
+        store.insert_signed_block(root, block).unwrap();
+        let key = [slot.to_be_bytes().as_slice(), root.0.as_slice()].concat();
+        let mut batch = backend.begin_write().unwrap();
+        batch
+            .put_batch(
+                Table::ExecutionPayloadEnvelopes,
+                vec![(key, vec![0xde, 0xad])],
+            )
+            .unwrap();
+        batch.commit().unwrap();
+
+        let response = get(store, &url(root), None).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]

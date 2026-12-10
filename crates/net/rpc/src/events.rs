@@ -31,11 +31,14 @@ use axum::{
     response::{IntoResponse, Response, Sse, sse::Event},
     routing::get,
 };
-use ethlambda_blockchain::{ChainEvent, EventBus, Topic};
+use ethlambda_blockchain::{ChainEvent, EventBus, SharedEvent, Topic};
 use ethlambda_storage::Store;
 use futures_util::{Stream, StreamExt as _, stream::unfold};
 use serde::Deserialize;
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{
+    OwnedSemaphorePermit,
+    broadcast::{self, error::RecvError},
+};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 /// What a response waits on to learn that the HTTP server it arrived on is
@@ -100,12 +103,21 @@ async fn get_events(
         },
     };
 
-    sse_response(&events, topics, shutdown.map(|Extension(signal)| signal))
+    sse_response(
+        &events,
+        topics,
+        shutdown.map(|Extension(signal)| signal),
+        None,
+    )
 }
 
 /// An SSE response streaming every event on `events` whose topic is in
 /// `topics`, from now on, until `shutdown` fires. With no signal, the stream
 /// ends only when the client leaves; see [`ShutdownSignal`].
+///
+/// `admission` is the subscriber slot the stream occupies, if the caller took
+/// one: it lives as long as the stream does and is given back when the
+/// client leaves or the server shuts down.
 ///
 /// `X-Accel-Buffering: no` tells an nginx reverse proxy not to buffer the
 /// stream, which would otherwise hold events back until a buffer fills; axum's
@@ -115,6 +127,7 @@ pub(crate) fn sse_response(
     events: &EventBus,
     topics: Vec<Topic>,
     shutdown: Option<ShutdownSignal>,
+    admission: Option<OwnedSemaphorePermit>,
 ) -> Response {
     let shutdown = async move {
         match shutdown {
@@ -122,7 +135,7 @@ pub(crate) fn sse_response(
             None => std::future::pending().await,
         }
     };
-    let stream = event_stream(events.subscribe(), topics).take_until(shutdown);
+    let stream = event_stream(events.subscribe_shared(), topics, admission).take_until(shutdown);
     let mut response = Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::default())
         .into_response();
@@ -134,50 +147,61 @@ pub(crate) fn sse_response(
 
 /// Bridge the receiver's `recv` loop into a stream of SSE frames, dropping
 /// events the client's `topics` filter excludes.
+///
+/// Each event arrives as a [`SharedEvent`], a pointer to the one copy every
+/// subscriber shares. Its topic is read before anything else, so an event the
+/// client did not ask for costs it nothing more, and its JSON is encoded once
+/// for every subscriber that wants it ([`SharedEvent::encoded_with`]).
 fn event_stream(
-    rx: broadcast::Receiver<ChainEvent>,
+    rx: broadcast::Receiver<SharedEvent>,
     topics: Vec<Topic>,
+    admission: Option<OwnedSemaphorePermit>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
-    unfold((rx, topics), |(mut rx, topics)| async move {
-        loop {
-            match rx.recv().await {
-                // Not in the client's `?topics=` set: skip without a frame.
-                Ok(ev) if !topics.contains(&ev.topic()) => continue,
-                Ok(ev) => {
-                    let frame = Event::default()
-                        .event(ev.topic().as_str())
-                        .json_data(&ev)
-                        .inspect_err(
-                            |err| tracing::warn!(%err, "Failed to serialize SSE chain event"),
-                        );
-                    // A frame that fails to serialize is skipped, not fatal.
-                    if let Ok(frame) = frame {
-                        return Some((Ok(frame), (rx, topics)));
+    unfold(
+        (rx, topics, admission),
+        |(mut rx, topics, admission)| async move {
+            loop {
+                match rx.recv().await {
+                    // Not in the client's `?topics=` set: skip without a frame.
+                    Ok(shared) if !topics.contains(&shared.topic()) => continue,
+                    Ok(shared) => {
+                        // A payload that fails to encode is skipped, not fatal.
+                        let Some(json) = shared.encoded_with(encode_event) else {
+                            continue;
+                        };
+                        let frame = Event::default().event(shared.topic().as_str()).data(&*json);
+                        return Some((Ok(frame), (rx, topics, admission)));
                     }
+                    // A slow client falls behind and the bounded broadcast
+                    // channel overwrites events it never read; skip past the
+                    // gap rather than ending the stream. The stream is
+                    // best-effort by contract: clients re-sync via the blocks
+                    // endpoints.
+                    //
+                    // The marker is an SSE comment frame, `: error - dropped N
+                    // messages`. Comment lines are invisible to browser
+                    // `EventSource` consumers (only raw-stream readers see
+                    // them), so this is a best-effort signal, not a guarantee.
+                    Err(RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "SSE client lagged; dropped chain events");
+                        let frame =
+                            Event::default().comment(format!("error - dropped {skipped} messages"));
+                        return Some((Ok(frame), (rx, topics, admission)));
+                    }
+                    // Every sender dropped. The router holds one, so in practice
+                    // shutdown ends the stream through `ShutdownSignal` instead.
+                    Err(RecvError::Closed) => return None,
                 }
-                // A slow client falls behind and the bounded broadcast channel
-                // overwrites events it never read; skip past the gap rather
-                // than ending the stream. The stream is best-effort by
-                // contract: clients re-sync via the blocks endpoints.
-                //
-                // The comment frame below is wire-compatible with
-                // Lighthouse's lagged-client marker
-                // (`beacon_node/http_api/src/lib.rs:3298-3302`): same text,
-                // same `Event::comment` mechanism. Comment lines are invisible
-                // to browser `EventSource` consumers (only raw-stream readers
-                // see them), so this is a best-effort signal, not a guarantee.
-                Err(RecvError::Lagged(skipped)) => {
-                    tracing::debug!(skipped, "SSE client lagged; dropped chain events");
-                    let frame =
-                        Event::default().comment(format!("error - dropped {skipped} messages"));
-                    return Some((Ok(frame), (rx, topics)));
-                }
-                // Every sender dropped. The router holds one, so in practice
-                // shutdown ends the stream through `ShutdownSignal` instead.
-                Err(RecvError::Closed) => return None,
             }
-        }
-    })
+        },
+    )
+}
+
+/// An event's `data:` line: its flat JSON payload.
+fn encode_event(event: &ChainEvent) -> Option<String> {
+    serde_json::to_string(event)
+        .inspect_err(|err| tracing::warn!(%err, "Failed to serialize SSE chain event"))
+        .ok()
 }
 
 pub(crate) fn routes() -> Router<Store> {
@@ -453,7 +477,7 @@ mod tests {
         let events = EventBus::new(16);
         let server = tokio_util::sync::CancellationToken::new();
         let shutdown = super::ShutdownSignal::of(&server);
-        let resp = super::sse_response(&events, vec![Topic::Head], Some(shutdown));
+        let resp = super::sse_response(&events, vec![Topic::Head], Some(shutdown), None);
 
         server.cancel();
 

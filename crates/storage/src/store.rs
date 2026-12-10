@@ -9,6 +9,7 @@ use lru::LruCache;
 
 use crate::active_balance_cache::ActiveBalanceCache;
 use crate::api::{StorageBackend, StorageReadView, StorageReadViewExt, StorageWriteBatch, Table};
+use crate::beacon_api_index::{ExecutionVerdict, ProposerTracking, StateLocation};
 use crate::committee_cache::CommitteeCache;
 use crate::error::Error;
 use crate::liveness::ObservedLiveness;
@@ -417,6 +418,133 @@ pub const NEW_PAYLOAD_CAP: usize = 64;
 /// default 4-second slots).
 /// Each XMSS signature is ~3KB, so worst-case memory is ~6 MB.
 const GOSSIP_SIGNATURE_CAP: usize = 2048;
+
+/// The most distinct parked block roots kept per `(slot, proposer)`, in
+/// memory ([`PendingProposers`]) and in its durable row. Two answer whether a
+/// root other than a given one is parked: with two distinct roots held, at
+/// least one differs from any root asked about.
+pub(crate) const MAX_PENDING_PROPOSER_ROOTS: usize = 2;
+
+/// The most `(slot, proposer)` keys of parked blocks kept in memory at once,
+/// a few hundred kilobytes. A range sync parking more drops the lowest slots
+/// first (the equivocation check asks about the slot being proposed, the
+/// newest one) and records how far the index is no longer complete.
+const MAX_PENDING_PROPOSER_KEYS: usize = 8192;
+
+/// [`Store::has_pending_competing_block`] cannot rule a competing block out:
+/// the parked-block index dropped, turned away or could not read roots at a
+/// slot at or above the one asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the parked block index is incomplete through slot {through}")]
+pub struct PendingProposersIncomplete {
+    /// The highest slot whose parked roots the index may be missing.
+    pub through: u64,
+}
+
+/// The roots of the beacon blocks parked by [`Store::insert_pending_block`],
+/// by `(slot, proposer)`, in memory: a bounded copy of their durable rows
+/// (`beacon_api/v1/pending_proposer/*`), which the equivocation check reads.
+#[derive(Default)]
+pub(crate) struct PendingProposers {
+    /// At most [`MAX_PENDING_PROPOSER_ROOTS`] distinct roots per key, at most
+    /// [`MAX_PENDING_PROPOSER_KEYS`] keys, nothing below the finalized slot.
+    roots: BTreeMap<(u64, u64), Vec<H256>>,
+    /// The highest slot, at or above the finalized one when recorded, whose
+    /// roots `roots` may not hold in full: a key pushed out or turned away by
+    /// the key bound, a durable row that did not read, or, in a directory an
+    /// older build wrote, the head's slot plus one at the first resume by a
+    /// build that writes the rows (blocks that build parked have none). No
+    /// slot at or below it can be answered "no competitor". Cleared once
+    /// finality passes it.
+    incomplete_through: Option<u64>,
+    /// The finalized slot the durable rows were last pruned below, so a
+    /// prune with finality unchanged writes nothing.
+    durable_pruned_below: u64,
+}
+
+impl PendingProposers {
+    /// Adds `roots` under `(slot, proposer)`, within the bounds: a key keeps
+    /// the first [`MAX_PENDING_PROPOSER_ROOTS`] distinct roots, and a new key
+    /// past [`MAX_PENDING_PROPOSER_KEYS`] pushes out the lowest one, or is not
+    /// kept when it is itself the lowest; either way the slot that left is
+    /// recorded as incomplete.
+    fn insert(&mut self, slot: u64, proposer: u64, roots: &[H256]) {
+        let key = (slot, proposer);
+        if let Some(held) = self.roots.get_mut(&key) {
+            add_pending_roots(held, roots);
+            return;
+        }
+        if self.roots.len() >= MAX_PENDING_PROPOSER_KEYS {
+            match self.roots.first_key_value() {
+                Some((&lowest, _)) if lowest < key => {
+                    self.roots.remove(&lowest);
+                    self.mark_incomplete(lowest.0);
+                }
+                _ => {
+                    self.mark_incomplete(slot);
+                    return;
+                }
+            }
+        }
+        let mut held = Vec::with_capacity(MAX_PENDING_PROPOSER_ROOTS);
+        add_pending_roots(&mut held, roots);
+        self.roots.insert(key, held);
+    }
+
+    /// Records that the roots parked at `slot` may not all be held.
+    fn mark_incomplete(&mut self, slot: u64) {
+        self.incomplete_through = Some(self.incomplete_through.map_or(slot, |held| held.max(slot)));
+    }
+
+    /// Drops every key below `finalized_slot`, and the incompleteness mark
+    /// once finality has passed it.
+    fn prune_below(&mut self, finalized_slot: u64) {
+        while self
+            .roots
+            .first_key_value()
+            .is_some_and(|(&(slot, _), _)| slot < finalized_slot)
+        {
+            self.roots.pop_first();
+        }
+        if self
+            .incomplete_through
+            .is_some_and(|through| through < finalized_slot)
+        {
+            self.incomplete_through = None;
+        }
+    }
+
+    /// Whether a root other than `root` is parked for `proposer` at `slot`;
+    /// an error when none is held but the index cannot vouch for the slot.
+    fn competes(
+        &self,
+        slot: u64,
+        proposer: u64,
+        root: H256,
+    ) -> Result<bool, PendingProposersIncomplete> {
+        if self
+            .roots
+            .get(&(slot, proposer))
+            .is_some_and(|roots| roots.iter().any(|held| *held != root))
+        {
+            return Ok(true);
+        }
+        match self.incomplete_through {
+            Some(through) if slot <= through => Err(PendingProposersIncomplete { through }),
+            _ => Ok(false),
+        }
+    }
+}
+
+/// Adds each of `roots` that `held` does not hold yet, up to
+/// [`MAX_PENDING_PROPOSER_ROOTS`] in all.
+fn add_pending_roots(held: &mut Vec<H256>, roots: &[H256]) {
+    for root in roots {
+        if !held.contains(root) && held.len() < MAX_PENDING_PROPOSER_ROOTS {
+            held.push(*root);
+        }
+    }
+}
 
 /// An entry in the payload buffer: attestation data + set of proofs.
 #[derive(Clone)]
@@ -862,10 +990,9 @@ const JUSTIFIED_BALANCES_CAPACITY: usize = 8;
 /// Filled at block import, for the epoch-boundary checkpoint a block makes
 /// available, so that the tick which moves the justified checkpoint finds the
 /// snapshot already built and the head computation never has to rebuild a
-/// state. Lighthouse does the same with a plain 4-entry FIFO. Eviction here is
-/// smarter, since a network with many forks (several blocks crossing one
-/// boundary from different parents) could push the canonical entry out of a
-/// FIFO within one epoch:
+/// state. Eviction is not a plain FIFO, since a network with many forks
+/// (several blocks crossing one boundary from different parents) could push
+/// the canonical entry out of a FIFO within one epoch:
 ///
 /// 1. when full, the entry with the lowest epoch goes first (ties: the oldest
 ///    insert), because an old boundary is the least likely to be justified;
@@ -938,9 +1065,15 @@ pub(crate) enum RestartRoot {
 /// by replaying attester slashings on sync, `latest_messages` is rebuilt by
 /// the first epoch of attestations, and `pow_blocks` stands in for a call to
 /// an execution client that a restarted node would simply make again.
-/// `optimistic_roots` and `payload_statuses` are likewise answers an execution
-/// client can be asked for again, and `el_block_hashes` and `payload_links`
-/// are caches over data already decodable from the block itself.
+/// `payload_statuses` is likewise an answer an execution client can be asked
+/// for again, and `el_block_hashes` and `payload_links` are caches over data
+/// already decodable from the block itself.
+///
+/// `optimistic_roots` is rebuilt on resume from the Beacon API's persisted
+/// execution verdicts (`beacon_api_index`): every pre-gloas block in the
+/// unfinalized window whose record still says `NotValidated` is put back. An
+/// empty set would read those blocks as validated until a `VALID` verdict
+/// for a descendant came, which a restart gives no reason to expect soon.
 ///
 /// `unrealized_justifications` is an exception: it is a write-through
 /// cache over `Table::BeaconUnrealizedJustifications`, not scratch that a
@@ -1088,6 +1221,16 @@ pub(crate) struct BeaconScratch {
     /// `503` rather than hand out a vote for an unvalidated block), and by the
     /// chain events that carry the same field.
     pub(crate) optimistic_roots: HashMap<H256, u64>,
+    /// The roots of beacon blocks parked by [`Store::insert_pending_block`]
+    /// (waiting for a parent or for custody columns), by `(slot, proposer)`:
+    /// blocks this node holds that `LiveChain` does not list, which the
+    /// Beacon API's equivocation check
+    /// ([`Store::has_pending_competing_block`]) must still see.
+    ///
+    /// Bounded (see [`PendingProposers`]), restored on resume from the
+    /// durable rows written with each parked block, and pruned below the
+    /// finalized slot ([`Store::prune_pending_block_proposers`]).
+    pub(crate) pending_block_proposers: PendingProposers,
     /// Payload statuses keyed by execution block hash, standing in for a call
     /// to an execution client exactly as `pow_blocks` does. Written only by
     /// the `sync/optimistic` fixture runner's `on_payload_info` step; the
@@ -1117,6 +1260,12 @@ pub(crate) struct BeaconScratch {
     /// `prune_beacon_el_block_hashes`; a restart forgets it, which can only
     /// turn a late `payload_present` into `false` for the one slot in flight.
     pub(crate) envelope_seen_ms: HashMap<H256, (u64, u64)>,
+    /// What the Beacon API's fork-choice debug snapshot reports per block
+    /// beyond its weight (see [`crate::fork_choice_snapshot`]): recorded at
+    /// import, refilled on resume for the unfinalized window (hashes only),
+    /// and pruned at finality by [`Store::prune_fork_choice_records`].
+    pub(crate) fork_choice_records:
+        HashMap<H256, crate::fork_choice_snapshot::ForkChoiceNodeRecord>,
 }
 
 /// Encode a LiveChain key (slot, root) to bytes.
@@ -1194,6 +1343,15 @@ fn encode_beacon_block_value(block: &SignedBeaconBlock) -> Vec<u8> {
     bytes.push(block.fork_name().selector());
     bytes.extend_from_slice(&block.to_ssz());
     bytes
+}
+
+/// [`decode_beacon_block_value`], returning `None` for a value that does not
+/// decode rather than panicking, for readers that report corruption as an
+/// error (the Beacon API and its index backfill).
+pub(crate) fn try_decode_beacon_block_value(bytes: &[u8]) -> Option<SignedBeaconBlock> {
+    let (tag, ssz) = bytes.split_first()?;
+    let fork = ForkName::from_selector(*tag)?;
+    SignedBeaconBlock::from_ssz(fork, ssz).ok()
 }
 
 /// The inverse of [`encode_beacon_block_value`].
@@ -1460,6 +1618,66 @@ pub(crate) fn beacon_block_slot(backend: &dyn StorageBackend, root: &H256) -> Op
     block_slot_in(view.as_ref(), Chain::Beacon, root)
 }
 
+/// The fork of the beacon block stored under `root`, from its row's tag;
+/// `None` when no block is on record. For [`Store::restore_beacon_scratch`].
+fn beacon_block_fork(view: &dyn StorageReadView, root: &H256) -> Option<ForkName> {
+    view.get(Table::BlockHeaders, &root.to_ssz())
+        .expect("get")
+        .and_then(|bytes| bytes.first().copied())
+        .and_then(ForkName::from_selector)
+}
+
+/// Whether the persisted execution verdict on `root`'s payload is still
+/// `NotValidated`: a pre-gloas block that was optimistic when the process
+/// stopped. A record that cannot be read counts as one, the cautious answer,
+/// since the next `VALID` verdict clears it either way.
+fn unvalidated_pre_gloas_payload(view: &dyn StorageReadView, root: &H256) -> bool {
+    match Store::read_execution_verdict(view, root) {
+        Ok(Some(ExecutionVerdict::NotValidated)) => true,
+        Ok(Some(ExecutionVerdict::Valid | ExecutionVerdict::Invalid) | None) => false,
+        Err(err) => {
+            warn!(%err, %root, "Reading a persisted execution verdict failed; restoring it as optimistic");
+            true
+        }
+    }
+}
+
+/// [`peek_beacon_block_slot`] for a row that may be corrupt: `None` when the
+/// row is too short to hold the offset it names or the slot behind it.
+fn try_peek_beacon_block_slot(value: &[u8]) -> Option<u64> {
+    let (_, ssz) = value.split_first()?;
+    let offset = u32::from_le_bytes(ssz.get(..4)?.try_into().ok()?) as usize;
+    let slot = ssz.get(offset..offset.checked_add(8)?)?;
+    Some(u64::from_le_bytes(slot.try_into().ok()?))
+}
+
+/// `root`'s block slot, for the reads the Beacon API makes: a failed read is
+/// [`Error::Storage`] and a row too short to name a slot is
+/// [`Error::CorruptBlock`], never a panic on a request path. `None` when no
+/// block is on record. Lean rows keep [`block_slot`]'s reading.
+pub(crate) fn try_block_slot(
+    backend: &dyn StorageBackend,
+    chain: Chain,
+    root: &H256,
+) -> Result<Option<u64>, Error> {
+    let view = backend.begin_read().map_err(Error::Storage)?;
+    match chain {
+        Chain::Beacon => match view
+            .read_with(
+                Table::BlockHeaders,
+                &root.to_ssz(),
+                try_peek_beacon_block_slot,
+            )
+            .map_err(Error::Storage)?
+        {
+            Some(Some(slot)) => Ok(Some(slot)),
+            Some(None) => Err(Error::CorruptBlock(*root)),
+            None => Ok(None),
+        },
+        Chain::Lean => try_block_slot_in(view.as_ref(), chain, root).map_err(Error::Storage),
+    }
+}
+
 /// `root`'s block slot on either chain, or `None` when no block is on record.
 ///
 /// This is the slot `States` and `StateDiffs` are keyed by: a state lives at
@@ -1561,6 +1779,10 @@ pub struct Store {
     gossip_signatures: Arc<Mutex<GossipSignatureBuffer>>,
     /// Beacon attestation pool. See [`Store::attestation_pool`].
     attestation_pool: Arc<Mutex<AttestationPool>>,
+    /// The fork-choice picture the chain actor published last, for the
+    /// Beacon API's debug routes. See [`crate::fork_choice_snapshot`].
+    pub(crate) fork_choice_snapshot:
+        Arc<Mutex<Option<Arc<crate::fork_choice_snapshot::ForkChoiceSnapshot>>>>,
     /// Beacon operation pool. See [`Store::operation_pool`].
     operation_pool: Arc<Mutex<OperationPool>>,
     /// LRU memoization of states by block root, shared across `Store` clones.
@@ -1649,7 +1871,19 @@ pub struct Store {
     /// since the last [`Self::take_state_handoff`]: the first start and the
     /// last end. Shared across clones, like the writer it describes.
     state_handoff: Arc<Mutex<Option<(Instant, Instant)>>>,
+    /// The Beacon API state-root locations of the states most recently handed
+    /// to the writer, so a state root resolves before the writer commits its
+    /// `beacon_api/v1/state/` row. See [`Store::api_state_location`].
+    recent_state_locations: Arc<Mutex<LruCache<H256, StateLocation>>>,
+    /// The chain's `genesis_validators_root`, read once from the anchor
+    /// state and kept: it never changes for a directory's whole life.
+    genesis_validators_root: Arc<std::sync::OnceLock<H256>>,
 }
+
+/// How many state-root locations [`Store::recent_state_location`] keeps in
+/// memory. Comfortably more than the writer's queue, which is all it has to
+/// cover: past that, the committed row answers.
+const RECENT_STATE_LOCATIONS: usize = 1024;
 
 /// Build an empty state cache sized to [`STATE_CACHE_CAPACITY`].
 fn new_state_cache() -> Arc<StateCache> {
@@ -2238,6 +2472,9 @@ impl Store {
                 zero_checkpoint.to_ssz(),
             ),
             (KEY_ANCHOR_SLOT.to_vec(), anchor_slot.to_ssz()),
+            // A new directory: every block it parks gets a parked-proposer
+            // row, so a resume has no older build's blocks to distrust.
+            crate::beacon_api_index::pending_proposer_tracked_entry(),
         ];
         metadata_entries.extend(config_entries(&runtime_config));
 
@@ -2289,6 +2526,7 @@ impl Store {
                 GOSSIP_SIGNATURE_CAP,
             ))),
             attestation_pool: Default::default(),
+            fork_choice_snapshot: Default::default(),
             operation_pool: Default::default(),
             state_cache,
             pending_states,
@@ -2303,7 +2541,42 @@ impl Store {
             beacon: Default::default(),
             state_writer,
             state_handoff: Default::default(),
+            recent_state_locations: Arc::new(Mutex::new(LruCache::new(
+                NonZeroUsize::new(RECENT_STATE_LOCATIONS).expect("non-zero capacity"),
+            ))),
+            genesis_validators_root: Default::default(),
         }
+    }
+
+    /// The backend, for the sibling modules that read their own rows
+    /// (`beacon_api_index`).
+    pub(crate) fn backend_ref(&self) -> &dyn StorageBackend {
+        self.backend.as_ref()
+    }
+
+    /// The location of a state handed to the writer recently, if still held.
+    pub(crate) fn recent_state_location(&self, state_root: &H256) -> Option<StateLocation> {
+        self.recent_state_locations
+            .lock()
+            .expect("recent state locations lock poisoned")
+            .get(state_root)
+            .copied()
+    }
+
+    /// The chain's `genesis_validators_root`, read from the finalized anchor
+    /// state the first time and kept in memory after: it is a property of the
+    /// chain, carried unchanged by every state, so one read serves the
+    /// process's whole life.
+    pub fn beacon_genesis_validators_root(&self) -> Result<H256, Error> {
+        if let Some(root) = self.genesis_validators_root.get() {
+            return Ok(*root);
+        }
+        let finalized = self.latest_finalized()?;
+        let state = self
+            .get_state(&finalized.root)?
+            .ok_or(Error::UnexpectedMissingState(finalized.root))?;
+        let root = state.genesis_validators_root();
+        Ok(*self.genesis_validators_root.get_or_init(|| root))
     }
 
     /// The beacon attestation pool: validated votes and single-committee
@@ -3176,11 +3449,34 @@ impl Store {
     /// `record_known_attestation_votes`: that call records votes carried by
     /// blocks fork choice has actually admitted, and a pending block is not
     /// admitted.
+    ///
+    /// A beacon block at or above the finalized slot is also recorded by
+    /// `(slot, proposer)`, so the Beacon API's equivocation check sees a
+    /// competing block this node holds but has not admitted
+    /// ([`Self::has_pending_competing_block`]): in a durable
+    /// `beacon_api/v1/pending_proposer/*` row written in the block's own
+    /// batch, so a restart keeps it, and in memory.
     pub fn insert_pending_block(
         &mut self,
         root: H256,
         block: SignedBeaconBlock,
     ) -> Result<(), Error> {
+        let proposer_key = match &block {
+            SignedBeaconBlock::Lean(_) => None,
+            beacon_block => Some((beacon_block.slot(), beacon_block.proposer_index())),
+        };
+        // Read before the batch opens, never while it is: the finalized slot,
+        // and the parked-proposer row this block joins.
+        let pending_proposer = match proposer_key {
+            Some((slot, proposer)) => {
+                let finalized_slot = self.latest_finalized()?.slot;
+                (slot >= finalized_slot).then(|| {
+                    let row = self.pending_proposer_row(slot, proposer, root);
+                    (slot, proposer, finalized_slot, row)
+                })
+            }
+            None => None,
+        };
         let mut batch = self.backend.begin_write().expect("write batch");
 
         match block {
@@ -3197,9 +3493,106 @@ impl Store {
             }
         }
 
+        if let Some((_, _, _, row)) = &pending_proposer
+            && let Some(entry) = row.entry.clone()
+        {
+            batch
+                .put_batch(Table::Metadata, vec![entry])
+                .expect("put pending proposer row");
+        }
+
         // One commit for both arms, so the write stays atomic.
         batch.commit().expect("commit");
+
+        if let Some((slot, proposer, finalized_slot, row)) = pending_proposer {
+            self.record_pending_block_proposer(slot, proposer, root, finalized_slot);
+            if !row.known {
+                self.beacon
+                    .lock()
+                    .unwrap()
+                    .pending_block_proposers
+                    .mark_incomplete(slot);
+            }
+        }
         Ok(())
+    }
+
+    /// Records a parked beacon block's root under `(slot, proposer)` in
+    /// memory, unless it is below `finalized_slot`. Prunes what finality has
+    /// passed first, then keeps the index within its bounds
+    /// ([`PendingProposers::insert`]).
+    fn record_pending_block_proposer(
+        &self,
+        slot: u64,
+        proposer: u64,
+        root: H256,
+        finalized_slot: u64,
+    ) {
+        if slot < finalized_slot {
+            return;
+        }
+        let mut scratch = self.beacon.lock().unwrap();
+        let index = &mut scratch.pending_block_proposers;
+        index.prune_below(finalized_slot);
+        index.insert(slot, proposer, &[root]);
+    }
+
+    /// Whether a beacon block parked by [`Self::insert_pending_block`] is held
+    /// for `proposer` at `slot` under a root other than `root`: a competing
+    /// block this node holds that `LiveChain` does not list, so the Beacon
+    /// API's equivocation check must ask here as well as there.
+    ///
+    /// An error when none is held but the index cannot vouch for `slot`: its
+    /// key bound dropped or turned away a key at or above it, a durable row
+    /// did not read, or the directory was written by an older build, whose
+    /// parked blocks have no rows (through the head's slot plus one at the
+    /// first resume since). That lasts until finality passes the slot recorded;
+    /// a durable scan that failed at startup records every slot, so it lasts
+    /// until a restart. The check then fails closed rather than answer "no
+    /// competitor" for a block this node may hold.
+    ///
+    /// A parked block's proposer signature was checked before it was parked,
+    /// against the head's state (a missing parent) or its parent's (missing
+    /// columns), except when the head's state could not name the proposer's
+    /// key; such a block counts here too.
+    pub fn has_pending_competing_block(
+        &self,
+        slot: u64,
+        proposer: u64,
+        root: H256,
+    ) -> Result<bool, PendingProposersIncomplete> {
+        self.beacon
+            .lock()
+            .unwrap()
+            .pending_block_proposers
+            .competes(slot, proposer, root)
+    }
+
+    /// Drops the parked-block proposers recorded below `finalized_slot`,
+    /// where no publish is accepted any more, in memory and, once finality
+    /// has moved since the last prune, their durable rows. A failed durable
+    /// prune is logged and retried by the next call: the rows are the API's,
+    /// and a resume skips the ones below finality anyway.
+    pub fn prune_pending_block_proposers(&mut self, finalized_slot: u64) {
+        let prune_durable = {
+            let mut scratch = self.beacon.lock().unwrap();
+            let index = &mut scratch.pending_block_proposers;
+            index.prune_below(finalized_slot);
+            finalized_slot > index.durable_pruned_below
+        };
+        if !prune_durable || self.chain != Chain::Beacon {
+            return;
+        }
+        match self.prune_pending_proposer_rows(finalized_slot) {
+            Ok(()) => {
+                let mut scratch = self.beacon.lock().unwrap();
+                let index = &mut scratch.pending_block_proposers;
+                index.durable_pruned_below = index.durable_pruned_below.max(finalized_slot);
+            }
+            Err(err) => {
+                warn!(%err, finalized_slot, "Pruning parked block proposer rows failed");
+            }
+        }
     }
 
     /// Insert a signed block, storing the block and signatures separately.
@@ -3269,6 +3662,16 @@ impl Store {
                     .put_batch(Table::LiveChain, index_entries)
                     .expect("put non-finalized chain index");
 
+                // The Beacon API's summary and its slot and parent rows, in
+                // the same batch, so an admitted block is never visible
+                // without them (see `beacon_api_index`).
+                batch
+                    .put_batch(
+                        Table::Metadata,
+                        crate::beacon_api_index::block_entries(&root, &beacon_block),
+                    )
+                    .expect("put beacon api block index");
+
                 None
             }
         };
@@ -3310,7 +3713,7 @@ impl Store {
     }
 
     /// A stored, slot-denominated [`Checkpoint`] read as a beacon one.
-    fn as_beacon_checkpoint(checkpoint: Checkpoint) -> BeaconCheckpoint {
+    pub(crate) fn as_beacon_checkpoint(checkpoint: Checkpoint) -> BeaconCheckpoint {
         BeaconCheckpoint {
             epoch: checkpoint.slot / slots_per_epoch(),
             root: checkpoint.root,
@@ -3390,6 +3793,13 @@ impl Store {
     /// belonging to another root.
     pub fn head_payload_status(&self) -> Option<PayloadStatus> {
         let head = self.head().ok()?;
+        self.payload_status_of_head_node(head)
+    }
+
+    /// The payload status fork choice recorded with its head, if the head it
+    /// was recorded for is `head`: for a caller that captured the head root
+    /// earlier and must not pair it with a status recorded for a later head.
+    pub fn payload_status_of_head(&self, head: H256) -> Option<PayloadStatus> {
         self.payload_status_of_head_node(head)
     }
 
@@ -3493,6 +3903,14 @@ impl Store {
             .expect("contains")
     }
 
+    /// [`Self::has_block`] for a request path: a failed read is an error for
+    /// the caller to answer (the Beacon API's `500`), never a panic.
+    pub fn try_has_block(&self, root: &H256) -> Result<bool, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        view.contains(Table::BlockHeaders, &root.to_ssz())
+            .map_err(Error::Storage)
+    }
+
     /// Every stored beacon block as `root -> (slot, parent_root)`.
     ///
     /// Built once per tree walk and passed down rather than re-read per hop:
@@ -3585,19 +4003,27 @@ impl Store {
     /// a missing proof surfaces as `None` (a pruned finalized block can no
     /// longer be served with its proof) rather than as a fabricated block.
     pub fn get_signed_block(&self, root: &H256) -> Result<Option<SignedBeaconBlock>, Error> {
-        let view = self.backend.begin_read().expect("read view");
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
 
         match self.chain {
             Chain::Lean => {
                 Ok(Self::signed_block_from_view(view.as_ref(), root).map(SignedBeaconBlock::Lean))
             }
-            Chain::Beacon => Ok(view
+            // A failed read or a row that does not decode is an error for
+            // the caller to report, not a panic: the Beacon API reads blocks
+            // through here and answers a storage failure with a 500.
+            Chain::Beacon => match view
                 .read_with(
                     Table::BlockHeaders,
                     &root.to_ssz(),
-                    decode_beacon_block_value,
+                    try_decode_beacon_block_value,
                 )
-                .expect("read")),
+                .map_err(Error::Storage)?
+            {
+                Some(Some(block)) => Ok(Some(block)),
+                Some(None) => Err(Error::CorruptBlock(*root)),
+                None => Ok(None),
+            },
         }
     }
 
@@ -3658,12 +4084,19 @@ impl Store {
     /// anchor's own slot). Callers that use this to *reject* something must
     /// treat `None` as "unknown" rather than "not canonical".
     pub fn canonical_root_at_slot(&self, slot: u64) -> Result<Option<H256>, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        Ok(view
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        match view
             .read_with(Table::BlockRoots, &encode_block_root_key(slot), |bytes| {
-                H256::from_ssz_bytes(bytes).expect("valid block root")
+                H256::from_ssz_bytes(bytes).ok()
             })
-            .expect("read block root"))
+            .map_err(Error::Storage)?
+        {
+            Some(Some(root)) => Ok(Some(root)),
+            Some(None) => Err(Error::CorruptIndex(format!(
+                "canonical root at slot {slot}"
+            ))),
+            None => Ok(None),
+        }
     }
 
     /// Write a beacon anchor's own slot into the canonical `BlockRoots` index.
@@ -3796,6 +4229,13 @@ impl Store {
     /// The memoized state for `key`, if it is still resident.
     pub fn cached_state(&self, key: CacheKey) -> Option<Arc<BeaconState>> {
         cache_get(&self.state_cache, key, StateCacheMethod::Cached)
+    }
+
+    /// Test support: drops `key` from the state cache, so the next read of it
+    /// is served from the pending writes or the backend.
+    #[doc(hidden)]
+    pub fn uncache_state(&self, key: CacheKey) {
+        self.state_cache.lock().unwrap().pop(&key);
     }
 
     /// Memoizes `state` under `key`.
@@ -3953,15 +4393,19 @@ impl Store {
             return Ok(true);
         }
         // Both tables are keyed by block slot then root; no block row, no state.
-        let Some(slot) = block_slot(self.backend.as_ref(), self.chain, root) else {
+        // A failed read is an error for the caller (the Beacon API answers it
+        // with a 500), never a panic.
+        let Some(slot) = try_block_slot(self.backend.as_ref(), self.chain, root)? else {
             return Ok(false);
         };
-        let view = self.backend.begin_read().expect("read view");
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
         let key = encode_slot_root_key(slot, root);
         // Diffs first: every non-anchor state has one, so most roots never
         // touch `States`, where even a miss is costly (no bloom filter).
-        Ok(view.contains(Table::StateDiffs, &key).expect("contains")
-            || view.contains(Table::States, &key).expect("contains"))
+        Ok(view
+            .contains(Table::StateDiffs, &key)
+            .map_err(Error::Storage)?
+            || view.contains(Table::States, &key).map_err(Error::Storage)?)
     }
 
     /// Persist a post-block state.
@@ -4023,6 +4467,20 @@ impl Store {
         // A cached `Arc` cannot be flushed later, so every root taken
         // through it would pay the slow, uncached hashing path.
         state.apply_pending_mutations();
+        // The Beacon API's state-root row, by the state's canonical root. Free
+        // for an imported block's post-state, whose root the import cached in
+        // its header; an advanced anchor is hashed once, here.
+        let api_state = match &state {
+            BeaconState::Lean(_) => None,
+            beacon => {
+                let (state_root, location) = StateLocation::of(root, beacon);
+                self.recent_state_locations
+                    .lock()
+                    .expect("recent state locations lock poisoned")
+                    .put(state_root, location);
+                Some((state_root, location))
+            }
+        };
         let state = Arc::new(state);
         // Both the cache and the buffer take a handle to the same state. The
         // cache is the hot path for the immediate next read; the buffer is
@@ -4031,7 +4489,11 @@ impl Store {
         self.cache_state(CacheKey::BlockState(root), state.clone());
         self.pending_states.insert(root, state.clone());
         crate::metrics::inc_state_write_queue_depth();
-        let (start, end) = self.state_writer.send(StateWriteRequest { root, state });
+        let (start, end) = self.state_writer.send(StateWriteRequest {
+            root,
+            state,
+            api_state,
+        });
         // Repeated hand-offs keep the first start and the last end, so the
         // span covers every wait since the caller last took it.
         let mut handoff = self.state_handoff.lock().unwrap();
@@ -4588,20 +5050,24 @@ impl Store {
         &self,
         root: &H256,
     ) -> Result<Option<gloas::SignedExecutionPayloadEnvelope>, Error> {
-        let Some(slot) = beacon_block_slot(self.backend.as_ref(), root) else {
+        // Every failure is an error for the caller, never a panic: the Beacon
+        // API reads envelopes through here and answers one with a 500.
+        let Some(slot) = try_block_slot(self.backend.as_ref(), Chain::Beacon, root)? else {
             return Ok(None);
         };
-        let view = self.backend.begin_read().expect("read view");
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
         let bytes = view
             .get(
                 Table::ExecutionPayloadEnvelopes,
                 &encode_slot_root_key(slot, root),
             )
-            .expect("get");
-        Ok(bytes.map(|bytes| {
-            gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
-                .expect("a stored envelope decodes")
-        }))
+            .map_err(Error::Storage)?;
+        bytes
+            .map(|bytes| {
+                gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
+                    .map_err(|_| Error::CorruptEnvelope(*root))
+            })
+            .transpose()
     }
 
     /// Gloas: the stored envelopes of the blocks `roots` names, in that order.
@@ -4778,8 +5244,10 @@ impl Store {
     /// pruned on a beacon directory), so the scan grows with chain length;
     /// only the point reads are limited to the window.
     ///
-    /// Also seeds both payload-committee vote vectors, empty, for every gloas
-    /// block in the window. Nothing persists the votes, and the head walk and
+    /// Also restores `optimistic_roots` for every pre-gloas block in the
+    /// window (the finalized block included) whose persisted execution
+    /// verdict is still `NotValidated`, and seeds both payload-committee
+    /// vote vectors, empty, for every gloas block in the window. Nothing persists the votes, and the head walk and
     /// `notify_ptc_messages` read a gloas block's vectors, so an absent entry
     /// would fail them with a `SpecAssert`. Empty is what `on_block` gives a
     /// block it just imported, and is true here: this process has seen no
@@ -4797,6 +5265,9 @@ impl Store {
         let mut payloads = HashSet::new();
         let mut gloas_roots = Vec::new();
         let mut el_hashes = Vec::new();
+        let mut node_hashes = Vec::new();
+        let mut optimistic = Vec::new();
+        let mut finalized_visited = false;
         for (key, _) in view
             .prefix_iterator(Table::LiveChain, &[])
             .expect("iterator")
@@ -4806,6 +5277,7 @@ impl Store {
             if slot < floor {
                 continue;
             }
+            finalized_visited |= root == finalized.root;
             if let Some(bytes) = view
                 .get(Table::BlockTimeliness, &root.to_ssz())
                 .expect("get")
@@ -4821,14 +5293,24 @@ impl Store {
             // "not an execution block" to `is_optimistic_candidate_block` and
             // the `latestValidHash` walk. Cached against the block's own slot,
             // so `prune_beacon_el_block_hashes` still bounds it.
-            if let Some(hash) = view
+            //
+            // The same decode refills the hashes the fork-choice debug
+            // snapshot reports for the block (its checkpoints need the
+            // post-state, which this does not read).
+            if let Some((el_hash, hashes)) = view
                 .read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
-                    decode_beacon_block_value(bytes).execution_block_hash_if_execution_block()
+                    let block = decode_beacon_block_value(bytes);
+                    (
+                        block.execution_block_hash_if_execution_block(),
+                        crate::fork_choice_snapshot::NodeExecutionHashes::of(&block),
+                    )
                 })
                 .expect("read")
-                .flatten()
             {
-                el_hashes.push((root, slot, hash));
+                if let Some(hash) = el_hash {
+                    el_hashes.push((root, slot, hash));
+                }
+                node_hashes.push((root, slot, hashes));
             }
             let fork = view
                 .get(Table::BlockHeaders, &root.to_ssz())
@@ -4853,6 +5335,8 @@ impl Store {
             };
             if is_gloas {
                 gloas_roots.push(root);
+            } else if unvalidated_pre_gloas_payload(view.as_ref(), &root) {
+                optimistic.push((root, slot));
             }
             if view
                 .get(Table::ExecutionPayloadEnvelopes, &key)
@@ -4862,13 +5346,111 @@ impl Store {
                 payloads.insert(root);
             }
         }
+        // The finalized block is the window's floor, and its optimistic status
+        // is read after finality (see `prune_beacon_optimistic_roots`), so it
+        // is restored even when it has no `LiveChain` row to be found by.
+        if !finalized_visited
+            && beacon_block_fork(view.as_ref(), &finalized.root)
+                .is_some_and(|fork| fork < ForkName::Gloas)
+            && unvalidated_pre_gloas_payload(view.as_ref(), &finalized.root)
+        {
+            optimistic.push((finalized.root, floor));
+        }
         drop(view);
 
+        // The parked blocks' proposers, which the Beacon API's equivocation
+        // check reads: their durable rows at or above the finalized slot (the
+        // horizon `insert_pending_block` and the prune use), through the same
+        // bounds as at runtime, so an overflow records where the index stops
+        // being complete. A row that does not read records its slot; a scan
+        // that fails records every slot, until a restart reads it again.
+        let finalized_slot = self
+            .latest_finalized()
+            .map_or(0, |checkpoint| checkpoint.slot);
+        let mut pending_proposers = PendingProposers::default();
+        let scanned = self.for_each_pending_proposer_row(
+            finalized_slot,
+            |slot, proposer, roots| match roots {
+                Some(roots) => pending_proposers.insert(slot, proposer, &roots),
+                None => {
+                    warn!(
+                        slot,
+                        proposer,
+                        "A parked block proposer row does not read; its slot is unverifiable"
+                    );
+                    pending_proposers.mark_incomplete(slot);
+                }
+            },
+        );
+        if let Err(err) = scanned {
+            tracing::error!(
+                %err,
+                "Reading the parked block proposer rows failed; the equivocation check fails closed until a restart"
+            );
+            pending_proposers.mark_incomplete(u64::MAX);
+        }
+        // A directory an older build wrote holds parked blocks with no row.
+        // Their slots are not known without a block scan, so the check fails
+        // closed through the head's slot plus one, recorded at the first such
+        // resume so a resume before finality passes it fails closed too. A
+        // block parked above that slot by the older build is not covered.
+        match self.pending_proposer_tracking() {
+            ProposerTracking::FromTheStart => {}
+            ProposerTracking::OlderBuildThrough(through) => {
+                if through >= finalized_slot {
+                    pending_proposers.mark_incomplete(through);
+                }
+            }
+            ProposerTracking::Untracked => {
+                let head_slot = self
+                    .head()
+                    .ok()
+                    .and_then(|head| beacon_block_slot(self.backend.as_ref(), &head));
+                match head_slot {
+                    Some(head_slot) => {
+                        let through = head_slot.saturating_add(1);
+                        warn!(
+                            through,
+                            "The directory predates the parked block proposer rows; the equivocation check fails closed through this slot until finality passes it"
+                        );
+                        pending_proposers.mark_incomplete(through);
+                        // A failed write repeats this at the next resume,
+                        // with that resume's head.
+                        if let Err(err) = self.record_older_build_parked_through(through) {
+                            warn!(%err, "Recording the parked block tracking row failed");
+                        }
+                    }
+                    None => {
+                        tracing::error!(
+                            "The directory predates the parked block proposer rows and its head slot does not read; the equivocation check fails closed until a restart"
+                        );
+                        pending_proposers.mark_incomplete(u64::MAX);
+                    }
+                }
+            }
+        }
+
         let mut scratch = self.beacon.lock().unwrap();
+        scratch.pending_block_proposers = pending_proposers;
         scratch.block_timeliness.extend(timeliness);
         scratch.verified_payloads.extend(payloads);
+        // A pre-gloas block imported on `SYNCING` and not resolved before the
+        // restart is optimistic still: its persisted verdict says so, and
+        // without this the scratch would read it as validated, to consensus
+        // (`mark_validated`'s walk, the head's safety checks) and to the
+        // Beacon API alike, until finality pruned it.
+        scratch.optimistic_roots.extend(optimistic);
         for (root, slot, hash) in el_hashes {
             scratch.el_block_hashes.insert(root, (slot, hash));
+        }
+        for (root, slot, hashes) in node_hashes {
+            scratch.fork_choice_records.entry(root).or_insert(
+                crate::fork_choice_snapshot::ForkChoiceNodeRecord {
+                    slot,
+                    hashes,
+                    checkpoints: None,
+                },
+            );
         }
         for root in gloas_roots {
             scratch
@@ -5295,6 +5877,17 @@ impl Store {
             .map_or(PayloadStatusEnum::Syncing, |(_slot, status)| *status)
     }
 
+    /// Whether the scratch map holds a verdict for `root` at all, which
+    /// [`Store::beacon_block_payload_status`] cannot say: it reads an absent
+    /// root as `Syncing`.
+    pub fn has_beacon_block_payload_status(&self, root: H256) -> bool {
+        self.beacon
+            .lock()
+            .unwrap()
+            .block_payload_statuses
+            .contains_key(&root)
+    }
+
     /// Whether any recorded gloas payload verdict is still `NOT_VALIDATED`.
     ///
     /// The cheap half of resolving optimistic payloads, like
@@ -5323,6 +5916,9 @@ impl Store {
             .unwrap()
             .block_payload_statuses
             .insert(root, (slot, status));
+        // Kept past the scratch map's finality prune and across restarts, for
+        // the Beacon API's `execution_optimistic` (`beacon_api_index`).
+        self.record_execution_verdict(root, ExecutionVerdict::from(status));
     }
 
     /// Drops payload verdicts strictly below `finalized_slot`, which no
@@ -5384,6 +5980,9 @@ impl Store {
             .unwrap()
             .optimistic_roots
             .insert(root, slot);
+        // Kept past the set's finality prune and across restarts, for the
+        // Beacon API's `execution_optimistic` (`beacon_api_index`).
+        self.record_execution_verdict(root, ExecutionVerdict::NotValidated);
     }
 
     /// Clears `root`'s optimistic marker, once its payload has been resolved
@@ -6018,6 +6617,60 @@ impl Store {
     /// `InMemoryBackend::prefix_iterator`), which for a fixed slot||root
     /// prefix and a big-endian index is already ascending, but a future
     /// backend need not repeat that guarantee.
+    /// [`Self::data_column_indices_for`], failing on any read error rather
+    /// than skipping the entry it hit: for the Beacon API, which answers a
+    /// storage failure with a 500 instead of a partial column set.
+    pub fn data_column_indices_for_strict(
+        &self,
+        slot: u64,
+        block_root: &H256,
+    ) -> Result<Vec<u64>, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        let prefix = data_column_block_prefix(slot, block_root);
+        let mut indices = Vec::new();
+        for entry in view
+            .prefix_iterator(Table::DataColumns, &prefix)
+            .map_err(Error::Storage)?
+        {
+            let (key, _) = entry.map_err(Error::Storage)?;
+            let index_bytes: [u8; 8] = key
+                .get(key.len().saturating_sub(8)..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| Error::CorruptIndex("data column key".to_owned()))?;
+            indices.push(u64::from_be_bytes(index_bytes));
+        }
+        indices.sort_unstable();
+        Ok(indices)
+    }
+
+    /// Every column of one block this node holds, as `(index, encoded
+    /// sidecar)` in ascending index order, failing on any read error rather
+    /// than skipping the entry: for the Beacon API, which answers a storage
+    /// failure with a 500 rather than a partial column set. Reads the
+    /// verified table only; a parked, unverified sidecar is never returned.
+    pub fn data_column_rows_for_strict(
+        &self,
+        slot: u64,
+        block_root: &H256,
+    ) -> Result<Vec<(u64, Vec<u8>)>, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        let prefix = data_column_block_prefix(slot, block_root);
+        let mut rows = Vec::new();
+        for entry in view
+            .prefix_iterator(Table::DataColumns, &prefix)
+            .map_err(Error::Storage)?
+        {
+            let (key, value) = entry.map_err(Error::Storage)?;
+            let index_bytes: [u8; 8] = key
+                .get(key.len().saturating_sub(8)..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| Error::CorruptIndex("data column key".to_owned()))?;
+            rows.push((u64::from_be_bytes(index_bytes), value.to_vec()));
+        }
+        rows.sort_unstable_by_key(|(index, _)| *index);
+        Ok(rows)
+    }
+
     pub fn data_column_indices_for(&self, slot: u64, block_root: &H256) -> Result<Vec<u64>, Error> {
         let view = self.backend.begin_read().expect("read view");
         let prefix = data_column_block_prefix(slot, block_root);
@@ -10950,6 +11603,125 @@ mod tests {
         assert!(!store.is_beacon_optimistic(stale));
     }
 
+    /// A parked beacon block, which `LiveChain` does not list, competes with
+    /// any other root its proposer has at its slot, never with its own root
+    /// and never with another proposer's or another slot's; with two of its
+    /// roots parked, every root has a competitor. Finality prunes it.
+    #[test]
+    fn a_parked_block_competes_for_its_slot_and_proposer() {
+        let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let parked = beacon_test_block(9, H256::repeat_byte(0xee));
+        let parked_root = parked.message_hash_tree_root();
+        store.insert_pending_block(parked_root, parked).unwrap();
+        assert!(store.block_index_at_slot(9).is_empty(), "never admitted");
+
+        let other = H256::repeat_byte(1);
+        let competes = |store: &Store, slot, proposer, root| {
+            store.has_pending_competing_block(slot, proposer, root)
+        };
+        assert_eq!(competes(&store, 9, 0, other), Ok(true));
+        assert_eq!(competes(&store, 9, 0, parked_root), Ok(false));
+        assert_eq!(competes(&store, 9, 1, other), Ok(false));
+        assert_eq!(competes(&store, 8, 0, other), Ok(false));
+
+        let second = beacon_test_block(9, H256::repeat_byte(0xef));
+        let second_root = second.message_hash_tree_root();
+        store.insert_pending_block(second_root, second).unwrap();
+        assert_eq!(competes(&store, 9, 0, parked_root), Ok(true));
+        assert_eq!(competes(&store, 9, 0, second_root), Ok(true));
+
+        store.prune_pending_block_proposers(9);
+        assert_eq!(
+            competes(&store, 9, 0, other),
+            Ok(true),
+            "kept at the finalized slot"
+        );
+        store.prune_pending_block_proposers(10);
+        assert_eq!(competes(&store, 9, 0, other), Ok(false));
+    }
+
+    /// The parked-block index stays bounded: nothing below the finalized
+    /// slot, two distinct roots per key, and past its key bound the lowest
+    /// slot gives way to a newer one, while a key lower than every one held
+    /// is not kept. A slot that lost a key, and every slot below it, cannot
+    /// be answered "no competitor" any more (the check fails closed) while
+    /// slots above it still are, until finality passes it.
+    #[test]
+    fn the_parked_block_index_is_bounded_and_fails_closed_past_its_bound() {
+        let store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let root = H256::repeat_byte;
+        store.record_pending_block_proposer(4, 0, root(1), 5);
+        assert_eq!(store.has_pending_competing_block(4, 0, root(9)), Ok(false));
+
+        for byte in 1..=4 {
+            store.record_pending_block_proposer(10, 0, root(byte), 5);
+        }
+        assert_eq!(
+            store.beacon.lock().unwrap().pending_block_proposers.roots[&(10, 0)],
+            vec![root(1), root(2)]
+        );
+        assert_eq!(
+            store.has_pending_competing_block(10, 0, root(1)),
+            Ok(true),
+            "the root cap is exact, not a loss"
+        );
+
+        let first_slot = 100;
+        for offset in 0..MAX_PENDING_PROPOSER_KEYS as u64 {
+            store.record_pending_block_proposer(first_slot + offset, 0, root(1), 5);
+        }
+        let held = |slot| store.has_pending_competing_block(slot, 0, root(9));
+        let unverifiable = |through| Err(PendingProposersIncomplete { through });
+        assert_eq!(held(10), unverifiable(10), "the lowest slot gave way");
+        assert_eq!(
+            store.has_pending_competing_block(9, 3, root(9)),
+            unverifiable(10),
+            "nor is any slot below it vouched for"
+        );
+        assert_eq!(held(first_slot), Ok(true));
+        assert_eq!(
+            store.has_pending_competing_block(first_slot, 0, root(1)),
+            Ok(false),
+            "a slot above the loss still answers"
+        );
+        assert_eq!(
+            store
+                .beacon
+                .lock()
+                .unwrap()
+                .pending_block_proposers
+                .roots
+                .len(),
+            MAX_PENDING_PROPOSER_KEYS
+        );
+        store.record_pending_block_proposer(50, 0, root(1), 5);
+        assert_eq!(
+            held(50),
+            unverifiable(50),
+            "a key below every held one is not kept"
+        );
+        let newest = first_slot + MAX_PENDING_PROPOSER_KEYS as u64;
+        store.record_pending_block_proposer(newest, 0, root(1), 5);
+        assert_eq!(held(newest), Ok(true));
+        assert_eq!(
+            held(first_slot),
+            unverifiable(first_slot),
+            "the next lowest gave way"
+        );
+        assert_eq!(
+            store.has_pending_competing_block(first_slot + 1, 0, root(1)),
+            Ok(false)
+        );
+
+        store.record_pending_block_proposer(newest + 1, 0, root(1), first_slot + 5);
+        assert_eq!(
+            held(first_slot + 4),
+            Ok(false),
+            "finality passed the loss: pruned, and vouched for again"
+        );
+        assert_eq!(held(first_slot + 5), Ok(true));
+    }
+
     #[test]
     fn block_payload_statuses_default_to_not_validated_and_prune_below_finality() {
         let mut store = Store::test_store();
@@ -11564,6 +12336,37 @@ mod tests {
         assert!(
             !store.has_data_column(7, &H256::repeat_byte(2), 3),
             "a different root must not be reported present"
+        );
+    }
+
+    /// The Beacon API's read returns the verified rows of one block only,
+    /// ascending by index, and never a parked one.
+    #[test]
+    fn the_strict_column_rows_are_the_verified_ones_of_one_block_ascending() {
+        let store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let root = H256::repeat_byte(1);
+        for index in [9, 2, 5] {
+            store
+                .put_data_column_sidecar(7, &root, index, sidecar_bytes(index as u8))
+                .unwrap();
+        }
+        store
+            .put_pending_data_column_sidecar(7, &root, 3, sidecar_bytes(0xee))
+            .unwrap();
+        store
+            .put_data_column_sidecar(7, &H256::repeat_byte(2), 4, sidecar_bytes(0xdd))
+            .unwrap();
+        store
+            .put_data_column_sidecar(8, &root, 1, sidecar_bytes(0xcc))
+            .unwrap();
+        let rows = store.data_column_rows_for_strict(7, &root).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (2, sidecar_bytes(2)),
+                (5, sidecar_bytes(5)),
+                (9, sidecar_bytes(9)),
+            ]
         );
     }
 
@@ -12271,5 +13074,1049 @@ mod tests {
         assert_eq!(cache.entries.len(), JUSTIFIED_BALANCES_CAPACITY);
         let found = cache.get(&again.checkpoint()).expect("still cached");
         assert!(Arc::ptr_eq(&found, &again), "the new snapshot replaced it");
+    }
+
+    /// The Beacon API's additive `beacon_api/v1/` rows.
+    mod beacon_api_index {
+        use super::*;
+        use crate::beacon_api_index::{
+            BackfillProgress, BlockSummary, ExecutionVerdict, PREFIX, StateLocation,
+            StateLocationKind,
+        };
+
+        /// Removes every `beacon_api/v1/` row, leaving the directory as a build
+        /// that predates the index would have written it.
+        fn forget_index(backend: &dyn StorageBackend) {
+            let mut end = PREFIX.to_vec();
+            *end.last_mut().expect("non-empty prefix") += 1;
+            let mut batch = backend.begin_write().expect("write batch");
+            batch
+                .delete_range(Table::Metadata, PREFIX, &end)
+                .expect("delete index rows");
+            batch.commit().expect("commit");
+        }
+
+        #[test]
+        fn an_admitted_block_is_indexed_and_a_parked_one_is_not() {
+            let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+            let parent = H256::repeat_byte(7);
+            let block = beacon_test_block(5, parent);
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block.clone()).unwrap();
+
+            assert_eq!(
+                store.api_block_summary(&root).unwrap(),
+                Some(BlockSummary::of(&block))
+            );
+            assert_eq!(store.api_block_roots_at_slot(5).unwrap(), vec![root]);
+            assert_eq!(store.api_block_children(&parent).unwrap(), vec![(5, root)]);
+
+            let parked = beacon_test_block(6, H256::repeat_byte(8));
+            let parked_root = parked.message_hash_tree_root();
+            store.insert_pending_block(parked_root, parked).unwrap();
+            assert!(store.api_block_roots_at_slot(6).unwrap().is_empty());
+            assert!(
+                store
+                    .api_block_children(&H256::repeat_byte(8))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        /// A block written before the index has no summary row, but is still
+        /// summarized from its block row: a missing row is not a missing block.
+        #[test]
+        fn an_unindexed_block_is_summarized_from_its_row() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let mut store = beacon_test_store(Arc::clone(&backend));
+            let block = beacon_test_block(3, H256::repeat_byte(1));
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block.clone()).unwrap();
+            forget_index(backend.as_ref());
+
+            assert_eq!(
+                store.api_block_summary(&root).unwrap(),
+                Some(BlockSummary::of(&block))
+            );
+            assert_eq!(
+                store.api_block_summary(&H256::repeat_byte(9)).unwrap(),
+                None
+            );
+        }
+
+        /// A state's root resolves while the writer still holds it, and from
+        /// the committed row once a fresh `Store` (a restart) has nothing in
+        /// memory.
+        #[test]
+        fn a_state_root_resolves_before_and_after_the_writer_commits() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let mut store = beacon_test_store(Arc::clone(&backend));
+            let tip = insert_beacon_chain(&mut store, 1..=3, H256::ZERO);
+            let state = store.get_state(&tip).unwrap().unwrap();
+            let state_root = state.compute_state_root();
+            let expected = StateLocation {
+                block_root: tip,
+                state_slot: 3,
+                kind: StateLocationKind::BlockPostState,
+            };
+            assert_eq!(
+                store.api_state_location(&state_root).unwrap(),
+                Some(expected)
+            );
+
+            store.state_writer.flush();
+            drop(store);
+            let reopened = beacon_test_store(backend);
+            assert_eq!(reopened.recent_state_location(&state_root), None);
+            assert_eq!(
+                reopened.api_state_location(&state_root).unwrap(),
+                Some(expected)
+            );
+        }
+
+        /// A checkpoint anchor advanced past its block is found by its own
+        /// root, not its block's declared post-state root.
+        #[test]
+        fn an_advanced_anchor_state_is_indexed_by_its_own_root() {
+            let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+            let anchor = beacon_test_block(30, H256::repeat_byte(2));
+            let anchor_root = anchor.message_hash_tree_root();
+            store.insert_signed_block(anchor_root, anchor).unwrap();
+            let mut state = beacon_test_state_with_parent(32, H256::repeat_byte(2));
+            state.latest_block_header_mut().slot = 30;
+            state.latest_block_header_mut().state_root = H256::repeat_byte(3);
+            let own_root = state.hash_tree_root();
+            store.insert_state(anchor_root, state).unwrap();
+
+            let location = store.api_state_location(&own_root).unwrap().unwrap();
+            assert_eq!(location.kind, StateLocationKind::Advanced);
+            assert_eq!(location.state_slot, 32);
+            assert_eq!(location.block_root, anchor_root);
+            assert_eq!(
+                store.api_state_location(&H256::repeat_byte(3)).unwrap(),
+                None,
+                "the header's cached root names the block's post-state, which is not stored"
+            );
+        }
+
+        /// A chain over `slots` whose blocks declare their states' real roots,
+        /// as an imported chain's do. Returns the roots in slot order.
+        fn insert_consistent_chain(
+            store: &mut Store,
+            slots: std::ops::RangeInclusive<u64>,
+            mut parent: H256,
+        ) -> Vec<H256> {
+            let mut roots = Vec::new();
+            for slot in slots {
+                let state = beacon_test_state_with_parent(slot, parent);
+                let mut block = beacon_test_block(slot, parent);
+                if let SignedBeaconBlock::Phase0(signed) = &mut block {
+                    signed.message.state_root = state.hash_tree_root();
+                }
+                let root = block.message_hash_tree_root();
+                store.insert_signed_block(root, block).unwrap();
+                store.insert_state(root, state).unwrap();
+                roots.push(root);
+                parent = root;
+            }
+            roots
+        }
+
+        /// A beacon store anchored at a real block at slot 0, so the head can
+        /// move off it.
+        fn anchored_store(backend: Arc<dyn StorageBackend>) -> (Store, H256) {
+            let anchor_block = beacon_test_block(0, H256::ZERO);
+            let anchor = anchor_block.message_hash_tree_root();
+            let mut store = Store::init_beacon(
+                backend,
+                0,
+                Config::mainnet(),
+                anchor,
+                Checkpoint {
+                    root: anchor,
+                    slot: 0,
+                },
+                0,
+            );
+            store.insert_signed_block(anchor, anchor_block).unwrap();
+            store
+                .insert_state(anchor, beacon_test_state_with_parent(0, H256::ZERO))
+                .unwrap();
+            store.index_beacon_anchor(anchor).unwrap();
+            (store, anchor)
+        }
+
+        /// A directory with no index rows is indexed by bounded batches, and a
+        /// batch interrupted by a restart resumes from its committed cursor.
+        #[test]
+        fn backfill_indexes_an_old_directory_and_resumes_after_a_restart() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let mut store = beacon_test_store(Arc::clone(&backend));
+            let roots = insert_consistent_chain(&mut store, 1..=5, H256::ZERO);
+            let tip = roots[4];
+            let parked = beacon_test_block(9, H256::repeat_byte(0xee));
+            let parked_root = parked.message_hash_tree_root();
+            store.insert_pending_block(parked_root, parked).unwrap();
+            let tip_state_root = store.get_state(&tip).unwrap().unwrap().compute_state_root();
+            store.state_writer.flush();
+            drop(store);
+            forget_index(backend.as_ref());
+
+            let store = beacon_test_store(Arc::clone(&backend));
+            assert!(store.api_block_roots_at_slot(1).unwrap().is_empty());
+            assert_eq!(store.api_state_location(&tip_state_root).unwrap(), None);
+            assert_eq!(
+                store.backfill_beacon_api_index(2).unwrap(),
+                BackfillProgress::Partial(2)
+            );
+            let cursor = store.api_index_state().unwrap().cursor;
+            assert!(cursor.is_some());
+            drop(store);
+
+            // A restart: the cursor is on disk, and the next batches go on from it.
+            let store = beacon_test_store(Arc::clone(&backend));
+            assert_eq!(store.api_index_state().unwrap().cursor, cursor);
+            let mut rounds = 0;
+            while store.backfill_beacon_api_index(2).unwrap() != BackfillProgress::Complete {
+                rounds += 1;
+                assert!(rounds < 10, "backfill never finished");
+            }
+            let index = store.api_index_state().unwrap();
+            assert!(index.complete);
+            assert_eq!(index.indexed, 5, "the parked block is not admitted");
+
+            for (slot, root) in (1..=5).zip(&roots) {
+                assert_eq!(store.api_block_roots_at_slot(slot).unwrap(), vec![*root]);
+            }
+            assert!(store.api_block_roots_at_slot(9).unwrap().is_empty());
+            assert_eq!(
+                store.api_state_location(&tip_state_root).unwrap(),
+                Some(StateLocation {
+                    block_root: tip,
+                    state_slot: 5,
+                    kind: StateLocationKind::BlockPostState,
+                })
+            );
+            assert_eq!(
+                store.backfill_beacon_api_index(2).unwrap(),
+                BackfillProgress::Complete,
+                "a complete index stays complete"
+            );
+        }
+
+        /// Finality is the finalized chain, not the slot: a sibling below the
+        /// finalized slot is not finalized.
+        #[test]
+        fn a_block_off_the_finalized_chain_is_not_finalized() {
+            let (mut store, anchor) = anchored_store(Arc::new(InMemoryBackend::new()));
+            let roots = insert_consistent_chain(&mut store, 1..=4, anchor);
+            let mut sibling = beacon_test_block(2, roots[0]);
+            if let SignedBeaconBlock::Phase0(block) = &mut sibling {
+                block.message.proposer_index = 9;
+            }
+            let sibling_root = sibling.message_hash_tree_root();
+            store.insert_signed_block(sibling_root, sibling).unwrap();
+            let finalized = Checkpoint {
+                root: roots[2],
+                slot: 3,
+            };
+            store
+                .update_checkpoints(ForkCheckpoints::new(roots[3], None, Some(finalized)))
+                .unwrap();
+
+            assert!(store.is_beacon_block_finalized(&anchor, 0).unwrap());
+            assert!(store.is_beacon_block_finalized(&roots[1], 2).unwrap());
+            assert!(store.is_beacon_block_finalized(&roots[2], 3).unwrap());
+            assert!(!store.is_beacon_block_finalized(&sibling_root, 2).unwrap());
+            assert!(!store.is_beacon_block_finalized(&roots[3], 4).unwrap());
+        }
+
+        /// A `VALID` record survives the `NOT_VALIDATED` a restart reseeds,
+        /// while `INVALID` still overrides it.
+        #[test]
+        fn a_valid_verdict_is_never_downgraded_to_not_validated() {
+            let store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+            let root = H256::repeat_byte(4);
+            assert_eq!(store.api_execution_verdict(&root).unwrap(), None);
+            store.record_execution_verdict(root, ExecutionVerdict::NotValidated);
+            assert_eq!(
+                store.api_execution_verdict(&root).unwrap(),
+                Some(ExecutionVerdict::NotValidated)
+            );
+            store.record_execution_verdict(root, ExecutionVerdict::Valid);
+            store.record_execution_verdict(root, ExecutionVerdict::NotValidated);
+            assert_eq!(
+                store.api_execution_verdict(&root).unwrap(),
+                Some(ExecutionVerdict::Valid)
+            );
+            store.record_execution_verdict(root, ExecutionVerdict::Invalid);
+            assert_eq!(
+                store.api_execution_verdict(&root).unwrap(),
+                Some(ExecutionVerdict::Invalid)
+            );
+        }
+
+        /// The scratch setters persist what they record.
+        #[test]
+        fn the_scratch_verdict_setters_persist_their_verdicts() {
+            let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+            let (pre_gloas, gloas) = (H256::repeat_byte(5), H256::repeat_byte(6));
+            store.insert_beacon_optimistic_root(pre_gloas, 1);
+            store.insert_beacon_block_payload_status(gloas, 1, PayloadStatusEnum::Valid);
+            assert_eq!(
+                store.api_execution_verdict(&pre_gloas).unwrap(),
+                Some(ExecutionVerdict::NotValidated)
+            );
+            assert_eq!(
+                store.api_execution_verdict(&gloas).unwrap(),
+                Some(ExecutionVerdict::Valid)
+            );
+        }
+
+        /// The genesis validators root is read once and served from memory.
+        #[test]
+        fn the_genesis_validators_root_is_read_from_the_finalized_state() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let anchor = beacon_chain_root(1);
+            let mut store = Store::init_beacon(
+                Arc::clone(&backend),
+                0,
+                Config::mainnet(),
+                anchor,
+                Checkpoint {
+                    root: anchor,
+                    slot: 1,
+                },
+                1,
+            );
+            let mut state = beacon_test_state_with_parent(1, H256::ZERO);
+            *state.genesis_validators_root_mut() = H256::repeat_byte(0x42);
+            store
+                .insert_signed_block(anchor, beacon_test_block(1, H256::ZERO))
+                .unwrap();
+            store.insert_state(anchor, state).unwrap();
+            assert_eq!(
+                store.beacon_genesis_validators_root().unwrap(),
+                H256::repeat_byte(0x42)
+            );
+            assert_eq!(
+                store.genesis_validators_root.get(),
+                Some(&H256::repeat_byte(0x42))
+            );
+        }
+
+        /// A block parked for its custody columns on a known parent, its slot
+        /// since passed by finality, was never imported: the backfill leaves
+        /// it out, though its parent's row is stored, and indexes the block
+        /// that was imported at that slot.
+        #[test]
+        fn backfill_leaves_out_a_block_parked_on_a_known_parent() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(Arc::clone(&backend));
+            let roots = insert_consistent_chain(&mut store, 1..=4, anchor);
+            let mut parked = beacon_test_block(2, roots[0]);
+            if let SignedBeaconBlock::Phase0(block) = &mut parked {
+                block.message.proposer_index = 9;
+            }
+            let parked_root = parked.message_hash_tree_root();
+            store.insert_pending_block(parked_root, parked).unwrap();
+            let finalized = Checkpoint {
+                root: roots[2],
+                slot: 3,
+            };
+            store
+                .update_checkpoints(ForkCheckpoints::new(roots[3], None, Some(finalized)))
+                .unwrap();
+            store.state_writer.flush();
+            forget_index(backend.as_ref());
+
+            while store.backfill_beacon_api_index(2).unwrap() != BackfillProgress::Complete {}
+            assert_eq!(store.api_block_roots_at_slot(2).unwrap(), vec![roots[1]]);
+            assert_eq!(
+                store.api_block_children(&roots[0]).unwrap(),
+                vec![(2, roots[1])],
+                "the parked block is not a child in the index"
+            );
+            assert_eq!(
+                store.api_index_state().unwrap().indexed,
+                5,
+                "the anchor and its four descendants, not the parked block"
+            );
+        }
+
+        /// A complete index that an older build's run left a block out of
+        /// (the head, here) is sent back to the backfill, which indexes it;
+        /// a consistent one is left alone.
+        #[test]
+        fn a_complete_index_missing_a_block_is_rebuilt() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(Arc::clone(&backend));
+            let roots = insert_consistent_chain(&mut store, 1..=3, anchor);
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(roots[2]))
+                .unwrap();
+            while store.backfill_beacon_api_index(16).unwrap() != BackfillProgress::Complete {}
+            assert!(!store.reconcile_beacon_api_index().unwrap());
+            assert!(store.api_index_state().unwrap().complete);
+
+            // An older build imports a block and moves the head onto it,
+            // writing no index row, while the index still reads complete.
+            let older = insert_consistent_chain(&mut store, 4..=4, roots[2])[0];
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(older))
+                .unwrap();
+            store.state_writer.flush();
+            forget_index(backend.as_ref());
+            let stamped = crate::beacon_api_index::IndexState {
+                revision: crate::beacon_api_index::INDEX_REVISION,
+                complete: true,
+                cursor: None,
+                indexed: 3,
+            };
+            store.write_index_state(&stamped, Vec::new()).unwrap();
+            assert!(store.api_block_roots_at_slot(4).unwrap().is_empty());
+
+            assert!(store.reconcile_beacon_api_index().unwrap());
+            let index = store.api_index_state().unwrap();
+            assert!(!index.complete, "an incomplete index is a 503, not a gap");
+            assert_eq!(index.cursor, None, "the rescan starts over");
+            while store.backfill_beacon_api_index(16).unwrap() != BackfillProgress::Complete {}
+            assert_eq!(store.api_block_roots_at_slot(4).unwrap(), vec![older]);
+            for (slot, root) in (1..=3).zip(&roots) {
+                assert_eq!(store.api_block_roots_at_slot(slot).unwrap(), vec![*root]);
+            }
+            assert!(!store.reconcile_beacon_api_index().unwrap());
+        }
+
+        /// A `VALID` verdict is carried to every ancestor whose record still
+        /// says `NotValidated`, through the stored blocks alone, and stops at
+        /// the first record that says anything else.
+        #[test]
+        fn a_valid_verdict_is_carried_to_ancestors_through_the_records() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(Arc::clone(&backend));
+            let roots = insert_consistent_chain(&mut store, 1..=5, anchor);
+            for root in &roots[..4] {
+                store.record_execution_verdict(*root, ExecutionVerdict::NotValidated);
+            }
+            store.record_execution_verdict(roots[0], ExecutionVerdict::Invalid);
+            store.record_execution_verdict(roots[4], ExecutionVerdict::Valid);
+
+            store.promote_durable_ancestors(roots[4]);
+            for root in &roots[1..] {
+                assert_eq!(
+                    store.api_execution_verdict(root).unwrap(),
+                    Some(ExecutionVerdict::Valid)
+                );
+            }
+            assert_eq!(
+                store.api_execution_verdict(&roots[0]).unwrap(),
+                Some(ExecutionVerdict::Invalid),
+                "an INVALID record stops the walk and is never overwritten"
+            );
+            assert_eq!(store.api_execution_verdict(&anchor).unwrap(), None);
+        }
+
+        /// A gloas payload's ancestors are the ones its bid builds on: a
+        /// payload the chain skipped keeps its record.
+        #[test]
+        fn a_gloas_verdict_skips_payloads_the_chain_skipped() {
+            let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+            let gloas_block = |slot: u64, parent: H256, parent_hash: u8, hash: u8| {
+                let SignedBeaconBlock::Gloas(mut block) = gloas_test_block(slot, parent) else {
+                    unreachable!("built as gloas")
+                };
+                let bid = &mut block.message.body.signed_execution_payload_bid.message;
+                bid.parent_block_hash = H256::repeat_byte(parent_hash);
+                bid.block_hash = H256::repeat_byte(hash);
+                SignedBeaconBlock::Gloas(block)
+            };
+            let g0 = gloas_block(1, H256::ZERO, 0, 0xa0);
+            let g0_root = g0.message_hash_tree_root();
+            store.insert_signed_block(g0_root, g0).unwrap();
+            let g1 = gloas_block(2, g0_root, 0xa0, 0xa1);
+            let g1_root = g1.message_hash_tree_root();
+            store.insert_signed_block(g1_root, g1).unwrap();
+            // g2 builds on g0's payload: g1's was skipped.
+            let g2 = gloas_block(3, g1_root, 0xa0, 0xa2);
+            let g2_root = g2.message_hash_tree_root();
+            store.insert_signed_block(g2_root, g2).unwrap();
+            for root in [g0_root, g1_root] {
+                store.record_execution_verdict(root, ExecutionVerdict::NotValidated);
+            }
+
+            store.promote_durable_ancestors(g2_root);
+            assert_eq!(
+                store.api_execution_verdict(&g0_root).unwrap(),
+                Some(ExecutionVerdict::Valid)
+            );
+            assert_eq!(
+                store.api_execution_verdict(&g1_root).unwrap(),
+                Some(ExecutionVerdict::NotValidated),
+                "a skipped payload is not vouched for"
+            );
+        }
+
+        fn verdicts(store: &Store, roots: &[H256]) -> Vec<Option<ExecutionVerdict>> {
+            roots
+                .iter()
+                .map(|root| store.api_execution_verdict(root).unwrap())
+                .collect()
+        }
+
+        /// A promotion longer than one walk's bound is finished by the calls
+        /// after it: each writes its `Valid` rows and where it stopped in one
+        /// batch, and the gate stays open, even with the finalized block's own
+        /// record `Valid`, until the last call clears the cursor. No call
+        /// leaves a `Valid` prefix that hides an unpromoted suffix.
+        #[test]
+        fn a_promotion_past_the_hop_bound_resumes_from_its_cursor() {
+            let (mut store, anchor) = anchored_store(Arc::new(InMemoryBackend::new()));
+            let roots = insert_consistent_chain(&mut store, 1..=8, anchor);
+            for root in &roots[..7] {
+                store.record_execution_verdict(*root, ExecutionVerdict::NotValidated);
+            }
+            store.record_execution_verdict(roots[7], ExecutionVerdict::Valid);
+            store.record_execution_verdict(anchor, ExecutionVerdict::Valid);
+            assert!(!store.durable_verdicts_may_lag());
+
+            store.promote_durable_ancestors_within(roots[7], 3);
+            let not_validated = Some(ExecutionVerdict::NotValidated);
+            let valid = Some(ExecutionVerdict::Valid);
+            assert_eq!(verdicts(&store, &roots[4..7]), vec![valid; 3]);
+            assert_eq!(verdicts(&store, &roots[..4]), vec![not_validated; 4]);
+            assert_eq!(store.api_promotion_cursor().unwrap(), Some(roots[4]));
+            assert!(
+                store.durable_verdicts_may_lag(),
+                "an unfinished promotion keeps the gate open"
+            );
+
+            // The next verdicts resume it, their own walks ending at once.
+            store.promote_durable_ancestors_within(roots[7], 3);
+            assert_eq!(verdicts(&store, &roots[1..4]), vec![valid; 3]);
+            assert_eq!(verdicts(&store, &roots[..1]), vec![not_validated]);
+            assert_eq!(store.api_promotion_cursor().unwrap(), Some(roots[1]));
+
+            store.promote_durable_ancestors_within(roots[7], 3);
+            assert_eq!(verdicts(&store, &roots), vec![valid; 8]);
+            assert_eq!(store.api_promotion_cursor().unwrap(), None);
+            assert!(!store.durable_verdicts_may_lag());
+        }
+
+        /// `NotValidated`'s one-byte verdict row.
+        const NOT_VALIDATED_ROW: u8 = 1;
+
+        /// Writes `bytes` as `root`'s raw execution verdict row: an empty one
+        /// does not read, and fails the walk that reaches it.
+        fn write_raw_verdict(store: &Store, root: H256, bytes: Vec<u8>) {
+            let key = [b"beacon_api/v1/execution/".as_slice(), &root.0].concat();
+            let mut batch = store.backend_ref().begin_write().unwrap();
+            batch
+                .put_batch(Table::Metadata, vec![(key, bytes)])
+                .unwrap();
+            batch.commit().unwrap();
+        }
+
+        /// A verdict that does not read stops a walk where it is, fresh or
+        /// resumed: what was promoted before it is written with the cursor
+        /// at the stopping point, not without one, so once the row reads
+        /// again a later walk promotes the ancestors behind it.
+        #[test]
+        fn a_read_error_mid_walk_keeps_the_promotion_cursor() {
+            let (mut store, anchor) = anchored_store(Arc::new(InMemoryBackend::new()));
+            let roots = insert_consistent_chain(&mut store, 1..=8, anchor);
+            for root in &roots[..7] {
+                store.record_execution_verdict(*root, ExecutionVerdict::NotValidated);
+            }
+            store.record_execution_verdict(roots[7], ExecutionVerdict::Valid);
+            store.record_execution_verdict(anchor, ExecutionVerdict::Valid);
+            let not_validated = Some(ExecutionVerdict::NotValidated);
+            let valid = Some(ExecutionVerdict::Valid);
+
+            // A fresh walk: roots[6] is promoted, roots[5] does not read.
+            write_raw_verdict(&store, roots[5], Vec::new());
+            store.promote_durable_ancestors_within(roots[7], 3);
+            assert_eq!(verdicts(&store, &roots[6..]), vec![valid; 2]);
+            assert_eq!(store.api_promotion_cursor().unwrap(), Some(roots[6]));
+            assert!(store.durable_verdicts_may_lag());
+
+            // Readable again: the resumed walk stops at its bound, and then at
+            // a row that does not read, keeping the cursor both times.
+            write_raw_verdict(&store, roots[5], vec![NOT_VALIDATED_ROW]);
+            write_raw_verdict(&store, roots[1], Vec::new());
+            store.promote_durable_ancestors_within(roots[7], 3);
+            assert_eq!(
+                verdicts(&store, &roots[2..6]),
+                vec![not_validated, valid, valid, valid]
+            );
+            assert_eq!(store.api_promotion_cursor().unwrap(), Some(roots[3]));
+            store.promote_durable_ancestors_within(roots[7], 3);
+            assert_eq!(verdicts(&store, &roots[2..3]), vec![valid]);
+            assert_eq!(store.api_promotion_cursor().unwrap(), Some(roots[2]));
+
+            write_raw_verdict(&store, roots[1], vec![NOT_VALIDATED_ROW]);
+            store.promote_durable_ancestors_within(roots[7], 3);
+            assert_eq!(verdicts(&store, &roots), vec![valid; 8]);
+            assert_eq!(store.api_promotion_cursor().unwrap(), None);
+            assert!(!store.durable_verdicts_may_lag());
+        }
+
+        /// A walk that promotes exactly its bound and finds nothing after it
+        /// records no cursor.
+        #[test]
+        fn a_promotion_that_ends_at_the_bound_leaves_no_cursor() {
+            let (mut store, anchor) = anchored_store(Arc::new(InMemoryBackend::new()));
+            let roots = insert_consistent_chain(&mut store, 1..=4, anchor);
+            for root in &roots[..3] {
+                store.record_execution_verdict(*root, ExecutionVerdict::NotValidated);
+            }
+            store.record_execution_verdict(roots[3], ExecutionVerdict::Valid);
+
+            store.promote_durable_ancestors_within(roots[3], 3);
+            assert_eq!(
+                verdicts(&store, &roots),
+                vec![Some(ExecutionVerdict::Valid); 4]
+            );
+            assert_eq!(store.api_promotion_cursor().unwrap(), None);
+        }
+
+        const PROMOTION_CURSOR_KEY: &[u8] = b"beacon_api/v1/execution_promotion_cursor";
+
+        /// Writes `bytes` as the raw promotion cursor row.
+        fn write_raw_cursor(store: &Store, bytes: Vec<u8>) {
+            let mut batch = store.backend_ref().begin_write().unwrap();
+            batch
+                .put_batch(
+                    Table::Metadata,
+                    vec![(PROMOTION_CURSOR_KEY.to_vec(), bytes)],
+                )
+                .unwrap();
+            batch.commit().unwrap();
+        }
+
+        fn raw_cursor(store: &Store) -> Option<Vec<u8>> {
+            let view = store.backend_ref().begin_read().unwrap();
+            view.get(Table::Metadata, PROMOTION_CURSOR_KEY).unwrap()
+        }
+
+        /// A cursor row that does not read is kept, never deleted or
+        /// rewritten: a walk meanwhile promotes what it reaches without
+        /// touching the row, and the gate stays open. Once the row reads
+        /// again, later walks resume the promotion it records and finish it.
+        #[test]
+        fn an_unreadable_promotion_cursor_is_kept_until_it_reads_again() {
+            let (mut store, anchor) = anchored_store(Arc::new(InMemoryBackend::new()));
+            let roots = insert_consistent_chain(&mut store, 1..=10, anchor);
+            for root in &roots[..7] {
+                store.record_execution_verdict(*root, ExecutionVerdict::NotValidated);
+            }
+            store.record_execution_verdict(roots[7], ExecutionVerdict::Valid);
+            store.record_execution_verdict(roots[8], ExecutionVerdict::NotValidated);
+            store.record_execution_verdict(roots[9], ExecutionVerdict::Valid);
+            store.record_execution_verdict(anchor, ExecutionVerdict::Valid);
+            let not_validated = Some(ExecutionVerdict::NotValidated);
+            let valid = Some(ExecutionVerdict::Valid);
+
+            store.promote_durable_ancestors_within(roots[7], 3);
+            assert_eq!(store.api_promotion_cursor().unwrap(), Some(roots[4]));
+
+            // The row stops reading. A walk from the newer tip promotes the
+            // payload under it and leaves the row as it was.
+            let corrupt = vec![7; 5];
+            write_raw_cursor(&store, corrupt.clone());
+            store.promote_durable_ancestors_within(roots[9], 3);
+            assert_eq!(verdicts(&store, &roots[8..9]), vec![valid]);
+            assert_eq!(
+                raw_cursor(&store),
+                Some(corrupt.clone()),
+                "kept, not deleted"
+            );
+            assert!(store.durable_verdicts_may_lag());
+            assert_eq!(verdicts(&store, &roots[..4]), vec![not_validated; 4]);
+            // A walk with nothing to promote writes nothing.
+            store.promote_durable_ancestors_within(roots[9], 3);
+            assert_eq!(raw_cursor(&store), Some(corrupt));
+
+            // Readable again: the recorded promotion resumes and finishes.
+            write_raw_cursor(&store, roots[4].0.to_vec());
+            store.promote_durable_ancestors_within(roots[9], 3);
+            assert_eq!(verdicts(&store, &roots[1..4]), vec![valid; 3]);
+            assert_eq!(store.api_promotion_cursor().unwrap(), Some(roots[1]));
+            store.promote_durable_ancestors_within(roots[9], 3);
+            assert_eq!(verdicts(&store, &roots), vec![valid; 10]);
+            assert_eq!(store.api_promotion_cursor().unwrap(), None);
+            assert!(!store.durable_verdicts_may_lag());
+        }
+
+        /// A pre-gloas block still `NotValidated` when the process stopped is
+        /// back in the optimistic set once the directory is reopened; one
+        /// that was resolved is not.
+        #[test]
+        fn an_unvalidated_pre_gloas_block_is_optimistic_after_a_reopen() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(Arc::clone(&backend));
+            let roots = insert_consistent_chain(&mut store, 1..=3, anchor);
+            store.insert_beacon_optimistic_root(roots[1], 2);
+            store.insert_beacon_optimistic_root(roots[2], 3);
+            store.remove_beacon_optimistic_root(roots[1]);
+            store.record_execution_verdict(roots[1], ExecutionVerdict::Valid);
+            store.state_writer.flush();
+            drop(store);
+
+            let reopened = Store::from_db_state(backend).unwrap().unwrap();
+            assert!(reopened.is_beacon_optimistic(roots[2]));
+            assert!(reopened.is_beacon_block_optimistic(roots[2]));
+            assert!(!reopened.is_beacon_optimistic(roots[1]));
+            assert!(!reopened.is_beacon_block_optimistic(roots[1]));
+            assert!(!reopened.is_beacon_optimistic(roots[0]));
+        }
+
+        fn pending_proposer_key(slot: u64, proposer: u64) -> Vec<u8> {
+            [
+                b"beacon_api/v1/pending_proposer/".as_slice(),
+                &slot.to_be_bytes(),
+                &proposer.to_be_bytes(),
+            ]
+            .concat()
+        }
+
+        fn write_raw_rows(backend: &dyn StorageBackend, rows: Vec<(Vec<u8>, Vec<u8>)>) {
+            let mut batch = backend.begin_write().unwrap();
+            batch.put_batch(Table::Metadata, rows).unwrap();
+            batch.commit().unwrap();
+        }
+
+        fn reopen(backend: &Arc<dyn StorageBackend>) -> Store {
+            Store::from_db_state(Arc::clone(backend)).unwrap().unwrap()
+        }
+
+        /// A block parked before import is still a competitor after a
+        /// restart: its durable row refills the index, a block parked after
+        /// the restart joins the same row, and a row finality pruned is gone
+        /// for the next restart too.
+        #[test]
+        fn a_parked_competing_block_is_found_after_a_reopen() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, _anchor) = anchored_store(Arc::clone(&backend));
+            let parked = beacon_test_block(9, H256::repeat_byte(0xee));
+            let parked_root = parked.message_hash_tree_root();
+            store.insert_pending_block(parked_root, parked).unwrap();
+            store.state_writer.flush();
+            drop(store);
+
+            let other = H256::repeat_byte(1);
+            let mut store = reopen(&backend);
+            assert_eq!(store.has_pending_competing_block(9, 0, other), Ok(true));
+            assert_eq!(
+                store.has_pending_competing_block(9, 0, parked_root),
+                Ok(false)
+            );
+            assert_eq!(store.has_pending_competing_block(9, 1, other), Ok(false));
+
+            let second = beacon_test_block(9, H256::repeat_byte(0xef));
+            let second_root = second.message_hash_tree_root();
+            store.insert_pending_block(second_root, second).unwrap();
+            store.state_writer.flush();
+            drop(store);
+
+            let mut store = reopen(&backend);
+            assert_eq!(
+                store.has_pending_competing_block(9, 0, parked_root),
+                Ok(true)
+            );
+            assert_eq!(
+                store.has_pending_competing_block(9, 0, second_root),
+                Ok(true)
+            );
+
+            store.prune_pending_block_proposers(10);
+            store.state_writer.flush();
+            drop(store);
+            let store = reopen(&backend);
+            assert_eq!(
+                store.has_pending_competing_block(9, 0, other),
+                Ok(false),
+                "the pruned row is not restored"
+            );
+        }
+
+        /// The rows an older build leaves: no tracking row, and no
+        /// parked-proposer row for the block it parked at the head's slot.
+        fn forget_parked_proposer_rows(backend: &dyn StorageBackend, slot: u64, tracking: bool) {
+            let mut keys = vec![pending_proposer_key(slot, 0)];
+            if tracking {
+                keys.push(b"beacon_api/v1/pending_proposer_tracked".to_vec());
+            }
+            let mut batch = backend.begin_write().unwrap();
+            batch.delete_batch(Table::Metadata, keys).unwrap();
+            batch.commit().unwrap();
+        }
+
+        /// An anchored store with a chain through slot 8, its head at slot 5
+        /// and a block parked for proposer 0 at the head's slot.
+        fn store_with_a_parked_block_at_the_head(
+            backend: &Arc<dyn StorageBackend>,
+        ) -> (Store, Vec<H256>) {
+            let (mut store, anchor) = anchored_store(Arc::clone(backend));
+            let roots = insert_consistent_chain(&mut store, 1..=8, anchor);
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(roots[4]))
+                .unwrap();
+            let parked = beacon_test_block(5, H256::repeat_byte(0xee));
+            let parked_root = parked.message_hash_tree_root();
+            store.insert_pending_block(parked_root, parked).unwrap();
+            store.state_writer.flush();
+            (store, roots)
+        }
+
+        /// A directory an older build wrote holds parked blocks with no
+        /// parked-proposer row. Its first resume by this build fails closed
+        /// through the head's slot plus one, never above it, and so does a
+        /// second resume before finality passes that slot; finality past it
+        /// clears the check, in memory and for the next resume.
+        #[test]
+        fn an_older_builds_directory_fails_closed_through_the_head_slot_plus_one() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (store, roots) = store_with_a_parked_block_at_the_head(&backend);
+            drop(store);
+            forget_parked_proposer_rows(backend.as_ref(), 5, true);
+
+            let other = H256::repeat_byte(1);
+            let unverifiable = Err(PendingProposersIncomplete { through: 6 });
+            let store = reopen(&backend);
+            assert_eq!(store.has_pending_competing_block(5, 0, other), unverifiable);
+            assert_eq!(store.has_pending_competing_block(6, 3, other), unverifiable);
+            assert_eq!(
+                store.has_pending_competing_block(7, 0, other),
+                Ok(false),
+                "a proposal above the head's slot plus one is not held back"
+            );
+            store.state_writer.flush();
+            drop(store);
+
+            let mut store = reopen(&backend);
+            assert_eq!(
+                store.has_pending_competing_block(5, 0, other),
+                unverifiable,
+                "a second resume before finality fails closed too"
+            );
+            store.prune_pending_block_proposers(6);
+            assert_eq!(
+                store.has_pending_competing_block(6, 0, other),
+                unverifiable,
+                "finality at the slot itself does not clear it"
+            );
+            store.prune_pending_block_proposers(7);
+            assert_eq!(store.has_pending_competing_block(6, 0, other), Ok(false));
+
+            let finalized = Checkpoint {
+                root: roots[6],
+                slot: 7,
+            };
+            store
+                .update_checkpoints(ForkCheckpoints::new(roots[7], None, Some(finalized)))
+                .unwrap();
+            store.state_writer.flush();
+            drop(store);
+            let store = reopen(&backend);
+            assert_eq!(
+                store.has_pending_competing_block(7, 0, other),
+                Ok(false),
+                "a resume after finality passed the slot does not fail closed"
+            );
+        }
+
+        /// A directory this build created vouches for its parked blocks after
+        /// a resume: with its tracking row kept, a missing parked-proposer row
+        /// at the head's slot is not taken for an older build's block.
+        #[test]
+        fn a_directory_created_with_the_rows_does_not_fail_closed_after_a_resume() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (store, _roots) = store_with_a_parked_block_at_the_head(&backend);
+            drop(store);
+            forget_parked_proposer_rows(backend.as_ref(), 5, false);
+
+            let store = reopen(&backend);
+            let other = H256::repeat_byte(1);
+            assert_eq!(store.has_pending_competing_block(5, 0, other), Ok(false));
+            assert_eq!(store.has_pending_competing_block(6, 0, other), Ok(false));
+        }
+
+        /// Restored rows go through the in-memory bound: past it the lowest
+        /// slot gives way and the check fails closed there, while the slots
+        /// above still answer, until finality passes it.
+        #[test]
+        fn a_reopen_past_the_index_bound_fails_closed_for_the_lowest_slot() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (store, _anchor) = anchored_store(Arc::clone(&backend));
+            store.state_writer.flush();
+            drop(store);
+            let held = H256::repeat_byte(1);
+            let first_slot = 100;
+            let rows = (0..=MAX_PENDING_PROPOSER_KEYS as u64)
+                .map(|offset| {
+                    (
+                        pending_proposer_key(first_slot + offset, 0),
+                        held.0.to_vec(),
+                    )
+                })
+                .collect();
+            write_raw_rows(backend.as_ref(), rows);
+
+            let mut store = reopen(&backend);
+            let other = H256::repeat_byte(9);
+            let unverifiable = Err(PendingProposersIncomplete {
+                through: first_slot,
+            });
+            assert_eq!(
+                store.has_pending_competing_block(first_slot, 0, held),
+                unverifiable
+            );
+            assert_eq!(
+                store.has_pending_competing_block(first_slot + 1, 0, other),
+                Ok(true)
+            );
+            assert_eq!(
+                store.has_pending_competing_block(first_slot + 1, 0, held),
+                Ok(false)
+            );
+
+            store.prune_pending_block_proposers(first_slot + 1);
+            assert_eq!(
+                store.has_pending_competing_block(first_slot, 0, held),
+                Ok(false),
+                "finality passed the slot that gave way"
+            );
+        }
+
+        /// A row that does not read leaves its slot unverifiable after a
+        /// restart, and a block parked into it keeps it unknown rather than
+        /// write a row that would vouch for its slot again.
+        #[test]
+        fn an_unreadable_parked_proposer_row_fails_closed_for_its_slot() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (store, _anchor) = anchored_store(Arc::clone(&backend));
+            store.state_writer.flush();
+            drop(store);
+            let held = H256::repeat_byte(1);
+            write_raw_rows(
+                backend.as_ref(),
+                vec![
+                    (pending_proposer_key(50, 0), vec![3; 5]),
+                    (pending_proposer_key(60, 0), held.0.to_vec()),
+                ],
+            );
+
+            let mut store = reopen(&backend);
+            let other = H256::repeat_byte(9);
+            let unverifiable = Err(PendingProposersIncomplete { through: 50 });
+            assert_eq!(
+                store.has_pending_competing_block(50, 0, other),
+                unverifiable
+            );
+            assert_eq!(
+                store.has_pending_competing_block(49, 4, other),
+                unverifiable
+            );
+            assert_eq!(store.has_pending_competing_block(60, 0, other), Ok(true));
+            assert_eq!(store.has_pending_competing_block(60, 0, held), Ok(false));
+
+            let parked = beacon_test_block(50, H256::repeat_byte(0xee));
+            let parked_root = parked.message_hash_tree_root();
+            store.insert_pending_block(parked_root, parked).unwrap();
+            assert_eq!(
+                store.has_pending_competing_block(50, 0, other),
+                Ok(true),
+                "the block parked now is a competitor"
+            );
+            assert_eq!(
+                store.has_pending_competing_block(50, 0, parked_root),
+                unverifiable,
+                "but the row's earlier roots are still unknown"
+            );
+            store.state_writer.flush();
+            drop(store);
+            let store = reopen(&backend);
+            assert_eq!(
+                store.has_pending_competing_block(50, 0, parked_root),
+                unverifiable,
+                "and stay unknown across a restart"
+            );
+        }
+
+        /// An `INVALID` record makes a block optimistic whatever its slot:
+        /// above finality, out of the optimistic set, it is never reported
+        /// as validated.
+        #[test]
+        fn an_invalid_record_is_optimistic_above_finality() {
+            let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+            let block = beacon_test_block(5, H256::repeat_byte(7));
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block).unwrap();
+            assert!(!store.is_beacon_block_optimistic(root));
+            store.record_execution_verdict(root, ExecutionVerdict::Invalid);
+            assert!(!store.is_beacon_optimistic(root));
+            assert!(store.is_beacon_block_optimistic(root));
+        }
+
+        /// A backend whose reads can be made to fail, for the read paths the
+        /// Beacon API takes.
+        struct FailingReads {
+            inner: InMemoryBackend,
+            failing: std::sync::atomic::AtomicBool,
+        }
+
+        impl StorageBackend for FailingReads {
+            fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+                if self.failing.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("the backend refuses reads".into());
+                }
+                self.inner.begin_read()
+            }
+
+            fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+                self.inner.begin_write()
+            }
+        }
+
+        /// A failed read and a corrupt envelope row are errors the API can
+        /// answer with a 500, never a panic.
+        #[test]
+        fn api_reads_return_errors_rather_than_panicking() {
+            let backend = Arc::new(FailingReads {
+                inner: InMemoryBackend::new(),
+                failing: std::sync::atomic::AtomicBool::new(false),
+            });
+            let mut store = beacon_test_store(backend.clone());
+            let block = gloas_test_block(9, H256::repeat_byte(1));
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block).unwrap();
+            let mut batch = backend.begin_write().unwrap();
+            batch
+                .put_batch(
+                    Table::ExecutionPayloadEnvelopes,
+                    vec![(encode_slot_root_key(9, &root), vec![0xde, 0xad])],
+                )
+                .unwrap();
+            batch.commit().unwrap();
+            assert!(matches!(
+                store.get_execution_payload_envelope(&root),
+                Err(Error::CorruptEnvelope(corrupt)) if corrupt == root
+            ));
+
+            backend
+                .failing
+                .store(true, std::sync::atomic::Ordering::Release);
+            assert!(matches!(
+                store.get_signed_block(&root),
+                Err(Error::Storage(_))
+            ));
+            assert!(matches!(store.has_state(&root), Err(Error::Storage(_))));
+            assert!(matches!(store.try_has_block(&root), Err(Error::Storage(_))));
+            assert!(matches!(
+                store.get_execution_payload_envelope(&root),
+                Err(Error::Storage(_))
+            ));
+        }
     }
 }

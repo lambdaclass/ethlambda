@@ -1303,6 +1303,16 @@ behavior.
   `SpecAssert("block_root in store.unrealized_justifications")` in head
   computation until lambdaclass/ethlambda#628 (persists unrealized
   justifications) lands; that is not gloas-specific.
+- The Beacon API keeps additive `Metadata` rows under `beacon_api/v1/`
+  (`beacon_api_index.rs`): block summaries and all-branch slot/parent rows
+  (written in `insert_signed_block`'s batch), state-root locations by the
+  state's canonical root (in the state writer's batch), persisted execution
+  verdicts (a `VALID` carried to pruned ancestors by
+  `Store::promote_durable_ancestors`), and a resumable backfill cursor for
+  older directories, driven by the RPC server's background task;
+  `Store::reconcile_beacon_api_index` re-runs the backfill at startup when an
+  older build wrote blocks into an indexed directory. No `DB_VERSION` bump. See
+  [`docs/data_storage.md`](docs/data_storage.md#beacon-api-indexes).
 - `BlockProof` is the only pruned block table (below the finalized
   boundary); `get_signed_block` returns `None` for a pruned finalized block.
 - `States`/`StateDiffs` are pruned below the finalized block's snapshot interval

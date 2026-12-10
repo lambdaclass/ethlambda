@@ -2403,7 +2403,9 @@ mod builder_flow {
 
         let (producer, body) = h.signed_blinded().await;
         let published = h.publish_blinded(producer, &body).await.expect("handed");
-        assert_eq!(published, Published::HandedToBuilder);
+        // Handed to the builder, but nothing brings the block back over
+        // gossip here, so the node has not imported it: a 202.
+        assert_eq!(published, Published::BroadcastNotImported);
 
         let full = h.produce(None).await;
         assert!(!full.is_blinded());
@@ -2446,7 +2448,8 @@ mod builder_flow {
             .publish_blinded_block(producer, ForkName::Fulu, &body)
             .await
             .expect("the node hands the block to its builder");
-        assert_eq!(published, Published::HandedToBuilder);
+        // Not imported by the node within its wait: a 202.
+        assert_eq!(published, Published::BroadcastNotImported);
 
         let signed = SignedBlindedBeaconBlock::from_ssz_bytes(&body).unwrap();
         assert_eq!(h.world.relay.blinded_blocks(), [signed]);
@@ -2477,7 +2480,8 @@ mod builder_flow {
             .publish_blinded(producer, &body)
             .await
             .expect("the node hands the block to its builder");
-        assert_eq!(published, Published::HandedToBuilder);
+        // Not imported by the node within its wait: a 202.
+        assert_eq!(published, Published::BroadcastNotImported);
         let signed = SignedBlindedBeaconBlock::from_ssz_bytes(&body).unwrap();
         assert_eq!(h.world.relay.blinded_blocks(), [signed]);
     }

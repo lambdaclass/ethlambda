@@ -70,6 +70,17 @@ impl PayloadAttestationPool {
         true
     }
 
+    /// Whether this very message is held: its validator's vote for its data,
+    /// equal to it.
+    pub fn contains(&self, message: &PayloadAttestationMessage) -> bool {
+        self.messages
+            .get(&message.data.slot)
+            .into_iter()
+            .flatten()
+            .filter(|(data, _)| *data == message.data)
+            .any(|(_, votes)| votes.get(&message.validator_index) == Some(message))
+    }
+
     /// Every held message voting on `beacon_block_root` at `slot`, in any
     /// order, one per (validator, data).
     pub fn messages_for(
