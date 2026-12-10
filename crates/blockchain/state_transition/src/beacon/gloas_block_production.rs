@@ -1641,7 +1641,7 @@ mod gloas_block_production_tests {
             validator_pq_registrations: vec![heze::ValidatorPqRegistrationRequest {
                 source_address: Default::default(),
                 validator_pubkey: Default::default(),
-                pq_data: [7; 64],
+                pq_data: [7; 72],
             }]
             .into(),
             builder_pq_registrations: vec![heze::BuilderPqRegistrationRequest::default()].into(),

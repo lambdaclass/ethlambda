@@ -312,7 +312,7 @@ pub fn process_validator_pq_registration_request(
 
     let inner = heze_state(state, "process_validator_pq_registration_request")?;
     let key = &request.pq_data[..heze::PQ_PUBKEY_LENGTH];
-    // Verify the first 32 bytes of the PQ data are not already registered.
+    // Verify the first 36 bytes of the PQ data are not already registered.
     let taken = inner.validator_pq_registrations.iter().any(|registration| {
         registration.validator_index != validator_index
             && registration.pq_data[..heze::PQ_PUBKEY_LENGTH] == *key
@@ -513,7 +513,7 @@ mod tests {
 
     /// PQ data whose key half is `key` and whose other half is `rest`.
     fn pq_data(key: u8, rest: u8) -> heze::PqData {
-        let mut data = [rest; 64];
+        let mut data = [rest; 72];
         data[..heze::PQ_PUBKEY_LENGTH].fill(key);
         data
     }
@@ -606,7 +606,30 @@ mod tests {
         assert!(registered(&mut state).is_empty());
     }
 
-    /// The key (the first 32 bytes) must be new among the *other* validators;
+    /// The key is the first 36 bytes (consensus-specs #5980), not 32: two keys
+    /// that share their first 32 bytes and differ in the next four are two
+    /// keys, and a third that matches one of them in all 36 is refused.
+    #[test]
+    fn the_key_is_the_first_36_bytes() {
+        let mut state = with_validators_at(ForkName::Heze, 8);
+        let compounding = COMPOUNDING_WITHDRAWAL_PREFIX;
+        let with_key_tail = |tail: u8, rest: u8| {
+            let mut data = pq_data(0xa0, rest);
+            data[32..heze::PQ_PUBKEY_LENGTH].fill(tail);
+            data
+        };
+        register(&mut state, 0, compounding, with_key_tail(1, 7));
+        register(&mut state, 1, compounding, with_key_tail(2, 7));
+        assert_eq!(
+            registered(&mut state),
+            [(0, with_key_tail(1, 7)), (1, with_key_tail(2, 7))]
+        );
+        // Bytes past the key do not tell two keys apart.
+        register(&mut state, 2, compounding, with_key_tail(1, 8));
+        assert_eq!(registered(&mut state).len(), 2);
+    }
+
+    /// The key (the first 36 bytes) must be new among the *other* validators;
     /// the rest of the material may repeat, and a validator may replace its
     /// own under the key it already holds (consensus-specs #5956).
     #[test]
@@ -742,11 +765,11 @@ mod tests {
         heze::BuilderPqRegistrationRequest {
             source_address: ExecutionAddress::repeat_byte(seed),
             builder_pubkey: BlsPubkey([seed; 48]),
-            pq_data: Bytes32::repeat_byte(0xc0 + seed),
+            pq_data: [0xc0 + seed; 36],
         }
     }
 
-    fn registered_builders(state: &mut BeaconState) -> Vec<(BlsPubkey, Bytes32)> {
+    fn registered_builders(state: &mut BeaconState) -> Vec<(BlsPubkey, heze::BuilderPqData)> {
         inner(state)
             .builder_pq_registrations
             .iter()
@@ -777,18 +800,18 @@ mod tests {
         process_builder_pq_registration_request(&mut state, &taken).unwrap();
         assert_eq!(
             registered_builders(&mut state),
-            [(BlsPubkey([1; 48]), Bytes32::repeat_byte(0xc1))]
+            [(BlsPubkey([1; 48]), [0xc1; 36])]
         );
 
         // A builder replaces its own data, keeping its one entry.
         let replaced = heze::BuilderPqRegistrationRequest {
-            pq_data: Bytes32::repeat_byte(0xdd),
+            pq_data: [0xdd; 36],
             ..builder_request(1)
         };
         process_builder_pq_registration_request(&mut state, &replaced).unwrap();
         assert_eq!(
             registered_builders(&mut state),
-            [(BlsPubkey([1; 48]), Bytes32::repeat_byte(0xdd))]
+            [(BlsPubkey([1; 48]), [0xdd; 36])]
         );
     }
 
@@ -815,12 +838,12 @@ mod tests {
         );
         assert_eq!(
             registered_builders(&mut state),
-            [(BlsPubkey([2; 48]), Bytes32::repeat_byte(0xc2))]
+            [(BlsPubkey([2; 48]), [0xc2; 36])]
         );
 
         // The exited builder cannot register again, with new data either.
         let again = heze::BuilderPqRegistrationRequest {
-            pq_data: Bytes32::repeat_byte(0xee),
+            pq_data: [0xee; 36],
             ..builder_request(1)
         };
         process_builder_pq_registration_request(&mut state, &again).unwrap();
@@ -891,7 +914,7 @@ mod tests {
         with_registration.builder_pq_registrations = vec![heze::BuilderPqRegistrationRequest {
             source_address: Default::default(),
             builder_pubkey: BlsPubkey([9; 48]),
-            pq_data: Bytes32::repeat_byte(1),
+            pq_data: [1; 36],
         }]
         .into();
         assert!(run(pre_fork, gloas_root, &with_registration).is_err());
@@ -982,10 +1005,10 @@ mod tests {
             ]
         );
         assert_eq!((types[1], types[2]), (0x05, 0x06));
-        // One 132-byte validator record and one 100-byte builder record, as
+        // One 140-byte validator record and one 104-byte builder record, as
         // the predeploy contracts return them.
-        assert_eq!(list[1].len(), 1 + 132);
-        assert_eq!(list[2].len(), 1 + 100);
+        assert_eq!(list[1].len(), 1 + 140);
+        assert_eq!(list[2].len(), 1 + 104);
         assert_eq!(list[1][1..], requests.validator_pq_registrations.to_ssz());
     }
 

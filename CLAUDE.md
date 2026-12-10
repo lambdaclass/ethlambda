@@ -743,7 +743,9 @@ existing once per chain.
   fork timeline. `Lean` is declared *last* so the derived `Ord` puts it after
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
 - **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
-  `containers/heze.rs` has its containers at consensus-specs `5b3e787519`
+  `containers/heze.rs` has its containers at consensus-specs `5b3e787519`,
+  with #5980's post-quantum material sizes (72 bytes for a validator, 36 for a
+  builder, the first 36 unique)
   (EIP-8015, EIP-8365, EIP-8483): the state and block body without the eth1
   bridge's fields, which keep their positions as inactive `active_fields` bits,
   and the post-quantum registration containers with the wider
