@@ -42,8 +42,11 @@ futures = { version = "0.3.32", default-features = false, features = ["std", "ex
 serde = "1.0.228"
 serde_json = "1.0.149"
 serde_yaml_ng = "0.10.0"
-# Raw snappy for the gossip target: the node's own gossip decompression lives
-# in a private module, so the harness repeats its bounded decode.
+
+[dev-dependencies]
+# Raw snappy, to compress gossip payloads: the corpus generator's seeds and the
+# gossip target's tests. The target itself decompresses with the node's own
+# `ethlambda_p2p::decompress_message_within`.
 snap = "1.1.1"
 
 # Only `cargo fuzz` builds with `--cfg fuzzing`, so a stable `cargo test` or

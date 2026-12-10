@@ -23,7 +23,9 @@ use crate::beacon::topics;
 /// decoder does not enforce. `None` leaves only `MAX_PAYLOAD_SIZE`: every
 /// topic before gloas, and every gloas topic whose type the specification
 /// gives no bound for.
-pub(crate) fn gossip_payload_bound(fork: ForkName, kind: &str, config: &Config) -> Option<usize> {
+///
+/// Public so the fuzz harness bounds a payload by the handler's own rule.
+pub fn gossip_payload_bound(fork: ForkName, kind: &str, config: &Config) -> Option<usize> {
     if fork < ForkName::Gloas || fork == ForkName::Lean {
         return None;
     }

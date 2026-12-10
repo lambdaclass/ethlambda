@@ -30,7 +30,8 @@
 //! updates run, and is never stored in the state.
 //!
 //! The specification-shaped implementation these replace is kept, compiled for
-//! tests and debug builds only, in [`super::participation_reference`].
+//! tests, debug builds and the `test-utils` feature only, in
+//! [`super::participation_reference`].
 
 use crate::beacon::config::Config;
 use crate::beacon::constants;
