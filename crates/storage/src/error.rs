@@ -114,6 +114,9 @@ pub enum Error {
     /// an old directory: a directory written before the index has no rows.
     #[error("the Beacon API index row {0} is corrupt")]
     CorruptIndex(String),
+    /// A `Metadata` row did not decode as the value its key holds.
+    #[error("the metadata row {0} is corrupt")]
+    CorruptMetadata(&'static str),
     /// A stored gloas execution payload envelope did not decode.
     #[error("the stored execution payload envelope for root {0} is corrupt")]
     CorruptEnvelope(H256),
@@ -126,4 +129,11 @@ pub enum Error {
         slot: u64,
         fork: ethlambda_types::beacon::fork::ForkName,
     },
+    /// A stored data column sidecar decoded, but names another slot, block
+    /// root or column than the key it is stored under: written under the
+    /// wrong key, or corrupted at rest into another valid sidecar.
+    #[error(
+        "the data column sidecar stored for column {index} of block {root} at slot {slot} names another"
+    )]
+    MisplacedDataColumn { slot: u64, root: H256, index: u64 },
 }

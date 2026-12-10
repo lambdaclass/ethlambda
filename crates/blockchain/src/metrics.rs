@@ -1512,8 +1512,8 @@ pub fn set_node_sync_status(status: SyncStatus) {
 }
 
 /// Increment the sidecars written to the store.
-pub fn inc_data_column_stored() {
-    LEAN_DATA_COLUMNS_STORED_TOTAL.inc();
+pub fn inc_data_columns_stored(count: u64) {
+    LEAN_DATA_COLUMNS_STORED_TOTAL.inc_by(count);
 }
 
 /// Mirror `blocks_awaiting_columns.len()`: called on both insertion and
@@ -1880,4 +1880,79 @@ pub fn inc_engine_blob_columns_refused(reason: &str) {
     LEAN_ENGINE_BLOB_COLUMNS_REFUSED_TOTAL
         .with_label_values(&[reason])
         .inc();
+}
+
+/// One column rebuilt by reconstruction that the chain checks refused, so it
+/// was neither published nor stored: the reconstruction counterpart of
+/// [`inc_engine_blob_columns_refused`], with the same `reason` labels.
+pub fn inc_reconstructed_columns_refused(reason: &str) {
+    static LEAN_RECONSTRUCTED_COLUMNS_REFUSED_TOTAL: std::sync::LazyLock<IntCounterVec> =
+        std::sync::LazyLock::new(|| {
+            register_int_counter_vec!(
+                "lean_reconstructed_columns_refused_total",
+                "Data columns rebuilt by reconstruction that the chain checks refused, by reason",
+                &["reason"]
+            )
+            .unwrap()
+        });
+    LEAN_RECONSTRUCTED_COLUMNS_REFUSED_TOTAL
+        .with_label_values(&[reason])
+        .inc();
+}
+
+/// One step of a supernode's data column reconstruction for one block, by
+/// `outcome`: `scheduled`, `complete` (every column had arrived by the time it
+/// ran, so nothing was rebuilt), `reconstructed`, `refused` (nothing rebuilt
+/// passed the chain checks, or all of it had arrived meanwhile), `failed`
+/// (the stored columns did not recover), `finalized` (finality passed the
+/// block before it ran), `untracked` (the record of tried blocks was full, so
+/// it was not scheduled), `busy` (the queue of jobs was full, so it was not
+/// scheduled yet), or, for a try that may be repeated, `read_failed` (the
+/// stored columns could not be read), `task_failed` (the blocking task
+/// failed), `check_failed` (nothing rebuilt passed the chain checks, and a
+/// read inside them failed for some column) or `lost` (the rebuilt columns
+/// could not be handed over). A `reconstructed` run in which a read inside
+/// the chain checks failed for some column is repeated too.
+pub fn inc_data_column_reconstructions(outcome: &str) {
+    static LEAN_DATA_COLUMN_RECONSTRUCTIONS_TOTAL: std::sync::LazyLock<IntCounterVec> =
+        std::sync::LazyLock::new(|| {
+            register_int_counter_vec!(
+                "lean_data_column_reconstructions_total",
+                "Supernode data column reconstructions per block, by outcome",
+                &["outcome"]
+            )
+            .unwrap()
+        });
+    LEAN_DATA_COLUMN_RECONSTRUCTIONS_TOTAL
+        .with_label_values(&[outcome])
+        .inc();
+}
+
+/// The columns a reconstruction rebuilt and handed over, after the chain
+/// checks.
+pub fn inc_data_columns_reconstructed(count: u64) {
+    static LEAN_DATA_COLUMNS_RECONSTRUCTED_TOTAL: std::sync::LazyLock<IntCounter> =
+        std::sync::LazyLock::new(|| {
+            register_int_counter!(
+                "lean_data_columns_reconstructed_total",
+                "Data column sidecars rebuilt by reconstruction and handed over"
+            )
+            .unwrap()
+        });
+    LEAN_DATA_COLUMNS_RECONSTRUCTED_TOTAL.inc_by(count);
+}
+
+/// Time to read a block's stored columns, rebuild the missing ones and check
+/// them, on the blocking pool.
+pub fn observe_data_column_reconstruction(duration: Duration) {
+    static LEAN_DATA_COLUMN_RECONSTRUCTION_SECONDS: std::sync::LazyLock<Histogram> =
+        std::sync::LazyLock::new(|| {
+            register_histogram!(
+                "lean_data_column_reconstruction_seconds",
+                "Time to rebuild and check a block's missing data columns",
+                vec![0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0]
+            )
+            .unwrap()
+        });
+    LEAN_DATA_COLUMN_RECONSTRUCTION_SECONDS.observe(duration.as_secs_f64());
 }

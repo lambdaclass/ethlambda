@@ -2603,9 +2603,16 @@ impl Handler<CheckDataColumnSidecars> for P2PServer {
             // Parked sidecars handed back once their block imported: their
             // arrival was recorded when they were parked.
             SidecarOrigin::Parked => beacon::deferred_columns::recheck(self, ctx, msg.sidecars),
-            SidecarOrigin::ExecutionLayer => {
-                beacon::engine_columns::publish_and_forward(self, msg.sidecars)
-            }
+            SidecarOrigin::ExecutionLayer => beacon::engine_columns::publish_and_forward(
+                self,
+                msg.sidecars,
+                beacon::engine_columns::BuiltHere::ExecutionLayer,
+            ),
+            SidecarOrigin::Reconstruction => beacon::engine_columns::publish_and_forward(
+                self,
+                msg.sidecars,
+                beacon::engine_columns::BuiltHere::Reconstruction,
+            ),
         }
     }
 }

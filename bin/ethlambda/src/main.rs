@@ -774,7 +774,7 @@ async fn run_node(
                 fetch_initial_beacon_state(&clean_checkpoint_urls, backend.clone(), &source)
                     .await
                     .inspect_err(|err| error!(%err, "Failed to initialize state"))?;
-            let custody = beacon::startup_custody(&store, mainnet.custody_group_count);
+            let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count());
 
             let params =
                 beacon::wire_params(&source, node_id, custody, attached_validators.clone())?;

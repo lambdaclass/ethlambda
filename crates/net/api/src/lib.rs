@@ -78,6 +78,19 @@ pub enum SidecarOrigin {
     /// its subnet if and only if this node is subscribed to it, and record it
     /// in the anti-equivocation (seen) cache.
     ExecutionLayer,
+    /// Rebuilt by this node, a supernode, from at least half of a block's
+    /// stored columns (fulu `das-core.md`, "Reconstruction and
+    /// cross-seeding"), for a block recent enough that its columns are still
+    /// being gossiped.
+    ///
+    /// Already checked, like [`Self::ExecutionLayer`]: the chain actor runs
+    /// every chain check on them, KZG proofs included, before handing them
+    /// over. The specification has a node "expose the new column as if it had
+    /// received it over the network": publish it on its subnet (a supernode
+    /// is subscribed to every one) and record it in the seen cache, which is
+    /// what the p2p layer does with it, exactly as for
+    /// [`Self::ExecutionLayer`].
+    Reconstruction,
 }
 
 /// What one block is missing, from the chain actor's point of view.

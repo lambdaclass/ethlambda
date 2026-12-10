@@ -450,7 +450,14 @@ async fn fetch_and_publish(
             }
         };
         metrics::observe_engine_blobs_to_columns(converted.elapsed());
-        Some(check_built(&store, slot, block_root, sidecars))
+        let checked = check_built(
+            &store,
+            slot,
+            block_root,
+            sidecars,
+            BuiltColumns::ExecutionLayer,
+        );
+        Some(checked.kept)
     })
     .await;
 
@@ -479,9 +486,37 @@ async fn fetch_and_publish(
     );
 }
 
+/// Where the sidecars [`check_built`] judges were built: what their refusals
+/// are counted and logged under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuiltColumns {
+    /// From the execution client's blobs (`engine_getBlobsV2`).
+    ExecutionLayer,
+    /// Rebuilt from half of the block's stored columns
+    /// (`beacon_reconstruction`).
+    Reconstruction,
+}
+
+impl BuiltColumns {
+    fn count_refused(self, reason: &str) {
+        match self {
+            Self::ExecutionLayer => metrics::inc_engine_blob_columns_refused(reason),
+            Self::Reconstruction => metrics::inc_reconstructed_columns_refused(reason),
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            Self::ExecutionLayer => "the execution client's blobs",
+            Self::Reconstruction => "reconstruction",
+        }
+    }
+}
+
 /// The built `sidecars` that pass every chain check a fetched column gets
 /// ([`column::chain_checks`]'s rules, in the two stages p2p runs them for one
-/// block: [`ChainPrechecks`], then one KZG batch).
+/// block: [`ChainPrechecks`], then the KZG proofs, in sub-batches verified in
+/// parallel).
 ///
 /// That is the structure, the clock and finality, `AlreadyStored`, the signed
 /// header (parent state, slot order, signature, the expected proposer, past
@@ -489,20 +524,27 @@ async fn fetch_and_publish(
 /// inclusion proof, and the cells against the block's commitments. The
 /// sidecars all carry one signed header, so the header is judged once.
 ///
-/// A refusal drops the column and is counted by reason
-/// (`lean_engine_blob_columns_refused_total`). `AlreadyStored` is not a
-/// refusal: gossip or a peer answer stored that column while the execution
-/// client answered, which is the race this call loses at times. Anything else
-/// is a block whose header does not hold (a forged or wrong-proposer block that
-/// got past the precheck) or an execution client whose blobs or proofs do not
-/// match the block, and none of it may reach p2p's seen cache, the wire or
-/// `DataColumns`.
-fn check_built(
+/// A refusal drops the column and is counted by reason, under `built`'s own
+/// counter (`lean_engine_blob_columns_refused_total` for the execution
+/// client's, `lean_reconstructed_columns_refused_total` for reconstruction's).
+/// `AlreadyStored` is not a refusal: gossip or a peer answer stored that
+/// column while the columns were being built, which is the race either source
+/// loses at times. Anything else is a block whose header does not hold (a
+/// forged or wrong-proposer block that got past the precheck), an execution
+/// client whose blobs or proofs do not match the block, or a rebuilt column
+/// that does not verify, and none of it may reach p2p's seen cache, the wire
+/// or `DataColumns`.
+///
+/// A column dropped as `Ignore(Internal)` (a store read that failed, such as
+/// the parent state's) was not judged, so [`CheckedBuilt::retry`] says the
+/// same columns may pass a later check.
+pub(crate) fn check_built(
     store: &Store,
     slot: u64,
     block_root: H256,
     sidecars: Vec<DataColumnSidecar>,
-) -> Vec<DataColumnSidecar> {
+    built: BuiltColumns,
+) -> CheckedBuilt {
     let mut prechecks = ChainPrechecks::new(store, unix_now_ms());
     let mut refused: Vec<ChainVerdict> = Vec::new();
     let mut pending = Vec::with_capacity(sidecars.len());
@@ -513,12 +555,14 @@ fn check_built(
         }
     }
 
+    // Up to a supernode's whole block of columns: verified in sub-batches
+    // across rayon's pool rather than in one batch on this thread.
     let verdicts = {
         let items: Vec<_> = pending
             .iter()
             .map(|(sidecar, kzg)| (sidecar, kzg))
             .collect();
-        column::kzg_verdicts(&items)
+        column::kzg_verdicts_in_parallel(&items)
     };
     let mut kept = Vec::with_capacity(pending.len());
     for ((sidecar, _), verdict) in pending.into_iter().zip(verdicts) {
@@ -539,7 +583,7 @@ fn check_built(
             // is not expected; counted rather than asserted.
             ChainVerdict::AwaitParent | ChainVerdict::Keep => "await_parent",
         };
-        metrics::inc_engine_blob_columns_refused(reason);
+        built.count_refused(reason);
     }
     if let Some(verdict) = refused.iter().find(|&&verdict| verdict != stored_meanwhile) {
         warn!(
@@ -548,10 +592,26 @@ fn check_built(
             ?verdict,
             refused = refused.len(),
             kept = kept.len(),
-            "The chain checks refused columns built from the execution client's blobs; not publishing them"
+            source = built.source(),
+            "The chain checks refused columns built here; not publishing them"
         );
     }
-    kept
+    let not_judged = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal));
+    CheckedBuilt {
+        retry: refused.contains(&not_judged),
+        kept,
+    }
+}
+
+/// What [`check_built`] kept, and whether any column was dropped for a
+/// failure that may pass.
+#[derive(Debug, PartialEq)]
+pub(crate) struct CheckedBuilt {
+    /// The sidecars that passed every check.
+    pub(crate) kept: Vec<DataColumnSidecar>,
+    /// Some sidecar was dropped as `Ignore(Internal)`: a read failed before
+    /// it could be judged, so building it again may get it through.
+    pub(crate) retry: bool,
 }
 
 #[cfg(test)]
@@ -618,8 +678,12 @@ mod tests {
 
     /// `block` signed by validator 0, its proposer, under the mainnet fork
     /// schedule `beacon_store` runs on.
-    fn sign(mut block: SignedBeaconBlock) -> SignedBeaconBlock {
-        let config = Config::mainnet();
+    fn sign(block: SignedBeaconBlock) -> SignedBeaconBlock {
+        sign_under(block, &Config::mainnet())
+    }
+
+    /// [`sign`] under `config`'s fork schedule.
+    fn sign_under(mut block: SignedBeaconBlock, config: &Config) -> SignedBeaconBlock {
         let fork_version =
             config.fork_version(config.fork_at_epoch(compute_epoch_at_slot(block.slot())));
         // `bare_state`'s genesis validators root.
@@ -807,6 +871,64 @@ mod tests {
             assert_eq!(sidecar.column.len(), blobs.len());
         }
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// A supernode holding half of a signed fulu block's columns rebuilds the
+    /// other half under the block's own header, commitments and inclusion
+    /// proof, and they pass every chain check, the signature and the KZG
+    /// proofs included, before p2p gets them.
+    #[tokio::test]
+    async fn a_supernode_rebuilds_half_a_fulu_blocks_columns() {
+        let blobs = vec![blob_bytes(21), blob_bytes(22)];
+        // Fulu from genesis, so a stored row at slot 1 reads back as the fulu
+        // sidecar it is, and the block is signed under fulu's fork version.
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let mut store = crate::tests::beacon_store_with_config(0, 0, config.clone());
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, keyed_parent_state(1))
+            .expect("insert");
+        let mut block = fulu_block(H256::ZERO, 1, 0);
+        let SignedBeaconBlock::Fulu(inner) = &mut block else {
+            unreachable!("fulu_block builds a fulu block");
+        };
+        inner.message.body.blob_kzg_commitments = SszList::try_from(
+            blobs
+                .iter()
+                .map(|blob| kzg::blob_to_kzg_commitment(blob).unwrap())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let block = sign_under(block, &config);
+        let SignedBeaconBlock::Fulu(inner) = &block else {
+            unreachable!("fulu_block builds a fulu block");
+        };
+        let typed: Vec<deneb::Blob> = blobs
+            .iter()
+            .map(|blob| deneb::Blob::try_from(blob.clone()).unwrap())
+            .collect();
+        let proofs = proofs_of(&blobs);
+        let all: Vec<DataColumnSidecar> = data_columns::verified_sidecars(inner, &typed, &proofs)
+            .expect("every proof verifies")
+            .into_iter()
+            .map(DataColumnSidecar::Fulu)
+            .collect();
+        let (mut server, p2p) = beacon_server_recording(store);
+        server.custody_columns = (0..128).collect();
+
+        let held: Vec<DataColumnSidecar> = all.iter().take(64).cloned().collect();
+        server.store_checked_columns(held).await;
+        wait_for_hand_over(&p2p).await;
+
+        let checks = p2p.checks.lock().unwrap();
+        assert_eq!(checks.len(), 1, "one hand-over");
+        assert_eq!(checks[0], all[64..].to_vec());
+        assert_eq!(
+            *p2p.check_origins.lock().unwrap(),
+            vec![ethlambda_network_api::SidecarOrigin::Reconstruction]
+        );
     }
 
     #[tokio::test]
