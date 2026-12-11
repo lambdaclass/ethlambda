@@ -113,35 +113,37 @@ secp256k1 = { version = "0.30.0", default-features = false, features = ["global-
 # `include-ethrex` feature (`ethlambda-engine`, `ethlambda-ethrex`). One pin
 # keeps a single copy of ethrex in the graph.
 #
-# The revision is the head of ethrex's `feat/discv5-predicate-queries`
-# (lambdaclass/ethrex#7574), which builds on lambdaclass/ethrex#7217. #7217
-# moves the contact table into the discovery server and gives a consumer
-# `DiscoveryHandle::record_peer_event` to report its own connections with, which
-# is what lets a libp2p client feed ethrex's lookup pacing. #7574 adds
-# `DiscoveryHandle::find_nodes`/`records_matching`, the predicate queries the
-# subnet hunt in `crates/net/p2p/src/discovery/subnets.rs` runs on. See
-# `docs/discovery.md`.
+# The revision is the head of ethrex's `ethlambda/v34.0.0-discv5-predicates`:
+# the v34.0.0 release plus lambdaclass/ethrex#7217 and lambdaclass/ethrex#7574,
+# ported onto it. #7217 moves the contact table into the discovery server and
+# gives a consumer `DiscoveryHandle::record_peer_event` to report its own
+# connections with, which is what lets a libp2p client feed ethrex's lookup
+# pacing. #7574 adds `DiscoveryHandle::find_nodes`/`records_matching`, the
+# predicate queries the subnet hunt in `crates/net/p2p/src/discovery/subnets.rs`
+# runs on. v34.0.0 already carries lambdaclass/ethrex#7488, which makes the
+# `SharedLocalNode` slot the only copy of the served record and lets a consumer
+# edit it (`edit_record`), which is how a fork boundary moves our `eth2` entry.
+# See `docs/discovery.md`.
 #
 # A commit rather than a branch, for the reason a release tag is chosen over
 # `main`: what we build against must not move without the manifest saying so.
-# That branch has ethrex's `main` merged in as of 2026-12-01 (`14b7aef5`), so
-# the embedded execution client is v33.0.0 (merged back into `main` by
-# lambdaclass/ethrex#7598) plus what `main` gained after it, not a release. The
-# pin goes back to a tag once both ethrex changes are in one.
+# The embedded execution client is therefore v34.0.0's, with only the discovery
+# changes on top. The pin goes back to a tag once #7217 and #7574 are in a
+# tagged ethrex release.
 #
 # Moving the pin means re-diffing ethrex's `init_l1`, `init_rpc_api`,
 # `init_network` and the binary's `server_shutdown` against
 # `crates/execution/ethrex/src/lib.rs`, which repeats them, then running
 # `make test-ethrex`.
-ethrex = { git = "https://github.com/lambdaclass/ethrex", rev = "6a522bdc014ce07b07f111cfd154fe5df37a50f7", default-features = false }
-ethrex-blockchain = { git = "https://github.com/lambdaclass/ethrex", rev = "6a522bdc014ce07b07f111cfd154fe5df37a50f7" }
-ethrex-common = { git = "https://github.com/lambdaclass/ethrex", rev = "6a522bdc014ce07b07f111cfd154fe5df37a50f7" }
-ethrex-config = { git = "https://github.com/lambdaclass/ethrex", rev = "6a522bdc014ce07b07f111cfd154fe5df37a50f7" }
-ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex", rev = "6a522bdc014ce07b07f111cfd154fe5df37a50f7" }
-ethrex-p2p = { git = "https://github.com/lambdaclass/ethrex", rev = "6a522bdc014ce07b07f111cfd154fe5df37a50f7" }
-ethrex-rlp = { git = "https://github.com/lambdaclass/ethrex", rev = "6a522bdc014ce07b07f111cfd154fe5df37a50f7" }
-ethrex-rpc = { git = "https://github.com/lambdaclass/ethrex", rev = "6a522bdc014ce07b07f111cfd154fe5df37a50f7" }
-ethrex-storage = { git = "https://github.com/lambdaclass/ethrex", rev = "6a522bdc014ce07b07f111cfd154fe5df37a50f7" }
+ethrex = { git = "https://github.com/lambdaclass/ethrex", rev = "0f5c78e12edd7caae5d627cf891ad4a6f6724f24", default-features = false }
+ethrex-blockchain = { git = "https://github.com/lambdaclass/ethrex", rev = "0f5c78e12edd7caae5d627cf891ad4a6f6724f24" }
+ethrex-common = { git = "https://github.com/lambdaclass/ethrex", rev = "0f5c78e12edd7caae5d627cf891ad4a6f6724f24" }
+ethrex-config = { git = "https://github.com/lambdaclass/ethrex", rev = "0f5c78e12edd7caae5d627cf891ad4a6f6724f24" }
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex", rev = "0f5c78e12edd7caae5d627cf891ad4a6f6724f24" }
+ethrex-p2p = { git = "https://github.com/lambdaclass/ethrex", rev = "0f5c78e12edd7caae5d627cf891ad4a6f6724f24" }
+ethrex-rlp = { git = "https://github.com/lambdaclass/ethrex", rev = "0f5c78e12edd7caae5d627cf891ad4a6f6724f24" }
+ethrex-rpc = { git = "https://github.com/lambdaclass/ethrex", rev = "0f5c78e12edd7caae5d627cf891ad4a6f6724f24" }
+ethrex-storage = { git = "https://github.com/lambdaclass/ethrex", rev = "0f5c78e12edd7caae5d627cf891ad4a6f6724f24" }
 
 # Merkleizing a beacon state is almost entirely SHA-256 compressions, so which
 # implementation `sha2` picks matters. What `asm` actually buys is aarch64: on
