@@ -29,6 +29,7 @@ pub use committee_cache::{
 /// Error type returned by the fallible [`Store`] operations, exported so
 /// callers can match on it (e.g. to distinguish [`Error::DbVersionMismatch`]).
 pub use error::Error;
+pub use execution_optimistic::MAX_DURABLE_PROMOTION_HOPS;
 pub use liveness::ObservedLiveness;
 pub use proto_array::{ProtoArrayError, WeightRules};
 pub use pubkey_index_cache::{PubkeyIndexCache, PubkeyIndexReader};

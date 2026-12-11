@@ -21,6 +21,29 @@
 //! chain actor's event stream answer the question, and the chain actor's
 //! crate cannot depend on the API's.
 //!
+//! Finality prunes both scratch records, and a block's flag is still asked
+//! for after it. A block the finalized one descends from answers with the
+//! finalized block's flag, whatever its own persisted record says: a
+//! payload's ancestors are valid with it, so a finalized block that is not
+//! optimistic vouches for every block below it, and while it is optimistic
+//! every block below it reads so too, the cautious reading. A block from
+//! before bellatrix (phase0, altair) is the exception: it carries no
+//! execution payload, so it is never optimistic. Whether a block is one the
+//! finalized block descends from is read from the blocks' summaries and the
+//! canonical index, and when that read fails the block is optimistic too,
+//! rather than read on its own. A stored block
+//! below it on a fork that lost is not such a block, so it is still read on
+//! its own: the finalized chain's verdict says nothing about that fork's
+//! payloads (see "Below finality" for what answers then). The finalized
+//! block itself reads the payload it builds on, which is below it. A gloas
+//! one's scratch verdict is kept through the prune
+//! ([`Store::beacon_finalized_payload_base`],
+//! [`Store::prune_beacon_block_payload_statuses`]); a pre-gloas one, at the
+//! fork boundary, leaves the optimistic set with the rest and is answered by
+//! its persisted record. The walks a `VALID` answer starts stop at the
+//! finalized block, so the chain actor validates either by name
+//! ([`Store::beacon_finalized_execution_base`]).
+//!
 //! Everything here only reads the store, and an answer that cannot be worked
 //! out is optimistic: this flag gates signing, so an unknown gets the cautious
 //! reading. The payload links are therefore looked up or derived here instead
@@ -31,13 +54,26 @@
 //!
 //! The scratch verdicts (the optimistic set, the gloas status map) are pruned
 //! below the finalized slot, which used to turn an old block's answer into
-//! whatever an absent entry reads as. For a block at or below the finalized
-//! slot the persisted verdict (`beacon_api_index::ExecutionVerdict`) answers
-//! instead, and with no verdict on record a block on the finalized chain is
-//! not optimistic while one on a branch that lost is. Above the finalized
-//! slot the scratch stays authoritative, exactly as before: a missing
-//! persisted row there (an upgraded directory, a test fixture) must not flip
-//! a live block, whose flag stops validator duties.
+//! whatever an absent entry reads as. Every scratch verdict is also persisted
+//! (`beacon_api_index::ExecutionVerdict`; a restart's seed over a record that
+//! cannot be read is the one exception, leaving that record as it is), and
+//! that record survives the prune and a restart, is never moved from `VALID`
+//! or `INVALID` back to `NotValidated`,
+//! and is carried down to the payloads a validated one builds on
+//! ([`Store::promote_durable_ancestors`]). It answers once the scratch has
+//! nothing to say:
+//!
+//! - a pre-gloas payload in the optimistic set, or whose record is `INVALID`
+//!   or cannot be read, is optimistic. Otherwise, above the finalized slot
+//!   the set stays authoritative, exactly as before: a missing persisted row
+//!   there (an upgraded directory, a test fixture) must not flip a live
+//!   block, whose flag stops validator duties. At or below it the record
+//!   decides, and with no record a block on the finalized chain is not
+//!   optimistic while one on a branch that lost is
+//!   ([`Store::pre_gloas_payload_not_valid`]);
+//! - a gloas payload reads its scratch verdict while the map holds one, at
+//!   any slot, then its record, and with neither it is optimistic
+//!   ([`Store::gloas_payload_not_valid`]).
 
 use ethlambda_types::{
     beacon::{
@@ -61,7 +97,7 @@ use crate::{
 /// execution client stays `SYNCING` across in practice. A longer stretch is
 /// finished by the next verdicts, which resume from the cursor this one
 /// records.
-const MAX_DURABLE_PROMOTION_HOPS: usize = 8192;
+pub const MAX_DURABLE_PROMOTION_HOPS: usize = 8192;
 
 /// What one walk of [`Store::promote_durable_ancestors`] found.
 struct AncestorWalk {
@@ -70,6 +106,23 @@ struct AncestorWalk {
     /// Where the walk resumes, when it stopped at the bound with more left
     /// to promote, or at a read that failed with more possibly left.
     resume_from: Option<H256>,
+}
+
+/// Where a block's `execution_optimistic` flag is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerdictSource {
+    /// The optimistic set's entry for the pre-gloas block named here: the
+    /// block itself, or the pre-gloas ancestor whose payload a gloas block
+    /// builds on.
+    OptimisticSet(H256),
+    /// The recorded verdict on the payload of the gloas block named here: the
+    /// latest FULL payload the block builds on, which belongs to an ancestor.
+    PayloadVerdict(H256),
+    /// The chain ran out below the block (an anchor whose parent is not
+    /// stored), so nothing is left to doubt.
+    Settled,
+    /// A block or a link could not be read, so the cautious reading applies.
+    Unknown,
 }
 
 impl Store {
@@ -85,33 +138,238 @@ impl Store {
     /// Whether the block at `root` rests on a payload that is not `VALID`: the
     /// flag a block, state, header or head response or event carries.
     ///
-    /// Walks back from `root` through the blocks whose payload branch the
-    /// child skipped (`Empty`) until it reaches the FULL payload the chain
-    /// actually builds on, then reads that payload's verdict. A pre-gloas
-    /// block is its own payload, so it reads the optimistic set. A chain that
-    /// runs out (an anchor whose parent is below the retained window) has
-    /// nothing left to doubt, so it is not optimistic. A block or link that
-    /// cannot be read is optimistic.
+    /// A block the finalized one descends from answers with the finalized
+    /// block's flag (see the module documentation). Any other, a block of a
+    /// fork that lost below finality included, is read from
+    /// [`Self::verdict_source`]: a pre-gloas payload from the optimistic set
+    /// and its persisted record ([`Self::pre_gloas_payload_not_valid`]), a
+    /// gloas one from its scratch verdict and then its persisted record,
+    /// where having neither reads as `NOT_VALIDATED`
+    /// ([`Self::gloas_payload_not_valid`]).
+    /// A chain that runs out (an anchor whose parent is below the retained
+    /// window) has nothing left to doubt, so it is not optimistic, and nor is
+    /// a block from before bellatrix (phase0, altair) below the finalized
+    /// one, which carries no execution payload: the finalized block's flag
+    /// does not reach it. A
+    /// block, link or finalized checkpoint that cannot be read is optimistic,
+    /// and so is a block whose place against the finalized one cannot be
+    /// read (see [`Self::is_finalized_ancestor`]).
     pub fn is_beacon_block_optimistic(&self, root: H256) -> bool {
+        let Some(checkpoint) = self.try_latest_finalized() else {
+            return true;
+        };
+        let finalized = checkpoint.root;
+        let ancestor = if root == finalized {
+            false
+        } else {
+            // Unknown whether the finalized block's flag applies, and the
+            // block's own records must not answer instead: a block validated
+            // on its own would then read as validated below an optimistic
+            // finalized block.
+            let Ok(ancestor) = self.is_finalized_ancestor(root, finalized) else {
+                return true;
+            };
+            ancestor
+        };
+        let source = if root == finalized || ancestor {
+            self.finalized_verdict_source(finalized)
+        } else {
+            self.verdict_source(root)
+        };
+        let optimistic = match source {
+            VerdictSource::OptimisticSet(block) => self.pre_gloas_payload_not_valid(block),
+            VerdictSource::PayloadVerdict(block) => self.gloas_payload_not_valid(block),
+            VerdictSource::Settled => false,
+            VerdictSource::Unknown => true,
+        };
+        // Asked only of an ancestor's optimistic answer, the one it changes.
+        // Every other block, the finalized one included, reads its own
+        // payload's verdict when it is pre-gloas (a gloas block is never
+        // before bellatrix), where [`Self::below_finality_verdict`] applies
+        // the same rule.
+        optimistic && !(ancestor && self.is_before_bellatrix(root))
+    }
+
+    /// Whether the block at `root` is from before bellatrix (phase0, altair),
+    /// so carries no execution payload to doubt. Read from the block's own
+    /// fork, as [`Self::below_finality_verdict`] does. `false` when its
+    /// summary cannot be read or it is not stored, which leaves an optimistic
+    /// answer as it is.
+    fn is_before_bellatrix(&self, root: H256) -> bool {
+        matches!(
+            self.api_block_summary(&root),
+            Ok(Some(summary)) if summary.fork < ForkName::Bellatrix
+        )
+    }
+
+    /// The gloas block whose payload verdict the finalized block's flag is
+    /// read from: the latest FULL payload the finalized block builds on.
+    ///
+    /// `None` when there is no such verdict to keep: the store is lean, the
+    /// finalized block is pre-gloas, the payload it builds on is a pre-gloas
+    /// block's (which the optimistic set and its persisted record answer
+    /// for), it is an anchor with nothing stored below it, or it (or the
+    /// finalized checkpoint) cannot be read.
+    ///
+    /// That block is below the finalized one, where finality prunes scratch
+    /// verdicts and neither a resume's reseeding nor a `VALID` answer's walk
+    /// reaches. So the prune keeps its scratch verdict, and the chain actor
+    /// seeds it on resume and validates it by name
+    /// ([`Self::beacon_finalized_execution_base`]).
+    pub fn beacon_finalized_payload_base(&self) -> Option<H256> {
+        if self.chain != Chain::Beacon {
+            return None;
+        }
+        let finalized = self.try_latest_finalized()?.root;
+        self.gloas_payload_base(finalized)
+    }
+
+    /// The block whose payload the finalized block builds on, when that block
+    /// is below the finalized one: [`Self::beacon_finalized_payload_base`]'s
+    /// gloas block or, at the fork boundary, the last pre-gloas block, whose
+    /// flag the optimistic set answers for until finality's sweep drops it,
+    /// and its persisted record after.
+    ///
+    /// Every walk a `VALID` answer starts stops at the finalized block, one
+    /// payload above this one, so the chain actor validates it by name.
+    /// `None` when the store is lean, the finalized block is pre-gloas (its
+    /// payload is its own, which those walks reach), it is an anchor with
+    /// nothing stored below it, or it (or the finalized checkpoint) cannot be
+    /// read.
+    pub fn beacon_finalized_execution_base(&self) -> Option<H256> {
+        if self.chain != Chain::Beacon {
+            return None;
+        }
+        let finalized = self.try_latest_finalized()?.root;
+        match self.finalized_verdict_source(finalized) {
+            VerdictSource::PayloadVerdict(base) => Some(base),
+            VerdictSource::OptimisticSet(base) => (base != finalized).then_some(base),
+            VerdictSource::Settled | VerdictSource::Unknown => None,
+        }
+    }
+
+    /// [`Self::beacon_finalized_payload_base`] for a finalized root the
+    /// caller already holds.
+    pub(crate) fn gloas_payload_base(&self, finalized: H256) -> Option<H256> {
+        match self.finalized_verdict_source(finalized) {
+            VerdictSource::PayloadVerdict(base) => Some(base),
+            VerdictSource::OptimisticSet(_) | VerdictSource::Settled | VerdictSource::Unknown => {
+                None
+            }
+        }
+    }
+
+    /// [`Self::verdict_source`] for the finalized block, remembered per
+    /// finalized root.
+    ///
+    /// Finality's sweep runs on every tick and every import and needs this to
+    /// know which verdict to keep, and every answer for a block at or below
+    /// finality reads it. The walk decodes at least one block, so it is done
+    /// once per finalized block rather than each time, and what is remembered
+    /// names the entry to read with no further lookup. The answer follows
+    /// from the stored blocks alone, so it does not change while the
+    /// finalized root does not. An `Unknown` is not remembered: it is a
+    /// failed read, which a later one may not repeat.
+    ///
+    /// A lean store has no payload to read a flag from, and its blocks decode
+    /// through readers that panic on a failed read, so it answers `Unknown`
+    /// without reading anything: the walk would reach the same answer.
+    fn finalized_verdict_source(&self, finalized: H256) -> VerdictSource {
+        if self.chain != Chain::Beacon {
+            return VerdictSource::Unknown;
+        }
+        if let Some((root, source)) = self.beacon.lock().unwrap().finalized_verdict_source
+            && root == finalized
+        {
+            return source;
+        }
+        let source = self.verdict_source(finalized);
+        if source != VerdictSource::Unknown {
+            self.beacon.lock().unwrap().finalized_verdict_source = Some((finalized, source));
+        }
+        source
+    }
+
+    /// Where `root`'s flag is read from.
+    ///
+    /// A pre-gloas block is its own payload. A gloas block walks back through
+    /// the blocks whose payload branch the child skipped (`Empty`) until it
+    /// reaches the FULL payload the chain actually builds on, which is a
+    /// gloas block's or, at the fork boundary, a pre-gloas one's.
+    fn verdict_source(&self, root: H256) -> VerdictSource {
         let mut current = root;
         loop {
             let Some(link) = self.payload_link_or_derived(current) else {
-                return true;
+                return VerdictSource::Unknown;
             };
             if !link.is_gloas() {
-                return self.pre_gloas_payload_not_valid(current);
+                return VerdictSource::OptimisticSet(current);
             }
             let parent = match self.get_signed_block(&current) {
                 Ok(Some(block)) => block.parent_root(),
-                Ok(None) | Err(_) => return true,
+                Ok(None) | Err(_) => return VerdictSource::Unknown,
             };
             match link.parent_status() {
-                Some(PayloadStatus::Full) => return self.payload_is_not_valid(parent),
+                Some(PayloadStatus::Full) => {
+                    return match self.payload_link_or_derived(parent) {
+                        Some(BlockPayloadLink::PreGloas) => VerdictSource::OptimisticSet(parent),
+                        Some(BlockPayloadLink::Gloas { .. }) => {
+                            VerdictSource::PayloadVerdict(parent)
+                        }
+                        None => VerdictSource::Unknown,
+                    };
+                }
                 Some(PayloadStatus::Empty) => current = parent,
                 // A pending parent status never comes out of a block's own bid.
-                Some(PayloadStatus::Pending) | None => return false,
+                Some(PayloadStatus::Pending) | None => return VerdictSource::Settled,
             }
         }
+    }
+
+    /// Whether `root` is a block the finalized one descends from: a stored
+    /// block at a lower slot, on the branch of the canonical index that the
+    /// finalized block is on too.
+    ///
+    /// The slot alone is not enough. A block of a fork that lost stays stored
+    /// after finality passes its slot, and can be asked for by root. The
+    /// finalized chain's verdict says nothing about its payloads.
+    ///
+    /// The index holds one root per slot on the branch ending at the stored
+    /// head. That is the finalized block's branch only once the head has
+    /// followed finality there: an import moves the finalized checkpoint
+    /// first and recomputes the head after, and in between the index still
+    /// names the old head's branch, which the finalized block may not be on.
+    /// So the index has to name the finalized block as well, and that is
+    /// asked first: an index that held the finalized block when it was read
+    /// holds nothing but its ancestors below it from then on, since no later
+    /// head leaves a finalized block's branch.
+    ///
+    /// The slots come from the blocks' summaries ([`Self::api_block_summary`],
+    /// which decodes the block only when none is indexed), as every Beacon
+    /// API path reads a block's slot, so a response answered from the index
+    /// alone never needs the block's own row.
+    ///
+    /// `Ok(false)` when either block is not stored or the index names either
+    /// one differently or not at all (a slot below its first row included),
+    /// which leaves `root` to be judged on its own. An error when a summary,
+    /// a block row read in its place, or an index row cannot be read or does
+    /// not decode: whether `root` is such a block is then unknown, which is
+    /// not the same as knowing it is not.
+    fn is_finalized_ancestor(&self, root: H256, finalized: H256) -> Result<bool, Error> {
+        let (Some(block), Some(finalized_block)) = (
+            self.api_block_summary(&root)?,
+            self.api_block_summary(&finalized)?,
+        ) else {
+            return Ok(false);
+        };
+        let (slot, finalized_slot) = (block.slot, finalized_block.slot);
+        if slot >= finalized_slot {
+            return Ok(false);
+        }
+        // The finalized block's row first, for the reason given above.
+        let at_finalized = self.canonical_root_at_slot(finalized_slot)?;
+        let at_block = self.canonical_root_at_slot(slot)?;
+        Ok(at_finalized == Some(finalized) && at_block == Some(root))
     }
 
     /// `root`'s payload link: the one fork choice recorded, or one derived
@@ -435,7 +693,7 @@ impl Store {
     /// persisted verdict, or with none, whether the block is off the
     /// finalized chain. A read that fails is optimistic.
     fn below_finality_verdict(&self, root: H256) -> Option<bool> {
-        let Ok(finalized) = self.latest_finalized() else {
+        let Some(finalized) = self.try_latest_finalized() else {
             return Some(true);
         };
         let Ok(Some(summary)) = self.api_block_summary(&root) else {
@@ -450,10 +708,16 @@ impl Store {
         }
         match self.api_execution_verdict(&root) {
             Ok(Some(verdict)) => Some(verdict != ExecutionVerdict::Valid),
+            // `Store::is_beacon_block_finalized`'s rule, applied to the
+            // checkpoint read above: that function reads it again, through a
+            // reader that panics when the read fails. Its slot condition
+            // already holds here.
             Ok(None) => Some(
-                !self
-                    .is_beacon_block_finalized(&root, summary.slot)
-                    .unwrap_or(false),
+                root != finalized.root
+                    && !matches!(
+                        self.canonical_root_at_slot(summary.slot),
+                        Ok(Some(canonical)) if canonical == root
+                    ),
             ),
             Err(_) => Some(true),
         }

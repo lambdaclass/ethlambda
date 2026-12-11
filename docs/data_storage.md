@@ -462,7 +462,7 @@ directory and never reads them, and no existing row changes.
 | `beacon_api/v1/slot/<slot be>/<root>` | empty: every admitted block at a slot, any branch | same batch |
 | `beacon_api/v1/parent/<parent>/<slot be>/<root>` | empty: every admitted child of a block | same batch |
 | `beacon_api/v1/state/<state root>` | `StateLocation`: the block whose stored state it is (or is advanced from), the state's slot, block post-state or advanced | in the state writer's batch for that state; visible before the commit from an in-memory map |
-| `beacon_api/v1/execution/<root>` | `ExecutionVerdict`: not validated, valid, invalid | when the optimistic set or the gloas verdict map records one, and on validation, carried to the ancestors the validated payload builds on; a `VALID` is never downgraded to not validated |
+| `beacon_api/v1/execution/<root>` | `ExecutionVerdict`: not validated, valid, invalid | when the optimistic set or the gloas verdict map records one, and on validation, carried to the ancestors the validated payload builds on; a `VALID` or `INVALID` is never downgraded to not validated |
 | `beacon_api/v1/execution_promotion_cursor` | the root an unfinished `valid` promotion resumes from (32 bytes); absent when none is unfinished | with the `valid` rows of the promotion that stopped, in one batch |
 | `beacon_api/v1/pending_proposer/<slot be><proposer be>` | the roots of the blocks parked before import for that slot and proposer, at most two (32 or 64 bytes); empty when an earlier row did not read, which reads as unknown | in `insert_pending_block`'s own batch, for a block at or above the finalized slot; range-deleted below it once finality moves |
 | `beacon_api/v1/pending_proposer_tracked` | `1` when the directory was created with the `pending_proposer` rows; otherwise the slot (8 bytes, big-endian) through which blocks an older build parked may have none | with the first metadata of a new beacon directory; at the first resume of a directory an older build wrote |
@@ -701,7 +701,18 @@ The execution client's verdict on each reloaded payload is in-memory scratch
 too, so the chain actor seeds one at startup: `SYNCING` when an execution
 client is configured, so its first `forkchoiceUpdated` `VALID` for the head
 promotes them, and `VALID` without one, as the follower trusts every envelope it
-applies then. The head node's payload status (`Store::head_payload_status`) is
+applies then. A payload whose persisted record says `invalid` is seeded
+`INVALID` either way, so no later `VALID` answer promotes it, and one whose
+record cannot be read is seeded `SYNCING` either way, in the scratch alone:
+its record is left as it is, so a later restart reads it the same way. A
+verified payload above finality recorded `invalid` is one whose condemnation
+a crash cut short, so startup finishes it: its envelope row is deleted and
+the blocks built on its payload leave `LiveChain`, as they would have. A
+payload whose condemnation finished before the restart has no envelope row
+left to reload, so startup also reads the persisted record of every gloas
+block in `LiveChain`, and one recorded `invalid` is seeded `INVALID` in the
+scratch alone: envelope admission reads the scratch, so without it a copy of
+the refused envelope would be verified again. The head node's payload status (`Store::head_payload_status`) is
 likewise not stored; it is unknown until the first head computation after a
 restart, and the envelope by-range server withholds the head's envelope until it
 is known.
