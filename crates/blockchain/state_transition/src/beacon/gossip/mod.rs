@@ -103,7 +103,9 @@ pub enum QueueReason {
     /// the chain actor holds it until then. An `Ignore` here would drop it
     /// instead, and it would come back only when a child named it.
     ParentPayloadUnverified,
-    /// A PQ block on a pre-fork parent whose state cannot be advanced through the fork cheaply.
+    /// A PQ block on a pre-fork parent with no PQ state at hand to check its
+    /// signature against: the head state is not cached, or advancing it
+    /// through the fork to the block's epoch is too long a walk.
     ///
     /// The import checks the signature instead.
     ForkStateUnavailable,
