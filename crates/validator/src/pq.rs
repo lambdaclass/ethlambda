@@ -811,8 +811,21 @@ pub fn indices_by_public_param<K: Copy + Eq + std::hash::Hash>(
         .collect()
 }
 
-/// Whether any key is registered: the network schedules PQ and this client
-/// derived its keys.
+/// Removes `pubkey`'s PQ key from the registry, so no later request signs with it.
+/// Neither its handle nor its request key finds it any more.
+/// The leaves it signed at stay in the leaf record.
+/// So the key signs none of them again if it is registered later in this process.
+pub fn unregister(pubkey: &BlsPubkey) {
+    let mut registry = registry().write().expect("PQ key registry poisoned");
+    let Some(key) = registry.by_bls.remove(pubkey) else {
+        return;
+    };
+    if registry.by_request.get(&key.request_key) == Some(pubkey) {
+        registry.by_request.remove(&key.request_key);
+    }
+}
+
+/// Whether any PQ key is registered in this process now.
 pub fn enabled() -> bool {
     !registry()
         .read()
@@ -862,10 +875,11 @@ impl Drop for Signing {
             .get_mut(&self.0)
             .expect("a signature is counted until it drops");
         *count -= 1;
+        // A wait is for a key's entry to go, so only its removal wakes one.
         if *count == 0 {
             counts.remove(&self.0);
+            in_flight.ended.notify_all();
         }
-        in_flight.ended.notify_all();
     }
 }
 
@@ -883,9 +897,14 @@ fn begin_signing(registry: &Registry, pubkey: &BlsPubkey) -> Option<(Arc<PqKey>,
     Some((key, Signing(*pubkey)))
 }
 
-/// Blocks until every signature of `pubkey`'s key counted before the call exists.
+/// Blocks until no signature of `pubkey`'s key is under way: until the key's
+/// count of signatures in flight is zero.
 /// A signature counts from its key's lookup in the registry, before it claims its leaf.
-/// A signature whose lookup comes after the call is not waited for.
+/// The count does not tell a signature begun before the call from one begun
+/// after it, so a caller that needs later signatures refused takes the key
+/// out of the registry first ([`unregister`]). Then none begins, and the
+/// wait ends once the ones already counted exist; without that, the count can
+/// reach zero and a new signature begin right after this returns.
 /// The leaves of the signatures waited for stay in the leaf record.
 pub fn wait_for_signatures(pubkey: &BlsPubkey) {
     let in_flight = in_flight();
@@ -897,16 +916,53 @@ pub fn wait_for_signatures(pubkey: &BlsPubkey) {
 }
 
 /// [`wait_for_signatures`] for each of `pubkeys`, on tokio's blocking pool.
-pub async fn finish_signatures(pubkeys: Vec<BlsPubkey>) {
+///
+/// An error when the wait could not be confirmed: the blocking task failed
+/// (it panicked, or the runtime is shutting down), so a signature of one of
+/// `pubkeys` may still be under way.
+pub async fn finish_signatures(pubkeys: Vec<BlsPubkey>) -> Result<(), String> {
     if pubkeys.is_empty() {
-        return;
+        return Ok(());
     }
-    let waited = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        fail_if_told(&pubkeys);
         pubkeys.iter().for_each(wait_for_signatures);
     })
-    .await;
-    if let Err(err) = waited {
-        warn!(%err, "Could not wait for the PQ signatures under way");
+    .await
+    .map_err(|err| format!("could not wait for the PQ signatures under way: {err}"))
+}
+
+/// The keys whose wait in [`finish_signatures`] fails the way a failed
+/// blocking task does, for the tests of a delete whose wait is not confirmed.
+#[cfg(test)]
+fn failing_waits() -> &'static Mutex<std::collections::HashSet<BlsPubkey>> {
+    static FAILING: OnceLock<Mutex<std::collections::HashSet<BlsPubkey>>> = OnceLock::new();
+    FAILING.get_or_init(Default::default)
+}
+
+/// Makes every later [`finish_signatures`] that waits for `pubkey` fail.
+#[cfg(test)]
+pub(crate) fn fail_wait_for(pubkey: BlsPubkey) {
+    failing_waits()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pubkey);
+}
+
+/// Panics, failing the blocking task it runs on, when one of `pubkeys` was
+/// given to [`fail_wait_for`]. The lock is let go first, so the panic does
+/// not poison it for the other tests' waits.
+#[cfg(test)]
+fn fail_if_told(pubkeys: &[BlsPubkey]) {
+    let told = {
+        let failing = failing_waits()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pubkeys.iter().any(|pubkey| failing.contains(pubkey))
+    };
+    if told {
+        panic!("injected failure of a wait for PQ signatures");
     }
 }
 
@@ -1688,8 +1744,8 @@ mod tests {
     #[test]
     fn a_wait_returns_once_the_keys_signatures_under_way_end() {
         open_test_leaf_record();
-        let pubkey = BlsPubkey([43; 48]);
-        derive_and_register(pubkey, &[43; 32], 0, None);
+        let pubkey = BlsPubkey([53; 48]);
+        derive_and_register(pubkey, &[53; 32], 0, None);
         let request = request(pubkey, slot_leaf(7, LEAF_OFFSET_PTC_ATTESTER), 3);
         let claimed = claim_batch(&context(), &[request])
             .pop()
@@ -1726,8 +1782,8 @@ mod tests {
     /// A wait is for one key: another key's signature under way does not hold it.
     #[test]
     fn a_wait_ignores_another_keys_signatures() {
-        let (pubkey, other) = (BlsPubkey([45; 48]), BlsPubkey([46; 48]));
-        derive_and_register(other, &[46; 32], 0, None);
+        let (pubkey, other) = (BlsPubkey([55; 48]), BlsPubkey([56; 48]));
+        derive_and_register(other, &[56; 32], 0, None);
         let held = hold_signature(&other).expect("a registered key");
         let (ended, waited) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
