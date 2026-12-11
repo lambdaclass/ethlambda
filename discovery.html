@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-63db3be4.js";
+            window.path_to_searchindex_js = "searchindex-59520b50.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -202,7 +202,7 @@ nodes share one host without a <code>--discovery.port</code> each.</p>
 <tbody>
 <tr><td><code>--discovery.enable</code></td><td><code>false</code></td><td><code>node</code> only: run discv5. <code>beacon</code> has no such flag and always runs it</td></tr>
 <tr><td><code>--discovery.port</code></td><td><code>9000</code> (<code>DEFAULT_DISCOVERY_PORT</code>)</td><td>UDP port for the discv5 socket</td></tr>
-<tr><td><code>--discovery.advertise-ip</code></td><td>bind address (<code>0.0.0.0</code>)</td><td>IP address to advertise in the ENR</td></tr>
+<tr><td><code>--discovery.advertise-ip</code></td><td>last record’s address, else bind address (<code>0.0.0.0</code>)</td><td>IP address to advertise in the ENR</td></tr>
 <tr><td><code>--discovery.target-peers</code></td><td><code>200</code></td><td>Peers this node holds: the dial loop’s cutoff, and on <code>beacon</code> the connection limits too</td></tr>
 </tbody>
 </table>
@@ -220,15 +220,22 @@ an explicit <code>--discovery.port</code> each, the same way they already need a
 <code>--gossipsub-port</code>. Neither check applies to a <code>node</code> without
 <code>--discovery.enable</code>, since it binds no discovery socket and publishes no ENR.</p>
 <p>The discv5 socket always binds the wildcard <code>0.0.0.0</code>, since that is where we
-listen, not where peers should dial us. Without <code>--discovery.advertise-ip</code> the
-published ENR inherits that same <code>0.0.0.0</code>, which is not a dialable address:
-set the flag to <code>127.0.0.1</code> for a local devnet or to the host’s public address
-so the ENR is usable as soon as it is published. Left unset, or set to an
-unspecified address (<code>0.0.0.0</code>, <code>::</code>), discv5’s PONG-based IP voting replaces
-the advertised address once peers’ responses agree on what the node’s external
-address looks like. Set to a real address, the flag wins and voting cannot
-overwrite it: naming an address is the operator saying they know better than
-the vote.</p>
+listen, not where peers should dial us. Without <code>--discovery.advertise-ip</code>, or
+with it set to an unspecified address (<code>0.0.0.0</code>, <code>::</code>), the published ENR
+starts from the address of the last record this node served, when the data
+directory holds one that this node key signed and that names a real address in
+the socket’s family (see <a href="#the-enr">The ENR</a>). Otherwise, as on a first start,
+it inherits the bind address, <code>0.0.0.0</code>, which is not a dialable address: set
+the flag to <code>127.0.0.1</code> for a local devnet or to the host’s public address so
+the ENR is usable as soon as it is published. An unspecified address given to
+the flag names no address, so it is never published as such: <code>::</code> on the IPv4
+socket would put an <code>ip6</code> entry in the record that IP voting, which ignores a
+vote from the other address family, could never replace. Either way discv5’s
+PONG-based IP voting stays on and replaces the advertised address once peers’
+responses agree on what the node’s external address looks like, so a resumed
+address that has gone stale is corrected the way a <code>0.0.0.0</code> one is. Set to a
+real address, the flag wins and voting cannot overwrite it: naming an address
+is the operator saying they know better than the vote.</p>
 <h2 id="the-enr"><a class="header" href="#the-enr">The ENR</a></h2>
 <p>The layout follows the discovery domain of the beacon-chain
 <a href="https://github.com/ethereum/consensus-specs/blob/master/specs/phase0/p2p-interface.md">phase0 p2p interface spec</a>.</p>
@@ -239,7 +246,7 @@ the vote.</p>
 </thead>
 <tbody>
 <tr><td><code>id</code></td><td><code>v4</code></td></tr>
-<tr><td><code>ip</code></td><td><code>--discovery.advertise-ip</code>, or the bind address (<code>0.0.0.0</code>) if unset</td></tr>
+<tr><td><code>ip</code></td><td><code>--discovery.advertise-ip</code>; if unset or unspecified, the address this node’s last record carried (see below), else the bind address (<code>0.0.0.0</code>)</td></tr>
 <tr><td><code>udp</code></td><td><code>--discovery.port</code></td></tr>
 <tr><td><code>quic</code></td><td><code>--gossipsub-port</code>, the libp2p QUIC listener; omitted when <code>0</code></td></tr>
 <tr><td><code>tcp</code></td><td><code>--gossipsub-port</code>, the libp2p TCP listener; omitted when <code>0</code></td></tr>
@@ -266,20 +273,82 @@ a <code>0</code> either way, matching every reader’s rule that <code>0</code> 
 discv5 queries. If IP voting later changes our external address, ethrex edits and
 re-signs that record rather than rebuilding one, so the consensus entries survive
 the bump; only the sequence number and <code>ip</code> move.</p>
-<p><code>/eth/v1/node/identity</code> reports the record discovery serves <em>now</em>, not the one
-logged at startup. ethrex writes every record it re-signs into a shared mirror
-(<code>SharedLocalNode</code>) it was started with, and the endpoint reads through that
-(<code>discovery::LocalEnr</code>), so what the Beacon API reports and what peers get over
-discv5 are the same bytes even after IP voting. The endpoint’s multiaddrs are
-built from that same read, the way a peer reading the record would dial it, so
-they follow IP voting too.</p>
-<p>The other direction is not possible yet: nothing on this side can change the
-record discovery serves. ethrex’s discovery protocol has no message that edits
-the local record. Its only consumer-driven edit is the EIP-2124 <code>eth</code> entry
-(an execution-chain fork id), not the <code>eth2</code> entry a fork-digest boundary moves,
-and writing into the mirror does nothing, since discovery serves its own copy and
-overwrites the mirror on its next edit. See the next section for what that costs
-at a boundary.</p>
+<p>The record lives in one slot shared with ethrex (<code>SharedLocalNode</code>, an
+<code>ArcSwap</code>), and that slot is the only copy: discovery reads it for every PING,
+PONG, NODES and handshake it sends, and every edit swaps a whole new record in by
+compare-and-swap. Nothing takes a lock.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Who</th><th>Reads or edits</th><th>How</th></tr>
+</thead>
+<tbody>
+<tr><td>discv5 IP voting</td><td>the <code>ip</code> (or <code>ip6</code>) entry</td><td>ethrex, internally</td></tr>
+<tr><td>A fork-digest boundary</td><td>the <code>eth2</code> entry</td><td><code>discovery::LocalEnrWriter::publish_fork_id</code>, from <code>beacon::transition::apply</code></td></tr>
+<tr><td><code>/eth/v1/node/identity</code></td><td>reads the whole record</td><td><code>discovery::LocalEnr</code></td></tr>
+</tbody>
+</table>
+</div>
+<p><code>/eth/v1/node/identity</code> therefore reports the record discovery serves <em>now</em>, not
+the one logged at startup, so what the Beacon API reports and what peers get over
+discv5 are the same bytes after IP voting and after a boundary alike. The
+endpoint’s multiaddrs are built from that same read, the way a peer reading the
+record would dial it, so they follow IP voting too.</p>
+<p>An edit is re-signed with <code>seq</code> bumped once, and discovery advertises the new
+<code>seq</code> in its next PING or PONG, which is what sends peers back for the record. If
+IP voting swaps a record in between an edit’s read and its swap, the edit is
+re-applied on top of that record rather than overwriting it, so both survive.
+<code>publish_fork_id</code> is offered the schedule’s <code>ENRForkID</code> on every call of
+<code>apply</code>, boundary or not, and edits only when the served entry differs: a
+needless <code>seq</code> bump would send every peer back for an identical record.</p>
+<p>The writer holds the node key the record is signed with, so it stays inside the
+p2p crate; the RPC server gets only the read side.</p>
+<p>The record starts each boot at <code>seq</code> = the current time in milliseconds, not at
+a constant. A peer identifies a record by (node id, seq) and takes a replacement
+only at a strictly higher <code>seq</code>, so a restart that began again from a constant
+would serve a record behind the one peers cached from the previous run (which
+IP voting and every boundary bumped), and they would keep the cached copy, stale
+<code>eth2</code>, address and all. The same goes for an upgrade that changes which entries
+the record carries. The clock clears the previous run in every ordinary case:
+that run would have had to edit its record more than once per millisecond of
+uptime to pass it. The node also keeps the record it last served (the
+<code>local_enr</code> row of its data directory) and signs the next one above that
+record’s <code>seq</code>, so a clock that reads earlier than it did then does not put the
+new record behind. The P2P actor writes the row when it starts, whenever a dial
+tick or a fork boundary’s <code>eth2</code> republish finds the record’s <code>seq</code> has moved,
+and once more on a graceful shutdown, after stopping discovery, so an IP vote
+after the last tick is kept too. The shutdown waits at most 2 s for discovery
+to stop; that limit bounds the wait, not the write that follows it. Discovery
+normally stops well within it, and then no vote can follow the save. If it has
+not stopped by then, it is left to stop with the process and the save still
+runs, with the record as it stands, so a concurrent IP vote can still race with
+the save or land after it. A write that fails is logged and does not stop the
+node, and the record stays unsaved: a fork boundary or the shutdown save tries
+it again at once, while dial ticks, which run up to 50 times a second, wait 30 s
+after a failed write before trying again, so a disk that refuses writes is not
+retried (and warned about) on every tick.</p>
+<p>No record starts above <code>u64::MAX - 1_000_000</code>. Every edit re-signs the record
+at <code>seq + 1</code>, and ethrex refuses an edit that would take <code>seq</code> past <code>u64::MAX</code>,
+so a record at the top could never be edited again: IP voting would keep
+failing, and peers would keep reading the old address and, after the next
+boundary, the old <code>eth2</code> entry. A single process would have to edit its record
+a million times to climb from the highest start to the top. A kept record at
+<code>u64::MAX - 1_000_000</code> or above therefore leaves no <code>seq</code> to start at, and the
+node refuses to start, naming the remedy: a new node key, whose records start
+from the clock again. Only a record this node signed counts, so in practice
+only a run under a clock read far in the future gets there.</p>
+<p>The kept record is also where a node started without <code>--discovery.advertise-ip</code>
+gets its first address from. Such a node does not know its address until IP
+voting finds it, and a first record at the bind address (<code>0.0.0.0</code>), being
+newer, would replace the voted record peers held from the previous run with one
+they cannot dial. So the new record starts from the address the last one
+carried. If the address has changed since, voting replaces it as it would at
+runtime. A first start has no record to take one from and starts at the bind
+address, and so does a start under another node key, one whose kept record
+cannot be read, does not decode or does not verify, or one whose discovery
+socket is bound on the other address family. An address the operator names
+with <code>--discovery.advertise-ip</code> is never replaced by the kept one; an
+unspecified one (<code>0.0.0.0</code>, <code>::</code>) names none, and counts as unset.</p>
 <h2 id="which-peers-get-dialed"><a class="header" href="#which-peers-get-dialed">Which peers get dialed</a></h2>
 <p>A discovered peer is admitted only if:</p>
 <ul>
@@ -290,10 +359,9 @@ at a boundary.</p>
 <p>The digest compared against is the caller’s, not a constant: lean passes its
 hardcoded dummy and <code>beacon</code> passes the digest it derived at startup and moves
 it at each fork-digest boundary, so one admission policy serves both chains. The
-record this node serves is not refreshed at a boundary (ethrex’s
-<code>DiscoveryServer</code> offers no way to edit it at runtime; see <a href="#the-enr">The ENR</a>),
-so its <code>eth2</code> entry keeps the startup digest until a restart; see
-<a href="./beacon_wire.html#the-fork-digest">beacon_wire.md</a>.</p>
+record this node serves moves with it: the same call republishes its <code>eth2</code>
+entry (see <a href="#the-enr">The ENR</a>), so a peer running these rules keeps admitting
+the node after a boundary.</p>
 <p>A differing <code>next_fork_version</code> or <code>next_fork_epoch</code> is <em>not</em> grounds for
 rejection: the spec permits connecting to a peer that is incompatible with an
 upcoming fork but compatible now.</p>
@@ -477,9 +545,12 @@ file or in a network’s own list, built-in or loaded. An entry given to
 or would be dropped here, is a startup error naming it, since the operator
 typed it to reach that peer (see
 <a href="./cli.html#bootnodes-on-beacon">the CLI reference</a>).</p>
-<p>The ENR a node logs at startup is only useful to a peer if that node was
-started with a real <code>--discovery.advertise-ip</code>.
-Copying an ENR built from the default <code>0.0.0.0</code> into another node’s bootnode
+<p>The ENR a node logs at startup is only useful to a peer if it names an
+address that reaches the node, which only a real <code>--discovery.advertise-ip</code>
+guarantees. Without the flag, a restart’s ENR carries the address its last
+record had (see <a href="#the-enr">The ENR</a>), which may have changed since and stays
+wrong until IP voting corrects it, and a first start’s carries the bind address
+<code>0.0.0.0</code>. Copying an ENR built from <code>0.0.0.0</code> into another node’s bootnode
 list produces a <code>udp</code>/<code>quic</code>/<code>tcp</code> target that cannot be dialed, since <code>0.0.0.0</code>
 names no reachable host. Set <code>--discovery.advertise-ip</code> before pointing other
 nodes at this one’s ENR: <code>127.0.0.1</code> on a local devnet, or the host’s public
@@ -547,21 +618,6 @@ another network’s infrastructure is a configuration mistake, and the unbounded
 redial is what keeps a devnet’s own bootnode reachable across its restarts.
 Splitting the flag into initial peers, dialed once, and bootnodes, seeded into
 discv5, is the real fix and is left to a follow-up.</p>
-<h3 id="an-upgrades-new-enr-entries-are-invisible-to-peers-that-stayed-up"><a class="header" href="#an-upgrades-new-enr-entries-are-invisible-to-peers-that-stayed-up">An upgrade’s new ENR entries are invisible to peers that stayed up</a></h3>
-<p>The record is signed at ethrex’s <code>INITIAL_ENR_SEQ</code>, a constant. A peer
-identifies a record by (node id, seq) and accepts a replacement only at a
-strictly higher seq, and ethrex’s WHOAREYOU responder does not even send the
-record when the requester’s <code>enr_seq</code> already matches. So when an ethlambda
-release changes which entries it publishes, as adding <code>tcp</code> did, a peer holding
-the previous record under the same seq keeps it: the new entries reach only
-peers that meet this node for the first time.</p>
-<p>A fixed local floor above <code>INITIAL_ENR_SEQ</code> does not close this. ethrex re-signs
-the record at <code>seq + 1</code> whenever discv5’s IP voting moves the advertised
-address, so a node behind NAT may already be serving a seq above any constant
-the code could pick, which is exactly the case the floor was meant to cover.
-Closing it needs a seq that grows without bound across restarts: a persisted
-counter bumped on every content change, or one derived from the wall clock at
-startup, which is what several beacon clients do.</p>
 <h3 id="one-lean-devnet-is-not-separated-from-another"><a class="header" href="#one-lean-devnet-is-not-separated-from-another">One lean devnet is not separated from another</a></h3>
 <p>The spec’s <code>fork_digest</code> is derived from genesis, so it separates one chain from
 another. Lean’s is the hardcoded cross-client dummy <code>0x12345678</code>, and lean

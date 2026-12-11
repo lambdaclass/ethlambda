@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-63db3be4.js";
+            window.path_to_searchindex_js = "searchindex-59520b50.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -456,6 +456,7 @@ different checkpoints.</p>
 <tr><td><code>validator_custody_count</code></td><td><code>u64</code></td><td>beacon</td><td>Highest custody group count attached validators have required; only ever raised, absent until one has (see <a href="beacon_wire.html#validator-custody">Validator custody</a>)</td></tr>
 <tr><td><code>custodied_group_count</code></td><td><code>u64</code></td><td>beacon</td><td>Custody groups whose columns the last start held (its sampling size); written with <code>custody_since_slot</code>, just before the chain actor spawns</td></tr>
 <tr><td><code>custody_since_slot</code></td><td><code>u64</code></td><td>beacon</td><td>First slot from which every column of <code>custodied_group_count</code> is held; <code>Status</code> reports it when later than the anchor</td></tr>
+<tr><td><code>local_enr</code></td><td>RLP <code>NodeRecord</code></td><td>both</td><td>The ENR this node last served over discovery, written when the P2P actor starts, when a dial tick or a fork boundary’s <code>eth2</code> republish finds the served record’s <code>seq</code> moved, and on a graceful shutdown; a restart starts its record from this one’s address and above its <code>seq</code> (see <a href="discovery.html">Peer discovery</a>). Absent until discovery has run</td></tr>
 </tbody>
 </table>
 </div>
@@ -610,7 +611,7 @@ directory and never reads them, and no existing row changes.</p>
 <tr><td><code>beacon_api/v1/slot/&lt;slot be&gt;/&lt;root&gt;</code></td><td>empty: every admitted block at a slot, any branch</td><td>same batch</td></tr>
 <tr><td><code>beacon_api/v1/parent/&lt;parent&gt;/&lt;slot be&gt;/&lt;root&gt;</code></td><td>empty: every admitted child of a block</td><td>same batch</td></tr>
 <tr><td><code>beacon_api/v1/state/&lt;state root&gt;</code></td><td><code>StateLocation</code>: the block whose stored state it is (or is advanced from), the state’s slot, block post-state or advanced</td><td>in the state writer’s batch for that state; visible before the commit from an in-memory map</td></tr>
-<tr><td><code>beacon_api/v1/execution/&lt;root&gt;</code></td><td><code>ExecutionVerdict</code>: not validated, valid, invalid</td><td>when the optimistic set or the gloas verdict map records one, and on validation, carried to the ancestors the validated payload builds on; a <code>VALID</code> is never downgraded to not validated</td></tr>
+<tr><td><code>beacon_api/v1/execution/&lt;root&gt;</code></td><td><code>ExecutionVerdict</code>: not validated, valid, invalid</td><td>when the optimistic set or the gloas verdict map records one, and on validation, carried to the ancestors the validated payload builds on; a <code>VALID</code> or <code>INVALID</code> is never downgraded to not validated</td></tr>
 <tr><td><code>beacon_api/v1/execution_promotion_cursor</code></td><td>the root an unfinished <code>valid</code> promotion resumes from (32 bytes); absent when none is unfinished</td><td>with the <code>valid</code> rows of the promotion that stopped, in one batch</td></tr>
 <tr><td><code>beacon_api/v1/pending_proposer/&lt;slot be&gt;&lt;proposer be&gt;</code></td><td>the roots of the blocks parked before import for that slot and proposer, at most two (32 or 64 bytes); empty when an earlier row did not read, which reads as unknown</td><td>in <code>insert_pending_block</code>’s own batch, for a block at or above the finalized slot; range-deleted below it once finality moves</td></tr>
 <tr><td><code>beacon_api/v1/pending_proposer_tracked</code></td><td><code>1</code> when the directory was created with the <code>pending_proposer</code> rows; otherwise the slot (8 bytes, big-endian) through which blocks an older build parked may have none</td><td>with the first metadata of a new beacon directory; at the first resume of a directory an older build wrote</td></tr>
@@ -831,7 +832,18 @@ pruned; rows outside the window are simply not read.</p>
 too, so the chain actor seeds one at startup: <code>SYNCING</code> when an execution
 client is configured, so its first <code>forkchoiceUpdated</code> <code>VALID</code> for the head
 promotes them, and <code>VALID</code> without one, as the follower trusts every envelope it
-applies then. The head node’s payload status (<code>Store::head_payload_status</code>) is
+applies then. A payload whose persisted record says <code>invalid</code> is seeded
+<code>INVALID</code> either way, so no later <code>VALID</code> answer promotes it, and one whose
+record cannot be read is seeded <code>SYNCING</code> either way, in the scratch alone:
+its record is left as it is, so a later restart reads it the same way. A
+verified payload above finality recorded <code>invalid</code> is one whose condemnation
+a crash cut short, so startup finishes it: its envelope row is deleted and
+the blocks built on its payload leave <code>LiveChain</code>, as they would have. A
+payload whose condemnation finished before the restart has no envelope row
+left to reload, so startup also reads the persisted record of every gloas
+block in <code>LiveChain</code>, and one recorded <code>invalid</code> is seeded <code>INVALID</code> in the
+scratch alone: envelope admission reads the scratch, so without it a copy of
+the refused envelope would be verified again. The head node’s payload status (<code>Store::head_payload_status</code>) is
 likewise not stored; it is unknown until the first head computation after a
 restart, and the envelope by-range server withholds the head’s envelope until it
 is known.</p>

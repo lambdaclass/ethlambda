@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-63db3be4.js";
+            window.path_to_searchindex_js = "searchindex-59520b50.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -611,8 +611,13 @@ epoch). A slot before the head, or past the wall clock, is a <code>400</code>. A
 optimistic head is a <code>503</code>: the Beacon API requires one whenever the
 answer’s <code>beacon_block_root</code> has not been validated by the execution client,
 and the head is always that root here. So is every request on a node run
-without an execution client, whose blocks are never marked optimistic
-because nothing validates them. A query without a <code>slot</code>, or with a value
+without an execution client: nothing validates a payload there, and the
+blocks it imports are never marked optimistic, so the optimistic check
+alone would pass a block nobody checked. Some blocks still read optimistic
+on such a node, from records a run with an execution client left: a
+persisted <code>INVALID</code> verdict or one that cannot be read, or a pre-gloas
+block’s <code>NOT_VALIDATED</code> one (a restart puts such a block in the unfinalized
+window back in the optimistic set). A query without a <code>slot</code>, or with a value
 that is not an unsigned integer, is a <code>400</code> in the Beacon API’s
 <code>{code, message}</code> shape. A node with no head block yet answers <code>503</code>.
 Those checks need no state and run first. The answer is computed on a
@@ -1376,7 +1381,81 @@ it steps back to the parent and repeats. A pre-gloas block on the way reads
 the optimistic set. The block’s own payload does not count, so a withheld
 payload does not make the chain look unverified.</li>
 </ul>
-<p>Pre-gloas responses are unchanged. <code>Store::is_beacon_block_optimistic</code> and
+<p>Each verdict is kept twice. The <strong>scratch</strong> records (the optimistic set, and
+the gloas verdict map) are what the chain actor works from, and finality’s
+sweep prunes both below the finalized slot. The <strong>persisted</strong> record
+(<code>beacon_api/v1/execution/&lt;root&gt;</code>) is written whenever a scratch record is
+(but for two restart seeds that leave that record as it is: a payload whose
+record cannot be read, and a payload whose record already says <code>INVALID</code>
+and whose envelope is gone), survives that prune and a restart, is never
+moved from <code>VALID</code> or <code>INVALID</code> back to not validated, and is carried down
+by <code>Store::promote_durable_ancestors</code> when a
+payload above it is validated, in walks of bounded length that the next
+<code>VALID</code> answer resumes (see <code>docs/data_storage.md</code>). The two rules above read
+them in this order:</p>
+<ul>
+<li>a <strong>pre-gloas</strong> block’s payload is optimistic while the optimistic set
+holds it, or when its persisted record is <code>INVALID</code> or cannot be read.
+Otherwise a block above the finalized slot is not optimistic (the set is
+authoritative there, so a block with no persisted record reads as it
+always did), nor is a block from before bellatrix. At or below the
+finalized slot the persisted record decides: <code>VALID</code> is not optimistic,
+<code>NOT_VALIDATED</code> is, and with no record a block on the finalized chain is
+not and one off it is;</li>
+<li>a <strong>gloas</strong> payload reads its scratch verdict while the map holds one,
+then its persisted record; anything but <code>VALID</code>, no record included, is
+optimistic, since a stored envelope is no proof the execution client ever
+judged it.</li>
+</ul>
+<p>At and below finality the block rule picks the payload differently:</p>
+<ul>
+<li>the <strong>finalized block</strong> reads the payload it builds on like any other block.
+That payload is below the finalized block. A gloas one’s scratch verdict is
+the one entry finality’s prune keeps below its bound, beside the finalized
+block’s own (which a skipped epoch boundary also leaves below the bound, and
+which a child on its FULL branch reads), and a restart seeds it
+(<code>NOT_VALIDATED</code> with an execution client, <code>VALID</code> without; <code>INVALID</code>
+whatever the client when its persisted record says so, and
+<code>NOT_VALIDATED</code> when that record cannot be read, which the seed then
+leaves as it is). At the fork
+boundary it is the last pre-gloas block’s, which the optimistic set holds
+until the sweep prunes it, after which its persisted record answers. Either
+way the walk a <code>VALID</code> answer starts stops at the finalized block, one
+payload above this one, so it is validated by name: when the last block of
+the validated chain builds on it, or when the answer names its hash, which
+is the head hash of a head with no FULL payload from the finalized block
+up. Validating it records <code>VALID</code> in both records (taking a pre-gloas block
+out of the optimistic set) and carries the verdict to the payloads below
+it; a later <code>VALID</code> answer naming it again resumes a carry the bound cut
+short. A payload found <code>INVALID</code> is never validated this way, and nor is
+a gloas one whose persisted record cannot be read, which may hold that
+refusal: both records stay as they are;</li>
+<li>a <strong>block the finalized one descends from</strong>, gloas or not, answers with the
+finalized block’s flag, whatever its own records say. A payload’s
+ancestors are valid with it, so a finalized block that is not optimistic
+vouches for every block below it, persisted record or not. The other way
+round is the cautious reading: while the finalized block is optimistic, so
+is every block below it, one whose persisted record says <code>VALID</code> included,
+except a block from before bellatrix (phase0, altair), which carries no
+execution payload and is never optimistic. Whether a block is one the
+finalized block descends from is read from the blocks’ Beacon API
+summaries and the canonical index (below); when one of those rows cannot
+be read or does not decode, the block is optimistic rather than read on
+its own;</li>
+<li>a <strong>block of a fork that lost</strong>, which stays stored below finality and can
+be asked for by root, does not take that flag: the canonical index
+(<code>BlockRoots</code>) does not name it at its slot, so it is read on its own,
+through the persisted records once the sweep has pruned the scratch. A
+gloas one takes the verdict of the payload it builds on, read as above, so
+a gloas payload with no record leaves it optimistic; a pre-gloas one from
+bellatrix on is not optimistic only when its own record says <code>VALID</code>,
+since with no record it is off the finalized chain. The index follows the
+head, which an import recomputes after it has moved the finalized
+checkpoint, so the index must name the finalized block too before it is
+believed: until the head has followed finality, no block below the
+finalized one takes its flag.</li>
+</ul>
+<p>Pre-gloas responses are otherwise unchanged. <code>Store::is_beacon_block_optimistic</code> and
 <code>Store::is_beacon_payload_optimistic</code> (<code>ethlambda-storage</code>’s
 <code>execution_optimistic</code> module) implement the two rules, and every response
 that carries the flag goes through them, as do <code>/eth/v1/events</code>’s <code>head</code>,
@@ -1651,8 +1730,14 @@ finalized when it is at or below the finalized checkpoint’s slot <strong>and</
 canonical index names it there (or it is the finalized block). A block on a
 branch that lost is never finalized. <code>execution_optimistic</code> reads the
 execution client’s verdicts, which outlive the scratch memory that tracks
-them through finality and restarts in a persisted record; a block below
-finality with no record is optimistic only when it is off the finalized chain.</p>
+them through finality and restarts in a persisted record. Below finality, a
+block the finalized block descends from takes the finalized block’s flag
+whatever its own record says, so it is optimistic while the finalized block
+is, except a block from before bellatrix (phase0, altair), which carries no
+execution payload and is never optimistic. A block of a fork that lost is
+read on its own, and with no record a pre-gloas one from bellatrix on is
+optimistic (see
+“<code>execution_optimistic</code> under gloas” above).</p>
 <h3 id="admission-and-bounds"><a class="header" href="#admission-and-bounds">Admission and bounds</a></h3>
 <p>Heavy work is admitted through bounded gates (<code>beacon/admission.rs</code>), before
 it allocates or reaches the blocking pool, and a request that finds its gate
@@ -1812,8 +1897,11 @@ retry is a <code>503</code> while the pool still has no room).
 of the request, and the QUIC, TCP and discv5 multiaddrs that ENR advertises, all
 from one read of discovery’s own copy. Once discv5’s IP voting re-signs the
 record with the external address, the endpoint reports that record and its
-addresses rather than the startup ones. With <code>--discovery.advertise-ip</code> the
-record carries that address from the start. Without it, a node bound to
+addresses rather than the startup ones, and so it does after a fork boundary
+republishes the record’s <code>eth2</code> entry. With <code>--discovery.advertise-ip</code> the
+record carries that address from the start. Without it, a restart starts from
+the address its last record carried (see
+<a href="./discovery.html#the-enr">Peer discovery</a>), while a first start bound to
 <code>0.0.0.0</code> does not know the address peers reach it on: the ENR carries no usable
 IP and the multiaddrs are empty until IP voting supplies one. <code>metadata</code> is the
 <code>MetaData</code> the node answers peers with over req/resp, read at request time, so

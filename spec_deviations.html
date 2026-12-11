@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-63db3be4.js";
+            window.path_to_searchindex_js = "searchindex-59520b50.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1074,9 +1074,10 @@ before its period starts, and has the node advertise them in the ENR’s
 <code>until_epoch</code> (exclusive) clamped to the end of the next period. The node
 never subscribes without a request, because validating every subnet would
 cost each follower up to <code>SYNC_COMMITTEE_SIZE</code> BLS verifications a slot.
-<code>syncnets</code> appears in MetaData, never in the ENR: ethrex’s <code>DiscoveryServer</code>
-cannot replace the served record at runtime, the same known gap as the
-<code>eth2</code> entry. Peers therefore find this node’s sync subnets by chance, while
+<code>syncnets</code> appears in MetaData, never in the ENR: the served record can be
+edited at runtime (<code>discovery::LocalEnrWriter</code> moves <code>eth2</code> at a fork
+boundary), but nothing writes the subscription set to it yet. Peers
+therefore find this node’s sync subnets by chance, while
 publishing still reaches the mesh, because a joined subnet is subscribed.</li>
 <li>The <code>sync_committee_contribution_and_proof</code> topic is the exception: it is
 subscribed under every digest and always validated, and accepted

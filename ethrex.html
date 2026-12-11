@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-63db3be4.js";
+            window.path_to_searchindex_js = "searchindex-59520b50.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -294,13 +294,20 @@ error rather than its <code>expect</code> panic. A startup step that fails once 
 running, in <code>start</code> or later in <code>run_node</code>, still stops it and flushes its
 store.</p>
 <p>Shutdown begins once the chain actor has joined and the Beacon API server has
-drained: cancel ethrex, flush the store, then write <code>node_config.json</code> (identity
-and known peers), as ethrex’s own <code>server_shutdown</code> does, alongside the final
-telemetry flush rather than after it. Once it begins, the in-process Engine API
-and the execution JSON-RPC server refuse every request and cancel any still
-running, so none reaches the store while it flushes; that refusal is the one
-addition to <code>server_shutdown</code>. Like it, shutdown waits for none of ethrex’s
-tasks: several never watch the cancel token, so a wait would always run out.
+drained: cancel ethrex, stop its execution witness builds (<code>--precompute-witnesses</code>;
+one already running finishes first), flush the store, then write
+<code>node_config.json</code> (identity and known peers), as ethrex’s own <code>server_shutdown</code>
+does, alongside the final telemetry flush rather than after it. Once it begins,
+the in-process Engine API and the execution JSON-RPC server refuse every request
+and cancel any still running, so none reaches the store while it flushes; that
+refusal is the one addition to <code>server_shutdown</code>. Like it, shutdown waits for
+none of ethrex’s tasks: several never watch the cancel token, so a wait would
+always run out. One wait of <code>server_shutdown</code>’s has no counterpart here: it
+waits, bounded, for its Auth-RPC server, whose shutdown closes and drains the
+tasks an <code>engine_newPayload</code> detaches to record its block’s verdict. The gate
+those tasks register with is private to <code>ethrex-rpc</code>, so one still running when
+the store flushes can outlive the flush, as it could on v33.0.0, whose binary
+did not drain them either.
 ethrex’s block executor thread is not waited for either: a block it is still on
 is executed again on the next start, as every recent block is, since ethrex’s
 flush keeps only the state it has committed to disk and a restart re-executes
@@ -321,6 +328,10 @@ discovery server too, and both update ethrex’s process-wide p2p metrics, so
 the discovered and discarded node counts include consensus-layer records.</li>
 <li>The permissive CORS layer ethrex’s JSON-RPC server has, so a page in a
 browser cannot call the execution JSON-RPC server.</li>
+<li>ethrex’s IPC socket (<code>--ipcpath</code>), and its JSON-RPC server’s concurrent batch
+serving: a batch’s requests are answered one after another rather than up to
+16 at a time. Its 30 s limit on receiving a request’s body is kept: a body
+still arriving after it is answered <code>408</code>.</li>
 <li>The authenticated Engine API port: nothing outside the process can drive the
 embedded node’s fork choice.</li>
 </ul>

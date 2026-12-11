@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-63db3be4.js";
+            window.path_to_searchindex_js = "searchindex-59520b50.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -241,10 +241,10 @@ one <code>CommonOptions</code> struct flattened into each.</p>
 <tr><td><code>--http-address</code></td><td><code>127.0.0.1</code></td><td>Bind address for both HTTP servers</td></tr>
 <tr><td><code>--api-port</code></td><td><code>5052</code></td><td>API server port. <code>beacon</code> binds it too, off its own anchored store rather than an empty one; the lean-shaped <code>/lean/v0</code> routes still don’t answer for it (see <a href="#beacon-flags"><code>beacon</code> flags</a> below)</td></tr>
 <tr><td><code>--metrics-port</code></td><td><code>5054</code></td><td>Metrics and debug server port. Equal to <code>--api-port</code> merges the routers onto one listener</td></tr>
-<tr><td><code>--node-key</code></td><td><code>&lt;data-dir&gt;/node.key</code></td><td>Hex file holding the secp256k1 key that is this node’s libp2p and discv5 identity. When omitted, the key stored in <code>--data-dir</code> as <code>node.key</code> is used, generated and stored there (mode <code>0600</code>) on the directory’s first start, so the PeerId and ENR stay the same across restarts until the directory is wiped</td></tr>
+<tr><td><code>--node-key</code></td><td><code>&lt;data-dir&gt;/node.key</code></td><td>Hex file holding the secp256k1 key that is this node’s libp2p and discv5 identity. When omitted, the key stored in <code>--data-dir</code> as <code>node.key</code> is used, generated and stored there (mode <code>0600</code>) on the directory’s first start, so the PeerId and the discv5 node id stay the same across restarts until the directory is wiped. The ENR’s text does not: the record is signed anew at every start, at a higher <code>seq</code> (see <a href="./discovery.html">Peer discovery</a>)</td></tr>
 <tr><td><code>--checkpoint-sync-url</code></td><td>see below</td><td>API base URLs, tried in order until one answers. Supplies <code>node</code>’s starting state on the lean API, and <code>beacon</code>’s anchor on a standard Beacon API; required on a fresh <code>beacon</code> data directory only for a built-in network, since a loaded network anchors at its own <code>genesis.ssz</code> instead. See <a href="checkpoint_sync.html"><code>checkpoint_sync.md</code></a></td></tr>
 <tr><td><code>--discovery.port</code></td><td><code>9000</code></td><td>discv5 UDP port; must differ from <code>--gossipsub-port</code>. See <a href="./discovery.html">Peer discovery</a></td></tr>
-<tr><td><code>--discovery.advertise-ip</code></td><td>bind address</td><td>IP published in the ENR</td></tr>
+<tr><td><code>--discovery.advertise-ip</code></td><td>last record’s address, else bind address</td><td>IP published in the ENR; discv5 IP voting cannot replace it. Unset or unspecified (<code>0.0.0.0</code>, <code>::</code>), the ENR starts from the address of the last record this node served, kept in <code>--data-dir</code>, when this node key signed it and it names a real address in the discovery socket’s family, and otherwise from the bind address (<code>0.0.0.0</code>); either way IP voting stays on and replaces it once peers agree on this node’s external address. See <a href="./discovery.html">Peer discovery</a></td></tr>
 <tr><td><code>--discovery.target-peers</code></td><td><code>200</code></td><td>Connected-peer count above which discovery stops dialing</td></tr>
 <tr><td><code>--telemetry.clickhouse-url</code></td><td>off</td><td>ClickHouse HTTP endpoint for per-block <code>block_events</code> rows; also read from <code>ETHLAMBDA_TELEMETRY_CLICKHOUSE_URL</code>, the place for a URL with a password. See <a href="./telemetry.html">Block telemetry</a></td></tr>
 <tr><td><code>--telemetry.client-name</code></td><td><code>--node-id</code> / <code>ethlambda@&lt;hostname&gt;</code></td><td><code>meta_client_name</code> on those rows; requires the URL</td></tr>
@@ -367,9 +367,9 @@ already holds: <code>MetaData</code>’s <code>custody_group_count</code> rises 
 number) as far as the startup count’s sampling size, which at the default is
 the 8 groups one attached validator requires. A requirement past that is
 recorded and logged as a warning, and the next start custodies and advertises
-it. The ENR’s <code>cgc</code> keeps its startup value until a restart, the same
-limitation as the fork digest’s <code>eth2</code> entry (ethrex’s <code>DiscoveryServer</code>
-cannot replace the record it serves).</p>
+it. The ENR’s <code>cgc</code> keeps its startup value until a restart: the fork digest’s
+<code>eth2</code> entry is republished at each boundary, but nothing writes <code>cgc</code> into the
+served record yet.</p>
 <p>With neither execution flag, what happens depends on the build. A build with
 the <code>include-ethrex</code> feature starts its embedded ethrex and validates payloads
 through it (see <a href="./ethrex.html">Embedded ethrex</a>). Any other build contacts no
