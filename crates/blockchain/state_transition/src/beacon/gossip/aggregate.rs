@@ -578,13 +578,15 @@ fn cached_registry_state(store: &Store) -> Option<Arc<BeaconState>> {
 ///   fails is left ignored rather than rejected, since that registry is not
 ///   the vote state's. A load therefore takes a validator's key to cause.
 /// - One root is read back at a time, and a new root at most once per `pace`
-///   ([`Store::begin_gossip_state_load`]). A check for the root already being
-///   read joins that read, so the burst of aggregates one block gets shares
-///   one rebuild rather than all but the first being ignored.
-/// - Before the first read of a root, fork choice's block index puts the vote
-///   block on a chain from the finalized checkpoint through the aggregate's
-///   target ([`on_fork_choice_chain`]), the two ancestry rules otherwise
-///   answered from the state read back. The target's epoch is the vote's, in
+///   ([`Store::read_back_gossip_state`]). A check for the root already being
+///   read waits for that read and takes its outcome, so the burst of
+///   aggregates one block gets shares one read rather than all but the first
+///   being ignored.
+/// - The read itself first has fork choice's block index put the vote block
+///   on a chain from the finalized checkpoint through the aggregate's target
+///   ([`on_fork_choice_chain`]), the two ancestry rules otherwise answered
+///   from the state read back. A root refused there is not rebuilt, and does
+///   not spend the pace. The target's epoch is the vote's, in
 ///   the clock's current or previous epoch ([`cheap_checks`]), so only blocks
 ///   fork choice still holds, on a branch reaching a recent epoch, qualify;
 ///   a pruned or finalized-away root is never rebuilt.
@@ -617,23 +619,14 @@ pub fn recheck_with_evicted_state(
         return Err(unavailable);
     }
 
-    let Some(_loading) = store.begin_gossip_state_load(root, pace) else {
-        return Err(unavailable);
-    };
-    // Another check may have finished reading it back while this one waited
-    // for leave.
-    let state = match store.gossip_loaded_state(&root) {
-        Some(state) => state,
-        None => {
-            if !on_fork_choice_chain(store, aggregate) {
-                return Err(unavailable);
-            }
-            let Ok(Some(state)) = store.get_state_without_caching(&root) else {
-                return Err(unavailable);
-            };
-            store.keep_gossip_loaded_state(root, Arc::clone(&state));
-            state
+    let read = || {
+        if !on_fork_choice_chain(store, aggregate) {
+            return None;
         }
+        store.get_state_without_caching(&root).ok().flatten()
+    };
+    let Some(state) = store.read_back_gossip_state(root, pace, read) else {
+        return Err(unavailable);
     };
 
     let aggregator_index = aggregate.aggregator_index();

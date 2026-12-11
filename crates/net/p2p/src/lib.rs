@@ -2269,12 +2269,9 @@ impl P2PServer {
         }
     }
 
-    /// A range answer's envelopes are checked and forwarded: ask for the
-    /// slots the answer stopped short of, or let range sync go on. The check
-    /// runs on its own task, so the session that asked for them may have
-    /// ended meanwhile (`end_range_session`), and a later one may be waiting
-    /// on envelopes of its own, which this must neither release nor ask on
-    /// behalf of.
+    /// A range answer's chain check, run off the actor, is back: forward the
+    /// blocks it passed, or fail the request. Dropped if the range session
+    /// that asked has ended meanwhile.
     #[send_handler]
     async fn handle_beacon_range_chain_checked(
         &mut self,
@@ -2295,6 +2292,12 @@ impl P2PServer {
         .await;
     }
 
+    /// A range answer's envelopes are checked and forwarded: ask for the
+    /// slots the answer stopped short of, or let range sync go on. The check
+    /// runs on its own task, so the session that asked for them may have
+    /// ended meanwhile (`end_range_session`), and a later one may be waiting
+    /// on envelopes of its own, which this must neither release nor ask on
+    /// behalf of.
     #[send_handler]
     async fn handle_resume_range_after_envelopes(
         &mut self,

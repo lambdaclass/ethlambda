@@ -2283,12 +2283,9 @@ pub struct Store {
     /// `beacon::helpers::accessors::PubkeyIndexCacheExt` for the state-aware
     /// half. Always empty on lean.
     pubkey_index_cache: Arc<PubkeyIndexCache>,
-    /// Set while a gossip check reads a state back from storage; see
-    /// [`Self::begin_gossip_state_load`].
-    gossip_state_load: Arc<Mutex<GossipLoads>>,
-    /// The last state a gossip check read back from storage, by block root;
-    /// see [`Self::keep_gossip_loaded_state`].
-    gossip_loaded_state: Arc<Mutex<Option<LoadedState>>>,
+    /// States read back from storage for gossip checks: the one kept, the
+    /// read under way and the pace; see [`Self::read_back_gossip_state`].
+    gossip_reads: Arc<GossipReads>,
     /// Beacon fork-choice scratch. Empty and untouched on a lean chain.
     pub(crate) beacon: Arc<Mutex<BeaconScratch>>,
     /// The last head [`Store::beacon_head`] resolved, as its root and its
@@ -2989,8 +2986,7 @@ impl Store {
             active_balance_cache: Arc::new(ActiveBalanceCache::default()),
             target_balance_cache: Arc::new(TargetBalanceCache::default()),
             pubkey_index_cache: Arc::new(PubkeyIndexCache::default()),
-            gossip_state_load: Default::default(),
-            gossip_loaded_state: Default::default(),
+            gossip_reads: Default::default(),
             beacon: Default::default(),
             head_block_fields: Default::default(),
             validated_raw_blocks: Default::default(),
@@ -4963,15 +4959,10 @@ impl Store {
         Arc::clone(&self.pubkey_index_cache)
     }
 
-    /// The state [`Self::keep_gossip_loaded_state`] last kept, if it is the
+    /// The state [`Self::read_back_gossip_state`] last kept, if it is the
     /// post-state of `root`.
     pub fn gossip_loaded_state(&self, root: &H256) -> Option<Arc<BeaconState>> {
-        self.gossip_loaded_state
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(kept, _)| kept == root)
-            .map(|(_, state)| Arc::clone(state))
+        self.gossip_reads.lock().kept_for(root)
     }
 
     /// Keep `state`, `root`'s post-state read back for a gossip check, in a
@@ -4983,7 +4974,7 @@ impl Store {
     /// together (an aggregate from every committee), and each would otherwise
     /// rebuild it again.
     pub fn keep_gossip_loaded_state(&self, root: H256, state: Arc<BeaconState>) {
-        *self.gossip_loaded_state.lock().unwrap() = Some((root, state));
+        self.gossip_reads.lock().kept = Some((root, state));
     }
 
     /// Drop the state [`Self::keep_gossip_loaded_state`] kept once it is
@@ -4992,49 +4983,71 @@ impl Store {
     /// other such block no longer descends from the finalized checkpoint, so
     /// none is checked against it again.
     pub fn prune_gossip_loaded_state(&self, finalized_slot: u64, keep: H256) {
-        let mut kept = self.gossip_loaded_state.lock().unwrap();
-        if kept
+        let mut reads = self.gossip_reads.lock();
+        if reads
+            .kept
             .as_ref()
             .is_some_and(|(root, state)| state.slot() < finalized_slot && *root != keep)
         {
-            *kept = None;
+            reads.kept = None;
         }
     }
 
-    /// Leave to read `root`'s state back from storage for a gossip check, or
-    /// `None` when it is not given. Shared by every clone of this store.
+    /// `root`'s post-state for a gossip check, read back from storage by
+    /// `read` when it is not kept already, or `None` when no read is allowed
+    /// or `read` finds nothing. Shared by every clone of this store.
     ///
     /// Rebuilding a state is expensive and gossip arrives at a peer's pace, so
-    /// one root is read back at a time, and a new root no sooner than `pace`
-    /// after the last one started. A check for the root being read joins it
-    /// (concurrent reads of one root share a rebuild, see
-    /// [`Self::get_state_without_caching`]); one for another root goes on
-    /// without the state. The leave ends when the guard drops, a panic
+    /// reads are rationed:
+    ///
+    /// - One root is read at a time. A check for the root being read waits for
+    ///   that read and takes its outcome, without running `read` itself; one
+    ///   for another root goes on without the state.
+    /// - A new root is read no sooner than `pace` after the last read that
+    ///   found a state. A `read` that finds nothing (`read` is where a caller
+    ///   refuses a root it should not rebuild) leaves the pace as it was, so a
+    ///   refused root cannot spend another's turn.
+    ///
+    /// A state found is kept ([`Self::keep_gossip_loaded_state`]) before the
+    /// waiting checks are woken. The read under way ends with `read`, a panic
     /// included.
-    pub fn begin_gossip_state_load(
+    pub fn read_back_gossip_state(
         &self,
         root: H256,
         pace: std::time::Duration,
-    ) -> Option<GossipStateLoad> {
-        let mut loads = self
-            .gossip_state_load
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match &mut loads.running {
-            Some((running, readers)) if *running == root => *readers += 1,
-            Some(_) => return None,
-            None => {
-                if loads
-                    .last_started
-                    .is_some_and(|started| started.elapsed() < pace)
-                {
-                    return None;
-                }
-                loads.running = Some((root, 1));
-                loads.last_started = Some(Instant::now());
-            }
+        read: impl FnOnce() -> Option<Arc<BeaconState>>,
+    ) -> Option<Arc<BeaconState>> {
+        let mut reads = self.gossip_reads.lock();
+        if let Some(state) = reads.kept_for(&root) {
+            return Some(state);
         }
-        Some(GossipStateLoad(Arc::clone(&self.gossip_state_load)))
+        match reads.running {
+            Some(running) if running == root => {
+                while reads.running == Some(root) {
+                    reads = self
+                        .gossip_reads
+                        .done
+                        .wait(reads)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                return reads.kept_for(&root);
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        if reads.last_read.is_some_and(|at| at.elapsed() < pace) {
+            return None;
+        }
+        reads.running = Some(root);
+        drop(reads);
+
+        let mut lead = GossipRead {
+            reads: &self.gossip_reads,
+            root,
+            found: None,
+        };
+        lead.found = read();
+        lead.found.clone()
     }
 
     /// Returns whether a state is available for the given block root.
@@ -7720,31 +7733,59 @@ fn write_signed_block(
 /// [`Store::keep_gossip_loaded_state`].
 type LoadedState = (H256, Arc<BeaconState>);
 
-/// What [`Store::begin_gossip_state_load`] has given leave for: the root
-/// being read back and how many checks are reading it, and when the last
-/// new root started.
+/// [`Store::read_back_gossip_state`]'s bookkeeping, and the condition the
+/// checks waiting on a read are woken by.
 #[derive(Default)]
-struct GossipLoads {
-    running: Option<(H256, usize)>,
-    last_started: Option<Instant>,
+struct GossipReads {
+    state: Mutex<GossipReadState>,
+    done: std::sync::Condvar,
 }
 
-/// Holds [`Store::begin_gossip_state_load`]'s leave until dropped.
-#[must_use = "the leave ends as soon as the guard drops"]
-pub struct GossipStateLoad(Arc<Mutex<GossipLoads>>);
+#[derive(Default)]
+struct GossipReadState {
+    /// The last state read back, by block root.
+    kept: Option<LoadedState>,
+    /// The root being read back.
+    running: Option<H256>,
+    /// When the last read that found a state ended.
+    last_read: Option<Instant>,
+}
 
-impl Drop for GossipStateLoad {
-    fn drop(&mut self) {
-        let mut loads = self
-            .0
+impl GossipReads {
+    fn lock(&self) -> MutexGuard<'_, GossipReadState> {
+        self.state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, readers)) = &mut loads.running {
-            *readers -= 1;
-            if *readers == 0 {
-                loads.running = None;
-            }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl GossipReadState {
+    fn kept_for(&self, root: &H256) -> Option<Arc<BeaconState>> {
+        self.kept
+            .as_ref()
+            .filter(|(kept, _)| kept == root)
+            .map(|(_, state)| Arc::clone(state))
+    }
+}
+
+/// The read [`Store::read_back_gossip_state`] runs: ends it when dropped,
+/// keeping what it found, and wakes the checks waiting on it.
+struct GossipRead<'a> {
+    reads: &'a GossipReads,
+    root: H256,
+    found: Option<Arc<BeaconState>>,
+}
+
+impl Drop for GossipRead<'_> {
+    fn drop(&mut self) {
+        let mut reads = self.reads.lock();
+        if let Some(state) = self.found.take() {
+            reads.kept = Some((self.root, state));
+            reads.last_read = Some(Instant::now());
         }
+        reads.running = None;
+        drop(reads);
+        self.reads.done.notify_all();
     }
 }
 
@@ -12769,33 +12810,78 @@ mod tests {
         assert!(!store.has_beacon_optimistic_roots());
     }
 
-    /// The set fills once per import while an execution client is state
-    /// syncing, and neither `mark_validated` nor `invalidate_subtree` ever
-    /// sees those roots, so finality is the only thing that empties it.
-    /// One root is read back at a time: a second check for it joins the
-    /// first, one for another root is refused, and leave is given again once
-    /// every reader is done, after the pace.
+    /// While a root is read back, a check for the same root waits and takes
+    /// the state that read found, without reading it again, and a check for
+    /// another root is refused.
     #[test]
-    fn gossip_state_loads_join_one_root_and_refuse_another() {
+    fn a_gossip_read_back_is_joined_for_its_root_and_refuses_another() {
         let store = Store::test_store();
-        let one = H256::repeat_byte(1);
-        let other = H256::repeat_byte(2);
+        let root = H256::repeat_byte(1);
         let none = std::time::Duration::ZERO;
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (started, has_started) = std::sync::mpsc::channel::<()>();
 
-        let first = store.begin_gossip_state_load(one, none).expect("leave");
-        let joined = store.begin_gossip_state_load(one, none).expect("joins");
-        assert!(store.begin_gossip_state_load(other, none).is_none());
-        drop(first);
-        assert!(store.begin_gossip_state_load(other, none).is_none());
-        drop(joined);
-        let next = store
-            .begin_gossip_state_load(other, none)
-            .expect("free again");
-        drop(next);
+        let leader = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                store.read_back_gossip_state(root, none, || {
+                    started.send(()).unwrap();
+                    released.recv().unwrap();
+                    Some(Arc::new(beacon_test_state(5)))
+                })
+            })
+        };
+        has_started.recv().unwrap();
+        let joiner = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                store.read_back_gossip_state(root, none, || panic!("a joiner reads nothing"))
+            })
+        };
+        let other = H256::repeat_byte(2);
+        assert!(
+            store
+                .read_back_gossip_state(other, none, || panic!("refused"))
+                .is_none()
+        );
+        // Give the joiner time to start waiting; it gets the state either way.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        release.send(()).unwrap();
 
-        // A new root waits out the pace from the last one's start.
+        assert!(leader.join().unwrap().is_some());
+        assert!(joiner.join().unwrap().is_some());
+        assert!(store.gossip_loaded_state(&root).is_some());
+    }
+
+    /// Only a read that finds a state spends the pace: a refused root does
+    /// not hold the next one back.
+    #[test]
+    fn only_a_gossip_read_back_that_finds_a_state_spends_the_pace() {
+        let store = Store::test_store();
         let hour = std::time::Duration::from_secs(3600);
-        assert!(store.begin_gossip_state_load(one, hour).is_none());
+        let refused = H256::repeat_byte(1);
+        let found = H256::repeat_byte(2);
+        let next = H256::repeat_byte(3);
+
+        assert!(
+            store
+                .read_back_gossip_state(refused, hour, || None)
+                .is_none()
+        );
+        let state =
+            store.read_back_gossip_state(found, hour, || Some(Arc::new(beacon_test_state(5))));
+        assert!(state.is_some());
+        // Kept, so asked again it needs no read and no pace.
+        assert!(
+            store
+                .read_back_gossip_state(found, hour, || panic!("kept"))
+                .is_some()
+        );
+        assert!(
+            store
+                .read_back_gossip_state(next, hour, || panic!("paced"))
+                .is_none()
+        );
     }
 
     /// The read-back state goes once finality passes it, except the
@@ -12814,6 +12900,9 @@ mod tests {
         assert!(store.gossip_loaded_state(&root).is_none());
     }
 
+    /// The set fills once per import while an execution client is state
+    /// syncing, and neither `mark_validated` nor `invalidate_subtree` ever
+    /// sees those roots, so finality is the only thing that empties it.
     #[test]
     fn optimistic_roots_prune_strictly_below_the_finalized_slot() {
         let mut store = Store::test_store();

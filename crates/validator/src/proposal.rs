@@ -131,7 +131,7 @@ use crate::beacon_node::dto::{ProposerDutyDto, encode_hex, parse_pubkey};
 use crate::beacon_node::{BeaconNodeApi, BlockRequest, Published, validate_produced_block};
 use crate::builder_config::ResolvedBuilderEntry;
 use crate::error::{Error, Result};
-use crate::keys::ValidatorStore;
+use crate::keys::{SigningMethod, ValidatorStore};
 use crate::performance::{CHECK_DELAY_SLOTS, Duty, Outcome, Performance, check_proposal_at};
 use crate::preferences::PreferencesService;
 use crate::proposer_settings::ProposerSettings;
@@ -192,6 +192,61 @@ struct SignedBlock {
     payload: Option<GloasPayload>,
     builder_index: Option<u64>,
     body: Vec<u8>,
+}
+
+/// Sign the envelope of the self-built payload of the block just
+/// published, returning the body to publish and whether it carries the
+/// blobs (`Eth-Blob-Data-Included`).
+///
+/// `payload` is what `produceBlockV4` returned with the block, or `None`
+/// when the node did not include it, in which case it is fetched by
+/// `(slot, block_root)` from the node's cache. Either way it is checked to
+/// be for this block and this self-build before it is signed: the signature
+/// covers the envelope as it stands, so one for another block would be a
+/// valid signature on the wrong payload.
+async fn sign_envelope<B: BeaconNodeApi>(
+    beacon_node: &B,
+    context: &SigningContext,
+    method: SigningMethod,
+    slot: Slot,
+    pubkey: &BlsPubkey,
+    block_root: Root,
+    payload: Option<GloasPayload>,
+) -> Result<(Vec<u8>, bool)> {
+    let included = payload.is_some();
+    let envelope = match &payload {
+        Some(payload) => payload.envelope.clone(),
+        None => {
+            beacon_node
+                .execution_payload_envelope(slot, block_root)
+                .await?
+        }
+    };
+    if envelope.beacon_block_root != block_root {
+        return Err(Error::InconsistentResponse(format!(
+            "envelope for slot {slot} reveals the payload of block {}, not of the block \
+             this client proposed ({})",
+            encode_hex(&envelope.beacon_block_root.0),
+            encode_hex(&block_root.0)
+        )));
+    }
+    if envelope.builder_index != BUILDER_INDEX_SELF_BUILD {
+        return Err(Error::InconsistentResponse(format!(
+            "envelope for slot {slot} names builder {}, but the bid was a self-build",
+            envelope.builder_index
+        )));
+    }
+
+    let signature = context
+        .sign_execution_payload_envelope(method, pubkey, &envelope, slot)
+        .await?;
+    // Signed once, here; under `--broadcast blocks` the same body goes to
+    // every node, the block's producer first.
+    let body = match payload {
+        Some(payload) => payload.into_signed_contents_ssz(signature),
+        None => signed_envelope_ssz(envelope, signature),
+    };
+    Ok((body, included))
 }
 
 /// `future`'s result, or [`Error::ProposalDeadline`] once `deadline` passes.
@@ -947,8 +1002,8 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
     }
 
     /// Reveal the self-built payload of the block just published: sign its
-    /// envelope by `deadline`, then publish it by the payload timeliness
-    /// committee's deadline.
+    /// envelope and publish it by the payload timeliness committee's
+    /// deadline.
     ///
     /// # Two deadlines
     ///
@@ -960,12 +1015,14 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
     /// `deadline`, as the rest of the proposal is, a blob-carrying payload
     /// would be withheld at nearly every slot.
     ///
-    /// So the publish runs on a task of its own (on [`Self::tasks`], which a
-    /// shutdown waits for), bounded by the committee's deadline, and the
-    /// proposal waits for it only while `deadline` lasts: the duty loop's
-    /// attestations are not held up by it. A publish still running then goes
-    /// on, and reports its own outcome. Signing stays under `deadline`, as it
-    /// borrows the key store, and takes milliseconds.
+    /// So signing and publishing run on a task of its own (on
+    /// [`Self::tasks`], which a shutdown waits for), bounded by the
+    /// committee's deadline, and the proposal waits for it only while
+    /// `deadline` lasts: the duty loop's attestations are not held up by it.
+    /// A reveal still running then goes on, and reports its own outcome. Only
+    /// the key lookup stays under `deadline`, as it borrows the key store;
+    /// signing itself may be a remote signer's round trip, and fetching the
+    /// envelope (when the node did not return it with the block) another.
     ///
     /// Failures are logged and counted rather than propagated. The block is
     /// out and the proposal did happen; what failed is the reveal, which has
@@ -982,29 +1039,44 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         store: &RwLock<ValidatorStore>,
         deadline: Option<Instant>,
     ) {
-        let signing = self.sign_envelope(slot, pubkey, block_root, payload, store);
-        let (body, included) = match before(deadline, slot, signing).await {
-            Ok(signed) => signed,
+        let method = self.context.signing_method(store, pubkey);
+        let method = match before(deadline, slot, method).await {
+            Ok(method) => method,
             Err(err) => return report_envelope_failure(slot, validator, block_root, &err),
         };
 
         let beacon_node = self.beacon_node.clone();
+        let context = Arc::clone(&self.context);
+        let pubkey = *pubkey;
         let reveal_by = self
             .clock
             .as_ref()
             .map(|clock| Instant::now() + clock.until_payload_attestation(slot, SystemTime::now()));
         let publish = self.tasks.spawn(async move {
-            let publish =
-                beacon_node.publish_execution_payload_envelope_produced_by(producer, &body, included);
-            let published = match reveal_by {
-                Some(reveal_by) => tokio::time::timeout_at(reveal_by, publish)
+            let reveal = async {
+                let (body, included) = sign_envelope(
+                    &*beacon_node,
+                    &context,
+                    method,
+                    slot,
+                    &pubkey,
+                    block_root,
+                    payload,
+                )
+                .await?;
+                beacon_node
+                    .publish_execution_payload_envelope_produced_by(producer, &body, included)
+                    .await?;
+                Ok::<_, Error>((body.len(), included))
+            };
+            let revealed = match reveal_by {
+                Some(reveal_by) => tokio::time::timeout_at(reveal_by, reveal)
                     .await
                     .unwrap_or(Err(Error::RevealDeadline { slot })),
-                None => publish.await,
+                None => reveal.await,
             };
-            let bytes = body.len();
-            let _ = published
-                .inspect(|()| {
+            let _ = revealed
+                .inspect(|&(bytes, included)| {
                     info!(%slot, validator, bytes, blob_data_included = included, "Envelope published");
                     crate::metrics::inc_envelopes_published();
                 })
@@ -1023,61 +1095,6 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
                  timeliness committee's deadline"
             );
         }
-    }
-
-    /// Sign the envelope of the self-built payload of the block just
-    /// published, returning the body to publish and whether it carries the
-    /// blobs (`Eth-Blob-Data-Included`).
-    ///
-    /// `payload` is what `produceBlockV4` returned with the block, or `None`
-    /// when the node did not include it, in which case it is fetched by
-    /// `(slot, block_root)` from the node's cache. Either way it is checked to
-    /// be for this block and this self-build before it is signed: the signature
-    /// covers the envelope as it stands, so one for another block would be a
-    /// valid signature on the wrong payload.
-    async fn sign_envelope(
-        &self,
-        slot: Slot,
-        pubkey: &BlsPubkey,
-        block_root: Root,
-        payload: Option<GloasPayload>,
-        store: &RwLock<ValidatorStore>,
-    ) -> Result<(Vec<u8>, bool)> {
-        let included = payload.is_some();
-        let envelope = match &payload {
-            Some(payload) => payload.envelope.clone(),
-            None => {
-                self.beacon_node
-                    .execution_payload_envelope(slot, block_root)
-                    .await?
-            }
-        };
-        if envelope.beacon_block_root != block_root {
-            return Err(Error::InconsistentResponse(format!(
-                "envelope for slot {slot} reveals the payload of block {}, not of the block \
-                 this client proposed ({})",
-                encode_hex(&envelope.beacon_block_root.0),
-                encode_hex(&block_root.0)
-            )));
-        }
-        if envelope.builder_index != BUILDER_INDEX_SELF_BUILD {
-            return Err(Error::InconsistentResponse(format!(
-                "envelope for slot {slot} names builder {}, but the bid was a self-build",
-                envelope.builder_index
-            )));
-        }
-
-        let signature = self
-            .context
-            .sign_execution_payload_envelope(store, pubkey, &envelope, slot)
-            .await?;
-        // Signed once, here; under `--broadcast blocks` the same body goes to
-        // every node, the block's producer first.
-        let body = match payload {
-            Some(payload) => payload.into_signed_contents_ssz(signature),
-            None => signed_envelope_ssz(envelope, signature),
-        };
-        Ok((body, included))
     }
 
     /// Send a signed blinded block to the node that produced it.
@@ -2698,6 +2715,54 @@ mod gloas_tests {
         service.tasks.close();
         service.tasks.wait().await;
         assert_eq!(node.published_envelopes().len(), 1);
+    }
+
+    /// Fetching and signing the envelope are not cut at the proposal's
+    /// deadline either: when the node did not return the payload with the
+    /// block, the fetch is a round trip (as a remote signer's signature is),
+    /// and the proposal returns at its deadline while the reveal goes on.
+    #[tokio::test]
+    async fn an_envelope_fetch_and_signature_outlive_the_proposal_deadline() {
+        let (store, pubkey) = store();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let node = Arc::new(
+            MockBeaconNode::new()
+                .with_gloas_block(slot(), 7, BUILDER_INDEX_SELF_BUILD, false)
+                .with_envelope_fetch_gate(gate.clone()),
+        );
+        let service = service(node.clone());
+
+        let fetching = node.envelope_fetch_entered.clone();
+        let this_duty = duty(&pubkey);
+        let hour = std::time::Duration::from_secs(3600);
+        let proposal = service.propose_by(slot(), &this_duty, &store, Instant::now() + hour);
+        tokio::pin!(proposal);
+        tokio::select! {
+            outcome = &mut proposal => panic!("the envelope is still being fetched, yet: {outcome:?}"),
+            () = fetching.notified() => {}
+        }
+        tokio::time::pause();
+        tokio::time::advance(hour * 2).await;
+        let proposed = proposal
+            .await
+            .expect("the block went out before the deadline");
+        tokio::time::resume();
+
+        assert_eq!(proposed, Proposed::Full(Published::Imported));
+        assert!(node.published_envelopes().is_empty());
+
+        gate.add_permits(1);
+        service.tasks.close();
+        service.tasks.wait().await;
+        let envelopes = node.published_envelopes();
+        assert_eq!(envelopes.len(), 1);
+        let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&envelopes[0].0)
+            .expect("a bare signed envelope");
+        assert!(verifies(
+            &pubkey,
+            &envelope.signature.0,
+            context().envelope_signing_root(&envelope.message, slot())
+        ));
     }
 
     /// Past the payload timeliness committee's deadline the committee has

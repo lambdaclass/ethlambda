@@ -697,19 +697,20 @@ fn queue_unless_forged(
     }
 }
 
-/// Whether the cached head state shows `signed_header` signed by the
-/// proposer of its slot: the header names the proposer the head state's
-/// lookahead has fixed for that slot ([`precheck::fixed_proposer`]), and
-/// carries that validator's signature. `false` wherever the head state cannot
-/// say: none cached, or a slot outside its lookahead.
+/// Whether the cached head state vouches for `signed_header`: it carries the
+/// signature of the validator it names, and where the head state's lookahead
+/// has fixed the proposer of its slot ([`precheck::fixed_proposer`]), that
+/// validator is the one. `false` with no cached head state, or for a
+/// proposer index its registry does not hold.
 ///
 /// For the chain actor's parking bound, which counts the roots of headers
-/// nobody vouched for: a header this answers `true` for was signed by the one
-/// validator entitled to propose at its slot, so its columns are exempt, and
-/// a key held by anyone else earns no exemption. The proposer comparison runs
-/// before the signature check, so only a header naming the slot's proposer
-/// costs a BLS verification; one naming it with a bad signature was already
-/// refused by [`queue_unless_forged`], if the head state was cached then.
+/// nobody vouched for. Inside the lookahead only the slot's proposer can earn
+/// the exemption. Outside it (a follower behind the tip, whose head state's
+/// lookahead ends before the slot), the slot's proposer cannot be told from
+/// the head state, so any validator's signature earns it, and the chain
+/// actor allows one exempt root per validator and slot. The proposer
+/// comparison runs before the signature check, so a header naming another
+/// validator inside the lookahead costs no BLS verification.
 pub fn header_signed_per_head_state(
     store: &Store,
     signed_header: &SignedBeaconBlockHeader,
@@ -720,8 +721,9 @@ pub fn header_signed_per_head_state(
         .and_then(|head| store.cached_state(CacheKey::BlockState(head)));
     head_state.is_some_and(|state| {
         let header = &signed_header.message;
-        precheck::fixed_proposer(&state, header.slot) == Some(header.proposer_index)
-            && header_signature_is_valid(signed_header, &state, &store.config()).is_ok()
+        let entitled = precheck::fixed_proposer(&state, header.slot)
+            .is_none_or(|expected| expected == header.proposer_index);
+        entitled && header_signature_is_valid(signed_header, &state, &store.config()).is_ok()
     })
 }
 
@@ -1305,10 +1307,11 @@ mod tests {
         );
     }
 
-    /// The parking bound's exemption answers `true` only for a header the
-    /// cached head state shows signed by the slot's own proposer.
+    /// The parking bound's exemption answers `true` only for a header signed
+    /// by the validator it names, and inside the head state's lookahead only
+    /// for the slot's own proposer.
     #[test]
-    fn only_the_slots_proposer_signing_per_the_head_state_is_vouched_for() {
+    fn the_head_state_vouches_only_for_a_header_its_named_signer_may_sign() {
         let store = store(0);
         let config = store.config();
         let proposer: ValidatorIndex = 3;
@@ -1350,13 +1353,20 @@ mod tests {
             &store,
             &by_other.signed_block_header
         ));
-        // Properly signed by the proposer, for a slot past the lookahead.
+        // Past the lookahead the proposer cannot be told, so a signature by
+        // the validator the header names is enough, and a bad one is not.
         let beyond = compute_start_slot_at_epoch(compute_epoch_at_slot(head_state.slot()))
             + preset::proposer_lookahead_length() as Slot;
-        let late = signed(sidecar(beyond, proposer, 0), &head_state, &config, proposer);
-        assert!(!header_signed_per_head_state(
+        let late = signed(sidecar(beyond, other, 0), &head_state, &config, other);
+        assert!(header_signed_per_head_state(
             &store,
             &late.signed_block_header
+        ));
+        let mut forged = late.clone();
+        forged.signed_block_header.message.proposer_index = proposer;
+        assert!(!header_signed_per_head_state(
+            &store,
+            &forged.signed_block_header
         ));
     }
 

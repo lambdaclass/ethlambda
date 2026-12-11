@@ -684,11 +684,36 @@ impl SigningContext {
         fork_info: Option<ForkInfo>,
         body: SigningBody<'_>,
     ) -> Result<BlsSignature> {
-        let method = store
+        let method = self.signing_method(store, pubkey).await?;
+        self.sign_by(method, pubkey, root, epoch, fork_info, body)
+            .await
+    }
+
+    /// How `pubkey` signs, as `store` holds it now, for a signature made
+    /// later without the store ([`Self::sign_execution_payload_envelope`]).
+    /// The read guard is released on return.
+    pub async fn signing_method(
+        &self,
+        store: &RwLock<ValidatorStore>,
+        pubkey: &BlsPubkey,
+    ) -> Result<SigningMethod> {
+        store
             .read()
             .await
             .signer(pubkey)
-            .ok_or(Error::UnknownValidator(*pubkey))?;
+            .ok_or(Error::UnknownValidator(*pubkey))
+    }
+
+    /// [`Self::sign_under`], by a signing method already looked up.
+    async fn sign_by(
+        &self,
+        method: SigningMethod,
+        pubkey: &BlsPubkey,
+        root: Root,
+        epoch: Epoch,
+        fork_info: Option<ForkInfo>,
+        body: SigningBody<'_>,
+    ) -> Result<BlsSignature> {
         match method {
             SigningMethod::LocalKeystore { secret_key } => {
                 let signature = secret_key.sign(root.as_slice(), DST, &[]);
@@ -1008,27 +1033,30 @@ impl SigningContext {
     /// condition to an envelope: signing two for one slot is at worst a
     /// payload the network ignores one of. The block it belongs to is the
     /// guarded signature.
+    ///
+    /// Signed by `method`, looked up beforehand ([`Self::signing_method`]),
+    /// so the proposal can sign on a task of its own, past the point it may
+    /// hold the store.
     pub async fn sign_execution_payload_envelope(
         &self,
-        store: &RwLock<ValidatorStore>,
+        method: SigningMethod,
         pubkey: &BlsPubkey,
         envelope: &ExecutionPayloadEnvelope,
         slot: Slot,
     ) -> Result<BlsSignature> {
-        self.sign(
-            store,
-            pubkey,
-            DOMAIN_BEACON_BUILDER,
-            envelope.hash_tree_root(),
-            compute_epoch_at_slot(slot),
-            SigningBody::ExecutionPayloadEnvelope {
-                execution_payload_envelope: Versioned {
-                    version: ForkName::Gloas.as_str().to_uppercase(),
-                    data: envelope,
-                },
+        let epoch = compute_epoch_at_slot(slot);
+        let config = self.config();
+        let domain = self.domain_in(&config, DOMAIN_BEACON_BUILDER, epoch);
+        let root = compute_signing_root(envelope.hash_tree_root(), domain);
+        let fork_info = self.fork_info_in(&config, epoch);
+        let body = SigningBody::ExecutionPayloadEnvelope {
+            execution_payload_envelope: Versioned {
+                version: ForkName::Gloas.as_str().to_uppercase(),
+                data: envelope,
             },
-        )
-        .await
+        };
+        self.sign_by(method, pubkey, root, epoch, Some(fork_info), body)
+            .await
     }
 
     /// A builder registration's signature.
