@@ -87,6 +87,7 @@ use ethlambda_state_transition::beacon::{
         gloas_data_column_sidecars, pack_gloas_attestations, pack_payload_attestations,
         parse_gloas_execution_requests,
     },
+    gossip::execution_payload_bid::is_gas_limit_target_compatible,
     helpers::{accessors::get_domain, misc::compute_signing_root},
     payload_attestation_pool::SharedPayloadAttestationPool,
     stf::{
@@ -832,7 +833,7 @@ async fn produce(
         Some(Err(err)) => (None, Some(err)),
         None => (None, None),
     };
-    let bids = candidate_bids(market, &prepared);
+    let bids = candidate_bids(market, fee_recipients, &prepared);
     let candidate = local.as_ref().map(|local| LocalCandidate {
         value_wei: wei_u128(&local.built.block_value),
         should_override_builder: local.built.should_override_builder,
@@ -1011,32 +1012,64 @@ fn assemble_production(
 }
 
 /// The pooled bids this node could build on at the prepared slot: on the same
-/// parent payload the local build extends, with its `prev_randao`, packable
-/// into a block on the advanced state, and, when the proposer's preferences are
-/// held, paying the fee recipient they name. Value descending.
+/// parent payload the local build extends, with its `prev_randao`, paying the
+/// proposer's fee recipient, at a gas limit compatible with the proposer's
+/// target, and packable into a block on the advanced state. Value descending.
+///
+/// gloas `validator.md` requires the fee recipient and the gas limit of every
+/// external builder's bid, however the bid was obtained (consensus-specs
+/// #5916). Both are the proposer's signed preferences' when this node holds
+/// them, else the ones the self-build uses: `prepare_beacon_proposer`'s or
+/// `--fallback-fee-recipient`'s recipient, and the parent bid's gas limit as
+/// the target. The gas limit steps from the payload the bids extend; while
+/// this node does not know that payload's, no bid is taken.
 ///
 /// Bids on the head's parent (a proposer reorg) are not considered.
 fn candidate_bids(
     market: &SharedBuilderMarket,
+    fee_recipients: &FeeRecipients,
     prepared: &Prepared,
 ) -> Vec<SignedExecutionPayloadBid> {
+    let slot = prepared.state.slot();
+    let Some(parent_gas_limit) = parent_payload_gas_limit(market, prepared) else {
+        debug!(%slot, "The parent payload's gas limit is unknown; taking no bid");
+        return Vec::new();
+    };
+    let (fee_recipient, _) = gloas_fee_recipient(
+        fee_recipients,
+        prepared.proposer,
+        prepared.preferences.as_ref(),
+    );
+    let target_gas_limit = prepared.inputs.target_gas_limit;
     market
-        .bids_for(
-            prepared.state.slot(),
-            prepared.head_root,
-            prepared.inputs.head_block_hash,
-        )
+        .bids_for(slot, prepared.head_root, prepared.inputs.head_block_hash)
         .into_iter()
         .filter(|signed| {
             let bid = &signed.message;
             bid.prev_randao == prepared.inputs.prev_randao
-                && prepared
-                    .preferences
-                    .as_ref()
-                    .is_none_or(|prefs| prefs.message.fee_recipient == bid.fee_recipient)
+                && bid.fee_recipient == fee_recipient
+                && is_gas_limit_target_compatible(parent_gas_limit, bid.gas_limit, target_gas_limit)
                 && bid_is_includable(&prepared.state, signed, &prepared.parent_requests)
         })
         .collect()
+}
+
+/// The gas limit of the execution payload the prepared build extends, the one
+/// whose block hash is `inputs.head_block_hash`: as gossip learned it from
+/// that payload's envelope, else from the advanced state's latest bid when
+/// that bid is for this payload (the parent block's own bid, which the
+/// payload's gas limit must match, or, at the gloas fork, the last pre-gloas
+/// payload's header the upgrade seeded it from).
+fn parent_payload_gas_limit(market: &SharedBuilderMarket, prepared: &Prepared) -> Option<u64> {
+    let parent_hash = prepared.inputs.head_block_hash;
+    if let Some(known) = market.known_payload(parent_hash) {
+        return Some(known.gas_limit);
+    }
+    let BeaconState::Gloas(state) = &prepared.state else {
+        return None;
+    };
+    let bid = &state.latest_execution_payload_bid;
+    (bid.block_hash == parent_hash).then_some(bid.gas_limit)
 }
 
 /// The chain-side half of production, shared with the `payload_attributes`

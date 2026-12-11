@@ -384,8 +384,19 @@ impl World {
     }
 
     /// A bid of builder 0 on the parent payload `produceBlockV4` builds on,
-    /// signed under the builder domain.
+    /// signed under the builder domain, at the gas limit the proposer targets.
     fn bid(&self, value: u64, fee_recipient: ExecutionAddress) -> SignedExecutionPayloadBid {
+        let gas_limit = self.prepared().inputs.target_gas_limit;
+        self.bid_with_gas_limit(value, fee_recipient, gas_limit)
+    }
+
+    /// [`World::bid`] at `gas_limit`.
+    fn bid_with_gas_limit(
+        &self,
+        value: u64,
+        fee_recipient: ExecutionAddress,
+        gas_limit: u64,
+    ) -> SignedExecutionPayloadBid {
         let prepared = self.prepared();
         let message = ExecutionPayloadBid {
             parent_block_hash: prepared.inputs.head_block_hash,
@@ -393,7 +404,7 @@ impl World {
             block_hash: H256::repeat_byte(0xb1),
             prev_randao: prepared.inputs.prev_randao,
             fee_recipient,
-            gas_limit: prepared.inputs.target_gas_limit,
+            gas_limit,
             builder_index: 0,
             slot: SLOT,
             value,
@@ -445,13 +456,24 @@ impl World {
         }
     }
 
+    /// `fee_recipient` as the proposer's, as `prepare_beacon_proposer` names
+    /// it: what a bid must pay when no preferences are held.
+    fn prepare_proposer(&self, fee_recipient: ExecutionAddress) {
+        self.fee_recipients
+            .insert(self.prepared().proposer, fee_recipient);
+    }
+
     /// Preferences recorded straight into the market, without the gossip rules.
     fn prime_preferences(&self, fee_recipient: ExecutionAddress, gas: u64) {
         let signed = self.preferences(fee_recipient, gas);
         assert!(self.market.record_preferences(signed, HEAD_SLOT));
     }
 
+    /// `bid` pooled as gossip would have pooled it: a bid passes the gossip
+    /// rules only once the payload it extends is known, which is also where
+    /// production reads that payload's gas limit from.
     fn prime_bid(&self, bid: &SignedExecutionPayloadBid) {
+        self.reveal_parent_payload();
         assert!(self.market.record_bid(bid.clone()));
     }
 
@@ -573,6 +595,7 @@ fn self_built(reply: &Reply) -> bool {
 #[tokio::test]
 async fn a_bid_worth_more_than_the_local_payload_is_built_on_and_returned_bare() {
     let world = World::proposing();
+    world.prepare_proposer(address(0xcc));
     let engine = fake_engine(GWEI, false).await;
     let bid = world.bid(5, address(0xcc));
     world.prime_bid(&bid);
@@ -605,6 +628,7 @@ async fn a_bid_worth_more_than_the_local_payload_is_built_on_and_returned_bare()
 #[tokio::test]
 async fn a_bid_won_block_is_served_as_ssz_too() {
     let world = World::proposing();
+    world.prepare_proposer(address(0xcc));
     let engine = fake_engine(GWEI, false).await;
     let bid = world.bid(5, address(0xcc));
     world.prime_bid(&bid);
@@ -774,6 +798,7 @@ async fn unverified_productions_cannot_crowd_out_a_verified_one() {
 #[tokio::test]
 async fn nothing_is_cached_for_a_bid_block_and_a_self_build_envelope_for_it_is_refused() {
     let world = World::proposing();
+    world.prepare_proposer(address(0xcc));
     let engine = fake_engine(GWEI, false).await;
     world.prime_bid(&world.bid(5, address(0xcc)));
     let app = world.app(Some(&engine));
@@ -848,6 +873,7 @@ async fn the_local_payload_wins_ties_a_zero_factor_a_floor_and_an_override() {
     ];
     for (local_wei, should_override, min_bid, factor) in cases {
         let world = World::proposing();
+        world.prepare_proposer(address(0xcc));
         let engine = fake_engine(local_wei, should_override).await;
         world.prime_bid(&world.bid(5, address(0xcc)));
 
@@ -883,6 +909,7 @@ async fn a_bid_wins_when_the_local_build_is_below_it_by_one_unit_of_weight() {
     // 1e9 wei is 1 gwei: a tie at factor 100. One wei less and the bid wins.
     for (local_wei, bid_wins) in [(GWEI, false), (GWEI - 1, true)] {
         let world = World::proposing();
+        world.prepare_proposer(address(0xcc));
         let engine = fake_engine(local_wei, false).await;
         world.prime_bid(&world.bid(1, address(0xcc)));
 
@@ -896,6 +923,7 @@ async fn a_bid_wins_when_the_local_build_is_below_it_by_one_unit_of_weight() {
 #[tokio::test]
 async fn without_an_engine_a_viable_bid_is_built_on_and_none_is_a_503() {
     let world = World::proposing();
+    world.prepare_proposer(address(0xcc));
     let reply = produce(&world, None, true, &builder_config(0, 0)).await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
 
@@ -914,6 +942,7 @@ async fn without_an_engine_a_viable_bid_is_built_on_and_none_is_a_503() {
 #[tokio::test]
 async fn a_failed_local_build_falls_back_to_a_viable_bid() {
     let world = World::proposing();
+    world.prepare_proposer(address(0xcc));
     let engine = dead_engine();
     let reply = produce(&world, Some(&engine), true, &builder_config(0, 0)).await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -940,11 +969,13 @@ async fn bids_that_do_not_fit_the_slot_are_left_to_the_local_payload() {
     ];
     for (name, change) in mismatches {
         let world = World::proposing();
+        world.prepare_proposer(address(0xcc));
         let engine = fake_engine(1, false).await;
         let mut bid = world.bid(5, address(0xcc));
         change(&mut bid.message);
         // Re-signing is beside the point: the pool is keyed on the fields that
         // changed, and a bid that does not match never reaches a block.
+        world.reveal_parent_payload();
         world.market.record_bid(bid);
 
         let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
@@ -979,6 +1010,77 @@ async fn a_bid_paying_the_preferred_recipient_is_taken() {
 
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(produced_block_bid(&reply), bid.message);
+}
+
+/// Without preferences, a bid must still pay the proposer's own fee recipient
+/// (consensus-specs #5916): here the one `prepare_beacon_proposer` named.
+#[tokio::test]
+async fn without_preferences_a_bid_must_pay_the_prepared_fee_recipient() {
+    for (fee_recipient, taken) in [(address(0xcc), false), (address(0xbb), true)] {
+        let world = World::proposing();
+        let engine = fake_engine(1, false).await;
+        world.prepare_proposer(address(0xbb));
+        let bid = world.bid(5, fee_recipient);
+        world.prime_bid(&bid);
+
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+
+        assert_eq!(reply.status, StatusCode::OK, "{fee_recipient:?}");
+        assert_eq!(!self_built(&reply), taken, "{fee_recipient:?}");
+        if taken {
+            assert_eq!(produced_block_bid(&reply), bid.message);
+        }
+    }
+}
+
+/// The gas limit a bid steps from is the parent payload's: with that payload
+/// unknown to this node, no bid can be checked against the proposer's target,
+/// so none is taken.
+#[tokio::test]
+async fn no_bid_is_taken_on_a_parent_payload_this_node_does_not_know() {
+    let world = World::proposing();
+    let engine = fake_engine(1, false).await;
+    world.prepare_proposer(address(0xcc));
+    // Pooled without the parent payload ever being revealed.
+    assert!(world.market.record_bid(world.bid(5, address(0xcc))));
+
+    let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(self_built(&reply));
+
+    // Revealed, the same bid wins.
+    world.reveal_parent_payload();
+    let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(!self_built(&reply));
+}
+
+/// A bid's gas limit must be what the EIP-1559 step from the parent payload's
+/// allows towards the proposer's target (consensus-specs #5916): the
+/// preferences' target when held, else the self-build's, the parent bid's.
+/// `chain_state`'s parent payload is at 30M, so a 30M target leaves exactly
+/// 30M, and 31M is out.
+#[tokio::test]
+async fn a_bid_whose_gas_limit_misses_the_proposers_target_is_skipped() {
+    for preferences in [true, false] {
+        for (gas_limit, taken) in [(31_000_000, false), (30_000_000, true)] {
+            let world = World::proposing();
+            let engine = fake_engine(1, false).await;
+            if preferences {
+                world.prime_preferences(address(0xaa), 30_000_000);
+            } else {
+                world.prepare_proposer(address(0xaa));
+            }
+            assert_eq!(world.prepared().inputs.target_gas_limit, 30_000_000);
+            let bid = world.bid_with_gas_limit(5, address(0xaa), gas_limit);
+            world.prime_bid(&bid);
+
+            let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+
+            assert_eq!(reply.status, StatusCode::OK, "{preferences} {gas_limit}");
+            assert_eq!(!self_built(&reply), taken, "{preferences} {gas_limit}");
+        }
+    }
 }
 
 #[tokio::test]
