@@ -806,7 +806,11 @@ A range answer comes off the canonical branch in ascending slot order, with
 empty slots skipped: `BlockRoots` holds one root per slot on the branch ending
 at the current head, so a sibling block at a slot the head does not descend from
 is never read. A root answer follows the order the roots were asked in, and
-leaves out any root this node does not hold.
+leaves out any root this node does not hold. A range whose `start_slot` is
+below `Store::anchor_slot` gets `RESOURCE_UNAVAILABLE`, as for envelopes:
+nothing below the anchor was ever written, and an empty or partial answer
+would read as skipped slots. A range starting at or above it is answered as
+above.
 
 ### Context bytes
 
