@@ -4175,8 +4175,8 @@ pub(crate) mod test_support {
 
     /// A chain actor stand-in recording what reaches it: each block's
     /// announcement, each aggregate with its attesting indices, each column
-    /// batch and each proposer preferences report. The rest of the protocol is
-    /// accepted and dropped.
+    /// batch, each proposer preferences report and each attester slashing.
+    /// The rest of the protocol is accepted and dropped.
     #[derive(Default)]
     pub(crate) struct RecordingChain {
         pub(crate) announcements: std::sync::Mutex<Vec<ethlambda_network_api::BlockAnnouncement>>,
@@ -4191,6 +4191,9 @@ pub(crate) mod test_support {
             std::sync::Mutex<Vec<Vec<ethlambda_types::beacon::containers::DataColumnSidecar>>>,
         /// Each `new_proposer_preferences` proposal slot, in arrival order.
         pub(crate) preference_slots: std::sync::Mutex<Vec<u64>>,
+        /// Each `new_attester_slashing`, in arrival order.
+        pub(crate) attester_slashings:
+            std::sync::Mutex<Vec<ethlambda_types::beacon::containers::electra::AttesterSlashing>>,
     }
 
     impl ethlambda_network_api::P2PToBlockChain for RecordingChain {
@@ -4262,6 +4265,13 @@ pub(crate) mod test_support {
             proposal_slot: u64,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.preference_slots.lock().unwrap().push(proposal_slot);
+            Ok(())
+        }
+        fn new_attester_slashing(
+            &self,
+            slashing: Box<ethlambda_types::beacon::containers::electra::AttesterSlashing>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.attester_slashings.lock().unwrap().push(*slashing);
             Ok(())
         }
     }

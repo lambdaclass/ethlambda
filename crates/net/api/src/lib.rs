@@ -7,7 +7,7 @@ use ethlambda_types::{
     beacon::containers::{
         DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
         altair::{SignedContributionAndProof, SyncCommitteeMessage},
-        electra::SingleAttestation,
+        electra::{AttesterSlashing, SingleAttestation},
         gloas::{
             PayloadAttestationMessage, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
             SignedProposerPreferences,
@@ -380,6 +380,29 @@ pub trait P2PToBlockChain: Send + Sync {
     /// whose `payload_attributes` event carries the fee recipient and gas
     /// target they name, that the next slot's attributes may have changed.
     fn new_proposer_preferences(&self, proposal_slot: u64) -> Result<(), ActorError>;
+    /// An attester slashing that passed the `attester_slashing` gossip
+    /// conditions, for the chain actor to run fork choice's
+    /// `on_attester_slashing` on: the specification runs it "immediately upon
+    /// receiving a new attester slashing from either within a block or
+    /// directly on the wire", so the validators it proves equivocating stop
+    /// counting towards any block's weight before a block includes it.
+    ///
+    /// Two producers, as for [`Self::new_beacon_aggregate`]: gossip on
+    /// `Accept`, and [`RpcToP2P::publish_beacon_operation`] for one submitted
+    /// through the Beacon API's pool, since gossip never delivers a node its
+    /// own messages. Neither sends one that slashes no validator it has not
+    /// already seen slashed (gossip's first-valid rule, the API's submission
+    /// ledger), so how many arrive is bounded by the validators actually
+    /// caught equivocating; a repeat changes nothing, as the set only grows.
+    ///
+    /// The actor checks it again, against the justified state as
+    /// `on_attester_slashing` does, so one that is valid under the head state
+    /// but not there changes nothing.
+    ///
+    /// Electra's container, which every fork this node serves operations
+    /// under hands over (see [`BeaconOperation`]). Boxed for the reason
+    /// [`Self::new_beacon_aggregate`] is.
+    fn new_attester_slashing(&self, slashing: Box<AttesterSlashing>) -> Result<(), ActorError>;
 }
 
 /// When an aggregate reached this node, for the one metric that cannot be

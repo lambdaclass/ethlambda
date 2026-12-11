@@ -302,6 +302,12 @@ impl Validated {
     /// actor's `payload_attributes` event; the market already holds them. A
     /// bid never does.
     ///
+    /// An accepted operation goes into the operation pool. An attester
+    /// slashing also goes on, only when accepted: fork choice adds the
+    /// validators it slashes to its equivocation set as soon as it arrives,
+    /// not when a block includes it, and one gossip refused must never
+    /// change who counts.
+    ///
     /// What an accepted subnet attestation does feed is the attestation pool,
     /// when its subnet is one a validator client's aggregator had this node
     /// join: that aggregator will ask for exactly these votes. See
@@ -332,12 +338,23 @@ impl Validated {
             pool_aggregator_attestation(server, attestation);
         }
         if let Self::Operation(operation) = &self {
-            // Only an accepted operation is pooled; the chain actor consumes
-            // nothing on these topics, so nothing is forwarded to it.
+            // Only an accepted operation is pooled. Of the four topics, the
+            // chain actor consumes attester slashings alone, for fork
+            // choice's equivocation set, so only those are forwarded to it,
+            // whether or not the pool had room for them.
             if outcome == Outcome::Accept {
                 let kind = operation_kind(operation);
                 let inserted = server.store.operation_pool().insert((**operation).clone());
                 debug!(kind, inserted, "Pooled a gossip operation");
+                if let BeaconOperation::AttesterSlashing(slashing) = &**operation
+                    && let Some(blockchain) = &server.blockchain
+                {
+                    let _ = blockchain
+                        .new_attester_slashing(Box::new(slashing.clone()))
+                        .inspect_err(
+                            |err| warn!(%err, "Failed to forward a gossip attester slashing"),
+                        );
+                }
             }
             return;
         }
@@ -477,7 +494,8 @@ impl Validated {
 /// and preferences stop here, the actor hearing only a preference's slot; a
 /// payload attestation message only ever feeds fork choice, a subnet
 /// attestation is relayed and nothing more, and an operation goes to the
-/// pool).
+/// pool, an attester slashing to fork choice as well, which reports no event
+/// for it).
 ///
 /// Only on `Accept`, since each event names objects that passed the topic's
 /// rules. A queued envelope has not, so `execution_payload_gossip` waits for
@@ -1714,9 +1732,11 @@ mod tests {
         Envelope,
         PayloadAttestation,
         ProposerPreferences(u64),
+        AttesterSlashing(Box<electra::AttesterSlashing>),
     }
 
-    /// A chain actor stand-in that reports only the gloas deliveries.
+    /// A chain actor stand-in that reports only the gloas deliveries and the
+    /// attester slashings.
     struct GloasRecorder(tokio::sync::mpsc::UnboundedSender<Sent>);
 
     impl P2PToBlockChain for GloasRecorder {
@@ -1776,6 +1796,13 @@ mod tests {
         }
         fn new_proposer_preferences(&self, proposal_slot: u64) -> Result<(), ActorError> {
             let _ = self.0.send(Sent::ProposerPreferences(proposal_slot));
+            Ok(())
+        }
+        fn new_attester_slashing(
+            &self,
+            slashing: Box<electra::AttesterSlashing>,
+        ) -> Result<(), ActorError> {
+            let _ = self.0.send(Sent::AttesterSlashing(slashing));
             Ok(())
         }
     }
@@ -1874,6 +1901,67 @@ mod tests {
         assert!(received.try_recv().is_err());
         forward(Outcome::Accept);
         assert_eq!(received.try_recv(), Ok(Sent::PayloadAttestation));
+    }
+
+    /// An unsigned double vote by `validators`: only what `forward` reads is
+    /// meaningful.
+    fn attester_slashing(validators: &[u64]) -> electra::AttesterSlashing {
+        let half = |head: u8| electra::IndexedAttestation {
+            attesting_indices: validators.to_vec().try_into().expect("a short index list"),
+            data: AttestationData {
+                beacon_block_root: Root::repeat_byte(head),
+                ..Default::default()
+            },
+            signature: Default::default(),
+        };
+        electra::AttesterSlashing {
+            attestation_1: half(1),
+            attestation_2: half(2),
+        }
+    }
+
+    /// An attester slashing reaches the chain actor on `Accept` alone, for
+    /// fork choice's equivocation set, and still does when the pool has no
+    /// room for it. No other operation reaches it.
+    #[tokio::test]
+    async fn an_attester_slashing_is_forwarded_on_accept_only() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(GloasRecorder(sender)));
+        *server.store.operation_pool() =
+            ethlambda_storage::pools::OperationPool::with_attester_slashing_budget(0);
+        let slashing = attester_slashing(&[3, 5]);
+        let forward = |operation, outcome| {
+            Validated::Operation(Box::new(operation)).forward(&server, Instant::now(), outcome)
+        };
+
+        for outcome in [
+            Outcome::Ignore(IgnoreReason::AlreadySeen),
+            Outcome::Ignore(IgnoreReason::Overloaded),
+            Outcome::Reject(RejectReason::InvalidOperation),
+        ] {
+            forward(BeaconOperation::AttesterSlashing(slashing.clone()), outcome);
+        }
+        let exit = ethlambda_types::beacon::containers::shared::SignedVoluntaryExit::default();
+        forward(BeaconOperation::VoluntaryExit(exit), Outcome::Accept);
+        assert!(received.try_recv().is_err());
+
+        forward(
+            BeaconOperation::AttesterSlashing(slashing.clone()),
+            Outcome::Accept,
+        );
+        assert_eq!(
+            received.try_recv(),
+            Ok(Sent::AttesterSlashing(Box::new(slashing)))
+        );
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .attester_slashings()
+                .is_empty(),
+            "the pool had no room for it"
+        );
     }
 
     /// An accepted payload attestation is pooled for block production, with
