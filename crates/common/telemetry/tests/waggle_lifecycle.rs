@@ -119,7 +119,7 @@ async fn waggle_aggregates_are_recorded_from_tracking_to_receipt_and_publication
                 push_phase_ms: 250,
                 request_delay_ms: 100,
                 description: "push_peers=2, push_phase_ms=250, request_delay_ms=100, \
-                              announce_interval_ms=50",
+                              announce_interval_ms=50, announce_peers=6",
             }),
         },
         "ethlambda-0",
