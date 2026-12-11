@@ -2189,8 +2189,10 @@ pub struct Store {
     /// runs.
     ///
     /// A node that bootstrapped from genesis has zero here; one that
-    /// checkpoint-synced has the checkpoint's slot. Nothing below it is
-    /// servable, because nothing below it was ever written.
+    /// checkpoint-synced has the checkpoint's slot. The one thing written
+    /// below it is the anchor block, when the checkpoint state's slot was
+    /// empty (see [`Store::earliest_canonical_block_slot`]); nothing else
+    /// below it was ever written, so nothing else below it is servable.
     anchor_slot: u64,
     new_payloads: Arc<Mutex<PayloadBuffer>>,
     known_payloads: Arc<Mutex<PayloadBuffer>>,
