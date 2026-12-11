@@ -3907,7 +3907,9 @@ dependencies = [
  "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
  "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
  "rayon",
+ "rcgen",
  "reqwest 0.12.28",
+ "rustls 0.23.46",
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
@@ -4097,6 +4099,8 @@ dependencies = [
  "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
  "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
  "reqwest 0.12.28",
+ "rustls 0.23.46",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "spawned-concurrency",
@@ -4105,6 +4109,7 @@ dependencies = [
  "tokio-util",
  "tower 0.5.3",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -9645,6 +9650,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls 0.23.46",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",

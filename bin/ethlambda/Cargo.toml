@@ -83,6 +83,12 @@ tempfile = "3"
 # asset has to be deliberate. Tests only: nothing in the binary hashes it.
 sha2.workspace = true
 
+# A private CA and an HTTPS endpoint presenting its certificate, for the test
+# that the node's clients trust the system CA store (`tests/system_trust_store.rs`).
+# Both are in the graph already, through libp2p and reqwest.
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
 [build-dependencies]
 vergen-git2.workspace = true
 git2.workspace = true

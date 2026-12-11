@@ -217,7 +217,15 @@ rand = "0.10"
 lru = "0.16"
 rocksdb = "0.24"
 libc = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# TLS roots for every HTTP client this workspace builds (each one calls
+# `use_rustls_tls`, see #944): the operating system's trust store, read when a
+# client is built (`SSL_CERT_FILE` and `SSL_CERT_DIR` override where it is
+# looked for), plus the Mozilla roots compiled in. The system store is what
+# lets an operator reach an endpoint behind a private CA (an execution client,
+# a Web3Signer, a builder relay); the compiled-in roots keep public endpoints
+# reachable on a host or image with no CA store at all. `rustls-tls` alone is
+# only the second half.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 eyre = "0.6"
 
 # Allocator + heap profiling
