@@ -32,12 +32,13 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant as StdInstant};
 
 use ethlambda_network_api::AggregateArrival;
 use ethlambda_state_transition::beacon::gossip::pq::{
-    CheckedHeader, aggregate_completion_checks, aggregate_header_checks, aggregators_at_slot,
+    CheckedHeader, aggregate_completion_checks, aggregate_header_checks, aggregators_in_head_window,
 };
 use ethlambda_state_transition::beacon::gossip::{IgnoreReason, Outcome};
 use ethlambda_storage::{Store, pools::PooledPqAggregate};
@@ -50,7 +51,7 @@ use ethlambda_types::beacon::containers::proof_chunks::{
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
-use ethlambda_types::beacon::primitives::{CommitteeIndex, ForkDigest, Slot, ValidatorIndex};
+use ethlambda_types::beacon::primitives::{CommitteeIndex, ForkDigest, Root, Slot, ValidatorIndex};
 use ethlambda_types::time::unix_now_ms;
 use libp2p::PeerId;
 use libp2p::swarm::ConnectionId;
@@ -81,9 +82,6 @@ const SERVICE_MAILBOX: usize = 1024;
 /// each tracked for three slots, and a peer that subscribes is told what this
 /// node has of every one of them.
 const QUEUE_LEN: NonZeroUsize = NonZeroUsize::new(1024).expect("1024 is non-zero");
-
-/// How many slots of aggregators [`NodeHost`] remembers.
-const AGGREGATOR_CACHE_SLOTS: usize = 4;
 
 /// The Waggle topic of `digest`'s aggregates: gossipsub's topic name.
 pub(crate) fn topic_id(digest: ForkDigest) -> Vec<u8> {
@@ -167,9 +165,11 @@ pub(crate) fn sync(server: &mut P2PServer, ctx: &Context<P2PServer>) {
             actor: ctx.actor_ref(),
             swarm: server.swarm_handle.clone(),
             penalties: server.waggle.penalties.clone(),
-            aggregators: Mutex::default(),
+            aggregators: HeadAggregators::new(server.store.clone()),
             seen_aggregates: server.seen_aggregates.clone(),
         };
+        // Read before the first message about an aggregate needs it.
+        host.aggregators.refresh();
         let (reply, subscription) = oneshot::channel();
         server.swarm_handle.waggle_subscribe(topic, reply);
         tokio::spawn(async move {
@@ -390,6 +390,103 @@ fn telemetry_message(digest: ForkDigest, id: &AggregateId) -> serde_json::Value 
     )
 }
 
+/// The aggregators of every slot of the head state's window, which the
+/// service checks the aggregator of each aggregate it hears of against.
+///
+/// Reading them takes the head state, which can be a rebuild from storage, so
+/// they are read on a blocking task rather than the service's, once at the
+/// start and again whenever the head moves. Until a read ends, the window of
+/// the head before keeps answering.
+struct HeadAggregators {
+    store: Store,
+    window: Arc<RwLock<AggregatorWindow>>,
+    /// Whether a blocking task is reading the window, so that one at most is.
+    refreshing: Arc<AtomicBool>,
+}
+
+/// The aggregators of a head's window, see [`aggregators_in_head_window`].
+#[derive(Default)]
+struct AggregatorWindow {
+    /// The head they were read off, `None` until one was. Recorded for a head
+    /// before PQ too, which has none, so that it is not read again.
+    head_root: Option<Root>,
+    /// Each slot's aggregators, sorted.
+    by_slot: HashMap<Slot, Vec<ValidatorIndex>>,
+}
+
+impl HeadAggregators {
+    fn new(store: Store) -> Self {
+        Self {
+            store,
+            window: Arc::default(),
+            refreshing: Arc::default(),
+        }
+    }
+
+    /// Whether `aggregator_index` can aggregate at `slot`, by the window read
+    /// last, see [`Host::is_eligible_aggregator`]. Starts reading the window
+    /// again if the head moved since, and only then: a slot outside the
+    /// window of the head it was read off is `None` until the head moves.
+    ///
+    /// The head's root is a point read of one metadata row; the head's block
+    /// isn't decoded, as `Store::beacon_head` would.
+    fn is_eligible(&self, slot: Slot, aggregator_index: ValidatorIndex) -> Option<bool> {
+        let head_root = self.store.head().ok();
+        let (stale, eligible) = {
+            let window = self.window.read().expect("aggregator window poisoned");
+            let eligible = window
+                .by_slot
+                .get(&slot)
+                .map(|aggregators| aggregators.binary_search(&aggregator_index).is_ok());
+            (
+                head_root.is_some() && window.head_root != head_root,
+                eligible,
+            )
+        };
+        if stale {
+            self.refresh();
+        }
+        eligible
+    }
+
+    /// Reads the head's window on a blocking task, unless one is already at
+    /// it. A head whose state can't be read leaves the window as it is, for
+    /// the next check to read again.
+    fn refresh(&self) {
+        if self
+            .refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        // Moved into the task, so it clears the flag however the task ends,
+        // panicking or never run, and only after the window is written.
+        let refreshing = RefreshingFlag(self.refreshing.clone());
+        let store = self.store.clone();
+        let window = self.window.clone();
+        tokio::task::spawn_blocking(move || {
+            let _refreshing = refreshing;
+            if let Some((head_root, by_slot)) = aggregators_in_head_window(&store) {
+                let read = AggregatorWindow {
+                    head_root: Some(head_root),
+                    by_slot,
+                };
+                *window.write().expect("aggregator window poisoned") = read;
+            }
+        });
+    }
+}
+
+/// Clears [`HeadAggregators::refreshing`] when dropped.
+struct RefreshingFlag(Arc<AtomicBool>);
+
+impl Drop for RefreshingFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// [`Host`] for a running node.
 pub(crate) struct NodeHost {
     store: Store,
@@ -403,9 +500,7 @@ pub(crate) struct NodeHost {
     actor: ActorRef<P2PServer>,
     swarm: SwarmHandle,
     penalties: Arc<Mutex<PeerPenalties>>,
-    /// The aggregators of the last few slots asked about, as reading them
-    /// takes the head state.
-    aggregators: Mutex<Vec<(Slot, Option<Vec<ValidatorIndex>>)>>,
+    aggregators: HeadAggregators,
     /// The P2P actor's seen cache, read to stop fetching an aggregate the
     /// actor would ignore once complete.
     seen_aggregates: SharedSeenAggregates,
@@ -428,20 +523,8 @@ impl Host for NodeHost {
         self.schedule.digest_at(slot / preset::slots_per_epoch())
     }
 
-    fn aggregators_at(&self, slot: Slot) -> Option<Vec<ValidatorIndex>> {
-        let mut cache = self.aggregators.lock().expect("aggregator cache poisoned");
-        if let Some((_, aggregators)) = cache.iter().find(|(cached, _)| *cached == slot) {
-            return aggregators.clone();
-        }
-        let aggregators = aggregators_at_slot(&self.store, slot);
-        // A miss is not cached: the head may reach the slot shortly.
-        if aggregators.is_some() {
-            if cache.len() >= AGGREGATOR_CACHE_SLOTS {
-                cache.remove(0);
-            }
-            cache.push((slot, aggregators.clone()));
-        }
-        aggregators
+    fn is_eligible_aggregator(&self, slot: Slot, aggregator_index: ValidatorIndex) -> Option<bool> {
+        self.aggregators.is_eligible(slot, aggregator_index)
     }
 
     fn tracked_slots(&self) -> Option<RangeInclusive<Slot>> {
@@ -1088,5 +1171,236 @@ mod tests {
         let config = transport_config(None);
         assert!(config.max_protobuf_size() > AggregatePiece::max_ssz_len());
         assert_eq!(config.topic_whitelist().map(|w| w.len()), Some(0));
+    }
+
+    mod head_aggregators {
+        use ethlambda_state_transition::beacon::helpers::test_state::with_validators_at;
+        use ethlambda_storage::{CacheKey, ForkCheckpoints, backend::InMemoryBackend};
+        use ethlambda_types::beacon::config::Config;
+        use ethlambda_types::beacon::containers::pq::{
+            AggregationCommittee, AggregationCommittees, BeaconBlock, BeaconBlockBody,
+            SignedBeaconBlock as SignedPqBlock,
+        };
+        use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock};
+        use ethlambda_types::checkpoint::Checkpoint;
+
+        use super::*;
+
+        /// The anchor block, the store's first head.
+        const ANCHOR: Root = Root::ZERO;
+        const HEAD_A: Root = Root::repeat_byte(0xa);
+        const HEAD_B: Root = Root::repeat_byte(0xb);
+        /// The epoch of the PQ states the heads mostly have.
+        const EPOCH: u64 = 2;
+
+        fn slots_per_epoch() -> Slot {
+            preset::slots_per_epoch()
+        }
+
+        /// A PQ state at `epoch` whose window names one aggregator a slot:
+        /// [`aggregator`]`(first, epoch, slot)`.
+        fn pq_state(epoch: u64, first: ValidatorIndex) -> BeaconState {
+            let mut state = with_validators_at(ForkName::Pq, 8);
+            *state.slot_mut() = epoch * slots_per_epoch();
+            let window: Vec<AggregationCommittees> = (0
+                ..preset::aggregation_committee_window_length())
+                .map(|position| {
+                    let aggregator = first + position as u64;
+                    AggregationCommittees::from(vec![AggregationCommittee::from(vec![aggregator])])
+                })
+                .collect();
+            let BeaconState::Pq(inner) = &mut state else {
+                unreachable!("built as a PQ state")
+            };
+            inner.aggregation_committee_window = window.try_into().expect("the window's length");
+            state.apply_pending_mutations();
+            state
+        }
+
+        /// The one aggregator at `slot` of [`pq_state`]`(epoch, first)`, whose
+        /// window starts at the epoch before `epoch`.
+        fn aggregator(first: ValidatorIndex, epoch: u64, slot: Slot) -> ValidatorIndex {
+            first + slot - (epoch - 1) * slots_per_epoch()
+        }
+
+        fn block(slot: Slot) -> SignedBeaconBlock {
+            SignedBeaconBlock::Pq(Box::new(SignedPqBlock {
+                message: BeaconBlock {
+                    slot,
+                    proposer_index: 0,
+                    parent_root: ANCHOR,
+                    state_root: Root::ZERO,
+                    body: BeaconBlockBody::empty(),
+                },
+                signature: Default::default(),
+            }))
+        }
+
+        fn store() -> Store {
+            let mut store = Store::init_beacon(
+                Arc::new(InMemoryBackend::new()),
+                0,
+                Config::mainnet(),
+                ANCHOR,
+                Checkpoint::default(),
+                0,
+            );
+            store
+                .insert_pending_block(ANCHOR, block(0))
+                .expect("insert the anchor");
+            store
+        }
+
+        /// Makes the block `root` at `slot`, a child of the anchor, the head,
+        /// with `state` as its post-state if there is one.
+        fn set_head(store: &mut Store, root: Root, slot: Slot, state: Option<BeaconState>) {
+            store
+                .insert_pending_block(root, block(slot))
+                .expect("insert the block");
+            if let Some(state) = state {
+                store.cache_state(CacheKey::BlockState(root), Arc::new(state));
+            }
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(root))
+                .expect("move the head");
+        }
+
+        /// Waits for the window being read, if one is, to be written.
+        async fn settle(aggregators: &HeadAggregators) {
+            let read = async {
+                while aggregators.refreshing.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), read)
+                .await
+                .expect("the window is read");
+        }
+
+        /// Head A, with [`pq_state`]`(EPOCH, 1000)`, and its window read.
+        async fn warm() -> (Store, HeadAggregators) {
+            let mut store = store();
+            set_head(&mut store, HEAD_A, 1, Some(pq_state(EPOCH, 1000)));
+            let aggregators = HeadAggregators::new(store.clone());
+            aggregators.refresh();
+            settle(&aggregators).await;
+            (store, aggregators)
+        }
+
+        /// The window read off a head answers for its previous, current and
+        /// lookahead epochs, and nothing else, without being read again.
+        #[tokio::test]
+        async fn a_warm_window_answers_without_reading_again() {
+            let (store, aggregators) = warm().await;
+            // What reading the window again would find instead.
+            let replaced = Arc::new(pq_state(EPOCH, 2000));
+            store.cache_state(CacheKey::BlockState(HEAD_A), replaced);
+
+            let slots_per_epoch = slots_per_epoch();
+            for slot in [
+                (EPOCH - 1) * slots_per_epoch,
+                EPOCH * slots_per_epoch + 1,
+                (EPOCH + 2) * slots_per_epoch - 1,
+            ] {
+                let eligible = aggregator(1000, EPOCH, slot);
+                assert_eq!(aggregators.is_eligible(slot, eligible), Some(true));
+                // The next slot's.
+                assert_eq!(aggregators.is_eligible(slot, eligible + 1), Some(false));
+            }
+            let before = (EPOCH - 1) * slots_per_epoch - 1;
+            let after = (EPOCH + 2) * slots_per_epoch;
+            assert_eq!(aggregators.is_eligible(before, 1000), None);
+            assert_eq!(aggregators.is_eligible(after, 1000), None);
+
+            settle(&aggregators).await;
+            let slot = EPOCH * slots_per_epoch;
+            let eligible = aggregator(1000, EPOCH, slot);
+            assert_eq!(aggregators.is_eligible(slot, eligible), Some(true));
+        }
+
+        /// Nothing is known before the first read, which the first check
+        /// starts.
+        #[tokio::test]
+        async fn a_cold_window_is_read_in_the_background() {
+            let mut store = store();
+            set_head(&mut store, HEAD_A, 1, Some(pq_state(EPOCH, 1000)));
+            let aggregators = HeadAggregators::new(store);
+            let slot = EPOCH * slots_per_epoch();
+            let eligible = aggregator(1000, EPOCH, slot);
+            assert_eq!(aggregators.is_eligible(slot, eligible), None);
+
+            settle(&aggregators).await;
+            assert_eq!(aggregators.is_eligible(slot, eligible), Some(true));
+            assert_eq!(aggregators.is_eligible(slot, eligible + 1), Some(false));
+        }
+
+        /// A head that moves, here into the next epoch, has its window read
+        /// again, while the one read before answers.
+        #[tokio::test]
+        async fn a_moved_head_is_read_again() {
+            let (mut store, aggregators) = warm().await;
+            set_head(&mut store, HEAD_B, 2, Some(pq_state(EPOCH + 1, 5000)));
+            // The current epoch of head A, the previous of head B.
+            let slot = EPOCH * slots_per_epoch() + 1;
+            let of_a = aggregator(1000, EPOCH, slot);
+            let of_b = aggregator(5000, EPOCH + 1, slot);
+            assert_eq!(aggregators.is_eligible(slot, of_a), Some(true));
+
+            settle(&aggregators).await;
+            assert_eq!(aggregators.is_eligible(slot, of_a), Some(false));
+            assert_eq!(aggregators.is_eligible(slot, of_b), Some(true));
+            // The lookahead epoch of head B, past head A's window.
+            let slot = (EPOCH + 2) * slots_per_epoch();
+            let of_b = aggregator(5000, EPOCH + 1, slot);
+            assert_eq!(aggregators.is_eligible(slot, of_b), Some(true));
+        }
+
+        /// A head before PQ is read once: its having no aggregators does not
+        /// make every check read it again.
+        #[tokio::test]
+        async fn a_head_before_pq_is_read_once() {
+            let mut store = store();
+            set_head(
+                &mut store,
+                HEAD_A,
+                1,
+                Some(with_validators_at(ForkName::Gloas, 8)),
+            );
+            let aggregators = HeadAggregators::new(store.clone());
+            aggregators.refresh();
+            settle(&aggregators).await;
+            let slot = EPOCH * slots_per_epoch();
+            let eligible = aggregator(1000, EPOCH, slot);
+            assert_eq!(aggregators.is_eligible(slot, eligible), None);
+
+            // What reading the window again would find instead.
+            let replaced = Arc::new(pq_state(EPOCH, 1000));
+            store.cache_state(CacheKey::BlockState(HEAD_A), replaced);
+            assert_eq!(aggregators.is_eligible(slot, eligible), None);
+            settle(&aggregators).await;
+            assert_eq!(aggregators.is_eligible(slot, eligible), None);
+        }
+
+        /// A head whose state can't be read leaves the window read before,
+        /// and is read again once it can be.
+        #[tokio::test]
+        async fn a_head_without_a_state_keeps_the_window_read_before() {
+            let (mut store, aggregators) = warm().await;
+            set_head(&mut store, HEAD_B, 2, None);
+            let slot = EPOCH * slots_per_epoch();
+            let of_a = aggregator(1000, EPOCH, slot);
+            let of_b = aggregator(5000, EPOCH, slot);
+            assert_eq!(aggregators.is_eligible(slot, of_a), Some(true));
+            settle(&aggregators).await;
+            assert_eq!(aggregators.is_eligible(slot, of_a), Some(true));
+            settle(&aggregators).await;
+
+            let state = Arc::new(pq_state(EPOCH, 5000));
+            store.cache_state(CacheKey::BlockState(HEAD_B), state);
+            assert_eq!(aggregators.is_eligible(slot, of_a), Some(true));
+            settle(&aggregators).await;
+            assert_eq!(aggregators.is_eligible(slot, of_a), Some(false));
+            assert_eq!(aggregators.is_eligible(slot, of_b), Some(true));
+        }
     }
 }

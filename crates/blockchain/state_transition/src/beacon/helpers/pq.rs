@@ -21,6 +21,7 @@
 //! comparison for self-built bids read the bytes either way, as the
 //! specification's do.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ethlambda_crypto::{lean_xmss, stark, vrf};
@@ -281,8 +282,22 @@ pub fn get_aggregation_committee(
             fork: state.fork_name(),
         });
     };
+    let position = aggregation_committee_window_position(get_current_epoch(state), slot)?;
+    let slot_committees = &inner.aggregation_committee_window[position];
+    slot_committees
+        .get(index as usize)
+        .cloned()
+        .ok_or(Error::IndexOutOfBounds {
+            index: index as usize,
+            len: slot_committees.len(),
+        })
+}
+
+/// Where the aggregation committees of `slot` are in the window of a state at
+/// `state_epoch`, as `get_aggregation_committee` places them: the previous
+/// epoch's first, then the current epoch's and `MIN_SEED_LOOKAHEAD` more.
+fn aggregation_committee_window_position(state_epoch: Epoch, slot: Slot) -> Result<usize> {
     let epoch = compute_epoch_at_slot(slot);
-    let state_epoch = get_current_epoch(state);
     let position = if epoch < state_epoch {
         crate::beacon::verify(
             epoch + 1 == state_epoch,
@@ -295,15 +310,51 @@ pub fn get_aggregation_committee(
             "get_aggregation_committee: epoch <= state_epoch + MIN_SEED_LOOKAHEAD",
         )?;
         (epoch - state_epoch + 1) * preset::slots_per_epoch() + slot % preset::slots_per_epoch()
-    } as usize;
+    };
+    Ok(position as usize)
+}
+
+/// The validators in the aggregation committee of any beacon committee at
+/// `slot`, read from the state's window, sorted and without duplicates: the
+/// only ones whose aggregate of `slot` can be valid by this state.
+///
+/// What every `get_aggregation_committee` of the slot together names, without
+/// counting the slot's committees, which takes the epoch's shuffle. `None` for
+/// a state before PQ, a slot outside the window, or a slot the window holds no
+/// committees for: every slot has at least one, so that is an entry nothing
+/// filled, as the previous epoch's are at genesis and after the fork upgrade.
+pub fn slot_aggregators(state: &BeaconState, slot: Slot) -> Option<Vec<ValidatorIndex>> {
+    let BeaconState::Pq(inner) = state else {
+        return None;
+    };
+    let position = aggregation_committee_window_position(get_current_epoch(state), slot).ok()?;
     let slot_committees = &inner.aggregation_committee_window[position];
-    slot_committees
-        .get(index as usize)
-        .cloned()
-        .ok_or(Error::IndexOutOfBounds {
-            index: index as usize,
-            len: slot_committees.len(),
-        })
+    if slot_committees.is_empty() {
+        return None;
+    }
+    let mut aggregators: Vec<ValidatorIndex> = slot_committees
+        .iter()
+        .flat_map(|committee| committee.iter().copied())
+        .collect();
+    aggregators.sort_unstable();
+    aggregators.dedup();
+    Some(aggregators)
+}
+
+/// [`slot_aggregators`] for every slot of the state's window that it answers
+/// for: the previous epoch (none at genesis), the current one and
+/// `MIN_SEED_LOOKAHEAD` more. `None` for a state before PQ.
+pub fn aggregators_window(state: &BeaconState) -> Option<HashMap<Slot, Vec<ValidatorIndex>>> {
+    if !matches!(state, BeaconState::Pq(_)) {
+        return None;
+    }
+    let state_epoch = get_current_epoch(state);
+    let start = compute_start_slot_at_epoch(state_epoch.saturating_sub(1));
+    let end = compute_start_slot_at_epoch(state_epoch + preset::MIN_SEED_LOOKAHEAD + 1);
+    let window = (start..end)
+        .filter_map(|slot| Some((slot, slot_aggregators(state, slot)?)))
+        .collect();
+    Some(window)
 }
 
 /// `initialize_aggregation_committee_window`: an empty previous epoch, then
@@ -693,6 +744,150 @@ mod tests {
         let gloas = crate::beacon::helpers::test_state::with_validators_at(ForkName::Gloas, 8);
         assert_eq!(min_attestation_inclusion_delay(&pq), 2);
         assert_eq!(min_attestation_inclusion_delay(&gloas), 1);
+    }
+
+    /// The aggregators [`window_with_aggregators`] gives the slot at
+    /// `position`: three, sorted.
+    fn aggregators_at_position(position: usize) -> Vec<ValidatorIndex> {
+        let first = 3 * position as u64;
+        vec![first, first + 1, first + 2]
+    }
+
+    /// A PQ state at `epoch` whose window holds two committees for every
+    /// slot, one aggregator in both and the lists out of order: the
+    /// aggregators of the slot at `position` are
+    /// [`aggregators_at_position`]`(position)`.
+    fn window_with_aggregators(epoch: Epoch) -> BeaconState {
+        let mut state = crate::beacon::helpers::test_state::with_validators_at(ForkName::Pq, 8);
+        *state.slot_mut() = compute_start_slot_at_epoch(epoch);
+        let window: Vec<pq::AggregationCommittees> = (0
+            ..preset::aggregation_committee_window_length())
+            .map(|position| {
+                let [a, b, c] = aggregators_at_position(position)[..] else {
+                    unreachable!("three aggregators a slot")
+                };
+                pq::AggregationCommittees::from(vec![
+                    pq::AggregationCommittee::from(vec![c, a]),
+                    pq::AggregationCommittee::from(vec![a, b]),
+                ])
+            })
+            .collect();
+        let BeaconState::Pq(inner) = &mut state else {
+            unreachable!("built as a PQ state")
+        };
+        inner.aggregation_committee_window = window.try_into().expect("the window's length");
+        state
+    }
+
+    #[test]
+    fn a_slots_aggregators_are_every_aggregation_committee_of_the_slot() {
+        let mut state = crate::beacon::helpers::test_state::with_validators_at(ForkName::Pq, 64);
+        let window = initialize_aggregation_committee_window(&state).unwrap();
+        let BeaconState::Pq(inner) = &mut state else {
+            unreachable!("built as a PQ state")
+        };
+        inner.aggregation_committee_window = window;
+
+        let state_epoch = get_current_epoch(&state);
+        let start = compute_start_slot_at_epoch(state_epoch);
+        let end = compute_start_slot_at_epoch(state_epoch + preset::MIN_SEED_LOOKAHEAD + 1);
+        for slot in start..end {
+            let committees: Vec<_> = (0..)
+                .map_while(|index| get_aggregation_committee(&state, slot, index).ok())
+                .collect();
+            let epoch = compute_epoch_at_slot(slot);
+            assert_eq!(
+                committees.len() as u64,
+                get_committee_count_per_slot(&state, epoch)
+            );
+            let mut expected: Vec<ValidatorIndex> = committees
+                .iter()
+                .flat_map(|committee| committee.iter().copied())
+                .collect();
+            expected.sort_unstable();
+            expected.dedup();
+            assert!(!expected.is_empty());
+            assert_eq!(slot_aggregators(&state, slot), Some(expected));
+        }
+    }
+
+    #[test]
+    fn slot_aggregators_are_sorted_and_deduplicated() {
+        let state = window_with_aggregators(1);
+        // At epoch 1 the window starts at slot 0, so a slot is its own position.
+        let slot = preset::slots_per_epoch() + 3;
+        assert_eq!(
+            slot_aggregators(&state, slot),
+            Some(aggregators_at_position(slot as usize))
+        );
+    }
+
+    #[test]
+    fn slot_aggregators_answers_only_inside_a_filled_pq_window() {
+        let mut state = window_with_aggregators(2);
+        let slots_per_epoch = preset::slots_per_epoch();
+        let window_start = slots_per_epoch;
+        let window_end = (3 + preset::MIN_SEED_LOOKAHEAD) * slots_per_epoch;
+        assert!(slot_aggregators(&state, window_start).is_some());
+        assert!(slot_aggregators(&state, window_end - 1).is_some());
+        // Before the previous epoch, and past the lookahead.
+        assert_eq!(slot_aggregators(&state, window_start - 1), None);
+        assert_eq!(slot_aggregators(&state, window_end), None);
+
+        // An entry the window holds no committees for, as the fork upgrade
+        // leaves the previous epoch's.
+        let BeaconState::Pq(inner) = &mut state else {
+            unreachable!("built as a PQ state")
+        };
+        inner.aggregation_committee_window[0] = pq::AggregationCommittees::default();
+        assert_eq!(slot_aggregators(&state, window_start), None);
+        assert!(
+            !aggregators_window(&state)
+                .unwrap()
+                .contains_key(&window_start)
+        );
+
+        let gloas = crate::beacon::helpers::test_state::with_validators_at(ForkName::Gloas, 8);
+        assert_eq!(slot_aggregators(&gloas, 0), None);
+        assert_eq!(aggregators_window(&gloas), None);
+    }
+
+    #[test]
+    fn the_window_covers_the_previous_current_and_lookahead_epochs() {
+        let slots_per_epoch = preset::slots_per_epoch();
+        let window_length = preset::aggregation_committee_window_length() as u64;
+        let state_epoch = 2;
+        let state = window_with_aggregators(state_epoch);
+        let window = aggregators_window(&state).unwrap();
+        let first_slot = compute_start_slot_at_epoch(state_epoch - 1);
+        assert_eq!(window.len() as u64, window_length);
+        for position in 0..window_length {
+            let slot = first_slot + position;
+            assert_eq!(
+                window.get(&slot),
+                Some(&aggregators_at_position(position as usize))
+            );
+            assert_eq!(window.get(&slot).cloned(), slot_aggregators(&state, slot));
+        }
+        assert_eq!(
+            window_length,
+            (2 + preset::MIN_SEED_LOOKAHEAD) * slots_per_epoch
+        );
+    }
+
+    /// At genesis the window's first epoch is the placeholder for an epoch
+    /// before genesis: no slot is read from it.
+    #[test]
+    fn the_genesis_window_has_no_previous_epoch() {
+        let slots_per_epoch = preset::slots_per_epoch();
+        let state = window_with_aggregators(0);
+        let window = aggregators_window(&state).unwrap();
+        let end = (1 + preset::MIN_SEED_LOOKAHEAD) * slots_per_epoch;
+        assert_eq!(window.len() as u64, end);
+        for slot in 0..end {
+            let position = (slot + slots_per_epoch) as usize;
+            assert_eq!(window.get(&slot), Some(&aggregators_at_position(position)));
+        }
     }
 
     #[test]
