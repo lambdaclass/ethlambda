@@ -503,6 +503,12 @@ pub(crate) enum PendingRequestKind {
     Range {
         start_slot: u64,
         end_slot: u64,
+        /// The range session that sent it; see [`RangeSyncState::id`].
+        /// `None` for a request sent outside any session
+        /// ([`request_beacon_blocks_by_range`]), whose answer is forwarded
+        /// and nothing more: it completes, fails or paces no session, and
+        /// ending a session leaves it out.
+        session: Option<u64>,
     },
     /// A `DataColumnsByRoot` request of one lookup for this block's missing
     /// columns. The lookup's bookkeeping lives in `pending_column_requests`,
@@ -2297,7 +2303,8 @@ impl P2PServer {
 
     /// A range answer's chain check, run off the actor, is back: forward the
     /// blocks it passed, or fail the request. Dropped if the range session
-    /// that asked has ended since.
+    /// that asked has ended since; one no session asked for is only
+    /// forwarded.
     #[send_handler]
     async fn handle_beacon_range_chain_checked(
         &mut self,
@@ -2996,13 +3003,17 @@ impl P2PServer {
     /// envelope request names its session, and so does every release it
     /// leads to (its answer, its failure, and the check after the answer),
     /// and a custody deadline only re-checks a wait that runs from the later
-    /// session's own start.
+    /// session's own start. A block request sent outside any session is not
+    /// the session's, so it stays.
     pub(crate) fn end_range_session(&mut self) {
         self.range_sync_state = None;
         self.outbound_requests.retain(|_, kind| {
             !matches!(
                 kind,
-                PendingRequestKind::Range { .. } | PendingRequestKind::EnvelopeRange { .. }
+                PendingRequestKind::Range {
+                    session: Some(_),
+                    ..
+                } | PendingRequestKind::EnvelopeRange { .. }
             )
         });
     }

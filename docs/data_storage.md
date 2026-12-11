@@ -753,13 +753,15 @@ rather than parked, and its columns fetched by root once the block is held.
 That includes columns range sync fetched ahead of their block; the by-root
 fetch for a held block is exempt.
 The chain checks do not require a sidecar's
-`parent_root` to name a block this node knows. Every parked fulu sidecar,
-gossiped or fetched, has had its header's signature checked against the head
-state before it gets this far, but only when a head state is already cached
-*and* the header's `proposer_index` names a validator in it: with no cached
-head state, or a proposer index that names none (`u64::MAX`, say), the checks
-skip that step and a made-up header still reaches here. A gloas sidecar carries
-no signature at all. The per-slot bound is what limits both: a fulu sidecar
+`parent_root` to name a block this node knows. Every parked fulu sidecar has
+had its header's signature checked against a recent state (the head's, else
+the finalized checkpoint's) before it gets this far, when one is cached *and*
+the header's `proposer_index` names a validator in it. A gossiped sidecar
+whose header that check cannot judge is ignored rather than parked, since
+anyone can send one. A fetched one is still parked: with no cached state, or
+a proposer index that names none (`u64::MAX`, say), the checks skip that step
+and a made-up header from a peer this node asked still reaches here. A gloas
+sidecar carries no signature at all. The per-slot bound is what limits both: a fulu sidecar
 counts by its own header's root, so inventing parents does not get past it.
 Watch `lean_sidecars_awaiting_parent`: unlike `DataColumns` these rows were
 written on a peer's say-so.

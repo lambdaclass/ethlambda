@@ -403,10 +403,12 @@ pub async fn handle_req_resp_message(
                                 Some(PendingRequestKind::Range {
                                     start_slot,
                                     end_slot,
+                                    session,
                                 }) => {
                                     if server.wire.is_beacon() {
                                         handle_beacon_blocks_by_range_response(
-                                            server, peer, blocks, start_slot, end_slot, ctx,
+                                            server, peer, blocks, start_slot, end_slot, session,
+                                            ctx,
                                         )
                                         .await;
                                     } else {
@@ -447,8 +449,10 @@ pub async fn handle_req_resp_message(
                         debug!(%peer, ?code, %error_str, "Received error response");
 
                         match server.outbound_requests.remove(&request_id) {
-                            Some(PendingRequestKind::Range { end_slot, .. }) => {
-                                fail_range_request(server, &peer, end_slot);
+                            Some(PendingRequestKind::Range {
+                                end_slot, session, ..
+                            }) => {
+                                fail_recorded_range_request(server, &peer, end_slot, session);
                             }
                             Some(PendingRequestKind::Root(root)) => {
                                 // An error response completes the exchange, so
@@ -527,8 +531,9 @@ pub async fn handle_req_resp_message(
                 Some(PendingRequestKind::Range {
                     start_slot,
                     end_slot,
+                    session,
                 }) => {
-                    fail_range_request(server, &peer, end_slot);
+                    fail_recorded_range_request(server, &peer, end_slot, session);
                     debug!(
                         %peer,
                         start_slot,
@@ -1622,11 +1627,13 @@ async fn request_next_range_batch(server: &mut P2PServer) -> bool {
         state.in_flight = true;
     }
 
+    let session = server.range_sync_state.as_ref().map(|state| state.id);
     server.outbound_requests.insert(
         request_id,
         PendingRequestKind::Range {
             start_slot: batch.start,
             end_slot: batch.end - 1,
+            session,
         },
     );
 
@@ -1636,15 +1643,15 @@ async fn request_next_range_batch(server: &mut P2PServer) -> bool {
 /// The beacon counterpart of [`request_next_range_batch`].
 ///
 /// Same [`RangeSyncState::next_batch`] planning, but sent through
-/// [`request_beacon_blocks_by_range`] rather than a raw `swarm_handle.send_request`:
+/// [`send_beacon_blocks_by_range`] rather than a raw `swarm_handle.send_request`:
 /// that is what makes the beacon protocol id apply instead of lean's, and what
 /// makes [`MAX_REQUEST_BLOCKS_DENEB`] the real per-request ceiling rather than
 /// the larger `MAX_REQUEST_BLOCKS` that `next_batch` plans a batch against.
-/// `request_beacon_blocks_by_range` already records the `outbound_requests`
-/// entry with whatever it actually sent (clamped or not), so
-/// [`RangeSyncState::complete_batch`] still advances by the true request span
-/// on the next response even when this batch was clamped smaller than
-/// `next_batch` planned.
+/// `send_beacon_blocks_by_range` already records the `outbound_requests`
+/// entry with whatever it actually sent (clamped or not) and the session it
+/// was sent for, so [`RangeSyncState::complete_batch`] still advances by the
+/// true request span on the next response even when this batch was clamped
+/// smaller than `next_batch` planned.
 ///
 /// A batch that needs columns is held back, blocks included, until every one
 /// of this node's custody columns has a known custodian among the connected
@@ -1710,7 +1717,7 @@ pub(super) async fn request_next_beacon_range_batch(
     let planned = batch.end - batch.start;
     // `planned`, not `count`: `next_batch` plans against `MAX_REQUEST_BLOCKS`
     // and the send clamps to `MAX_REQUEST_BLOCKS_DENEB`, so the number that
-    // goes on the wire is the one `request_beacon_blocks_by_range` traces.
+    // goes on the wire is the one `send_beacon_blocks_by_range` traces.
     trace!(
         %peer,
         start_slot = batch.start,
@@ -1718,7 +1725,8 @@ pub(super) async fn request_next_beacon_range_batch(
         "Planning a BeaconBlocksByRange request (single batch)"
     );
 
-    if request_beacon_blocks_by_range(server, peer, batch.start, planned)
+    let session = Some(state.id);
+    if send_beacon_blocks_by_range(server, peer, batch.start, planned, session)
         .await
         .is_none()
     {
@@ -1886,6 +1894,24 @@ fn fail_range_request(server: &mut P2PServer, peer: &PeerId, end_slot: u64) {
     if should_clear {
         server.end_range_session();
     }
+}
+
+/// [`fail_range_request`] for a request that recorded the session it was sent
+/// for. One sent outside any session ([`request_beacon_blocks_by_range`]) was
+/// no session's batch, so its failure takes no peer out of whatever session
+/// runs now, and counts against the peer nowhere: range sync never chose it
+/// for that request.
+fn fail_recorded_range_request(
+    server: &mut P2PServer,
+    peer: &PeerId,
+    end_slot: u64,
+    session: Option<u64>,
+) {
+    if session.is_none() {
+        debug!(%peer, end_slot, "A BeaconBlocksByRange request sent outside a range session failed");
+        return;
+    }
+    fail_range_request(server, peer, end_slot);
 }
 
 /// Retire one failed attempt at fetching `root`.
@@ -3279,11 +3305,32 @@ fn data_columns_by_range(
 /// for. `count` is clamped to `MAX_REQUEST_BLOCKS_DENEB`, the ceiling that has
 /// applied since deneb and so the only one that matters on a live network:
 /// asking for more is a protocol violation the peer is entitled to refuse.
+///
+/// Sent outside any range session, even while one runs: the answer's blocks
+/// go to the chain actor once they pass `check_range_chain`, and nothing
+/// else happens on it. No session's batch completes or fails on it, the
+/// range watermark and the head watch do not move, and no envelopes are asked
+/// for the span. Range sync sends its own batches through
+/// `send_beacon_blocks_by_range`.
 pub async fn request_beacon_blocks_by_range(
     server: &mut P2PServer,
     peer: PeerId,
     start_slot: u64,
     count: u64,
+) -> Option<ReqRespRequestId> {
+    send_beacon_blocks_by_range(server, peer, start_slot, count, None).await
+}
+
+/// [`request_beacon_blocks_by_range`] for the range session `session` names,
+/// or for none. The session is recorded with the request, so its answer is
+/// judged as that session's batch, or as nobody's, whatever session runs by
+/// the time it arrives.
+async fn send_beacon_blocks_by_range(
+    server: &mut P2PServer,
+    peer: PeerId,
+    start_slot: u64,
+    count: u64,
+    session: Option<u64>,
 ) -> Option<ReqRespRequestId> {
     let count = count.min(MAX_REQUEST_BLOCKS_DENEB);
     if count == 0 {
@@ -3304,6 +3351,7 @@ pub async fn request_beacon_blocks_by_range(
         PendingRequestKind::Range {
             start_slot,
             end_slot: start_slot.saturating_add(count - 1),
+            session,
         },
     );
     Some(request_id)
@@ -3735,12 +3783,18 @@ fn check_range_chain<B: Sync>(
 /// blocks in the range are not a single chain in slot order
 /// ([`check_range_chain`]). The chunk-level checks that fail the whole answer,
 /// on the fork digest and the SSZ shape, already ran in the codec.
+///
+/// `session` is the one the request recorded when it was sent, not the one
+/// running now: an answer to a request sent outside any session
+/// ([`request_beacon_blocks_by_range`]) is no session's batch, whichever
+/// session has started since.
 async fn handle_beacon_blocks_by_range_response(
     server: &mut P2PServer,
     peer: PeerId,
     blocks: Vec<SignedBeaconBlock>,
     start_slot: u64,
     end_slot: u64,
+    session: Option<u64>,
     ctx: &Context<P2PServer>,
 ) {
     trace!(%peer, count = blocks.len(), "Received beacon blocks response");
@@ -3759,7 +3813,7 @@ async fn handle_beacon_blocks_by_range_response(
         .collect();
     // As on lean: no block in the range asked for is as good as no answer.
     if blocks.is_empty() {
-        fail_range_request(server, &peer, end_slot);
+        fail_recorded_range_request(server, &peer, end_slot, session);
         debug!(%peer, start_slot, end_slot, "Received no block in the requested range");
         return;
     }
@@ -3775,7 +3829,6 @@ async fn handle_beacon_blocks_by_range_response(
     // blocking task rather than on this actor,
     // and the batch comes back as `BeaconRangeChainChecked`
     // ([`finish_beacon_blocks_by_range_response`]).
-    let session = server.range_sync_state.as_ref().map(|state| state.id);
     let back = ctx.clone();
     tokio::task::spawn_blocking(move || {
         let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3814,6 +3867,10 @@ async fn handle_beacon_blocks_by_range_response(
 /// `range_fetched_through` and suspects the peer, for one), and a later
 /// session's bookkeeping must not be completed or failed by a batch it never
 /// asked for. The blocks are fetched again by whichever session needs them.
+///
+/// A batch no session asked for ([`request_beacon_blocks_by_range`]) is only
+/// forwarded ([`forward_sessionless_range_answer`]), whatever session runs
+/// now.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_beacon_blocks_by_range_response(
     server: &mut P2PServer,
@@ -3826,15 +3883,43 @@ pub(crate) async fn finish_beacon_blocks_by_range_response(
     checked: Result<(), String>,
     ctx: &Context<P2PServer>,
 ) {
-    let current = server.range_sync_state.as_ref().map(|state| state.id);
-    if current.is_none() || current != session {
+    let next_batch = take_checked_beacon_range_answer(
+        server, peer, session, blocks, start_slot, end_slot, received, checked,
+    )
+    .await;
+    if next_batch {
+        request_next_beacon_range_batch(server, ctx).await;
+    }
+}
+
+/// [`finish_beacon_blocks_by_range_response`] up to asking for the next
+/// batch: all of it that needs no actor context. Returns whether the session
+/// that asked for this batch wants its next one now.
+#[allow(clippy::too_many_arguments)]
+async fn take_checked_beacon_range_answer(
+    server: &mut P2PServer,
+    peer: PeerId,
+    session: Option<u64>,
+    blocks: Vec<SignedBeaconBlock>,
+    start_slot: u64,
+    end_slot: u64,
+    received: usize,
+    checked: Result<(), String>,
+) -> bool {
+    let Some(session) = session else {
+        forward_sessionless_range_answer(
+            server, peer, blocks, start_slot, end_slot, received, checked,
+        );
+        return false;
+    };
+    if server.range_sync_state.as_ref().map(|state| state.id) != Some(session) {
         debug!(
             %peer,
             start_slot,
             end_slot,
             "Dropping a BeaconBlocksByRange answer from a range session that has ended"
         );
-        return;
+        return false;
     }
     if let Err(reason) = checked {
         debug!(
@@ -3846,7 +3931,7 @@ pub(crate) async fn finish_beacon_blocks_by_range_response(
             "Refusing a BeaconBlocksByRange answer that is not one chain in slot order"
         );
         fail_range_request(server, &peer, end_slot);
-        return;
+        return false;
     }
 
     let Some(ref blockchain) = server.blockchain else {
@@ -3855,7 +3940,7 @@ pub(crate) async fn finish_beacon_blocks_by_range_response(
         // batches, matching handle_lean_blocks_by_range_response.
         server.end_range_session();
         debug!(%peer, "No blockchain handler available");
-        return;
+        return false;
     };
 
     let in_range = blocks.len();
@@ -3906,7 +3991,7 @@ pub(crate) async fn finish_beacon_blocks_by_range_response(
     let (Some(first), Some(highest)) = (first, highest_forwarded_slot) else {
         // As on lean: nothing reached the chain actor, whose mailbox is gone.
         server.end_range_session();
-        return;
+        return false;
     };
 
     // The batch's blocks are all in the actor's mailbox now; ask for the
@@ -3944,13 +4029,60 @@ pub(crate) async fn finish_beacon_blocks_by_range_response(
             let ended = state.id;
             server.range_sync_state = None;
             release_envelope_requests_of(server, ended);
-            return;
+            return false;
         }
     }
-    if waiting_on_envelopes {
+    !waiting_on_envelopes
+}
+
+/// Forward the blocks of an answer to a request sent outside any range
+/// session ([`request_beacon_blocks_by_range`]), once they passed
+/// [`check_range_chain`]; one that failed it is dropped.
+///
+/// Nothing of a session's moves: no session asked for these blocks, so none
+/// completes or fails a batch on them, takes their peer out, or asks for
+/// their envelopes, and neither the range watermark nor the head watch
+/// counts them. A block that then waits for its parent's payload has the
+/// envelope asked for by root, as a gossiped one does.
+fn forward_sessionless_range_answer(
+    server: &P2PServer,
+    peer: PeerId,
+    blocks: Vec<SignedBeaconBlock>,
+    start_slot: u64,
+    end_slot: u64,
+    received: usize,
+    checked: Result<(), String>,
+) {
+    if let Err(reason) = checked {
+        debug!(
+            %peer,
+            start_slot,
+            end_slot,
+            received,
+            %reason,
+            "Dropping a sessionless BeaconBlocksByRange answer that is not one chain in slot order"
+        );
         return;
     }
-    request_next_beacon_range_batch(server, ctx).await;
+    let Some(ref blockchain) = server.blockchain else {
+        debug!(%peer, "No blockchain handler available");
+        return;
+    };
+    let in_range = blocks.len();
+    for block in blocks {
+        let slot = block.slot();
+        let _ = blockchain
+            .new_block(
+                block,
+                BlockSource::Sync,
+                BlockArrival::now(),
+                BlockAnnouncement::Silent,
+            )
+            .inspect_err(
+                |err| error!(%err, %slot, %peer, "Failed to forward beacon block to blockchain"),
+            );
+    }
+    debug!(%peer, received, in_range, "Sessionless beacon blocks received");
 }
 
 /// Retire a request whose id was answered on a protocol that never carries its
@@ -3966,7 +4098,9 @@ async fn retire_unanswered(
 ) {
     match kind {
         PendingRequestKind::Root(root) => handle_fetch_failure(server, root, peer, ctx).await,
-        PendingRequestKind::Range { end_slot, .. } => fail_range_request(server, &peer, end_slot),
+        PendingRequestKind::Range {
+            end_slot, session, ..
+        } => fail_recorded_range_request(server, &peer, end_slot, session),
         PendingRequestKind::Columns {
             block_root,
             columns,
@@ -4766,6 +4900,256 @@ pub(crate) mod tests {
             .map(|i| (10 + i, old, H256::repeat_byte(i as u8 + 1)))
             .collect();
         assert!(chain_check(&blocks).is_err());
+    }
+
+    /// Fulu blocks at `slots`, each built on the one before: a range answer
+    /// that passes [`check_range_chain`].
+    fn beacon_chain_at(slots: &[u64]) -> Vec<SignedBeaconBlock> {
+        let mut parent = H256::repeat_byte(0xff);
+        slots
+            .iter()
+            .map(|&slot| {
+                let mut block = fulu_block_at(slot);
+                if let SignedBeaconBlock::Fulu(fulu) = &mut block {
+                    fulu.message.parent_root = parent;
+                }
+                parent = block.message_hash_tree_root();
+                block
+            })
+            .collect()
+    }
+
+    fn range_chain_check(blocks: &[SignedBeaconBlock]) -> Result<(), String> {
+        check_range_chain(
+            blocks,
+            SignedBeaconBlock::slot,
+            SignedBeaconBlock::parent_root,
+            SignedBeaconBlock::message_hash_tree_root,
+        )
+    }
+
+    /// A beacon server on a gloas-from-genesis chain, so a session's batch
+    /// asks for its envelopes, with `peer` connected and a chain actor
+    /// stand-in that reports the slot of every block it is handed.
+    async fn range_answer_server(
+        peer: PeerId,
+    ) -> (
+        P2PServer,
+        tokio::sync::mpsc::UnboundedReceiver<crate::beacon::envelope_checks::tests::Seen>,
+    ) {
+        use crate::beacon::envelope_checks::tests::Recorder;
+
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        server
+            .connected_peers
+            .insert(peer, ConnectionDirection::Outbound);
+        let (sender, seen) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(Recorder(sender)));
+        (server, seen)
+    }
+
+    fn forwarded_slots(
+        seen: &mut tokio::sync::mpsc::UnboundedReceiver<
+            crate::beacon::envelope_checks::tests::Seen,
+        >,
+    ) -> Vec<u64> {
+        use crate::beacon::envelope_checks::tests::Seen;
+
+        std::iter::from_fn(|| seen.try_recv().ok())
+            .map(|seen| match seen {
+                Seen::Block(slot) => slot,
+                other => panic!("only blocks are forwarded, not {other:?}"),
+            })
+            .collect()
+    }
+
+    fn envelope_requests(server: &P2PServer) -> usize {
+        server
+            .outbound_requests
+            .values()
+            .filter(|kind| matches!(kind, PendingRequestKind::EnvelopeRange { .. }))
+            .count()
+    }
+
+    /// Finding: the public `request_beacon_blocks_by_range` sent its request
+    /// outside any range session, and the checked answer was dropped as one
+    /// from a session that had ended, so none of its blocks ever reached the
+    /// chain actor.
+    #[tokio::test]
+    async fn an_answer_no_session_asked_for_is_forwarded_with_no_session_running() {
+        let peer = PeerId::random();
+        let (mut server, mut seen) = range_answer_server(peer).await;
+
+        let blocks = beacon_chain_at(&[10, 11, 13]);
+        let checked = range_chain_check(&blocks);
+        assert_eq!(checked, Ok(()));
+        let next_batch =
+            take_checked_beacon_range_answer(&mut server, peer, None, blocks, 10, 14, 3, checked)
+                .await;
+
+        assert_eq!(forwarded_slots(&mut seen), vec![10, 11, 13]);
+        assert!(!next_batch);
+        assert!(server.range_sync_state.is_none(), "no session is started");
+        assert_eq!(server.range_fetched_through, 0);
+        assert!(server.head_watch.reached(u64::MAX).is_empty());
+        assert_eq!(envelope_requests(&server), 0);
+    }
+
+    /// The same answer while a session runs: still only forwarded.
+    #[tokio::test]
+    async fn an_answer_no_session_asked_for_is_forwarded_and_moves_no_session() {
+        let peer = PeerId::random();
+        let (mut server, mut seen) = range_answer_server(peer).await;
+
+        let id = request_beacon_blocks_by_range(&mut server, peer, 10, 5)
+            .await
+            .expect("sent");
+        assert!(matches!(
+            server.outbound_requests.get(&id),
+            Some(PendingRequestKind::Range {
+                start_slot: 10,
+                end_slot: 14,
+                session: None,
+            })
+        ));
+        // A session that starts and ends while it is out leaves it alone.
+        server.range_sync_state = Some(RangeSyncState::new(1..2000, peer, 2000));
+        server.end_range_session();
+        assert!(server.outbound_requests.contains_key(&id));
+
+        // Another runs, with its own batch out, when the answer comes back.
+        server.range_sync_state = Some(RangeSyncState::new(1..2000, peer, 2000));
+        server.range_sync_state.as_mut().expect("running").in_flight = true;
+        let blocks = beacon_chain_at(&[10, 11, 13]);
+        let checked = range_chain_check(&blocks);
+        assert_eq!(checked, Ok(()));
+        let next_batch =
+            take_checked_beacon_range_answer(&mut server, peer, None, blocks, 10, 14, 3, checked)
+                .await;
+
+        assert_eq!(forwarded_slots(&mut seen), vec![10, 11, 13]);
+        assert!(!next_batch, "no session's next batch is asked for");
+        assert_eq!(server.range_fetched_through, 0);
+        assert!(server.head_watch.reached(u64::MAX).is_empty());
+        assert_eq!(envelope_requests(&server), 0);
+        let state = server
+            .range_sync_state
+            .as_ref()
+            .expect("the session goes on");
+        assert_eq!(state.current_range, 1..2000);
+        assert!(state.in_flight, "its own batch is still out");
+        assert!(!state.envelopes_pending);
+    }
+
+    #[tokio::test]
+    async fn a_sessionless_answer_or_failure_takes_no_peer_out_of_the_session() {
+        let peer = PeerId::random();
+        let (mut server, mut seen) = range_answer_server(peer).await;
+        server.range_sync_state = Some(RangeSyncState::new(1..2000, peer, 2000));
+
+        // Not one chain.
+        let blocks = beacon_chain_at(&[10, 11]);
+        let refused = Err("not one chain".to_string());
+        let next_batch =
+            take_checked_beacon_range_answer(&mut server, peer, None, blocks, 10, 14, 2, refused)
+                .await;
+        assert!(!next_batch);
+        assert!(forwarded_slots(&mut seen).is_empty());
+        // Refused by the peer, empty, or failed on the wire.
+        fail_recorded_range_request(&mut server, &peer, 14, None);
+
+        let state = server
+            .range_sync_state
+            .as_ref()
+            .expect("the session goes on");
+        assert!(state.peer_set.contains_key(&peer));
+        assert_eq!(server.peer_heads.failure_streak(&peer), 0);
+
+        // The same failure of the session's own request takes its only peer
+        // out, which ends it.
+        let session = state.id;
+        fail_recorded_range_request(&mut server, &peer, 14, Some(session));
+        assert!(server.range_sync_state.is_none());
+        assert_eq!(server.peer_heads.failure_streak(&peer), 1);
+    }
+
+    #[tokio::test]
+    async fn a_checked_batch_counts_only_for_the_session_that_sent_it() {
+        let peer = PeerId::random();
+        let (mut server, mut seen) = range_answer_server(peer).await;
+
+        // A session's batch is sent for it, and ending it drops the request.
+        server.range_sync_state = Some(RangeSyncState::new(1..2000, peer, 2000));
+        let ended = server.range_sync_state.as_ref().expect("running").id;
+        let id = send_beacon_blocks_by_range(&mut server, peer, 10, 5, Some(ended))
+            .await
+            .expect("sent");
+        assert!(matches!(
+            server.outbound_requests.get(&id),
+            Some(PendingRequestKind::Range { session, .. }) if *session == Some(ended)
+        ));
+        server.end_range_session();
+        assert!(!server.outbound_requests.contains_key(&id));
+
+        // Its batch, checked after the end, is dropped whole...
+        let next_batch = take_checked_beacon_range_answer(
+            &mut server,
+            peer,
+            Some(ended),
+            beacon_chain_at(&[10, 11]),
+            10,
+            14,
+            2,
+            Ok(()),
+        )
+        .await;
+        assert!(!next_batch);
+        assert!(forwarded_slots(&mut seen).is_empty());
+        assert!(server.range_sync_state.is_none());
+
+        // ...and so it is once a later session runs.
+        server.range_sync_state = Some(RangeSyncState::new(1..2000, peer, 2000));
+        let next_batch = take_checked_beacon_range_answer(
+            &mut server,
+            peer,
+            Some(ended),
+            beacon_chain_at(&[10, 11]),
+            10,
+            14,
+            2,
+            Ok(()),
+        )
+        .await;
+        assert!(!next_batch);
+        assert!(forwarded_slots(&mut seen).is_empty());
+        assert_eq!(server.range_fetched_through, 0);
+        assert_eq!(envelope_requests(&server), 0);
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.current_range, 1..2000);
+
+        // The later session's own batch moves it on and asks for the span's
+        // envelopes, holding its next batch until they are delivered.
+        let running = state.id;
+        let next_batch = take_checked_beacon_range_answer(
+            &mut server,
+            peer,
+            Some(running),
+            beacon_chain_at(&[10, 11]),
+            10,
+            14,
+            2,
+            Ok(()),
+        )
+        .await;
+        assert_eq!(forwarded_slots(&mut seen), vec![10, 11]);
+        assert!(!next_batch, "held for the envelopes");
+        assert_eq!(server.range_fetched_through, 11);
+        assert_eq!(envelope_requests(&server), 1);
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.current_range, 15..2000);
+        assert!(state.envelopes_pending);
+        assert_eq!(server.head_watch.reached(u64::MAX), vec![peer]);
     }
 
     /// A beacon server with `peers` connected, each with the custody it has
@@ -6675,9 +7059,11 @@ pub(crate) mod tests {
             )
             .await
             .expect("a request id");
+        let session = server.range_sync_state.as_ref().map(|state| state.id);
         let batch = PendingRequestKind::Range {
             start_slot: 1,
             end_slot: 10,
+            session,
         };
         server.outbound_requests.insert(in_flight, batch);
         // And its envelope request, for the same blocks.
@@ -6690,7 +7076,6 @@ pub(crate) mod tests {
             )
             .await
             .expect("a request id");
-        let session = server.range_sync_state.as_ref().map(|state| state.id);
         let envelopes = PendingRequestKind::EnvelopeRange {
             start_slot: 1,
             end_slot: 10,

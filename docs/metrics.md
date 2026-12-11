@@ -501,7 +501,9 @@ are validated, so they carry their own verdict reasons instead.
 block whose parent has no post-state yet, and whose proposer signature no
 cached state could check (no head state cached, or a proposer newer than the
 head state). It is dropped rather than queued, so it never reaches the chain
-actor. A resumed node caches its head state at startup, so a restart alone
+actor. `data_column_sidecar` answers it too, for a fulu sidecar in the same
+place (no head or finalized checkpoint state cached, or a proposer newer than
+that state), which is ignored rather than parked. A resumed node caches its head state at startup, so a restart alone
 does not produce it.
 
 Three permit pools bound the blocking-thread half of validation:

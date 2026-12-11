@@ -9,8 +9,11 @@
 //! # What bounds this
 //!
 //! A fulu sidecar carries a signed header, which the p2p checks verify against
-//! the head state before it is ever sent here, when that state is cached and
-//! names the header's proposer. A gloas sidecar carries no signature at all,
+//! a recent state (the head's, else the finalized checkpoint's) before it is
+//! ever sent here, when such a state is cached and names the header's
+//! proposer. A gossiped one is sent here only once verified; one this node
+//! fetched is sent here too when no cached state can check it. A gloas sidecar
+//! carries no signature at all,
 //! so a peer can invent `(slot, root, index)` triples as fast as it can send
 //! them. Gloas sidecars are therefore parked only when their shape passes
 //! [`is_parkable_gloas`](ethlambda_state_transition::beacon::gossip::column::is_parkable_gloas),
@@ -46,10 +49,10 @@ pub(crate) struct ParkedColumn {
 ///
 /// A slot has one canonical block, and a short fork or an equivocating
 /// proposer adds a few more, so a handful covers every honest case. A gloas
-/// sidecar names its block by an unsigned root, and a fulu sidecar's header
-/// goes unchecked when no cached state names its proposer, so past this cap
-/// the extra roots at a slot are ones nobody can vouch for, and the node stops
-/// keeping rows for them.
+/// sidecar names its block by an unsigned root, and a fetched fulu sidecar's
+/// header goes unchecked when no cached state names its proposer, so past this
+/// cap the extra roots at a slot are ones nobody can vouch for, and the node
+/// stops keeping rows for them.
 pub(crate) const MAX_PARKED_ROOTS_PER_SLOT: usize = 4;
 
 /// The bookkeeping that bounds the parking lot, beside the map it bounds.
@@ -175,24 +178,26 @@ impl BlockChainServer {
     /// [`Self::evict_sidecars_awaiting_parent_at_or_below_finality`] is what
     /// bounds it, which bounds how *long* an entry lives but not how fast
     /// they arrive: the chain checks do not require `parent_root` to name a
-    /// block this node knows. Every sidecar reaching here, gossiped or
-    /// fetched, has had its header's signature checked against the head state
-    /// by those checks (`queue_unless_forged`, in
-    /// `ethlambda_state_transition::beacon::gossip::column`), but only when a
-    /// head state is already cached *and* the header's `proposer_index` names
-    /// a validator in it: with no cached head state, or a proposer index that
-    /// names none (`u64::MAX`, say), that check is skipped and a made-up
-    /// header still reaches here. A gloas sidecar has no header to check at
-    /// all.
+    /// block this node knows. Every fulu sidecar reaching here has had its
+    /// header's signature checked against a recent state by those checks
+    /// (`recent_signature`, in
+    /// `ethlambda_state_transition::beacon::gossip::column`), when one is
+    /// cached *and* the header's `proposer_index` names a validator in it. A
+    /// gossiped one whose header that check cannot judge is dropped there,
+    /// since anyone can send one. A fetched one is not: with no cached state,
+    /// or a proposer index that names none (`u64::MAX`, say), the check is
+    /// skipped and a made-up header from a peer this node asked still reaches
+    /// here. A gloas sidecar has no header to check at all.
     ///
     /// So both are bounded by their own block root instead: every sidecar
     /// parked for a root must share that root's slot, and a slot keeps at most
     /// [`MAX_PARKED_ROOTS_PER_SLOT`] roots, roots of blocks this actor holds
     /// exempt. A fulu sidecar's root is its header's, so inventing parents
-    /// does not get past the bound. Made-up roots can still fill a slot ahead
-    /// of an honest block this actor does not hold yet: that block's sidecars
-    /// are then dropped, not parked, and its columns fetched by root once the
-    /// block is held. That includes sidecars range sync fetched, which can
+    /// does not get past the bound. Made-up roots, from a peer this node
+    /// fetched from or signed by a validator's own key, can still fill a slot
+    /// ahead of an honest block this actor does not hold yet: that block's
+    /// sidecars are then dropped, not parked, and its columns fetched by root
+    /// once the block is held. That includes sidecars range sync fetched, which can
     /// arrive before their block does; the by-root fetch for a held block is
     /// exempt. No header is judged here, which would cost a signature
     /// check on this actor for every sidecar naming a forged one. Unlike the old count cap, this does not

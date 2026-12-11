@@ -421,7 +421,7 @@ impl Validated {
                 ethlambda_telemetry::emit(|| {
                     column_checks::passed_rows(
                         &sidecar,
-                        column_checks::ColumnArrival::received("gossip", received_at),
+                        column_checks::ColumnArrival::gossip(received_at),
                         Instant::now(),
                     )
                 });
@@ -432,7 +432,7 @@ impl Validated {
             Self::Column(sidecar) => column_checks::check_and_forward(
                 server,
                 vec![*sidecar],
-                column_checks::ColumnArrival::received("gossip", received_at),
+                column_checks::ColumnArrival::gossip(received_at),
             ),
             Self::Aggregate {
                 aggregate,
