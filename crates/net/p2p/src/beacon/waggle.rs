@@ -15,13 +15,16 @@
 //! drawing from the attestation permit pool, as soon as it arrives with a
 //! chunk: its sender is penalized for an invalid one, and the chunks are
 //! forwarded from then on. A complete aggregate goes to the P2P actor, which
-//! owns the seen cache: it reassembles the proof, checks the vote and the
+//! writes the seen cache: it reassembles the proof, checks the vote and the
 //! proof on a blocking thread (`aggregate_completion_checks`), records the
 //! aggregate as seen and hands it on to the aggregate pool and the chain
 //! actor. An invalid complete aggregate costs nobody a penalty, as the EIP
 //! has it: every chunk of it was valid against its header. One whose vote
 //! block is not imported yet is checked again a few times
-//! ([`VOTE_BLOCK_RECHECK_DELAY`]), as a gossip vote is parked.
+//! ([`VOTE_BLOCK_RECHECK_DELAY`]), as a gossip vote is parked. Before a
+//! service asks peers for an aggregate's chunks, the host reads the seen
+//! cache and the aggregate pool for whether the actor would ignore it once
+//! complete ([`covered_by_node`]), and the service stops fetching it if so.
 //!
 //! Telemetry (`pq.aggregate_*`) names a Waggle aggregate by its `AggregateID`
 //! and takes its receipt where the aggregate is first whole, here.
@@ -67,7 +70,7 @@ use super::waggle_aggregates::{
 };
 use crate::swarm_adapter::SwarmHandle;
 use crate::waggle::{self as transport, PieceSender};
-use crate::{P2PServer, Wire};
+use crate::{P2PServer, SharedSeenAggregates, Wire};
 
 /// How many messages a service's mailbox holds: peer subscriptions and check
 /// results. A full mailbox drops the message, as Lighthouse's does.
@@ -165,6 +168,7 @@ pub(crate) fn sync(server: &mut P2PServer, ctx: &Context<P2PServer>) {
             swarm: server.swarm_handle.clone(),
             penalties: server.waggle.penalties.clone(),
             aggregators: Mutex::default(),
+            seen_aggregates: server.seen_aggregates.clone(),
         };
         let (reply, subscription) = oneshot::channel();
         server.swarm_handle.waggle_subscribe(topic, reply);
@@ -308,9 +312,12 @@ pub(crate) fn publish(
             return;
         }
     };
+    let (key, bits) = (header.seen_key(), header.aggregation_bits());
     let seen = !server
         .seen_aggregates
-        .record_parts(&header.seen_key(), &header.aggregation_bits());
+        .write()
+        .expect("seen aggregates lock poisoned")
+        .record_parts(&key, &bits);
     let header = Arc::new(header);
     let mut publication = handoff.or_else(pq_events::point).and_then(|handoff| {
         // Waggle names an aggregate by its `AggregateID`, where gossipsub
@@ -399,6 +406,9 @@ pub(crate) struct NodeHost {
     /// The aggregators of the last few slots asked about, as reading them
     /// takes the head state.
     aggregators: Mutex<Vec<(Slot, Option<Vec<ValidatorIndex>>)>>,
+    /// The P2P actor's seen cache, read to stop fetching an aggregate the
+    /// actor would ignore once complete.
+    seen_aggregates: SharedSeenAggregates,
 }
 
 impl NodeHost {
@@ -522,6 +532,10 @@ impl Host for NodeHost {
             .map_err(|_| HostError::ShuttingDown)
     }
 
+    fn is_aggregate_covered(&self, header: &CheckedHeader) -> bool {
+        covered_by_node(&self.seen_aggregates, &self.store, header)
+    }
+
     fn report_peer(&self, peer_id: PeerId, penalty: Penalty, reason: &'static str) {
         debug!(%peer_id, ?penalty, reason, "Penalizing a peer for its Waggle messages");
         let disconnect = self.penalties.lock().expect("penalties poisoned").add(
@@ -534,6 +548,35 @@ impl Host for NodeHost {
             self.swarm.disconnect(peer_id);
         }
     }
+}
+
+/// [`Host::is_aggregate_covered`] for a running node: the aggregate of
+/// `header` would be ignored once complete, as the seen cache's two rules
+/// ignore it (a seen aggregate covers its bits, or its aggregator's aggregate
+/// for the epoch was seen), or the pool holds an aggregate of its vote and
+/// committee whose attesters include all of its attesters, as one of this
+/// node's aggregators proved before broadcasting it. The key and bits are
+/// built before either lock is taken, and the two are never held together.
+fn covered_by_node(
+    seen_aggregates: &SharedSeenAggregates,
+    store: &Store,
+    header: &CheckedHeader,
+) -> bool {
+    let (key, bits) = (header.seen_key(), header.aggregation_bits());
+    let seen = seen_aggregates
+        .read()
+        .expect("seen aggregates lock poisoned")
+        .is_covered_or_seen(&key, &bits);
+    if seen {
+        return true;
+    }
+    let slot = header.aggregate().data.slot;
+    store.pq_aggregate_pool().is_covered(
+        slot,
+        key.data_root,
+        header.committee_index,
+        &header.attesting_indices,
+    )
 }
 
 /// An aggregate whose every chunk a service holds, for the P2P actor to check
@@ -672,7 +715,13 @@ impl Handler<WaggleAggregateComplete> for P2PServer {
             key
         });
         // The seen cache's two rules, before the proof is checked.
-        if let Err(outcome) = header.seen_check(&self.seen_aggregates) {
+        let seen = header.seen_check(
+            &self
+                .seen_aggregates
+                .read()
+                .expect("seen aggregates lock poisoned"),
+        );
+        if let Err(outcome) = seen {
             debug!(
                 ?outcome,
                 slot = id.slot,
@@ -752,9 +801,13 @@ impl Handler<WaggleAggregateChecked> for P2PServer {
         }
         // First valid one wins, as for gossip: another copy may have been
         // accepted while this one's proof was checked.
-        let bits = header.aggregation_bits();
+        let (key, bits) = (header.seen_key(), header.aggregation_bits());
         let outcome = if outcome == Outcome::Accept
-            && !self.seen_aggregates.record_parts(&header.seen_key(), &bits)
+            && !self
+                .seen_aggregates
+                .write()
+                .expect("seen aggregates lock poisoned")
+                .record_parts(&key, &bits)
         {
             Outcome::Ignore(IgnoreReason::AlreadySeen)
         } else {
@@ -957,6 +1010,76 @@ mod tests {
             mailbox.try_recv().is_err(),
             "a seen aggregate is not published"
         );
+    }
+
+    /// The node covers an aggregate it would ignore once complete: when the
+    /// seen cache does, by its bits or by its aggregator's aggregate for the
+    /// epoch, or the pool holds one of its vote and committee with all of its
+    /// attesters. Otherwise its chunks are fetched.
+    #[test]
+    fn the_node_covers_what_it_saw_or_pooled() {
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_types::beacon::config::Config;
+        use ethlambda_types::beacon::containers::pq::{AggregateHeader, Attestation};
+        use ethlambda_types::beacon::primitives::Root;
+        use ethlambda_types::checkpoint::Checkpoint;
+        use libssz_types::ProgressiveBitlist;
+
+        let store = Store::init_beacon(
+            Arc::new(InMemoryBackend::default()),
+            0,
+            Config::mainnet(),
+            Root::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        let seen = crate::shared_seen_aggregates();
+        // The aggregate of `aggregator_index` whose attesters are the members
+        // at `positions` of a committee of validators 10 to 13.
+        let header = |aggregator_index, positions: &[usize]| {
+            let mut aggregation_bits = ProgressiveBitlist::with_length(4);
+            for position in positions {
+                aggregation_bits.set(*position, true).unwrap();
+            }
+            let mut aggregate = Attestation {
+                aggregation_bits,
+                data: Default::default(),
+                committee_bits: Default::default(),
+            };
+            aggregate.data.slot = 3;
+            let signed_header = SignedAggregateHeader {
+                message: AggregateHeader {
+                    aggregator_index,
+                    aggregate,
+                    proof_chunks_root: Default::default(),
+                },
+                signature: Default::default(),
+            };
+            let attesters = positions.iter().map(|position| 10 + *position as u64);
+            CheckedHeader::proven(signed_header, 0, attesters.collect())
+        };
+        let covered = |header: &CheckedHeader| covered_by_node(&seen, &store, header);
+        assert!(!covered(&header(7, &[0, 1])), "nothing seen or pooled");
+
+        // Aggregator 8's aggregate was seen.
+        let seen_header = header(8, &[0, 1, 2]);
+        let (key, bits) = (seen_header.seen_key(), seen_header.aggregation_bits());
+        assert!(seen.write().unwrap().record_parts(&key, &bits));
+        assert!(covered(&header(7, &[0, 1])), "its bits are covered");
+        assert!(covered(&header(8, &[3])), "its aggregator was seen");
+        assert!(!covered(&header(7, &[2, 3])));
+
+        // The pool holds one with validators 10, 12 and 13.
+        let pooled = header(9, &[3, 0, 2]);
+        let aggregate = PooledPqAggregate {
+            attestation: pooled.aggregate().clone(),
+            committee_index: 0,
+            attesting_indices: pooled.attesting_indices.clone(),
+            proof: AttestationProof::default(),
+        };
+        assert!(store.pq_aggregate_pool().insert(aggregate));
+        assert!(covered(&header(7, &[2, 3])), "the pool holds its attesters");
+        assert!(!covered(&header(7, &[1, 3])), "validator 11 is in neither");
     }
 
     /// The largest piece fits a message, as Lighthouse sizes it.

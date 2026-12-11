@@ -527,12 +527,16 @@ fn triage_aggregate(
         "Beacon aggregate attestation decoded"
     );
 
-    if let Err(outcome) = gossip::aggregate::cheap_checks(
-        &server.seen_aggregates,
+    let cheap = gossip::aggregate::cheap_checks(
+        &server
+            .seen_aggregates
+            .read()
+            .expect("seen aggregates lock poisoned"),
         &server.store,
         &aggregate,
         unix_now_ms(),
-    ) {
+    );
+    if let Err(outcome) = cheap {
         return Dispatch::Report(outcome);
     }
     Dispatch::Validate(Validated::Aggregate {

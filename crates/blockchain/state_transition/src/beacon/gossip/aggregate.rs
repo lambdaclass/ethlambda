@@ -214,6 +214,14 @@ impl SeenAggregates {
         Ok(())
     }
 
+    /// Whether [`Self::verdict_parts`] ignores an aggregate of `key` with
+    /// `bits`: an accepted one covers its bits, or its aggregator has one for
+    /// the epoch. Read-only, for a caller that holds the cache behind a shared
+    /// lock and builds `key` and `bits` before taking it.
+    pub fn is_covered_or_seen(&self, key: &AggregateKey, bits: &[bool]) -> bool {
+        self.verdict_parts(key, bits).is_err()
+    }
+
     /// Record an accepted aggregate. Returns `false`, recording nothing, when
     /// its aggregator is already recorded for the target epoch or an accepted
     /// aggregate for the same data and committee already covers its bits.

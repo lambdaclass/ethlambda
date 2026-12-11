@@ -212,7 +212,13 @@ impl Validated {
                     .seen_block_columns
                     .record(sidecar.beacon_block_root, sidecar.index),
             },
-            Self::Aggregate { aggregate, .. } => server.seen_aggregates.record(aggregate),
+            Self::Aggregate { aggregate, .. } => {
+                let mut seen = server
+                    .seen_aggregates
+                    .write()
+                    .expect("seen aggregates lock poisoned");
+                seen.record(aggregate)
+            }
             Self::Attestation { attestation, .. } => server.seen_attestations.record(attestation),
             Self::Envelope(envelope) => {
                 let recorded = server.seen_envelopes.record(
