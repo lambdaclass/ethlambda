@@ -471,14 +471,17 @@ impl Store {
     /// written before the index existed (or by a build without it), derived
     /// from the block row. `None` when no block is stored under `root`.
     ///
-    /// Read failures and rows that do not decode are errors, never a `None`.
+    /// Read failures and rows that do not decode are errors, never a `None`,
+    /// and so is a block row that decodes as a lean block: it has no beacon
+    /// summary (its accessors panic), and a beacon store never writes one.
     pub fn api_block_summary(&self, root: &H256) -> Result<Option<BlockSummary>, Error> {
         if let Some(summary) = self.api_indexed_block_summary(root)? {
             return Ok(Some(summary));
         }
-        Ok(self
-            .get_signed_block(root)?
-            .map(|block| BlockSummary::of(&block)))
+        match self.get_signed_block(root)? {
+            Some(SignedBeaconBlock::Lean(_)) => Err(Error::CorruptBlock(*root)),
+            block => Ok(block.map(|block| BlockSummary::of(&block))),
+        }
     }
 
     /// The summary row indexed for the block at `root` alone, never derived
@@ -598,13 +601,21 @@ impl Store {
     }
 
     /// Persist `verdict` for `root`'s payload, replacing an earlier one,
-    /// except that a `Valid` row is never replaced by `NotValidated`.
+    /// except that a settled row (`Valid` or `Invalid`) is never replaced by
+    /// `NotValidated`.
     ///
-    /// An execution client never takes back a `VALID`; what does write
-    /// `NotValidated` over one is this node itself, reseeding its scratch
-    /// verdicts as `SYNCING` after a restart until the execution client
-    /// answers again. Letting that through would lose, for every payload
-    /// finalized before the client answers, the one record that it was valid.
+    /// An execution client never takes back a `VALID` or an `INVALID`; what
+    /// does write `NotValidated` over one is this node itself, reseeding its
+    /// scratch verdicts as `SYNCING` after a restart until the execution
+    /// client answers again. Letting that through over `Valid` would lose,
+    /// for every payload finalized before the client answers, the one record
+    /// that it was valid; over `Invalid` it would let a later `VALID` answer,
+    /// or a restart without an execution client, which trusts a
+    /// `NotValidated` payload, promote a payload the client refused. A row
+    /// that cannot be read is not guarded here: the restart seed leaves it
+    /// alone itself (`seed_beacon_block_payload_status_scratch_only`), and
+    /// refusing on every failed read would also drop the first record of a
+    /// payload whose read failed for a moment.
     ///
     /// A failed write is logged rather than returned: the callers are the
     /// chain actor's import and validation paths, whose consensus work must
@@ -617,7 +628,7 @@ impl Store {
         if verdict == ExecutionVerdict::NotValidated
             && matches!(
                 self.api_execution_verdict(&root),
-                Ok(Some(ExecutionVerdict::Valid))
+                Ok(Some(ExecutionVerdict::Valid | ExecutionVerdict::Invalid))
             )
         {
             return;

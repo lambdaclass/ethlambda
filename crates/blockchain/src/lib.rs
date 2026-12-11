@@ -3993,8 +3993,11 @@ impl BlockChainServer {
         // that follows the import cascade runs.
         self.store
             .prune_beacon_optimistic_roots(finalized_slot, finalized.root);
+        // The gloas verdicts share the horizon and keep two entries: the
+        // finalized block's own, and the one of the payload it builds on,
+        // which every finalized block's flag is read from.
         self.store
-            .prune_beacon_block_payload_statuses(finalized_slot);
+            .prune_beacon_block_payload_statuses(finalized_slot, finalized.root);
         // The parked blocks the Beacon API's equivocation check reads: no
         // publish is accepted below the finalized slot.
         self.store.prune_pending_block_proposers(finalized_slot);
