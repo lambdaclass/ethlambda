@@ -6,7 +6,10 @@
 //! and `POST /eth/v1/validator/sync_committee_subscriptions`
 //! (`prepareSyncCommitteeSubnets`).
 //!
-//! All four are JSON only: beacon-APIs lists no SSZ body for any of them.
+//! All four are JSON only: beacon-APIs lists no SSZ body for any of them. A
+//! request whose `Accept` refuses JSON is a `406`, a POST body sent as
+//! anything but JSON a `415`, and a query or body that does not parse a `400`
+//! with the Beacon API's JSON error, before anything is checked or published.
 //!
 //! Submissions are checked with the same rules this node applies to its peers'
 //! gossip (`gossip::sync_committee`) before they are published, since a peer
@@ -21,8 +24,8 @@ use std::collections::BTreeMap;
 use axum::{
     Extension, Router,
     body::Bytes,
-    extract::{Query, State},
-    http::StatusCode,
+    extract::{Query, State, rejection::QueryRejection},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -81,6 +84,7 @@ pub(crate) fn routes() -> Router<Store> {
             "/eth/v1/validator/sync_committee_subscriptions",
             post(post_sync_committee_subscriptions),
         )
+        .route_layer(axum::middleware::from_fn(super::json_only))
 }
 
 /// One rejected item, in the Beacon API's `IndexedErrorMessage` shape: its
@@ -134,8 +138,12 @@ async fn post_pool_sync_committees(
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(pool): Extension<SharedSyncCommitteePool>,
     admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(err) = super::require_json_content_type(&headers) {
+        return err.into_response();
+    }
     let Ok(messages) = serde_json::from_slice::<Vec<SyncCommitteeMessage>>(&body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
@@ -266,8 +274,15 @@ async fn get_sync_committee_contribution(
     Extension(pool): Extension<SharedSyncCommitteePool>,
     Extension(sync_status): Extension<SyncStatusController>,
     admission: Option<Extension<RpcAdmission>>,
-    Query(query): Query<ContributionQuery>,
+    query: Result<Query<ContributionQuery>, QueryRejection>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return ApiError::BadRequest(
+            "slot, subcommittee_index and beacon_block_root are required: unsigned integers \
+             and a 32-byte hex root",
+        )
+        .into_response();
+    };
     if query.subcommittee_index >= SYNC_COMMITTEE_SUBNET_COUNT as u64 {
         return ApiError::BadRequest("subcommittee_index is out of range").into_response();
     }
@@ -320,8 +335,12 @@ async fn post_contribution_and_proofs(
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(pool): Extension<SharedSyncCommitteePool>,
     admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(err) = super::require_json_content_type(&headers) {
+        return err.into_response();
+    }
     let Ok(contributions) = serde_json::from_slice::<Vec<SignedContributionAndProof>>(&body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
@@ -445,11 +464,15 @@ impl<'de> Deserialize<'de> for Flexible {
     }
 }
 
-/// One entry of `prepareSyncCommitteeSubnets`' body. `validator_index` is
-/// part of the request but this node has no use for it: the positions say
-/// which subnets to join.
+/// One entry of `prepareSyncCommitteeSubnets`' body.
 #[derive(Debug, Deserialize)]
 struct SyncCommitteeSubscription {
+    /// Required, and this node has no use for it: the positions say which
+    /// subnets to join. Parsed rather than dropped so a missing or malformed
+    /// value is still a `400`, for the whole request, before anything is
+    /// joined.
+    #[allow(dead_code)]
+    validator_index: Flexible,
     sync_committee_indices: Vec<Flexible>,
     until_epoch: Flexible,
 }
@@ -465,8 +488,12 @@ struct SyncCommitteeSubscription {
 async fn post_sync_committee_subscriptions(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(err) = super::require_json_content_type(&headers) {
+        return err.into_response();
+    }
     let Ok(subscriptions) = serde_json::from_slice::<Vec<SyncCommitteeSubscription>>(&body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
@@ -1217,6 +1244,190 @@ mod tests {
                 .lock()
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    // -- media types, queries and required fields ----------------------------
+
+    const POST_ROUTES: [&str; 3] = [
+        "/eth/v1/beacon/pool/sync_committees",
+        "/eth/v1/validator/contribution_and_proofs",
+        "/eth/v1/validator/sync_committee_subscriptions",
+    ];
+
+    /// Nothing reached the network actor.
+    fn published_nothing(fixture: &Fixture) -> bool {
+        let network = &fixture.network;
+        network.sync_messages.lock().unwrap().is_empty()
+            && network.sync_contributions.lock().unwrap().is_empty()
+            && network.sync_subscriptions.lock().unwrap().is_empty()
+    }
+
+    /// A response with `expected` as its status and the Beacon API's
+    /// `ErrorMessage` as its body.
+    fn assert_error(answer: (StatusCode, serde_json::Value), expected: StatusCode, case: &str) {
+        let (status, json) = answer;
+        assert_eq!(status, expected, "{case}: {json}");
+        assert_eq!(json["code"], expected.as_u16(), "{case}: {json}");
+        assert!(json["message"].is_string(), "{case}: {json}");
+    }
+
+    #[tokio::test]
+    async fn an_accept_that_refuses_json_is_a_406_on_every_route() {
+        let fixture = fixture();
+        let contribution = format!(
+            "/eth/v1/validator/sync_committee_contribution?slot=1&subcommittee_index=0&beacon_block_root={}",
+            fixture.head_root
+        );
+        for accept in ["application/octet-stream", "text/html"] {
+            let get = Request::get(&contribution)
+                .header("accept", accept)
+                .body(Body::empty())
+                .unwrap();
+            let answer = send(app(&fixture), get).await;
+            assert_error(answer, StatusCode::NOT_ACCEPTABLE, accept);
+            for uri in POST_ROUTES {
+                let post = Request::post(uri)
+                    .header("accept", accept)
+                    .header("content-type", "application/json")
+                    .body(Body::from("[]"))
+                    .unwrap();
+                let answer = send(app(&fixture), post).await;
+                assert_error(
+                    answer,
+                    StatusCode::NOT_ACCEPTABLE,
+                    &format!("{uri} {accept}"),
+                );
+            }
+        }
+        assert!(published_nothing(&fixture));
+    }
+
+    #[tokio::test]
+    async fn a_body_not_sent_as_json_is_a_415_on_every_post_route() {
+        let fixture = fixture();
+        let subscription =
+            r#"[{"validator_index": "1", "sync_committee_indices": ["0"], "until_epoch": "100"}]"#;
+        for content_type in ["application/octet-stream", "text/plain"] {
+            for uri in POST_ROUTES {
+                let post = Request::post(uri)
+                    .header("content-type", content_type)
+                    .body(Body::from(subscription))
+                    .unwrap();
+                let answer = send(app(&fixture), post).await;
+                let case = format!("{uri} {content_type}");
+                assert_error(answer, StatusCode::UNSUPPORTED_MEDIA_TYPE, &case);
+            }
+        }
+        assert!(published_nothing(&fixture));
+
+        // JSON, with a parameter or in another letter case, and a body with no
+        // `Content-Type` at all, are still read.
+        for content_type in [
+            Some("application/json"),
+            Some("application/json; charset=utf-8"),
+            Some("Application/JSON"),
+            None,
+        ] {
+            for uri in POST_ROUTES {
+                let mut post = Request::post(uri);
+                if let Some(content_type) = content_type {
+                    post = post.header("content-type", content_type);
+                }
+                let (status, json) =
+                    send(app(&fixture), post.body(Body::from("[]")).unwrap()).await;
+                assert_eq!(status, StatusCode::OK, "{uri} {content_type:?}: {json}");
+            }
+        }
+        let post = Request::post("/eth/v1/validator/sync_committee_subscriptions")
+            .header("content-type", "application/json; charset=utf-8")
+            .body(Body::from(subscription))
+            .unwrap();
+        let (status, json) = send(app(&fixture), post).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            *fixture.network.sync_subscriptions.lock().unwrap(),
+            vec![(0, 100)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_contribution_query_that_does_not_parse_is_a_json_400() {
+        let fixture = fixture();
+        let root = fixture.head_root;
+        for query in [
+            String::new(),
+            format!("subcommittee_index=0&beacon_block_root={root}"),
+            format!("slot=1&beacon_block_root={root}"),
+            "slot=1&subcommittee_index=0".to_owned(),
+            format!("slot=abc&subcommittee_index=0&beacon_block_root={root}"),
+            format!("slot=-1&subcommittee_index=0&beacon_block_root={root}"),
+            format!("slot=18446744073709551616&subcommittee_index=0&beacon_block_root={root}"),
+            "slot=1&subcommittee_index=0&beacon_block_root=0x1234".to_owned(),
+        ] {
+            let uri = format!("/eth/v1/validator/sync_committee_contribution?{query}");
+            let response = app(&fixture)
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let content_type = response.headers()[axum::http::header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                content_type.starts_with("application/json"),
+                "{query}: {content_type}"
+            );
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json = serde_json::from_slice(&body).unwrap();
+            assert_error((status, json), StatusCode::BAD_REQUEST, &query);
+        }
+    }
+
+    /// `validator_index` is required and a `Uint64`: an entry without a valid
+    /// one refuses the whole request before any subnet is joined, the valid
+    /// entries beside it included.
+    #[tokio::test]
+    async fn a_subscription_without_a_valid_validator_index_joins_nothing() {
+        let fixture = fixture();
+        let valid =
+            r#"{"validator_index": "1", "sync_committee_indices": ["0"], "until_epoch": "100"}"#;
+        let rest = r#""sync_committee_indices": ["3"], "until_epoch": "100""#;
+        for bad in [
+            format!("{{{rest}}}"),
+            format!(r#"{{"validator_index": null, {rest}}}"#),
+            format!(r#"{{"validator_index": "abc", {rest}}}"#),
+            format!(r#"{{"validator_index": "-1", {rest}}}"#),
+            format!(r#"{{"validator_index": -1, {rest}}}"#),
+            format!(r#"{{"validator_index": 1.5, {rest}}}"#),
+            format!(r#"{{"validator_index": "18446744073709551616", {rest}}}"#),
+            format!(r#"{{"validator_index": 18446744073709551616, {rest}}}"#),
+        ] {
+            let body = format!("[{valid}, {bad}]");
+            let answer = post_json(
+                &fixture,
+                "/eth/v1/validator/sync_committee_subscriptions",
+                body.clone().into_bytes(),
+            )
+            .await;
+            assert_error(answer, StatusCode::BAD_REQUEST, &body);
+        }
+        assert!(published_nothing(&fixture));
+
+        // A quoted or a bare `Uint64` is read.
+        let bare =
+            r#"{"validator_index": 2, "sync_committee_indices": ["3"], "until_epoch": "120"}"#;
+        let answer = post_json(
+            &fixture,
+            "/eth/v1/validator/sync_committee_subscriptions",
+            format!("[{valid}, {bare}]").into_bytes(),
+        )
+        .await;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        assert_eq!(
+            *fixture.network.sync_subscriptions.lock().unwrap(),
+            vec![(0, 120)]
         );
     }
 }
