@@ -3714,10 +3714,11 @@ async fn handle_beacon_blocks_by_range_response(
 ///
 /// The check ran on its own task, so the session that asked for the batch
 /// may have ended meanwhile, and a later one started. A batch whose session
-/// (`None` for a request made outside one) is not the current one is dropped:
-/// its bookkeeping would complete or fail a batch of a session that never
-/// asked for it, and the blocks are fetched again by whichever session needs
-/// them.
+/// has ended, with none running now, is still forwarded, and counted in
+/// `range_fetched_through`, but asks for no envelopes and no next batch. One
+/// from a session other than the one running is dropped: its bookkeeping
+/// would complete or fail a batch of a session that never asked for it, and
+/// the blocks are fetched again by whichever session needs them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_beacon_blocks_by_range_response(
     server: &mut P2PServer,
@@ -3730,15 +3731,21 @@ pub(crate) async fn finish_beacon_blocks_by_range_response(
     checked: Result<(), String>,
     ctx: &Context<P2PServer>,
 ) {
-    if server.range_sync_state.as_ref().map(|state| state.id) != session {
+    // The check ran off the actor, so the session that asked may have ended
+    // meanwhile. A batch from an ended session is still forwarded, its blocks
+    // being as good as they were, but drives no session bookkeeping. One a
+    // later session would mistake for its own is dropped.
+    let current = server.range_sync_state.as_ref().map(|state| state.id);
+    if current.is_some() && current != session {
         debug!(
             %peer,
             start_slot,
             end_slot,
-            "Dropping a BeaconBlocksByRange answer whose range session has ended"
+            "Dropping a BeaconBlocksByRange answer from a range session that has been replaced"
         );
         return;
     }
+    let session_live = current.is_some();
     if let Err(reason) = checked {
         debug!(
             %peer,
@@ -3748,6 +3755,7 @@ pub(crate) async fn finish_beacon_blocks_by_range_response(
             %reason,
             "Refusing a BeaconBlocksByRange answer that is not one chain in slot order"
         );
+        // Counted against the peer whether or not its session is still live.
         fail_range_request(server, &peer, end_slot);
         return;
     }
@@ -3756,7 +3764,9 @@ pub(crate) async fn finish_beacon_blocks_by_range_response(
         // No actor to forward into. A range session makes no progress either
         // way, so it is dropped rather than spun uselessly on further
         // batches, matching handle_lean_blocks_by_range_response.
-        server.end_range_session();
+        if session_live {
+            server.end_range_session();
+        }
         debug!(%peer, "No blockchain handler available");
         return;
     };
@@ -3808,9 +3818,17 @@ pub(crate) async fn finish_beacon_blocks_by_range_response(
     debug!(%peer, received, in_range, "Beacon blocks received");
     let (Some(first), Some(highest)) = (first, highest_forwarded_slot) else {
         // As on lean: nothing reached the chain actor, whose mailbox is gone.
-        server.end_range_session();
+        if session_live {
+            server.end_range_session();
+        }
         return;
     };
+    if !session_live {
+        // Handed over, so counted as fetched; the envelopes and the next
+        // batch belong to a session, and there is none.
+        server.range_fetched_through = server.range_fetched_through.max(highest);
+        return;
+    }
 
     // The batch's blocks are all in the actor's mailbox now; ask for the
     // envelopes of the same span only after that. On a gloas span the next

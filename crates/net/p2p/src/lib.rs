@@ -2270,8 +2270,8 @@ impl P2PServer {
     }
 
     /// A range answer's chain check, run off the actor, is back: forward the
-    /// blocks it passed, or fail the request. Dropped if the range session
-    /// that asked has ended meanwhile.
+    /// blocks it passed, or fail the request. Dropped if another range
+    /// session has replaced the one that asked.
     #[send_handler]
     async fn handle_beacon_range_chain_checked(
         &mut self,

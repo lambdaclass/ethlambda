@@ -198,6 +198,9 @@ pub struct MockBeaconNode {
     pub envelope_fetch_gate: Option<Arc<Semaphore>>,
     /// Notified when `execution_payload_envelope` is called, before the gate.
     pub envelope_fetch_entered: Arc<Notify>,
+    /// When set, `execution_payload_envelope` panics, as a bug on that path
+    /// would.
+    pub envelope_fetch_panics: bool,
 
     /// What the test asserts against.
     pub submitted: Mutex<Vec<SingleAttestationDto>>,
@@ -1499,6 +1502,7 @@ impl BeaconNodeApi for MockBeaconNode {
             .expect("lock")
             .push((slot, block_root));
         self.envelope_fetch_entered.notify_one();
+        assert!(!self.envelope_fetch_panics, "the envelope fetch panicked");
         if let Some(gate) = &self.envelope_fetch_gate {
             gate.acquire()
                 .await

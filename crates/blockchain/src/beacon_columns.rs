@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use ethlambda_network_api::SidecarOrigin;
 use ethlambda_state_transition::beacon::gossip::column::{
-    header_signed_per_head_state, is_parkable_gloas, judgeable_block_gloas,
+    cached_state_vouches_for, is_parkable_gloas, judgeable_block_gloas,
 };
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::DataColumnSidecar;
@@ -69,7 +69,7 @@ pub(crate) struct ColumnParking {
     /// parent is a gloas root shares it, and its slot says nothing about the
     /// gloas root's.
     pub(crate) root_slots: HashMap<H256, u64>,
-    /// The roots parked past their slot's bound on a header the head state
+    /// The roots parked past their slot's bound on a header a cached state
     /// vouched for ([`BlockChainServer::header_vouched_for`]), by slot and
     /// the proposer index the header names: one per validator and slot, so a
     /// validator's key adds at most one root past a slot's bound (a root it
@@ -194,10 +194,13 @@ impl BlockChainServer {
     /// So both are bounded by their own block root instead: every sidecar
     /// parked for a root must share that root's slot, and a slot keeps at most
     /// [`MAX_PARKED_ROOTS_PER_SLOT`] roots. Exempt are roots of blocks this
-    /// actor holds, and fulu headers the head state vouches for, one root past
-    /// the bound per validator and slot ([`Self::header_vouched_for`]), so
-    /// made-up headers filling a
-    /// slot cannot shut an honest block's columns out. A fulu sidecar's root
+    /// actor holds, and fulu headers a cached state (the head's, else a
+    /// checkpoint's) vouches for, one root past the bound per validator and
+    /// slot ([`Self::header_vouched_for`]), so made-up headers filling a slot
+    /// cannot shut an honest block's columns out while any such state is
+    /// cached. With none (right after a start, say), nothing can vouch, and
+    /// an honest root over the bound is dropped like any other, its columns
+    /// fetched by root once its block is held. A fulu sidecar's root
     /// is its header's, so inventing parents does not get past the bound.
     /// Unlike the old count cap, this does not starve a follower behind the
     /// tip: an honest slot has one root, or a few on a fork, however many
@@ -307,17 +310,18 @@ impl BlockChainServer {
     }
 
     /// The proposer index of `sidecar`'s header, if it is a fulu sidecar whose
-    /// header the head state vouches for
-    /// ([`header_signed_per_head_state`](ethlambda_state_transition::beacon::gossip::column::header_signed_per_head_state))
+    /// header a cached state vouches for
+    /// ([`cached_state_vouches_for`](ethlambda_state_transition::beacon::gossip::column::cached_state_vouches_for))
     /// and that validator has no other root, at the slot, parked on such an
     /// exemption ([`ColumnParking::vouched`]).
     ///
     /// Asked only when [`Self::root_fits`] has said no, so the per-slot bound
     /// cannot be filled with made-up headers to shut an honest block's
-    /// columns out. Inside the head state's lookahead only the slot's
-    /// proposer earns the exemption; past its end, any validator's signature
-    /// does, once per slot, so a key adds at most one root past the bound and
-    /// cannot take the proposer's; before the head state's epoch, none does. The one-per-validator check comes first, and a header
+    /// columns out while a state is cached to judge by. Inside that state's
+    /// lookahead only the slot's proposer earns the exemption; past its end,
+    /// any validator's signature does, once per slot, so a key adds at most
+    /// one root past the bound and cannot take the proposer's; before the
+    /// state's epoch, none does. The one-per-validator check comes first, and a header
     /// naming another validator inside the lookahead is answered without a
     /// BLS check; one that passes costs one on this actor, once per root,
     /// since the root is then parked and its other columns fit without one.
@@ -335,7 +339,7 @@ impl BlockChainServer {
         {
             return None;
         }
-        header_signed_per_head_state(&self.store, &fulu.signed_block_header)
+        cached_state_vouches_for(&self.store, &fulu.signed_block_header)
             .then_some(header.proposer_index)
     }
 

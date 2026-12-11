@@ -169,6 +169,10 @@ where
             "snappy frame decompressed to less than its declared size",
         ));
     }
+    // Growing by doubling can leave up to twice the payload's size reserved,
+    // and the payload is held well past this function (a range answer keeps
+    // every chunk until it is handed over): give the slack back.
+    uncompressed.shrink_to_fit();
 
     Ok((uncompressed, frame.len()))
 }
@@ -446,6 +450,11 @@ mod tests {
 
         let decoded = decode_payload(&mut stream).await.unwrap();
         assert_eq!(decoded.uncompressed, first);
+        assert_eq!(
+            decoded.uncompressed.capacity(),
+            decoded.uncompressed.len(),
+            "no slack is kept past the read"
+        );
         assert_eq!(decoded.compressed_size, first_compressed_size);
 
         let decoded = decode_payload(&mut stream).await.unwrap();

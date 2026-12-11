@@ -697,32 +697,32 @@ fn queue_unless_forged(
     }
 }
 
-/// Whether the cached head state vouches for `signed_header`: its slot is
-/// not before the head state's epoch, it carries the signature of the
-/// validator it names, and where the head state's lookahead has fixed the
-/// proposer of its slot ([`precheck::fixed_proposer`]), that validator is the
-/// one. `false` with no cached head state, for a slot before its epoch, or
-/// for a proposer index its registry does not hold.
+/// Whether a cached state vouches for `signed_header`: its slot is not
+/// before that state's epoch, it carries the signature of the validator it
+/// names, and where the state's lookahead has fixed the proposer of its slot
+/// ([`precheck::fixed_proposer`]), that validator is the one. `false` with no
+/// state cached to judge by, for a slot before its epoch, or for a proposer
+/// index its registry does not hold.
+///
+/// The state is the head's when cached, else the justified or the finalized
+/// checkpoint's ([`vouching_state`]), so a head state the cache let go of
+/// does not leave every header unjudged. Every validator that can propose is
+/// in each of their registries (activation waits for finality), and a
+/// finalized state's epoch is the finalized one, at or before every slot
+/// still being parked.
 ///
 /// For the chain actor's parking bound, which counts the roots of headers
 /// nobody vouched for. Inside the lookahead only the slot's proposer can earn
-/// the exemption. Past its end (a follower behind the tip, whose head state's
-/// lookahead ends before the slot), the slot's proposer cannot be told from
-/// the head state, so any validator's signature earns it, and the chain
-/// actor allows one exempt root past the bound per validator and slot. A
-/// slot before the window is not vouched for at all: its proposer is not in
-/// the head state's lookahead either, and an honest block there is already
-/// behind the head. The slot and proposer comparisons run before the
-/// signature check, so a header they refuse costs no BLS verification.
-pub fn header_signed_per_head_state(
-    store: &Store,
-    signed_header: &SignedBeaconBlockHeader,
-) -> bool {
-    let head_state = store
-        .head()
-        .ok()
-        .and_then(|head| store.cached_state(CacheKey::BlockState(head)));
-    head_state.is_some_and(|state| {
+/// the exemption. Past its end (a follower behind the tip, or a checkpoint
+/// state a few epochs back), the slot's proposer cannot be told from the
+/// state, so any validator's signature earns it, and the chain actor allows
+/// one exempt root past the bound per validator and slot. A slot before the
+/// window is not vouched for at all: its proposer is not in the lookahead
+/// either, and an honest block there is already behind the state. The slot
+/// and proposer comparisons run before the signature check, so a header
+/// they refuse costs no BLS verification.
+pub fn cached_state_vouches_for(store: &Store, signed_header: &SignedBeaconBlockHeader) -> bool {
+    vouching_state(store).is_some_and(|state| {
         let header = &signed_header.message;
         let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(state.slot()));
         let entitled = header.slot >= window_start
@@ -730,6 +730,29 @@ pub fn header_signed_per_head_state(
                 .is_none_or(|expected| expected == header.proposer_index);
         entitled && header_signature_is_valid(signed_header, &state, &store.config()).is_ok()
     })
+}
+
+/// The state [`cached_state_vouches_for`] judges by: the head's, else the
+/// justified or the finalized checkpoint's, under either cache key.
+fn vouching_state(store: &Store) -> Option<std::sync::Arc<BeaconState>> {
+    let head = store.head().ok().map(CacheKey::BlockState);
+    let checkpoints = [
+        store.beacon_justified_checkpoint(),
+        store.beacon_finalized_checkpoint(),
+    ]
+    .into_iter()
+    .flat_map(|checkpoint| {
+        [
+            CacheKey::CheckpointState {
+                epoch: checkpoint.epoch,
+                root: checkpoint.root,
+            },
+            CacheKey::BlockState(checkpoint.root),
+        ]
+    });
+    head.into_iter()
+        .chain(checkpoints)
+        .find_map(|key| store.cached_state(key))
 }
 
 /// `cheap_checks` then `stateful_checks`, for callers with no reason to split
@@ -1315,6 +1338,31 @@ mod tests {
     /// The parking bound's exemption answers `true` only for a header signed
     /// by the validator it names, and inside the head state's lookahead only
     /// for the slot's own proposer.
+    /// With the head's state out of the cache, a cached checkpoint state
+    /// still judges the header, rather than every header going unvouched.
+    #[test]
+    fn a_cached_checkpoint_state_vouches_when_the_head_state_is_not_cached() {
+        let store = store(0);
+        let config = store.config();
+        let proposer: ValidatorIndex = 3;
+        let state = fulu_parent(proposer);
+        let good = signed(
+            sidecar(state.slot() + 1, proposer, 0),
+            &state,
+            &config,
+            proposer,
+        );
+        assert!(!cached_state_vouches_for(&store, &good.signed_block_header));
+
+        let finalized = store.beacon_finalized_checkpoint();
+        let key = CacheKey::CheckpointState {
+            epoch: finalized.epoch,
+            root: finalized.root,
+        };
+        store.cache_state(key, Arc::new(state));
+        assert!(cached_state_vouches_for(&store, &good.signed_block_header));
+    }
+
     #[test]
     fn the_head_state_vouches_only_for_a_header_its_named_signer_may_sign() {
         let store = store(0);
@@ -1325,26 +1373,17 @@ mod tests {
         let good = signed(card.clone(), &head_state, &config, proposer);
 
         // No cached head state: nothing can vouch for it.
-        assert!(!header_signed_per_head_state(
-            &store,
-            &good.signed_block_header
-        ));
+        assert!(!cached_state_vouches_for(&store, &good.signed_block_header));
 
         let head = store.head().expect("head");
         store.cache_state(CacheKey::BlockState(head), Arc::new(head_state.clone()));
-        assert!(header_signed_per_head_state(
-            &store,
-            &good.signed_block_header
-        ));
+        assert!(cached_state_vouches_for(&store, &good.signed_block_header));
         // The default signature verifies against nobody.
-        assert!(!header_signed_per_head_state(
-            &store,
-            &card.signed_block_header
-        ));
+        assert!(!cached_state_vouches_for(&store, &card.signed_block_header));
         // A proposer index the head state does not name.
         let mut unknown = good.clone();
         unknown.signed_block_header.message.proposer_index = u64::MAX;
-        assert!(!header_signed_per_head_state(
+        assert!(!cached_state_vouches_for(
             &store,
             &unknown.signed_block_header
         ));
@@ -1354,7 +1393,7 @@ mod tests {
         let mut by_other = card.clone();
         by_other.signed_block_header.message.proposer_index = other;
         let by_other = signed(by_other, &head_state, &config, other);
-        assert!(!header_signed_per_head_state(
+        assert!(!cached_state_vouches_for(
             &store,
             &by_other.signed_block_header
         ));
@@ -1363,13 +1402,10 @@ mod tests {
         let beyond = compute_start_slot_at_epoch(compute_epoch_at_slot(head_state.slot()))
             + preset::proposer_lookahead_length() as Slot;
         let late = signed(sidecar(beyond, other, 0), &head_state, &config, other);
-        assert!(header_signed_per_head_state(
-            &store,
-            &late.signed_block_header
-        ));
+        assert!(cached_state_vouches_for(&store, &late.signed_block_header));
         let mut forged = late.clone();
         forged.signed_block_header.message.proposer_index = proposer;
-        assert!(!header_signed_per_head_state(
+        assert!(!cached_state_vouches_for(
             &store,
             &forged.signed_block_header
         ));
@@ -1382,10 +1418,7 @@ mod tests {
             &config,
             other,
         );
-        assert!(!header_signed_per_head_state(
-            &store,
-            &past.signed_block_header
-        ));
+        assert!(!cached_state_vouches_for(&store, &past.signed_block_header));
     }
 
     fn signed(

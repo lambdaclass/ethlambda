@@ -88,11 +88,11 @@
 //!
 //! The duty loop gives a proposal until the point attesters stop waiting for
 //! the block ([`ProposalService::propose_by`]). Everything up to a full
-//! block's publish ends there, and so does the signing of a gloas envelope
-//! after it, though a deadline there fails the envelope, not the proposal: the
-//! block is out by then. The envelope's publish runs on its own task until the
-//! payload timeliness committee's deadline, later in the slot, and the
-//! proposal stops waiting for it at its own deadline (see
+//! block's publish ends there, and so does the lookup of a gloas envelope's
+//! signing key after it, though a deadline there fails the envelope, not the
+//! proposal: the block is out by then. The envelope's signing and publish run
+//! on their own task until the payload timeliness committee's deadline, later
+//! in the slot, and the proposal stops waiting for them at its own deadline (see
 //! `ProposalService::reveal`). A signed blinded block's publish does not end there: it
 //! runs on its own task, since the beacon node waits up to 5 s for the relay,
 //! and past the deadline the proposal returns
@@ -121,6 +121,7 @@ use ethlambda_types::beacon::primitives::{
     BlsPubkey, ExecutionAddress, HashTreeRoot as _, Root, Slot,
 };
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
+use futures_util::FutureExt as _;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
@@ -265,6 +266,15 @@ async fn before<T>(
             .unwrap_or(Err(Error::ProposalDeadline { slot })),
         None => future.await,
     }
+}
+
+/// A caught panic's message, when it carried one.
+fn panic_reason(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".to_string())
 }
 
 /// Log and count a self-built payload's reveal that failed after its block
@@ -661,12 +671,13 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
     /// Production and signing, and a full block's publish, end at the
     /// deadline with [`Error::ProposalDeadline`]: a full block that late has
     /// lost most of its value, and every further second comes out of the
-    /// slot's attestations. A self-built gloas block's envelope is signed by
-    /// the same deadline, but a deadline there is the envelope's failure,
-    /// logged and counted as any other, not the proposal's: the block is out
-    /// by then. Its publish is not cut there: it goes on, on its own task,
-    /// until the payload timeliness committee's deadline ([`Self::reveal`]),
-    /// and this returns once the deadline passes whether or not it is done.
+    /// slot's attestations. A self-built gloas block's envelope has its
+    /// signing key looked up by the same deadline, but a deadline there is the
+    /// envelope's failure, logged and counted as any other, not the
+    /// proposal's: the block is out by then. Its signing and publish are not
+    /// cut there: they go on, on their own task, until the payload timeliness
+    /// committee's deadline ([`Self::reveal`]), and this returns once the
+    /// deadline passes whether or not they are done.
     ///
     /// A signed blinded block's publish is not cut: the beacon node may wait
     /// several seconds on the relay, and the block may already be out. It runs
@@ -949,9 +960,10 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
     /// envelope.
     ///
     /// The block by `deadline`: its publish cut there is the proposal's
-    /// [`Error::ProposalDeadline`]. The envelope is signed by `deadline` and
-    /// published by the payload timeliness committee's ([`Self::reveal`]); a
-    /// failure of either is the envelope's, since the block is out by then.
+    /// [`Error::ProposalDeadline`]. The envelope's signing key is looked up by
+    /// `deadline`, and the envelope signed and published by the payload
+    /// timeliness committee's ([`Self::reveal`]); a failure of any is the
+    /// envelope's, since the block is out by then.
     async fn publish_full(
         &self,
         slot: Slot,
@@ -1069,6 +1081,18 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
                     .await?;
                 Ok::<_, Error>((body.len(), included))
             };
+            // A panic is caught and reported here: once the proposal stops
+            // waiting, this task is the only place it could be seen.
+            let reveal = std::panic::AssertUnwindSafe(reveal)
+                .catch_unwind()
+                .map(|unwound| {
+                    unwound.unwrap_or_else(|panic| {
+                        Err(Error::RevealPanicked {
+                            slot,
+                            reason: panic_reason(panic.as_ref()),
+                        })
+                    })
+                });
             let revealed = match reveal_by {
                 Some(reveal_by) => tokio::time::timeout_at(reveal_by, reveal)
                     .await
@@ -2763,6 +2787,30 @@ mod gloas_tests {
             &envelope.signature.0,
             context().envelope_signing_root(&envelope.message, slot())
         ));
+    }
+
+    /// A panic while revealing the envelope is caught on the reveal task and
+    /// reported as the envelope's failure, not lost with the task.
+    #[tokio::test]
+    async fn a_panic_while_revealing_is_counted_as_the_envelopes_failure() {
+        let (store, pubkey) = store();
+        let mut node =
+            MockBeaconNode::new().with_gloas_block(slot(), 7, BUILDER_INDEX_SELF_BUILD, false);
+        node.envelope_fetch_panics = true;
+        let node = Arc::new(node);
+        let service = service(node.clone());
+        let failures = crate::metrics::envelope_failures();
+
+        let proposed = service
+            .propose(slot(), &duty(&pubkey), &store)
+            .await
+            .expect("the block was published");
+        service.tasks.close();
+        service.tasks.wait().await;
+
+        assert_eq!(proposed, Proposed::Full(Published::Imported));
+        assert!(node.published_envelopes().is_empty());
+        assert!(crate::metrics::envelope_failures() > failures);
     }
 
     /// Past the payload timeliness committee's deadline the committee has
