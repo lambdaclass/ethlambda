@@ -834,6 +834,10 @@ enum NoVerdict {
 /// and holding it would stall the chain against data the network is entitled to
 /// have dropped. Above it, refusing to import without the columns is the point.
 ///
+/// The window is the network's own, read from its config: a devnet may keep
+/// columns for less than mainnet's 4096 epochs, and its other clients prune,
+/// and stop serving, at the depth that config names.
+///
 /// Pre-fulu blocks are never gated: the column matrix does not exist for them,
 /// and their own blob shape has no pipeline here (see [`data_availability_for`]).
 ///
@@ -843,7 +847,7 @@ fn da_check_required_for_slot(block_slot: u64, current_slot: u64, config: &Confi
     let block_epoch = block_slot / preset::slots_per_epoch();
     let current_epoch = current_slot / preset::slots_per_epoch();
     let boundary = current_epoch
-        .saturating_sub(constants::MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS)
+        .saturating_sub(config.min_epochs_for_data_column_sidecars_requests)
         .max(config.fulu_fork_epoch);
     block_epoch >= boundary
 }
@@ -4438,9 +4442,10 @@ impl BlockChainServer {
 // --- Manual Handler impls for network-api messages ---
 
 use ethlambda_network_api::p2p_to_block_chain::{
-    DataColumnSidecarsAwaitingParent, NewAggregatedAttestation, NewAttestation, NewBeaconAggregate,
-    NewBlock, NewDataColumnSidecars, NewExecutionPayloadEnvelope, NewPayloadAttestationMessage,
-    NewPqAggregate, NewPqPayloadAttestationMessage, NewProposerPreferences,
+    DataColumnSidecarsAwaitingParent, NewAggregatedAttestation, NewAttestation,
+    NewAttesterSlashing, NewBeaconAggregate, NewBlock, NewDataColumnSidecars,
+    NewExecutionPayloadEnvelope, NewPayloadAttestationMessage, NewPqAggregate,
+    NewPqPayloadAttestationMessage, NewProposerPreferences,
 };
 
 impl Handler<InitP2P> for BlockChainServer {
@@ -4638,6 +4643,44 @@ impl Handler<NewPqAggregate> for BlockChainServer {
         }
         let index = self.store.block_index();
         self.apply_pq_aggregate(msg.data, &msg.attesting_indices, &index);
+    }
+}
+
+impl Handler<NewAttesterSlashing> for BlockChainServer {
+    /// `on_attester_slashing` for a slashing gossip validated: its
+    /// validators' votes leave fork choice now, not when a block carries the
+    /// slashing (which runs [`fork_choice::on_attester_slashing`] itself, and
+    /// finds them already marked). The sender checked both attestations,
+    /// their proofs included, on the head state, and that the justified state
+    /// gives those proofs the same statement, which is the specification's
+    /// condition (`attester_slashing_equivocators`), so nothing is checked
+    /// again here; the head moves at the next recomputation.
+    async fn handle(&mut self, msg: NewAttesterSlashing, _ctx: &Context<Self>) {
+        let ChainDuties::Beacon = &self.duties else {
+            return;
+        };
+        let newly_marked = self.mark_equivocating(&msg.slashed);
+        if newly_marked > 0 {
+            info!(
+                validators = newly_marked,
+                "Attester slashing received: its validators' votes no longer count in fork choice"
+            );
+        }
+    }
+}
+
+impl BlockChainServer {
+    /// Marks every validator in `slashed` equivocating in fork choice, and
+    /// answers how many were not already.
+    fn mark_equivocating(&mut self, slashed: &[u64]) -> usize {
+        let mut newly_marked = 0;
+        for index in slashed {
+            if !self.store.is_equivocating(*index) {
+                newly_marked += 1;
+            }
+            self.store.insert_equivocating_index(*index);
+        }
+        newly_marked
     }
 }
 
@@ -5336,11 +5379,10 @@ mod tests {
         let fulu_start = config.fulu_fork_epoch * preset::slots_per_epoch();
         // Far enough past fulu that the retention window, not the fork, is
         // what sets the boundary.
-        let current_epoch =
-            config.fulu_fork_epoch + constants::MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS + 100;
+        let window = config.min_epochs_for_data_column_sidecars_requests;
+        let current_epoch = config.fulu_fork_epoch + window + 100;
         let current_slot = current_epoch * preset::slots_per_epoch();
-        let boundary_epoch =
-            current_epoch - constants::MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS;
+        let boundary_epoch = current_epoch - window;
 
         // Inside the window: peers MUST be able to serve these, so insisting
         // is fair.
@@ -5376,6 +5418,32 @@ mod tests {
         assert!(!da_check_required_for_slot(
             fulu_start - 1,
             just_after_fork,
+            &config
+        ));
+    }
+
+    /// The window is the config's, not mainnet's: on a network that keeps
+    /// columns for 256 epochs, a block 257 epochs back is not held for
+    /// columns its peers have pruned, as it would be under 4096.
+    #[test]
+    fn the_availability_gate_follows_the_configured_window() {
+        let mut config = Config::mainnet();
+        config.fulu_fork_epoch = 0;
+        let slots_per_epoch = preset::slots_per_epoch();
+        let current_slot = 1_000 * slots_per_epoch;
+        let old_block = (1_000 - 257) * slots_per_epoch;
+        assert!(da_check_required_for_slot(old_block, current_slot, &config));
+
+        config.min_epochs_for_data_column_sidecars_requests = 256;
+        assert!(!da_check_required_for_slot(
+            old_block,
+            current_slot,
+            &config
+        ));
+        let at_boundary = (1_000 - 256) * slots_per_epoch;
+        assert!(da_check_required_for_slot(
+            at_boundary,
+            current_slot,
             &config
         ));
     }
@@ -5437,6 +5505,19 @@ mod tests {
             self.states_ready.lock().unwrap().push(block_root);
             Ok(())
         }
+    }
+
+    /// A gossiped attester slashing's validators are marked once, whatever
+    /// number of slashings names them.
+    #[test]
+    fn an_attester_slashings_validators_are_marked_equivocating_once() {
+        let mut server = beacon_server(beacon_store_at_slot_10());
+        assert_eq!(server.mark_equivocating(&[3, 7]), 2);
+        assert_eq!(server.mark_equivocating(&[7, 9, 9]), 1);
+        for index in [3, 7, 9] {
+            assert!(server.store.is_equivocating(index));
+        }
+        assert!(!server.store.is_equivocating(4));
     }
 
     /// `beacon_server(store)` with a [`RecordingP2P`] wired in as its p2p ref.

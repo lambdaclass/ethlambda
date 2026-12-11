@@ -238,6 +238,184 @@ pub(crate) fn sync_directory(directory: &Path) -> std::io::Result<()> {
     result
 }
 
+/// Makes sure `directory` exists, creating it and any missing parent at mode
+/// 0700, for a directory that will hold secrets, and that its place in the
+/// tree is durable: the directory above it is flushed, and so is each one
+/// above that this process may have created an entry in
+/// ([`holders_of_entries`]). So neither the new directory nor a parent
+/// created with it is lost with a file written into it next.
+///
+/// That holds for a directory that was already there too. A client killed
+/// between creating directories and flushing them leaves them looking, to
+/// the next call, like directories that were always there, and no later
+/// write would flush their entries: an import would succeed, and a power cut
+/// after it could take the whole secrets path while keeping the definitions
+/// entry that names a password in it. A directory whose chain this process
+/// has flushed once is not flushed again.
+///
+/// A failure, creating one of them or flushing, takes the directories
+/// created here away again, so the retry starts from what was there before.
+#[cfg(unix)]
+pub(crate) fn create_private_dir_all(directory: &Path) -> std::io::Result<()> {
+    /// The directories this process has made durable.
+    static DURABLE: std::sync::LazyLock<DurableDirectories> =
+        std::sync::LazyLock::new(DurableDirectories::default);
+    create_private_dir_all_once(directory, &DURABLE, make_private_dir, sync_directory)
+}
+
+/// Directories, by their real paths, whose place in the tree was flushed.
+#[cfg(unix)]
+type DurableDirectories = std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>;
+
+/// [`create_private_dir_all`], leaving a directory `durable` already holds
+/// as it is and adding the one made durable here.
+#[cfg(unix)]
+fn create_private_dir_all_once(
+    directory: &Path,
+    durable: &DurableDirectories,
+    make: impl Fn(&Path) -> std::io::Result<()>,
+    flush: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::sync::PoisonError;
+    // A directory removed since is not found by its real path, and is
+    // created and flushed again.
+    if let Ok(real) = directory.canonicalize()
+        && real.is_dir()
+        && durable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&real)
+    {
+        return Ok(());
+    }
+    create_private_dir_all_with(directory, make, flush)?;
+    let real = directory.canonicalize()?;
+    durable
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(real);
+    Ok(())
+}
+
+/// One directory at mode 0700, in a parent that exists.
+#[cfg(unix)]
+fn make_private_dir(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new().mode(0o700).create(directory)
+}
+
+/// [`create_private_dir_all`] without its memory of what is durable,
+/// creating each directory with `make` and flushing each with `flush`.
+///
+/// The directories are created one at a time, not by one recursive call:
+/// that call can fail having created some of them, and does not say which.
+#[cfg(unix)]
+fn create_private_dir_all_with(
+    directory: &Path,
+    make: impl Fn(&Path) -> std::io::Result<()>,
+    flush: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut created = Vec::new();
+    let made = if directory.is_dir() {
+        Ok(())
+    } else {
+        // What is missing, deepest first: the last of these parents is the
+        // one that already existed.
+        let parents = parents_of_missing(directory);
+        let missing_parents = &parents[..parents.len().saturating_sub(1)];
+        let missing: Vec<std::path::PathBuf> = std::iter::once(directory.to_path_buf())
+            .chain(missing_parents.iter().cloned())
+            .collect();
+        missing.into_iter().rev().try_for_each(|path| {
+            match make(&path) {
+                Ok(()) => created.push(path),
+                // Something else created it since the look above. It is not
+                // this call's to take away, and its entry is flushed below
+                // all the same.
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
+                Err(err) => return Err(err),
+            }
+            Ok(())
+        })
+    };
+    let done = made
+        .and_then(|()| holders_of_entries(directory))
+        .and_then(|holders| holders.iter().try_for_each(|holder| flush(holder)));
+    if done.is_err() {
+        // Deepest first, and only what this call created. Each is empty, so
+        // a directory something else has since written into stays.
+        for path in created.iter().rev() {
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+    done
+}
+
+/// The directories to flush for `directory`, which exists, to be durable,
+/// deepest first: the one holding its entry, the one holding that one's, and
+/// so on up, by their real paths.
+///
+/// Which of them an earlier call created and never flushed is not recorded
+/// anywhere, so the walk goes as far as this process could have created
+/// anything: it stops at the first directory the process may not write to,
+/// where it can have added no entry, and at the top of the filesystem
+/// `directory` is on, since a directory is created on its parent's. Flushing
+/// a directory whose entries are durable already costs little; one further
+/// up, on a filesystem of another kind, is not this function's to touch.
+#[cfg(unix)]
+fn holders_of_entries(directory: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let real = directory.canonicalize()?;
+    let device = std::fs::metadata(&real)?.dev();
+    let mut holders = Vec::new();
+    for holder in real.ancestors().skip(1) {
+        let same_filesystem =
+            std::fs::metadata(holder).is_ok_and(|metadata| metadata.dev() == device);
+        if !same_filesystem || !may_write(holder) {
+            break;
+        }
+        holders.push(holder.to_path_buf());
+    }
+    Ok(holders)
+}
+
+/// Whether the process, as the user it runs as, may add an entry to
+/// `directory`.
+#[cfg(unix)]
+fn may_write(directory: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(path) = std::ffi::CString::new(directory.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
+}
+
+/// The directories that gain an entry when `directory` and its missing
+/// parents are created: its ancestors up to and including the first that
+/// exists. A bare relative name's parent is the working directory.
+#[cfg(unix)]
+fn parents_of_missing(directory: &Path) -> Vec<std::path::PathBuf> {
+    let mut parents = Vec::new();
+    for ancestor in directory.ancestors().skip(1) {
+        let ancestor = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        parents.push(ancestor.to_path_buf());
+        if ancestor.is_dir() {
+            break;
+        }
+    }
+    parents
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_private_dir_all(directory: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)
+}
+
 /// Refused, as [`write_private_durably`] is off unix and for its reason: an
 /// `Ok` here would vouch for a flush that did not happen.
 #[cfg(not(unix))]
@@ -252,6 +430,252 @@ pub(crate) fn sync_directory(_directory: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    /// A temporary directory and its real path, which is what the flushes
+    /// are given: macOS keeps its temporary directories behind a symlink.
+    fn real_temp_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let real = dir.path().canonicalize().expect("real path");
+        (dir, real)
+    }
+
+    /// Makes sure `directory` exists and returns the directories flushed for
+    /// it.
+    fn flushed_creating(directory: &Path) -> Vec<std::path::PathBuf> {
+        let flushed = std::cell::RefCell::new(Vec::new());
+        create_private_dir_all_with(directory, make_private_dir, |parent| {
+            flushed.borrow_mut().push(parent.to_path_buf());
+            sync_directory(parent)
+        })
+        .expect("creates and flushes");
+        assert!(directory.is_dir());
+        flushed.into_inner()
+    }
+
+    /// `flushed` starts with `expected`, deepest first. What follows are the
+    /// directories above the test's own, which the walk goes on through.
+    #[track_caller]
+    fn assert_flushed_first(flushed: &[std::path::PathBuf], expected: &[std::path::PathBuf]) {
+        assert!(
+            flushed.starts_with(expected),
+            "flushed {flushed:?}, expected first {expected:?}"
+        );
+    }
+
+    /// Each directory created has its entry in the one above it, so every
+    /// one of those is flushed, down from the first that already existed.
+    #[test]
+    fn every_directory_gaining_an_entry_is_flushed() {
+        let (_dir, root) = real_temp_dir();
+        let nested = root.join("a").join("b").join("secrets");
+        let gaining = [root.join("a").join("b"), root.join("a"), root.clone()];
+        assert_eq!(parents_of_missing(&nested), gaining);
+        assert_flushed_first(&flushed_creating(&nested), &gaining);
+        // A bare relative name is created in the working directory.
+        assert_eq!(
+            parents_of_missing(Path::new("no-such-directory-here")),
+            [Path::new(".")]
+        );
+    }
+
+    /// A client killed between creating the directories and flushing them
+    /// leaves them in place with nothing to say their entries were never
+    /// flushed. The next call finds the directory there and flushes the
+    /// entries above it all the same.
+    #[test]
+    fn a_directory_already_there_has_the_entries_above_it_flushed() {
+        let (_dir, root) = real_temp_dir();
+        let nested = root.join("a").join("b").join("secrets");
+        // What the killed call left: every directory, and no flush.
+        for created in [root.join("a"), root.join("a").join("b"), nested.clone()] {
+            make_private_dir(&created).expect("creates");
+        }
+        let gaining = [root.join("a").join("b"), root.join("a"), root.clone()];
+        assert_flushed_first(&flushed_creating(&nested), &gaining);
+
+        // And when only a parent outlived the call, its entry is flushed
+        // with the ones created now.
+        let (_dir, root) = real_temp_dir();
+        make_private_dir(&root.join("a")).expect("creates");
+        let nested = root.join("a").join("secrets");
+        assert_flushed_first(&flushed_creating(&nested), &[root.join("a"), root.clone()]);
+    }
+
+    /// A flush that fails for a directory that was already there is the
+    /// call's failure, and the directory stays: it was not this call's.
+    #[test]
+    fn a_failed_flush_above_a_directory_already_there_fails_the_call() {
+        let (_dir, root) = real_temp_dir();
+        let nested = root.join("a").join("secrets");
+        std::fs::create_dir_all(&nested).expect("creates");
+        let failed = create_private_dir_all_with(&nested, make_private_dir, |parent| {
+            if parent == root {
+                return Err(std::io::Error::other("the flush failed"));
+            }
+            sync_directory(parent)
+        });
+        assert_eq!(failed.expect_err("fails").to_string(), "the flush failed");
+        assert!(nested.is_dir());
+    }
+
+    /// The walk up stops at a directory the process may not write to: it can
+    /// have created nothing there, and nothing above it.
+    #[test]
+    fn the_flushes_stop_where_the_process_could_have_created_nothing() {
+        // SAFETY: no arguments, no failure.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root may write anywhere, so nothing stops its walk.
+            return;
+        }
+        let (_dir, root) = real_temp_dir();
+        let (locked, inner) = (root.join("locked"), root.join("locked").join("inner"));
+        let nested = inner.join("secrets");
+        std::fs::create_dir_all(&nested).expect("creates");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+        let holders = holders_of_entries(&nested);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(holders.expect("walks"), [inner]);
+    }
+
+    /// A directory this process made durable once is not flushed again by
+    /// the imports that follow, and one removed since is.
+    #[test]
+    fn a_directory_made_durable_is_flushed_once() {
+        let (_dir, root) = real_temp_dir();
+        let nested = root.join("a").join("secrets");
+        let durable = DurableDirectories::default();
+        let flushes = std::cell::Cell::new(0);
+        let ensure = || {
+            create_private_dir_all_once(&nested, &durable, make_private_dir, |parent| {
+                flushes.set(flushes.get() + 1);
+                sync_directory(parent)
+            })
+        };
+        ensure().expect("creates and flushes");
+        let first = flushes.replace(0);
+        assert!(first >= 2, "flushed {first}");
+        ensure().expect("is there");
+        assert_eq!(flushes.get(), 0, "nothing more to flush");
+
+        std::fs::remove_dir(&nested).expect("removes");
+        ensure().expect("creates and flushes again");
+        assert_eq!(flushes.get(), first);
+    }
+
+    /// A flush that fails is not recorded as made, so the retry flushes.
+    #[test]
+    fn a_failed_flush_is_not_remembered_as_durable() {
+        let (_dir, root) = real_temp_dir();
+        let nested = root.join("secrets");
+        std::fs::create_dir(&nested).expect("creates");
+        let durable = DurableDirectories::default();
+        let failed = create_private_dir_all_once(&nested, &durable, make_private_dir, |_| {
+            Err(std::io::Error::other("the flush failed"))
+        });
+        assert_eq!(failed.expect_err("fails").to_string(), "the flush failed");
+        let flushes = std::cell::Cell::new(0);
+        create_private_dir_all_once(&nested, &durable, make_private_dir, |parent| {
+            flushes.set(flushes.get() + 1);
+            sync_directory(parent)
+        })
+        .expect("flushes");
+        assert!(flushes.get() >= 1);
+    }
+
+    /// A flush that fails leaves none of the directories it was for behind,
+    /// so the call that retries creates them again and flushes every one.
+    #[test]
+    fn a_failed_flush_is_not_forgotten_by_the_retry() {
+        let (_dir, root) = real_temp_dir();
+        let nested = root.join("a").join("b").join("secrets");
+        let failing = root.join("a");
+        let failed = create_private_dir_all_with(&nested, make_private_dir, |parent| {
+            if parent == failing {
+                return Err(std::io::Error::other("the flush failed"));
+            }
+            sync_directory(parent)
+        });
+        assert_eq!(failed.expect_err("fails").to_string(), "the flush failed");
+        assert!(!failing.exists(), "nothing created is left behind");
+        assert!(root.is_dir(), "what was there before stays");
+
+        let gaining = [root.join("a").join("b"), root.join("a"), root.clone()];
+        assert_flushed_first(&flushed_creating(&nested), &gaining);
+    }
+
+    /// Creating the directories can fail part way, with the disk full after
+    /// the first of them. The ones already created are taken away with the
+    /// error, so the retry starts from what was there before.
+    #[test]
+    fn a_creation_that_fails_part_way_is_not_forgotten_by_the_retry() {
+        let (_dir, root) = real_temp_dir();
+        let nested = root.join("a").join("b").join("secrets");
+        let made = std::cell::RefCell::new(Vec::new());
+        let failed = create_private_dir_all_with(
+            &nested,
+            |directory| {
+                if directory == nested {
+                    return Err(std::io::Error::other("no space left"));
+                }
+                made.borrow_mut().push(directory.to_path_buf());
+                make_private_dir(directory)
+            },
+            |_| panic!("nothing is flushed for a creation that failed"),
+        );
+        assert_eq!(failed.expect_err("fails").to_string(), "no space left");
+        let (first, second) = (root.join("a"), root.join("a").join("b"));
+        assert_eq!(made.into_inner(), [first.clone(), second.clone()]);
+        assert!(!first.exists(), "nothing created is left behind");
+        assert!(root.is_dir(), "what was there before stays");
+
+        assert_flushed_first(&flushed_creating(&nested), &[second, first, root.clone()]);
+    }
+
+    /// A directory something else creates between the look and the creation
+    /// is not an error, is not taken away when a later step fails, and has
+    /// its entry flushed like the others.
+    #[test]
+    fn a_directory_created_meanwhile_is_kept_and_its_entry_flushed() {
+        let (_dir, root) = real_temp_dir();
+        let (first, nested) = (root.join("a"), root.join("a").join("secrets"));
+        let racing = |directory: &Path| {
+            if directory == first {
+                make_private_dir(directory)?;
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            make_private_dir(directory)
+        };
+        let failed = create_private_dir_all_with(&nested, racing, |parent| {
+            if parent == root {
+                return Err(std::io::Error::other("the flush failed"));
+            }
+            sync_directory(parent)
+        });
+        assert_eq!(failed.expect_err("fails").to_string(), "the flush failed");
+        assert!(first.is_dir(), "another's directory stays");
+        assert!(!nested.exists(), "this call's own does not");
+
+        assert_flushed_first(&flushed_creating(&nested), &[first.clone(), root.clone()]);
+    }
+
+    #[test]
+    fn create_private_dir_all_creates_missing_directories_at_mode_0700() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("a").join("secrets");
+        create_private_dir_all(&path).expect("creates");
+        for created in [&path, &dir.path().join("a")] {
+            let mode = std::fs::metadata(created)
+                .expect("stat")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // One that is already there is left as it is.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+        create_private_dir_all(&path).expect("exists");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+    }
 
     #[test]
     fn write_private_creates_a_mode_0600_file() {

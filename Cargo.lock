@@ -2189,6 +2189,7 @@ dependencies = [
  "axum",
  "bs58",
  "ethlambda-blockchain",
+ "ethlambda-crypto",
  "ethlambda-engine",
  "ethlambda-fork-choice",
  "ethlambda-metrics",

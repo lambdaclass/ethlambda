@@ -753,6 +753,12 @@ fn prepare_import(
                 )));
             }
             let current_slot = context.clock.now().unwrap_or(0);
+            // Opened before the key is registered, so the key never meets a
+            // closed record: a client started with no PQ key has none open
+            // yet, and with none open every leaf claim is refused.
+            crate::pq::open_leaf_record(&context.validators_dir, current_slot).map_err(|err| {
+                KeyStatus::error(format!("could not open the PQ leaf record: {err}"))
+            })?;
             let role = Keystore::pq_role(*path);
             let handle = BlsPubkey(
                 ethlambda_types::beacon::primitives::XmssPubkey(*pubkey)
@@ -880,6 +886,13 @@ fn persist_import(
     // which directory it names.
     let keystore_path = absolute(context.validators_dir.join(format!("{base}.json")))?;
     let password_path = absolute(context.secrets_dir.join(&base))?;
+    // `--secrets-dir` defaults to `<validators-dir>/secrets`, which nothing
+    // has created in a validators directory that started empty: the first
+    // import there used to fail on the password file.
+    secure_fs::create_private_dir_all(&context.secrets_dir).map_err(|source| Error::Io {
+        path: context.secrets_dir.display().to_string(),
+        source,
+    })?;
 
     // Re-importing an already-known key updates its entry in place instead
     // of appending a duplicate: `voting_public_key` is this file's natural
@@ -2112,6 +2125,46 @@ mod tests {
         assert!(doppelganger.allows_signing(&keystore_pubkey()));
     }
 
+    /// A PQ key is imported only once the leaf record is open.
+    /// When the record cannot open, the import fails and the key is neither
+    /// loaded nor registered to sign.
+    #[tokio::test]
+    async fn a_pq_import_whose_leaf_record_cannot_open_imports_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // A directory where the record goes: opening it fails, unless another
+        // test opened this process's record elsewhere, which fails as well.
+        std::fs::create_dir(dir.path().join(crate::pq::LEAF_RECORD_FILE)).expect("creates");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(
+            context_with_dirs(store.clone(), dir.path()),
+            TOKEN.to_string(),
+        );
+        let keystore = crate::keys::keystore::tests::ERC8519_PBKDF2;
+
+        let (status, body) = send(
+            app,
+            authed(
+                "POST",
+                "/eth/v1/keystores",
+                serde_json::json!({ "keystores": [keystore], "passwords": [PASSWORD] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "error", "got {body}");
+        let message = body["data"][0]["message"].as_str().expect("a message");
+        assert!(message.starts_with("could not open the PQ leaf record: "));
+        assert!(store.read().await.is_empty());
+        let pubkey: serde_json::Value = serde_json::from_str(keystore).expect("parses");
+        let pubkey = hex::decode(pubkey["pubkey"].as_str().expect("string")).expect("hex");
+        let pubkey =
+            ethlambda_types::beacon::primitives::XmssPubkey(pubkey.try_into().expect("32 bytes"));
+        assert_eq!(
+            crate::pq::bls_for_request_key(&pubkey.to_request_key().0),
+            None
+        );
+    }
+
     /// Re-importing a key (a password rotation, or a retry) rebuilds its
     /// entry from the new keystore; the fee recipient, graffiti and gas limit
     /// the entry held stay on it.
@@ -2330,6 +2383,40 @@ mod tests {
             hex::encode(reloaded.pubkeys()[0].0),
             "9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07"
         );
+    }
+
+    /// A client started on an empty validators directory has no secrets
+    /// directory yet: the first import creates it, privately, rather than
+    /// failing on the password file.
+    #[tokio::test]
+    async fn an_import_creates_a_missing_secrets_directory() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let secrets = dir.path().join("secrets");
+        let mut context =
+            context_with_dirs(Arc::new(RwLock::new(ValidatorStore::new())), dir.path());
+        context.secrets_dir = secrets.clone();
+        let app = router(context, TOKEN.to_string());
+
+        let body = serde_json::json!({
+            "keystores": [keystore_json()],
+            "passwords": [PASSWORD],
+        });
+        let (status, body) = send(app, authed("POST", "/eth/v1/keystores", body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "imported", "got {body}");
+
+        assert_eq!(std::fs::read_dir(&secrets).expect("created").count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&secrets)
+                .expect("stat")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let reloaded = ValidatorStore::load(dir.path()).expect("loads");
+        assert_eq!(reloaded.len(), 1);
     }
 
     /// The two routes must not replace each other's entries. A keystore for

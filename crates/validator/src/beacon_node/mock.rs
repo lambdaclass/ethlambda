@@ -205,6 +205,11 @@ pub struct MockBeaconNode {
     /// arrival order.
     pub pq_aggregate_calls: Mutex<Vec<(tokio::time::Instant, u64)>>,
     pub submitted_payload_attestations: Mutex<Vec<gloas::PayloadAttestationMessage>>,
+    /// The validator index of every PQ payload attestation message submitted.
+    pub submitted_pq_payload_attesters: Mutex<Vec<u64>>,
+    /// How long the first `submit_pq_payload_attestations` call takes before
+    /// it answers, as a slow node would. Later calls answer at once.
+    pub first_pq_payload_submission_delay: Mutex<Option<std::time::Duration>>,
     /// The fork each `attestation_data` call named, in call order.
     pub attestation_data_forks: Mutex<Vec<ForkName>>,
     pub duties_calls: Mutex<usize>,
@@ -613,6 +618,13 @@ impl MockBeaconNode {
         self
     }
 
+    /// Make the first `submit_pq_payload_attestations` call take `delay`
+    /// before it answers.
+    pub fn with_slow_first_pq_payload_submission(self, delay: std::time::Duration) -> Self {
+        *self.first_pq_payload_submission_delay.lock().expect("lock") = Some(delay);
+        self
+    }
+
     /// Make `submit_proposer_preferences` take `delay` before it answers.
     pub fn with_preference_delay(mut self, delay: std::time::Duration) -> Self {
         self.preference_delay = Some(delay);
@@ -775,6 +787,15 @@ impl MockBeaconNode {
 
     pub fn payload_attestation_data_call_count(&self) -> usize {
         *self.payload_attestation_data_calls.lock().expect("lock")
+    }
+
+    /// The validator index of every PQ payload attestation message submitted
+    /// so far.
+    pub fn submitted_pq_payload_attesters(&self) -> Vec<u64> {
+        self.submitted_pq_payload_attesters
+            .lock()
+            .expect("lock")
+            .clone()
     }
 
     /// Every payload attestation message submitted so far.
@@ -1356,6 +1377,19 @@ impl BeaconNodeApi for MockBeaconNode {
         messages: &[ethlambda_types::beacon::containers::pq::PayloadAttestationMessage],
     ) -> Result<usize> {
         self.guard("submit_pq_payload_attestations")?;
+        let delay = self
+            .first_pq_payload_submission_delay
+            .lock()
+            .expect("lock")
+            .take();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let attesters = messages.iter().map(|message| message.validator_index);
+        self.submitted_pq_payload_attesters
+            .lock()
+            .expect("lock")
+            .extend(attesters);
         Ok(messages.len())
     }
 

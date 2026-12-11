@@ -667,15 +667,44 @@ the chain actor writes, so no request waits on the actor.
   proposer), attester slashings (one per `hash_tree_root`), voluntary exits and
   BLS changes (one per validator), first one wins. Entries come from the four
   `pool/*` POST routes and from gossip P2P accepts, so each has passed the
-  topic's gossip rules; the pool never checks a signature. Entries the head
-  state has made pointless are pruned.
+  topic's gossip rules; the pool never checks a signature. Entries the
+  finalized state has made pointless for good are pruned (not the head's: an
+  operation a reorged-out block carried is wanted again, and gossip does not
+  deliver one twice). One naming a validator the finalized state does not
+  hold yet, or one not active there yet, is kept, since the head judged it
+  and finality has only to catch up. Block production packs only what its
+  own pre-state accepts, and sets aside what that state already spent before
+  it bounds its scan, so spent entries waiting for finality do not hide the
+  ones behind them.
 - **`pool/proposer_slashings`, `pool/attester_slashings`, `pool/voluntary_exits`
   and `pool/bls_to_execution_changes`**: `GET` lists the pool. `POST` runs the
   specification's `validate_*_gossip` rule for the topic against the head's
   post-state as it is (consensus-specs v1.7.0-beta.1; no `process_*` and no
   state advance, and an attester slashing's range and slashability checks run
   before its BLS checks), pools the operation and gossips it on the topic. A
-  rejected operation is a `400`. `bls_to_execution_changes` takes an array: on
+  rejected operation is a `400`. While the wall clock is in a PQ epoch the two
+  slashing routes speak the PQ fork's containers on both verbs: `GET` lists the
+  pool's PQ slashings (`attester_slashings` under version `pq`; that body,
+  over 100 MB when the pool is full of the largest slashings, is written
+  once per pool content, off the async threads, and shared by every request
+  until the pool changes; a request dropped mid-write leaves the writer to
+  finish and store the body, so the next one starts no second writer), and `POST`
+  reads a PQ `ProposerSlashing` or `AttesterSlashing`, runs PQ's gossip rules
+  for it (its leanXMSS signatures or its two proofs are verified, off the
+  async threads, one submission at a time: the others wait, and one that
+  waited ten seconds is a `503` to retry, as is one arriving while four are
+  already held, which is answered before its body is parsed), gossips it and
+  pools it for PQ block production, in that order, so a submission the p2p
+  actor did not take is a `500` that leaves nothing pooled and can be sent
+  again; an
+  attester slashing's validators stop counting in this node's fork choice
+  when the slashing also holds on the justified state. A slashing the pool
+  already holds is a `200` at once, with nothing verified or gossiped again.
+  A valid one the pool does not keep (see [beacon_pq.md](./beacon_pq.md)) is
+  still gossiped. The attester slashings route reads bodies up to 8 MiB, since
+  a PQ slashing's two proofs pass axum's 2 MiB default in JSON.
+  Another fork's slashing does not parse there. `bls_to_execution_changes`
+  takes an array: on
   partial failure the response is a `400` listing the failures by index, and
   the valid entries are still pooled and published.
 

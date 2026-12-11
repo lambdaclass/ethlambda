@@ -296,6 +296,18 @@ const ATTESTATION_VALIDATION_PERMITS: usize = 128;
 /// than failing without one.
 const RECHECK_PERMITS: usize = 32;
 
+/// How many operation stateful checks (the slashing, exit and BLS change
+/// topics) may run at once.
+///
+/// A pool of its own, small because honest operations are rare: a PQ
+/// attester slashing that passes the cheap rules costs up to two STARK
+/// verifications, so a flood of them on the attestation pool would take its
+/// permits and get honest aggregates ignored as overloaded. The gloas exit and
+/// BLS change topics share it; each of their checks is one or two BLS
+/// verifications, so 8 at once keeps up with a burst of them. Revisit once
+/// `lean_beacon_validation_permit_exhausted_total{pool="operation"}` has data.
+const OPERATION_VALIDATION_PERMITS: usize = 8;
+
 /// How many `execution_payload_bid` and `proposer_preferences` stateful checks
 /// may run at once. A pool of its own, so a burst of bids (each costs a BLS
 /// verification) cannot starve blocks, columns or attestations of permits.
@@ -1584,8 +1596,12 @@ impl P2P {
                 (None, None)
             }
         };
+        // Beacon only, like the scoring itself (`build_swarm`).
+        let score_decay = built.wire.beacon().map(|beacon| {
+            beacon::scoring::ScoreSettings::new(&beacon.config, MESH_N).decay_interval()
+        });
         let (swarm_stream, swarm_handle) =
-            swarm_adapter::start_swarm_adapter(built.swarm, node_names.clone());
+            swarm_adapter::start_swarm_adapter(built.swarm, node_names.clone(), score_decay);
         if let (Some(recorder), Some(beacon)) = (
             ethlambda_telemetry::pq_events::global(),
             built.wire.beacon(),
@@ -1695,6 +1711,9 @@ impl P2P {
             pq_builder_market,
             builder_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 BUILDER_VALIDATION_PERMITS,
+            )),
+            operation_validation_permits: Arc::new(tokio::sync::Semaphore::new(
+                OPERATION_VALIDATION_PERMITS,
             )),
             sync_committee_pool,
             gossip_events,
@@ -1929,6 +1948,9 @@ pub struct P2PServer {
     /// Permits for `execution_payload_bid` and `proposer_preferences` stateful
     /// checks, see [`BUILDER_VALIDATION_PERMITS`].
     pub(crate) builder_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for operation stateful checks, see
+    /// [`OPERATION_VALIDATION_PERMITS`].
+    pub(crate) operation_validation_permits: Arc<tokio::sync::Semaphore>,
 
     /// Accepted sync committee messages and contributions, shared with the
     /// Beacon API that serves and fills the same pool (block production reads
@@ -4037,6 +4059,12 @@ pub(crate) mod test_support {
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             Ok(())
         }
+        fn new_attester_slashing(
+            &self,
+            _slashed: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            Ok(())
+        }
         fn new_pq_payload_attestation_message(
             &self,
             _message: Box<ethlambda_types::beacon::containers::pq::PayloadAttestationMessage>,
@@ -4136,7 +4164,7 @@ pub(crate) mod test_support {
         .expect("swarm builds");
 
         let (swarm_stream, swarm_handle) =
-            crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new());
+            crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new(), None);
         drain_swarm_events(swarm_stream);
 
         let discovery = crate::discovery::spawn_discovery(crate::discovery::DiscoverySpawnConfig {
@@ -4263,6 +4291,9 @@ pub(crate) mod test_support {
             pq_builder_market: Default::default(),
             builder_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BUILDER_VALIDATION_PERMITS,
+            )),
+            operation_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::OPERATION_VALIDATION_PERMITS,
             )),
             sync_committee_pool: Default::default(),
             gossip_events: None,
