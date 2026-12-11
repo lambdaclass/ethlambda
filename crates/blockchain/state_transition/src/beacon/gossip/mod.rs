@@ -103,6 +103,12 @@ pub enum QueueReason {
     /// the chain actor holds it until then. An `Ignore` here would drop it
     /// instead, and it would come back only when a child named it.
     ParentPayloadUnverified,
+    /// A PQ block on a pre-fork parent with no PQ state at hand to check its
+    /// signature against: the head state is not cached, or advancing it
+    /// through the fork to the block's epoch is too long a walk.
+    ///
+    /// The import checks the signature instead.
+    ForkStateUnavailable,
 }
 
 impl QueueReason {
@@ -115,6 +121,7 @@ impl QueueReason {
             Self::BlockNotReady => "block_not_ready",
             Self::StateNotCached => "state_not_cached",
             Self::ParentPayloadUnverified => "parent_payload_unverified",
+            Self::ForkStateUnavailable => "fork_state_unavailable",
         }
     }
 }

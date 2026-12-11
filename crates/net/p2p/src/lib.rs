@@ -1596,8 +1596,12 @@ impl P2P {
                 (None, None)
             }
         };
+        // Beacon only, like the scoring itself (`build_swarm`).
+        let score_decay = built.wire.beacon().map(|beacon| {
+            beacon::scoring::ScoreSettings::new(&beacon.config, MESH_N).decay_interval()
+        });
         let (swarm_stream, swarm_handle) =
-            swarm_adapter::start_swarm_adapter(built.swarm, node_names.clone());
+            swarm_adapter::start_swarm_adapter(built.swarm, node_names.clone(), score_decay);
         if let (Some(recorder), Some(beacon)) = (
             ethlambda_telemetry::pq_events::global(),
             built.wire.beacon(),
@@ -4055,6 +4059,12 @@ pub(crate) mod test_support {
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             Ok(())
         }
+        fn new_attester_slashing(
+            &self,
+            _slashed: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            Ok(())
+        }
         fn new_pq_payload_attestation_message(
             &self,
             _message: Box<ethlambda_types::beacon::containers::pq::PayloadAttestationMessage>,
@@ -4154,7 +4164,7 @@ pub(crate) mod test_support {
         .expect("swarm builds");
 
         let (swarm_stream, swarm_handle) =
-            crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new());
+            crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new(), None);
         drain_swarm_events(swarm_stream);
 
         let discovery = crate::discovery::spawn_discovery(crate::discovery::DiscoverySpawnConfig {
