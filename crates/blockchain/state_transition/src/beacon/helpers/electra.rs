@@ -220,6 +220,7 @@ pub fn is_eligible_for_activation_queue(validator: &Validator) -> bool {
         && validator.effective_balance >= preset::MIN_ACTIVATION_BALANCE
 }
 
+// spec-ref: electra/beacon-chain.md#compute_proposer_index
 /// Electra's replacement for [`crate::beacon::helpers::shuffling::compute_proposer_index`]:
 /// a proposer sampled from `indices`, weighted by effective balance.
 ///

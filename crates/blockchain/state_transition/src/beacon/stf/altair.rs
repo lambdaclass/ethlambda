@@ -295,6 +295,7 @@ pub fn process_attestation(
 // Sync aggregate
 // ---------------------------------------------------------------------------
 
+// spec-ref: altair/beacon-chain.md#process_sync_aggregate
 /// Verifies the sync committee's aggregate signature over the previous slot's
 /// block root, then pays each participating committee member (and the
 /// proposer, once per participant) and penalizes each one that did not.

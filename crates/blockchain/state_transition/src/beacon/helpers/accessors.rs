@@ -108,6 +108,7 @@ pub fn get_validator_churn_limit(state: &BeaconState, config: &Config) -> u64 {
         .max(active / config.churn_limit_quotient)
 }
 
+// spec-ref: phase0/beacon-chain.md#get_seed
 /// The seed for `epoch` and `domain_type`.
 ///
 /// The mix is read from far enough back that the seed for an epoch is fixed
