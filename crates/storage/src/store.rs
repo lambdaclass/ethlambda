@@ -4657,6 +4657,30 @@ impl Store {
         }
     }
 
+    /// The lowest slot the canonical `BlockRoots` index has a row for, or
+    /// `None` while it has none.
+    ///
+    /// On a beacon directory this is the anchor block's slot once
+    /// [`index_beacon_anchor`](Self::index_beacon_anchor) has run, which sits
+    /// below [`anchor_slot`](Self::anchor_slot) whenever the checkpoint
+    /// state's own slot was empty. Nothing writes the index below the anchor
+    /// block, and nothing prunes it. Read from the index rather than cached,
+    /// so it holds across a resume with no row of its own: one seek, since
+    /// the index is keyed by big-endian slot.
+    pub fn earliest_canonical_block_slot(&self) -> Result<Option<u64>, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        let Some((key, _root)) = view
+            .first_at_or_after(Table::BlockRoots, &encode_block_root_key(0))
+            .map_err(Error::Storage)?
+        else {
+            return Ok(None);
+        };
+        let slot = <[u8; 8]>::try_from(key.as_ref()).map_err(|_| {
+            Error::CorruptIndex(format!("block root index key of {} bytes", key.len()))
+        })?;
+        Ok(Some(u64::from_be_bytes(slot)))
+    }
+
     /// Write a beacon anchor's own slot into the canonical `BlockRoots` index.
     ///
     /// [`update_checkpoints`](Self::update_checkpoints), the index's other
@@ -7516,9 +7540,11 @@ impl Store {
     /// directory, which is what lets this be a field read rather than a
     /// backend round trip; see [`KEY_ANCHOR_SLOT`].
     ///
-    /// This is the honest floor for both the `Status` message's
-    /// `earliest_available_slot` and the `by_range` handlers: nothing below it
-    /// was ever written, so nothing below it can be served.
+    /// This is the floor the `Status` message's `earliest_available_slot` and
+    /// the column and envelope `by_range` handlers serve from. The anchor
+    /// block is the one thing written below it, when the checkpoint state's
+    /// slot was empty, which is why the block `by_range` handler reads
+    /// [`Self::earliest_canonical_block_slot`] as well.
     pub fn anchor_slot(&self) -> u64 {
         self.anchor_slot
     }
@@ -8753,6 +8779,46 @@ mod tests {
         assert_eq!(
             store.canonical_root_at_slot(state_slot).expect("read"),
             None
+        );
+    }
+
+    /// The earliest canonical block is the indexed anchor block, below a
+    /// checkpoint state whose slot was empty, and a resumed store reads the
+    /// same slot back; an index with no row yet has none.
+    #[test]
+    fn the_earliest_canonical_block_is_the_anchor_block_and_survives_a_resume() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let anchor_root = H256::repeat_byte(0xaa);
+        let (block_slot, state_slot) = (60, 64);
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            0,
+            Config::mainnet(),
+            anchor_root,
+            Checkpoint {
+                root: anchor_root,
+                slot: state_slot,
+            },
+            state_slot,
+        );
+        assert_eq!(store.earliest_canonical_block_slot().expect("read"), None);
+
+        store
+            .insert_signed_block(anchor_root, beacon_test_block(block_slot, H256::ZERO))
+            .expect("insert anchor block");
+        store
+            .index_beacon_anchor(anchor_root)
+            .expect("index anchor");
+        assert_eq!(
+            store.earliest_canonical_block_slot().expect("read"),
+            Some(block_slot)
+        );
+
+        let resumed = Store::from_db_state(backend).unwrap().unwrap();
+        assert_eq!(resumed.anchor_slot(), state_slot);
+        assert_eq!(
+            resumed.earliest_canonical_block_slot().expect("read"),
+            Some(block_slot)
         );
     }
 
