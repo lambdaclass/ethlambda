@@ -246,15 +246,34 @@ one of its vote and committee with all of its attesters, as one this node's
 aggregators proved ahead of their broadcast. The node is asked once the
 header is held, and again before each request for the aggregate's chunks.
 
-A node announces what it holds of an aggregate to every peer whenever that
-changed, except to a peer that told it it holds all 64 chunks (EIP-8529, "Why
-an announcement may be omitted only for a peer that holds every chunk"). An
+A node tells every peer what it holds of an aggregate whenever that changed,
+in rounds of announcements 50 ms apart (`ANNOUNCE_INTERVAL`), the first at
+most 50 ms after a chunk became valid, as EIP-8529 has it since `2d8a5963`.
+Each round tells at most six peers (`ANNOUNCE_PEERS`) that were not told what
+the node holds now, taking them in turn, in peer-ID order, from where the
+last round left off; an aggregate's first round starts after a peer picked at
+random, so the same peers are not told first of every aggregate. With `P`
+peers, each is told within `ceil(P / 6)` rounds, and the turn does not start
+over when the node comes to hold more, so a peer not told yet is not passed
+over while chunks keep arriving. The rounds stop once every peer knows what
+the node holds, and resume when that changes or a peer joins. A peer's own
+announcement is answered in its turn too, not at once, which would announce to
+every peer that announces, however many: a chunk the node serves it, or a
+request the node makes of it, carries what the node holds anyway. A peer
+whose send queue is full is told in a later round, and the round goes on to
+the next peer instead.
+
+No announcement goes to a peer that told the node it holds all 64 chunks
+(EIP-8529, "Why an announcement may be omitted only for a peer that holds
+every chunk"), and such a peer does not count toward a round's six. An
 announcement tells a peer what it can ask for and what not to push, and such
 a peer has nothing left to ask for or to push. A peer that holds the same
 chunks as the node and no more is still told: it is still pushing, and would
 otherwise push the node a chunk it has. Only the peer's own `have` counts,
 not what the node sent it. `lean_beacon_aggregate_dissemination_announcements_omitted_total`
-counts the announcements left out, next to `..._announcements_sent_total`.
+counts the announcements left out, once per peer for each `have` rather than
+once for each round that passes the peer over, next to
+`..._announcements_sent_total`.
 
 `lean_beacon_aggregate_dissemination_message_bytes_sent_total` splits the
 bytes the node queues for its peers by `kind` (`chunk`, `announcement`,
