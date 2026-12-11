@@ -16,12 +16,12 @@ Three workflows do the publishing, and two more check what they publish:
 
 | Workflow | Trigger | Publishes |
 |----------|---------|-----------|
-| [Release](.github/workflows/release.yaml) | push to `main` | `unstable`, `sha-<7>` (and `-minimal` and `-shadow` twins). It also builds the binaries and the changelog, publishing neither, so a broken release path fails on the commit that broke it. Runs on `main` wait for each other rather than cancel each other, so a newer push never cuts off a run in progress before it publishes every variant and its `sha-<7>`. Before moving `unstable` it checks `main`'s live head, so a run a later push overtook, or a re-run of an older one, publishes only its `sha-<7>` and `unstable` never moves back to an older commit. A commit whose run was still waiting when a newer push landed is replaced by that push's run and gets no `sha-<7>` |
+| [Release](.github/workflows/release.yaml) | push to `main` | `unstable`, `sha-<7>` (and `-minimal` and `-shadow` twins). It also builds the binaries and the changelog, publishing neither, so a broken release path shows up on main rather than on the next tag. Runs on `main` wait for each other rather than cancel each other, so a newer push never cuts off a run in progress before it publishes every variant and its `sha-<7>`. `unstable` only moves forward: a run moves it only when its commit is newer than the one the published `unstable` image was built from (the image's `org.opencontainers.image.revision` label), so a re-run of an older run publishes only its `sha-<7>` and `unstable` never moves back, while a run a later push overtook still moves it, since that push's run may fail or never run. A commit whose run was still waiting when a newer push landed is replaced by that push's run and gets no `sha-<7>` |
 | | push of a `vX.Y.Z-rc.N` tag | `X.Y.Z-rc.N` and `X.Y.Z-rc.N-minimal` images, binaries, GitHub pre-release |
 | | manual run, given a `vX.Y.Z-rc.N` tag | nothing: a dry run of pushing that tag on the chosen ref. It shows the pre-release it would create and keeps its assets as a workflow artifact |
 | [Release promotion](.github/workflows/release_promote.yaml) | a pre-release edited into a final release, or manual run | `X.Y.Z`, `latest` (and `-minimal` twins) |
 | [Publish Docker Image](.github/workflows/docker_publish.yaml) | manual run | devnet and other ad-hoc tags, plus `sha-<7>` (and `-minimal` and `-shadow` twins) |
-| [Release promotion smoke test](.github/workflows/pr_release_promotion_smoke.yaml) | pull request changing the image's build inputs or the release workflows, or manual run | nothing: builds a throwaway `rc.smoke` minimal image, promotes it the way Release promotion does, and checks `--version` turns `-rc.smoke-` into `-stable-` on the same binary and that the image takes no `--ethrex.*` flags |
+| [Release promotion smoke test](.github/workflows/pr_release_promotion_smoke.yaml) | pull request changing the image's build inputs, the release workflows or `Dockerfile.promote`, or manual run | nothing: checks Release and Release promotion still build and promote the way it reproduces, builds a throwaway `rc.smoke` minimal image, promotes it with the `Dockerfile.promote` Release promotion builds, and checks `--version` turns `-rc.smoke-` into `-stable-` on the same binary and that the image takes no `--ethrex.*` flags |
 | [Docker Security](.github/workflows/docker_security.yml) | pull request changing the `Dockerfile` or `build.rs`, weekly, or manual run | nothing: scans an image's OS packages for CVEs (a pull request's own minimal build, otherwise a published tag, `unstable` by default) and fails on a fixable CRITICAL one. Weekly, or on demand, it also checks that two clean builds produce the same binary |
 
 ## Docker image tags
@@ -31,7 +31,7 @@ Three workflows do the publishing, and two more check what they publish:
 | `latest` | yes | the latest promoted release |
 | `X.Y.Z` | no | a promoted release |
 | `X.Y.Z-rc.N` | no | a release candidate |
-| `unstable` | yes | the latest commit on `main` |
+| `unstable` | yes | the newest successfully published commit from `main` |
 | `sha-<7chars>` | no | a specific commit (e.g. `sha-12f8377`) |
 | `devnetX` | yes | the latest image built with `devnetX` support, published by hand |
 

@@ -4,11 +4,14 @@ name: Release promotion smoke test
 # decided at promotion, not at build), without cutting a release and without
 # touching any published tag:
 #
-#   1. build a throwaway minimal image the way release.yaml builds a
+#   1. check release.yaml and release_promote.yaml still build and promote the
+#      way the steps below reproduce them
+#      (.github/scripts/check_release_promotion_wiring.sh);
+#   2. build a throwaway minimal image the way release.yaml builds a
 #      vX.Y.Z-rc.N candidate's (GIT_BRANCH=rc.smoke instead of rc.N);
-#   2. re-stamp it with the same `FROM <candidate>` / `ENV ETHLAMBDA_CHANNEL=stable`
-#      layer release_promote.yaml adds;
-#   3. assert `ethlambda --version` flips from the baked `-rc.smoke-` channel to
+#   3. re-stamp it with the repository's Dockerfile.promote, the file
+#      release_promote.yaml builds;
+#   4. assert `ethlambda --version` flips from the baked `-rc.smoke-` channel to
 #      `-stable-` and nothing else changes: same version string otherwise, same
 #      image layers, so the same binary.
 #
@@ -23,12 +26,14 @@ on:
     branches: ["**"]
     # The sources `.dockerignore` lets into the build context, bar `.git/`,
     # `shadow/` (read only by a SHADOW=1 build) and `LICENSE`; plus
-    # `rust-toolchain.toml` and the workflows whose build and promotion this
-    # reproduces. So a change to the default features, the CLI's help text or
-    # the version string (`bin/ethlambda/build.rs`, `version.rs`) cannot skip
-    # the checks below.
+    # `rust-toolchain.toml`, the workflows whose build and promotion this
+    # reproduces, the promotion's own Dockerfile and the script checking the
+    # workflows' wiring. So a change to the default features, the CLI's help
+    # text, the version string (`bin/ethlambda/build.rs`, `version.rs`) or the
+    # promotion cannot skip the checks below.
     paths:
       - "Dockerfile"
+      - "Dockerfile.promote"
       - ".dockerignore"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -40,6 +45,7 @@ on:
       - ".github/workflows/release_promote.yaml"
       - ".github/workflows/pr_release_promotion_smoke.yaml"
       - ".github/workflows/actions.lock"
+      - ".github/scripts/check_release_promotion_wiring.sh"
 
 permissions:
   contents: read
@@ -55,11 +61,19 @@ jobs:
     # One release build of the minimal image; dependencies come from the
     # registry cache unless the change moved them.
     timeout-minutes: 60
+    env:
+      # Local names only: neither image leaves the runner's Docker daemon.
+      CANDIDATE_IMAGE: ethlambda:smoke-rc
+      PROMOTED_IMAGE: ethlambda:smoke-stable
     steps:
       - name: Checkout sources
         uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
+
+      # Before the build, so a workflow that drifted fails in seconds.
+      - name: Check the release workflows build and promote the way this test does
+        run: bash .github/scripts/check_release_promotion_wiring.sh
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3.12.0
@@ -80,26 +94,28 @@ jobs:
             VERSION=0.0.0
           load: true
           push: false
-          tags: ethlambda:smoke-rc
+          tags: ${{ env.CANDIDATE_IMAGE }}
           platforms: linux/amd64
           # The layer cache release.yaml writes for the amd64 minimal variant.
           # The package is public, so reading needs no login.
           cache-from: type=registry,ref=ghcr.io/lambdaclass/ethlambda:buildcache-amd64-minimal
 
-      # The same Dockerfile release_promote.yaml writes, with the candidate's
-      # local tag in place of its registry one. `ethlambda:smoke-rc` exists
-      # only in the Docker daemon's image store, where `load: true` put it.
-      # setup-buildx-action made a docker-container builder the active one,
-      # and that builder cannot see the daemon's images: building there would
-      # try to pull `ethlambda:smoke-rc` from Docker Hub. So the build names
-      # the daemon's own builder (`default`, the docker driver) instead of
-      # depending on which one a plain `docker build` would pick, and
-      # `--load` keeps the result in the same store.
-      - name: Promote it (same FROM/ENV layer as release_promote.yaml)
+      # The repository's Dockerfile.promote, the one release_promote.yaml
+      # builds, with the candidate's local tag as SOURCE_IMAGE in place of its
+      # registry one. The candidate exists only in the Docker daemon's image
+      # store, where `load: true` put it. setup-buildx-action made a
+      # docker-container builder the active one, and that builder cannot see
+      # the daemon's images: building there would try to pull the candidate
+      # from Docker Hub. So the build names the daemon's own builder
+      # (`default`, the docker driver) instead of depending on which one a
+      # plain `docker build` would pick, and `--load` keeps the result in the
+      # same store.
+      - name: Promote it (the Dockerfile.promote release_promote.yaml builds)
         run: |
           set -euo pipefail
-          printf 'FROM ethlambda:smoke-rc\nENV ETHLAMBDA_CHANNEL=stable\n' > Dockerfile.promote
-          docker buildx build --builder default --load -f Dockerfile.promote -t ethlambda:smoke-stable .
+          docker buildx build --builder default -f Dockerfile.promote \
+            --build-arg SOURCE_IMAGE="$CANDIDATE_IMAGE" \
+            --load -t "$PROMOTED_IMAGE" .
 
       - name: Assert the channel flips at promotion (same binary)
         run: |
@@ -107,8 +123,8 @@ jobs:
           cargo_version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           # The commit vergen read from the build context's `.git`.
           head=$(git rev-parse HEAD)
-          rc=$(docker run --rm ethlambda:smoke-rc --version)
-          st=$(docker run --rm ethlambda:smoke-stable --version)
+          rc=$(docker run --rm "$CANDIDATE_IMAGE" --version)
+          st=$(docker run --rm "$PROMOTED_IMAGE" --version)
           echo "RC image       : $rc"
           echo "promoted image : $st"
 
@@ -139,8 +155,8 @@ jobs:
           # An ENV instruction adds no layer, so the promoted image's layers
           # are the candidate's: the binary that reports `-stable-` is the one
           # that was built and tested as the candidate.
-          rc_layers=$(docker image inspect --format '{{json .RootFS.Layers}}' ethlambda:smoke-rc)
-          st_layers=$(docker image inspect --format '{{json .RootFS.Layers}}' ethlambda:smoke-stable)
+          rc_layers=$(docker image inspect --format '{{json .RootFS.Layers}}' "$CANDIDATE_IMAGE")
+          st_layers=$(docker image inspect --format '{{json .RootFS.Layers}}' "$PROMOTED_IMAGE")
           if [ "$rc_layers" != "$st_layers" ]; then
             echo "::error::promotion changed the image's layers: $rc_layers -> $st_layers"
             exit 1
@@ -152,7 +168,7 @@ jobs:
       - name: Assert the minimal image takes no --ethrex.* flags
         run: |
           set -euo pipefail
-          help=$(docker run --rm ethlambda:smoke-stable beacon --help)
+          help=$(docker run --rm "$PROMOTED_IMAGE" beacon --help)
           # Positive control, so a help text that came back empty or cut short
           # cannot pass for one without ethrex's flags.
           if ! grep -q -- '--execution-endpoint' <<< "$help"; then
