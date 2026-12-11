@@ -1,0 +1,36 @@
+# Its own workspace, on purpose: this is the only place `pprof_util` may be
+# built. It enables prost's `no-recursion-limit`, and Cargo unifies features
+# across everything built together, so as a member of the node's workspace it
+# would change how the node decodes protobuf. Nothing here decodes untrusted
+# protobuf; it reads a dump the operator fetched from their own node.
+[workspace]
+
+[package]
+name = "heap-profile"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Turn an ethlambda jemalloc heap dump into pprof or a flamegraph, offline"
+
+[[bin]]
+name = "heap-profile"
+path = "src/main.rs"
+
+[lib]
+name = "heap_profile"
+path = "src/lib.rs"
+
+[dependencies]
+# Symbols and inlined frames, read from the binary file rather than from this
+# process (which is not the one the dump came from).
+addr2line = "0.25.1"
+anyhow = "1.0.102"
+clap = { version = "4.6.1", features = ["derive"] }
+flate2 = "1.1.9"
+inferno = { version = "0.12.8", default-features = false }
+# The binary's loadable segments and build ID.
+object = "0.37.3"
+# Only `parse_jeheap`: the heap_v2 reader and jemalloc's sampling correction.
+# No `symbolize`/`flamegraph`: those resolve addresses in the running process.
+pprof_util = "0.8.2"
+prost = "0.14.3"

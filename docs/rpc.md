@@ -70,9 +70,9 @@ one the node does not check:
   build a payload.
 - **On a lean node, who aggregates.** `POST /lean/v0/admin/aggregator` switches
   the aggregator role on or off.
-- **On the metrics server, heap profiles.** `/debug/pprof/allocs` and its
-  flamegraph take a jemalloc heap profile on request. A default Linux build
-  has profiling on from startup; other platforms answer `501`.
+- **On the metrics server, heap profiles.** `/debug/jemalloc/heap` writes a
+  jemalloc heap dump on request. A default Linux build has profiling on from
+  startup; other platforms answer `501`.
 
 ## API Server (`:5052`)
 
@@ -1271,12 +1271,22 @@ its build.
 |--------|------|----------|-------------|
 | `GET` | `/metrics` | text | Prometheus-format metrics |
 | `GET` | `/health` | JSON | Liveness check (same payload as the API health endpoint) |
-| `GET` | `/debug/pprof/allocs` | pprof | jemalloc heap profile |
-| `GET` | `/debug/pprof/allocs/flamegraph` | SVG | jemalloc heap flamegraph |
+| `GET` | `/debug/jemalloc/heap` | text | Raw jemalloc heap dump (`heap_v2`) |
 
 The metrics endpoint reads from the global Prometheus registry and needs no store access. See [Metrics](./metrics.md) for the full list of exposed series.
 
-Heap-profiling endpoints are backed by jemalloc's built-in profiler and are **only functional on Linux**; other platforms return `501 Not Implemented`. On Linux they return `500` if profiling was not enabled at startup.
+The heap-profiling endpoint is backed by jemalloc's built-in profiler and is **only functional on Linux**; other platforms return `501 Not Implemented`. On Linux it returns `500` if profiling was not enabled at startup.
+
+The dump is jemalloc's own format: sampled stacks of raw return addresses followed by the process's memory map. The node does not symbolize or convert it. [`tooling/heap-profile`](https://github.com/lambdaclass/ethlambda/tree/main/tooling/heap-profile) turns it into a pprof profile or a flamegraph offline, given the same `ethlambda` binary (`jeprof` reads it too):
+
+```bash
+curl -o heap.txt http://<node>:5054/debug/jemalloc/heap
+cd tooling/heap-profile
+cargo run --release -- flamegraph heap.txt --binary ./ethlambda -o heap.svg
+cargo run --release -- pprof heap.txt --binary ./ethlambda -o heap.pb.gz
+```
+
+These replace `/debug/pprof/allocs` and `/debug/pprof/allocs/flamegraph`, which converted in the node. Doing that pulled in a pprof encoder whose prost feature flags Cargo would have applied to the node's own protobuf decoding; the tool's README has the details.
 
 ## Test-Driver Endpoints (Hive)
 
