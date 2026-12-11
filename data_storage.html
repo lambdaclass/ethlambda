@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-3db9f69b.js";
+            window.path_to_searchindex_js = "searchindex-9725f883.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -868,21 +868,29 @@ the gate with a column nothing ever judged. A row moves from here to
 (<code>sidecars_awaiting_parent</code>, keyed by the parent root it waits on) and the
 bytes here, because a sidecar carries a cell per blob and the queue’s size is
 chosen by whichever peer is gossiping.</p>
-<p>Nothing caps that queue. The finality sweep that evicts held blocks also
+<p>No count caps that queue. The finality sweep that evicts held blocks also
 deletes the rows of parked sidecars at or below the finalized slot, and that is
-the only thing reclaiming them, so it bounds how <em>long</em> a row lives but not how
-fast rows arrive. The chain checks do not require a sidecar’s
-<code>parent_root</code> to name a block this node knows. Every parked sidecar, gossiped
-or fetched, has had its header’s signature checked against the head state
-before it gets this far, but only when a head state is already cached <em>and</em>
-the header’s <code>proposer_index</code> names a validator in it: with no cached head
-state, or a proposer index that names none (<code>u64::MAX</code>, say), the checks skip
-that step and a made-up header still reaches here. A peer exploiting either
-gap can still park rows as fast as it can invent a slot, proposer and index.
-Watch
-<code>lean_sidecars_awaiting_parent</code>: it is the only signal that this is
-happening, and unlike <code>DataColumns</code> these rows were written on a peer’s
-say-so.</p>
+the only thing reclaiming them, so it bounds how <em>long</em> a row lives. How fast
+rows arrive is bounded per slot instead: a slot keeps sidecars for at most
+<code>MAX_PARKED_ROOTS_PER_SLOT</code> (4) distinct block roots, roots of blocks the chain
+actor already holds exempt. Made-up roots can fill a slot ahead of an honest
+block this node does not hold yet; that block’s sidecars are then dropped
+rather than parked, and its columns fetched by root once the block is held.
+That includes columns range sync fetched ahead of their block; the by-root
+fetch for a held block is exempt.
+The chain checks do not require a sidecar’s
+<code>parent_root</code> to name a block this node knows. Every parked fulu sidecar has
+had its header’s signature checked against a recent state (the head’s, else
+the finalized checkpoint’s) before it gets this far, when one is cached <em>and</em>
+the header’s <code>proposer_index</code> names a validator in it. A gossiped sidecar
+whose header that check cannot judge is ignored rather than parked, since
+anyone can send one. A fetched one is still parked: with no cached state, or
+a proposer index that names none (<code>u64::MAX</code>, say), the checks skip that step
+and a made-up header from a peer this node asked still reaches here. A gloas
+sidecar carries no signature at all. The per-slot bound is what limits both: a fulu sidecar
+counts by its own header’s root, so inventing parents does not get past it.
+Watch <code>lean_sidecars_awaiting_parent</code>: unlike <code>DataColumns</code> these rows were
+written on a peer’s say-so.</p>
 <p>That in-memory map is also the <em>only</em> index into this table, and it does not
 survive a restart, so <code>start_actor</code> clears the table outright before building
 an empty one. Nothing is lost: a parked sidecar had passed no check worth

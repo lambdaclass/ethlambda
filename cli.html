@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-3db9f69b.js";
+            window.path_to_searchindex_js = "searchindex-9725f883.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -814,9 +814,16 @@ intercept, stays SSZ-only.</p>
 <code>include_payload=true</code> (<code>produceBlockV4</code>), publishes the block bare, then signs
 the envelope with the proposer’s own key under the builder domain and publishes
 it with its blobs and cell proofs (<code>Eth-Blob-Data-Included: true</code>). Both go out as
-SSZ. The envelope shares the proposal’s budget (the attester offset, below), so
-a proposal that overruns it is abandoned wherever it is. A failure to publish
-the envelope is logged at error and counted, and does not fail the proposal. A
+SSZ. Only the signing key is looked up within the proposal’s budget (the
+attester offset, below); signing and publishing the envelope are not cut there.
+Signing may be a remote signer’s round trip, and with the blobs in the body the
+node verifies every column’s cell proofs before it gossips anything, which
+takes seconds at a few blobs, while the payload is due only when the payload
+timeliness committee votes (<code>PAYLOAD_ATTESTATION_DUE_BPS</code>). So both run on
+their own task until then, and the proposal stops waiting for it at its own budget, so
+the slot’s attestations are not held up. A failure to publish the envelope,
+the committee’s deadline included, is logged at error and counted, and does
+not fail the proposal. A
 block that commits to a builder’s bid is signed and published, and its envelope
 left to that builder; with <code>--self-build-only</code> such a block is refused before
 slashing protection records the slot or the block is signed (only the RANDAO

@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-3db9f69b.js";
+            window.path_to_searchindex_js = "searchindex-9725f883.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -413,7 +413,12 @@ validly signed copy can still follow. Data column sidecars are, either way,
 handed to the chain actor, which parks what it cannot import yet and imports
 the rest
 immediately, such as a sidecar whose slot merely falls outside its parent
-state’s proposer lookahead. An aggregate reaches the chain actor only on <code>Accept</code>, carrying the
+state’s proposer lookahead. The exception is a fulu sidecar whose parent has
+no post-state yet and whose header signature no cached state can check (no
+head or finalized checkpoint state cached, or a proposer newer than that
+state): gossip ignores it, as it does such a block, and the chain checks drop
+it rather than park it when it came over gossip, since each block root parked
+takes one of its slot’s four parking places. An aggregate reaches the chain actor only on <code>Accept</code>, carrying the
 attesting indices gossip validation resolved. A subnet attestation never
 reaches it at all, on any outcome: verifying and relaying it is the whole of
 what this node owes the topic (see above), so there is nothing further for the
@@ -1181,8 +1186,9 @@ never repeats one, a faulty one’s repeats are dropped unjudged and counted as
 the order <code>chain_checks</code> has always run them (<code>ChainPrechecks</code>). The rules that
 read only what the block’s sidecars share run once for the group, when the
 first sidecar gets that far: for fulu, everything judged against the signed
-header (the parent’s post-state, or the head-state signature check before
-parking, then <code>NotAfterParent</code>, the signature, the proposer and the finalized
+header (the parent’s post-state, or the recent-state signature check before
+parking, which drops a gossiped sidecar’s header no cached state can check,
+then <code>NotAfterParent</code>, the signature, the proposer and the finalized
 ancestry), remembered under the header’s root and signature, so a forged
 signature is judged on its own; for gloas, the lookup and decode of the block
 the sidecar names. The sidecars this settles, parked or dropped, are forwarded
@@ -1371,7 +1377,9 @@ that reaches a node whose data directory is <em>not</em> a beacon one is refused
 requests”, where <code>INVALID_REQUEST</code> would blame the asker for a request that was
 fine. That guard is for a lean directory, not for the ordinary case.</p>
 <p><em>Asking</em> is now driven from two places. A peer’s <code>Status</code> starts a range
-session, which sends through <code>request_beacon_blocks_by_range</code>; and
+session, which sends through <code>send_beacon_blocks_by_range</code> and records the
+session with each request (the public <code>request_beacon_blocks_by_range</code> sends
+one outside any session, whose answer is only forwarded); and
 <code>Handler&lt;FetchBlock&gt;</code> reaches <code>request_beacon_block_by_root</code> through
 <code>fetch_block_from_peer</code>, which picks its protocol from the wire so a beacon
 node cannot put a lean-framed <code>BlocksByRoot</code> on its beacon streams.</p>

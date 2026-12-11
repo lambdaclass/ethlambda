@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-3db9f69b.js";
+            window.path_to_searchindex_js = "searchindex-9725f883.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -661,6 +661,7 @@ own section. These are ethlambda-specific, not part of the leanMetrics spec.</p>
 <tr><td><code>lean_beacon_gossip_validation_seconds</code></td><td>Histogram</td><td>Time from a message’s arrival to its verdict</td><td>On every verdict reported to gossipsub</td><td>kind</td><td>0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8</td></tr>
 <tr><td><code>lean_beacon_gossip_verdict_expired_total</code></td><td>Counter</td><td>Verdicts that arrived after gossipsub evicted the message, so an Accept propagated nothing</td><td>When <code>report_message_validation_result</code> returns <code>false</code></td><td>kind</td><td></td></tr>
 <tr><td><code>lean_beacon_gossip_parked_votes_total</code></td><td>Counter</td><td>Subnet attestations and aggregates whose verdict waited for their block’s post-state, by what happened to them</td><td>When a vote is parked, refused by the full queue (or by the half of it votes for a block not stored yet may take), checked again, or past its deadline. <code>rechecked</code> and <code>expired</code> also count a vote checked again at once because its block was announced before its first verdict arrived, which is never <code>parked</code></td><td>kind, result=parked,full,rechecked,expired</td><td></td></tr>
+<tr><td><code>lean_beacon_gossip_evicted_state_rechecks_total</code></td><td>Counter</td><td>Aggregates for an imported block whose post-state had left the cache, checked again against that state read back from storage</td><td>Once per such aggregate. <code>unavailable</code> means no read was allowed (another root being read, the waiting room full, or the one-slot pace not passed) or none found it, and the aggregate’s votes are lost: it is neither parked nor retried</td><td>result=accepted,unavailable,refused</td><td></td></tr>
 <tr><td><code>lean_beacon_gossip_parked_votes</code></td><td>Gauge</td><td>Votes parked right now</td><td>On every park, release and sweep</td><td></td><td></td></tr>
 </tbody>
 </table>
@@ -737,7 +738,9 @@ are validated, so they carry their own verdict reasons instead.</p>
 block whose parent has no post-state yet, and whose proposer signature no
 cached state could check (no head state cached, or a proposer newer than the
 head state). It is dropped rather than queued, so it never reaches the chain
-actor. A resumed node caches its head state at startup, so a restart alone
+actor. <code>data_column_sidecar</code> answers it too, for a fulu sidecar in the same
+place (no head or finalized checkpoint state cached, or a proposer newer than
+that state), which is ignored rather than parked. A resumed node caches its head state at startup, so a restart alone
 does not produce it.</p>
 <p>Three permit pools bound the blocking-thread half of validation:
 <code>gossip_validation_permits</code> for blocks, columns and envelopes,
@@ -1107,10 +1110,11 @@ precisely a block with no post-state, so the two gauges rise together while the
 gate waits: held blocks on one, their children’s columns on the other. Both
 returning to zero is a recovered hold. <code>lean_sidecars_awaiting_parent</code> climbing
 without coming back down while <code>lean_blocks_held_for_columns</code> stays above zero
-is the signature of a gate that is not recovering. The parked queue is
-uncapped, so that gauge is also the only warning that a peer is parking
-sidecars under parents it never means to supply: each one holds a
-<code>Table::PendingDataColumns</code> row until finality passes its slot.</p>
+is the signature of a gate that is not recovering. The parked queue has no
+count cap (a slot keeps sidecars for at most four block roots), so that gauge is
+also the warning that a peer is parking sidecars under parents it never means
+to supply: each one holds a <code>Table::PendingDataColumns</code> row until finality
+passes its slot.</p>
 <h3 id="beacon-aggregate-attestations"><a class="header" href="#beacon-aggregate-attestations">Beacon Aggregate Attestations</a></h3>
 <p><code>ethlambda beacon</code> applies <code>beacon_aggregate_and_proof</code> to fork choice, which is
 how it sees votes for the current head rather than only the votes a block body

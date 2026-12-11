@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-3db9f69b.js";
+            window.path_to_searchindex_js = "searchindex-9725f883.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -3015,7 +3015,12 @@ validly signed copy can still follow. Data column sidecars are, either way,
 handed to the chain actor, which parks what it cannot import yet and imports
 the rest
 immediately, such as a sidecar whose slot merely falls outside its parent
-state’s proposer lookahead. An aggregate reaches the chain actor only on <code>Accept</code>, carrying the
+state’s proposer lookahead. The exception is a fulu sidecar whose parent has
+no post-state yet and whose header signature no cached state can check (no
+head or finalized checkpoint state cached, or a proposer newer than that
+state): gossip ignores it, as it does such a block, and the chain checks drop
+it rather than park it when it came over gossip, since each block root parked
+takes one of its slot’s four parking places. An aggregate reaches the chain actor only on <code>Accept</code>, carrying the
 attesting indices gossip validation resolved. A subnet attestation never
 reaches it at all, on any outcome: verifying and relaying it is the whole of
 what this node owes the topic (see above), so there is nothing further for the
@@ -3783,8 +3788,9 @@ never repeats one, a faulty one’s repeats are dropped unjudged and counted as
 the order <code>chain_checks</code> has always run them (<code>ChainPrechecks</code>). The rules that
 read only what the block’s sidecars share run once for the group, when the
 first sidecar gets that far: for fulu, everything judged against the signed
-header (the parent’s post-state, or the head-state signature check before
-parking, then <code>NotAfterParent</code>, the signature, the proposer and the finalized
+header (the parent’s post-state, or the recent-state signature check before
+parking, which drops a gossiped sidecar’s header no cached state can check,
+then <code>NotAfterParent</code>, the signature, the proposer and the finalized
 ancestry), remembered under the header’s root and signature, so a forged
 signature is judged on its own; for gloas, the lookup and decode of the block
 the sidecar names. The sidecars this settles, parked or dropped, are forwarded
@@ -3973,7 +3979,9 @@ that reaches a node whose data directory is <em>not</em> a beacon one is refused
 requests”, where <code>INVALID_REQUEST</code> would blame the asker for a request that was
 fine. That guard is for a lean directory, not for the ordinary case.</p>
 <p><em>Asking</em> is now driven from two places. A peer’s <code>Status</code> starts a range
-session, which sends through <code>request_beacon_blocks_by_range</code>; and
+session, which sends through <code>send_beacon_blocks_by_range</code> and records the
+session with each request (the public <code>request_beacon_blocks_by_range</code> sends
+one outside any session, whose answer is only forwarded); and
 <code>Handler&lt;FetchBlock&gt;</code> reaches <code>request_beacon_block_by_root</code> through
 <code>fetch_block_from_peer</code>, which picks its protocol from the wire so a beacon
 node cannot put a lean-framed <code>BlocksByRoot</code> on its beacon streams.</p>
@@ -5642,9 +5650,16 @@ intercept, stays SSZ-only.</p>
 <code>include_payload=true</code> (<code>produceBlockV4</code>), publishes the block bare, then signs
 the envelope with the proposer’s own key under the builder domain and publishes
 it with its blobs and cell proofs (<code>Eth-Blob-Data-Included: true</code>). Both go out as
-SSZ. The envelope shares the proposal’s budget (the attester offset, below), so
-a proposal that overruns it is abandoned wherever it is. A failure to publish
-the envelope is logged at error and counted, and does not fail the proposal. A
+SSZ. Only the signing key is looked up within the proposal’s budget (the
+attester offset, below); signing and publishing the envelope are not cut there.
+Signing may be a remote signer’s round trip, and with the blobs in the body the
+node verifies every column’s cell proofs before it gossips anything, which
+takes seconds at a few blobs, while the payload is due only when the payload
+timeliness committee votes (<code>PAYLOAD_ATTESTATION_DUE_BPS</code>). So both run on
+their own task until then, and the proposal stops waiting for it at its own budget, so
+the slot’s attestations are not held up. A failure to publish the envelope,
+the committee’s deadline included, is logged at error and counted, and does
+not fail the proposal. A
 block that commits to a builder’s bid is signed and published, and its envelope
 left to that builder; with <code>--self-build-only</code> such a block is refused before
 slashing protection records the slot or the block is signed (only the RANDAO
@@ -9188,6 +9203,7 @@ own section. These are ethlambda-specific, not part of the leanMetrics spec.</p>
 <tr><td><code>lean_beacon_gossip_validation_seconds</code></td><td>Histogram</td><td>Time from a message’s arrival to its verdict</td><td>On every verdict reported to gossipsub</td><td>kind</td><td>0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8</td></tr>
 <tr><td><code>lean_beacon_gossip_verdict_expired_total</code></td><td>Counter</td><td>Verdicts that arrived after gossipsub evicted the message, so an Accept propagated nothing</td><td>When <code>report_message_validation_result</code> returns <code>false</code></td><td>kind</td><td></td></tr>
 <tr><td><code>lean_beacon_gossip_parked_votes_total</code></td><td>Counter</td><td>Subnet attestations and aggregates whose verdict waited for their block’s post-state, by what happened to them</td><td>When a vote is parked, refused by the full queue (or by the half of it votes for a block not stored yet may take), checked again, or past its deadline. <code>rechecked</code> and <code>expired</code> also count a vote checked again at once because its block was announced before its first verdict arrived, which is never <code>parked</code></td><td>kind, result=parked,full,rechecked,expired</td><td></td></tr>
+<tr><td><code>lean_beacon_gossip_evicted_state_rechecks_total</code></td><td>Counter</td><td>Aggregates for an imported block whose post-state had left the cache, checked again against that state read back from storage</td><td>Once per such aggregate. <code>unavailable</code> means no read was allowed (another root being read, the waiting room full, or the one-slot pace not passed) or none found it, and the aggregate’s votes are lost: it is neither parked nor retried</td><td>result=accepted,unavailable,refused</td><td></td></tr>
 <tr><td><code>lean_beacon_gossip_parked_votes</code></td><td>Gauge</td><td>Votes parked right now</td><td>On every park, release and sweep</td><td></td><td></td></tr>
 </tbody>
 </table>
@@ -9264,7 +9280,9 @@ are validated, so they carry their own verdict reasons instead.</p>
 block whose parent has no post-state yet, and whose proposer signature no
 cached state could check (no head state cached, or a proposer newer than the
 head state). It is dropped rather than queued, so it never reaches the chain
-actor. A resumed node caches its head state at startup, so a restart alone
+actor. <code>data_column_sidecar</code> answers it too, for a fulu sidecar in the same
+place (no head or finalized checkpoint state cached, or a proposer newer than
+that state), which is ignored rather than parked. A resumed node caches its head state at startup, so a restart alone
 does not produce it.</p>
 <p>Three permit pools bound the blocking-thread half of validation:
 <code>gossip_validation_permits</code> for blocks, columns and envelopes,
@@ -9634,10 +9652,11 @@ precisely a block with no post-state, so the two gauges rise together while the
 gate waits: held blocks on one, their children’s columns on the other. Both
 returning to zero is a recovered hold. <code>lean_sidecars_awaiting_parent</code> climbing
 without coming back down while <code>lean_blocks_held_for_columns</code> stays above zero
-is the signature of a gate that is not recovering. The parked queue is
-uncapped, so that gauge is also the only warning that a peer is parking
-sidecars under parents it never means to supply: each one holds a
-<code>Table::PendingDataColumns</code> row until finality passes its slot.</p>
+is the signature of a gate that is not recovering. The parked queue has no
+count cap (a slot keeps sidecars for at most four block roots), so that gauge is
+also the warning that a peer is parking sidecars under parents it never means
+to supply: each one holds a <code>Table::PendingDataColumns</code> row until finality
+passes its slot.</p>
 <h3 id="beacon-aggregate-attestations"><a class="header" href="#beacon-aggregate-attestations">Beacon Aggregate Attestations</a></h3>
 <p><code>ethlambda beacon</code> applies <code>beacon_aggregate_and_proof</code> to fork choice, which is
 how it sees votes for the current head rather than only the votes a block body
@@ -11073,21 +11092,29 @@ the gate with a column nothing ever judged. A row moves from here to
 (<code>sidecars_awaiting_parent</code>, keyed by the parent root it waits on) and the
 bytes here, because a sidecar carries a cell per blob and the queue’s size is
 chosen by whichever peer is gossiping.</p>
-<p>Nothing caps that queue. The finality sweep that evicts held blocks also
+<p>No count caps that queue. The finality sweep that evicts held blocks also
 deletes the rows of parked sidecars at or below the finalized slot, and that is
-the only thing reclaiming them, so it bounds how <em>long</em> a row lives but not how
-fast rows arrive. The chain checks do not require a sidecar’s
-<code>parent_root</code> to name a block this node knows. Every parked sidecar, gossiped
-or fetched, has had its header’s signature checked against the head state
-before it gets this far, but only when a head state is already cached <em>and</em>
-the header’s <code>proposer_index</code> names a validator in it: with no cached head
-state, or a proposer index that names none (<code>u64::MAX</code>, say), the checks skip
-that step and a made-up header still reaches here. A peer exploiting either
-gap can still park rows as fast as it can invent a slot, proposer and index.
-Watch
-<code>lean_sidecars_awaiting_parent</code>: it is the only signal that this is
-happening, and unlike <code>DataColumns</code> these rows were written on a peer’s
-say-so.</p>
+the only thing reclaiming them, so it bounds how <em>long</em> a row lives. How fast
+rows arrive is bounded per slot instead: a slot keeps sidecars for at most
+<code>MAX_PARKED_ROOTS_PER_SLOT</code> (4) distinct block roots, roots of blocks the chain
+actor already holds exempt. Made-up roots can fill a slot ahead of an honest
+block this node does not hold yet; that block’s sidecars are then dropped
+rather than parked, and its columns fetched by root once the block is held.
+That includes columns range sync fetched ahead of their block; the by-root
+fetch for a held block is exempt.
+The chain checks do not require a sidecar’s
+<code>parent_root</code> to name a block this node knows. Every parked fulu sidecar has
+had its header’s signature checked against a recent state (the head’s, else
+the finalized checkpoint’s) before it gets this far, when one is cached <em>and</em>
+the header’s <code>proposer_index</code> names a validator in it. A gossiped sidecar
+whose header that check cannot judge is ignored rather than parked, since
+anyone can send one. A fetched one is still parked: with no cached state, or
+a proposer index that names none (<code>u64::MAX</code>, say), the checks skip that step
+and a made-up header from a peer this node asked still reaches here. A gloas
+sidecar carries no signature at all. The per-slot bound is what limits both: a fulu sidecar
+counts by its own header’s root, so inventing parents does not get past it.
+Watch <code>lean_sidecars_awaiting_parent</code>: unlike <code>DataColumns</code> these rows were
+written on a peer’s say-so.</p>
 <p>That in-memory map is also the <em>only</em> index into this table, and it does not
 survive a restart, so <code>start_actor</code> clears the table outright before building
 an empty one. Nothing is lost: a parked sidecar had passed no check worth
