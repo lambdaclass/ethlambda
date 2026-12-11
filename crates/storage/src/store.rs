@@ -305,10 +305,13 @@ const KEY_CUSTODIED_GROUP_COUNT: &[u8] = b"custodied_group_count";
 /// existed, which did not bump [`DB_VERSION`] either.
 const KEY_CUSTODY_SINCE_SLOT: &[u8] = b"custody_since_slot";
 /// The ENR this node last served over discovery, RLP-encoded as on the wire.
-/// Read at startup, so a restart's record starts from the address the last one
-/// carried and above its `seq`; `ethlambda-p2p`'s `discovery` says why. Absent
-/// until a node has run discovery from this directory, and in one written
-/// before the row existed, which did not bump [`DB_VERSION`].
+/// Written by the P2P actor at startup, whenever it finds the served record's
+/// `seq` has moved (it looks on each dial tick and right after a fork boundary
+/// republishes `eth2`), and on a graceful shutdown. Read at startup, so a restart's record starts from the
+/// address the last one carried and above its `seq`; `ethlambda-p2p`'s
+/// `discovery` says why. Absent until a node has run discovery from this
+/// directory, and in one written before the row existed, which did not bump
+/// [`DB_VERSION`].
 const KEY_LOCAL_ENR: &[u8] = b"local_enr";
 /// The slot below which `Table::DataColumns` has been pruned: every verified
 /// sidecar of an earlier slot is gone. Its value has type [`u64`] and it's
@@ -7577,21 +7580,24 @@ impl Store {
 
     /// The ENR this node last served over discovery, as the bytes
     /// [`Self::set_local_enr`] was given. `None` until one was saved.
-    pub fn local_enr(&self) -> Option<Vec<u8>> {
-        let view = self.backend.begin_read().expect("read view");
-        view.read_with(Table::Metadata, KEY_LOCAL_ENR, |bytes| bytes.to_vec())
-            .expect("read")
+    ///
+    /// Read and written by the P2P actor, so a failed read is an error for it
+    /// to log and do without, never a panic.
+    pub fn local_enr(&self) -> Result<Option<Vec<u8>>, Error> {
+        let view = self.backend.begin_read()?;
+        let record = view.read_with(Table::Metadata, KEY_LOCAL_ENR, |bytes| bytes.to_vec())?;
+        Ok(record)
     }
 
     /// Save the ENR this node serves over discovery, replacing the last one.
-    /// The bytes are the caller's encoding and come back as given.
-    pub fn set_local_enr(&self, record: &[u8]) {
-        let mut batch = self.backend.begin_write().expect("write batch");
+    /// The bytes are the caller's encoding and come back as given. A failed
+    /// write leaves the last saved record in place.
+    pub fn set_local_enr(&self, record: &[u8]) -> Result<(), Error> {
+        let mut batch = self.backend.begin_write()?;
         let entries = vec![(KEY_LOCAL_ENR.to_vec(), record.to_vec())];
-        batch
-            .put_batch(Table::Metadata, entries)
-            .expect("put metadata");
-        batch.commit().expect("commit");
+        batch.put_batch(Table::Metadata, entries)?;
+        batch.commit()?;
+        Ok(())
     }
 
     /// An SSZ `u64` metadata row that may be absent.
@@ -7912,19 +7918,52 @@ mod tests {
         assert_eq!(reopened.custody_record(), Some(record));
     }
 
-    /// The served ENR is on disk too: a restart reads back the bytes the last
-    /// run saved, and a later save replaces them.
+    /// The served ENR is in the backend, not in this `Store`: a second
+    /// `Store` over the same in-memory backend reads back the bytes the first
+    /// saved, and a later save replaces them. The RocksDB test below checks
+    /// the bytes against a directory opened again from disk.
     #[test]
     fn the_served_enr_survives_a_reopen() {
         let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
         let store = beacon_test_store(Arc::clone(&backend));
-        assert_eq!(store.local_enr(), None);
+        assert_eq!(store.local_enr().expect("reads"), None);
 
-        store.set_local_enr(b"first record");
-        store.set_local_enr(b"the record after it");
+        store.set_local_enr(b"first record").expect("writes");
+        store.set_local_enr(b"the record after it").expect("writes");
 
         let reopened = beacon_test_store(backend);
-        assert_eq!(reopened.local_enr(), Some(b"the record after it".to_vec()));
+        assert_eq!(
+            reopened.local_enr().expect("reads"),
+            Some(b"the record after it".to_vec())
+        );
+    }
+
+    /// What a restart does: the `Store` and the database it held are closed,
+    /// and the directory is opened again from disk and resumed, which reads
+    /// back the ENR the last run saved.
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn the_served_enr_survives_a_rocksdb_reopen() {
+        use crate::backend::RocksDBBackend;
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        {
+            let backend = RocksDBBackend::open(dir.path()).expect("the directory opens");
+            let store = beacon_test_store(Arc::new(backend));
+            store.set_local_enr(b"the served record").expect("writes");
+            // Dropping the only `Store` joins its state writer, which holds
+            // the only other reference to the database, so the open below
+            // would fail on RocksDB's lock if anything still held it.
+        }
+
+        let backend = RocksDBBackend::open(dir.path()).expect("the directory opens again");
+        let reopened = Store::from_db_state(Arc::new(backend))
+            .expect("the directory resumes")
+            .expect("the directory holds a chain");
+        assert_eq!(
+            reopened.local_enr().expect("reads"),
+            Some(b"the served record".to_vec())
+        );
     }
 
     #[test]

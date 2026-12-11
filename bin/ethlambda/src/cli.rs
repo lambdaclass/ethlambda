@@ -746,11 +746,14 @@ pub(crate) struct DiscoveryConfig {
     pub(crate) port: u16,
     /// IP address to advertise in the ENR.
     ///
-    /// Defaults to the bind address, which is the wildcard `0.0.0.0` and is not
-    /// dialable as published. Set this to the address peers should reach this
-    /// node on: `127.0.0.1` for a local devnet, or the host's public address.
-    /// An address set here is kept: discv5's PONG-based IP voting replaces
-    /// only the default, or an unspecified address given here.
+    /// Unset, a restart starts from the address in the last ENR this node
+    /// served, kept in the data directory, and a first start from the bind
+    /// address, which is the wildcard `0.0.0.0` and is not dialable as
+    /// published. An unspecified address given here (`0.0.0.0`, `::`) counts
+    /// as unset. Set this to the address peers should reach this node on:
+    /// `127.0.0.1` for a local devnet, or the host's public address. An
+    /// address set here is kept: discv5's PONG-based IP voting replaces only
+    /// the default, or an unspecified address given here.
     #[arg(long = "discovery.advertise-ip")]
     pub(crate) advertise_ip: Option<IpAddr>,
     /// How many peers this node holds.

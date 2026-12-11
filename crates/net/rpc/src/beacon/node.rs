@@ -329,8 +329,9 @@ async fn get_version_v2(
 /// The ENR and the addresses are read live, from one read of the record discv5
 /// serves, so they always agree. The addresses are the ones that record
 /// advertises: with `--discovery.advertise-ip` that IP from the start. Without
-/// it the record starts with no usable IP (the `0.0.0.0` discovery binds) and
-/// the lists are empty, until discv5's IP voting re-signs the record with the
+/// it a restart's record starts from the address its last one carried, and a
+/// first start's has no usable IP (the `0.0.0.0` discovery binds), so the
+/// lists are empty, until discv5's IP voting re-signs the record with the
 /// external address once peers agree on one; the lists then carry that.
 ///
 /// `metadata` is the `MetaData` peers get over req/resp, read at request time.
@@ -787,6 +788,57 @@ mod tests {
         assert_eq!(
             json["data"]["discovery_addresses"][0],
             "/ip4/198.51.100.4/udp/9000/p2p/test-peer"
+        );
+    }
+
+    /// A fork boundary re-signs the served record with a new `eth2` entry and
+    /// leaves the address alone. The router is built once, before the
+    /// boundary, so the next answer must carry the re-signed ENR, at the same
+    /// addresses, read from discovery at request time rather than the one
+    /// signed at startup.
+    #[tokio::test]
+    async fn identity_reports_the_enr_discovery_serves_now() {
+        use ethlambda_network_api::AdvertisedRecord;
+        let p2p_addresses = vec!["/ip4/198.51.100.4/tcp/9001/p2p/test-peer".to_string()];
+        let discovery_addresses = vec!["/ip4/198.51.100.4/udp/9000/p2p/test-peer".to_string()];
+        let served = std::sync::Arc::new(std::sync::Mutex::new(AdvertisedRecord {
+            enr: "enr:-startup".to_string(),
+            p2p_addresses: p2p_addresses.clone(),
+            discovery_addresses: discovery_addresses.clone(),
+        }));
+        let reader = std::sync::Arc::clone(&served);
+        let identity = crate::BeaconIdentity {
+            record: crate::RecordSource::new(move || reader.lock().unwrap().clone()),
+            ..Default::default()
+        };
+        let app = routes("ethlambda/test", "test-peer".into())
+            .with_state(beacon_fixture(ANCHOR_SLOT).store)
+            .layer(Extension(identity));
+        let ask = || async {
+            let request = Request::builder()
+                .uri("/eth/v1/node/identity")
+                .body(Body::empty())
+                .unwrap();
+            body_json(app.clone().oneshot(request).await.unwrap()).await
+        };
+
+        let before = ask().await;
+        assert_eq!(before["data"]["enr"], "enr:-startup");
+
+        served.lock().unwrap().enr = "enr:-after-the-boundary".to_string();
+        let after = ask().await;
+        assert_eq!(after["data"]["enr"], "enr:-after-the-boundary");
+        assert_eq!(
+            after["data"]["p2p_addresses"],
+            serde_json::json!(p2p_addresses)
+        );
+        assert_eq!(
+            after["data"]["discovery_addresses"],
+            serde_json::json!(discovery_addresses)
+        );
+        assert_eq!(
+            after["data"]["metadata"], before["data"]["metadata"],
+            "the record moves alone: MetaData has its own sequence number"
         );
     }
 

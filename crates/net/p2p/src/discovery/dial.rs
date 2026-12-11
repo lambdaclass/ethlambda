@@ -14,15 +14,18 @@
 //! rest.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ethrex_p2p::discovery::{DiscoveryHandle, PeerEvent, lookup_interval_function};
+use ethrex_p2p::discovery::{
+    DiscoveryHandle, DiscoveryServer, PeerEvent, lookup_interval_function,
+};
 use ethrex_p2p::types::Node;
 use ethrex_rlp::encode::RLPEncode;
 use libp2p::PeerId;
 use libp2p::swarm::dial_opts::DialOpts;
+use spawned_concurrency::tasks::ActorRef;
 use tokio::sync::mpsc;
-use tracing::trace;
+use tracing::{trace, warn};
 
 use super::admission::{DiscoveredPeer, LeanFilter, rank_candidates};
 use super::enr::{compressed_public_key, record_is_keyed_by};
@@ -40,6 +43,8 @@ pub(crate) struct DiscoveryState {
     /// The running discovery server, kept for the connection reports; see
     /// [`report_peer_connected`].
     handle: DiscoveryHandle,
+    /// The same server as an actor, kept to stop it; see [`Self::stop_server`].
+    server: ActorRef<DiscoveryServer>,
     /// Nodes [`spawn_contact_poll`]'s task has drawn from discovery and found a
     /// dial target for, waiting to be ranked into `candidates`.
     ///
@@ -95,6 +100,7 @@ impl DiscoveryState {
                 spawned.subscription_subnets,
             ),
             handle: spawned.handle,
+            server: spawned.server,
             candidates: VecDeque::new(),
             peer_attnets: HashMap::new(),
             peer_enrs: HashMap::new(),
@@ -119,6 +125,26 @@ impl DiscoveryState {
     /// Connected-peer count above which the loop stops dialing.
     pub(crate) fn target_peers(&self) -> usize {
         self.target_peers
+    }
+
+    /// Stop the discovery server and wait, at most [`DISCOVERY_STOP_TIMEOUT`],
+    /// for it to finish.
+    ///
+    /// Once it has, discv5's IP voting can no longer re-sign the served record,
+    /// so a [`save_served_enr`] after it saves the last record this run
+    /// served. A server that has not finished by then is left to stop with the
+    /// process, and the save goes ahead with the record as it stands.
+    pub(crate) async fn stop_server(&self) {
+        self.server.context().stop();
+        if tokio::time::timeout(DISCOVERY_STOP_TIMEOUT, self.server.join())
+            .await
+            .is_err()
+        {
+            warn!(
+                timeout = ?DISCOVERY_STOP_TIMEOUT,
+                "Discovery did not stop in time; saving the served ENR as it stands"
+            );
+        }
     }
 
     /// The ENR discovery supplied for a peer we dialed, if any.
@@ -339,14 +365,56 @@ pub(crate) fn record_peer_attnets(server: &mut P2PServer, peer: PeerId, subnets:
     }
 }
 
-/// Save the record discovery serves to the data directory, if it is not the
-/// one last saved.
+/// How long [`DiscoveryState::stop_server`] waits for the discovery server to
+/// finish. Its handlers are short, so this only bounds a wedged one, which
+/// would otherwise hold up the P2P actor's stop and the node's shutdown.
+const DISCOVERY_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long dial ticks hold off saving the served ENR after a save failed.
 ///
-/// Called on every dial tick, which runs for as long as discovery does. What
-/// is saved is what the next start takes its address and its `seq` floor from
+/// A tick runs up to [`MAX_DIAL_RATE_PER_SECOND`](super::MAX_DIAL_RATE_PER_SECOND)
+/// times a second, and a disk that refused one write usually refuses the next,
+/// so retrying on every tick would log a warning at that rate for as long as
+/// the disk stays full. The saves that happen once (at startup, at a fork
+/// boundary, at shutdown) do not wait for it.
+const FAILED_ENR_SAVE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Save the record discovery serves to the data directory, if it is not the
+/// one last saved, trying at once whatever an earlier save did.
+///
+/// Called once as the P2P actor starts, so the startup record is on disk
+/// before the first tick; right after a fork boundary republishes `eth2`; and
+/// once more when the actor stops, after [`DiscoveryState::stop_server`], so
+/// an IP vote after the last tick is not lost to a graceful shutdown. Dial
+/// ticks save through [`save_served_enr_on_tick`] instead. What is saved is
+/// what the next start takes its address and its `seq` floor from
 /// ([`enr::carried_over`](super::enr::carried_over)), so a restart does not
 /// put a record at `0.0.0.0` in place of the one peers hold.
+///
+/// A failed write is logged and leaves the record unsaved, so a later save
+/// writes it again (a dial tick only once [`FAILED_ENR_SAVE_RETRY_INTERVAL`]
+/// has passed); it never takes the actor down.
 pub(crate) fn save_served_enr(server: &P2PServer) {
+    save_served_enr_at(server, Instant::now());
+}
+
+/// [`save_served_enr`] for a dial tick at `now`, which skips the save, logging
+/// nothing, until [`FAILED_ENR_SAVE_RETRY_INTERVAL`] has passed since the last
+/// one failed.
+pub(crate) fn save_served_enr_on_tick(server: &P2PServer, now: Instant) {
+    let held = server
+        .discovery
+        .as_ref()
+        .is_some_and(|discovery| discovery.local_enr_writer().tick_saves_held_at(now));
+    if !held {
+        save_served_enr_at(server, now);
+    }
+}
+
+/// The save behind [`save_served_enr`] and [`save_served_enr_on_tick`]. A
+/// failure at `now` holds dial-tick saves back until
+/// [`FAILED_ENR_SAVE_RETRY_INTERVAL`] later; a success ends any such hold.
+fn save_served_enr_at(server: &P2PServer, now: Instant) {
     let Some(discovery) = server.discovery.as_ref() else {
         return;
     };
@@ -354,8 +422,18 @@ pub(crate) fn save_served_enr(server: &P2PServer) {
     let Some(record) = writer.unsaved_record() else {
         return;
     };
-    server.store.set_local_enr(&record.encode_to_vec());
-    writer.mark_saved(record.seq);
+    let seq = record.seq;
+    if let Err(err) = server.store.set_local_enr(&record.encode_to_vec()) {
+        warn!(
+            %err,
+            seq,
+            tick_retry_in = ?FAILED_ENR_SAVE_RETRY_INTERVAL,
+            "Could not save the served ENR to the data directory; it stays unsaved until a later save"
+        );
+        writer.hold_tick_saves_until(now + FAILED_ENR_SAVE_RETRY_INTERVAL);
+        return;
+    }
+    writer.mark_saved(seq);
 }
 
 /// Drop a peer's discovery bookkeeping.
@@ -873,6 +951,7 @@ fn covered_subnets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethlambda_storage::{StorageBackend, StorageReadView, StorageWriteBatch};
     use libp2p::identity::Keypair;
 
     fn random_peer() -> PeerId {
@@ -1052,7 +1131,7 @@ mod tests {
         let config = ethlambda_types::beacon::config::Config::mainnet();
         let server = crate::test_support::unconnected_beacon_server(config, 0).await;
         let saved = |server: &P2PServer| {
-            let bytes = server.store.local_enr()?;
+            let bytes = server.store.local_enr().expect("the saved ENR reads")?;
             Some(NodeRecord::decode(&bytes).expect("what was saved decodes"))
         };
         let writer = |server: &P2PServer| {
@@ -1076,6 +1155,198 @@ mod tests {
         let second = saved(&server).expect("saved");
         assert_eq!(second, writer(&server));
         assert_eq!(second.seq, first.seq + 1);
+    }
+
+    /// The record discovery serves, encoded as it is saved.
+    fn served_bytes(server: &P2PServer) -> Vec<u8> {
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        discovery.local_enr_writer().served_record().encode_to_vec()
+    }
+
+    /// Move the served record to the next `seq`, as a fork boundary does.
+    fn move_the_record(server: &P2PServer, fork_digest: [u8; 4]) {
+        let mut moved = ethlambda_types::enr::EnrForkId::local();
+        moved.fork_digest = fork_digest;
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        discovery.local_enr_writer().publish_fork_id(&moved);
+    }
+
+    /// A backend whose writes can be made to fail, as a full disk would make
+    /// RocksDB's. Reads always go through.
+    struct FailingWrites {
+        inner: ethlambda_storage::backend::InMemoryBackend,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+    impl StorageBackend for FailingWrites {
+        fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+            if self.failing.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("the backend refuses writes".into());
+            }
+            self.inner.begin_write()
+        }
+    }
+
+    /// A beacon test server whose store sits on a [`FailingWrites`] backend,
+    /// and that backend, to make its writes fail.
+    async fn server_with_failing_writes() -> (P2PServer, std::sync::Arc<FailingWrites>) {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let mut server = crate::test_support::unconnected_beacon_server(config.clone(), 0).await;
+        let backend = std::sync::Arc::new(FailingWrites {
+            inner: ethlambda_storage::backend::InMemoryBackend::new(),
+            failing: std::sync::atomic::AtomicBool::new(false),
+        });
+        // Bootstrapping writes, so the backend fails only once it is done.
+        server.store = ethlambda_storage::Store::init_beacon(
+            backend.clone(),
+            config.genesis_time,
+            config,
+            ethlambda_types::primitives::H256::ZERO,
+            ethlambda_types::checkpoint::Checkpoint::default(),
+            0,
+        );
+        (server, backend)
+    }
+
+    /// Whether the served record is not the one last saved.
+    fn unsaved(server: &P2PServer) -> bool {
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        discovery.local_enr_writer().unsaved_record().is_some()
+    }
+
+    /// The bytes the data directory holds for the served ENR.
+    fn saved_bytes(server: &P2PServer) -> Option<Vec<u8>> {
+        server.store.local_enr().expect("the saved ENR reads")
+    }
+
+    /// A save that fails must neither take the P2P actor down nor count as
+    /// done, and dial ticks, which run up to
+    /// [`MAX_DIAL_RATE_PER_SECOND`](super::super::MAX_DIAL_RATE_PER_SECOND)
+    /// times a second, must not retry it (and warn) at that rate: they skip
+    /// it until [`FAILED_ENR_SAVE_RETRY_INTERVAL`] has passed.
+    #[tokio::test]
+    async fn dial_ticks_retry_a_failed_save_once_the_interval_has_passed() {
+        use std::sync::atomic::Ordering;
+
+        let (server, backend) = server_with_failing_writes().await;
+        save_served_enr(&server);
+        let first = served_bytes(&server);
+        assert_eq!(saved_bytes(&server), Some(first.clone()));
+
+        // The record moves while the disk refuses writes.
+        move_the_record(&server, [0xde, 0xad, 0xbe, 0xef]);
+        backend.failing.store(true, Ordering::Release);
+        let failed_at = Instant::now();
+        save_served_enr_on_tick(&server, failed_at);
+        assert!(unsaved(&server), "a failed save leaves the record unsaved");
+        assert_eq!(saved_bytes(&server), Some(first.clone()));
+
+        // The disk takes writes again, but the ticks inside the interval do
+        // not try: the record staying unsaved is what shows they skipped it.
+        backend.failing.store(false, Ordering::Release);
+        let just_before = failed_at + FAILED_ENR_SAVE_RETRY_INTERVAL - Duration::from_millis(1);
+        for now in [failed_at, just_before] {
+            save_served_enr_on_tick(&server, now);
+            assert!(
+                unsaved(&server),
+                "a tick {:?} after the failure skips the save",
+                now - failed_at
+            );
+        }
+        assert_eq!(saved_bytes(&server), Some(first));
+
+        // Once the interval has passed, the next tick saves the moved record.
+        save_served_enr_on_tick(&server, failed_at + FAILED_ENR_SAVE_RETRY_INTERVAL);
+        assert!(!unsaved(&server));
+        assert_eq!(saved_bytes(&server), Some(served_bytes(&server)));
+    }
+
+    /// The saves that happen once (startup, a fork boundary, shutdown) try at
+    /// once whatever failed before, and a failed one holds dial ticks back as
+    /// a failed tick does. A save that goes through ends the hold.
+    #[tokio::test]
+    async fn a_forced_save_tries_at_once_and_its_success_ends_the_hold() {
+        use std::sync::atomic::Ordering;
+
+        let (server, backend) = server_with_failing_writes().await;
+        save_served_enr(&server);
+
+        move_the_record(&server, [0xde, 0xad, 0xbe, 0xef]);
+        backend.failing.store(true, Ordering::Release);
+        save_served_enr(&server);
+        assert!(unsaved(&server), "a failed save leaves the record unsaved");
+
+        // The disk takes writes again. A tick is still held back by the
+        // failed save, but a fork boundary's or the shutdown's save is not.
+        backend.failing.store(false, Ordering::Release);
+        save_served_enr_on_tick(&server, Instant::now());
+        assert!(
+            unsaved(&server),
+            "a failed forced save holds ticks back too"
+        );
+        save_served_enr(&server);
+        assert!(!unsaved(&server));
+        assert_eq!(saved_bytes(&server), Some(served_bytes(&server)));
+
+        // The success ended the hold: a record that moves again is saved by
+        // the very next tick, well inside the interval the failure set.
+        move_the_record(&server, [0xca, 0xfe, 0xba, 0xbe]);
+        save_served_enr_on_tick(&server, Instant::now());
+        assert!(!unsaved(&server));
+        assert_eq!(saved_bytes(&server), Some(served_bytes(&server)));
+    }
+
+    /// A record that moves between the last dial tick and a graceful shutdown
+    /// is saved by the actor's stop hook, with no tick after it. Discovery
+    /// stops well inside the time the hook waits for it here, so no later IP
+    /// vote can move the record past the save.
+    #[tokio::test]
+    async fn a_graceful_shutdown_saves_a_record_that_moved_after_the_last_tick() {
+        use super::super::enr::ETH2_ENR_KEY;
+        use libssz::SszEncode;
+        use spawned_concurrency::tasks::ActorStart as _;
+
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        // As `P2P::spawn` does before starting the actor.
+        save_served_enr(&server);
+        let first = served_bytes(&server);
+        let store = server.store.clone();
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        let discovery_server = discovery.server.clone();
+        // The slot discovery serves from and the key it is signed with, kept
+        // to edit the record once the actor owns its writer, as discv5's IP
+        // voting does.
+        let writer = discovery.local_enr_writer();
+        let (slot, signer) = (writer.local_node.clone(), writer.signer);
+
+        // Started bare, nothing schedules a dial tick: only the stop hook can
+        // save what follows.
+        let actor = server.start();
+        let mut moved = ethlambda_types::enr::EnrForkId::local();
+        moved.fork_digest = [0xde, 0xad, 0xbe, 0xef];
+        let edited = slot
+            .edit_record(&signer, |entries| {
+                assert!(entries.set_extra(ETH2_ENR_KEY, moved.to_ssz()));
+            })
+            .expect("the record edits");
+        assert_eq!(store.local_enr().expect("reads"), Some(first));
+
+        actor.context().stop();
+        actor.join().await;
+        assert_eq!(
+            store.local_enr().expect("reads"),
+            Some(edited.record.encode_to_vec())
+        );
+        tokio::time::timeout(Duration::from_millis(100), discovery_server.join())
+            .await
+            .expect("discovery stopped with the P2P actor");
     }
 
     #[test]

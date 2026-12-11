@@ -21,7 +21,7 @@ nodes share one host without a `--discovery.port` each.
 | --- | --- | --- |
 | `--discovery.enable` | `false` | `node` only: run discv5. `beacon` has no such flag and always runs it |
 | `--discovery.port` | `9000` (`DEFAULT_DISCOVERY_PORT`) | UDP port for the discv5 socket |
-| `--discovery.advertise-ip` | bind address (`0.0.0.0`) | IP address to advertise in the ENR |
+| `--discovery.advertise-ip` | last record's address, else bind address (`0.0.0.0`) | IP address to advertise in the ENR |
 | `--discovery.target-peers` | `200` | Peers this node holds: the dial loop's cutoff, and on `beacon` the connection limits too |
 
 All but `--discovery.enable` are common flags with the same default on `node`
@@ -39,15 +39,22 @@ an explicit `--discovery.port` each, the same way they already need an explicit
 `--discovery.enable`, since it binds no discovery socket and publishes no ENR.
 
 The discv5 socket always binds the wildcard `0.0.0.0`, since that is where we
-listen, not where peers should dial us. Without `--discovery.advertise-ip` the
-published ENR inherits that same `0.0.0.0`, which is not a dialable address:
-set the flag to `127.0.0.1` for a local devnet or to the host's public address
-so the ENR is usable as soon as it is published. Left unset, or set to an
-unspecified address (`0.0.0.0`, `::`), discv5's PONG-based IP voting replaces
-the advertised address once peers' responses agree on what the node's external
-address looks like. Set to a real address, the flag wins and voting cannot
-overwrite it: naming an address is the operator saying they know better than
-the vote.
+listen, not where peers should dial us. Without `--discovery.advertise-ip`, or
+with it set to an unspecified address (`0.0.0.0`, `::`), the published ENR
+starts from the address of the last record this node served, when the data
+directory holds one that this node key signed and that names a real address in
+the socket's family (see [The ENR](#the-enr)). Otherwise, as on a first start,
+it inherits the bind address, `0.0.0.0`, which is not a dialable address: set
+the flag to `127.0.0.1` for a local devnet or to the host's public address so
+the ENR is usable as soon as it is published. An unspecified address given to
+the flag names no address, so it is never published as such: `::` on the IPv4
+socket would put an `ip6` entry in the record that IP voting, which ignores a
+vote from the other address family, could never replace. Either way discv5's
+PONG-based IP voting stays on and replaces the advertised address once peers'
+responses agree on what the node's external address looks like, so a resumed
+address that has gone stale is corrected the way a `0.0.0.0` one is. Set to a
+real address, the flag wins and voting cannot overwrite it: naming an address
+is the operator saying they know better than the vote.
 
 ## The ENR
 
@@ -57,7 +64,7 @@ The layout follows the discovery domain of the beacon-chain
 | Entry | Value |
 | --- | --- |
 | `id` | `v4` |
-| `ip` | `--discovery.advertise-ip`, or the bind address (`0.0.0.0`) if unset |
+| `ip` | `--discovery.advertise-ip`; if unset or unspecified, the address this node's last record carried (see below), else the bind address (`0.0.0.0`) |
 | `udp` | `--discovery.port` |
 | `quic` | `--gossipsub-port`, the libp2p QUIC listener; omitted when `0` |
 | `tcp` | `--gossipsub-port`, the libp2p TCP listener; omitted when `0` |
@@ -123,9 +130,32 @@ IP voting and every boundary bumped), and they would keep the cached copy, stale
 the record carries. The clock clears the previous run in every ordinary case:
 that run would have had to edit its record more than once per millisecond of
 uptime to pass it. The node also keeps the record it last served (the
-`local_enr` row of its data directory, written whenever the record's `seq`
-moves) and signs the next one above that record's `seq`, so a clock that reads
-earlier than it did then does not put the new record behind.
+`local_enr` row of its data directory) and signs the next one above that
+record's `seq`, so a clock that reads earlier than it did then does not put the
+new record behind. The P2P actor writes the row when it starts, whenever a dial
+tick or a fork boundary's `eth2` republish finds the record's `seq` has moved,
+and once more on a graceful shutdown, after stopping discovery, so an IP vote
+after the last tick is kept too. The shutdown waits at most 2 s for discovery
+to stop; that limit bounds the wait, not the write that follows it. Discovery
+normally stops well within it, and then no vote can follow the save. If it has
+not stopped by then, it is left to stop with the process and the save still
+runs, with the record as it stands, so a concurrent IP vote can still race with
+the save or land after it. A write that fails is logged and does not stop the
+node, and the record stays unsaved: a fork boundary or the shutdown save tries
+it again at once, while dial ticks, which run up to 50 times a second, wait 30 s
+after a failed write before trying again, so a disk that refuses writes is not
+retried (and warned about) on every tick.
+
+No record starts above `u64::MAX - 1_000_000`. Every edit re-signs the record
+at `seq + 1`, and ethrex refuses an edit that would take `seq` past `u64::MAX`,
+so a record at the top could never be edited again: IP voting would keep
+failing, and peers would keep reading the old address and, after the next
+boundary, the old `eth2` entry. A single process would have to edit its record
+a million times to climb from the highest start to the top. A kept record at
+`u64::MAX - 1_000_000` or above therefore leaves no `seq` to start at, and the
+node refuses to start, naming the remedy: a new node key, whose records start
+from the clock again. Only a record this node signed counts, so in practice
+only a run under a clock read far in the future gets there.
 
 The kept record is also where a node started without `--discovery.advertise-ip`
 gets its first address from. Such a node does not know its address until IP
@@ -134,8 +164,11 @@ newer, would replace the voted record peers held from the previous run with one
 they cannot dial. So the new record starts from the address the last one
 carried. If the address has changed since, voting replaces it as it would at
 runtime. A first start has no record to take one from and starts at the bind
-address, and so does a start under another node key, or one whose discovery
-socket is bound on the other address family.
+address, and so does a start under another node key, one whose kept record
+cannot be read, does not decode or does not verify, or one whose discovery
+socket is bound on the other address family. An address the operator names
+with `--discovery.advertise-ip` is never replaced by the kept one; an
+unspecified one (`0.0.0.0`, `::`) names none, and counts as unset.
 
 ## Which peers get dialed
 
@@ -343,9 +376,12 @@ or would be dropped here, is a startup error naming it, since the operator
 typed it to reach that peer (see
 [the CLI reference](./cli.md#bootnodes-on-beacon)).
 
-The ENR a node logs at startup is only useful to a peer if that node was
-started with a real `--discovery.advertise-ip`.
-Copying an ENR built from the default `0.0.0.0` into another node's bootnode
+The ENR a node logs at startup is only useful to a peer if it names an
+address that reaches the node, which only a real `--discovery.advertise-ip`
+guarantees. Without the flag, a restart's ENR carries the address its last
+record had (see [The ENR](#the-enr)), which may have changed since and stays
+wrong until IP voting corrects it, and a first start's carries the bind address
+`0.0.0.0`. Copying an ENR built from `0.0.0.0` into another node's bootnode
 list produces a `udp`/`quic`/`tcp` target that cannot be dialed, since `0.0.0.0`
 names no reachable host. Set `--discovery.advertise-ip` before pointing other
 nodes at this one's ENR: `127.0.0.1` on a local devnet, or the host's public

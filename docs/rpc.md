@@ -1661,8 +1661,11 @@ retry is a `503` while the pool still has no room).
 of the request, and the QUIC, TCP and discv5 multiaddrs that ENR advertises, all
 from one read of discovery's own copy. Once discv5's IP voting re-signs the
 record with the external address, the endpoint reports that record and its
-addresses rather than the startup ones. With `--discovery.advertise-ip` the
-record carries that address from the start. Without it, a node bound to
+addresses rather than the startup ones, and so it does after a fork boundary
+republishes the record's `eth2` entry. With `--discovery.advertise-ip` the
+record carries that address from the start. Without it, a restart starts from
+the address its last record carried (see
+[Peer discovery](./discovery.md#the-enr)), while a first start bound to
 `0.0.0.0` does not know the address peers reach it on: the ENR carries no usable
 IP and the multiaddrs are empty until IP voting supplies one. `metadata` is the
 `MetaData` the node answers peers with over req/resp, read at request time, so

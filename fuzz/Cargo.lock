@@ -183,6 +183,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "arc-swap"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c049c0be4daef0b145cb3555416b3b8ef5b7888a38aea1a3a155801fe7b0810b"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "ark-bn254"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2180,8 +2189,8 @@ dependencies = [
 
 [[package]]
 name = "ethrex-blockchain"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "bytes",
  "crossbeam",
@@ -2205,8 +2214,8 @@ dependencies = [
 
 [[package]]
 name = "ethrex-common"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -2240,8 +2249,8 @@ dependencies = [
 
 [[package]]
 name = "ethrex-crypto"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -2262,8 +2271,8 @@ dependencies = [
 
 [[package]]
 name = "ethrex-guest-program"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -2285,8 +2294,8 @@ dependencies = [
 
 [[package]]
 name = "ethrex-l2-common"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -2303,8 +2312,8 @@ dependencies = [
 
 [[package]]
 name = "ethrex-levm"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "bytes",
  "derive_more 1.0.0",
@@ -2321,8 +2330,8 @@ dependencies = [
 
 [[package]]
 name = "ethrex-metrics"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "ethrex-common",
  "serde",
@@ -2333,11 +2342,12 @@ dependencies = [
 
 [[package]]
 name = "ethrex-p2p"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "aes",
  "aes-gcm",
+ "arc-swap",
  "bytes",
  "concat-kdf",
  "crossbeam",
@@ -2375,8 +2385,8 @@ dependencies = [
 
 [[package]]
 name = "ethrex-rlp"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -2385,10 +2395,11 @@ dependencies = [
 
 [[package]]
 name = "ethrex-storage"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "bytes",
  "ethrex-common",
  "ethrex-crypto",
@@ -2408,8 +2419,8 @@ dependencies = [
 
 [[package]]
 name = "ethrex-trie"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2428,8 +2439,8 @@ dependencies = [
 
 [[package]]
 name = "ethrex-vm"
-version = "33.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=6a522bdc014ce07b07f111cfd154fe5df37a50f7#6a522bdc014ce07b07f111cfd154fe5df37a50f7"
+version = "34.0.0"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
 dependencies = [
  "bytes",
  "derive_more 1.0.0",

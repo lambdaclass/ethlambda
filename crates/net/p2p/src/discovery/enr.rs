@@ -251,10 +251,21 @@ pub(crate) fn build_local_enr_after(
     params: &LocalEnrParams,
     previous_seq: Option<u64>,
 ) -> Result<NodeRecord, DiscoveryError> {
-    let seq = starting_seq(previous_seq);
+    let seq = starting_seq(previous_seq)?;
     NodeRecord::from_pairs(seq, &params.signer, params.local_pairs())
         .map_err(DiscoveryError::BuildEnr)
 }
+
+/// The highest `seq` a record may start at.
+///
+/// Every edit to the served record re-signs it at `seq + 1`: discv5's IP
+/// voting, and a fork boundary's `eth2` republish. ethrex refuses an edit that
+/// would take `seq` past `u64::MAX` (`NodeRecord::edit`), so a record at the
+/// top could never be edited again: IP voting would keep failing, and peers
+/// would keep reading the old address and, after the next boundary, the old
+/// fork digest. Starting a million below the top means the record would have to
+/// be edited a million times within a single process to get there.
+pub(crate) const MAX_STARTING_SEQ: u64 = u64::MAX - 1_000_000;
 
 /// The `seq` this node's record starts at: the current time in milliseconds,
 /// or one past `previous_seq`, the `seq` of the record it last served, where
@@ -273,9 +284,22 @@ pub(crate) fn build_local_enr_after(
 /// kept its last record ([`carried_over`]); a first start, or one under a new
 /// key, has the clock alone. geth does the same with the counter it stores,
 /// falling back to the clock for a node it has none for.
-fn starting_seq(previous_seq: Option<u64>) -> u64 {
-    let above_previous = previous_seq.map_or(INITIAL_ENR_SEQ, |seq| seq.saturating_add(1));
-    unix_now_ms().max(above_previous)
+///
+/// Never above [`MAX_STARTING_SEQ`]. A `previous_seq` at or past it is
+/// [`DiscoveryError::EnrSeqExhausted`], a startup error: the record peers
+/// hold is already there, and no record under this key can start above it
+/// and still be edited. Only a record this node signed can put it there
+/// ([`carried_over`] takes none it did not), so this is a node whose own
+/// records reached the top, through a clock read far in the future, not
+/// something a peer can cause. The clock itself is held to the bound rather
+/// than refused: a reading that far ahead is no record peers hold.
+fn starting_seq(previous_seq: Option<u64>) -> Result<u64, DiscoveryError> {
+    let above_previous = match previous_seq {
+        None => INITIAL_ENR_SEQ,
+        Some(previous) if previous < MAX_STARTING_SEQ => previous + 1,
+        Some(previous) => return Err(DiscoveryError::EnrSeqExhausted { previous }),
+    };
+    Ok(unix_now_ms().min(MAX_STARTING_SEQ).max(above_previous))
 }
 
 /// What a start takes over from the record this node last served.
@@ -483,6 +507,48 @@ mod tests {
         let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
 
         assert_eq!(carried_over(&last, &signer), CarriedOver::default());
+    }
+
+    #[test]
+    fn a_record_under_this_key_with_a_bad_signature_carries_nothing_over() {
+        // This node's own key, but a `seq` its signature does not cover, as a
+        // row corrupted or edited at rest would read. Neither its address nor
+        // its `seq` is something this node signed.
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let mut last = build_local_enr(&params_of(signer, VOTED)).expect("ENR builds");
+        last.seq += 1;
+
+        let key = signer.public_key(secp256k1::SECP256K1).serialize();
+        assert!(record_is_keyed_by(&last, &key), "the key check passes");
+        assert!(!last.verify_signature(), "the signature check does not");
+        assert_eq!(carried_over(&last, &signer), CarriedOver::default());
+    }
+
+    #[test]
+    fn a_last_record_at_the_top_of_the_seq_range_is_refused() {
+        // Every edit re-signs at `seq + 1`, and ethrex refuses one past
+        // `u64::MAX`, so a record at the top could never be edited again. The
+        // highest start is a million below that, which only a record one below
+        // it leaves room for.
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let params = params_of(signer, VOTED);
+
+        let record =
+            build_local_enr_after(&params, Some(MAX_STARTING_SEQ - 1)).expect("room for one");
+        assert_eq!(record.seq, MAX_STARTING_SEQ);
+        assert_eq!(MAX_STARTING_SEQ, u64::MAX - 1_000_000);
+
+        for previous in [MAX_STARTING_SEQ, MAX_STARTING_SEQ + 1, u64::MAX] {
+            let refused = build_local_enr_after(&params, Some(previous));
+            assert!(
+                matches!(
+                    refused,
+                    Err(DiscoveryError::EnrSeqExhausted { previous: reported })
+                        if reported == previous
+                ),
+                "a last record at seq {previous} must be refused, got {refused:?}"
+            );
+        }
     }
 
     #[test]

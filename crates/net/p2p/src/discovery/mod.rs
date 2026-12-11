@@ -15,7 +15,12 @@
 //! This node's ENR lives in one lock-free slot that discovery serves from.
 //! discv5's IP voting re-signs it when the address moves, [`LocalEnrWriter`]
 //! re-signs it when a fork boundary moves the `eth2` entry, and [`LocalEnr`]
-//! reads it for the Beacon API.
+//! reads it for the Beacon API. The P2P actor saves it to the data directory
+//! at startup, when a fork boundary moves it and when the actor stops
+//! ([`dial::save_served_enr`]), and whenever a dial tick finds it moved
+//! ([`dial::save_served_enr_on_tick`], which waits a while after a failed
+//! save), so the next start's record follows it ([`spawn_discovery`]'s
+//! `previous`).
 //!
 //! See `docs/discovery.md` for the operator-facing description.
 
@@ -27,14 +32,15 @@ pub(crate) mod subnets;
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use ethrex_p2p::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoveryServer};
 use ethrex_p2p::types::{LocalNode, Node, NodeRecord, SharedLocalNode};
 use libssz::SszEncode;
 use secp256k1::SecretKey;
+use spawned_concurrency::tasks::ActorRef;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -104,6 +110,18 @@ pub enum DiscoveryError {
     Server(String),
     #[error("node key is not a valid secp256k1 secret key: {0}")]
     NodeKey(secp256k1::Error),
+    /// The record this node last served, signed by its own key, is at a
+    /// `seq` that leaves no room for the next one: see
+    /// [`enr::MAX_STARTING_SEQ`]. Peers keep a record until one with a higher
+    /// `seq` reaches them, so no record under this key can replace it, and
+    /// only a new node key, whose records start from the clock again, gets
+    /// the node a record peers will take.
+    #[error(
+        "the ENR this node last served is at seq {previous}, which leaves no room for a newer \
+         record under the same node key; start the node with a new node key (--node-key, or \
+         remove node.key from the data directory)"
+    )]
+    EnrSeqExhausted { previous: u64 },
 }
 
 pub struct DiscoverySpawnConfig {
@@ -119,8 +137,10 @@ pub struct DiscoverySpawnConfig {
     pub subscription_subnets: HashSet<u64>,
     pub attestation_committee_count: u64,
     pub bootnodes: Vec<Bootnode>,
-    /// IP address to advertise in the ENR. Defaults to `bind_ip` when unset,
-    /// which is undialable if `bind_ip` is the wildcard `0.0.0.0`.
+    /// IP address to advertise in the ENR. Unset or unspecified, the address
+    /// of the last record this node served (`spawn_discovery`'s `previous`)
+    /// when [`resumes_address`] takes it, else `bind_ip`, which is undialable
+    /// if it is the wildcard `0.0.0.0`.
     pub advertise_ip: Option<IpAddr>,
     /// Connected-peer count above which the dial loop stops dialing. Defaults to
     /// [`DEFAULT_DISCOVERY_TARGET_PEERS`]; a target of 0 leaves the dial loop
@@ -142,6 +162,10 @@ pub struct SpawnedDiscovery {
     /// candidate, a report for each connection opened and closed, and the
     /// subnet hunt's queries.
     pub handle: DiscoveryHandle,
+    /// The same server as an actor, which `handle` does not expose: what the
+    /// P2P actor stops it through as it stops itself
+    /// ([`DiscoveryState::stop_server`](dial::DiscoveryState::stop_server)).
+    pub(crate) server: ActorRef<DiscoveryServer>,
     /// A clone of the admission policy discovery runs. Clones share their
     /// policy and their [`DialTargets`](admission::DialTargets), so this is
     /// both how a fork boundary moves what discovery admits and how the dial
@@ -181,7 +205,8 @@ pub struct SpawnedDiscovery {
 /// `previous` is the record this node last served, kept in its data directory
 /// (`Store::local_enr`), or `None` on a first start. A start that names no
 /// address of its own takes that record's, and every start signs above its
-/// `seq`: see [`resumes_address`] and [`enr::carried_over`].
+/// `seq`: see [`resumes_address`] and [`enr::carried_over`]. A `previous` at a
+/// `seq` with no room above it is [`DiscoveryError::EnrSeqExhausted`].
 pub async fn spawn_discovery(
     config: DiscoverySpawnConfig,
     lookup_target: usize,
@@ -198,7 +223,14 @@ pub async fn spawn_discovery(
         })?;
     let bound = socket.local_addr().map_err(DiscoveryError::SocketAddr)?;
 
-    let configured_ip = config.advertise_ip.unwrap_or(config.bind_ip);
+    // An unspecified advertise IP names no address, so it counts as unset.
+    // Kept as given, `::` on an IPv4 socket would be published in the wrong
+    // family, and discv5's IP voting, which ignores a vote whose family
+    // differs from the local address, could never replace it.
+    let configured_ip = config
+        .advertise_ip
+        .filter(|ip| !unspecified_as_published(*ip))
+        .unwrap_or(config.bind_ip);
     let carried = previous
         .as_ref()
         .map(|record| enr::carried_over(record, &signer))
@@ -275,6 +307,7 @@ pub async fn spawn_discovery(
         local_node: local_node.clone(),
         signer: params.signer,
         saved_seq: AtomicU64::new(0),
+        tick_saves_not_before: Mutex::new(None),
     };
 
     let server = DiscoveryServer::spawn(
@@ -297,7 +330,9 @@ pub async fn spawn_discovery(
             // predictor keeps discv5's PONG voting from overwriting it, which is
             // the whole point of having said it. An unspecified one (`0.0.0.0`,
             // `::`, `::ffff:0.0.0.0`) names no address, so voting stays on to
-            // find one, as it does with no advertise IP at all.
+            // find one, as it does with no advertise IP at all. Keyed on the
+            // operator's flag, not on `advertise_ip`: an address resumed from
+            // the last record is a starting point voting may still replace.
             nat_extip_set: config
                 .advertise_ip
                 .is_some_and(|ip| !unspecified_as_published(ip)),
@@ -312,7 +347,7 @@ pub async fn spawn_discovery(
     // We have the running server in hand, so the publish is unconditional and its
     // "already set" answer cannot be anything but true.
     let discovery = DiscoveryHandle::new();
-    discovery.set(server);
+    discovery.set(server.clone());
 
     info!(enr = %startup_enr, "Local ENR");
     if let Some(ip) = resumed_ip {
@@ -332,6 +367,7 @@ pub async fn spawn_discovery(
 
     Ok(SpawnedDiscovery {
         handle: discovery,
+        server,
         filter,
         local_enr,
         local_enr_writer,
@@ -393,6 +429,10 @@ pub(crate) struct LocalEnrWriter {
     /// The `seq` of the record last saved to the data directory, 0 before the
     /// first save. See [`Self::unsaved_record`].
     saved_seq: AtomicU64,
+    /// The earliest a dial tick may try again after a save that failed, or
+    /// `None` when the last save went through. See
+    /// [`dial::save_served_enr_on_tick`].
+    tick_saves_not_before: Mutex<Option<Instant>>,
 }
 
 impl LocalEnrWriter {
@@ -459,9 +499,30 @@ impl LocalEnrWriter {
         unsaved.then(|| served.record.clone())
     }
 
-    /// Note that the record at `seq` is the one now saved.
+    /// Note that the record at `seq` is the one now saved, which ends any
+    /// hold an earlier failed save put on dial-tick saves.
     pub(crate) fn mark_saved(&self, seq: u64) {
         self.saved_seq.store(seq, Ordering::Relaxed);
+        *self.lock_tick_saves_not_before() = None;
+    }
+
+    /// Hold dial-tick saves back until `not_before`, after a save that failed.
+    pub(crate) fn hold_tick_saves_until(&self, not_before: Instant) {
+        *self.lock_tick_saves_not_before() = Some(not_before);
+    }
+
+    /// Whether a failed save still holds back a dial tick at `now`.
+    pub(crate) fn tick_saves_held_at(&self, now: Instant) -> bool {
+        self.lock_tick_saves_not_before()
+            .is_some_and(|not_before| now < not_before)
+    }
+
+    fn lock_tick_saves_not_before(&self) -> MutexGuard<'_, Option<Instant>> {
+        // The guarded value is a plain `Option<Instant>`, which a panicking
+        // holder cannot leave half-written.
+        self.tick_saves_not_before
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The record discovery serves right now, for tests outside this module
@@ -476,12 +537,13 @@ impl LocalEnrWriter {
 /// one to advertise.
 ///
 /// Only when this start names none. `configured` is `--discovery.advertise-ip`
-/// or else the bind address, and an address the operator gave stands. Without
-/// one the record would start at `0.0.0.0`, and since it is newer than the
-/// record peers hold from the previous run, they would swap a record they can
-/// dial for one they cannot until IP voting had settled again. Starting from
-/// the last address avoids that, and costs nothing when the address has
-/// changed: voting is on in this case and replaces it as it would at runtime.
+/// when it names an address, or else the bind address, and an address the
+/// operator gave stands. Without one the record would start at `0.0.0.0`, and
+/// since it is newer than the record peers hold from the previous run, they
+/// would swap a record they can dial for one they cannot until IP voting had
+/// settled again. Starting from the last address avoids that, and costs
+/// nothing when the address has changed: voting is on in this case and
+/// replaces it as it would at runtime.
 ///
 /// And only within the family the discovery socket is bound on, since a
 /// record advertising the other one names an address this node cannot answer
@@ -506,6 +568,7 @@ mod tests {
     use ethrex_p2p::peer_filter::PeerFilter;
     use ethrex_p2p::types::NodeRecord;
     use ethrex_rlp::decode::RLPDecode;
+    use ethrex_rlp::encode::RLPEncode;
     use libssz::SszDecode;
     use std::net::Ipv4Addr;
 
@@ -531,6 +594,22 @@ mod tests {
     async fn spawn(config: DiscoverySpawnConfig) -> Result<SpawnedDiscovery, DiscoveryError> {
         let lookup_target = config.target_peers;
         spawn_discovery(config, lookup_target, None).await
+    }
+
+    /// An `eth2` entry other than the one `config` starts on, as a fork
+    /// boundary moves it to.
+    fn new_fork_id() -> EnrForkId {
+        EnrForkId {
+            fork_digest: [0x8c, 0x9f, 0x62, 0xfe],
+            next_fork_version: [0x06, 0x00, 0x00, 0x00],
+            next_fork_epoch: enr::FAR_FUTURE_EPOCH,
+        }
+    }
+
+    /// The `eth2` entry a record carries.
+    fn eth2_of(record: &NodeRecord) -> EnrForkId {
+        let raw = record.pairs().extra(ETH2_ENR_KEY).expect("eth2 entry");
+        EnrForkId::from_ssz_bytes(&raw).expect("a valid ENRForkID")
     }
 
     fn decode_enr(local_enr: &str) -> NodeRecord {
@@ -586,47 +665,144 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_fork_id_is_what_discovery_serves_next() {
-        let handle = spawn(config(0, None)).await.expect("discovery spawns");
-        let before = decode_enr(&handle.local_enr.current().expect("the served ENR encodes"));
-        let next = EnrForkId {
-            fork_digest: [0x8c, 0x9f, 0x62, 0xfe],
-            next_fork_version: [0x06, 0x00, 0x00, 0x00],
-            next_fork_epoch: enr::FAR_FUTURE_EPOCH,
-        };
+        let config = config(0, None);
+        let committee_count = config.attestation_committee_count;
+        let handle = spawn(config).await.expect("discovery spawns");
+        let before = handle.local_enr_writer.served_record();
+        let advertised_before = handle.local_enr.advertised();
+        let next = new_fork_id();
 
         handle.local_enr_writer.publish_fork_id(&next);
 
-        let after = decode_enr(&handle.local_enr.current().expect("the served ENR encodes"));
-        let eth2 = after.pairs().extra(ETH2_ENR_KEY).expect("eth2 entry");
-        assert_eq!(EnrForkId::from_ssz_bytes(&eth2).unwrap(), next);
+        let after = handle.local_enr_writer.served_record();
+        assert_eq!(eth2_of(&after), next);
         // One edit, one bump: peers learn of the edit from the higher `seq` in
         // our next PING or PONG.
         assert_eq!(after.seq, before.seq + 1);
         assert!(after.verify_signature(), "re-signed with the node key");
-        // Nothing else a peer judges us by moved.
+        // Nothing else a peer judges or dials us by moved.
         for key in [enr::ATTNETS_ENR_KEY, enr::QUIC_ENR_KEY] {
             assert_eq!(after.pairs().extra(key), before.pairs().extra(key));
         }
+        assert_eq!(after.pairs().tcp_port, before.pairs().tcp_port);
         assert_eq!(after.pairs().ip, before.pairs().ip);
         assert_eq!(after.pairs().udp_port, before.pairs().udp_port);
-        // A peer already on the new digest admits the record.
-        handle.filter.set_fork_id(next, Vec::new());
-        assert!(handle.filter.accepts(&after));
+        assert_eq!(after.pairs().secp256k1, before.pairs().secp256k1);
+        // What the Beacon API reads is the edited record, in EIP-778's
+        // unpadded text form, at the addresses it advertised before.
+        let advertised = handle.local_enr.advertised();
+        assert!(!advertised.enr.contains('='), "{}", advertised.enr);
+        // Compared encoded: the wire form sorts the entries, while the edited
+        // record keeps the one it replaced last, so the structs may differ in
+        // order alone.
+        assert_eq!(
+            decode_enr(&advertised.enr).encode_to_vec(),
+            after.encode_to_vec()
+        );
+        assert_ne!(advertised.enr, advertised_before.enr);
+        assert_eq!(advertised.p2p_addresses, advertised_before.p2p_addresses);
+        assert_eq!(
+            advertised.discovery_addresses,
+            advertised_before.discovery_addresses
+        );
+        // A peer already on the new digest admits the record, where it
+        // rejected the startup one; a peer still on the old digest now rejects
+        // it.
+        let on_new = LeanFilter::new(next, committee_count);
+        assert!(on_new.accepts(&after));
+        assert!(!on_new.accepts(&before));
+        assert!(!handle.filter.accepts(&after));
     }
 
     #[tokio::test]
     async fn republishing_the_served_fork_id_leaves_the_record_alone() {
         let handle = spawn(config(0, None)).await.expect("discovery spawns");
-        let before = handle.local_enr.current().expect("the served ENR encodes");
+        let before = handle.local_enr_writer.served_record();
 
         // `config` publishes `EnrForkId::local()`, and `transition::apply`
         // offers the entry on every call, boundary or not.
         handle.local_enr_writer.publish_fork_id(&EnrForkId::local());
 
-        let after = handle.local_enr.current().expect("the served ENR encodes");
+        let after = handle.local_enr_writer.served_record();
         assert_eq!(
-            after, before,
-            "no edit, so no `seq` bump for peers to chase"
+            after.seq, before.seq,
+            "no edit, so no `seq` for peers to chase"
+        );
+        assert_eq!(
+            after.encode_to_vec(),
+            before.encode_to_vec(),
+            "the record is byte for byte the one served before"
+        );
+    }
+
+    /// Over real discv5 on loopback: a node started on one digest that moves to
+    /// another is found and admitted by a peer that only admits the new one.
+    /// The peer is seeded with the node's address and key alone, no record, so
+    /// the record it admits is the one discovery served it over UDP. Before the
+    /// served record could be edited, discovery answered from a private copy
+    /// of the startup record, which this peer rejects.
+    #[tokio::test]
+    async fn a_fork_id_update_is_served_to_new_discv5_peers() {
+        let new = new_fork_id();
+        // An advertised address of its own keeps IP voting off on both nodes,
+        // so nothing but the edit below moves either record's `seq`.
+        let loopback = Some(IpAddr::from(Ipv4Addr::LOCALHOST));
+
+        let node = spawn(config(0, loopback))
+            .await
+            .expect("the node's discovery spawns");
+        let startup = node.local_enr_writer.served_record();
+        let startup_enr = startup.enr_url().expect("the startup ENR encodes");
+        assert_eq!(eth2_of(&startup), EnrForkId::local());
+        node.local_enr_writer.publish_fork_id(&new);
+        let node_id = Node::from_enr(&startup).expect("a valid node").node_id();
+
+        let mut peer_config = config(0, loopback);
+        peer_config.fork_id = new;
+        peer_config.bootnodes = crate::parse_enrs(vec![startup_enr]);
+        assert_eq!(peer_config.bootnodes.len(), 1, "the node seeds the peer");
+        let committee_count = peer_config.attestation_committee_count;
+        let peer = spawn(peer_config)
+            .await
+            .expect("the peer's discovery spawns");
+        // Judged by a filter of its own, so the peer's map of filed dial
+        // targets only ever sees what discovery hands it.
+        assert!(
+            !LeanFilter::new(new, committee_count).accepts(&startup),
+            "the peer must reject the startup record for this test to tell"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let fetched = loop {
+            // Only records discovery has not written off, which a record its
+            // filter rejected would be.
+            let held = peer
+                .handle
+                .records_matching(move |record| {
+                    Node::from_enr(record).is_ok_and(|held| held.node_id() == node_id)
+                })
+                .await;
+            if let Some(record) = held.into_iter().next()
+                && peer.filter.is_filed(&node_id)
+            {
+                break record;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the peer never fetched and admitted the node's record over discv5"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        assert_eq!(fetched.seq, startup.seq + 1);
+        assert_eq!(eth2_of(&fetched), new);
+        assert_eq!(
+            fetched.encode_to_vec(),
+            node.local_enr_writer.served_record().encode_to_vec()
+        );
+        assert!(
+            peer.filter.dial_target_for(&node_id).is_some(),
+            "the peer admits it, and would dial it"
         );
     }
 
@@ -646,7 +822,10 @@ mod tests {
         // `--discovery.advertise-ip` and bound to the wildcard. The last run's
         // record had the address IP voting found.
         let voted = IpAddr::from(Ipv4Addr::new(203, 0, 113, 7));
-        let restart = config(0, Some(IpAddr::from(Ipv4Addr::UNSPECIFIED)));
+        let restart = DiscoverySpawnConfig {
+            bind_ip: IpAddr::from(Ipv4Addr::UNSPECIFIED),
+            ..config(0, Some(IpAddr::from(Ipv4Addr::UNSPECIFIED)))
+        };
         let signer = SecretKey::from_slice(&restart.node_key).expect("a valid key");
         let last = enr::build_local_enr(&LocalEnrParams {
             signer,
@@ -692,6 +871,25 @@ mod tests {
 
         let served = decode_enr(&handle.local_enr.current().expect("the served ENR encodes"));
         assert_eq!(enr::read_ip(served.pairs()), Some(named));
+    }
+
+    #[tokio::test]
+    async fn an_unspecified_advertise_ip_falls_back_to_the_bind_address() {
+        // `--discovery.advertise-ip ::` on the IPv4 wildcard socket, with no
+        // last record to start from. `::` names no address, so the record
+        // starts at the bind address, in the socket's family, as with the flag
+        // unset, rather than publishing `::` as an `ip6` entry that IP voting,
+        // which ignores a vote of the other family, could never replace.
+        let first_start = DiscoverySpawnConfig {
+            bind_ip: IpAddr::from(Ipv4Addr::UNSPECIFIED),
+            ..config(0, Some(IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED)))
+        };
+
+        let handle = spawn(first_start).await.expect("discovery spawns");
+
+        let served = decode_enr(&handle.local_enr.current().expect("the served ENR encodes"));
+        assert_eq!(served.pairs().ip, Some(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(served.pairs().ip6, None);
     }
 
     #[test]
