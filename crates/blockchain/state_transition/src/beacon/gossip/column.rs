@@ -697,20 +697,23 @@ fn queue_unless_forged(
     }
 }
 
-/// Whether the cached head state vouches for `signed_header`: it carries the
-/// signature of the validator it names, and where the head state's lookahead
-/// has fixed the proposer of its slot ([`precheck::fixed_proposer`]), that
-/// validator is the one. `false` with no cached head state, or for a
-/// proposer index its registry does not hold.
+/// Whether the cached head state vouches for `signed_header`: its slot is
+/// not before the head state's epoch, it carries the signature of the
+/// validator it names, and where the head state's lookahead has fixed the
+/// proposer of its slot ([`precheck::fixed_proposer`]), that validator is the
+/// one. `false` with no cached head state, for a slot before its epoch, or
+/// for a proposer index its registry does not hold.
 ///
 /// For the chain actor's parking bound, which counts the roots of headers
 /// nobody vouched for. Inside the lookahead only the slot's proposer can earn
-/// the exemption. Outside it (a follower behind the tip, whose head state's
+/// the exemption. Past its end (a follower behind the tip, whose head state's
 /// lookahead ends before the slot), the slot's proposer cannot be told from
 /// the head state, so any validator's signature earns it, and the chain
-/// actor allows one exempt root per validator and slot. The proposer
-/// comparison runs before the signature check, so a header naming another
-/// validator inside the lookahead costs no BLS verification.
+/// actor allows one exempt root past the bound per validator and slot. A
+/// slot before the window is not vouched for at all: its proposer is not in
+/// the head state's lookahead either, and an honest block there is already
+/// behind the head. The slot and proposer comparisons run before the
+/// signature check, so a header they refuse costs no BLS verification.
 pub fn header_signed_per_head_state(
     store: &Store,
     signed_header: &SignedBeaconBlockHeader,
@@ -721,8 +724,10 @@ pub fn header_signed_per_head_state(
         .and_then(|head| store.cached_state(CacheKey::BlockState(head)));
     head_state.is_some_and(|state| {
         let header = &signed_header.message;
-        let entitled = precheck::fixed_proposer(&state, header.slot)
-            .is_none_or(|expected| expected == header.proposer_index);
+        let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(state.slot()));
+        let entitled = header.slot >= window_start
+            && precheck::fixed_proposer(&state, header.slot)
+                .is_none_or(|expected| expected == header.proposer_index);
         entitled && header_signature_is_valid(signed_header, &state, &store.config()).is_ok()
     })
 }
@@ -1367,6 +1372,19 @@ mod tests {
         assert!(!header_signed_per_head_state(
             &store,
             &forged.signed_block_header
+        ));
+        // Before the head state's epoch the lookahead names nobody either,
+        // and no signature earns the exemption there.
+        let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(head_state.slot()));
+        let past = signed(
+            sidecar(window_start - 1, other, 0),
+            &head_state,
+            &config,
+            other,
+        );
+        assert!(!header_signed_per_head_state(
+            &store,
+            &past.signed_block_header
         ));
     }
 

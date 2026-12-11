@@ -4993,6 +4993,18 @@ impl Store {
         }
     }
 
+    /// Whether [`Self::read_back_gossip_state`] would give `root`'s state, or
+    /// try to, if asked now: it is kept, a read of it has room for one more
+    /// waiting check, or no read is under way and the pace has passed. For a
+    /// caller with costly checks to make before asking, to skip them when
+    /// the answer would be no anyway. Only a hint: the read decides again.
+    pub fn gossip_read_open(&self, root: &H256, pace: std::time::Duration) -> bool {
+        !matches!(
+            self.gossip_reads.lock().admit(root, pace),
+            ReadAdmission::Refused
+        )
+    }
+
     /// `root`'s post-state for a gossip check, read back from storage by
     /// `read` when it is not kept already, or `None` when no read is allowed
     /// or `read` finds nothing. Shared by every clone of this store.
@@ -5021,14 +5033,10 @@ impl Store {
         read: impl FnOnce() -> Option<Arc<BeaconState>>,
     ) -> Option<Arc<BeaconState>> {
         let mut reads = self.gossip_reads.lock();
-        if let Some(state) = reads.kept_for(&root) {
-            return Some(state);
-        }
-        match reads.running {
-            Some(running) if running == root => {
-                if reads.waiting >= MAX_GOSSIP_READ_WAITERS {
-                    return None;
-                }
+        match reads.admit(&root, pace) {
+            ReadAdmission::Kept(state) => return Some(state),
+            ReadAdmission::Refused => return None,
+            ReadAdmission::Wait => {
                 reads.waiting += 1;
                 let (mut reads, _) = self
                     .gossip_reads
@@ -5040,11 +5048,7 @@ impl Store {
                 reads.waiting -= 1;
                 return reads.kept_for(&root);
             }
-            Some(_) => return None,
-            None => {}
-        }
-        if reads.last_read.is_some_and(|at| at.elapsed() < pace) {
-            return None;
+            ReadAdmission::Lead => {}
         }
         reads.running = Some(root);
         drop(reads);
@@ -7800,7 +7804,36 @@ impl GossipReads {
     }
 }
 
+/// What [`GossipReadState::admit`] lets a check asking for a root do.
+enum ReadAdmission {
+    /// The root's state is kept: take it.
+    Kept(Arc<BeaconState>),
+    /// The root is being read and has room for another waiting check.
+    Wait,
+    /// No read is under way and the pace has passed: read it.
+    Lead,
+    /// Another root is being read, the waiting room is full, or the pace
+    /// has not passed.
+    Refused,
+}
+
 impl GossipReadState {
+    /// The one place the rules of [`Store::read_back_gossip_state`] are
+    /// decided, for it and [`Store::gossip_read_open`] alike.
+    fn admit(&self, root: &H256, pace: std::time::Duration) -> ReadAdmission {
+        if let Some(state) = self.kept_for(root) {
+            return ReadAdmission::Kept(state);
+        }
+        match self.running {
+            Some(running) if running == *root && self.waiting < MAX_GOSSIP_READ_WAITERS => {
+                ReadAdmission::Wait
+            }
+            Some(_) => ReadAdmission::Refused,
+            None if self.last_read.is_some_and(|at| at.elapsed() < pace) => ReadAdmission::Refused,
+            None => ReadAdmission::Lead,
+        }
+    }
+
     fn kept_for(&self, root: &H256) -> Option<Arc<BeaconState>> {
         self.kept
             .as_ref()
@@ -12892,6 +12925,36 @@ mod tests {
         assert!(leader.join().unwrap().is_some());
         assert!(joiner.join().unwrap().is_some());
         assert!(store.gossip_loaded_state(&root).is_some());
+    }
+
+    /// The pre-check answers as the read would: open for a kept root, for
+    /// the root being read while there is room to wait, and for a new root
+    /// once the pace has passed; closed otherwise.
+    #[test]
+    fn a_gossip_read_open_answers_as_the_read_would() {
+        let store = Store::test_store();
+        let hour = std::time::Duration::from_secs(3600);
+        let none = std::time::Duration::ZERO;
+        let kept = H256::repeat_byte(1);
+        let running = H256::repeat_byte(2);
+        let other = H256::repeat_byte(3);
+
+        assert!(store.gossip_read_open(&other, hour));
+        store
+            .read_back_gossip_state(kept, hour, || Some(Arc::new(beacon_test_state(5))))
+            .expect("read");
+        assert!(store.gossip_read_open(&kept, hour));
+        assert!(!store.gossip_read_open(&other, hour), "paced");
+        assert!(store.gossip_read_open(&other, none));
+
+        store.gossip_reads.lock().running = Some(running);
+        assert!(store.gossip_read_open(&running, none));
+        assert!(
+            !store.gossip_read_open(&other, none),
+            "another root is read"
+        );
+        store.gossip_reads.lock().waiting = MAX_GOSSIP_READ_WAITERS;
+        assert!(!store.gossip_read_open(&running, none), "no room to wait");
     }
 
     /// Past [`MAX_GOSSIP_READ_WAITERS`] waiting on a read, a check for the

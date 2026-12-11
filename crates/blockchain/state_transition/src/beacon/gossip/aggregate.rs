@@ -570,25 +570,26 @@ fn cached_registry_state(store: &Store) -> Option<Arc<BeaconState>> {
 ///
 /// Reading a state back means rebuilding it from a snapshot and its diffs,
 /// before the aggregate's own checks can run against it. So it is gated, to
-/// keep a peer from making this node rebuild states at will:
+/// keep a peer from making this node rebuild states at will, cheapest gate
+/// first, so an aggregate no read would be allowed for costs no BLS check:
 ///
+/// - One root is read back at a time, and a new root at most once per `pace`
+///   ([`Store::read_back_gossip_state`], asked ahead through
+///   [`Store::gossip_read_open`]). A check for the root already being read
+///   waits for that read (a few at once, briefly) and takes its outcome, so
+///   the burst of aggregates one block gets shares one read.
+/// - Fork choice's block index puts the vote block on the aggregate's
+///   target's chain ([`on_fork_choice_chain`]), a rule otherwise answered
+///   from the state read back, in a walk of a few point reads. The target's
+///   epoch is the vote's, in the clock's current or previous epoch
+///   ([`cheap_checks`]), so only blocks fork choice still holds, on a branch
+///   reaching a recent epoch, qualify; a pruned or finalized-away root is
+///   never rebuilt. A root refused there does not spend the pace.
 /// - The aggregator's two signatures verify, against a cached state's
 ///   registry ([`cached_registry_state`]). A validator's pubkey never changes
 ///   once its index is assigned, so a real aggregator passes; a message that
 ///   fails is left ignored rather than rejected, since that registry is not
 ///   the vote state's. A load therefore takes a validator's key to cause.
-/// - One root is read back at a time, and a new root at most once per `pace`
-///   ([`Store::read_back_gossip_state`]). A check for the root already being
-///   read waits for that read (a few at once, briefly) and takes its
-///   outcome, so the burst of aggregates one block gets shares one read.
-/// - The read itself first has fork choice's block index put the vote block
-///   on the aggregate's target's chain ([`on_fork_choice_chain`]), a rule
-///   otherwise answered from the state read back, in a walk of a few point
-///   reads. The target's epoch is the vote's, in the clock's current or
-///   previous epoch ([`cheap_checks`]), so only blocks fork choice still
-///   holds, on a branch reaching a recent epoch, qualify; a pruned or
-///   finalized-away root is never rebuilt. A root refused there is not
-///   rebuilt, and does not spend the pace.
 ///
 /// So a validator key can make the node rebuild at most one state per
 /// `pace`, and only of a block fork choice holds.
@@ -610,6 +611,12 @@ pub fn recheck_with_evicted_state(
         return stateful_checks(store, aggregate);
     }
 
+    // The cheap gates first, so an aggregate no read would be allowed for
+    // costs no BLS check: whether a read could happen now, then the chain
+    // walk's few point reads.
+    if !store.gossip_read_open(&root, pace) || !on_fork_choice_chain(store, aggregate) {
+        return Err(unavailable);
+    }
     let Some(registry) = cached_registry_state(store) else {
         return Err(unavailable);
     };
@@ -618,12 +625,7 @@ pub fn recheck_with_evicted_state(
         return Err(unavailable);
     }
 
-    let read = || {
-        if !on_fork_choice_chain(store, aggregate) {
-            return None;
-        }
-        store.get_state_without_caching(&root).ok().flatten()
-    };
+    let read = || store.get_state_without_caching(&root).ok().flatten();
     let Some(state) = store.read_back_gossip_state(root, pace, read) else {
         return Err(unavailable);
     };

@@ -153,9 +153,22 @@ where
         }
     }
 
-    let mut decoder = snap::read::FrameDecoder::new(frame.as_slice());
-    let mut uncompressed = vec![0; expected_uncompressed_size];
-    io::Read::read_exact(&mut decoder, &mut uncompressed)?;
+    // Grown with what the decoder produces, as the compressed frame is with
+    // what arrives: the lengths above are the peer's claims (the size prefix,
+    // each block's own header), and a buffer sized on them would be committed
+    // before a byte of it is shown to decompress.
+    let decoder = snap::read::FrameDecoder::new(frame.as_slice());
+    let mut uncompressed = Vec::new();
+    io::Read::read_to_end(
+        &mut io::Read::take(decoder, expected_uncompressed_size as u64),
+        &mut uncompressed,
+    )?;
+    if uncompressed.len() < expected_uncompressed_size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "snappy frame decompressed to less than its declared size",
+        ));
+    }
 
     Ok((uncompressed, frame.len()))
 }
@@ -544,6 +557,35 @@ mod tests {
         assert!(
             peak < 64 * 1024,
             "{peak} bytes held for a chunk that sent 16 of its {declared}"
+        );
+    }
+
+    /// A size prefix declaring the largest payload, then one chunk of a few
+    /// bytes whose block header claims all of it, must fail without the
+    /// declared size ever being allocated: the uncompressed buffer grows with
+    /// what the frame decompresses to, not with what it says it will.
+    #[test]
+    fn a_claimed_uncompressed_size_is_not_allocated_before_it_decompresses() {
+        let mut size_buf = [0; 5];
+        let mut wire = encode_varint(MAX_PAYLOAD_SIZE as u32, &mut size_buf).to_vec();
+        // A compressed-data chunk: a 4-byte checksum, then a raw snappy block
+        // whose length header claims MAX_PAYLOAD_SIZE, and a few bytes of it.
+        let mut block = vec![0; 4];
+        block.extend_from_slice(encode_varint(MAX_PAYLOAD_SIZE as u32, &mut size_buf));
+        block.extend_from_slice(&[0xaa; 8]);
+        wire.push(0x00);
+        wire.extend_from_slice(&(block.len() as u32).to_le_bytes()[..3]);
+        wire.extend_from_slice(&block);
+
+        let mut decoded = None;
+        let peak = probe::peak_during(|| {
+            decoded = Some(block_on(decode_payload(&mut Cursor::new(wire.clone()))));
+        });
+
+        assert!(decoded.expect("ran").is_err());
+        assert!(
+            peak < 1024 * 1024,
+            "{peak} bytes held for a frame that decompresses to nothing"
         );
     }
 
