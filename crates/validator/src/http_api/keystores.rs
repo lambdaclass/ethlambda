@@ -120,7 +120,7 @@ pub struct StatusResponse {
     pub data: Vec<KeyStatus>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct KeyStatus {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -351,10 +351,11 @@ pub async fn import(
     // can change between this read and those inserts; nothing this request
     // does adds a remote entry either, so the set stays true to its end.
     //
-    // Beside them, the keys this process already signs with from a local
-    // keystore, which gains each key this request saves, so the second copy
-    // of a key named twice finds the first.
-    let (mut held_remotely, mut held_locally): (HashSet<BlsPubkey>, HashSet<BlsPubkey>) = {
+    // Beside them, the keys this process signed with from a local keystore
+    // before this request. The keys the request saves are kept apart, in
+    // `saved_here`, so the second copy of a key named twice finds the first
+    // without being taken for a key already held (see `Prepared::Repeat`).
+    let (mut held_remotely, held_locally): (HashSet<BlsPubkey>, HashSet<BlsPubkey>) = {
         let store = context.store.read().await;
         (
             store
@@ -371,6 +372,7 @@ pub async fn import(
             .filter(|(_, definition)| definition.signing.is_remote())
             .map(|(pubkey, _)| pubkey),
     );
+    let mut saved_here = HashSet::new();
     let mut prepared = Vec::with_capacity(request.keystores.len());
     for (position, json) in request.keystores.iter().enumerate() {
         let password = request.passwords.get(position).map(String::as_str);
@@ -378,12 +380,13 @@ pub async fn import(
             &context,
             &held_remotely,
             &held_locally,
+            &saved_here,
             &mut definitions,
             json,
             password,
         );
-        if let Ok((pubkey, _, _, _)) = &result {
-            held_locally.insert(*pubkey);
+        if let Ok(Prepared::Saved((pubkey, _, _, _))) = &result {
+            saved_here.insert(*pubkey);
         }
         prepared.push(result);
     }
@@ -398,7 +401,10 @@ pub async fn import(
     // the definitions guard, so a concurrent delete cannot interleave.
     let persisted: Vec<BlsPubkey> = prepared
         .iter()
-        .filter_map(|result| result.as_ref().ok().map(|(pubkey, _, _, _)| *pubkey))
+        .filter_map(|result| match result {
+            Ok(Prepared::Saved((pubkey, _, _, _))) => Some(*pubkey),
+            _ => None,
+        })
         .collect();
     // Nothing to register for a request that saved no key.
     let registration = if persisted.is_empty() {
@@ -459,11 +465,11 @@ pub async fn import(
             }
             let files: Vec<(BlsPubkey, &Overwritten)> = prepared
                 .iter()
-                .filter_map(|result| {
-                    result
-                        .as_ref()
-                        .ok()
-                        .map(|(pubkey, _, overwritten, _)| (*pubkey, overwritten))
+                .filter_map(|result| match result {
+                    Ok(Prepared::Saved((pubkey, _, overwritten, _))) => {
+                        Some((*pubkey, overwritten))
+                    }
+                    _ => None,
                 })
                 .collect();
             undo_import(&context, &mut definitions, &added, &replaced, &files)
@@ -488,11 +494,15 @@ pub async fn import(
     // could run in between: it would find the key on disk but not in memory,
     // remove it and answer `deleted`, and the insert below would then load a
     // key the operator was told is gone.
+    //
+    // A repeated keystore follows the copy before it, which `prepared` always
+    // holds earlier: `answered` keeps each saved key's status for it.
     let mut store = context.store.write().await;
+    let mut answered: HashMap<BlsPubkey, KeyStatus> = HashMap::new();
     let data = prepared
         .into_iter()
         .map(|result| match (result, &registration) {
-            (Ok((pubkey, secret, _, overrides)), Ok(_)) => {
+            (Ok(Prepared::Saved((pubkey, secret, _, overrides))), Ok(_)) => {
                 let status = finish_import(&mut store, &secret);
                 // The file holds this key's entry, enabled, with these
                 // overrides, so the settings must hold them too. For an entry
@@ -518,13 +528,25 @@ pub async fn import(
                         doppelganger.register_now(pubkey, &context.clock);
                     }
                 }
+                answered.insert(pubkey, status.clone());
                 status
             }
-            (Ok((pubkey, _, _, _)), Err(err)) => unregistered_status(
-                before.contains_key(&pubkey),
-                Undone::of(&rolled_back, &pubkey),
-                err,
-            ),
+            (Ok(Prepared::Saved((pubkey, _, _, _))), Err(err)) => {
+                let status = unregistered_status(
+                    before.contains_key(&pubkey),
+                    Undone::of(&rolled_back, &pubkey),
+                    err,
+                );
+                answered.insert(pubkey, status.clone());
+                status
+            }
+            (Ok(Prepared::Repeat(pubkey)), _) => match answered.get(&pubkey) {
+                Some(first) if first.status == "imported" => KeyStatus::duplicate(),
+                Some(first) => first.clone(),
+                None => KeyStatus::error(
+                    "not imported: the earlier copy of this keystore in the request has no answer",
+                ),
+            },
             (Err(status), _) => status,
         })
         .collect();
@@ -737,16 +759,32 @@ fn remove_if_present(path: &Path) -> crate::Result<()> {
 /// entry carries, which are seeded once the key is in the store.
 type Persisted = (BlsPubkey, Zeroizing<[u8; 32]>, Overwritten, Overrides);
 
+/// A keystore of an import that `prepare_import` did not refuse.
+// `Saved` is the usual answer and lives only as long as its request; boxing
+// it would allocate per key to shrink a value that never stays around.
+#[allow(clippy::large_enum_variant)]
+enum Prepared {
+    /// Its key reached the disk and waits on its registration.
+    Saved(Persisted),
+    /// The key of an earlier keystore of the same request, which reached the
+    /// disk: nothing is written for this one. It answers once that copy has,
+    /// `duplicate` if the copy was imported and the copy's own `error`
+    /// otherwise. Not judged `duplicate` up front, since a failed
+    /// registration undoes the copy, and the key is then held nowhere.
+    Repeat(BlsPubkey),
+}
+
 /// Decrypt one keystore and persist it to disk: everything an import can do
 /// before it needs the store's write lock and its slashing-protection record.
 fn prepare_import(
     context: &KeymanagerContext,
     held_remotely: &HashSet<BlsPubkey>,
     held_locally: &HashSet<BlsPubkey>,
+    saved_here: &HashSet<BlsPubkey>,
     definitions: &mut ValidatorDefinitions,
     json: &str,
     password: Option<&str>,
-) -> std::result::Result<Persisted, KeyStatus> {
+) -> std::result::Result<Prepared, KeyStatus> {
     let Some(password) = password else {
         return Err(KeyStatus::error("no password supplied for this keystore"));
     };
@@ -758,14 +796,19 @@ fn prepare_import(
     // A key a remote signer holds, by the file or by the store, is
     // `duplicate` here, the mirror of what `/eth/v1/remotekeys` answers for a
     // local one: neither route silently replaces the other's entry. So is a
-    // key this process already signs with from a local keystore, the
-    // specification's "already known" (an earlier keystore of this request
-    // included): it is left as it is, files, entry and settings. Judged
-    // before anything is written, so a `duplicate` never leaves files behind.
-    // A key the definitions file lists but this process does not run (a
-    // disabled entry, or one a failed delete left) is not held, and imports.
+    // key this process signed with from a local keystore before this
+    // request, the specification's "already known": it is left as it is,
+    // files, entry and settings. Judged before anything is written, so a
+    // `duplicate` never leaves files behind. A key the definitions file lists
+    // but this process does not run (a disabled entry, or one a failed delete
+    // left) is not held, and imports.
     if held_remotely.contains(&pubkey) || held_locally.contains(&pubkey) {
         return Err(KeyStatus::duplicate());
+    }
+    // A key an earlier keystore of this request saved is not held yet: its
+    // registration is still to come. Nothing is written for it again.
+    if saved_here.contains(&pubkey) {
+        return Ok(Prepared::Repeat(pubkey));
     }
 
     // Persisted before the key is reachable through the store: a validator
@@ -776,7 +819,7 @@ fn prepare_import(
     let (overwritten, overrides) =
         persist_import(context, definitions, &pubkey, json, password).map_err(KeyStatus::error)?;
 
-    Ok((pubkey, secret, overwritten, overrides))
+    Ok(Prepared::Saved((pubkey, secret, overwritten, overrides)))
 }
 
 /// What `persist_import` found at the two paths it writes, so an undone
@@ -2879,8 +2922,9 @@ mod tests {
     }
 
     /// The same keystore twice in one request, with the registration failing:
-    /// the second copy is a `duplicate` of the first and writes nothing, and
-    /// the undo of the first still ends with what was there before the
+    /// the second copy writes nothing and answers the first copy's `error`,
+    /// not `duplicate`, since the undo of the first leaves the key held
+    /// nowhere, and that undo still ends with what was there before the
     /// request.
     #[tokio::test]
     async fn a_failed_registration_restores_the_state_before_a_duplicated_import() {
@@ -2895,6 +2939,7 @@ mod tests {
         let mut context =
             context_with_dirs(Arc::new(RwLock::new(ValidatorStore::new())), dir.path());
         context.protection = crate::slashing_protection::SharedProtection::new(protection);
+        let store = context.store.clone();
 
         let (_, body) = send(
             router(context, TOKEN.to_string()),
@@ -2909,7 +2954,15 @@ mod tests {
         )
         .await;
         assert_eq!(body["data"][0]["status"], "error", "got {body}");
-        assert_eq!(body["data"][1]["status"], "duplicate", "got {body}");
+        assert_eq!(body["data"][1]["status"], "error", "got {body}");
+        let first = body["data"][0]["message"].as_str().expect("a message");
+        assert!(first.starts_with("not imported"), "got {body}");
+        assert_eq!(
+            body["data"][1]["message"].as_str(),
+            Some(first),
+            "the repeat carries the first copy's reason: {body}"
+        );
+        assert!(store.read().await.pubkeys().is_empty(), "not loaded");
         assert!(
             ValidatorDefinitions::open(dir.path())
                 .expect("opens")
@@ -2929,6 +2982,67 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "nothing was there before: {leftovers:?}"
+        );
+    }
+
+    /// A key this process held before the request is `duplicate` even when
+    /// the registration of another key in the same request fails: the undo
+    /// takes back what the request saved, and the held key was never part of
+    /// it, so it stays loaded and is still already known.
+    #[tokio::test]
+    async fn a_held_key_stays_a_duplicate_when_another_keys_registration_fails() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = ethlambda_types::beacon::primitives::Root::ZERO;
+        let protection =
+            crate::slashing_protection::SlashingProtection::open(dir.path(), root, &[], false)
+                .expect("opens with no keys");
+        let record = protection.path().expect("persisted").to_path_buf();
+        std::fs::remove_file(&record).expect("removes the record");
+        std::fs::create_dir(&record).expect("a directory in its place");
+        let secret = |seed: u8| {
+            let mut bytes = [0u8; 32];
+            bytes[31] = seed;
+            bytes
+        };
+        let (held, new) = (secret(31), secret(32));
+        let mut loaded = ValidatorStore::new();
+        let held_pubkey = loaded.insert_secret("test", &held).expect("loads");
+        let mut context = context_with_dirs(Arc::new(RwLock::new(loaded)), dir.path());
+        context.protection = crate::slashing_protection::SharedProtection::new(protection);
+        let store = context.store.clone();
+
+        let (_, body) = send(
+            router(context, TOKEN.to_string()),
+            authed(
+                "POST",
+                "/eth/v1/keystores",
+                serde_json::json!({
+                    "keystores": [
+                        build_test_keystore_json(&held, "pw"),
+                        build_test_keystore_json(&new, "pw"),
+                    ],
+                    "passwords": ["pw", "pw"],
+                }),
+            ),
+        )
+        .await;
+
+        assert_eq!(body["data"][0]["status"], "duplicate", "got {body}");
+        assert_eq!(body["data"][1]["status"], "error", "got {body}");
+        assert!(
+            body["data"][1]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("not imported"),
+            "got {body}"
+        );
+        assert_eq!(store.read().await.pubkeys(), vec![held_pubkey]);
+        assert!(
+            ValidatorDefinitions::open(dir.path())
+                .expect("opens")
+                .0
+                .is_empty(),
+            "the new key's entry is undone"
         );
     }
 
