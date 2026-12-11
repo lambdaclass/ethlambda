@@ -24,8 +24,8 @@
 //! A heze block is built by the same code. Heze keeps gloas's bid-centred
 //! block and changes three things this module touches: the body has no
 //! `eth1_data` or `deposits` (EIP-8015), and the execution requests, in the
-//! body's `parent_execution_requests` and in the envelope, carry two more
-//! lists (EIP-8483). So the requests travel as [`ProposalRequests`], the wider
+//! body's `parent_execution_requests` and in the envelope, carry three more
+//! lists (EIP-8483's two, EIP-8148's one). So the requests travel as [`ProposalRequests`], the wider
 //! of the two forks' containers, and the fork of the state a block is built on
 //! decides which fork's block, body and envelope come out, as
 //! [`ProposedBlock`] and the fork-tagged
@@ -37,6 +37,7 @@ use super::block_production::{Operations, pack_attestations};
 use super::bls;
 use super::config::Config;
 use super::error::{Error, Result, verify};
+use super::gossip::{execution_requests_within_limits, heze_requests_within_limits};
 use super::helpers::accessors::{
     ActiveBalanceCache, PubkeyIndexCache, get_beacon_proposer_index, get_current_epoch,
     get_randao_mix,
@@ -72,13 +73,13 @@ use ethlambda_types::beacon::{
 /// container, the wider of the two forks'. A gloas payload's requests convert
 /// into it losslessly ([`From`]), and come back out with
 /// [`gloas_requests`], which fails only for a value carrying a registration
-/// request, which no gloas payload has.
+/// or set sweep threshold request, which no gloas payload has.
 pub type ProposalRequests = heze::ExecutionRequests;
 
 /// `requests` as gloas's container, for a gloas block or envelope.
 fn gloas_requests(requests: &ProposalRequests) -> Result<ExecutionRequests> {
     requests.to_gloas().ok_or(Error::SpecAssert(
-        "a gloas payload carries no post-quantum registration request",
+        "a gloas payload carries no post-quantum registration or set sweep threshold request",
     ))
 }
 
@@ -184,11 +185,14 @@ pub fn gloas_payload_inputs(
 /// `get_execution_requests` (gloas `validator.md`, and heze's): the execution
 /// client's EIP-7685 request list into `fork`'s `ExecutionRequests`, as
 /// [`ProposalRequests`]. Gloas has five kinds; heze adds the two post-quantum
-/// registration kinds, which a gloas payload's list must not carry.
+/// registration kinds and the set sweep threshold kind, which a gloas
+/// payload's list must not carry.
 ///
-/// The types must be strictly ascending and no element empty, which is
-/// checked rather than trusted, since a list this node accepted would go into
-/// a bid its peers then reject.
+/// The types must be strictly ascending, no element empty, and every list
+/// within its per-payload limit (`verify_execution_requests_limits`, the
+/// lists being progressive and so unbounded by their type), which is checked
+/// rather than trusted, since a list this node accepted would go into a bid
+/// its peers then reject.
 pub fn parse_gloas_execution_requests(
     fork: ForkName,
     list: &[Vec<u8>],
@@ -234,9 +238,20 @@ pub fn parse_gloas_execution_requests(
                 requests.builder_pq_registrations =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }
+            constants::SWEEP_THRESHOLD_REQUEST_TYPE if fork == ForkName::Heze => {
+                requests.sweep_thresholds =
+                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
+            }
             _ => return Err(Error::SpecAssert("a known execution request type")),
         }
     }
+    // Heze's three lists are empty for a gloas list, which refuses their
+    // types above, so both bounds apply at either fork.
+    verify(
+        execution_requests_within_limits(&(&requests).into())
+            && heze_requests_within_limits(&requests),
+        "the execution requests are within their per-payload limits",
+    )?;
     Ok(requests)
 }
 
@@ -777,6 +792,11 @@ pub fn assemble_gloas_block(
 /// condition rather than calling it, because that function verifies the
 /// signature first and the producer has none to give yet: the proposer signs
 /// the envelope after this node hands it over.
+///
+/// It also bounds the request lists, which that function does not: gossip
+/// rejects an envelope past a per-payload limit
+/// (`verify_execution_requests_limits`), and so does the child block's
+/// `apply_parent_execution_payload`.
 fn check_envelope(
     post: &BeaconState,
     envelope: &containers::ExecutionPayloadEnvelope,
@@ -818,6 +838,20 @@ fn check_envelope(
     verify(
         envelope.execution_requests_root() == bid.execution_requests_root,
         "hash_tree_root(envelope.execution_requests) == bid.execution_requests_root",
+    )?;
+    let requests_within_limits = match envelope {
+        containers::ExecutionPayloadEnvelope::Gloas(envelope) => {
+            execution_requests_within_limits(&(&envelope.execution_requests).into())
+        }
+        containers::ExecutionPayloadEnvelope::Heze(envelope) => {
+            let requests = &envelope.execution_requests;
+            execution_requests_within_limits(&requests.into())
+                && heze_requests_within_limits(requests)
+        }
+    };
+    verify(
+        requests_within_limits,
+        "verify_execution_requests_limits(envelope.execution_requests)",
     )?;
     verify(
         payload.slot_number == post.slot(),
@@ -1632,10 +1666,15 @@ mod gloas_block_production_tests {
         assert!(parse(&[vec![0x7f, 0]]).is_err());
     }
 
-    /// Heze's list carries the two registration kinds after gloas's five; a
-    /// gloas payload's list must not.
+    /// Heze's list carries the two registration kinds and the sweep
+    /// threshold kind after gloas's five; a gloas payload's list must not.
     #[test]
     fn a_heze_request_list_round_trips_and_gloas_refuses_its_kinds() {
+        let sweep_threshold = heze::SetSweepThresholdRequest {
+            source_address: Default::default(),
+            validator_pubkey: Default::default(),
+            threshold: 128_000_000_000,
+        };
         let requests = ProposalRequests {
             builder_exits: vec![gloas::BuilderExitRequest::default()].into(),
             validator_pq_registrations: vec![heze::ValidatorPqRegistrationRequest {
@@ -1645,15 +1684,161 @@ mod gloas_block_production_tests {
             }]
             .into(),
             builder_pq_registrations: vec![heze::BuilderPqRegistrationRequest::default()].into(),
+            sweep_thresholds: vec![sweep_threshold.clone(), sweep_threshold].into(),
             ..Default::default()
         };
         let list = stf::heze::get_execution_requests_list(&requests);
-        assert_eq!(list.len(), 3);
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[3][0], constants::SWEEP_THRESHOLD_REQUEST_TYPE);
         assert_eq!(
             parse_gloas_execution_requests(ForkName::Heze, &list).unwrap(),
             requests
         );
         assert!(parse_gloas_execution_requests(ForkName::Gloas, &list).is_err());
+
+        // The sweep threshold kind alone is refused at gloas too.
+        let sweep_only = vec![list[3].clone()];
+        assert!(parse_gloas_execution_requests(ForkName::Gloas, &sweep_only).is_err());
+        // It must come after every other kind, carry data, and decode as
+        // whole 76-byte records.
+        let out_of_order = vec![list[3].clone(), list[2].clone()];
+        assert!(parse_gloas_execution_requests(ForkName::Heze, &out_of_order).is_err());
+        let empty = vec![vec![constants::SWEEP_THRESHOLD_REQUEST_TYPE]];
+        assert!(parse_gloas_execution_requests(ForkName::Heze, &empty).is_err());
+        let truncated = vec![list[3][..list[3].len() - 1].to_vec()];
+        assert!(parse_gloas_execution_requests(ForkName::Heze, &truncated).is_err());
+    }
+
+    fn is_refused_for_limits<T: std::fmt::Debug>(result: Result<T>, message: &str) -> bool {
+        matches!(result, Err(Error::SpecAssert(refused)) if refused == message)
+    }
+
+    /// A list past a per-payload limit is refused when parsed: peers reject
+    /// a block or envelope carrying it on gossip, and a child built on it
+    /// fails `apply_parent_execution_payload`.
+    #[test]
+    fn a_request_list_past_a_per_payload_limit_is_refused() {
+        let limits = "the execution requests are within their per-payload limits";
+
+        let sweep_limit = preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD as usize;
+        let sweep_thresholds = |count: usize| ProposalRequests {
+            sweep_thresholds: vec![heze::SetSweepThresholdRequest::default(); count].into(),
+            ..Default::default()
+        };
+        let at_limit = sweep_thresholds(sweep_limit);
+        let list = stf::heze::get_execution_requests_list(&at_limit);
+        assert_eq!(
+            parse_gloas_execution_requests(ForkName::Heze, &list).unwrap(),
+            at_limit
+        );
+        let list = stf::heze::get_execution_requests_list(&sweep_thresholds(sweep_limit + 1));
+        assert!(is_refused_for_limits(
+            parse_gloas_execution_requests(ForkName::Heze, &list),
+            limits
+        ));
+
+        // Gloas's own bounds apply at either fork.
+        let exit_limit = preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD as usize;
+        let builder_exits = |count: usize| ExecutionRequests {
+            builder_exits: vec![gloas::BuilderExitRequest::default(); count].into(),
+            ..Default::default()
+        };
+        let at_limit = builder_exits(exit_limit);
+        let list = stf::gloas::get_execution_requests_list(&at_limit);
+        for fork in [ForkName::Gloas, ForkName::Heze] {
+            assert_eq!(
+                parse_gloas_execution_requests(fork, &list).unwrap(),
+                at_limit.clone().into()
+            );
+        }
+        let list = stf::gloas::get_execution_requests_list(&builder_exits(exit_limit + 1));
+        for fork in [ForkName::Gloas, ForkName::Heze] {
+            assert!(is_refused_for_limits(
+                parse_gloas_execution_requests(fork, &list),
+                limits
+            ));
+        }
+    }
+
+    /// A gloas block whose own payload carries more requests than a payload
+    /// may is not produced: its envelope would be rejected on gossip.
+    #[test]
+    fn a_gloas_envelope_past_a_per_payload_limit_is_refused() {
+        let state = state_to_build_on();
+        let parent_requests = ProposalRequests::default();
+        let inputs = gloas_payload_inputs(
+            &state,
+            true,
+            &parent_requests,
+            &config(),
+            &PubkeyIndexCache::default(),
+        )
+        .unwrap();
+        let build = |count: usize| {
+            let execution_requests = ProposalRequests {
+                builder_exits: vec![gloas::BuilderExitRequest::default(); count].into(),
+                ..Default::default()
+            };
+            assemble_gloas_block(
+                &state,
+                GloasBlockInputs {
+                    operations: Default::default(),
+                    sync_aggregate: empty_sync_aggregate(),
+                    randao_reveal: randao_reveal(&state),
+                    graffiti: Bytes32::ZERO,
+                    attestations: Vec::new(),
+                    payload_attestations: Vec::new(),
+                    parent_execution_requests: parent_requests.clone(),
+                    execution_payload: payload_for(&inputs),
+                    blob_kzg_commitments: Vec::new(),
+                    execution_requests,
+                },
+                &config(),
+                &PubkeyIndexCache::default(),
+                BlockProcessingOptions::default(),
+            )
+        };
+        let limit = preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD as usize;
+        build(limit).unwrap();
+        assert!(is_refused_for_limits(
+            build(limit + 1),
+            "verify_execution_requests_limits(envelope.execution_requests)"
+        ));
+    }
+
+    /// A heze envelope carrying more set sweep threshold requests than a
+    /// payload may fails the producer's own check, which the import-side
+    /// `verify_execution_payload_envelope` does not bound.
+    #[test]
+    fn a_heze_envelope_past_the_sweep_threshold_limit_is_refused() {
+        use crate::beacon::heze_test_chain::{self, Parent};
+
+        let anchor = heze_test_chain::anchor();
+        let check = |count: usize| {
+            let request = heze_test_chain::sweep_threshold_request(&anchor.state, 128_000_000_000);
+            let requests = heze::ExecutionRequests {
+                sweep_thresholds: vec![request; count].into(),
+                ..Default::default()
+            };
+            let link = heze_test_chain::build_on(&anchor.state, Parent::Empty, requests);
+            let message = link
+                .envelope
+                .as_heze()
+                .expect("built as heze")
+                .message
+                .clone();
+            check_envelope(
+                &link.post,
+                &containers::ExecutionPayloadEnvelope::Heze(message),
+                &heze_test_chain::config(),
+            )
+        };
+        let limit = preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD as usize;
+        check(limit).unwrap();
+        assert!(is_refused_for_limits(
+            check(limit + 1),
+            "verify_execution_requests_limits(envelope.execution_requests)"
+        ));
     }
 }
 

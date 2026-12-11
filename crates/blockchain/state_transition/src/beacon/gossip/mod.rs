@@ -559,11 +559,13 @@ impl SeenBlockColumns {
 /// specification nor the state transition bounds it, so a limit here would
 /// reject a block that import accepts.
 ///
-/// Shared by [`block`] (a block's parent execution requests) and [`envelope`].
+/// Shared by [`block`] (a block's parent execution requests), [`envelope`],
+/// and block production (`parse_gloas_execution_requests`, `check_envelope`),
+/// so this node never builds what its peers reject here.
 ///
 /// Takes gloas's five lists as [`GloasRequests`], which heze's wider
-/// container converts into too; heze's own two lists are bounded by
-/// [`pq_registration_requests_within_limits`].
+/// container converts into too; heze's own three lists are bounded by
+/// [`heze_requests_within_limits`].
 pub(crate) fn execution_requests_within_limits(requests: &GloasRequests<'_>) -> bool {
     requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
         && requests.consolidations.len() <= preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
@@ -574,12 +576,15 @@ pub(crate) fn execution_requests_within_limits(requests: &GloasRequests<'_>) -> 
 
 /// Heze's `verify_execution_requests_limits` (`specs/heze/p2p-interface.md`),
 /// the part it adds to gloas's: the two post-quantum registration request
-/// lists are within their per-payload limits (EIP-8483).
-pub(crate) fn pq_registration_requests_within_limits(requests: &heze::ExecutionRequests) -> bool {
+/// lists (EIP-8483) and the set sweep threshold request list (EIP-8148,
+/// consensus-specs #5931) are within their per-payload limits.
+pub(crate) fn heze_requests_within_limits(requests: &heze::ExecutionRequests) -> bool {
     requests.validator_pq_registrations.len() as u64
         <= preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
         && requests.builder_pq_registrations.len() as u64
             <= preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
+        && requests.sweep_thresholds.len() as u64
+            <= preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD
 }
 
 /// The specification's `compute_time_at_slot_ms`: the clock reading at the

@@ -1,8 +1,10 @@
 //! Containers whose shape is specific to heze (consensus-specs
 //! `specs/heze`, at `5b3e787519`, the commit hegota-devnet-0 names, with the
-//! post-quantum material sizes of `eb29c6a900`, #5980).
+//! post-quantum material sizes of `eb29c6a900`, #5980, and EIP-8148's set
+//! sweep threshold request list from the change that moves EIP-8148 out of
+//! `specs/_features/eip8148` into heze).
 //!
-//! Heze is gloas with three EIPs:
+//! Heze is gloas with four EIPs:
 //!
 //! - **EIP-8015** removes the eth1 bridge's fields. [`BeaconBlockBody`] loses
 //!   `eth1_data` and `deposits`; [`BeaconState`] loses `eth1_data`,
@@ -23,6 +25,11 @@
 //!   withdrawn. This fork gives the material no meaning beyond requiring its
 //!   first 36 bytes to be unique; a later fork that moves to post-quantum
 //!   signatures is what reads it.
+//! - **EIP-8148** adds an execution-layer request with which a compounding
+//!   validator sets its sweep threshold: [`ExecutionRequests`] gains an
+//!   eighth list, [`SweepThresholdRequests`], which reshapes the same
+//!   containers EIP-8483's lists do. The threshold itself lives in the
+//!   validator's withdrawal credentials, so the state gains no field.
 //! - **EIP-8365** changes no container: it is a rule of
 //!   `apply_pending_deposit`.
 //!
@@ -92,6 +99,10 @@ pub type ValidatorPqRegistrations = ProgressiveList<ValidatorPqRegistration>;
 pub type BuilderPqRegistrationRequests = ProgressiveList<BuilderPqRegistrationRequest>;
 /// The registered builder PQ material, at most one entry per builder.
 pub type BuilderPqRegistrations = ProgressiveList<BuilderPqRegistration>;
+/// The set sweep threshold requests of one execution payload (EIP-8148). At
+/// most `MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD`, checked like the
+/// registration lists' bounds.
+pub type SweepThresholdRequests = ProgressiveList<SetSweepThresholdRequest>;
 
 /// A validator's request to register PQ material. Its SSZ encoding is the
 /// 140-byte record the validator predeploy contract returns.
@@ -194,10 +205,38 @@ impl Default for BuilderPqRegistration {
 }
 
 // ---------------------------------------------------------------------------
+// Sweep thresholds (EIP-8148)
+// ---------------------------------------------------------------------------
+
+/// A compounding validator's request, from its withdrawal address, to have
+/// the withdrawal sweep leave `threshold` rather than
+/// `MAX_EFFECTIVE_BALANCE_ELECTRA` in its balance. Its SSZ encoding is the
+/// 76-byte record the predeploy contract returns.
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    SszEncode,
+    SszDecode,
+    HashTreeRoot,
+)]
+pub struct SetSweepThresholdRequest {
+    pub source_address: ExecutionAddress,
+    pub validator_pubkey: BlsPubkey,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub threshold: Gwei,
+}
+
+// ---------------------------------------------------------------------------
 // Execution requests and the payload envelope
 // ---------------------------------------------------------------------------
 
-/// Gloas's execution requests plus EIP-8483's two registration lists.
+/// Gloas's execution requests plus EIP-8483's two registration lists and
+/// EIP-8148's sweep threshold list.
 ///
 /// A different container from [`super::gloas::ExecutionRequests`] even when
 /// both hold the same requests: the field count is mixed into a progressive
@@ -232,17 +271,22 @@ pub struct ExecutionRequests {
     pub validator_pq_registrations: ValidatorPqRegistrationRequests,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub builder_pq_registrations: BuilderPqRegistrationRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub sweep_thresholds: SweepThresholdRequests,
 }
 
 impl ExecutionRequests {
     /// These requests as gloas's container, or `None` when they carry a PQ
-    /// registration request, which that container has no field for.
+    /// registration or set sweep threshold request, which that container has
+    /// no field for.
     ///
     /// For the block after the fork whose parent is a full gloas block:
     /// `process_parent_execution_payload` compares the root of this value with
     /// the parent bid's `execution_requests_root`.
     pub fn to_gloas(&self) -> Option<super::gloas::ExecutionRequests> {
-        if !self.validator_pq_registrations.is_empty() || !self.builder_pq_registrations.is_empty()
+        if !self.validator_pq_registrations.is_empty()
+            || !self.builder_pq_registrations.is_empty()
+            || !self.sweep_thresholds.is_empty()
         {
             return None;
         }
@@ -257,8 +301,8 @@ impl ExecutionRequests {
 }
 
 /// A gloas payload's requests in heze's container, with no PQ registration
-/// request: what a proposer building on a full parent from before the fork
-/// puts in `parent_execution_requests`.
+/// or set sweep threshold request: what a proposer building on a full parent
+/// from before the fork puts in `parent_execution_requests`.
 impl From<super::gloas::ExecutionRequests> for ExecutionRequests {
     fn from(requests: super::gloas::ExecutionRequests) -> Self {
         Self {
@@ -269,6 +313,7 @@ impl From<super::gloas::ExecutionRequests> for ExecutionRequests {
             builder_exits: requests.builder_exits,
             validator_pq_registrations: Default::default(),
             builder_pq_registrations: Default::default(),
+            sweep_thresholds: Default::default(),
         }
     }
 }
@@ -316,7 +361,8 @@ pub struct SignedExecutionPayloadEnvelope {
 // ---------------------------------------------------------------------------
 
 /// Gloas's block body without `eth1_data` and `deposits` (EIP-8015), and with
-/// `parent_execution_requests` now heze's [`ExecutionRequests`] (EIP-8483).
+/// `parent_execution_requests` now heze's [`ExecutionRequests`] (EIP-8483,
+/// EIP-8148).
 ///
 /// Thirteen positions, of which 1 (`eth1_data`) and 6 (`deposits`) are
 /// inactive: the specification's `active_fields(width=13, gaps=(1, 6))`.
@@ -620,7 +666,7 @@ mod tests {
     }
 
     /// The same five lists merkleize differently under the two forks'
-    /// containers: seven positions against five.
+    /// containers: eight positions against five.
     #[test]
     fn empty_requests_have_a_different_root_than_gloas() {
         assert_ne!(
@@ -629,15 +675,88 @@ mod tests {
         );
     }
 
+    /// The root of an empty heze `ExecutionRequests`, eight lists wide
+    /// (EIP-8148's `sweep_thresholds` included), as the specification's
+    /// executable spec and the genesis tooling (eth-beacon-genesis,
+    /// go-eth2-client) compute it. A genesis bid commits to it, so a client
+    /// that disagrees cannot follow the chain from its first block.
+    #[test]
+    fn empty_requests_have_the_pinned_root() {
+        assert_eq!(
+            format!("{:x}", ExecutionRequests::default().hash_tree_root()),
+            "881cec4af8c549b569691d3d5fdb45e294f1e60de8e261d2f8b3e325caf702df"
+        );
+    }
+
+    /// The predeploy contract's record: a 20-byte address, a 48-byte key and
+    /// an 8-byte threshold.
+    #[test]
+    fn a_sweep_threshold_request_is_the_predeploys_record() {
+        let request = SetSweepThresholdRequest {
+            source_address: ExecutionAddress::repeat_byte(0x11),
+            validator_pubkey: BlsPubkey([0x22; 48]),
+            threshold: 128_000_000_000,
+        };
+        let bytes = request.to_ssz();
+        assert_eq!(bytes.len(), 20 + 48 + 8);
+        assert_eq!(bytes[68..], 128_000_000_000u64.to_le_bytes());
+        let decoded = SetSweepThresholdRequest::from_ssz_bytes(&bytes).unwrap();
+        assert_eq!(decoded, request);
+    }
+
+    /// The threshold is a quoted integer in JSON, like every Beacon API
+    /// `Gwei` (`WithdrawalRequest.amount` among them).
+    #[test]
+    fn a_sweep_threshold_request_round_trips_through_json() {
+        let request = SetSweepThresholdRequest {
+            source_address: ExecutionAddress::repeat_byte(0x11),
+            validator_pubkey: BlsPubkey([0x22; 48]),
+            threshold: 2_048_000_000_000,
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["threshold"], "2048000000000");
+        assert_eq!(json["source_address"], format!("0x{}", "11".repeat(20)));
+        let decoded: SetSweepThresholdRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, request);
+    }
+
+    /// The new list changes the root even when it is the only one carrying a
+    /// request, and comes out of JSON under its specification name.
+    #[test]
+    fn requests_carry_the_sweep_threshold_list() {
+        let mut requests = ExecutionRequests::default();
+        requests
+            .sweep_thresholds
+            .push(SetSweepThresholdRequest::default());
+        assert_ne!(
+            requests.hash_tree_root(),
+            ExecutionRequests::default().hash_tree_root()
+        );
+        let decoded = ExecutionRequests::from_ssz_bytes(&requests.to_ssz()).unwrap();
+        assert_eq!(decoded, requests);
+
+        let json = serde_json::to_value(&requests).unwrap();
+        assert_eq!(json["sweep_thresholds"][0]["threshold"], "0");
+        let from_json: ExecutionRequests = serde_json::from_value(json).unwrap();
+        assert_eq!(from_json, requests);
+    }
+
     /// The conversion a proposer does at the fork boundary, and the check the
     /// first heze block's `parent_execution_requests` goes through.
     #[test]
-    fn gloas_requests_convert_both_ways_unless_a_pq_request_is_present() {
+    fn gloas_requests_convert_both_ways_unless_a_heze_request_is_present() {
         let gloas_requests = gloas::ExecutionRequests::default();
         let requests = ExecutionRequests::from(gloas_requests.clone());
         assert!(requests.validator_pq_registrations.is_empty());
         assert!(requests.builder_pq_registrations.is_empty());
+        assert!(requests.sweep_thresholds.is_empty());
         assert_eq!(requests.to_gloas(), Some(gloas_requests));
+
+        let mut with_sweep_threshold = ExecutionRequests::default();
+        with_sweep_threshold
+            .sweep_thresholds
+            .push(SetSweepThresholdRequest::default());
+        assert_eq!(with_sweep_threshold.to_gloas(), None);
 
         let mut with_validator = ExecutionRequests::default();
         with_validator
@@ -659,10 +778,10 @@ mod tests {
         let heze = BeaconBlockBody::empty().to_ssz();
         let gloas = gloas::BeaconBlockBody::empty().to_ssz();
         // `eth1_data` is fixed-size, `deposits` an offset, and the wider
-        // `ExecutionRequests` adds two offsets of its own.
+        // `ExecutionRequests` adds three offsets of its own.
         let eth1_data = Eth1Data::default().to_ssz().len();
         let offset = 4;
-        assert_eq!(heze.len() + eth1_data + offset, gloas.len() + 2 * offset);
+        assert_eq!(heze.len() + eth1_data + offset, gloas.len() + 3 * offset);
 
         let decoded = BeaconBlockBody::from_ssz_bytes(&heze).unwrap();
         assert_eq!(decoded, BeaconBlockBody::empty());

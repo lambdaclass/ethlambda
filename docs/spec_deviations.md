@@ -1038,7 +1038,7 @@ signature, whichever way the node answered. Three departures:
 - **ethlambda:** a heze payload is built with `engine_forkchoiceUpdatedV4` and
   `engine_getPayloadV6` and judged with `engine_newPayloadV5`, the methods
   gloas uses. What heze adds travels inside them: request types `0x05` and
-  `0x06` (EIP-8483) in the `executionRequests` list.
+  `0x06` (EIP-8483) and `0x07` (EIP-8148) in the `executionRequests` list.
 - **Why:** the payload is gloas's own container and the requests are an opaque
   typed list to these methods, so nothing in their shape has to change for
   heze. It is what hegota-devnet-0's clients are expected to speak.

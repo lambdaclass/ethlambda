@@ -1004,8 +1004,8 @@ pub fn process_execution_payload_bid(
 }
 
 /// `get_execution_requests_list` of an envelope's requests, by its own fork's
-/// function: heze's list carries the two registration request types gloas's
-/// has no field for.
+/// function: heze's list carries the two registration request types and the
+/// set sweep threshold request type gloas's has no field for.
 pub fn envelope_execution_requests_list(envelope: &SignedExecutionPayloadEnvelope) -> Vec<Vec<u8>> {
     match envelope {
         SignedExecutionPayloadEnvelope::Gloas(envelope) => {

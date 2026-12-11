@@ -31,8 +31,8 @@ use crate::beacon::helpers::misc::compute_signing_root;
 use crate::beacon::helpers::test_state::{sign_for, with_signing_validators_at};
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    BlsSignature, Bytes32, ExecutionAddress, ExecutionBlockHash, HashTreeRoot as _, Root, Uint256,
-    ValidatorIndex,
+    BlsSignature, Bytes32, ExecutionAddress, ExecutionBlockHash, Gwei, HashTreeRoot as _, Root,
+    Uint256, ValidatorIndex,
 };
 use crate::beacon::stf::bellatrix::compute_timestamp_at_slot;
 use crate::beacon::stf::block::BlockProcessingOptions;
@@ -81,6 +81,25 @@ pub fn registration_request(state: &BeaconState, key: u8) -> heze::ValidatorPqRe
             .expect("the registrant is in the registry")
             .pubkey,
         pq_data,
+    }
+}
+
+/// A set sweep threshold request (EIP-8148) [`REGISTRANT`] may make on
+/// `state`'s chain: its credentials are compounding and pay
+/// [`registrant_address`], and `threshold` must be a whole number of
+/// increments, in range and no lower than its balance for the request to take
+/// effect.
+pub fn sweep_threshold_request(
+    state: &BeaconState,
+    threshold: Gwei,
+) -> heze::SetSweepThresholdRequest {
+    heze::SetSweepThresholdRequest {
+        source_address: registrant_address(),
+        validator_pubkey: state
+            .validator(REGISTRANT)
+            .expect("the registrant is in the registry")
+            .pubkey,
+        threshold,
     }
 }
 
@@ -657,6 +676,58 @@ mod tests {
         assert_ne!(
             gossip::envelope::validate(&seen_envelopes(), &store, &first.envelope),
             Outcome::Ignore(IgnoreReason::UnsupportedFork)
+        );
+    }
+
+    /// EIP-8148's list is bounded on gossip too (consensus-specs #5931):
+    /// sixteen requests pass the limit check, seventeen are rejected, in a
+    /// block's parent requests and in an envelope's own.
+    #[test]
+    fn gossip_bounds_the_sweep_threshold_request_list() {
+        let anchor = anchor();
+        let anchor_slot = anchor.state.slot();
+        let request = sweep_threshold_request(&anchor.state, 64_000_000_000);
+        let first = build_on(&anchor.state, Parent::Empty, Default::default());
+        let store = store_at(anchor, anchor_slot + 1);
+        let now_ms = slot_start_ms(&store, anchor_slot + 1);
+        let limit = preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD as usize;
+        let with =
+            |count: usize| -> heze::SweepThresholdRequests { vec![request.clone(); count].into() };
+
+        let SignedBeaconBlock::Heze(block) = first.block.clone() else {
+            panic!("built as heze");
+        };
+        let block_with = |count| {
+            let mut block = block.clone();
+            block
+                .message
+                .body
+                .parent_execution_requests
+                .sweep_thresholds = with(count);
+            SignedBeaconBlock::Heze(block)
+        };
+        assert_eq!(
+            gossip::block::cheap_checks(&seen_blocks(), &store, &block_with(limit), now_ms),
+            Ok(())
+        );
+        assert_eq!(
+            gossip::block::cheap_checks(&seen_blocks(), &store, &block_with(limit + 1), now_ms),
+            Err(Outcome::Reject(RejectReason::OperationLimit))
+        );
+
+        let envelope = first.envelope.as_heze().unwrap().clone();
+        let envelope_with = |count| {
+            let mut envelope = envelope.clone();
+            envelope.message.execution_requests.sweep_thresholds = with(count);
+            SignedExecutionPayloadEnvelope::from(envelope)
+        };
+        assert_ne!(
+            gossip::envelope::cheap_checks(&seen_envelopes(), &store, &envelope_with(limit)),
+            Err(Outcome::Reject(RejectReason::OperationLimit))
+        );
+        assert_eq!(
+            gossip::envelope::cheap_checks(&seen_envelopes(), &store, &envelope_with(limit + 1)),
+            Err(Outcome::Reject(RejectReason::OperationLimit))
         );
     }
 }

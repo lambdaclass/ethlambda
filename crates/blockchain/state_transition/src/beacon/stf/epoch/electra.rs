@@ -43,6 +43,7 @@ use crate::beacon::helpers::electra::{
     PendingQueueFields, get_activation_exit_churn_limit, get_max_effective_balance,
     initiate_validator_exit, is_eligible_for_activation_queue, pending_queue_fields,
 };
+use crate::beacon::helpers::heze::{effective_balance_ceiling, has_custom_sweep_thresholds};
 use crate::beacon::helpers::misc::{
     compute_activation_exit_epoch, compute_deposit_domain, compute_signing_root,
     compute_start_slot_at_epoch,
@@ -673,12 +674,29 @@ fn is_valid_deposit_signature(
 /// three lists from the registry the moment a pending deposit creates a
 /// validator, since nothing would ever grow them back into with the
 /// registry's own length again.
+///
+/// From heze (EIP-8148) the validator is heze's `get_validator_from_deposit`'s
+/// ([`crate::beacon::stf::heze::get_validator_from_deposit`]): a compounding
+/// one has an out-of-range sweep threshold replaced by the default, and its
+/// first effective balance is capped at its threshold.
 fn add_validator_from_pending_deposit(
     state: &mut BeaconState,
     pubkey: BlsPubkey,
     withdrawal_credentials: Bytes32,
     amount: Gwei,
 ) -> Result<()> {
+    // [Modified in Heze:EIP8148]
+    if has_custom_sweep_thresholds(state.fork_name()) {
+        let validator = crate::beacon::stf::heze::get_validator_from_deposit(
+            pubkey,
+            withdrawal_credentials,
+            amount,
+        )?;
+        state.push_validator(validator, amount)?;
+        return pending_queue_fields(state, "add_validator_from_pending_deposit")?
+            .push_empty_participation_and_inactivity();
+    }
+
     let mut validator = Validator {
         pubkey,
         withdrawal_credentials,
@@ -795,6 +813,10 @@ pub fn process_pending_consolidations(state: &mut BeaconState, _config: &Config)
 /// EIP-7251, since a compounding validator's ceiling can be far higher. The
 /// hysteresis test itself is [`super::leaves_hysteresis_band`], shared with
 /// that version.
+///
+/// Heze's (EIP-8148) is this one with the validator's sweep threshold as the
+/// ceiling ([`effective_balance_ceiling`]), which is what gloas's epoch
+/// driver runs on a heze state.
 pub fn process_effective_balance_updates(state: &mut BeaconState) -> Result<()> {
     // The specification reads `state.balances[index]` for every validator, so
     // a balance list shorter than the registry fails at its first missing
@@ -806,10 +828,12 @@ pub fn process_effective_balance_updates(state: &mut BeaconState) -> Result<()> 
     }
     // Same shape as `super::process_effective_balance_updates`: the registry's
     // write cursor, with the balances read in step.
-    // `get_max_effective_balance` reads the validator being decided on straight
-    // from the cursor's element.
+    // The ceiling reads the validator being decided on straight from the
+    // cursor's element.
+    // [Modified in Heze:EIP8148]
+    let ceiling = effective_balance_ceiling(state.fork_name());
     state.try_update_validators_with_balances(|validator, balance| {
-        if let Some(effective) = updated_effective_balance(validator, balance)? {
+        if let Some(effective) = updated_effective_balance(validator, balance, ceiling)? {
             // Equal to the old value when capped at the ceiling: checked before
             // the copy, so a validator already there dirties nothing.
             if effective != validator.effective_balance {
@@ -823,15 +847,20 @@ pub fn process_effective_balance_updates(state: &mut BeaconState) -> Result<()> 
 /// The effective balance `validator` moves to given its `balance`, or `None`
 /// when the balance is still inside the hysteresis band.
 ///
+/// `ceiling` is the fork's cap ([`effective_balance_ceiling`]):
+/// [`get_max_effective_balance`] before heze, the sweep threshold from heze
+/// on.
+///
 /// Fails where [`super::leaves_hysteresis_band`] does.
 pub(super) fn updated_effective_balance(
     validator: &Validator,
     balance: Gwei,
+    ceiling: fn(&Validator) -> Gwei,
 ) -> Result<Option<Gwei>> {
     if !super::leaves_hysteresis_band(validator.effective_balance, balance)? {
         return Ok(None);
     }
-    let max_effective_balance = get_max_effective_balance(validator);
+    let max_effective_balance = ceiling(validator);
     Ok(Some(
         (balance - balance % preset::EFFECTIVE_BALANCE_INCREMENT).min(max_effective_balance),
     ))

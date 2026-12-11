@@ -1,6 +1,6 @@
 //! Heze's block processing (consensus-specs `specs/heze/beacon-chain.md`).
 //!
-//! Heze is gloas with three EIPs, and this module holds what they change in a
+//! Heze is gloas with four EIPs, and this module holds what they change in a
 //! block. Everything else is gloas's own code, reached through the
 //! gloas-family view (`containers::GloasFamily`), which is why there is no
 //! heze copy of the withdrawals, the bid, the attestations or the builder
@@ -15,6 +15,15 @@
 //!   [`process_builder_pq_registration_request`]), and
 //!   [`process_parent_execution_payload`] checks a parent from before the
 //!   fork against the container its bid committed to.
+//! - **EIP-8148** adds the set sweep threshold request to the parent payload
+//!   ([`process_set_sweep_threshold_request`]), with which a compounding
+//!   validator chooses the balance the withdrawal sweep leaves it. The
+//!   threshold's other rules are in the code heze shares with earlier forks,
+//!   gated by `helpers::heze::has_custom_sweep_thresholds`: the effective
+//!   balance cap (epoch processing), the sweep itself
+//!   (`get_validators_sweep_withdrawals`), a new validator
+//!   ([`get_validator_from_deposit`]), the switch to compounding credentials
+//!   and the fork upgrade.
 //! - **EIP-8365** is an epoch-processing rule (`super::epoch::gloas`).
 //!
 //! A registration is removed when its validator or builder starts leaving
@@ -32,21 +41,29 @@
 //! from assertions in `apply_parent_execution_payload` into the list types.
 //! The lists here are progressive lists that enforce no bound, so the
 //! assertions stay, which rejects exactly the blocks the bounded types would.
+//!
+//! EIP-8148's rules follow the consensus-specs change that moves it out of
+//! `specs/_features/eip8148` into heze, and its list's gossip bound follows
+//! consensus-specs #5931.
 
 use libssz::SszEncode as _;
 
 use crate::beacon::config::Config;
 use crate::beacon::constants;
+use crate::beacon::containers::shared::Validator;
 use crate::beacon::containers::{BeaconState, heze};
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::helpers::accessors::{
     ActiveBalanceCache, PubkeyIndexCache, PubkeyIndexCacheExt,
 };
 use crate::beacon::helpers::capella::withdrawal_address;
-use crate::beacon::helpers::electra::has_execution_withdrawal_credential;
+use crate::beacon::helpers::electra::{
+    has_compounding_withdrawal_credential, has_execution_withdrawal_credential,
+};
+use crate::beacon::helpers::heze::{get_sweep_threshold, set_sweep_threshold};
 use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::preset;
-use crate::beacon::primitives::HashTreeRoot as _;
+use crate::beacon::primitives::{BlsPubkey, Bytes32, Gwei, HashTreeRoot as _};
 use crate::beacon::stf::signatures::SignatureBatch;
 use crate::metrics::{StfPhase, timed};
 
@@ -150,8 +167,8 @@ pub fn process_block_and_verify(
 /// whose bid commits to gloas's `ExecutionRequests`: a container with another
 /// root even for the same requests, and the upgrade cannot recompute the
 /// commitment, since the state holds only the root. Such a parent's requests
-/// are verified against the gloas container and carry no PQ registration
-/// request.
+/// are verified against the gloas container and carry no PQ registration or
+/// set sweep threshold request.
 pub fn process_parent_execution_payload(
     state: &mut BeaconState,
     block: &heze::BeaconBlock,
@@ -184,11 +201,16 @@ pub fn process_parent_execution_payload(
             requests.builder_pq_registrations.is_empty(),
             "process_parent_execution_payload: len(requests.builder_pq_registrations) == 0",
         )?;
+        // [New in Heze:EIP8148]
+        verify(
+            requests.sweep_thresholds.is_empty(),
+            "process_parent_execution_payload: len(requests.sweep_thresholds) == 0",
+        )?;
         requests
             .to_gloas()
             .ok_or(Error::SpecAssert(
                 "process_parent_execution_payload: a pre-fork parent's requests carry no PQ \
-                 registration",
+                 registration or set sweep threshold",
             ))?
             .hash_tree_root()
     } else {
@@ -204,8 +226,8 @@ pub fn process_parent_execution_payload(
     apply_parent_execution_payload(state, requests, config, active_balances, pubkey_indices)
 }
 
-/// `apply_parent_execution_payload` (modified in heze): gloas's, with the two
-/// new request lists bounded and processed after gloas's five.
+/// `apply_parent_execution_payload` (modified in heze): gloas's, with the
+/// three new request lists bounded and processed after gloas's five.
 ///
 /// Called by [`process_parent_execution_payload`] during block processing,
 /// and by a proposer before it computes withdrawals.
@@ -231,6 +253,12 @@ pub fn apply_parent_execution_payload(
             <= preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         "apply_parent_execution_payload: len(requests.builder_pq_registrations) <= MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD",
     )?;
+    // [New in Heze:EIP8148]
+    verify(
+        requests.sweep_thresholds.len() as u64
+            <= preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
+        "apply_parent_execution_payload: len(requests.sweep_thresholds) <= MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD",
+    )?;
 
     // Settled before the requests, so a builder exit request is rejected while
     // the payment is pending.
@@ -250,6 +278,10 @@ pub fn apply_parent_execution_payload(
     // [New in Heze:EIP8483]
     for request in requests.builder_pq_registrations.iter() {
         process_builder_pq_registration_request(state, request)?;
+    }
+    // [New in Heze:EIP8148]
+    for request in requests.sweep_thresholds.iter() {
+        process_set_sweep_threshold_request(state, request, pubkey_indices)?;
     }
 
     mark_parent_payload_available(state, &parent_bid, parent_slot)
@@ -402,14 +434,117 @@ pub fn process_builder_pq_registration_request(
 }
 
 // ---------------------------------------------------------------------------
+// Sweep thresholds (EIP-8148)
+// ---------------------------------------------------------------------------
+
+/// `process_set_sweep_threshold_request` (new in heze).
+///
+/// Invalid requests are ignored. A compounding validator that has not
+/// initiated an exit sets its threshold from its withdrawal address, to a
+/// whole number of increments from `MIN_ACTIVATION_BALANCE` to
+/// `MAX_EFFECTIVE_BALANCE_ELECTRA`, and no lower than its current balance:
+/// otherwise a validator could lower its threshold to have the sweep pay out
+/// at once what the partial withdrawal queue would make it wait for. To
+/// lower it below its balance, a validator first withdraws, then sets it.
+pub fn process_set_sweep_threshold_request(
+    state: &mut BeaconState,
+    request: &heze::SetSweepThresholdRequest,
+    pubkey_indices: &PubkeyIndexCache,
+) -> Result<()> {
+    let Some(index) = pubkey_indices.validator_index(state, &request.validator_pubkey) else {
+        return Ok(());
+    };
+    let validator = state.validator(index)?;
+
+    // Verify the validator has compounding withdrawal credentials.
+    if !has_compounding_withdrawal_credential(validator) {
+        return Ok(());
+    }
+    // Verify the request comes from the validator's withdrawal address.
+    if withdrawal_address(validator) != request.source_address {
+        return Ok(());
+    }
+    // Verify the validator has not initiated an exit.
+    if validator.exit_epoch != constants::FAR_FUTURE_EPOCH {
+        return Ok(());
+    }
+    // Verify the threshold changes.
+    if get_sweep_threshold(validator) == request.threshold {
+        return Ok(());
+    }
+    // Verify the threshold is not below the current balance.
+    if request.threshold < state.balance(index)? {
+        return Ok(());
+    }
+    // Verify the threshold is a whole number of increments, within range.
+    if !request
+        .threshold
+        .is_multiple_of(preset::EFFECTIVE_BALANCE_INCREMENT)
+    {
+        return Ok(());
+    }
+    if request.threshold < preset::MIN_ACTIVATION_BALANCE {
+        return Ok(());
+    }
+    if request.threshold > preset::MAX_EFFECTIVE_BALANCE_ELECTRA {
+        return Ok(());
+    }
+
+    set_sweep_threshold(state.validator_mut(index)?, request.threshold)
+}
+
+// ---------------------------------------------------------------------------
+// Deposits
+// ---------------------------------------------------------------------------
+
+/// `get_validator_from_deposit` (modified in heze, EIP-8148): electra's, with
+/// a new compounding validator's out-of-range sweep threshold replaced by the
+/// default, and its first effective balance capped at its sweep threshold
+/// rather than its max effective balance.
+///
+/// Heze has no block deposits (EIP-8015), so its only caller is the pending
+/// deposit queue's (`super::epoch::electra::apply_pending_deposit`).
+pub fn get_validator_from_deposit(
+    pubkey: BlsPubkey,
+    withdrawal_credentials: Bytes32,
+    amount: Gwei,
+) -> Result<Validator> {
+    let mut validator = Validator {
+        pubkey,
+        withdrawal_credentials,
+        effective_balance: 0,
+        slashed: false,
+        activation_eligibility_epoch: constants::FAR_FUTURE_EPOCH,
+        activation_epoch: constants::FAR_FUTURE_EPOCH,
+        exit_epoch: constants::FAR_FUTURE_EPOCH,
+        withdrawable_epoch: constants::FAR_FUTURE_EPOCH,
+    };
+
+    // [New in Heze:EIP8148] A threshold out of range is read as the default;
+    // this stores what is read, so the credentials always hold a valid one.
+    if has_compounding_withdrawal_credential(&validator) {
+        let threshold = get_sweep_threshold(&validator);
+        set_sweep_threshold(&mut validator, threshold)?;
+    }
+
+    // [Modified in Heze:EIP8148] Subtracting the remainder cannot underflow:
+    // a modulus is at most the value it divides.
+    let sweep_threshold = get_sweep_threshold(&validator);
+    validator.effective_balance =
+        (amount - amount % preset::EFFECTIVE_BALANCE_INCREMENT).min(sweep_threshold);
+    Ok(validator)
+}
+
+// ---------------------------------------------------------------------------
 // Execution requests
 // ---------------------------------------------------------------------------
 
 /// `get_execution_requests_list` (modified in heze): the EIP-7685 encoding of
-/// the payload's requests, the two registration lists included. An empty list
-/// contributes no element, and the elements come out in ascending type order.
+/// the payload's requests, the two registration lists and the sweep
+/// threshold list included. An empty list contributes no element, and the
+/// elements come out in ascending type order.
 pub fn get_execution_requests_list(requests: &heze::ExecutionRequests) -> Vec<Vec<u8>> {
-    let typed: [(u8, bool, Vec<u8>); 7] = [
+    let typed: [(u8, bool, Vec<u8>); 8] = [
         (
             constants::DEPOSIT_REQUEST_TYPE,
             requests.deposits.is_empty(),
@@ -446,6 +581,12 @@ pub fn get_execution_requests_list(requests: &heze::ExecutionRequests) -> Vec<Ve
             constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
             requests.builder_pq_registrations.is_empty(),
             requests.builder_pq_registrations.to_ssz(),
+        ),
+        // [New in Heze:EIP8148]
+        (
+            constants::SWEEP_THRESHOLD_REQUEST_TYPE,
+            requests.sweep_thresholds.is_empty(),
+            requests.sweep_thresholds.to_ssz(),
         ),
     ];
 
@@ -918,6 +1059,17 @@ mod tests {
         }]
         .into();
         assert!(run(pre_fork, gloas_root, &with_registration).is_err());
+        // Nor a set sweep threshold request (EIP-8148).
+        let mut with_sweep_threshold = requests.clone();
+        with_sweep_threshold.sweep_thresholds = vec![sweep_threshold_request(9, 64)].into();
+        assert!(run(pre_fork, gloas_root, &with_sweep_threshold).is_err());
+        // One from after the fork may, against heze's container.
+        run(
+            post_fork,
+            with_sweep_threshold.hash_tree_root(),
+            &with_sweep_threshold,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -975,6 +1127,19 @@ mod tests {
         apply(&requests).unwrap();
         requests.builder_pq_registrations.push(builder_request(1));
         assert!(apply(&requests).is_err());
+
+        // EIP-8148: 16 set sweep threshold requests, and not 17.
+        let limit = preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD as usize;
+        assert_eq!(limit, 16);
+        let mut requests = heze::ExecutionRequests {
+            sweep_thresholds: vec![sweep_threshold_request(0x77, 64); limit].into(),
+            ..Default::default()
+        };
+        apply(&requests).unwrap();
+        requests
+            .sweep_thresholds
+            .push(sweep_threshold_request(0x77, 64));
+        assert!(apply(&requests).is_err());
     }
 
     #[test]
@@ -1010,6 +1175,530 @@ mod tests {
         assert_eq!(list[1].len(), 1 + 140);
         assert_eq!(list[2].len(), 1 + 104);
         assert_eq!(list[1][1..], requests.validator_pq_registrations.to_ssz());
+
+        // EIP-8148's kind comes after both, as two 76-byte records.
+        requests
+            .sweep_thresholds
+            .push(sweep_threshold_request(1, 64));
+        requests
+            .sweep_thresholds
+            .push(sweep_threshold_request(2, 128));
+        let list = get_execution_requests_list(&requests);
+        let types: Vec<u8> = list.iter().map(|element| element[0]).collect();
+        assert_eq!(
+            types,
+            [
+                constants::BUILDER_EXIT_REQUEST_TYPE,
+                constants::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
+                constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
+                constants::SWEEP_THRESHOLD_REQUEST_TYPE,
+            ]
+        );
+        assert_eq!(types[3], 0x07);
+        assert_eq!(list[3].len(), 1 + 2 * 76);
+        assert_eq!(list[3][1..], requests.sweep_thresholds.to_ssz());
+
+        // Alone, it is the only element.
+        let only = heze::ExecutionRequests {
+            sweep_thresholds: vec![sweep_threshold_request(1, 64)].into(),
+            ..Default::default()
+        };
+        let list = get_execution_requests_list(&only);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0][0], constants::SWEEP_THRESHOLD_REQUEST_TYPE);
+    }
+
+    // -----------------------------------------------------------------------
+    // EIP-8148: sweep thresholds
+    // -----------------------------------------------------------------------
+
+    const ETH: Gwei = 1_000_000_000;
+
+    /// A set sweep threshold request naming the key `[key; 48]` from the
+    /// address of `key`s, which is what [`credentialed`] gives validator
+    /// `key - 1`.
+    fn sweep_threshold_request(key: u8, threshold_eth: u64) -> heze::SetSweepThresholdRequest {
+        heze::SetSweepThresholdRequest {
+            source_address: ExecutionAddress::repeat_byte(key),
+            validator_pubkey: BlsPubkey([key; 48]),
+            threshold: threshold_eth * ETH,
+        }
+    }
+
+    /// Gives validator `index` credentials of `prefix` (bytes 1 and 2 zero)
+    /// and returns its request to set `threshold`.
+    fn sweep_request_for(
+        state: &mut BeaconState,
+        index: u64,
+        prefix: u8,
+        threshold: Gwei,
+    ) -> heze::SetSweepThresholdRequest {
+        let (validator_pubkey, source_address) = credentialed(state, index, prefix);
+        heze::SetSweepThresholdRequest {
+            source_address,
+            validator_pubkey,
+            threshold,
+        }
+    }
+
+    fn set_threshold(state: &mut BeaconState, request: &heze::SetSweepThresholdRequest) {
+        process_set_sweep_threshold_request(state, request, &PubkeyIndexCache::default()).unwrap();
+    }
+
+    fn threshold_of(state: &BeaconState, index: u64) -> Gwei {
+        get_sweep_threshold(state.validator(index).unwrap())
+    }
+
+    /// Credentials of `prefix` with `increments` in bytes 1 and 2, a marker
+    /// in the reserved bytes and an address of `0xab`s.
+    fn credentials_with(prefix: u8, increments: u16) -> Bytes32 {
+        let mut credentials = Bytes32::ZERO;
+        credentials.0[0] = prefix;
+        credentials.0[1..3].copy_from_slice(&increments.to_le_bytes());
+        credentials.0[3..12].fill(0x5c);
+        credentials.0[12..].fill(0xab);
+        credentials
+    }
+
+    /// Gives validator `index` `credentials`, `effective` and `balance`.
+    fn set_validator(
+        state: &mut BeaconState,
+        index: u64,
+        credentials: Bytes32,
+        effective: Gwei,
+        balance: Gwei,
+    ) {
+        let validator = state.validator_mut(index).unwrap();
+        validator.withdrawal_credentials = credentials;
+        validator.effective_balance = effective;
+        *state.balance_mut(index).unwrap() = balance;
+    }
+
+    #[test]
+    fn a_compounding_validator_sets_its_threshold_up_and_down() {
+        let mut state = with_validators_at(ForkName::Heze, 8);
+        *state.balance_mut(0).unwrap() = 64 * ETH;
+        let request = sweep_request_for(&mut state, 0, COMPOUNDING_WITHDRAWAL_PREFIX, 64 * ETH);
+        // Bytes 1 and 2 are zero, which reads as the default.
+        assert_eq!(
+            threshold_of(&state, 0),
+            preset::MAX_EFFECTIVE_BALANCE_ELECTRA
+        );
+        let before = state.validator(0).unwrap().withdrawal_credentials;
+
+        // Down to the balance itself.
+        set_threshold(&mut state, &request);
+        assert_eq!(threshold_of(&state, 0), 64 * ETH);
+        // Up.
+        let raise = heze::SetSweepThresholdRequest {
+            threshold: 128 * ETH,
+            ..request.clone()
+        };
+        set_threshold(&mut state, &raise);
+        assert_eq!(threshold_of(&state, 0), 128 * ETH);
+        // Down again, still no lower than the balance.
+        set_threshold(&mut state, &request);
+        assert_eq!(threshold_of(&state, 0), 64 * ETH);
+        // Back to the default, now stored explicitly.
+        let default = heze::SetSweepThresholdRequest {
+            threshold: preset::MAX_EFFECTIVE_BALANCE_ELECTRA,
+            ..request
+        };
+        set_threshold(&mut state, &default);
+        let after = state.validator(0).unwrap().withdrawal_credentials;
+        assert_eq!(after.0[1..3], [0x00, 0x08]);
+        assert_eq!(after.0[0], before.0[0]);
+        assert_eq!(
+            after.0[3..],
+            before.0[3..],
+            "reserved bytes and address kept"
+        );
+    }
+
+    #[test]
+    fn an_invalid_sweep_threshold_request_is_ignored() {
+        // Validator 0: compounding, holding 64 ETH, at the default threshold;
+        // the request sets 128 ETH and, as built, is valid.
+        let setup = || {
+            let mut state = with_validators_at(ForkName::Heze, 8);
+            *state.balance_mut(0).unwrap() = 64 * ETH;
+            let request =
+                sweep_request_for(&mut state, 0, COMPOUNDING_WITHDRAWAL_PREFIX, 128 * ETH);
+            (state, request)
+        };
+        let ignored = |mut state: BeaconState, request: heze::SetSweepThresholdRequest| {
+            let before = state.validator(0).unwrap().clone();
+            set_threshold(&mut state, &request);
+            assert_eq!(state.validator(0).unwrap(), &before, "{request:?}");
+        };
+        let (mut state, request) = setup();
+        set_threshold(&mut state, &request);
+        assert_eq!(
+            threshold_of(&state, 0),
+            128 * ETH,
+            "the base request is valid"
+        );
+
+        // An unknown key.
+        let (state, request) = setup();
+        ignored(
+            state,
+            heze::SetSweepThresholdRequest {
+                validator_pubkey: BlsPubkey([0x77; 48]),
+                ..request
+            },
+        );
+        // Credentials that are not compounding.
+        for prefix in [BLS_WITHDRAWAL_PREFIX, ETH1_ADDRESS_WITHDRAWAL_PREFIX] {
+            let (mut state, request) = setup();
+            credentialed(&mut state, 0, prefix);
+            ignored(state, request);
+        }
+        // From another address.
+        let (state, request) = setup();
+        ignored(
+            state,
+            heze::SetSweepThresholdRequest {
+                source_address: ExecutionAddress::repeat_byte(0xee),
+                ..request
+            },
+        );
+        // An exiting validator.
+        let (mut state, request) = setup();
+        state.validator_mut(0).unwrap().exit_epoch = 5;
+        ignored(state, request);
+        // The threshold it already has. Bytes 1 and 2 are zero, read as the
+        // default, so asking for the default writes nothing.
+        let (state, request) = setup();
+        ignored(
+            state,
+            heze::SetSweepThresholdRequest {
+                threshold: preset::MAX_EFFECTIVE_BALANCE_ELECTRA,
+                ..request
+            },
+        );
+        // Below the balance.
+        let (mut state, request) = setup();
+        *state.balance_mut(0).unwrap() = 128 * ETH + 1;
+        ignored(state, request);
+        // Not a whole number of increments.
+        let (state, request) = setup();
+        ignored(
+            state,
+            heze::SetSweepThresholdRequest {
+                threshold: 128 * ETH + 1,
+                ..request
+            },
+        );
+        // Below `MIN_ACTIVATION_BALANCE`, though above the balance; the
+        // minimum itself is accepted.
+        let (mut state, request) = setup();
+        *state.balance_mut(0).unwrap() = 10 * ETH;
+        let minimum = heze::SetSweepThresholdRequest {
+            threshold: preset::MIN_ACTIVATION_BALANCE,
+            ..request.clone()
+        };
+        let below = heze::SetSweepThresholdRequest {
+            threshold: preset::MIN_ACTIVATION_BALANCE - ETH,
+            ..request
+        };
+        ignored(state.clone(), below);
+        set_threshold(&mut state, &minimum);
+        assert_eq!(threshold_of(&state, 0), preset::MIN_ACTIVATION_BALANCE);
+        // Above `MAX_EFFECTIVE_BALANCE_ELECTRA`.
+        let (state, request) = setup();
+        ignored(
+            state,
+            heze::SetSweepThresholdRequest {
+                threshold: preset::MAX_EFFECTIVE_BALANCE_ELECTRA + ETH,
+                ..request
+            },
+        );
+    }
+
+    /// A pending deposit creating a compounding validator keeps the valid
+    /// threshold its credentials carry, and its first effective balance is
+    /// capped at it.
+    #[test]
+    fn a_new_compounding_validator_is_capped_at_the_threshold_it_deposited_with() {
+        let config = Config::active();
+        let mut state = with_validators_at(ForkName::Heze, 8);
+        let credentials = credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, 128);
+        let deposit = signed_deposit_with_credentials(40, credentials, 200 * ETH, &config);
+
+        apply_pending_deposit(&mut state, &deposit, &config).unwrap();
+
+        let validator = state.validator(8).unwrap();
+        assert_eq!(validator.withdrawal_credentials, credentials);
+        assert_eq!(validator.effective_balance, 128 * ETH);
+        assert_eq!(state.balance(8).unwrap(), 200 * ETH);
+    }
+
+    /// One whose credentials carry an out-of-range threshold (zero
+    /// included) has it replaced by the default.
+    #[test]
+    fn a_new_compounding_validators_out_of_range_threshold_becomes_the_default() {
+        let config = Config::active();
+        for (key, increments) in [(41, 0), (42, 31), (43, 2049), (44, u16::MAX)] {
+            let mut state = with_validators_at(ForkName::Heze, 8);
+            let credentials = credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, increments);
+            let deposit = signed_deposit_with_credentials(key, credentials, 3000 * ETH, &config);
+
+            apply_pending_deposit(&mut state, &deposit, &config).unwrap();
+
+            let validator = state.validator(8).unwrap();
+            let stored = validator.withdrawal_credentials;
+            assert_eq!(stored.0[1..3], [0x00, 0x08], "{increments}");
+            assert_eq!(stored.0[0], credentials.0[0]);
+            assert_eq!(stored.0[3..], credentials.0[3..]);
+            assert_eq!(
+                validator.effective_balance,
+                preset::MAX_EFFECTIVE_BALANCE_ELECTRA
+            );
+        }
+    }
+
+    /// A `0x01` validator's bytes 1 and 2 are not a threshold: they are kept,
+    /// and it is capped at `MIN_ACTIVATION_BALANCE` as before. And before heze
+    /// a compounding validator's are not one either.
+    #[test]
+    fn only_a_heze_compounding_deposit_reads_a_threshold() {
+        let config = Config::active();
+        let eth1 = credentials_with(ETH1_ADDRESS_WITHDRAWAL_PREFIX, 128);
+        let mut state = with_validators_at(ForkName::Heze, 8);
+        let deposit = signed_deposit_with_credentials(45, eth1, 200 * ETH, &config);
+        apply_pending_deposit(&mut state, &deposit, &config).unwrap();
+        let validator = state.validator(8).unwrap();
+        assert_eq!(validator.withdrawal_credentials, eth1);
+        assert_eq!(validator.effective_balance, preset::MIN_ACTIVATION_BALANCE);
+
+        let compounding = credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, 128);
+        let mut state = with_validators_at(ForkName::Gloas, 8);
+        let deposit = signed_deposit_with_credentials(46, compounding, 200 * ETH, &config);
+        apply_pending_deposit(&mut state, &deposit, &config).unwrap();
+        let validator = state.validator(8).unwrap();
+        assert_eq!(validator.withdrawal_credentials, compounding);
+        assert_eq!(validator.effective_balance, 200 * ETH);
+    }
+
+    /// Heze's `get_validator_from_deposit` on its own: the rest of the new
+    /// validator is electra's.
+    #[test]
+    fn heze_builds_a_new_validator_as_electra_does_but_for_the_threshold() {
+        let pubkey = BlsPubkey([3; 48]);
+        let eth1 = credentials_with(ETH1_ADDRESS_WITHDRAWAL_PREFIX, 128);
+        let built = get_validator_from_deposit(pubkey, eth1, 40 * ETH + 7).unwrap();
+        let electra_built =
+            crate::beacon::stf::electra::get_validator_from_deposit(pubkey, eth1, 40 * ETH + 7);
+        assert_eq!(built, electra_built);
+
+        let compounding = credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, 64);
+        let built = get_validator_from_deposit(pubkey, compounding, 100 * ETH + 7).unwrap();
+        assert_eq!(built.effective_balance, 64 * ETH);
+        assert_eq!(built.withdrawal_credentials, compounding);
+        assert_eq!(built.activation_eligibility_epoch, FAR_FUTURE_EPOCH);
+        assert!(!built.slashed);
+        // A deposit below the threshold is rounded down to an increment.
+        let built = get_validator_from_deposit(pubkey, compounding, 40 * ETH + 7).unwrap();
+        assert_eq!(built.effective_balance, 40 * ETH);
+    }
+
+    /// Effective balances follow balances up to the sweep threshold, with the
+    /// usual hysteresis: a validator inside the band keeps its effective
+    /// balance even above a threshold it has just lowered.
+    #[test]
+    fn the_effective_balance_is_capped_at_the_sweep_threshold() {
+        let compounding = |increments| credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, increments);
+        let run = |fork| {
+            let mut state = with_validators_at(fork, 8);
+            // (index, credentials, effective, balance)
+            let cases = [
+                // Up past the threshold: capped at it.
+                (0, compounding(128), 32 * ETH, 200 * ETH),
+                // At the threshold, the balance inside the band.
+                (1, compounding(128), 128 * ETH, 129 * ETH),
+                // Down, below the threshold.
+                (2, compounding(128), 128 * ETH, 100 * ETH),
+                // A threshold lowered below the effective balance, the balance
+                // inside the band: nothing moves.
+                (3, compounding(64), 128 * ETH, 128 * ETH),
+                // The same, the balance outside the band: down to the threshold.
+                (4, compounding(64), 128 * ETH, 126 * ETH),
+                // `0x01`: `MIN_ACTIVATION_BALANCE`, whatever bytes 1 and 2 hold.
+                (
+                    5,
+                    credentials_with(ETH1_ADDRESS_WITHDRAWAL_PREFIX, 128),
+                    32 * ETH,
+                    200 * ETH,
+                ),
+            ];
+            for (index, credentials, effective, balance) in cases {
+                set_validator(&mut state, index, credentials, effective, balance);
+            }
+            crate::beacon::stf::epoch::electra::process_effective_balance_updates(&mut state)
+                .unwrap();
+            (0..6)
+                .map(|index| state.validator(index).unwrap().effective_balance / ETH)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(run(ForkName::Heze), [128, 128, 100, 128, 64, 32]);
+        // Before heze the bytes are no threshold: `MAX_EFFECTIVE_BALANCE_ELECTRA`.
+        assert_eq!(run(ForkName::Gloas), [200, 128, 100, 128, 126, 32]);
+    }
+
+    /// The same cap through heze's epoch driver (gloas's), at an epoch
+    /// boundary.
+    #[test]
+    fn heze_epoch_processing_caps_effective_balances_at_the_sweep_threshold() {
+        let config = Config::mainnet();
+        let run = |fork| {
+            let mut state = with_validators_at(fork, 64);
+            let credentials = credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, 128);
+            set_validator(&mut state, 0, credentials, 32 * ETH, 200 * ETH);
+            state.apply_pending_mutations();
+            let target = state.slot() + preset::slots_per_epoch();
+            process_slots(&mut state, target, &config).unwrap();
+            state.validator(0).unwrap().effective_balance
+        };
+        assert_eq!(run(ForkName::Heze), 128 * ETH);
+        assert!(run(ForkName::Gloas) > 128 * ETH);
+    }
+
+    /// The sweep leaves a validator its threshold, and takes from one whose
+    /// effective balance is above it (the predicate's `>=`).
+    #[test]
+    fn the_sweep_leaves_the_sweep_threshold() {
+        let compounding = credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, 128);
+        let sweep = |fork| {
+            let mut state = with_validators_at(fork, 8);
+            // (index, credentials, effective, balance)
+            let cases = [
+                (0, compounding, 128 * ETH, 150 * ETH),
+                (1, compounding, 200 * ETH, 150 * ETH),
+                // No excess.
+                (2, compounding, 128 * ETH, 128 * ETH),
+                // The effective balance below the threshold.
+                (3, compounding, 127 * ETH, 150 * ETH),
+                // `0x01`: swept down to `MIN_ACTIVATION_BALANCE`.
+                (
+                    4,
+                    credentials_with(ETH1_ADDRESS_WITHDRAWAL_PREFIX, 128),
+                    32 * ETH,
+                    33 * ETH,
+                ),
+            ];
+            for (index, credentials, effective, balance) in cases {
+                set_validator(&mut state, index, credentials, effective, balance);
+            }
+            let (withdrawals, _, _) =
+                crate::beacon::stf::electra::get_validators_sweep_withdrawals(&state, 0, &[])
+                    .unwrap();
+            withdrawals
+                .iter()
+                .map(|withdrawal| {
+                    assert_eq!(withdrawal.address, ExecutionAddress::repeat_byte(0xab));
+                    (withdrawal.validator_index, withdrawal.amount / ETH)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(sweep(ForkName::Heze), [(0, 22), (1, 22), (4, 1)]);
+        // Before heze a compounding validator is swept only down from
+        // `MAX_EFFECTIVE_BALANCE_ELECTRA`, at it.
+        assert_eq!(sweep(ForkName::Gloas), [(4, 1)]);
+    }
+
+    /// The upgrade writes the default threshold into every compounding
+    /// validator's credentials, whatever bytes 1 and 2 held, and touches no
+    /// other validator.
+    #[test]
+    fn the_upgrade_stores_the_default_threshold_of_every_compounding_validator() {
+        let config = Config::active();
+        let mut gloas_state = with_validators_at(ForkName::Gloas, 8);
+        let credentials = [
+            credentials_with(BLS_WITHDRAWAL_PREFIX, 128),
+            credentials_with(ETH1_ADDRESS_WITHDRAWAL_PREFIX, 128),
+            credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, 128),
+            credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, 0),
+            credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, 2048),
+            credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, u16::MAX),
+        ];
+        for (index, credentials) in credentials.iter().enumerate() {
+            gloas_state
+                .validator_mut(index as u64)
+                .unwrap()
+                .withdrawal_credentials = *credentials;
+        }
+        gloas_state.apply_pending_mutations();
+
+        let heze_state = upgrade_to_heze(&gloas_state, &config).unwrap();
+
+        for (index, before) in credentials.iter().enumerate() {
+            let after = heze_state
+                .validator(index as u64)
+                .unwrap()
+                .withdrawal_credentials;
+            if before.0[0] == COMPOUNDING_WITHDRAWAL_PREFIX {
+                assert_eq!(after.0[1..3], [0x00, 0x08], "validator {index}");
+                assert_eq!(after.0[0], before.0[0]);
+                assert_eq!(after.0[3..], before.0[3..]);
+            } else {
+                assert_eq!(after, *before, "validator {index}");
+            }
+        }
+        // Validators 6 and 7 kept the test state's all-zero credentials.
+        for index in 6..8 {
+            assert_eq!(
+                heze_state.validator(index).unwrap(),
+                gloas_state.validator(index).unwrap()
+            );
+        }
+
+        // A registry whose compounding validators already hold the default
+        // comes through unchanged.
+        let mut gloas_state = with_validators_at(ForkName::Gloas, 8);
+        gloas_state.validator_mut(2).unwrap().withdrawal_credentials =
+            credentials_with(COMPOUNDING_WITHDRAWAL_PREFIX, 2048);
+        gloas_state.apply_pending_mutations();
+        let heze_state = upgrade_to_heze(&gloas_state, &config).unwrap();
+        assert_eq!(heze_state.validators_root(), gloas_state.validators_root());
+    }
+
+    /// A whole heze block whose parent's payload carries a set sweep
+    /// threshold request.
+    #[test]
+    fn a_block_applies_the_sweep_threshold_its_parents_payload_carried() {
+        let config = Config::mainnet();
+        let mut state = state_with_a_full_parent(
+            &config,
+            0,
+            heze::ExecutionRequests::default().hash_tree_root(),
+        );
+        let request = sweep_request_for(&mut state, 4, COMPOUNDING_WITHDRAWAL_PREFIX, 64 * ETH);
+        let requests = heze::ExecutionRequests {
+            sweep_thresholds: vec![request].into(),
+            ..Default::default()
+        };
+        let parent_slot = state.slot() - 1;
+        {
+            let state_inner = inner(&mut state);
+            state_inner.latest_execution_payload_bid.slot = parent_slot;
+            state_inner
+                .latest_execution_payload_bid
+                .execution_requests_root = requests.hash_tree_root();
+        }
+        state.apply_pending_mutations();
+        let config = config.with_fork_epoch(ForkName::Heze, 0);
+        assert_eq!(
+            threshold_of(&state, 4),
+            preset::MAX_EFFECTIVE_BALANCE_ELECTRA
+        );
+        let block = block_on_the_parents_payload(&state, requests);
+
+        process(&mut state, &block, &config).unwrap();
+
+        assert_eq!(threshold_of(&state, 4), 64 * ETH);
     }
 
     // -----------------------------------------------------------------------
@@ -1023,9 +1712,20 @@ mod tests {
         amount: Gwei,
         config: &Config,
     ) -> electra::PendingDeposit {
-        let pubkey = BlsPubkey(secret_key_for(key_index).sk_to_pk().to_bytes());
         let mut withdrawal_credentials = Bytes32::ZERO;
         withdrawal_credentials.0[0] = prefix;
+        signed_deposit_with_credentials(key_index, withdrawal_credentials, amount, config)
+    }
+
+    /// A pending deposit for `key_index`'s key with `withdrawal_credentials`,
+    /// validly signed.
+    fn signed_deposit_with_credentials(
+        key_index: usize,
+        withdrawal_credentials: Bytes32,
+        amount: Gwei,
+        config: &Config,
+    ) -> electra::PendingDeposit {
+        let pubkey = BlsPubkey(secret_key_for(key_index).sk_to_pk().to_bytes());
         let message = DepositMessage {
             pubkey,
             withdrawal_credentials,

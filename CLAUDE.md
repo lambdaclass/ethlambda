@@ -745,11 +745,15 @@ existing once per chain.
 - **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
   `containers/heze.rs` has its containers at consensus-specs `5b3e787519`,
   with #5980's post-quantum material sizes (72 bytes for a validator, 36 for a
-  builder, the first 36 unique)
-  (EIP-8015, EIP-8365, EIP-8483): the state and block body without the eth1
-  bridge's fields, which keep their positions as inactive `active_fields` bits,
-  and the post-quantum registration containers with the wider
-  `ExecutionRequests` and payload envelope. Its state transition is written
+  builder, the first 36 unique) and EIP-8148's set sweep threshold requests
+  (EIP-8015, EIP-8148, EIP-8365, EIP-8483): the state and block body without
+  the eth1 bridge's fields, which keep their positions as inactive
+  `active_fields` bits, and the post-quantum registration and sweep threshold
+  containers with the wider `ExecutionRequests` and payload envelope.
+  `ExecutionRequests` carries three extra lists: the two PQ registration lists
+  and `sweep_thresholds` (8 active fields; empty root
+  `0x881cec4af8c549b569691d3d5fdb45e294f1e60de8e261d2f8b3e325caf702df`).
+  Its state transition is written
   (`stf/heze.rs`, `upgrade_to_heze`; see the **Heze** bullet under Beacon
   Chain STF), and the node follows a heze chain: gossip, fork choice, the
   chain actor, storage, req/resp and the engine request take a heze block and
@@ -1003,13 +1007,13 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   Fork choice is fixture-verified too, including bellatrix's terminal-PoW
   validation, deneb's and fulu's data availability, and gloas's payload-aware
   suites.
-- **Heze** is gloas with three EIPs, and its state transition is the gloas
+- **Heze** is gloas with four EIPs, and its state transition is the gloas
   code plus what they change, in `stf/heze.rs` and `upgrade_to_heze`. It is
   covered by unit tests only: the pinned release's `heze` fixtures are an
   older heze, so `HIGHEST_IMPLEMENTED_FORK` stays at gloas. Gossip runs gloas's
-  rules on a heze block and envelope (heze modifies none), plus the two
-  registration request lists' limits; the engine is asked about a heze payload
-  with `engine_newPayloadV5` and request types `0x05`/`0x06` in the list.
+  rules on a heze block and envelope, plus the three added request lists'
+  limits; the engine is asked about a heze payload with `engine_newPayloadV5`
+  and request types `0x05`/`0x06`/`0x07` in the list.
   - The gloas block and epoch code runs on both forks' states through
     `helpers::gloas::gloas_state`/`gloas_state_ref`, which hand out the
     gloas-family view (`containers::GloasFamily`), not a `gloas::BeaconState`.
@@ -1020,6 +1024,28 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     (no `deposits` for heze), and the shared epoch driver
     (`stf::epoch::gloas::process_epoch`) skips `process_eth1_data_reset` at
     heze.
+  - EIP-8148: a compounding validator's custom sweep threshold lives in
+    bytes `1..2` of its `0x02` withdrawal credentials, in little-endian
+    `EFFECTIVE_BALANCE_INCREMENT` units (`helpers/heze.rs`:
+    `get_sweep_threshold`, `set_sweep_threshold`,
+    `is_partially_withdrawable_validator`, `effective_balance_ceiling`).
+    `stf::heze::apply_parent_execution_payload` processes
+    `SetSweepThresholdRequest` (type `0x07`, at most 16 per payload) through
+    `process_set_sweep_threshold_request`; `process_parent_execution_payload`
+    rejects non-empty `sweep_thresholds` for a parent from before heze.
+    `upgrade_to_heze` writes the default `MAX_EFFECTIVE_BALANCE_ELECTRA`
+    into every existing `0x02` validator's credentials;
+    `switch_to_compounding_validator` writes the same default at heze.
+    At heze, `add_validator_from_pending_deposit` uses
+    `stf::heze::get_validator_from_deposit` to replace an out-of-range
+    threshold with the default and cap the first effective balance at the
+    threshold; `process_effective_balance_updates` and
+    `get_validators_sweep_withdrawals` use it too.
+    Gossip and block production (`parse_gloas_execution_requests`,
+    `check_envelope`) bound all three added lists. `/eth/v1/config/spec`
+    exposes `MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD`,
+    `SWEEP_THRESHOLD_REQUEST_TYPE`, `SWEEP_THRESHOLD_CREDENTIAL_OFFSET`
+    and `SWEEP_THRESHOLD_CREDENTIAL_LENGTH`.
   - EIP-8365: `apply_pending_deposit` creates no validator with `0x00`
     credentials at heze, ahead of the signature check.
   - EIP-8483: the parent payload's two registration lists are bounded and

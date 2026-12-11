@@ -226,6 +226,8 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
                 MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,
+                // Heze (EIP-8148).
+                MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
             )
         };
     }
@@ -265,6 +267,7 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         BUILDER_WITHDRAWAL_PREFIX,
         BUILDER_DEPOSIT_REQUEST_TYPE,
         BUILDER_EXIT_REQUEST_TYPE,
+        SWEEP_THRESHOLD_REQUEST_TYPE,
     );
 
     // `VERSIONED_HASH_VERSION_KZG` is a `Bytes1` like the withdrawal prefixes,
@@ -281,6 +284,8 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         BUILDER_PAYMENT_THRESHOLD_NUMERATOR,
         BUILDER_PAYMENT_THRESHOLD_DENOMINATOR,
         PAYLOAD_BUILDER_VERSION,
+        SWEEP_THRESHOLD_CREDENTIAL_OFFSET,
+        SWEEP_THRESHOLD_CREDENTIAL_LENGTH,
     );
 
     preset
@@ -506,6 +511,19 @@ mod tests {
         );
         // A `Config` field, so it comes from the config half of the object.
         assert!(data["MIN_BUILDER_WITHDRAWABILITY_DELAY"].is_string());
+    }
+
+    /// EIP-8148's preset value and constants, at the values both presets
+    /// share.
+    #[tokio::test]
+    async fn the_spec_carries_the_sweep_threshold_preset_and_constant_keys() {
+        let json = get_spec_json().await;
+        let data = &json["data"];
+
+        assert_eq!(data["MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD"], "16");
+        assert_eq!(data["SWEEP_THRESHOLD_REQUEST_TYPE"], "0x07");
+        assert_eq!(data["SWEEP_THRESHOLD_CREDENTIAL_OFFSET"], "1");
+        assert_eq!(data["SWEEP_THRESHOLD_CREDENTIAL_LENGTH"], "2");
     }
 
     /// The fixture's `Config::mainnet()` schedules no gas limit, which is

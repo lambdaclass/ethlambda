@@ -1089,12 +1089,21 @@ pub fn compute_consolidation_epoch_and_update_churn(
 /// Upgrades a validator to a compounding withdrawal credential, queuing
 /// whatever balance is already above [`preset::MIN_ACTIVATION_BALANCE`] the
 /// same way a fresh deposit above it would be.
+///
+/// From heze (EIP-8148) the validator also starts at the default sweep
+/// threshold, `MAX_EFFECTIVE_BALANCE_ELECTRA`, whatever its credentials
+/// carried in those bytes before.
 pub fn switch_to_compounding_validator(
     state: &mut BeaconState,
     index: ValidatorIndex,
 ) -> Result<()> {
-    state.validator_mut(index)?.withdrawal_credentials.0[0] =
-        constants::COMPOUNDING_WITHDRAWAL_PREFIX;
+    let sweep_thresholds = super::heze::has_custom_sweep_thresholds(state.fork_name());
+    let validator = state.validator_mut(index)?;
+    validator.withdrawal_credentials.0[0] = constants::COMPOUNDING_WITHDRAWAL_PREFIX;
+    // [New in Heze:EIP8148]
+    if sweep_thresholds {
+        super::heze::set_sweep_threshold(validator, preset::MAX_EFFECTIVE_BALANCE_ELECTRA)?;
+    }
     queue_excess_active_balance(state, index)
 }
 
@@ -2088,6 +2097,37 @@ mod tests {
             state.validator(0).unwrap()
         ));
         assert_eq!(state.balance(0).unwrap(), preset::MIN_ACTIVATION_BALANCE);
+    }
+
+    /// From heze (EIP-8148) the switch also stores the default sweep
+    /// threshold, over whatever bytes 1 and 2 held; before heze it leaves
+    /// them alone.
+    #[test]
+    fn switch_to_compounding_validator_stores_the_default_threshold_from_heze_on() {
+        let switched = |fork: ForkName| {
+            let mut state = crate::beacon::helpers::test_state::with_validators_at(fork, 4);
+            let validator = state.validator_mut(0).unwrap();
+            validator.withdrawal_credentials.0[0] = constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX;
+            validator.withdrawal_credentials.0[1..3].copy_from_slice(&[0x80, 0x00]);
+            validator.withdrawal_credentials.0[3..].fill(0x5c);
+            switch_to_compounding_validator(&mut state, 0).unwrap();
+            state.validator(0).unwrap().withdrawal_credentials
+        };
+
+        // 2048 increments, little-endian.
+        let heze = switched(ForkName::Heze);
+        assert_eq!(
+            heze.0[..3],
+            [constants::COMPOUNDING_WITHDRAWAL_PREFIX, 0x00, 0x08]
+        );
+        assert!(heze.0[3..].iter().all(|&byte| byte == 0x5c));
+
+        let gloas = switched(ForkName::Gloas);
+        assert_eq!(
+            gloas.0[..3],
+            [constants::COMPOUNDING_WITHDRAWAL_PREFIX, 0x80, 0x00]
+        );
+        assert!(gloas.0[3..].iter().all(|&byte| byte == 0x5c));
     }
 
     #[test]

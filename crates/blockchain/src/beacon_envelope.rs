@@ -1350,8 +1350,9 @@ pub(crate) mod tests {
     /// A heze chain through the actor, on blocks built by hand (the
     /// specification has no vectors for today's heze): a block, a child on its
     /// payload that is held until the envelope arrives, and the envelope,
-    /// which is heze's container and carries a registration request. The
-    /// child's state is where the request takes effect.
+    /// which is heze's container and carries a registration request and a
+    /// set sweep threshold request. The child's state is where the requests
+    /// take effect.
     #[tokio::test]
     async fn a_heze_chain_imports_through_the_actor() {
         use ethlambda_state_transition::beacon::heze_test_chain::{self as chain, Parent};
@@ -1364,6 +1365,13 @@ pub(crate) mod tests {
         requests
             .validator_pq_registrations
             .push(chain::registration_request(&anchor.state, 0xa4));
+        // 64 ETH, above the registrant's balance.
+        requests
+            .sweep_thresholds
+            .push(chain::sweep_threshold_request(
+                &anchor.state,
+                64_000_000_000,
+            ));
         let first = chain::build_on(&anchor.state, Parent::Empty, requests);
         let child = chain::build_on(
             &first.post,
@@ -1416,6 +1424,9 @@ pub(crate) mod tests {
             .map(|registration| registration.validator_index)
             .collect();
         assert_eq!(registered, vec![chain::REGISTRANT]);
+        // 64 increments, little-endian, in bytes 1 and 2 of its credentials.
+        let credentials = post.validators[chain::REGISTRANT as usize].withdrawal_credentials;
+        assert_eq!(credentials.0[1..3], [64, 0]);
         let head = fork_choice::get_head_node(&server.store, &config).expect("head");
         assert_eq!(head.root, child.root);
     }

@@ -13,8 +13,7 @@ use tracing::warn;
 
 use super::{
     IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlocks, execution_requests_within_limits,
-    finalized_ancestry, finalized_start_slot, is_future_slot,
-    pq_registration_requests_within_limits,
+    finalized_ancestry, finalized_start_slot, heze_requests_within_limits, is_future_slot,
 };
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
 use crate::beacon::fork_choice::{self, Store};
@@ -82,14 +81,15 @@ fn gloas_family_limits(block: &SignedBeaconBlock, function: &str) -> Option<bool
             )
         }
         // [Modified in Heze] No `deposits` to be empty (EIP-8015), and the two
-        // registration request lists to bound (EIP-8483).
+        // registration request lists (EIP-8483) and the set sweep threshold
+        // request list (EIP-8148) to bound.
         SignedBeaconBlock::Heze(block) => {
             let body = &block.message.body;
             let requests = &body.parent_execution_requests;
             Some(
                 body_operations_within_limits(&body.into())
                     && execution_requests_within_limits(&requests.into())
-                    && pq_registration_requests_within_limits(requests),
+                    && heze_requests_within_limits(requests),
             )
         }
         SignedBeaconBlock::Phase0(_)

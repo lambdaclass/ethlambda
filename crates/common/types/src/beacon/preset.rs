@@ -567,6 +567,11 @@ pub mod mainnet {
     /// [`MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`].
     pub const MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
 
+    /// Heze (EIP-8148): how many set sweep threshold requests one execution
+    /// payload may carry. Checked where the requests are read, like the PQ
+    /// registration bounds above.
+    pub const MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: u64 = 16;
+
     // --- Withdrawals processing ---
 
     /// Cap on how many builders the withdrawal sweep scans per slot. A loop
@@ -1101,6 +1106,11 @@ pub mod minimal {
     /// [`MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`].
     pub const MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
 
+    /// Heze (EIP-8148): how many set sweep threshold requests one execution
+    /// payload may carry. Checked where the requests are read, like the PQ
+    /// registration bounds above.
+    pub const MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: u64 = 16;
+
     // --- Withdrawals processing ---
 
     /// Cap on how many builders the withdrawal sweep scans per slot.
@@ -1425,6 +1435,7 @@ shared! {
     MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize,
     MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
+    MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: u64,
 }
 
 // ================================================================
@@ -2092,6 +2103,7 @@ mod tests {
         in_both!(u64:
             MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
             MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
+            MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
         );
     }
 }

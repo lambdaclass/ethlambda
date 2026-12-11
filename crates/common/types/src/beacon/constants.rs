@@ -416,6 +416,17 @@ pub const VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: u8 = 0x05;
 /// The first byte identifying an execution layer request as a builder PQ
 /// registration request (heze, EIP-8483).
 pub const BUILDER_PQ_REGISTRATION_REQUEST_TYPE: u8 = 0x06;
+/// The first byte identifying an execution layer request as a set sweep
+/// threshold request (heze, EIP-8148).
+pub const SWEEP_THRESHOLD_REQUEST_TYPE: u8 = 0x07;
+
+/// Where a compounding validator's sweep threshold starts in its withdrawal
+/// credentials (heze, EIP-8148): the bytes after the `0x02` prefix, which no
+/// fork before heze reads.
+pub const SWEEP_THRESHOLD_CREDENTIAL_OFFSET: usize = 1;
+/// How many bytes of the withdrawal credentials hold the sweep threshold: a
+/// little-endian count of `EFFECTIVE_BALANCE_INCREMENT`s.
+pub const SWEEP_THRESHOLD_CREDENTIAL_LENGTH: usize = 2;
 
 /// Index into `store.block_timeliness[root]` for whether the block itself
 /// arrived before the (ordinary) attestation deadline: the one deadline every

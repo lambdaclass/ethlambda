@@ -846,8 +846,9 @@ The envelope has no slot of its own, so the epoch comes from
 block's slot (a by-range answer takes it from the row's key, which is that
 block's slot). A chunk whose digest names no gloas-or-later scheduled fork, or
 not the digest its slot implies, ends the stream. The digest's fork also names
-the container: gloas's envelope or heze's, whose execution requests carry two
-more lists. A served row goes out as stored, checked by decoding it as its
+the container: gloas's envelope or heze's, whose execution requests carry three
+more lists: two for post-quantum registrations and one for set sweep threshold
+requests. A served row goes out as stored, checked by decoding it as its
 block's fork's container.
 
 | Protocol | Served from |

@@ -69,6 +69,7 @@ use crate::beacon::helpers::electra::{
     is_fully_withdrawable_validator, is_partially_withdrawable_validator, pending_queue_fields,
     pending_queue_fields_ref,
 };
+use crate::beacon::helpers::heze;
 use crate::beacon::helpers::math::integer_squareroot;
 use crate::beacon::helpers::misc::{
     compute_deposit_domain, compute_domain, compute_epoch_at_slot, compute_signing_root,
@@ -1035,6 +1036,11 @@ pub(crate) fn get_pending_partial_withdrawals(
 /// function: this one touches no gloas-changed list at all (the registry and
 /// the withdrawal cursor keep their pre-gloas shape), so it needs no
 /// projection wider than [`BeaconState`]'s own fork-invariant accessors.
+///
+/// And by heze, modified (EIP-8148): the partial-withdrawal predicate is
+/// heze's ([`heze::is_partially_withdrawable_validator`]) and the sweep
+/// leaves the validator's sweep threshold rather than its max effective
+/// balance.
 pub(crate) fn get_validators_sweep_withdrawals(
     state: &BeaconState,
     mut withdrawal_index: WithdrawalIndex,
@@ -1048,6 +1054,17 @@ pub(crate) fn get_validators_sweep_withdrawals(
         prior_withdrawals.len() < withdrawals_limit,
         "get_validators_sweep_withdrawals: len(prior_withdrawals) < withdrawals_limit",
     )?;
+
+    // [Modified in Heze:EIP8148] Which validators have an excess to sweep,
+    // and the balance the sweep leaves them: from heze, the sweep threshold.
+    let fork = state.fork_name();
+    let is_partially_withdrawable: fn(&Validator, Gwei) -> bool =
+        if heze::has_custom_sweep_thresholds(fork) {
+            heze::is_partially_withdrawable_validator
+        } else {
+            is_partially_withdrawable_validator
+        };
+    let sweep_ceiling = heze::effective_balance_ceiling(fork);
 
     let mut processed_count: u64 = 0;
     let mut withdrawals = Vec::new();
@@ -1082,14 +1099,16 @@ pub(crate) fn get_validators_sweep_withdrawals(
                 .ok_or(Error::ArithmeticOverflow(
                     "get_validators_sweep_withdrawals: withdrawal_index + 1",
                 ))?;
-        } else if is_partially_withdrawable_validator(validator, balance) {
+        } else if is_partially_withdrawable(validator, balance) {
             // [Modified in Electra:EIP7251]: capped against this validator's
             // own ceiling, not the single fixed `MAX_EFFECTIVE_BALANCE`.
-            let amount = balance
-                .checked_sub(get_max_effective_balance(validator))
-                .ok_or(Error::ArithmeticOverflow(
-                    "get_validators_sweep_withdrawals: balance - get_max_effective_balance(validator)",
-                ))?;
+            // [Modified in Heze:EIP8148]: the ceiling is its sweep threshold.
+            let amount =
+                balance
+                    .checked_sub(sweep_ceiling(validator))
+                    .ok_or(Error::ArithmeticOverflow(
+                        "get_validators_sweep_withdrawals: balance - sweep ceiling",
+                    ))?;
             withdrawals.push(capella::Withdrawal {
                 index: withdrawal_index,
                 validator_index,

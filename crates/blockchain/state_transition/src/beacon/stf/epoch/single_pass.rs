@@ -59,6 +59,7 @@ use crate::beacon::helpers::accessors::get_current_epoch;
 use crate::beacon::helpers::electra::{
     ExitChurnCursor, PendingQueueFields, activation_exit_churn_limit_for, pending_queue_fields,
 };
+use crate::beacon::helpers::heze::effective_balance_ceiling;
 use crate::beacon::helpers::misc::{compute_activation_exit_epoch, compute_start_slot_at_epoch};
 use crate::beacon::helpers::participation::{EpochSummary, RewardContext};
 use crate::beacon::preset;
@@ -134,6 +135,10 @@ pub(super) fn can_fuse(state: &BeaconState) -> bool {
 
 fn fused(state: &mut BeaconState, config: &Config) -> Result<()> {
     let current_epoch = get_current_epoch(state);
+    // Step 9's cap, by fork: only electra and fulu are fused today, but the
+    // cap is read the way the unfused step reads it, so the two cannot drift
+    // apart should a later fork be fused.
+    let ceiling = effective_balance_ceiling(state.fork_name());
 
     // Step 1, on the summary's totals; the reward constants read the
     // finalized checkpoint it may move, so they come after.
@@ -238,7 +243,7 @@ fn fused(state: &mut BeaconState, config: &Config) -> Result<()> {
             while deferred_cursor.next_if(|&&at| at < index).is_some() {}
             let is_deferred = deferred_cursor.next_if(|&&at| at == index).is_some();
             if !is_deferred
-                && let Some(effective) = updated_effective_balance(&current, new_balance)?
+                && let Some(effective) = updated_effective_balance(&current, new_balance, ceiling)?
                 && effective != current.effective_balance
             {
                 current.to_mut().effective_balance = effective;
@@ -286,7 +291,7 @@ fn fused(state: &mut BeaconState, config: &Config) -> Result<()> {
     for index in patched {
         let validator = state.validator(index as ValidatorIndex)?;
         let balance = state.balance(index as ValidatorIndex)?;
-        if let Some(effective) = updated_effective_balance(validator, balance)? {
+        if let Some(effective) = updated_effective_balance(validator, balance, ceiling)? {
             effective_updates.push((index, effective));
         }
     }

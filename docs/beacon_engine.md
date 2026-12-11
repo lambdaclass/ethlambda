@@ -302,9 +302,10 @@ something to resolve by emptying fork choice.
 A gloas block commits to a builder's bid and the payload arrives later in a
 `SignedExecutionPayloadEnvelope`, so the execution client judges the envelope,
 not the block. A heze block's payload is asked about the same way, with the same
-method: the payload is gloas's, and what heze adds is two request types in the
+method: the payload is gloas's, and what heze adds is three request types in the
 `executionRequests` list (`0x05` validator and `0x06` builder post-quantum
-registrations, EIP-8483). Whether Bogotá, the execution fork heze pairs with,
+registrations, EIP-8483; `0x07` set sweep threshold requests, EIP-8148).
+Whether Bogotá, the execution fork heze pairs with,
 keeps `engine_newPayloadV5` is not settled in execution-apis yet; this follows
 the devnet's clients. The order differs from the specification's, which asks the engine
 last inside one boolean function: the follower runs the pure consensus checks

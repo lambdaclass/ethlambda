@@ -65,9 +65,10 @@ pub struct GloasNewPayloadRequest<'a> {
 /// builder deposit and exit request types.
 ///
 /// A heze block is asked about the same way, with the same method: its
-/// payload is gloas's, and what heze adds is two request types
-/// (`0x05`, `0x06`) in the list [`gloas::envelope_execution_requests_list`]
-/// encodes from the envelope's own fork's requests. A fork before gloas
+/// payload is gloas's, and what heze adds is three request types
+/// (`0x05`, `0x06`, `0x07`) in the list
+/// [`gloas::envelope_execution_requests_list`] encodes from the envelope's own
+/// fork's requests. A fork before gloas
 /// carries its payload in the block and is asked about with
 /// [`new_payload_request`] and `engine_newPayloadV4`.
 pub fn gloas_new_payload_request<'a>(
@@ -527,6 +528,48 @@ mod tests {
             gloas_new_payload_request(&link.block, &gloas.into()),
             Err(EngineError::EnvelopeMismatch(_))
         ));
+    }
+
+    /// EIP-8148's request type goes to the execution client last, after the
+    /// registration types, as the payload's 76-byte records.
+    #[test]
+    fn a_heze_request_carries_the_sweep_threshold_request_type() {
+        use ethlambda_state_transition::beacon::constants;
+        use ethlambda_state_transition::beacon::heze_test_chain::{self as chain, Parent};
+
+        let anchor = chain::anchor();
+        let mut requests = containers::heze::ExecutionRequests::default();
+        requests
+            .validator_pq_registrations
+            .push(chain::registration_request(&anchor.state, 0xa4));
+        requests
+            .sweep_thresholds
+            .push(chain::sweep_threshold_request(
+                &anchor.state,
+                64_000_000_000,
+            ));
+        let link = chain::build_on(&anchor.state, Parent::Empty, requests.clone());
+
+        let request = gloas_new_payload_request(&link.block, &link.envelope)
+            .unwrap_or_else(|err| panic!("a matching pair has a request: {err}"));
+        let types: Vec<u8> = request
+            .execution_requests
+            .iter()
+            .map(|element| element[0])
+            .collect();
+        assert_eq!(
+            types,
+            [
+                constants::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
+                constants::SWEEP_THRESHOLD_REQUEST_TYPE,
+            ]
+        );
+        let sweep = &request.execution_requests[1];
+        assert_eq!(sweep.len(), 1 + 76);
+        assert_eq!(
+            sweep[1..],
+            libssz::SszEncode::to_ssz(&requests.sweep_thresholds)
+        );
     }
 
     #[test]

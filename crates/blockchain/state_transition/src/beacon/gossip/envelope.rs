@@ -2,9 +2,9 @@
 //! `SignedExecutionPayloadEnvelope`, revealing the payload its bid committed to.
 //!
 //! A heze envelope goes through the same rules. Heze modifies only
-//! `verify_execution_requests_limits`, which bounds the two request lists its
-//! wider `ExecutionRequests` adds (EIP-8483); every other rule reads the
-//! envelope through the fork-tagged
+//! `verify_execution_requests_limits`, which bounds the three request lists
+//! its wider `ExecutionRequests` adds (EIP-8483, EIP-8148); every other rule
+//! reads the envelope through the fork-tagged
 //! [`SignedExecutionPayloadEnvelope`](crate::beacon::containers::SignedExecutionPayloadEnvelope)
 //! and its block through accessors both forks' blocks answer.
 //!
@@ -41,7 +41,7 @@ use lru::LruCache;
 use super::column::judgeable_block_gloas;
 use super::{
     IgnoreReason, Outcome, QueueReason, RejectReason, execution_requests_within_limits,
-    finalized_start_slot, pq_registration_requests_within_limits,
+    finalized_start_slot, heze_requests_within_limits,
 };
 use crate::beacon::containers::gloas::BuilderIndex;
 use crate::beacon::containers::{SignedBeaconBlock, SignedExecutionPayloadEnvelope};
@@ -129,7 +129,7 @@ pub fn cheap_checks(
 
 /// `verify_execution_requests_limits` over the envelope's own requests:
 /// gloas's four bounds at either fork, and at heze the two registration
-/// lists' as well.
+/// lists' and the set sweep threshold list's as well.
 fn requests_within_limits(envelope: &SignedExecutionPayloadEnvelope) -> bool {
     match envelope {
         SignedExecutionPayloadEnvelope::Gloas(envelope) => {
@@ -138,7 +138,7 @@ fn requests_within_limits(envelope: &SignedExecutionPayloadEnvelope) -> bool {
         SignedExecutionPayloadEnvelope::Heze(envelope) => {
             let requests = &envelope.message.execution_requests;
             execution_requests_within_limits(&requests.into())
-                && pq_registration_requests_within_limits(requests)
+                && heze_requests_within_limits(requests)
         }
     }
 }

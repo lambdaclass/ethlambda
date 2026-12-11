@@ -28,6 +28,8 @@ use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
 use crate::beacon::helpers::accessors::{CommitteeCache, get_current_epoch};
 use crate::beacon::helpers::attestation::get_attesting_indices;
+use crate::beacon::helpers::electra::has_compounding_withdrawal_credential;
+use crate::beacon::helpers::heze::set_sweep_threshold;
 use crate::beacon::helpers::misc::{
     compute_activation_exit_epoch, compute_epoch_at_slot, compute_start_slot_at_epoch,
 };
@@ -1268,10 +1270,16 @@ pub fn upgrade_to_gloas(pre: &BeaconState, config: &Config) -> Result<BeaconStat
 ///
 /// Every field heze keeps is carried over unchanged, registry and
 /// tree-backed lists included (they keep their trees, so the upgrade copies
-/// no validator). The four eth1 bridge fields are dropped (EIP-8015):
-/// `eth1_data`, `eth1_data_votes`, `eth1_deposit_index` and
-/// `deposit_requests_start_index`. The two post-quantum registration lists
-/// start empty (EIP-8483).
+/// no validator but the compounding ones below). The four eth1 bridge fields
+/// are dropped (EIP-8015): `eth1_data`, `eth1_data_votes`,
+/// `eth1_deposit_index` and `deposit_requests_start_index`. The two
+/// post-quantum registration lists start empty (EIP-8483).
+///
+/// Every compounding validator's sweep threshold is set to the default,
+/// `MAX_EFFECTIVE_BALANCE_ELECTRA` (EIP-8148), whatever its credentials
+/// carried in those bytes before, which changes the withdrawal credentials
+/// of every compounding validator whose bytes 1 and 2 did not already hold
+/// it.
 ///
 /// `latest_execution_payload_bid` is carried over as it is, commitment
 /// included. Its `execution_requests_root` may commit to gloas's
@@ -1292,7 +1300,7 @@ pub fn upgrade_to_heze(pre: &BeaconState, config: &Config) -> Result<BeaconState
     };
     let epoch = compute_epoch_at_slot(pre.slot);
 
-    let post = heze::BeaconState {
+    let mut post = heze::BeaconState {
         genesis_time: pre.genesis_time,
         genesis_validators_root: pre.genesis_validators_root,
         slot: pre.slot,
@@ -1348,6 +1356,18 @@ pub fn upgrade_to_heze(pre: &BeaconState, config: &Config) -> Result<BeaconState
         // [New in Heze:EIP8483]
         builder_pq_registrations: heze::BuilderPqRegistrations::default(),
     };
+
+    // [New in Heze:EIP8148] One pass through the registry's write cursor,
+    // which copies a leaf only where a threshold is written: a validator
+    // that already holds the default keeps its leaf, and its hash.
+    post.validators.try_update_each(|validator| {
+        if has_compounding_withdrawal_credential(validator) {
+            let mut updated = (**validator).clone();
+            set_sweep_threshold(&mut updated, preset::MAX_EFFECTIVE_BALANCE_ELECTRA)?;
+            validator.set(updated);
+        }
+        Ok::<(), Error>(())
+    })?;
 
     Ok(BeaconState::Heze(post))
 }
