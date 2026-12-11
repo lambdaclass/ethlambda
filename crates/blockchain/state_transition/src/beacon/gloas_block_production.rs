@@ -749,9 +749,12 @@ pub mod test_support {
         advance_to_slot(&state, slot, &config()).unwrap()
     }
 
-    /// The payload an execution client would build for `inputs`.
+    /// The payload an execution client would build for `inputs`, with no
+    /// execution requests. Its block hash is the hash of the header it
+    /// describes, as an execution client's is, so its envelope passes the
+    /// gossip rule that recomputes it (`compute_execution_block_hash`).
     pub fn payload_for(inputs: &GloasPayloadInputs) -> ExecutionPayload {
-        ExecutionPayload {
+        let mut payload = ExecutionPayload {
             parent_hash: inputs.head_block_hash,
             fee_recipient: Default::default(),
             state_root: Bytes32::repeat_byte(1),
@@ -764,14 +767,20 @@ pub mod test_support {
             timestamp: inputs.timestamp,
             extra_data: ExtraData::default(),
             base_fee_per_gas: Uint256::from_u128(7),
-            block_hash: ExecutionBlockHash::repeat_byte(0x22),
+            block_hash: ExecutionBlockHash::ZERO,
             transactions: Default::default(),
             withdrawals: inputs.withdrawals.clone().into(),
             blob_gas_used: 0,
             excess_blob_gas: 0,
             block_access_list: Default::default(),
             slot_number: inputs.slot_number,
-        }
+        };
+        payload.block_hash = crate::beacon::execution_block_hash::compute_execution_block_hash(
+            &payload,
+            inputs.parent_beacon_block_root,
+            &ExecutionRequests::default(),
+        );
+        payload
     }
 
     /// The proposer's real RANDAO reveal for `state`'s slot.
