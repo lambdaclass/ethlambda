@@ -385,15 +385,25 @@ fn finalized_payload_base(store: &Store) -> Option<FinalizedPayloadBase> {
 impl FinalizedPayloadBase {
     /// Whether a `VALID` answer still has to move this payload's verdict:
     /// `Some(true)` while it is not validated, `Some(false)` once it is, and
-    /// `None` when it was found `INVALID`, which a `VALID` answer here does
-    /// not overwrite.
+    /// `None` when it was found `INVALID` (or, for a gloas payload, its
+    /// record cannot be read), which a `VALID` answer here does not
+    /// overwrite.
     ///
     /// A gloas payload reads its scratch verdict, which finality's prune
-    /// keeps for it. A pre-gloas one reads the optimistic set and its
-    /// persisted record: finality's sweep drops it from the set, after which
-    /// the record is what its flag is read from.
+    /// keeps for it, unless its persisted record says `INVALID` or cannot be
+    /// read: either is `None`, so a `VALID` answer that reaches this payload
+    /// never writes over its record when that record may hold a refusal. A
+    /// pre-gloas one reads the optimistic
+    /// set and its persisted record: finality's sweep drops it from the set,
+    /// after which the record is what its flag is read from.
     fn awaits_validation(&self, store: &Store) -> Option<bool> {
         if self.gloas {
+            if matches!(
+                store.api_execution_verdict(&self.root),
+                Ok(Some(ExecutionVerdict::Invalid)) | Err(_)
+            ) {
+                return None;
+            }
             let status = store.beacon_block_payload_status(self.root);
             return (!status.is_invalidated()).then_some(status.is_not_validated());
         }
@@ -492,15 +502,114 @@ fn validate_finalized_payload_base_named(store: &mut Store, validated: Execution
 /// start `SYNCING`, so the first `forkchoiceUpdated` `VALID` for the head
 /// validates them; without one the follower trusts them, as it trusts every
 /// envelope it applies.
+///
+/// A payload whose persisted record says `INVALID` restarts `INVALID`
+/// instead, with or without an engine: a `SYNCING` or `VALID` seed would let
+/// a later `VALID` answer, or a restart without an engine, promote a payload
+/// the execution client refused. One whose record cannot be read restarts
+/// `SYNCING`, with or without an engine, since nothing says it was ever
+/// validated, and that seed is scratch only: the record is left as it is
+/// rather than replaced by a `NOT_VALIDATED` a later restart would trust.
+///
+/// A verified payload above finality whose record says `INVALID` is one
+/// whose condemnation a crash cut short: the record is written first, then
+/// the envelope deleted and the children built on it removed. Fork choice
+/// offers a FULL node for every verified payload, so the condemnation is
+/// finished here ([`drop_full_node`]), before the chain actor computes a
+/// head. The stored head and the canonical index, which p2p already serves
+/// from, may still name a dropped block until then; the actor's first tick,
+/// armed at once, recomputes the head, as the live condemnation does right
+/// away. Lowest slot first, so a payload built on a condemned one has had its
+/// block removed, and its own record set `INVALID`, before it is reached.
+/// One at or below finality is left verified, as condemnation itself leaves
+/// it.
+///
+/// A payload whose condemnation finished before this start, live or on an
+/// earlier restart, is not verified: its envelope was deleted, so the
+/// verified set does not name it. Its persisted `INVALID` record survives, so
+/// every gloas block still in `LiveChain` with that record is seeded
+/// `INVALID` too, in the scratch alone. Envelope admission reads the scratch,
+/// not the record: without this seed a copy of the refused envelope that
+/// arrives after the restart would be verified again, and its verdict
+/// written over the record.
 pub(crate) fn seed_resumed_payload_statuses(store: &mut Store, engine_configured: bool) {
-    let status = if engine_configured {
+    let trusted = if engine_configured {
         PayloadStatusEnum::Syncing
     } else {
         PayloadStatusEnum::Valid
     };
-    for root in store.verified_payload_roots() {
-        if let Some((slot, _parent)) = store.block_entry(&root) {
-            store.insert_beacon_block_payload_status(root, slot, status);
+    let seed = |store: &mut Store, root: H256, slot: u64| match store.api_execution_verdict(&root) {
+        Ok(Some(ExecutionVerdict::Invalid)) => {
+            store.insert_beacon_block_payload_status(root, slot, PayloadStatusEnum::Invalid)
+        }
+        Err(_) => store.seed_beacon_block_payload_status_scratch_only(
+            root,
+            slot,
+            PayloadStatusEnum::Syncing,
+        ),
+        Ok(Some(ExecutionVerdict::Valid | ExecutionVerdict::NotValidated) | None) => {
+            store.insert_beacon_block_payload_status(root, slot, trusted)
+        }
+    };
+    let mut verified: Vec<(u64, H256)> = store
+        .verified_payload_roots()
+        .into_iter()
+        .filter_map(|root| store.block_entry(&root).map(|(slot, _parent)| (slot, root)))
+        .collect();
+    verified.sort_unstable();
+    for (slot, root) in verified {
+        seed(store, root, slot);
+        if !store.beacon_block_payload_status(root).is_invalidated()
+            || is_at_or_below_finality(store, root, slot)
+        {
+            continue;
+        }
+        warn!(
+            %slot,
+            block_root = %ShortRoot(&root.0),
+            "A payload recorded invalid was still verified at startup; dropping its FULL node"
+        );
+        let hash = store
+            .get_signed_block(&root)
+            .ok()
+            .flatten()
+            .and_then(|block| bid_of(&block).map(|bid| bid.block_hash));
+        match hash {
+            Some(hash) => {
+                let index = store.block_index();
+                drop_full_node(store, root, hash, &index);
+            }
+            // No payload hash to find its children by, but its own FULL node
+            // still goes.
+            None => {
+                store.remove_verified_payload(&root);
+            }
+        }
+    }
+    // A condemnation that finished before this start deleted the envelope, so
+    // the verified set does not name the payload, and only its persisted
+    // record still refuses it. Read after the loop above, which removes blocks
+    // and records more refusals.
+    for (root, (slot, _parent)) in store.block_index() {
+        if !matches!(
+            store.api_execution_verdict(&root),
+            Ok(Some(ExecutionVerdict::Invalid))
+        ) {
+            continue;
+        }
+        // A pre-gloas block's verdict is its block's own, which this map does
+        // not hold.
+        let is_gloas = store
+            .get_signed_block(&root)
+            .ok()
+            .flatten()
+            .is_some_and(|block| bid_of(&block).is_some());
+        if is_gloas {
+            store.seed_beacon_block_payload_status_scratch_only(
+                root,
+                slot,
+                PayloadStatusEnum::Invalid,
+            );
         }
     }
     // The gloas payload the finalized block builds on is below the window the
@@ -509,7 +618,7 @@ pub(crate) fn seed_resumed_payload_statuses(store: &mut Store, engine_configured
     // `execution_optimistic` flag is read from. A pre-gloas one, at the fork
     // boundary, has no entry in this map: its persisted record answers for it.
     if let Some(base) = finalized_payload_base(store).filter(|base| base.gloas) {
-        store.insert_beacon_block_payload_status(base.root, base.slot, status);
+        seed(store, base.root, base.slot);
     }
 }
 
@@ -605,8 +714,7 @@ impl BlockChainServer {
         };
         let hash = bid.block_hash;
         let slot = block.slot();
-        let finalized = self.store.beacon_finalized_checkpoint();
-        if root == finalized.root || slot <= compute_start_slot_at_epoch(finalized.epoch) {
+        if is_at_or_below_finality(&self.store, root, slot) {
             error!(
                 condemned = %ShortRoot(&root.0),
                 "The execution client condemned a finalized payload; refusing to invalidate. \
@@ -624,7 +732,6 @@ impl BlockChainServer {
         );
         self.store
             .insert_beacon_block_payload_status(root, slot, PayloadStatusEnum::Invalid);
-        let mut removed = self.store.remove_verified_payload(&root);
 
         // Children held for this payload build on it by construction.
         if let Some(held) = self.envelopes.blocks_awaiting_parent_payload.remove(&root) {
@@ -634,25 +741,52 @@ impl BlockChainServer {
             self.publish_envelope_queues();
         }
 
-        // Imported children whose bid names this payload as their parent's.
-        let full_children: Vec<H256> = index
-            .iter()
-            .filter(|(_, (_, parent))| *parent == root)
-            .map(|(child, _)| *child)
-            .filter(|child| {
-                self.store
-                    .get_signed_block(child)
-                    .ok()
-                    .flatten()
-                    .and_then(|block| bid_of(&block).map(|bid| bid.parent_block_hash == hash))
-                    .unwrap_or(false)
-            })
-            .collect();
-        for child in full_children {
-            removed |= fork_choice::invalidate_subtree(&mut self.store, child) > 0;
-        }
-        removed
+        drop_full_node(&mut self.store, root, hash, index)
     }
+}
+
+/// Whether the gloas block at `root` and `slot` is at or below finality,
+/// where no execution verdict may take its payload out of fork choice: the
+/// finalized block, or any block at or below its epoch's start slot.
+fn is_at_or_below_finality(store: &Store, root: H256, slot: u64) -> bool {
+    let finalized = store.beacon_finalized_checkpoint();
+    root == finalized.root || slot <= compute_start_slot_at_epoch(finalized.epoch)
+}
+
+/// Takes the FULL node of `root`, a gloas block whose payload hashes to
+/// `hash`, out of fork choice: forgets that the payload is verified (deleting
+/// its envelope), and removes every imported child whose bid builds on that
+/// payload, with its subtree. The block itself stays, with its EMPTY branch.
+/// Returns whether anything left fork choice.
+///
+/// The store's half of condemning a payload, which a restart redoes for a
+/// payload recorded `INVALID` whose envelope is still stored
+/// ([`seed_resumed_payload_statuses`]); the caller checks finality first.
+fn drop_full_node(
+    store: &mut Store,
+    root: H256,
+    hash: ExecutionBlockHash,
+    index: &HashMap<H256, (u64, H256)>,
+) -> bool {
+    let mut removed = store.remove_verified_payload(&root);
+    // Imported children whose bid names this payload as their parent's.
+    let full_children: Vec<H256> = index
+        .iter()
+        .filter(|(_, (_, parent))| *parent == root)
+        .map(|(child, _)| *child)
+        .filter(|child| {
+            store
+                .get_signed_block(child)
+                .ok()
+                .flatten()
+                .and_then(|block| bid_of(&block).map(|bid| bid.parent_block_hash == hash))
+                .unwrap_or(false)
+        })
+        .collect();
+    for child in full_children {
+        removed |= fork_choice::invalidate_subtree(store, child) > 0;
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -660,6 +794,7 @@ mod tests {
     use ethlambda_engine::PayloadStatusValue;
     use ethlambda_types::beacon::containers::{SignedBeaconBlock, gloas};
     use ethlambda_types::beacon::fork_choice::FastConfirmationVariables;
+    use ethlambda_types::primitives::HashTreeRoot as _;
 
     use super::*;
     use crate::tests::{beacon_server, beacon_store, fulu_block};
@@ -699,6 +834,9 @@ mod tests {
                         message: gloas::ExecutionPayloadBid {
                             parent_block_hash: parent_hash,
                             block_hash: hash,
+                            // What a [`zero_envelope`] carrying `hash` matches.
+                            execution_requests_root: gloas::ExecutionRequests::default()
+                                .hash_tree_root(),
                             ..Default::default()
                         },
                         ..Default::default()
@@ -1450,6 +1588,424 @@ mod tests {
             );
             assert!(store.is_beacon_block_optimistic(g1));
         }
+    }
+
+    /// A payload found `INVALID` before a restart is still `INVALID` after
+    /// it, with or without an execution client: the seed does not write
+    /// `SYNCING` or `VALID` over its persisted record, so a later `VALID`
+    /// answer naming it finds it settled and leaves it, and the finalized
+    /// block it is read for stays optimistic.
+    #[test]
+    fn a_restart_keeps_an_invalid_payload_below_finality_invalid() {
+        let valid = engine_answer(PayloadStatusValue::Valid);
+        for engine_configured in [true, false] {
+            let (mut store, [b1, b2, b3], [hash_1, _, _]) = finalized_gloas_chain(0);
+            store.record_execution_verdict(b1, ExecutionVerdict::Invalid);
+
+            seed_resumed_payload_statuses(&mut store, engine_configured);
+
+            let case = format!("engine configured: {engine_configured}");
+            assert_eq!(
+                store.beacon_block_payload_status(b1),
+                PayloadStatusEnum::Invalid,
+                "{case}"
+            );
+            assert_eq!(
+                store.api_execution_verdict(&b1).unwrap(),
+                Some(ExecutionVerdict::Invalid),
+                "{case}"
+            );
+            assert!(store.is_beacon_block_optimistic(b2), "{case}");
+
+            let mut server = beacon_server(store);
+            let head_hash = empty_head_hash(&server.store, b3);
+            assert_eq!(head_hash, hash_1, "the finalized block's parent payload");
+            server.apply_gloas_forkchoice_verdict(b3, head_hash, &valid);
+
+            assert_eq!(
+                server.store.beacon_block_payload_status(b1),
+                PayloadStatusEnum::Invalid,
+                "{case}"
+            );
+            assert_eq!(
+                server.store.api_execution_verdict(&b1).unwrap(),
+                Some(ExecutionVerdict::Invalid),
+                "{case}"
+            );
+            assert!(server.store.is_beacon_block_optimistic(b2), "{case}");
+        }
+    }
+
+    /// Records `root`'s payload as verified, with an envelope whose fields
+    /// are zero but for the block it fulfills.
+    fn insert_verified_payload(store: &mut Store, root: H256, slot: u64) {
+        store.insert_verified_payload(slot, &zero_envelope(root, slot));
+    }
+
+    /// An envelope whose fields are zero but for the block it fulfills.
+    fn zero_envelope(root: H256, slot: u64) -> gloas::SignedExecutionPayloadEnvelope {
+        use ethlambda_types::beacon::preset;
+        let payload = gloas::ExecutionPayload {
+            parent_hash: Default::default(),
+            fee_recipient: Default::default(),
+            state_root: Default::default(),
+            receipts_root: Default::default(),
+            logs_bloom: vec![0u8; preset::BYTES_PER_LOGS_BLOOM]
+                .try_into()
+                .expect("built at exactly BYTES_PER_LOGS_BLOOM"),
+            prev_randao: Default::default(),
+            block_number: 0,
+            gas_limit: 0,
+            gas_used: 0,
+            timestamp: 0,
+            extra_data: Default::default(),
+            base_fee_per_gas: Default::default(),
+            block_hash: Default::default(),
+            transactions: Default::default(),
+            withdrawals: Default::default(),
+            blob_gas_used: 0,
+            excess_blob_gas: 0,
+            block_access_list: Default::default(),
+            slot_number: slot,
+        };
+        gloas::SignedExecutionPayloadEnvelope {
+            message: gloas::ExecutionPayloadEnvelope {
+                payload,
+                execution_requests: Default::default(),
+                builder_index: 0,
+                beacon_block_root: root,
+                parent_beacon_block_root: H256::ZERO,
+            },
+            signature: Default::default(),
+        }
+    }
+
+    /// [`finalized_gloas_chain`]`(1)` with `b3`'s payload verified and two
+    /// children of `b3`: `full`, whose bid names `b3`'s payload as its
+    /// parent's, with a verified payload of its own, and `empty`, whose bid
+    /// names the payload `b3` builds on, so it builds on `b3`'s EMPTY node.
+    /// Returns the store, `b3`, `full` and `empty`.
+    fn chain_with_full_and_empty_children() -> (Store, H256, H256, H256) {
+        chain_with_full_and_empty_children_on(beacon_store(0, 0))
+    }
+
+    /// [`chain_with_full_and_empty_children`] on `store`, a fresh beacon
+    /// store, so a test can keep its backend to reopen.
+    fn chain_with_full_and_empty_children_on(store: Store) -> (Store, H256, H256, H256) {
+        let below = (H256::ZERO, 0, H256::repeat_byte(0x30));
+        let (mut store, [_, _, b3], [_, hash_2, hash_3]) =
+            finalized_gloas_chain_on(store, below, 1);
+        insert_verified_payload(&mut store, b3, 3);
+        let mut children = [H256::ZERO; 2];
+        for (i, (slot, parent_hash)) in [(4, hash_3), (5, hash_2)].into_iter().enumerate() {
+            let block = gloas_block(slot, b3, parent_hash, H256::repeat_byte(0x30 + slot as u8));
+            let root = block.message_hash_tree_root();
+            store.insert_pending_block(root, block).expect("insert");
+            store.insert_live_chain_entry(slot, root, b3);
+            children[i] = root;
+        }
+        let [full, empty] = children;
+        insert_verified_payload(&mut store, full, 4);
+        (store, b3, full, empty)
+    }
+
+    /// What condemning `b3`'s payload leaves, from
+    /// [`chain_with_full_and_empty_children`]: `b3` refused in both records
+    /// and no longer verified, so fork choice offers no FULL node for it; the
+    /// FULL child gone with its payload refused; `b3` and the EMPTY child
+    /// still in fork choice.
+    fn assert_condemned(store: &Store, b3: H256, full: H256, empty: H256, case: &str) {
+        assert_eq!(
+            store.beacon_block_payload_status(b3),
+            PayloadStatusEnum::Invalid,
+            "{case}"
+        );
+        assert_eq!(
+            store.api_execution_verdict(&b3).unwrap(),
+            Some(ExecutionVerdict::Invalid),
+            "{case}"
+        );
+        assert!(!store.has_verified_payload(&b3), "{case}");
+        assert!(!fork_choice::is_payload_verified(store, b3), "{case}");
+        let index = store.block_index();
+        assert!(index.contains_key(&b3), "{case}: the block stays");
+        assert!(!index.contains_key(&full), "{case}: the FULL child goes");
+        assert!(index.contains_key(&empty), "{case}: the EMPTY child stays");
+        assert_eq!(
+            store.api_execution_verdict(&full).unwrap(),
+            Some(ExecutionVerdict::Invalid),
+            "{case}"
+        );
+    }
+
+    /// The live condemnation: an `INVALID` verdict about a verified payload
+    /// above finality takes its FULL node and the child built on it, and
+    /// leaves the block and its EMPTY branch.
+    #[test]
+    fn condemning_a_payload_drops_its_full_node_and_keeps_its_empty_branch() {
+        let (store, b3, full, empty) = chain_with_full_and_empty_children();
+        let mut server = beacon_server(store);
+
+        assert!(server.condemn_payload_chain(b3, None));
+
+        assert_condemned(&server.store, b3, full, empty, "live");
+    }
+
+    /// The same for a payload the verified set is rebuilt with: one whose
+    /// `INVALID` record was written but whose envelope was not deleted yet
+    /// (condemnation does the two apart, so a crash between them leaves
+    /// both) restarts `INVALID`, not `SYNCING` or `VALID`, and the restart
+    /// finishes the condemnation, leaving what the live one would have. The
+    /// FULL child's own payload, recorded `INVALID` with its block, is no
+    /// longer verified either.
+    #[test]
+    fn a_restart_finishes_condemning_an_invalid_verified_payload() {
+        for engine_configured in [true, false] {
+            let (mut store, b3, full, empty) = chain_with_full_and_empty_children();
+            store.record_execution_verdict(b3, ExecutionVerdict::Invalid);
+
+            seed_resumed_payload_statuses(&mut store, engine_configured);
+
+            let case = format!("engine configured: {engine_configured}");
+            assert_condemned(&store, b3, full, empty, &case);
+            assert!(!store.has_verified_payload(&full), "{case}");
+        }
+    }
+
+    /// A payload refused before a restart stays refused on every later one.
+    /// The first restart finishes the condemnation and deletes the envelope,
+    /// so the second rebuilds a verified set without it, and only the
+    /// persisted `INVALID` record is left to restore the refusal to the
+    /// scratch map envelope admission reads. A copy of the envelope delivered
+    /// after the second restart is then dropped, neither verified nor held,
+    /// with or without an execution client.
+    #[tokio::test]
+    async fn a_second_restart_still_refuses_a_condemned_payload() {
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_types::beacon::config::Config;
+
+        for engine_configured in [true, false] {
+            let case = format!("engine configured: {engine_configured}");
+            let backend = std::sync::Arc::new(InMemoryBackend::default());
+            let reopen = || {
+                Store::from_db_state(backend.clone())
+                    .expect("reopen")
+                    .expect("a populated directory")
+            };
+            let store = Store::init_beacon(
+                backend.clone(),
+                0,
+                Config::mainnet(),
+                H256::ZERO,
+                ethlambda_types::checkpoint::Checkpoint::default(),
+                0,
+            );
+            let (store, b3, full, empty) = chain_with_full_and_empty_children_on(store);
+            store.record_execution_verdict(b3, ExecutionVerdict::Invalid);
+            // A copy that matches b3's bid, so only the refusal can stop it.
+            let mut envelope = zero_envelope(b3, 3);
+            envelope.message.payload.block_hash = H256::repeat_byte(0x33);
+            drop(store);
+
+            // The first restart finishes the condemnation.
+            let mut first = reopen();
+            assert!(first.has_verified_payload(&b3), "{case}");
+            seed_resumed_payload_statuses(&mut first, engine_configured);
+            assert_condemned(&first, b3, full, empty, &case);
+            drop(first);
+
+            // The second finds no envelope for it.
+            let mut second = reopen();
+            assert!(!second.has_verified_payload(&b3), "{case}");
+            assert!(!second.has_beacon_block_payload_status(b3), "{case}");
+            seed_resumed_payload_statuses(&mut second, engine_configured);
+
+            assert_eq!(
+                second.beacon_block_payload_status(b3),
+                PayloadStatusEnum::Invalid,
+                "{case}"
+            );
+            assert_eq!(
+                second.api_execution_verdict(&b3).unwrap(),
+                Some(ExecutionVerdict::Invalid),
+                "{case}"
+            );
+            assert!(!second.has_verified_payload(&b3), "{case}");
+
+            let mut server = beacon_server(second);
+            server.receive_envelope(envelope, 0).await;
+
+            let queues = &server.envelopes;
+            assert!(!queues.awaiting_block.contains_key(&b3), "{case}");
+            assert!(!queues.awaiting_import.contains_key(&b3), "{case}");
+            assert!(!queues.awaiting_columns.contains_key(&b3), "{case}");
+            assert!(!queues.awaiting_engine.contains_key(&b3), "{case}");
+            assert!(!server.store.has_verified_payload(&b3), "{case}");
+            assert_eq!(
+                server.store.beacon_block_payload_status(b3),
+                PayloadStatusEnum::Invalid,
+                "{case}"
+            );
+            assert_eq!(
+                server.store.api_execution_verdict(&b3).unwrap(),
+                Some(ExecutionVerdict::Invalid),
+                "{case}"
+            );
+        }
+    }
+
+    /// A pre-gloas block left in `LiveChain` with an `INVALID` record (a
+    /// subtree removal a crash cut short) gets no entry in the gloas verdict
+    /// map: its verdict is its block's own, which its record answers.
+    #[test]
+    fn a_restart_seeds_no_gloas_verdict_for_an_invalid_pre_gloas_block() {
+        let mut store = beacon_store(0, 0);
+        let block = fulu_block_with_hash(H256::ZERO, 1, H256::repeat_byte(0x41));
+        let root = block.message_hash_tree_root();
+        store.insert_pending_block(root, block).expect("insert");
+        store.insert_live_chain_entry(1, root, H256::ZERO);
+        store.record_execution_verdict(root, ExecutionVerdict::Invalid);
+
+        seed_resumed_payload_statuses(&mut store, false);
+
+        assert!(!store.has_beacon_block_payload_status(root));
+        assert_eq!(
+            store.api_execution_verdict(&root).unwrap(),
+            Some(ExecutionVerdict::Invalid)
+        );
+    }
+
+    /// A verified payload at or below finality recorded `INVALID` is left
+    /// verified, as condemning it is refused: the finalized block's FULL node
+    /// is what its children build on.
+    #[test]
+    fn a_restart_leaves_an_invalid_finalized_verified_payload_verified() {
+        let (mut store, [_, b2, b3], _) = finalized_gloas_chain(1);
+        insert_verified_payload(&mut store, b2, 2);
+        store.record_execution_verdict(b2, ExecutionVerdict::Invalid);
+
+        seed_resumed_payload_statuses(&mut store, true);
+
+        assert_eq!(
+            store.beacon_block_payload_status(b2),
+            PayloadStatusEnum::Invalid
+        );
+        assert!(store.has_verified_payload(&b2));
+        assert!(store.block_index().contains_key(&b3));
+    }
+
+    /// A persisted record that does not read is not taken for a verdict:
+    /// even without an execution client, whose seed is otherwise `VALID`, the
+    /// payload restarts `SYNCING`, and the finalized block it is read for
+    /// stays optimistic. The seed leaves the record as it is, so a second
+    /// restart, again without an execution client, reads it the same way
+    /// rather than reading a `NOT_VALIDATED` the first one wrote and seeding
+    /// `VALID`. Nor does a `VALID` answer naming the payload write over it.
+    #[test]
+    fn a_restart_seeds_an_unreadable_record_as_syncing() {
+        use ethlambda_storage::{StorageBackend, Table, backend::InMemoryBackend};
+        use ethlambda_types::beacon::config::Config;
+
+        for engine_configured in [false, true] {
+            let case = format!("engine configured: {engine_configured}");
+            let backend = std::sync::Arc::new(InMemoryBackend::default());
+            let store = Store::init_beacon(
+                backend.clone(),
+                0,
+                Config::mainnet(),
+                H256::ZERO,
+                ethlambda_types::checkpoint::Checkpoint::default(),
+                0,
+            );
+            let below = (H256::ZERO, 0, H256::repeat_byte(0x30));
+            let (mut store, [b1, b2, b3], [hash_1, _, _]) =
+                finalized_gloas_chain_on(store, below, 0);
+            // `beacon_api/v1/execution/<root>` holding a byte no verdict
+            // encodes.
+            let key = [b"beacon_api/v1/execution/".as_slice(), b1.0.as_slice()].concat();
+            let mut batch = backend.begin_write().expect("write batch");
+            batch
+                .put_batch(Table::Metadata, vec![(key.clone(), vec![0xff])])
+                .expect("put");
+            batch.commit().expect("commit");
+            let raw_row = || {
+                let view = backend.begin_read().expect("read view");
+                view.get(Table::Metadata, &key).expect("read")
+            };
+            assert!(store.api_execution_verdict(&b1).is_err());
+
+            seed_resumed_payload_statuses(&mut store, engine_configured);
+
+            assert_eq!(
+                store.beacon_block_payload_status(b1),
+                PayloadStatusEnum::Syncing,
+                "{case}"
+            );
+            assert_eq!(raw_row(), Some(vec![0xff]), "{case}");
+            assert!(store.is_beacon_block_optimistic(b2), "{case}");
+
+            // A second start, from the same directory, without an execution
+            // client.
+            drop(store);
+            let mut reopened = Store::from_db_state(backend.clone())
+                .expect("reopen")
+                .expect("a populated directory");
+            seed_resumed_payload_statuses(&mut reopened, false);
+
+            assert_eq!(
+                reopened.beacon_block_payload_status(b1),
+                PayloadStatusEnum::Syncing,
+                "{case}"
+            );
+            assert_eq!(raw_row(), Some(vec![0xff]), "{case}");
+            assert!(reopened.is_beacon_block_optimistic(b2), "{case}");
+
+            let mut server = beacon_server(reopened);
+            let head_hash = empty_head_hash(&server.store, b3);
+            assert_eq!(head_hash, hash_1, "the finalized block's parent payload");
+            let valid = engine_answer(PayloadStatusValue::Valid);
+            server.apply_gloas_forkchoice_verdict(b3, head_hash, &valid);
+
+            assert_eq!(
+                server.store.beacon_block_payload_status(b1),
+                PayloadStatusEnum::Syncing,
+                "{case}"
+            );
+            assert_eq!(raw_row(), Some(vec![0xff]), "{case}");
+            assert!(server.store.is_beacon_block_optimistic(b2), "{case}");
+        }
+    }
+
+    /// A gloas payload below finality whose persisted record says `INVALID`
+    /// is not validated by a `VALID` answer naming it, even when its scratch
+    /// verdict does not say so: the record is what the finalized block's
+    /// flag falls back to, and the seed's `NOT_VALIDATED` does not replace
+    /// it.
+    #[test]
+    fn a_valid_answer_does_not_promote_a_base_whose_record_is_invalid() {
+        let (mut store, [b1, b2, b3], [hash_1, _, _]) = finalized_gloas_chain(0);
+        store.record_execution_verdict(b1, ExecutionVerdict::Invalid);
+        store.insert_beacon_block_payload_status(b1, 1, PayloadStatusEnum::Syncing);
+        assert_eq!(
+            store.api_execution_verdict(&b1).unwrap(),
+            Some(ExecutionVerdict::Invalid)
+        );
+
+        let mut server = beacon_server(store);
+        let head_hash = empty_head_hash(&server.store, b3);
+        assert_eq!(head_hash, hash_1, "the finalized block's parent payload");
+        let valid = engine_answer(PayloadStatusValue::Valid);
+        server.apply_gloas_forkchoice_verdict(b3, head_hash, &valid);
+
+        assert_eq!(
+            server.store.beacon_block_payload_status(b1),
+            PayloadStatusEnum::Syncing
+        );
+        assert_eq!(
+            server.store.api_execution_verdict(&b1).unwrap(),
+            Some(ExecutionVerdict::Invalid)
+        );
+        assert!(server.store.is_beacon_block_optimistic(b2));
     }
 
     /// A `VALID` answer naming the payload below finality moves only a verdict

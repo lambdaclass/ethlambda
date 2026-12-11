@@ -26,7 +26,12 @@
 //! finalized block's flag, whatever its own persisted record says: a
 //! payload's ancestors are valid with it, so a finalized block that is not
 //! optimistic vouches for every block below it, and while it is optimistic
-//! every block below it reads so too, the cautious reading. A stored block
+//! every block below it reads so too, the cautious reading. A block from
+//! before bellatrix (phase0, altair) is the exception: it carries no
+//! execution payload, so it is never optimistic. Whether a block is one the
+//! finalized block descends from is read from the blocks' summaries and the
+//! canonical index, and when that read fails the block is optimistic too,
+//! rather than read on its own. A stored block
 //! below it on a fork that lost is not such a block, so it is still read on
 //! its own: the finalized chain's verdict says nothing about that fork's
 //! payloads (see "Below finality" for what answers then). The finalized
@@ -50,8 +55,10 @@
 //! The scratch verdicts (the optimistic set, the gloas status map) are pruned
 //! below the finalized slot, which used to turn an old block's answer into
 //! whatever an absent entry reads as. Every scratch verdict is also persisted
-//! (`beacon_api_index::ExecutionVerdict`), and that record survives the
-//! prune and a restart, is never moved from `VALID` back to `NotValidated`,
+//! (`beacon_api_index::ExecutionVerdict`; a restart's seed over a record that
+//! cannot be read is the one exception, leaving that record as it is), and
+//! that record survives the prune and a restart, is never moved from `VALID`
+//! or `INVALID` back to `NotValidated`,
 //! and is carried down to the payloads a validated one builds on
 //! ([`Store::promote_durable_ancestors`]). It answers once the scratch has
 //! nothing to say:
@@ -140,24 +147,59 @@ impl Store {
     /// where having neither reads as `NOT_VALIDATED`
     /// ([`Self::gloas_payload_not_valid`]).
     /// A chain that runs out (an anchor whose parent is below the retained
-    /// window) has nothing left to doubt, so it is not optimistic. A block,
-    /// link or finalized checkpoint that cannot be read is optimistic.
+    /// window) has nothing left to doubt, so it is not optimistic, and nor is
+    /// a block from before bellatrix (phase0, altair) below the finalized
+    /// one, which carries no execution payload: the finalized block's flag
+    /// does not reach it. A
+    /// block, link or finalized checkpoint that cannot be read is optimistic,
+    /// and so is a block whose place against the finalized one cannot be
+    /// read (see [`Self::is_finalized_ancestor`]).
     pub fn is_beacon_block_optimistic(&self, root: H256) -> bool {
         let Some(checkpoint) = self.try_latest_finalized() else {
             return true;
         };
         let finalized = checkpoint.root;
-        let source = if root == finalized || self.is_finalized_ancestor(root, finalized) {
+        let ancestor = if root == finalized {
+            false
+        } else {
+            // Unknown whether the finalized block's flag applies, and the
+            // block's own records must not answer instead: a block validated
+            // on its own would then read as validated below an optimistic
+            // finalized block.
+            let Ok(ancestor) = self.is_finalized_ancestor(root, finalized) else {
+                return true;
+            };
+            ancestor
+        };
+        let source = if root == finalized || ancestor {
             self.finalized_verdict_source(finalized)
         } else {
             self.verdict_source(root)
         };
-        match source {
+        let optimistic = match source {
             VerdictSource::OptimisticSet(block) => self.pre_gloas_payload_not_valid(block),
             VerdictSource::PayloadVerdict(block) => self.gloas_payload_not_valid(block),
             VerdictSource::Settled => false,
             VerdictSource::Unknown => true,
-        }
+        };
+        // Asked only of an ancestor's optimistic answer, the one it changes.
+        // Every other block, the finalized one included, reads its own
+        // payload's verdict when it is pre-gloas (a gloas block is never
+        // before bellatrix), where [`Self::below_finality_verdict`] applies
+        // the same rule.
+        optimistic && !(ancestor && self.is_before_bellatrix(root))
+    }
+
+    /// Whether the block at `root` is from before bellatrix (phase0, altair),
+    /// so carries no execution payload to doubt. Read from the block's own
+    /// fork, as [`Self::below_finality_verdict`] does. `false` when its
+    /// summary cannot be read or it is not stored, which leaves an optimistic
+    /// answer as it is.
+    fn is_before_bellatrix(&self, root: H256) -> bool {
+        matches!(
+            self.api_block_summary(&root),
+            Ok(Some(summary)) if summary.fork < ForkName::Bellatrix
+        )
     }
 
     /// The gloas block whose payload verdict the finalized block's flag is
@@ -302,21 +344,32 @@ impl Store {
     /// holds nothing but its ancestors below it from then on, since no later
     /// head leaves a finalized block's branch.
     ///
-    /// `false` when a slot cannot be read or the index names either block
-    /// differently or not at all (a slot below its first row included), which
-    /// leaves `root` to be judged on its own.
-    fn is_finalized_ancestor(&self, root: H256, finalized: H256) -> bool {
-        let (Some(slot), Some(finalized_slot)) = (
-            self.try_beacon_block_slot(&root),
-            self.try_beacon_block_slot(&finalized),
+    /// The slots come from the blocks' summaries ([`Self::api_block_summary`],
+    /// which decodes the block only when none is indexed), as every Beacon
+    /// API path reads a block's slot, so a response answered from the index
+    /// alone never needs the block's own row.
+    ///
+    /// `Ok(false)` when either block is not stored or the index names either
+    /// one differently or not at all (a slot below its first row included),
+    /// which leaves `root` to be judged on its own. An error when a summary,
+    /// a block row read in its place, or an index row cannot be read or does
+    /// not decode: whether `root` is such a block is then unknown, which is
+    /// not the same as knowing it is not.
+    fn is_finalized_ancestor(&self, root: H256, finalized: H256) -> Result<bool, Error> {
+        let (Some(block), Some(finalized_block)) = (
+            self.api_block_summary(&root)?,
+            self.api_block_summary(&finalized)?,
         ) else {
-            return false;
+            return Ok(false);
         };
+        let (slot, finalized_slot) = (block.slot, finalized_block.slot);
         if slot >= finalized_slot {
-            return false;
+            return Ok(false);
         }
-        let [at_finalized, at_block] = self.try_canonical_roots_at_slots([finalized_slot, slot]);
-        at_finalized == Some(finalized) && at_block == Some(root)
+        // The finalized block's row first, for the reason given above.
+        let at_finalized = self.canonical_root_at_slot(finalized_slot)?;
+        let at_block = self.canonical_root_at_slot(slot)?;
+        Ok(at_finalized == Some(finalized) && at_block == Some(root))
     }
 
     /// `root`'s payload link: the one fork choice recorded, or one derived

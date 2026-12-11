@@ -197,13 +197,16 @@ mod tests {
     /// A block the finalized one descends from answers with that block's
     /// flag, whatever its own records say: validated with the finalized
     /// block, since a payload's ancestors are valid with it, and optimistic
-    /// while the finalized block is, the cautious reading.
+    /// while the finalized block is, the cautious reading. A block from
+    /// before bellatrix below it carries no execution payload, so it never
+    /// takes an optimistic flag.
     #[test]
     fn a_block_below_the_finalized_one_answers_with_its_flag() {
         let mut fixture = gloas_fixture();
         let (g1, g1_slot) = fixture.g1;
         let (g2, g2_slot) = fixture.g2;
-        let below = [g1, fixture.head_root];
+        let phase0 = fixture.head_root;
+        let below = [g1, phase0];
         fixture
             .store
             .insert_beacon_block_payload_status(g1, g1_slot, PayloadStatusEnum::Syncing);
@@ -213,9 +216,8 @@ mod tests {
         }
 
         finalize(&mut fixture.store, g2, g2_slot);
-        for root in below {
-            assert!(block_is_optimistic(&fixture.store, root));
-        }
+        assert!(block_is_optimistic(&fixture.store, g1));
+        assert!(!block_is_optimistic(&fixture.store, phase0));
 
         fixture
             .store
@@ -333,23 +335,42 @@ mod tests {
     }
 
     /// The same rule before gloas, where the finalized block's flag is its
-    /// place in the optimistic set.
+    /// place in the optimistic set. The fixture's phase0 blocks below it
+    /// carry no execution payload, so they never take that flag.
     #[test]
     fn a_block_below_an_optimistic_pre_gloas_finalized_block_is_optimistic() {
         let mut fixture = beacon_fixture(64);
-        let (head, slot) = (fixture.head_root, fixture.head_slot);
-        fixture.store.insert_beacon_optimistic_root(head, slot);
-        assert!(!block_is_optimistic(&fixture.store, fixture.anchor_root));
+        let below = fulu_block(fixture.head_slot + 1, fixture.head_root, 0);
+        let below_root = below.message_hash_tree_root();
+        let slot = fixture.head_slot + 2;
+        let head = fulu_block(slot, below_root, 0);
+        let head_root = head.message_hash_tree_root();
+        for (root, block) in [(below_root, below), (head_root, head)] {
+            fixture
+                .store
+                .insert_signed_block(root, block)
+                .expect("insert");
+        }
+        fixture.store.insert_beacon_optimistic_root(head_root, slot);
+        assert!(!block_is_optimistic(&fixture.store, below_root));
 
-        finalize(&mut fixture.store, head, slot);
-        assert!(block_is_optimistic(&fixture.store, fixture.anchor_root));
+        finalize(&mut fixture.store, head_root, slot);
+        assert!(block_is_optimistic(&fixture.store, below_root));
+        for phase0 in [fixture.anchor_root, fixture.head_root] {
+            assert!(!block_is_optimistic(&fixture.store, phase0));
+        }
         // A pre-gloas finalized block's payload is its own, which every walk
         // a `VALID` answer starts reaches: nothing below it to validate by
         // name.
         assert_eq!(fixture.store.beacon_finalized_execution_base(), None);
 
-        fixture.store.remove_beacon_optimistic_root(head);
-        assert!(!block_is_optimistic(&fixture.store, fixture.anchor_root));
+        // Validated as the chain actor does it: out of the set, and recorded
+        // `VALID`, which is what answers at the finalized slot.
+        fixture.store.remove_beacon_optimistic_root(head_root);
+        fixture
+            .store
+            .record_execution_verdict(head_root, ExecutionVerdict::Valid);
+        assert!(!block_is_optimistic(&fixture.store, below_root));
     }
 
     #[test]

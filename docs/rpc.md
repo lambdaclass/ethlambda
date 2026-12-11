@@ -450,8 +450,13 @@ the chain actor writes, so no request waits on the actor.
   optimistic head is a `503`: the Beacon API requires one whenever the
   answer's `beacon_block_root` has not been validated by the execution client,
   and the head is always that root here. So is every request on a node run
-  without an execution client, whose blocks are never marked optimistic
-  because nothing validates them. A query without a `slot`, or with a value
+  without an execution client: nothing validates a payload there, and the
+  blocks it imports are never marked optimistic, so the optimistic check
+  alone would pass a block nobody checked. Some blocks still read optimistic
+  on such a node, from records a run with an execution client left: a
+  persisted `INVALID` verdict or one that cannot be read, or a pre-gloas
+  block's `NOT_VALIDATED` one (a restart puts such a block in the unfinalized
+  window back in the optimistic set). A query without a `slot`, or with a value
   that is not an unsigned integer, is a `400` in the Beacon API's
   `{code, message}` shape. A node with no head block yet answers `503`.
   Those checks need no state and run first. The answer is computed on a
@@ -1202,9 +1207,12 @@ object that may arrive late or never, and two rules share the flag:
 Each verdict is kept twice. The **scratch** records (the optimistic set, and
 the gloas verdict map) are what the chain actor works from, and finality's
 sweep prunes both below the finalized slot. The **persisted** record
-(`beacon_api/v1/execution/<root>`) is written whenever a scratch record is,
-survives that prune and a restart, is never moved from `VALID` back to not
-validated, and is carried down by `Store::promote_durable_ancestors` when a
+(`beacon_api/v1/execution/<root>`) is written whenever a scratch record is
+(but for two restart seeds that leave that record as it is: a payload whose
+record cannot be read, and a payload whose record already says `INVALID`
+and whose envelope is gone), survives that prune and a restart, is never
+moved from `VALID` or `INVALID` back to not validated, and is carried down
+by `Store::promote_durable_ancestors` when a
 payload above it is validated, in walks of bounded length that the next
 `VALID` answer resumes (see `docs/data_storage.md`). The two rules above read
 them in this order:
@@ -1229,7 +1237,10 @@ At and below finality the block rule picks the payload differently:
   the one entry finality's prune keeps below its bound, beside the finalized
   block's own (which a skipped epoch boundary also leaves below the bound, and
   which a child on its FULL branch reads), and a restart seeds it
-  (`NOT_VALIDATED` with an execution client, `VALID` without). At the fork
+  (`NOT_VALIDATED` with an execution client, `VALID` without; `INVALID`
+  whatever the client when its persisted record says so, and
+  `NOT_VALIDATED` when that record cannot be read, which the seed then
+  leaves as it is). At the fork
   boundary it is the last pre-gloas block's, which the optimistic set holds
   until the sweep prunes it, after which its persisted record answers. Either
   way the walk a `VALID` answer starts stops at the finalized block, one
@@ -1239,13 +1250,21 @@ At and below finality the block rule picks the payload differently:
   up. Validating it records `VALID` in both records (taking a pre-gloas block
   out of the optimistic set) and carries the verdict to the payloads below
   it; a later `VALID` answer naming it again resumes a carry the bound cut
-  short;
+  short. A payload found `INVALID` is never validated this way, and nor is
+  a gloas one whose persisted record cannot be read, which may hold that
+  refusal: both records stay as they are;
 - a **block the finalized one descends from**, gloas or not, answers with the
   finalized block's flag, whatever its own records say. A payload's
   ancestors are valid with it, so a finalized block that is not optimistic
   vouches for every block below it, persisted record or not. The other way
   round is the cautious reading: while the finalized block is optimistic, so
-  is every block below it, one whose persisted record says `VALID` included;
+  is every block below it, one whose persisted record says `VALID` included,
+  except a block from before bellatrix (phase0, altair), which carries no
+  execution payload and is never optimistic. Whether a block is one the
+  finalized block descends from is read from the blocks' Beacon API
+  summaries and the canonical index (below); when one of those rows cannot
+  be read or does not decode, the block is optimistic rather than read on
+  its own;
 - a **block of a fork that lost**, which stays stored below finality and can
   be asked for by root, does not take that flag: the canonical index
   (`BlockRoots`) does not name it at its slot, so it is read on its own,
@@ -1558,8 +1577,14 @@ finalized when it is at or below the finalized checkpoint's slot **and** the
 canonical index names it there (or it is the finalized block). A block on a
 branch that lost is never finalized. `execution_optimistic` reads the
 execution client's verdicts, which outlive the scratch memory that tracks
-them through finality and restarts in a persisted record; a block below
-finality with no record is optimistic only when it is off the finalized chain.
+them through finality and restarts in a persisted record. Below finality, a
+block the finalized block descends from takes the finalized block's flag
+whatever its own record says, so it is optimistic while the finalized block
+is, except a block from before bellatrix (phase0, altair), which carries no
+execution payload and is never optimistic. A block of a fork that lost is
+read on its own, and with no record a pre-gloas one from bellatrix on is
+optimistic (see
+"`execution_optimistic` under gloas" above).
 
 ### Admission and bounds
 

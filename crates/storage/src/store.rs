@@ -4306,34 +4306,6 @@ impl Store {
         Some((fields.0, root))
     }
 
-    /// `root`'s block slot on a beacon store, or `None` when no such block is
-    /// on record or it cannot be read. [`beacon_block_slot`] for a caller that
-    /// must not panic on a failed read.
-    pub(crate) fn try_beacon_block_slot(&self, root: &H256) -> Option<u64> {
-        let view = self.backend.begin_read().ok()?;
-        try_block_slot_in(view.as_ref(), Chain::Beacon, root)
-            .ok()
-            .flatten()
-    }
-
-    /// [`canonical_root_at_slot`](Self::canonical_root_at_slot) for two slots,
-    /// read in the order given, for a caller that must not panic on a failed
-    /// read: `None` then too, as for a slot the index does not name.
-    ///
-    /// The order is the caller's to choose because the index follows the
-    /// head, and the head moves between two reads of it.
-    pub(crate) fn try_canonical_roots_at_slots(&self, slots: [u64; 2]) -> [Option<H256>; 2] {
-        slots.map(|slot| {
-            let view = self.backend.begin_read().ok()?;
-            let key = encode_block_root_key(slot);
-            let decode = |bytes: &[u8]| H256::from_ssz_bytes(bytes).ok();
-            view.read_with(Table::BlockRoots, &key, decode)
-                .ok()
-                .flatten()
-                .flatten()
-        })
-    }
-
     /// `root`'s slot and parent root, without decoding its body.
     ///
     /// The two chains keep different shapes in `Table::BlockHeaders`: a lean
@@ -6559,6 +6531,32 @@ impl Store {
         self.record_execution_verdict(root, ExecutionVerdict::from(status));
     }
 
+    /// [`Self::insert_beacon_block_payload_status`] without its persisted
+    /// record: only the scratch map gets `status`, and whatever the record
+    /// holds is left as it is.
+    ///
+    /// For the restart seed of a payload whose record cannot be read. That
+    /// record may be a verdict, `INVALID` included, so writing the seed's
+    /// `NOT_VALIDATED` over it would replace an answer with no answer, and a
+    /// later restart without an execution client, which trusts a
+    /// `NOT_VALIDATED` payload, would then seed it `VALID`.
+    ///
+    /// Also for the restart seed of a payload whose record already says
+    /// `INVALID` and whose envelope is gone: the scratch map is what envelope
+    /// admission reads, and the record needs no second write.
+    pub fn seed_beacon_block_payload_status_scratch_only(
+        &mut self,
+        root: H256,
+        slot: u64,
+        status: PayloadStatusEnum,
+    ) {
+        self.beacon
+            .lock()
+            .unwrap()
+            .block_payload_statuses
+            .insert(root, (slot, status));
+    }
+
     /// Drops payload verdicts strictly below `finalized_slot`, which no
     /// attestation rule can ask about any more, always keeping two: `keep`'s
     /// own and the one of the payload `keep` builds on.
@@ -6576,7 +6574,9 @@ impl Store {
     /// writes beside every entry. These two stay so that this map keeps
     /// answering for them first, as it does for every payload above the bound,
     /// and the chain actor keeps working from it: a resume reseeds the second
-    /// one here (`NOT_VALIDATED` while an execution client is configured), and
+    /// one here (`NOT_VALIDATED` while an execution client is configured or
+    /// its persisted record cannot be read, `INVALID` when that record says
+    /// so), and
     /// [`Store::has_unvalidated_block_payloads`] counts it until a `VALID`
     /// answer moves it by name.
     ///
@@ -15188,9 +15188,11 @@ mod tests {
         }
 
         /// A `VALID` record survives the `NOT_VALIDATED` a restart reseeds,
-        /// while `INVALID` still overrides it.
+        /// while `INVALID` still overrides it, and an `INVALID` record
+        /// survives that `NOT_VALIDATED` too. Only an answer replaces a
+        /// settled record.
         #[test]
-        fn a_valid_verdict_is_never_downgraded_to_not_validated() {
+        fn a_settled_verdict_is_never_downgraded_to_not_validated() {
             let store = beacon_test_store(Arc::new(InMemoryBackend::new()));
             let root = H256::repeat_byte(4);
             assert_eq!(store.api_execution_verdict(&root).unwrap(), None);
@@ -15209,6 +15211,16 @@ mod tests {
             assert_eq!(
                 store.api_execution_verdict(&root).unwrap(),
                 Some(ExecutionVerdict::Invalid)
+            );
+            store.record_execution_verdict(root, ExecutionVerdict::NotValidated);
+            assert_eq!(
+                store.api_execution_verdict(&root).unwrap(),
+                Some(ExecutionVerdict::Invalid)
+            );
+            store.record_execution_verdict(root, ExecutionVerdict::Valid);
+            assert_eq!(
+                store.api_execution_verdict(&root).unwrap(),
+                Some(ExecutionVerdict::Valid)
             );
         }
 
@@ -16052,6 +16064,145 @@ mod tests {
             batch.delete_batch(Table::Metadata, keys).unwrap();
             batch.commit().unwrap();
             assert_cautious("a missing row");
+        }
+
+        /// Inserts `block` and returns its root.
+        fn insert_block(store: &mut Store, block: SignedBeaconBlock) -> H256 {
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block).unwrap();
+            root
+        }
+
+        /// Finalizes `root` at `slot` and moves the head there, which puts it
+        /// and its ancestors in the canonical index.
+        fn finalize_at(store: &mut Store, root: H256, slot: u64) {
+            let checkpoint = Checkpoint { root, slot };
+            store
+                .update_checkpoints(ForkCheckpoints::new(root, None, Some(checkpoint)))
+                .unwrap();
+        }
+
+        /// A block from before bellatrix carries no execution payload, so it
+        /// is never optimistic, even below an optimistic finalized block,
+        /// whose flag every block from bellatrix on below it still takes,
+        /// one validated on its own included.
+        #[test]
+        fn a_block_before_bellatrix_is_not_optimistic_below_an_optimistic_finalized_block() {
+            use ethlambda_types::beacon::containers::altair;
+
+            let (mut store, anchor) = anchored_store(Arc::new(InMemoryBackend::new()));
+            let phase0 = insert_block(&mut store, beacon_test_block(1, anchor));
+            let altair = SignedBeaconBlock::Altair(altair::SignedBeaconBlock {
+                message: altair::BeaconBlock {
+                    slot: 2,
+                    proposer_index: 0,
+                    parent_root: phase0,
+                    state_root: H256::ZERO,
+                    body: Default::default(),
+                },
+                signature: Default::default(),
+            });
+            let altair = insert_block(&mut store, altair);
+            let fulu = fulu_test_block(3, altair, H256::repeat_byte(3));
+            let fulu = insert_block(&mut store, fulu);
+            let finalized = fulu_test_block(4, fulu, H256::repeat_byte(4));
+            let finalized = insert_block(&mut store, finalized);
+            finalize_at(&mut store, finalized, 4);
+            store.record_execution_verdict(fulu, ExecutionVerdict::Valid);
+            for root in [finalized, fulu, altair, phase0, anchor] {
+                assert!(!store.is_beacon_block_optimistic(root));
+            }
+
+            store.insert_beacon_optimistic_root(finalized, 4);
+
+            assert!(store.is_beacon_block_optimistic(finalized));
+            assert!(store.is_beacon_block_optimistic(fulu));
+            for root in [altair, phase0, anchor] {
+                assert!(!store.is_beacon_block_optimistic(root));
+            }
+        }
+
+        /// Whether a block is one the finalized block descends from is read
+        /// from the blocks' summaries and the canonical index. A row there that
+        /// does not read leaves that unknown, which is optimistic: the
+        /// block's own record must not answer instead, or a block validated
+        /// on its own would read as validated below an optimistic finalized
+        /// block.
+        #[test]
+        fn an_unreadable_ancestry_row_reads_as_optimistic() {
+            let backend = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(backend.clone());
+            let below = fulu_test_block(1, anchor, H256::repeat_byte(1));
+            let below = insert_block(&mut store, below);
+            let finalized = fulu_test_block(2, below, H256::repeat_byte(2));
+            let finalized = insert_block(&mut store, finalized);
+            finalize_at(&mut store, finalized, 2);
+            store.insert_beacon_optimistic_root(finalized, 2);
+            store.record_execution_verdict(below, ExecutionVerdict::Valid);
+            assert!(store.is_beacon_block_optimistic(below));
+
+            let write_row = |table: Table, key: Vec<u8>, value: Vec<u8>| {
+                let mut batch = backend.begin_write().unwrap();
+                batch.put_batch(table, vec![(key, value)]).unwrap();
+                batch.commit().unwrap();
+            };
+            let rows = [
+                (
+                    "the block's index row",
+                    Table::BlockRoots,
+                    encode_block_root_key(1),
+                ),
+                (
+                    "the finalized block's index row",
+                    Table::BlockRoots,
+                    encode_block_root_key(2),
+                ),
+                (
+                    "the finalized block's summary row",
+                    Table::Metadata,
+                    [PREFIX, b"block/".as_slice(), finalized.0.as_slice()].concat(),
+                ),
+            ];
+            for (case, table, key) in rows {
+                let view = backend.begin_read().unwrap();
+                let original = view.get(table, &key).unwrap().expect("a stored row");
+                drop(view);
+                write_row(table, key.clone(), vec![0xde, 0xad]);
+                assert!(store.is_beacon_block_optimistic(below), "{case}");
+                write_row(table, key, original);
+                assert!(store.is_beacon_block_optimistic(below), "{case}, restored");
+            }
+        }
+
+        /// A beacon block row tagged as a lean block decodes as one, which
+        /// has no beacon summary. With no summary indexed for it, the summary
+        /// read is an error rather than a panic, and the block's
+        /// `execution_optimistic` flag, read through that summary, is the
+        /// cautious one.
+        #[test]
+        fn a_lean_tagged_block_row_has_no_summary() {
+            let backend = Arc::new(InMemoryBackend::new());
+            let (store, _anchor) = anchored_store(backend.clone());
+            let root = H256::repeat_byte(0x1e);
+            let lean_tag = ForkName::Lean.selector();
+            let row = [vec![lean_tag], signed_block(1, H256::ZERO).to_ssz()].concat();
+            let mut batch = backend.begin_write().unwrap();
+            batch
+                .put_batch(Table::BlockHeaders, vec![(root.to_ssz(), row)])
+                .unwrap();
+            batch.commit().unwrap();
+            assert!(matches!(
+                store.get_signed_block(&root),
+                Ok(Some(SignedBeaconBlock::Lean(_)))
+            ));
+            assert_eq!(store.api_indexed_block_summary(&root).unwrap(), None);
+
+            assert!(matches!(
+                store.api_block_summary(&root),
+                Err(Error::CorruptBlock(corrupt)) if corrupt == root
+            ));
+            assert!(store.is_beacon_block_optimistic(root));
+            assert!(store.is_beacon_payload_optimistic(root));
         }
 
         /// Finality's sweep prunes the gloas verdicts on every tick and import,
