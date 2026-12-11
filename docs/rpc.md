@@ -1856,13 +1856,13 @@ is sent once.
 |--------|------|----------|-------------|
 | `GET` | `/metrics` | text | Prometheus-format metrics |
 | `GET` | `/health` | JSON | Liveness check (same payload as the API health endpoint) |
-| `GET` | `/debug/jemalloc/heap` | text | Raw jemalloc heap dump (`heap_v2`) |
+| `GET` | `/debug/jemalloc/heap` | bytes | Raw jemalloc heap dump (`heap_v2`) |
 
 The metrics endpoint reads from the global Prometheus registry and needs no store access. See [Metrics](./metrics.md) for the full list of exposed series.
 
 The heap-profiling endpoint is backed by jemalloc's built-in profiler and is **only functional on Linux**; other platforms return `501 Not Implemented`. On Linux it returns `500` if profiling was not enabled at startup, and `503` at once while another dump is being written. One dump runs at a time, and it keeps that slot until it finishes, even if its client disconnects.
 
-The dump is jemalloc's own format: sampled stacks of raw return addresses followed by the process's memory map. It names no build, so the response carries the running binary's GNU build ID, in hex, as an `X-Ethlambda-Build-Id` header when the binary has one. The node does not symbolize or convert the dump. `tooling/heap-profile` turns it into a pprof profile or a flamegraph offline, given the same `ethlambda` binary (`jeprof` reads it too):
+The dump is jemalloc's own format: sampled stacks of raw return addresses followed by the process's memory map. It is served as `application/octet-stream`, not text, since the map's file paths need not be UTF-8. It names no build, so the response carries the running binary's GNU build ID, in hex, as an `X-Ethlambda-Build-Id` header when the binary has one. The node does not symbolize or convert the dump. `tooling/heap-profile` turns it into a pprof profile or a flamegraph offline, given the same `ethlambda` binary (`jeprof` reads it too):
 
 ```bash
 curl -D headers.txt -o heap.txt http://<node>:5054/debug/jemalloc/heap
@@ -1896,5 +1896,6 @@ When the binary boots with `HIVE_LEAN_TEST_DRIVER=1` (any of `1`/`true`/`yes`), 
 | JSON | `application/json; charset=utf-8` |
 | SSE | `text/event-stream` |
 | SSZ | `application/octet-stream` |
+| Heap dump | `application/octet-stream` |
 | Prometheus metrics | `text/plain; version=0.0.4; charset=utf-8` |
 | HTML | `text/html; charset=utf-8` |

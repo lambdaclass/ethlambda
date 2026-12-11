@@ -53,10 +53,11 @@ impl Segment {
     }
 }
 
-/// The load biases under which `entry` maps part of one of `segments`.
-/// Adjacent segments can share a file page, so one line may fit more than one.
+/// The load biases under which `entry` maps part of one of `segments`, each
+/// listed once. Adjacent segments can share a file page, so one line may fit
+/// more than one segment, at one bias or at several.
 fn biases<'a>(entry: &MapEntry, segments: impl IntoIterator<Item = &'a Segment>) -> Vec<u64> {
-    segments
+    let mut biases: Vec<u64> = segments
         .into_iter()
         .filter(|segment| segment.holds_offset(entry.offset))
         .filter_map(|segment| {
@@ -72,7 +73,12 @@ fn biases<'a>(entry: &MapEntry, segments: impl IntoIterator<Item = &'a Segment>)
             let segment_end = segment.vaddr.saturating_add(segment.memsz);
             (end <= segment.align_up(segment_end)).then_some(bias)
         })
-        .collect()
+        .collect();
+    // One line fitting two segments at the same bias is one answer, not two:
+    // `load_bias` needs exactly one.
+    biases.sort_unstable();
+    biases.dedup();
+    biases
 }
 
 /// Whether `entry` maps part of the binary loaded at `bias`. An executable
@@ -567,6 +573,23 @@ mod tests {
     #[test]
     fn every_mapping_of_a_matching_binary_implies_one_bias() {
         assert_eq!(bias_of(&image()).unwrap(), BIAS);
+    }
+
+    #[test]
+    fn executable_segments_sharing_a_page_imply_one_bias() {
+        // Two executable segments on one page: the one mapping that covers
+        // both fits each of them, at the same bias.
+        let shared_page = |vaddr| Segment {
+            vaddr,
+            memsz: 0x400,
+            offset: vaddr,
+            filesz: 0x400,
+            align: 0x1000,
+            executable: true,
+        };
+        let segments = [shared_page(0x1000), shared_page(0x1400)];
+        let text = entry(BIAS + 0x1000, BIAS + 0x2000, "r-xp", 0x1000);
+        assert_eq!(load_bias(&[&text], &segments).unwrap(), BIAS);
     }
 
     #[test]

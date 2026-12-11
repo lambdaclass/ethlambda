@@ -1,8 +1,9 @@
 //! Heap profile endpoint backed by jemalloc's built-in profiler.
 //!
 //! `GET /debug/jemalloc/heap` answers jemalloc's own heap dump (`prof.dump`):
-//! the `heap_v2` text format `jeprof` reads, sampled stacks of raw return
-//! addresses followed by the process's memory map (`MAPPED_LIBRARIES:`). The
+//! the `heap_v2` format `jeprof` reads, sampled stacks of raw return addresses
+//! followed by the process's memory map (`MAPPED_LIBRARIES:`). It is served as
+//! `application/octet-stream`, since the map's paths need not be UTF-8. The
 //! node converts nothing. `tooling/heap-profile` turns a dump into pprof or a
 //! flamegraph offline, symbolized against the same `ethlambda` binary; see its
 //! README. Converting in process would need a pprof encoder in the node's
@@ -144,9 +145,10 @@ where
     };
     match tokio::task::spawn_blocking(job).await {
         Ok(Ok(Some(dump))) => {
+            // Raw bytes, not text: the memory map's paths need not be UTF-8.
             let mut response = (
                 StatusCode::OK,
-                [("content-type", "text/plain; charset=utf-8")],
+                [("content-type", "application/octet-stream")],
                 dump.body,
             )
                 .into_response();
@@ -327,12 +329,14 @@ mod tests {
         finish.send(()).unwrap();
         let first = first.await.unwrap();
         assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(first.headers()["content-type"], "application/octet-stream");
         assert_eq!(first.headers()[BUILD_ID_HEADER], "272caaa9");
         let body = first.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"heap_v2/524288\n");
 
         let next = serve_one_dump(&gate, quick_dump).await;
         assert_eq!(next.status(), StatusCode::OK);
+        assert_eq!(next.headers()["content-type"], "application/octet-stream");
         assert!(next.headers().get(BUILD_ID_HEADER).is_none());
     }
 
