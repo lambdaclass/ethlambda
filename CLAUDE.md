@@ -134,6 +134,7 @@ past it.
 rm -rf leanSpec && make leanSpec/fixtures                # Download latest released test fixtures
 make update UPDATE_ARGS="-p <crate>"                     # Bump deps under the 14-day publish-age cooldown (nightly resolver)
 make cooldown-check                                      # Fail if a lockfile pins crates younger than the cooldown (same as CI)
+make git-deps-check                                      # Fail if cargo reads a git dependency's crate differently from Cargo.lock (part of `make lint`)
 make docker-build                                        # Build Docker image (DOCKER_TAG=local)
 make run-devnet                                          # Run local devnet with lean-quickstart
 ```
@@ -1266,6 +1267,13 @@ incremental, and line-tables-only debuginfo, so rebuilds are much faster than
   is in a release (the manifest says which), a release tag otherwise. Moving it
   means re-diffing ethrex's `init_l1`/`init_rpc_api`/`init_network`/`server_shutdown`
   against `crates/execution/ethrex/src/lib.rs`, which repeats them
+- `cargo install --locked --features include-ethrex` fails while the pinned ethrex
+  has crates that sit under its nested `tooling` workspace and belong to its root
+  one: cargo reads them at one workspace's version or the other's depending on the
+  order, and `cargo install` resolves twice. No build notices. `make
+  git-deps-check` (part of `make lint` and of CI's Lint job) does, for any git
+  dependency; the two crates the current pin has are on its `KNOWN` list, and an
+  entry has to go once the pin carries the fix (lambdaclass/ethrex#7741)
 - `make test-node` excludes `ethlambda-ethrex`; `make test-ethrex` (own CI job) runs
   it plus the engine and binary with the feature on
 - Every release artifact embeds ethrex and has a `-minimal` twin without it:
