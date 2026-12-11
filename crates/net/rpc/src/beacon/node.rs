@@ -11,6 +11,7 @@ use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
 use ethlambda_engine::EngineClient;
 use ethlambda_network_api::{ConnectedPeer, PeerDirection, PeerTableController};
 use ethlambda_storage::Store;
+use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use serde::Deserialize;
 
 use super::ApiError;
@@ -62,17 +63,24 @@ pub(crate) fn wall_slot(store: &Store) -> u64 {
     now_ms.saturating_sub(genesis_ms) / config.slot_duration_ms.max(1)
 }
 
-/// Whether the fork-choice head was imported on a payload the execution client
-/// has not validated: the Beacon API's "optimistically tracking head".
+/// Whether the fork-choice head rests on a payload the execution client has
+/// not validated: the Beacon API's "optimistically tracking head".
 ///
 /// The head, not any root in the optimistic set. An unvalidated block on a
 /// branch fork choice did not pick says nothing about what this node would
 /// have a validator sign, and reporting it would have a validator client stand
 /// down while every answer it could get is sound.
+///
+/// From gloas on the head is the node fork choice picked, the block with a
+/// payload status ([`Store::payload_status_of_head`]), and a FULL head reads
+/// the block's own payload alone
+/// ([`crate::shared::optimistic::head_node_is_optimistic`]).
 fn head_is_optimistic(store: &Store) -> bool {
-    store
-        .beacon_head()
-        .is_some_and(|(_slot, root)| crate::shared::optimistic::block_is_optimistic(store, root))
+    store.beacon_head().is_some_and(|(slot, root)| {
+        let fork = store.config().fork_at_epoch(compute_epoch_at_slot(slot));
+        let payload_status = store.payload_status_of_head(root);
+        crate::shared::optimistic::head_node_is_optimistic(store, root, fork, payload_status)
+    })
 }
 
 /// Whether the node's execution client failed to answer its most recent call
@@ -524,9 +532,20 @@ async fn get_peer_count(identity: Option<Extension<crate::BeaconIdentity>>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::beacon_fixture;
+    use crate::test_utils::{beacon_fixture, gloas_beacon_block};
     use axum::{body::Body, http::Request};
+    use ethlambda_storage::{ForkCheckpoints, backend::InMemoryBackend};
+    use ethlambda_types::{
+        beacon::{
+            config::Config,
+            fork::ForkName,
+            fork_choice::{PayloadStatus, PayloadStatusEnum},
+        },
+        checkpoint::Checkpoint,
+        primitives::H256,
+    };
     use http_body_util::BodyExt as _;
+    use std::sync::Arc;
     use tower::ServiceExt as _;
 
     const ANCHOR_SLOT: u64 = 64;
@@ -684,6 +703,116 @@ mod tests {
         assert_eq!(
             report(&store).await,
             (true.into(), StatusCode::PARTIAL_CONTENT)
+        );
+    }
+
+    /// `/eth/v1/node/syncing`'s `is_optimistic` and `/eth/v1/node/health`'s
+    /// status for `store`, on a synced node.
+    async fn optimism_report(store: &Store) -> (serde_json::Value, StatusCode) {
+        let syncing = get_from(
+            store.clone(),
+            "/eth/v1/node/syncing",
+            SyncStatusController::default(),
+        );
+        let json = body_json(syncing.await).await;
+        let health = get_from(store.clone(), "/eth/v1/node/health", Default::default()).await;
+        (json["data"]["is_optimistic"].clone(), health.status())
+    }
+
+    /// A store under a schedule where gloas is live, whose head `h` builds on
+    /// its parent `p`'s FULL payload, `p`'s payload verdict `parent_verdict`
+    /// and `h`'s own `SYNCING`. Returns the store, `h` and its slot.
+    ///
+    /// ```text
+    /// anchor - p - h
+    /// ```
+    fn gloas_head_on(parent_verdict: PayloadStatusEnum) -> (Store, H256, u64) {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let hash = |n: u8| H256::repeat_byte(n);
+        let anchor = gloas_beacon_block(0, H256::ZERO, hash(0), hash(1));
+        let anchor_root = anchor.message_hash_tree_root();
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::default()),
+            1_606_824_023,
+            config,
+            anchor_root,
+            Checkpoint {
+                root: anchor_root,
+                slot: 0,
+            },
+            0,
+        );
+        store
+            .insert_signed_block(anchor_root, anchor)
+            .expect("insert anchor");
+        let parent = gloas_beacon_block(1, anchor_root, hash(1), hash(2));
+        let parent_root = parent.message_hash_tree_root();
+        store
+            .insert_signed_block(parent_root, parent)
+            .expect("insert parent");
+        let head = gloas_beacon_block(2, parent_root, hash(2), hash(3));
+        let head_root = head.message_hash_tree_root();
+        store
+            .insert_signed_block(head_root, head)
+            .expect("insert head");
+        store.insert_beacon_block_payload_status(parent_root, 1, parent_verdict);
+        store.insert_beacon_block_payload_status(head_root, 2, PayloadStatusEnum::Syncing);
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(head_root))
+            .expect("set head");
+        (store, head_root, 2)
+    }
+
+    /// A gloas head is the node fork choice picked: an EMPTY one rests on the
+    /// payload its block builds on, a FULL one on the block's own payload
+    /// alone.
+    #[tokio::test]
+    async fn a_full_gloas_head_is_optimistic_while_its_own_payload_is() {
+        let (mut store, head, slot) = gloas_head_on(PayloadStatusEnum::Valid);
+        let synced = (false.into(), StatusCode::OK);
+        let optimistic = (true.into(), StatusCode::PARTIAL_CONTENT);
+
+        // No status recorded for the head reads as not FULL.
+        assert_eq!(optimism_report(&store).await, synced);
+        store.set_head_payload_status(head, PayloadStatus::Empty);
+        assert_eq!(optimism_report(&store).await, synced);
+
+        store.set_head_payload_status(head, PayloadStatus::Full);
+        assert_eq!(optimism_report(&store).await, optimistic);
+
+        store.insert_beacon_block_payload_status(head, slot, PayloadStatusEnum::Valid);
+        assert_eq!(optimism_report(&store).await, synced);
+    }
+
+    /// A head whose own payload is `VALID` on a parent payload whose verdict
+    /// lags behind: synced as a FULL node, whose `VALID` payload vouches for
+    /// the chain through it, and optimistic as an EMPTY one, which reads the
+    /// parent's.
+    #[tokio::test]
+    async fn a_full_gloas_head_on_a_lagging_parent_reads_its_own_valid_payload() {
+        let (mut store, head, slot) = gloas_head_on(PayloadStatusEnum::Syncing);
+        store.insert_beacon_block_payload_status(head, slot, PayloadStatusEnum::Valid);
+
+        store.set_head_payload_status(head, PayloadStatus::Full);
+        assert_eq!(
+            optimism_report(&store).await,
+            (false.into(), StatusCode::OK)
+        );
+        store.set_head_payload_status(head, PayloadStatus::Empty);
+        assert_eq!(
+            optimism_report(&store).await,
+            (true.into(), StatusCode::PARTIAL_CONTENT)
+        );
+    }
+
+    /// A status recorded for another root does not describe the head.
+    #[tokio::test]
+    async fn a_full_status_recorded_for_another_root_does_not_count() {
+        let (store, _head, _slot) = gloas_head_on(PayloadStatusEnum::Valid);
+        store.set_head_payload_status(H256::repeat_byte(0x42), PayloadStatus::Full);
+        assert_eq!(
+            optimism_report(&store).await,
+            (false.into(), StatusCode::OK)
         );
     }
 
