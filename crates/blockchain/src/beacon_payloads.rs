@@ -351,42 +351,119 @@ pub(crate) fn mark_payloads_validated(store: &mut Store, root: H256) {
     validate_finalized_payload_base(store, lowest);
 }
 
-/// The gloas payload the finalized block builds on: its block's root and
-/// slot, and its execution hash. `None` when the finalized block's flag is not
-/// read from a gloas verdict (see [`Store::beacon_finalized_payload_base`]).
-fn finalized_payload_base(store: &Store) -> Option<(H256, u64, ExecutionBlockHash)> {
-    let base = store.beacon_finalized_payload_base()?;
-    let block = store.get_signed_block(&base).ok().flatten()?;
-    let hash = bid_of(&block)?.block_hash;
-    Some((base, block.slot(), hash))
+/// The payload the finalized block builds on, which is below it.
+struct FinalizedPayloadBase {
+    /// The block that carries it: a gloas block, or at the fork boundary the
+    /// last pre-gloas block.
+    root: H256,
+    slot: u64,
+    /// The payload's execution block hash.
+    hash: ExecutionBlockHash,
+    /// Whether `root` is a gloas block, whose verdict is in the gloas status
+    /// map rather than the optimistic set.
+    gloas: bool,
+}
+
+/// The payload the finalized block builds on. `None` when there is none below
+/// the finalized block to validate by name (see
+/// [`Store::beacon_finalized_execution_base`]), or it carries no payload.
+fn finalized_payload_base(store: &Store) -> Option<FinalizedPayloadBase> {
+    let root = store.beacon_finalized_execution_base()?;
+    let block = store.get_signed_block(&root).ok().flatten()?;
+    let (hash, gloas) = match bid_of(&block) {
+        Some(bid) => (bid.block_hash, true),
+        None => (block.execution_block_hash_if_execution_block()?, false),
+    };
+    Some(FinalizedPayloadBase {
+        root,
+        slot: block.slot(),
+        hash,
+        gloas,
+    })
+}
+
+impl FinalizedPayloadBase {
+    /// Whether a `VALID` answer still has to move this payload's verdict:
+    /// `Some(true)` while it is not validated, `Some(false)` once it is, and
+    /// `None` when it was found `INVALID`, which a `VALID` answer here does
+    /// not overwrite.
+    ///
+    /// A gloas payload reads its scratch verdict, which finality's prune
+    /// keeps for it. A pre-gloas one reads the optimistic set and its
+    /// persisted record: finality's sweep drops it from the set, after which
+    /// the record is what its flag is read from.
+    fn awaits_validation(&self, store: &Store) -> Option<bool> {
+        if self.gloas {
+            let status = store.beacon_block_payload_status(self.root);
+            return (!status.is_invalidated()).then_some(status.is_not_validated());
+        }
+        match store.api_execution_verdict(&self.root) {
+            Ok(Some(ExecutionVerdict::Invalid)) => None,
+            Ok(Some(ExecutionVerdict::NotValidated)) | Err(_) => Some(true),
+            Ok(Some(ExecutionVerdict::Valid) | None) => Some(store.is_beacon_optimistic(self.root)),
+        }
+    }
+
+    /// Records a `VALID` answer that reaches this payload, then carries it to
+    /// the payloads this one builds on, as any `VALID` answer is carried.
+    ///
+    /// Those are below finality, where only their persisted records are left,
+    /// and one carry is bounded ([`Store::promote_durable_ancestors`]). So it
+    /// runs even when this payload was already `VALID`: a carry the bound cut
+    /// short is resumed by the next answer that reaches it.
+    fn validate(&self, store: &mut Store) {
+        match self.awaits_validation(store) {
+            None => {}
+            Some(false) => store.promote_durable_ancestors(self.root),
+            Some(true) if self.gloas => {
+                store.insert_beacon_block_payload_status(
+                    self.root,
+                    self.slot,
+                    PayloadStatusEnum::Valid,
+                );
+                store.promote_durable_ancestors(self.root);
+            }
+            // Out of the optimistic set, recorded `VALID`, and carried on.
+            Some(true) => fork_choice::mark_validated(store, self.root),
+        }
+    }
 }
 
 /// Moves the payload the finalized block builds on to `VALID`, when `lowest`,
 /// the last block of a validated EL chain, builds on it.
 ///
 /// The `execution_optimistic` flag of the finalized block, and of every block
-/// below it, is read from that payload's verdict, which is why finality's
-/// prune keeps it. It is one step below where [`el_chain`] stops, so the walk
-/// in [`mark_payloads_validated`] never promotes it: left alone, a verdict
-/// kept while `NOT_VALIDATED` (the execution client was syncing when finality
-/// moved, or a restart seeded it) would stay so until finality moves again.
+/// below it, is read from that payload's verdict. It is one step below where
+/// [`el_chain`] stops, so the walk in [`mark_payloads_validated`] never
+/// reaches it. The persisted promotion from `lowest` before this does reach a
+/// `NOT_VALIDATED` record of it, but not its scratch verdict: a gloas one
+/// kept while `NOT_VALIDATED` (the execution client was syncing when
+/// finality moved, or a restart seeded it), or a pre-gloas one the
+/// optimistic set still holds, would stay so until finality moves again.
 ///
 /// `lowest` is either the finalized block, whose payload is then on the
 /// chain, or the first block above it whose payload is, when the finalized
 /// block's is not. Both name the same parent payload in their bid, and a
 /// `VALID` payload's parent is valid. The hashes are compared rather than
 /// assumed, so a chain that stopped anywhere else promotes nothing.
+///
+/// A payload already `VALID` is left alone: the promotion from `lowest`
+/// already resumed any carry left unfinished, and stopped at this payload's
+/// `VALID` record, whose own carry ran when it was written.
 fn validate_finalized_payload_base(store: &mut Store, lowest: H256) {
-    let Some((base, slot, hash)) = unvalidated_finalized_payload_base(store) else {
+    let Some(base) = finalized_payload_base(store) else {
         return;
     };
+    if base.awaits_validation(store) != Some(true) {
+        return;
+    }
     let builds_on = store
         .get_signed_block(&lowest)
         .ok()
         .flatten()
         .and_then(|block| bid_of(&block).map(|bid| bid.parent_block_hash));
-    if builds_on == Some(hash) {
-        store.insert_beacon_block_payload_status(base, slot, PayloadStatusEnum::Valid);
+    if builds_on == Some(base.hash) {
+        base.validate(store);
     }
 }
 
@@ -397,21 +474,16 @@ fn validate_finalized_payload_base(store: &mut Store, lowest: H256) {
 /// [`validate_finalized_payload_base`] gets there from a validated chain above
 /// finality. This is for the answer that names the payload directly: a head
 /// with no FULL payload from the finalized block up sends this payload as its
-/// head hash, and no block [`payload_holder`] can reach carries it.
+/// head hash, and no block [`payload_holder`] can reach carries it. A repeated
+/// answer carries the verdict on too, once the payload is `VALID`: it may be
+/// the only kind of answer this payload gets, so it is also what resumes a
+/// carry the bound cut short.
 fn validate_finalized_payload_base_named(store: &mut Store, validated: ExecutionBlockHash) {
-    let Some((base, slot, hash)) = unvalidated_finalized_payload_base(store) else {
-        return;
-    };
-    if validated == hash {
-        store.insert_beacon_block_payload_status(base, slot, PayloadStatusEnum::Valid);
+    if let Some(base) = finalized_payload_base(store)
+        && validated == base.hash
+    {
+        base.validate(store);
     }
-}
-
-/// [`finalized_payload_base`] while its verdict is still `NOT_VALIDATED`, the
-/// only state a `VALID` answer moves it from.
-fn unvalidated_finalized_payload_base(store: &Store) -> Option<(H256, u64, ExecutionBlockHash)> {
-    finalized_payload_base(store)
-        .filter(|(base, ..)| store.beacon_block_payload_status(*base).is_not_validated())
 }
 
 /// Gives a payload restored from disk a verdict: the status map is scratch, so
@@ -431,12 +503,13 @@ pub(crate) fn seed_resumed_payload_statuses(store: &mut Store, engine_configured
             store.insert_beacon_block_payload_status(root, slot, status);
         }
     }
-    // The payload the finalized block builds on is below the window the
+    // The gloas payload the finalized block builds on is below the window the
     // verified set is rebuilt for, and the finalized block could not have been
     // imported without it. Its verdict is what the finalized block's
-    // `execution_optimistic` flag is read from.
-    if let Some((base, slot, _hash)) = finalized_payload_base(store) {
-        store.insert_beacon_block_payload_status(base, slot, status);
+    // `execution_optimistic` flag is read from. A pre-gloas one, at the fork
+    // boundary, has no entry in this map: its persisted record answers for it.
+    if let Some(base) = finalized_payload_base(store).filter(|base| base.gloas) {
+        store.insert_beacon_block_payload_status(base.root, base.slot, status);
     }
 }
 
@@ -826,7 +899,7 @@ mod tests {
     }
     /// Three gloas blocks above the zero anchor, the second finalized under a
     /// checkpoint at its own slot, the third the head. The first two are FULL
-    /// on their parent; `head_parent_hash` says which payload the head builds
+    /// on their parent; `head_builds_on` indexes the payload the head builds
     /// on. Returns the store, the roots and the three payload hashes.
     ///
     /// ```text
@@ -836,17 +909,27 @@ mod tests {
     /// `b1`'s payload is the one `b2`'s `execution_optimistic` flag is read
     /// from. No verdict is recorded for any of them.
     fn finalized_gloas_chain(head_builds_on: usize) -> (Store, [H256; 3], [H256; 3]) {
-        let mut store = beacon_store(0, 0);
+        let below = (H256::ZERO, 0, H256::repeat_byte(0x30));
+        finalized_gloas_chain_on(beacon_store(0, 0), below, head_builds_on)
+    }
+
+    /// [`finalized_gloas_chain`] on top of `below`, a stored block's root,
+    /// slot and payload hash: `b1` builds on that payload.
+    fn finalized_gloas_chain_on(
+        mut store: Store,
+        (below_root, below_slot, below_hash): (H256, u64, H256),
+        head_builds_on: usize,
+    ) -> (Store, [H256; 3], [H256; 3]) {
         let hashes = [
             H256::repeat_byte(0x31),
             H256::repeat_byte(0x32),
             H256::repeat_byte(0x33),
         ];
-        let parent_hashes = [H256::repeat_byte(0x30), hashes[0], hashes[head_builds_on]];
+        let parent_hashes = [below_hash, hashes[0], hashes[head_builds_on]];
         let mut roots = [H256::ZERO; 3];
-        let mut parent = H256::ZERO;
+        let mut parent = below_root;
         for i in 0..3 {
-            let slot = i as u64 + 1;
+            let slot = below_slot + i as u64 + 1;
             let block = gloas_block(slot, parent, parent_hashes[i], hashes[i]);
             let root = block.message_hash_tree_root();
             store.insert_pending_block(root, block).expect("insert");
@@ -858,11 +941,32 @@ mod tests {
         make_head(&mut store, roots[2], PayloadStatus::Full);
         let finalized = ethlambda_types::checkpoint::Checkpoint {
             root: roots[1],
-            slot: 2,
+            slot: below_slot + 2,
         };
         let checkpoints = ethlambda_storage::ForkCheckpoints::new(roots[2], None, Some(finalized));
         store.update_checkpoints(checkpoints).expect("finalize");
         (store, roots, hashes)
+    }
+
+    /// A fulu block whose payload hash is `hash`; [`fulu_block`] leaves it
+    /// zero, which reads as no payload at all.
+    fn fulu_block_with_hash(parent_root: H256, slot: u64, hash: H256) -> SignedBeaconBlock {
+        let mut block = fulu_block(parent_root, slot, 0);
+        let SignedBeaconBlock::Fulu(inner) = &mut block else {
+            unreachable!("fulu_block builds a fulu block")
+        };
+        inner.message.body.execution_payload.block_hash = hash;
+        block
+    }
+
+    /// What the chain actor's finality sweep does to the scratch records
+    /// these tests read: drops everything below the finalized slot but the
+    /// entries the prunes keep by name.
+    fn sweep_finality(store: &mut Store) {
+        let finalized = store.latest_finalized().expect("finalized");
+        store.prune_beacon_el_block_hashes(finalized.slot, finalized.root);
+        store.prune_beacon_optimistic_roots(finalized.slot, finalized.root);
+        store.prune_beacon_block_payload_statuses(finalized.slot, finalized.root);
     }
 
     /// A restart reloads payloads at or above the finalized block only, and
@@ -873,6 +977,7 @@ mod tests {
     fn a_restart_seeds_the_payload_the_finalized_block_builds_on() {
         let (mut store, [b1, b2, _], _) = finalized_gloas_chain(1);
         assert_eq!(store.beacon_finalized_payload_base(), Some(b1));
+        assert_eq!(store.beacon_finalized_execution_base(), Some(b1));
 
         // With an execution client it waits for a `VALID` answer.
         seed_resumed_payload_statuses(&mut store, true);
@@ -1051,5 +1156,349 @@ mod tests {
             );
             assert!(server.store.is_beacon_block_optimistic(b2));
         }
+    }
+
+    /// A root, or a payload hash, told apart by `tag` and numbered `i`.
+    fn numbered(tag: u8, i: usize) -> H256 {
+        let mut bytes = [0u8; 32];
+        bytes[0] = tag;
+        bytes[24..].copy_from_slice(&(i as u64).to_be_bytes());
+        H256(bytes)
+    }
+
+    /// A `VALID` answer vouches for every payload the named one builds on.
+    /// Below finality only their persisted records are left, so the answer
+    /// that names the payload the finalized block builds on carries the
+    /// verdict to them there, and a restart reads it back.
+    #[test]
+    fn a_valid_answer_naming_the_payload_below_finality_promotes_its_persisted_ancestors() {
+        use ethlambda_storage::{StorageBackend, backend::InMemoryBackend};
+        use std::sync::Arc;
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::default());
+        let anchor = ethlambda_types::checkpoint::Checkpoint {
+            root: H256::ZERO,
+            slot: 0,
+        };
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let mut store = Store::init_beacon(Arc::clone(&backend), 0, config, H256::ZERO, anchor, 0);
+        // `q`'s payload, which `b1`'s builds on, was imported while the
+        // execution client was syncing and has left the scratch since: its
+        // persisted record is all that is left of its verdict.
+        let q_hash = H256::repeat_byte(0x30);
+        let q = gloas_block(1, H256::ZERO, H256::repeat_byte(0x2f), q_hash);
+        let q_root = q.message_hash_tree_root();
+        store.insert_pending_block(q_root, q).expect("insert");
+        store.record_execution_verdict(q_root, ExecutionVerdict::NotValidated);
+        let (store, [b1, b2, b3], [hash_1, _, _]) =
+            finalized_gloas_chain_on(store, (q_root, 1, q_hash), 0);
+        let mut server = beacon_server(store);
+        seed_resumed_payload_statuses(&mut server.store, true);
+        let head_hash = empty_head_hash(&server.store, b3);
+        assert_eq!(head_hash, hash_1);
+
+        let valid = engine_answer(PayloadStatusValue::Valid);
+        server.apply_gloas_forkchoice_verdict(b3, head_hash, &valid);
+
+        for root in [b1, q_root] {
+            assert_eq!(
+                server.store.api_execution_verdict(&root).unwrap(),
+                Some(ExecutionVerdict::Valid),
+                "{root}"
+            );
+        }
+
+        // A restart has no scratch verdict for either and reads the records.
+        drop(server);
+        let reopened = Store::from_db_state(backend)
+            .expect("reopen")
+            .expect("a populated directory");
+        assert!(!reopened.has_beacon_block_payload_status(q_root));
+        assert!(!reopened.is_beacon_payload_optimistic(q_root));
+        assert!(!reopened.is_beacon_payload_optimistic(b1));
+        assert!(!reopened.is_beacon_block_optimistic(b2));
+    }
+
+    /// One walk carries a `VALID` verdict at most
+    /// [`MAX_DURABLE_PROMOTION_HOPS`] payloads down and records where it
+    /// stopped. The payload below finality is `VALID` from the first answer
+    /// that names it on, so a later answer that names it again must still
+    /// resume that walk, or the payloads past the bound read optimistic for
+    /// good.
+    ///
+    /// [`MAX_DURABLE_PROMOTION_HOPS`]: ethlambda_storage::MAX_DURABLE_PROMOTION_HOPS
+    #[test]
+    fn a_repeated_valid_answer_finishes_a_promotion_the_bound_cut_short() {
+        let mut store = beacon_store(0, 0);
+        // More persisted `NotValidated` payloads below `b1` than one walk
+        // promotes.
+        let count = ethlambda_storage::MAX_DURABLE_PROMOTION_HOPS + 2;
+        let mut below = Vec::with_capacity(count);
+        let mut parent = H256::ZERO;
+        for i in 0..count {
+            let (root, slot, hash) = (numbered(0xf0, i), i as u64 + 1, numbered(0xe0, i));
+            let block = fulu_block_with_hash(parent, slot, hash);
+            store.insert_signed_block(root, block).expect("insert");
+            store.record_execution_verdict(root, ExecutionVerdict::NotValidated);
+            below.push((root, slot, hash));
+            parent = root;
+        }
+        let last = *below.last().expect("not empty");
+        let (store, [b1, b2, b3], _) = finalized_gloas_chain_on(store, last, 0);
+        // The finalized block's own record is `VALID`, so only an unfinished
+        // promotion keeps the cheap gate open.
+        store.record_execution_verdict(b2, ExecutionVerdict::Valid);
+        let mut server = beacon_server(store);
+        seed_resumed_payload_statuses(&mut server.store, true);
+        let head_hash = empty_head_hash(&server.store, b3);
+        let valid = engine_answer(PayloadStatusValue::Valid);
+        let verdict = |store: &Store, root: H256| store.api_execution_verdict(&root).unwrap();
+
+        server.apply_gloas_forkchoice_verdict(b3, head_hash, &valid);
+        assert_eq!(
+            server.store.beacon_block_payload_status(b1),
+            PayloadStatusEnum::Valid
+        );
+        assert_eq!(
+            verdict(&server.store, below[2].0),
+            Some(ExecutionVerdict::Valid)
+        );
+        for &(root, ..) in &below[..2] {
+            assert_eq!(
+                verdict(&server.store, root),
+                Some(ExecutionVerdict::NotValidated),
+                "past the bound"
+            );
+        }
+        assert!(server.store.durable_verdicts_may_lag(), "a cursor is left");
+
+        server.apply_gloas_forkchoice_verdict(b3, head_hash, &valid);
+        for &(root, ..) in &below {
+            assert_eq!(
+                verdict(&server.store, root),
+                Some(ExecutionVerdict::Valid),
+                "{root}"
+            );
+        }
+        assert!(!server.store.durable_verdicts_may_lag());
+    }
+
+    /// Two fulu blocks imported while the execution client was syncing, then
+    /// two gloas blocks: the first FULL on the second fulu block's payload and
+    /// finalized, the second the head, FULL on the first when `head_full` and
+    /// otherwise built on that same fulu payload. Finality's sweep has not run.
+    ///
+    /// ```text
+    /// anchor(fulu) - f1 - f2 - g1 (finalized) - g2 (head)
+    /// ```
+    ///
+    /// Returns the store, the roots and the four payload hashes.
+    fn gloas_finalized_on_fulu(head_full: bool) -> (Store, [H256; 4], [H256; 4]) {
+        let mut store = beacon_store(0, 0);
+        let hashes = [0x41u8, 0x42, 0x43, 0x44].map(H256::repeat_byte);
+        let f1 = fulu_block_with_hash(H256::ZERO, 1, hashes[0]);
+        let f1_root = f1.message_hash_tree_root();
+        let f2 = fulu_block_with_hash(f1_root, 2, hashes[1]);
+        let f2_root = f2.message_hash_tree_root();
+        let g1 = gloas_block(3, f2_root, hashes[1], hashes[2]);
+        let g1_root = g1.message_hash_tree_root();
+        let head_parent_hash = if head_full { hashes[2] } else { hashes[1] };
+        let g2 = gloas_block(4, g1_root, head_parent_hash, hashes[3]);
+        let g2_root = g2.message_hash_tree_root();
+        let roots = [f1_root, f2_root, g1_root, g2_root];
+        let mut parent = H256::ZERO;
+        for (i, block) in [f1, f2, g1, g2].into_iter().enumerate() {
+            let slot = i as u64 + 1;
+            store.insert_pending_block(roots[i], block).expect("insert");
+            store.insert_live_chain_entry(slot, roots[i], parent);
+            store.insert_beacon_el_block_hash(roots[i], slot, hashes[i]);
+            parent = roots[i];
+        }
+        store.insert_beacon_optimistic_root(f1_root, 1);
+        store.insert_beacon_optimistic_root(f2_root, 2);
+        make_head(&mut store, g2_root, PayloadStatus::Full);
+        let finalized = ethlambda_types::checkpoint::Checkpoint {
+            root: g1_root,
+            slot: 3,
+        };
+        let checkpoints = ethlambda_storage::ForkCheckpoints::new(g2_root, None, Some(finalized));
+        store.update_checkpoints(checkpoints).expect("finalize");
+        (store, roots, hashes)
+    }
+
+    /// At the fork boundary the finalized gloas block can build on the last
+    /// pre-gloas payload, and so can a head with no FULL payload above it,
+    /// whose head hash is then that payload's. Its flag is read from the
+    /// optimistic set and, once finality's sweep has pruned it there, from its
+    /// persisted record: the `VALID` answer that names it must clear both,
+    /// and carry on to the payloads below it.
+    #[test]
+    fn a_valid_answer_naming_a_pre_gloas_payload_below_finality_validates_it() {
+        for swept in [true, false] {
+            let (mut store, [f1, f2, g1, g2], hashes) = gloas_finalized_on_fulu(false);
+            if swept {
+                sweep_finality(&mut store);
+            }
+            assert_eq!(store.is_beacon_optimistic(f2), !swept);
+            let mut server = beacon_server(store);
+            let head_hash = empty_head_hash(&server.store, g2);
+            assert_eq!(head_hash, hashes[1], "the fulu payload");
+            assert_eq!(payload_holder(&server.store, g2, head_hash), None);
+            assert!(server.store.is_beacon_block_optimistic(g1));
+            assert!(server.store.is_beacon_block_optimistic(g2));
+
+            let valid = engine_answer(PayloadStatusValue::Valid);
+            server.apply_gloas_forkchoice_verdict(g2, head_hash, &valid);
+
+            assert!(!server.store.is_beacon_optimistic(f2), "swept: {swept}");
+            for root in [f2, f1] {
+                assert_eq!(
+                    server.store.api_execution_verdict(&root).unwrap(),
+                    Some(ExecutionVerdict::Valid),
+                    "swept: {swept}, {root}"
+                );
+            }
+            assert!(
+                !server.store.is_beacon_block_optimistic(g1),
+                "swept: {swept}"
+            );
+            assert!(
+                !server.store.is_beacon_block_optimistic(g2),
+                "swept: {swept}"
+            );
+        }
+    }
+
+    /// The same payload reached from a validated chain above finality. The
+    /// walk stops at the block that builds on it, past the finalized one
+    /// whose payload the chain skipped, and the persisted records below are
+    /// promoted from there; the optimistic set, which holds the fulu payload
+    /// until finality's sweep runs, has to be cleared by name.
+    #[test]
+    fn a_valid_chain_on_a_pre_gloas_payload_below_finality_validates_it() {
+        let (mut store, [f1, f2, g1, g2], hashes) = gloas_finalized_on_fulu(false);
+        let g3_hash = H256::repeat_byte(0x45);
+        let g3 = gloas_block(5, g2, hashes[3], g3_hash);
+        let g3_root = g3.message_hash_tree_root();
+        store.insert_pending_block(g3_root, g3).expect("insert");
+        store.insert_live_chain_entry(5, g3_root, g2);
+        store.insert_beacon_el_block_hash(g3_root, 5, g3_hash);
+        make_head(&mut store, g3_root, PayloadStatus::Full);
+        assert!(store.is_beacon_optimistic(f2));
+        assert!(store.is_beacon_block_optimistic(g1));
+
+        mark_payloads_validated(&mut store, g3_root);
+
+        assert!(!store.is_beacon_optimistic(f2));
+        for root in [f2, f1] {
+            assert_eq!(
+                store.api_execution_verdict(&root).unwrap(),
+                Some(ExecutionVerdict::Valid),
+                "{root}"
+            );
+        }
+        assert!(!store.is_beacon_block_optimistic(g1));
+        assert!(!store.is_beacon_block_optimistic(g2));
+        sweep_finality(&mut store);
+        assert!(!store.is_beacon_block_optimistic(g1));
+    }
+
+    /// When the finalized block's own payload is on the validated chain, the
+    /// walk ends at the finalized block, and the persisted promotion from it
+    /// reaches the fulu payload below it, which finality's sweep left only in
+    /// its persisted record.
+    #[test]
+    fn a_valid_chain_through_the_finalized_payload_validates_the_pre_gloas_one_below() {
+        let (mut store, [f1, f2, g1, g2], _) = gloas_finalized_on_fulu(true);
+        // Not answered for yet, so the walk runs.
+        store.insert_beacon_block_payload_status(g1, 3, PayloadStatusEnum::Syncing);
+        store.insert_beacon_block_payload_status(g2, 4, PayloadStatusEnum::Syncing);
+        sweep_finality(&mut store);
+        assert!(store.is_beacon_block_optimistic(g1));
+
+        mark_payloads_validated(&mut store, g2);
+
+        for root in [f2, f1] {
+            assert_eq!(
+                store.api_execution_verdict(&root).unwrap(),
+                Some(ExecutionVerdict::Valid),
+                "{root}"
+            );
+        }
+        assert!(!store.is_beacon_block_optimistic(g1));
+    }
+
+    /// A restart seeds the gloas status map alone. A pre-gloas payload below a
+    /// gloas finalized block has no entry there: its persisted record answers
+    /// for it, and the restart leaves that record as it was, with or without
+    /// an execution client.
+    #[test]
+    fn a_restart_leaves_a_pre_gloas_payload_below_finality_to_its_record() {
+        for engine_configured in [true, false] {
+            let (mut store, [_, f2, g1, _], _) = gloas_finalized_on_fulu(false);
+            sweep_finality(&mut store);
+            assert_eq!(store.beacon_finalized_execution_base(), Some(f2));
+            assert_eq!(store.beacon_finalized_payload_base(), None);
+
+            seed_resumed_payload_statuses(&mut store, engine_configured);
+
+            assert!(!store.has_beacon_block_payload_status(f2));
+            assert_eq!(
+                store.api_execution_verdict(&f2).unwrap(),
+                Some(ExecutionVerdict::NotValidated),
+                "engine configured: {engine_configured}"
+            );
+            assert!(store.is_beacon_block_optimistic(g1));
+        }
+    }
+
+    /// A `VALID` answer naming the payload below finality moves only a verdict
+    /// that is not settled: one found `INVALID` stays so, and the payloads
+    /// below it are not vouched for through it.
+    #[test]
+    fn a_valid_answer_does_not_overturn_an_invalid_payload_below_finality() {
+        let valid = engine_answer(PayloadStatusValue::Valid);
+
+        // A pre-gloas payload, recorded `INVALID`.
+        let (mut store, [f1, f2, _, g2], _) = gloas_finalized_on_fulu(false);
+        sweep_finality(&mut store);
+        store.record_execution_verdict(f2, ExecutionVerdict::Invalid);
+        let mut server = beacon_server(store);
+        let head_hash = empty_head_hash(&server.store, g2);
+        server.apply_gloas_forkchoice_verdict(g2, head_hash, &valid);
+        assert_eq!(
+            server.store.api_execution_verdict(&f2).unwrap(),
+            Some(ExecutionVerdict::Invalid)
+        );
+        assert_eq!(
+            server.store.api_execution_verdict(&f1).unwrap(),
+            Some(ExecutionVerdict::NotValidated)
+        );
+
+        // A gloas payload whose scratch verdict is `INVALID`, on a payload
+        // persisted `NOT_VALIDATED`.
+        let mut store = beacon_store(0, 0);
+        let q_hash = H256::repeat_byte(0x30);
+        let q = gloas_block(1, H256::ZERO, H256::repeat_byte(0x2f), q_hash);
+        let q_root = q.message_hash_tree_root();
+        store.insert_pending_block(q_root, q).expect("insert");
+        store.record_execution_verdict(q_root, ExecutionVerdict::NotValidated);
+        let (store, [b1, _, b3], [hash_1, _, _]) =
+            finalized_gloas_chain_on(store, (q_root, 1, q_hash), 0);
+        let mut server = beacon_server(store);
+        server
+            .store
+            .insert_beacon_block_payload_status(b1, 2, PayloadStatusEnum::Invalid);
+        let head_hash = empty_head_hash(&server.store, b3);
+        assert_eq!(head_hash, hash_1);
+        server.apply_gloas_forkchoice_verdict(b3, head_hash, &valid);
+        assert_eq!(
+            server.store.beacon_block_payload_status(b1),
+            PayloadStatusEnum::Invalid
+        );
+        assert_eq!(
+            server.store.api_execution_verdict(&q_root).unwrap(),
+            Some(ExecutionVerdict::NotValidated)
+        );
     }
 }

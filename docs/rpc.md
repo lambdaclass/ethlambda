@@ -1199,32 +1199,65 @@ object that may arrive late or never, and two rules share the flag:
   the optimistic set. The block's own payload does not count, so a withheld
   payload does not make the chain look unverified.
 
-Finality prunes both records, so at and below it the flag is read differently:
+Each verdict is kept twice. The **scratch** records (the optimistic set, and
+the gloas verdict map) are what the chain actor works from, and finality's
+sweep prunes both below the finalized slot. The **persisted** record
+(`beacon_api/v1/execution/<root>`) is written whenever a scratch record is,
+survives that prune and a restart, is never moved from `VALID` back to not
+validated, and is carried down by `Store::promote_durable_ancestors` when a
+payload above it is validated, in walks of bounded length that the next
+`VALID` answer resumes (see `docs/data_storage.md`). The two rules above read
+them in this order:
+
+- a **pre-gloas** block's payload is optimistic while the optimistic set
+  holds it, or when its persisted record is `INVALID` or cannot be read.
+  Otherwise a block above the finalized slot is not optimistic (the set is
+  authoritative there, so a block with no persisted record reads as it
+  always did), nor is a block from before bellatrix. At or below the
+  finalized slot the persisted record decides: `VALID` is not optimistic,
+  `NOT_VALIDATED` is, and with no record a block on the finalized chain is
+  not and one off it is;
+- a **gloas** payload reads its scratch verdict while the map holds one,
+  then its persisted record; anything but `VALID`, no record included, is
+  optimistic, since a stored envelope is no proof the execution client ever
+  judged it.
+
+At and below finality the block rule picks the payload differently:
 
 - the **finalized block** reads the payload it builds on like any other block.
-  That payload is below the finalized block, so its verdict is the one entry
-  finality's prune keeps below its bound, beside the finalized block's own
-  (which a skipped epoch boundary also leaves below the bound, and which a
-  child on its FULL branch reads). A restart seeds that verdict with the
-  unfinalized window's, and a `VALID` answer for a head that builds on it
-  validates it, since the walk a `VALID` answer starts stops at the finalized
-  block. That covers a head with no FULL payload from the finalized block up,
-  whose head hash is this payload itself: no block the walk reaches carries
-  it, so it is validated by its hash;
+  That payload is below the finalized block. A gloas one's scratch verdict is
+  the one entry finality's prune keeps below its bound, beside the finalized
+  block's own (which a skipped epoch boundary also leaves below the bound, and
+  which a child on its FULL branch reads), and a restart seeds it
+  (`NOT_VALIDATED` with an execution client, `VALID` without). At the fork
+  boundary it is the last pre-gloas block's, which the optimistic set holds
+  until the sweep prunes it, after which its persisted record answers. Either
+  way the walk a `VALID` answer starts stops at the finalized block, one
+  payload above this one, so it is validated by name: when the last block of
+  the validated chain builds on it, or when the answer names its hash, which
+  is the head hash of a head with no FULL payload from the finalized block
+  up. Validating it records `VALID` in both records (taking a pre-gloas block
+  out of the optimistic set) and carries the verdict to the payloads below
+  it; a later `VALID` answer naming it again resumes a carry the bound cut
+  short;
 - a **block the finalized one descends from**, gloas or not, answers with the
-  finalized block's flag. Its own verdict is gone, and nothing below finality
-  is validated apart from the finalized block. Before gloas this differs from
-  reading the optimistic set only while the finalized block itself is
-  optimistic: an older block then reads `true` where the pruned set alone
-  would have said `false`;
+  finalized block's flag, whatever its own records say. A payload's
+  ancestors are valid with it, so a finalized block that is not optimistic
+  vouches for every block below it, persisted record or not. The other way
+  round is the cautious reading: while the finalized block is optimistic, so
+  is every block below it, one whose persisted record says `VALID` included;
 - a **block of a fork that lost**, which stays stored below finality and can
   be asked for by root, does not take that flag: the canonical index
-  (`BlockRoots`) does not name it at its slot, so it is read on its own. With
-  its verdict pruned a gloas one reads `true`, and a pre-gloas one `false`,
-  as the pruned optimistic set says. The index follows the head, which an
-  import recomputes after it has moved the finalized checkpoint, so the index
-  must name the finalized block too before it is believed: until the head has
-  followed finality, no block below the finalized one takes its flag.
+  (`BlockRoots`) does not name it at its slot, so it is read on its own,
+  through the persisted records once the sweep has pruned the scratch. A
+  gloas one takes the verdict of the payload it builds on, read as above, so
+  a gloas payload with no record leaves it optimistic; a pre-gloas one from
+  bellatrix on is not optimistic only when its own record says `VALID`,
+  since with no record it is off the finalized chain. The index follows the
+  head, which an import recomputes after it has moved the finalized
+  checkpoint, so the index must name the finalized block too before it is
+  believed: until the head has followed finality, no block below the
+  finalized one takes its flag.
 
 Pre-gloas responses are otherwise unchanged. `Store::is_beacon_block_optimistic` and
 `Store::is_beacon_payload_optimistic` (`ethlambda-storage`'s

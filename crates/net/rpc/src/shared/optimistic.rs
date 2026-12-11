@@ -194,8 +194,10 @@ mod tests {
         assert!(!block_is_optimistic(&fixture.store, child_root));
     }
 
-    /// Nothing below finality is validated apart from the finalized block,
-    /// and its own verdict is pruned, so it answers with that block's flag.
+    /// A block the finalized one descends from answers with that block's
+    /// flag, whatever its own records say: validated with the finalized
+    /// block, since a payload's ancestors are valid with it, and optimistic
+    /// while the finalized block is, the cautious reading.
     #[test]
     fn a_block_below_the_finalized_one_answers_with_its_flag() {
         let mut fixture = gloas_fixture();
@@ -341,6 +343,10 @@ mod tests {
 
         finalize(&mut fixture.store, head, slot);
         assert!(block_is_optimistic(&fixture.store, fixture.anchor_root));
+        // A pre-gloas finalized block's payload is its own, which every walk
+        // a `VALID` answer starts reaches: nothing below it to validate by
+        // name.
+        assert_eq!(fixture.store.beacon_finalized_execution_base(), None);
 
         fixture.store.remove_beacon_optimistic_root(head);
         assert!(!block_is_optimistic(&fixture.store, fixture.anchor_root));

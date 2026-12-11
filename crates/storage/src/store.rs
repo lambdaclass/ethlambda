@@ -3301,6 +3301,18 @@ impl Store {
         Ok(self.get_metadata(KEY_LATEST_FINALIZED))
     }
 
+    /// [`Store::latest_finalized`] for a caller that must not panic: `None`
+    /// when the row cannot be read, does not decode or is missing.
+    pub(crate) fn try_latest_finalized(&self) -> Option<Checkpoint> {
+        let view = self.backend.begin_read().ok()?;
+        view.read_with(Table::Metadata, KEY_LATEST_FINALIZED, |bytes| {
+            Checkpoint::from_ssz_bytes(bytes).ok()
+        })
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
     /// The root of the finalized state, whichever chain this store holds.
     ///
     /// Reads [`KEY_LATEST_FINALIZED`] without asking which chain it is on:
@@ -6557,8 +6569,16 @@ impl Store {
     /// builds on its payload reads this verdict for its `execution_optimistic`
     /// flag. The payload `keep` builds on is always below the bound, and its
     /// verdict is what `keep`'s own flag, and so every finalized block's, is
-    /// read from ([`Store::beacon_finalized_payload_base`]). Dropping either
-    /// reports a validated block as optimistic.
+    /// read from ([`Store::beacon_finalized_payload_base`]).
+    ///
+    /// A dropped verdict is still answered by its persisted record
+    /// (`beacon_api_index`), which [`Store::insert_beacon_block_payload_status`]
+    /// writes beside every entry. These two stay so that this map keeps
+    /// answering for them first, as it does for every payload above the bound,
+    /// and the chain actor keeps working from it: a resume reseeds the second
+    /// one here (`NOT_VALIDATED` while an execution client is configured), and
+    /// [`Store::has_unvalidated_block_payloads`] counts it until a `VALID`
+    /// answer moves it by name.
     pub fn prune_beacon_block_payload_statuses(&mut self, finalized_slot: u64, keep: H256) {
         // Worked out before the lock: the walk reads the scratch itself.
         let base = self.gloas_payload_base(keep);
@@ -6634,14 +6654,20 @@ impl Store {
     /// Drops optimistic roots strictly below `finalized_slot`, always keeping
     /// `keep`.
     ///
-    /// A root below finality can no longer be validated or invalidated in any
-    /// way this node acts on, so holding it only costs memory. `keep` is the
-    /// finalized checkpoint's own root, exempted for the reason
-    /// [`Store::prune_beacon_el_block_hashes`] gives: a skipped epoch boundary
-    /// leaves it below the slot bound. Its optimistic status is read after
-    /// this prune, by the `finalized_checkpoint` chain event and by the Beacon
-    /// API's `execution_optimistic` on a `finalized` id, and dropping it would
-    /// report an unvalidated block as validated.
+    /// A root below finality is never invalidated (nothing at or below
+    /// finality leaves fork choice), and its flag is read from its persisted
+    /// record once it is dropped here (`beacon_api_index`, written by
+    /// [`Store::insert_beacon_optimistic_root`]). A `VALID` answer still
+    /// reaches that record: carried down from a validated payload above it
+    /// ([`Store::promote_durable_ancestors`]), or by name for the pre-gloas
+    /// payload a gloas finalized block builds on
+    /// ([`Store::beacon_finalized_execution_base`]). So holding it here only
+    /// costs memory. `keep` is the finalized checkpoint's own root, exempted
+    /// for the reason [`Store::prune_beacon_el_block_hashes`] gives: a skipped
+    /// epoch boundary leaves it below the slot bound. Its optimistic status is
+    /// read after this prune, by the `finalized_checkpoint` chain event and by
+    /// the Beacon API's `execution_optimistic` on a `finalized` id, and the set
+    /// (which a resume refills for it too) stays its first answer.
     pub fn prune_beacon_optimistic_roots(&mut self, finalized_slot: u64, keep: H256) {
         self.beacon
             .lock()
@@ -15928,6 +15954,79 @@ mod tests {
                 store.get_execution_payload_envelope(&root),
                 Err(Error::Storage(_))
             ));
+        }
+
+        /// Every `execution_optimistic` answer reads the finalized checkpoint.
+        /// A row that cannot be read, does not decode or is missing gives the
+        /// cautious answer (optimistic, no base to keep), never a panic.
+        #[test]
+        fn an_unreadable_finalized_checkpoint_reads_as_optimistic() {
+            let backend = Arc::new(FailingReads {
+                inner: InMemoryBackend::new(),
+                failing: std::sync::atomic::AtomicBool::new(false),
+            });
+            // A gloas finalized block building on its gloas parent's payload:
+            // the empty bids' hashes match, so the derived link is FULL.
+            let parent = gloas_test_block(1, H256::ZERO);
+            let parent_root = parent.message_hash_tree_root();
+            let finalized = gloas_test_block(2, parent_root);
+            let finalized_root = finalized.message_hash_tree_root();
+            let checkpoint = Checkpoint {
+                root: finalized_root,
+                slot: 2,
+            };
+            let mut store = Store::init_beacon(
+                backend.clone(),
+                0,
+                Config::mainnet(),
+                finalized_root,
+                checkpoint,
+                2,
+            );
+            store.insert_signed_block(parent_root, parent).unwrap();
+            store
+                .insert_signed_block(finalized_root, finalized)
+                .unwrap();
+            store.record_execution_verdict(parent_root, ExecutionVerdict::Valid);
+            // A pre-gloas block above finality: its own payload's answer reads
+            // the finalized slot too.
+            let pre_gloas = beacon_test_block(3, finalized_root);
+            let pre_gloas_root = pre_gloas.message_hash_tree_root();
+            store
+                .insert_signed_block(pre_gloas_root, pre_gloas)
+                .unwrap();
+
+            assert!(!store.is_beacon_block_optimistic(finalized_root));
+            assert_eq!(store.beacon_finalized_payload_base(), Some(parent_root));
+            assert_eq!(store.beacon_finalized_execution_base(), Some(parent_root));
+            assert!(!store.is_beacon_payload_optimistic(pre_gloas_root));
+
+            let assert_cautious = |case: &str| {
+                assert!(store.is_beacon_block_optimistic(finalized_root), "{case}");
+                assert_eq!(store.beacon_finalized_payload_base(), None, "{case}");
+                assert_eq!(store.beacon_finalized_execution_base(), None, "{case}");
+                assert!(store.is_beacon_payload_optimistic(pre_gloas_root), "{case}");
+            };
+
+            backend
+                .failing
+                .store(true, std::sync::atomic::Ordering::Release);
+            assert_cautious("a failed read");
+            backend
+                .failing
+                .store(false, std::sync::atomic::Ordering::Release);
+
+            let mut batch = backend.begin_write().unwrap();
+            let malformed = vec![(KEY_LATEST_FINALIZED.to_vec(), vec![0xde, 0xad])];
+            batch.put_batch(Table::Metadata, malformed).unwrap();
+            batch.commit().unwrap();
+            assert_cautious("a row that does not decode");
+
+            let mut batch = backend.begin_write().unwrap();
+            let keys = vec![KEY_LATEST_FINALIZED.to_vec()];
+            batch.delete_batch(Table::Metadata, keys).unwrap();
+            batch.commit().unwrap();
+            assert_cautious("a missing row");
         }
     }
 }
