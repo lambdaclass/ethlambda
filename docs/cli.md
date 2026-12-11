@@ -1289,15 +1289,15 @@ Web3Signer holds. The two routes partition the store: `/keystores` lists and
 deletes local keys only, `/remotekeys` remote keys only, and a key asked of the
 wrong route is `not_found`, except that `DELETE /keystores` answers `error` for
 a key a remote signer holds, naming `/remotekeys`. An import of a key either
-route already holds is `duplicate`, a local key included, so a keystore
-imported again leaves the key as it is. `POST /remotekeys` persists each key to the definitions file and
-registers it in the slashing-protection record before it starts signing, the
-same order the keystores import uses, and `readonly` is always `false`: this
-client has no key it cannot delete. These routes carry no slashing-protection
-history, since the specification gives them no field for it: a remote key
-imported with no record starts as never having signed, and `DELETE
-/remotekeys` leaves the record in place. `DELETE /keystores` exports nothing
-for a key a remote signer holds.
+route already holds is `duplicate`, a local key included, so a keystore imported
+again leaves the key as it is. `POST /remotekeys` persists each key to the
+definitions file and registers it in the slashing-protection record before it
+starts signing, the same order the keystores import uses, and `readonly` is
+always `false`: this client has no key it cannot delete. These routes carry no
+slashing-protection history, since the specification gives them no field for it:
+a remote key imported with no record starts as never having signed, and `DELETE
+/remotekeys` leaves the record in place. `DELETE /keystores` exports nothing for
+a key a remote signer holds.
 
 A delete through either route reads the definitions file once and saves it
 once for the whole request, and takes the keys out of memory in between, so a
