@@ -25,7 +25,11 @@
 //! peer manager are this crate's blocking checks, wall clock and
 //! [`PeerPenalties`]. A header is checked by
 //! `gossip::pq::aggregate_header_checks` and a complete aggregate by the P2P
-//! actor, which owns the seen cache.
+//! actor, which writes the seen cache. As Lighthouse and Grandine do, the
+//! service asks the node whether it would ignore an aggregate once complete
+//! before it asks peers for its chunks ([`Host::is_aggregate_covered`]), and
+//! ranks the peers it asks by how many of its requests each left unanswered,
+//! across aggregates (`Peer::unanswered_requests`).
 //!
 //! [`PUSH_PHASE`] and [`REQUEST_DELAY`] are what the two Waggle devnets
 //! differ in: `pq-devnet-2-waggle` pushes for 250 ms and waits 100 ms before
@@ -102,6 +106,13 @@ pub(crate) trait Host: Send + 'static {
         peer_id: PeerId,
         delivery: Option<telemetry::Delivery>,
     ) -> Result<(), HostError>;
+
+    /// Whether the node would ignore the aggregate of `header` once complete,
+    /// for an aggregate it saw or holds outside the service, as one of its
+    /// own aggregators proved before broadcasting it. Its chunks are then not
+    /// requested anymore. Asked once its header is held, and before each
+    /// request for its chunks.
+    fn is_aggregate_covered(&self, header: &CheckedHeader) -> bool;
 
     /// Reports `peer_id` for misbehaving on the topic.
     fn report_peer(&self, peer_id: PeerId, penalty: Penalty, reason: &'static str);
@@ -631,6 +642,14 @@ struct Peer {
     sender: Option<PieceSender>,
     /// Whether our subscription stream to the peer is open.
     subscribed: bool,
+    /// How many of our chunk requests the peer left unanswered, across
+    /// aggregates: one more for each that timed out, one fewer for each it
+    /// answered in time, and halved whenever the tracking window moves on,
+    /// see `AggregateDisseminationService::clean_up`. Of the peers that have a
+    /// chunk we lack, the ones with the fewest are asked first, so a peer that
+    /// keeps stalling is asked last, and one that stalled once is asked as
+    /// before a few slots later.
+    unanswered_requests: u32,
 }
 
 impl Peer {
@@ -639,6 +658,7 @@ impl Peer {
             connection_id,
             sender: None,
             subscribed: false,
+            unanswered_requests: 0,
         }
     }
 
@@ -792,8 +812,8 @@ struct HeldHeader {
 #[derive(Clone)]
 enum Chunk {
     Unknown {
-        /// The peer we last requested the chunk from, and when.
-        requested: Option<(PeerId, Instant)>,
+        /// Our last request for the chunk.
+        requested: ChunkRequest,
     },
     Valid {
         chunk: Arc<ProofChunk>,
@@ -811,10 +831,38 @@ enum Chunk {
     },
 }
 
+/// Our last request for a chunk we lack, see `Aggregate::request_missing_chunks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkRequest {
+    /// Not requested, or the request was forgotten as its peer was penalized.
+    None,
+    /// Requested from `peer_id` at `sent_at`, and not found timed out yet.
+    Pending { peer_id: PeerId, sent_at: Instant },
+    /// The request to `peer_id` timed out, which was counted against the peer
+    /// once, see `Peer::unanswered_requests`. Kept so that the peer is asked
+    /// last when the chunk is requested again. Nothing is due for it: the
+    /// chunk is requested again once a peer can be asked for it.
+    TimedOut { peer_id: PeerId },
+}
+
+impl ChunkRequest {
+    /// The peer we asked for the chunk, if we did.
+    fn peer_id(&self) -> Option<PeerId> {
+        match self {
+            ChunkRequest::None => None,
+            ChunkRequest::Pending { peer_id, .. } | ChunkRequest::TimedOut { peer_id } => {
+                Some(*peer_id)
+            }
+        }
+    }
+}
+
 impl Chunk {
     /// Returns a chunk we don't have and did not request yet.
     fn unknown() -> Self {
-        Chunk::Unknown { requested: None }
+        Chunk::Unknown {
+            requested: ChunkRequest::None,
+        }
     }
 
     /// Returns the valid `chunk`, which was not sent to any peer yet.
@@ -901,6 +949,8 @@ struct RequestCandidate<'a> {
     sender: &'a PieceSender,
     /// The chunks the peer told us it has.
     has: ChunkSet,
+    /// The number of our requests the peer left unanswered, see `Peer::unanswered_requests`.
+    unanswered: u32,
     /// The number of requests outstanding with the peer, including the ones of `request`.
     outstanding: usize,
     /// The chunks to request from the peer now.
@@ -1226,6 +1276,8 @@ impl<H: Host> AggregateDisseminationService<H> {
         // No need to hand the complete aggregate to the application, we got it from there, and
         // it checked the aggregate before.
         aggregate.valid = true;
+        // Whatever covered it before, we disseminate it now.
+        aggregate.covered = false;
         if aggregate.complete {
             // We held all of it already, and disseminate it as we did before.
             refuse(publication, telemetry::Admission::Duplicate);
@@ -1701,7 +1753,16 @@ impl<H: Host> AggregateDisseminationService<H> {
         // A peer that holds a chunk verified it against the header.
         aggregate_peer.knows_header = true;
 
-        if let Chunk::Unknown { .. } = local_chunk {
+        if let Chunk::Unknown { requested } = local_chunk {
+            // The peer answered our request before it timed out, which makes up for one it left
+            // unanswered. A late answer, or a chunk we did not ask the peer for, does not.
+            if matches!(
+                *requested,
+                ChunkRequest::Pending { peer_id: requested_from, .. } if requested_from == peer_id
+            ) && let Some(peer) = self.peers.get_mut(&peer_id)
+            {
+                peer.unanswered_requests = peer.unanswered_requests.saturating_sub(1);
+            }
             count_received_chunk("valid");
             *local_chunk = Chunk::valid(chunk);
             aggregate.on_chunk_valid(index, peer_id, &self.peers, &self.host);
@@ -2065,9 +2126,15 @@ impl<H: Host> AggregateDisseminationService<H> {
     }
 
     /// Stops requesting the chunks of the aggregate `id`, whose header we now hold, if a valid
-    /// aggregate we hold covers it, see `mark_covered_by`.
+    /// aggregate we hold covers it, see `mark_covered_by`, or one the node saw or holds does, see
+    /// `Host::is_aggregate_covered`.
     fn mark_covered(&mut self, id: AggregateId) {
-        let Some(header) = self.aggregates.get(&id).and_then(Aggregate::held_header) else {
+        let Some(header) = self
+            .aggregates
+            .get(&id)
+            .filter(|aggregate| !aggregate.complete)
+            .and_then(Aggregate::held_header)
+        else {
             return;
         };
         let covered = self.aggregates.iter().any(|(other_id, other)| {
@@ -2076,9 +2143,9 @@ impl<H: Host> AggregateDisseminationService<H> {
                 && other
                     .held_header()
                     .is_some_and(|valid| covers(valid, header))
-        });
+        }) || self.host.is_aggregate_covered(header);
         if covered && let Some(aggregate) = self.aggregates.get_mut(&id) {
-            aggregate.covered = !aggregate.complete;
+            aggregate.covered = true;
         }
     }
 
@@ -2137,6 +2204,8 @@ impl<H: Host> AggregateDisseminationService<H> {
             if peer.sender.as_ref().is_some_and(PieceSender::is_closed) {
                 peer.sender = None;
             }
+            // A stall is forgiven over a few slots, unless the peer keeps stalling.
+            peer.unanswered_requests /= 2;
             peer.keep()
         });
         // What we know of a peer about an aggregate is kept though the peer left: if it comes
@@ -2204,7 +2273,7 @@ impl<H: Host> AggregateDisseminationService<H> {
     fn request_missing_chunks(&mut self) {
         let now = Instant::now();
         for aggregate in self.aggregates.values_mut() {
-            aggregate.request_missing_chunks(&self.peers, now);
+            aggregate.request_missing_chunks(&mut self.peers, now, &self.host);
         }
     }
 
@@ -2391,7 +2460,8 @@ impl Aggregate {
     /// times out, or is to be tried again as it could not be queued.
     ///
     /// A chunk whose request timed out and that no peer can be asked for is requested once a
-    /// peer tells us more, so there is nothing to wake up for.
+    /// peer tells us more, so there is nothing to wake up for: only a request that is pending
+    /// is waited on.
     fn next_request_at(&self, now: Instant) -> Option<Instant> {
         if !self.requests_chunks() {
             return None;
@@ -2405,8 +2475,8 @@ impl Aggregate {
             .iter()
             .filter_map(|chunk| match chunk {
                 Chunk::Unknown {
-                    requested: Some((_, requested_at)),
-                } => requested_at.checked_add(request_timeout),
+                    requested: ChunkRequest::Pending { sent_at, .. },
+                } => sent_at.checked_add(request_timeout),
                 _ => None,
             })
             .chain(self.request_retry_at)
@@ -2435,14 +2505,14 @@ impl Aggregate {
             .collect()
     }
 
-    /// Forgets the requests outstanding with `peer_id`, so that their chunks are requested from
-    /// other peers.
+    /// Forgets the requests we made of `peer_id`, outstanding or timed out, so that their chunks
+    /// are requested from other peers.
     fn forget_requests_to(&mut self, peer_id: PeerId) {
         for chunk in &mut self.chunks {
             if let Chunk::Unknown { requested } = chunk
-                && requested.is_some_and(|(requested_from, _)| requested_from == peer_id)
+                && requested.peer_id() == Some(peer_id)
             {
-                *requested = None;
+                *requested = ChunkRequest::None;
             }
         }
     }
@@ -2875,8 +2945,16 @@ impl Aggregate {
     /// Each chunk is requested from one peer, and again once it was not received within the
     /// timeout, see `request_timeout`, from another peer if one announced it. No peer is asked
     /// beyond `MAX_REQUESTS_PER_PEER` outstanding requests. Among the peers that have a chunk,
-    /// the one with the fewest outstanding requests is asked, which spreads the requests. The
-    /// chunks that the fewest peers have are requested first.
+    /// the one that just timed out on it is asked last, and the others by the fewest requests
+    /// they left unanswered across aggregates, see `Peer::unanswered_requests`, then by the
+    /// fewest outstanding, which spreads the requests. Ties are broken randomly. The chunks that
+    /// the fewest peers have are requested first.
+    ///
+    /// A request that timed out counts against its peer here, once. Before anything is
+    /// requested, `host` is asked whether the node would ignore the aggregate once complete,
+    /// which stops requesting its chunks for good, see `Host::is_aggregate_covered`. It is asked
+    /// only when a request is about to be made, rather than on every call: this runs whenever a
+    /// peer told us anything, and asking takes locks the P2P actor and block production share.
     ///
     /// While we hold no header, chunks are requested as once we hold it. Each peer asked sends
     /// the header along, so it arrives several times, but a single request would leave us
@@ -2885,7 +2963,7 @@ impl Aggregate {
     ///
     /// A request is our metadata with the requested chunks set, so it tells the peer what we have
     /// as well. If it can't be queued for the peer, it is tried again after `REQUEST_RETRY_DELAY`.
-    fn request_missing_chunks(&mut self, peers: &TopicPeers, now: Instant) {
+    fn request_missing_chunks(&mut self, peers: &mut TopicPeers, now: Instant, host: &impl Host) {
         if !self.requests_chunks()
             || now.saturating_duration_since(self.tracked_since) < REQUEST_DELAY
         {
@@ -2897,23 +2975,28 @@ impl Aggregate {
         // The chunks to request, and the number of requests outstanding with each peer.
         let mut missing = vec![];
         let mut outstanding = HashMap::<PeerId, usize>::new();
-        for (index, chunk) in self.chunks.iter().enumerate() {
+        for (index, chunk) in self.chunks.iter_mut().enumerate() {
             let Chunk::Unknown { requested } = chunk else {
                 continue;
             };
-            match requested {
-                Some((peer_id, requested_at))
-                    if now.saturating_duration_since(*requested_at) < request_timeout =>
-                {
-                    let requests = outstanding.entry(*peer_id).or_default();
+            if let ChunkRequest::Pending { peer_id, sent_at } = *requested {
+                if now.saturating_duration_since(sent_at) < request_timeout {
+                    let requests = outstanding.entry(peer_id).or_default();
                     *requests = requests.saturating_add(1);
+                    continue;
                 }
-                _ => missing.push(index),
+                // Timed out: counted against the peer now, and never again for this request.
+                *requested = ChunkRequest::TimedOut { peer_id };
+                if let Some(peer) = peers.get_mut(&peer_id) {
+                    peer.unanswered_requests = peer.unanswered_requests.saturating_add(1);
+                }
             }
+            missing.push(index);
         }
         if missing.is_empty() {
             return;
         }
+        let peers = &*peers;
         let mut missing_chunks = ChunkSet::new();
         for index in &missing {
             let _ = missing_chunks.set(*index, true);
@@ -2937,6 +3020,7 @@ impl Aggregate {
                     peer_id: *peer_id,
                     sender,
                     has: *has,
+                    unanswered: peer.unanswered_requests,
                     outstanding: outstanding.get(peer_id).copied().unwrap_or_default(),
                     request: ChunkSet::new(),
                 })
@@ -2948,6 +3032,14 @@ impl Aggregate {
             .iter()
             .all(|candidate| candidate.outstanding >= MAX_REQUESTS_PER_PEER)
         {
+            return;
+        }
+        // The node may have come to hold an aggregate that covers this one since we held its
+        // header.
+        if let Some(header) = self.held_header()
+            && host.is_aggregate_covered(header)
+        {
+            self.covered = true;
             return;
         }
         // Random order, so that ties between peers and between chunks are broken randomly.
@@ -2966,7 +3058,7 @@ impl Aggregate {
             // The peer that did not send the chunk in time, if we requested it before.
             let timed_out = match self.chunks.get(index) {
                 Some(Chunk::Unknown {
-                    requested: Some((peer_id, _)),
+                    requested: ChunkRequest::TimedOut { peer_id },
                 }) => Some(*peer_id),
                 _ => None,
             };
@@ -2976,7 +3068,11 @@ impl Aggregate {
                     candidate.outstanding < MAX_REQUESTS_PER_PEER && candidate.has_chunk(index)
                 })
                 .min_by_key(|candidate| {
-                    (Some(candidate.peer_id) == timed_out, candidate.outstanding)
+                    (
+                        Some(candidate.peer_id) == timed_out,
+                        candidate.unanswered,
+                        candidate.outstanding,
+                    )
                 });
             let Some(candidate) = chosen else {
                 continue;
@@ -3011,12 +3107,15 @@ impl Aggregate {
                 {
                     metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_CHUNKS_REQUESTED);
                     // A chunk is only requested again once its previous request timed out.
-                    if previous_request.is_some() {
+                    if let ChunkRequest::TimedOut { .. } = previous_request {
                         metrics::inc_counter(
                             &metrics::AGGREGATE_DISSEMINATION_CHUNK_REQUESTS_RETRIED,
                         );
                     }
-                    *previous_request = Some((peer_id, now));
+                    *previous_request = ChunkRequest::Pending {
+                        peer_id,
+                        sent_at: now,
+                    };
                 }
             }
         }
@@ -3985,19 +4084,19 @@ mod tests {
 
         // Not within `REQUEST_DELAY` after we start to track the aggregate, on a build with one.
         if !REQUEST_DELAY.is_zero() {
-            aggregate.request_missing_chunks(&peers, aggregate.tracked_since);
+            aggregate.request_missing_chunks(&mut peers, aggregate.tracked_since, &host());
             assert!(sent(&has_1_receiver).is_empty());
         }
 
         let now = after_request_delay(&aggregate);
-        aggregate.request_missing_chunks(&peers, now);
+        aggregate.request_missing_chunks(&mut peers, now, &host());
         // The chunk that the fewest peers announced first, and one request per peer at a time.
         assert_eq!(requested_chunks(&has_1_2_receiver), vec![2]);
         assert_eq!(requested_chunks(&has_1_receiver), vec![1]);
         assert!(sent(&silent_receiver).is_empty());
 
         // Nothing more while the requests are outstanding.
-        aggregate.request_missing_chunks(&peers, now);
+        aggregate.request_missing_chunks(&mut peers, now, &host());
         assert!(sent(&has_1_receiver).is_empty());
         assert!(sent(&has_1_2_receiver).is_empty());
 
@@ -4005,7 +4104,7 @@ mod tests {
         // it.
         let timed_out = now + aggregate.request_timeout();
         aggregate.chunks[2] = Chunk::valid(test.chunks[2].clone());
-        aggregate.request_missing_chunks(&peers, timed_out);
+        aggregate.request_missing_chunks(&mut peers, timed_out, &host());
         assert_eq!(requested_chunks(&has_1_2_receiver), vec![1]);
         assert!(sent(&has_1_receiver).is_empty());
     }
@@ -4019,7 +4118,7 @@ mod tests {
         announced(&mut aggregate, peer_id, &[1]);
 
         let now = after_request_delay(&aggregate);
-        aggregate.request_missing_chunks(&peers, now);
+        aggregate.request_missing_chunks(&mut peers, now, &host());
         assert_eq!(sent(&receiver)[0].metadata, Some(metadata(&[0], &[1])));
         // So what we have is not announced to the peer again.
         aggregate.announce(&peers, Instant::now());
@@ -4040,8 +4139,8 @@ mod tests {
             .collect::<Vec<_>>();
 
         let now = after_request_delay(&aggregate);
-        aggregate.request_missing_chunks(&peers, now);
-        aggregate.request_missing_chunks(&peers, now);
+        aggregate.request_missing_chunks(&mut peers, now, &host());
+        aggregate.request_missing_chunks(&mut peers, now, &host());
 
         // Every peer is asked for a chunk of its own, as once we hold the header: were a single
         // one asked, and its answer lost, nothing would arrive for a whole timeout. Each request
@@ -4076,7 +4175,7 @@ mod tests {
             announced(&mut aggregate, *peer_id, &[0, 1, 2, 3]);
         }
         let now = after_request_delay(&aggregate);
-        aggregate.request_missing_chunks(&peers, now);
+        aggregate.request_missing_chunks(&mut peers, now, &host());
         assert!(receivers.iter().all(|receiver| sent(receiver).is_empty()));
         assert!(aggregate.next_request_at(now).is_none());
         // The service wakes up to give up on the header if it is not checked in time.
@@ -4098,7 +4197,7 @@ mod tests {
             announced(&mut aggregate, peer_id, &[1]);
             make_useless(&mut aggregate);
             let now = after_request_delay(&aggregate);
-            aggregate.request_missing_chunks(&peers, now);
+            aggregate.request_missing_chunks(&mut peers, now, &host());
             assert!(sent(&receiver).is_empty());
             assert!(aggregate.next_request_at(now).is_none());
         }
@@ -4109,6 +4208,104 @@ mod tests {
         aggregate.push_chunk(0, &peers);
         aggregate.announce(&peers, Instant::now());
         assert!(sent(&receiver).is_empty());
+    }
+
+    /// A peer that left a request of one aggregate unanswered is asked after the peers that
+    /// left none, for the chunks of every other aggregate too.
+    #[test]
+    fn a_peer_that_left_a_request_unanswered_is_asked_last_across_aggregates() {
+        let mut peers = TopicPeers::new();
+        let (slow, slow_receiver) = add_peer(&mut peers);
+        let (fresh, fresh_receiver) = add_peer(&mut peers);
+
+        // The slow peer is asked for a chunk of one aggregate, and does not send it in time.
+        let first = test_aggregate(7, &[0], 0);
+        let mut aggregate = first.tracked(&[0]);
+        announced(&mut aggregate, slow, &[1]);
+        let now = after_request_delay(&aggregate);
+        aggregate.request_missing_chunks(&mut peers, now, &host());
+        assert_eq!(requested_chunks(&slow_receiver), vec![1]);
+        let timed_out = now + aggregate.request_timeout();
+        aggregate.request_missing_chunks(&mut peers, timed_out, &host());
+        assert_eq!(peers[&slow].unanswered_requests, 1);
+        assert_eq!(peers[&fresh].unanswered_requests, 0);
+        // It is asked again, as no other peer has the chunk.
+        assert_eq!(requested_chunks(&slow_receiver), vec![1]);
+
+        // Both have the one chunk we lack of other aggregates. The peer that left no request
+        // unanswered is asked every time, where a tie would be broken randomly.
+        let all_but_one = (0..TOTAL_PROOF_CHUNKS)
+            .filter(|index| *index != 5)
+            .collect::<Vec<_>>();
+        for seed in 1..=16 {
+            let other = test_aggregate(8, &[0], seed);
+            let mut aggregate = other.tracked(&all_but_one);
+            announced(&mut aggregate, slow, &[5]);
+            announced(&mut aggregate, fresh, &[5]);
+            let now = after_request_delay(&aggregate);
+            aggregate.request_missing_chunks(&mut peers, now, &host());
+            assert_eq!(requested_chunks(&fresh_receiver), vec![5]);
+            assert!(sent(&slow_receiver).is_empty());
+        }
+    }
+
+    /// A request that timed out counts against its peer once, however many times its chunk is
+    /// found waiting to be requested again, and nothing is due for it: only a retry of a request
+    /// that could not be queued, and once no peer can be asked, nothing at all.
+    #[test]
+    fn a_timed_out_request_counts_against_its_peer_once() {
+        let test = test_aggregate(7, &[0], 0);
+        let mut aggregate = test.tracked(&[0]);
+        let mut peers = TopicPeers::new();
+        // A peer whose send queue holds one message, which is never taken off.
+        let (sender, receiver) = async_channel::bounded(1);
+        let slow = PeerId::random();
+        let peer = Peer {
+            sender: Some(sender),
+            subscribed: true,
+            ..Peer::new(connection(0))
+        };
+        peers.insert(slow, peer);
+        announced(&mut aggregate, slow, &[1]);
+        let requested_from = |aggregate: &Aggregate| match aggregate.chunks[1] {
+            Chunk::Unknown { requested } => requested,
+            Chunk::Valid { .. } => panic!("the chunk is missing"),
+        };
+
+        let now = after_request_delay(&aggregate);
+        aggregate.request_missing_chunks(&mut peers, now, &host());
+        assert_eq!(receiver.len(), 1);
+        assert_eq!(
+            requested_from(&aggregate),
+            ChunkRequest::Pending {
+                peer_id: slow,
+                sent_at: now
+            }
+        );
+        let timed_out = now + aggregate.request_timeout();
+        assert_eq!(aggregate.next_request_at(now), Some(timed_out));
+
+        // The request times out, and the peer's queue is still full: the chunk can't be
+        // requested again, however often that is tried.
+        for later in [timed_out, timed_out + REQUEST_RETRY_DELAY] {
+            aggregate.request_missing_chunks(&mut peers, later, &host());
+            assert_eq!(peers[&slow].unanswered_requests, 1);
+            assert_eq!(
+                requested_from(&aggregate),
+                ChunkRequest::TimedOut { peer_id: slow }
+            );
+            assert_eq!(
+                aggregate.next_request_at(later),
+                Some(later + REQUEST_RETRY_DELAY)
+            );
+        }
+
+        // With no peer left to ask, nothing is due.
+        peers.remove(&slow);
+        let later = timed_out + 2 * REQUEST_RETRY_DELAY;
+        aggregate.request_missing_chunks(&mut peers, later, &host());
+        assert_eq!(aggregate.next_request_at(later), None);
+        assert_eq!(receiver.len(), 1, "nothing more was queued");
     }
 
     /// The slot duration and clock disparity of the rigs' clocks.
@@ -4128,6 +4325,11 @@ mod tests {
         reports: Vec<(PeerId, &'static str)>,
         /// What telemetry observed of the aggregates handed over for their check.
         deliveries: Vec<telemetry::Delivery>,
+        /// The aggregates the node would ignore once complete, see
+        /// `Host::is_aggregate_covered`.
+        covered: Vec<AggregateId>,
+        /// How many times the service asked whether an aggregate is covered.
+        coverage_asks: usize,
     }
 
     /// A [`Host`] whose clock the test sets and that only records what the
@@ -4180,8 +4382,22 @@ mod tests {
             Ok(())
         }
 
+        fn is_aggregate_covered(&self, header: &CheckedHeader) -> bool {
+            let mut state = self.state.lock().unwrap();
+            state.coverage_asks += 1;
+            state.covered.contains(&id_of(header))
+        }
+
         fn report_peer(&self, peer_id: PeerId, _penalty: Penalty, reason: &'static str) {
             self.state.lock().unwrap().reports.push((peer_id, reason));
+        }
+    }
+
+    /// A host that covers no aggregate, for the tests of an `Aggregate` on its own.
+    fn host() -> MockHost {
+        MockHost {
+            state: Arc::default(),
+            aggregators: Vec::new(),
         }
     }
 
@@ -4433,7 +4649,7 @@ mod tests {
                 }
                 service.flush_announcements();
                 for aggregate in service.aggregates.values_mut() {
-                    aggregate.request_missing_chunks(&service.peers, now);
+                    aggregate.request_missing_chunks(&mut service.peers, now, &service.host);
                 }
             }
         }
@@ -4707,6 +4923,10 @@ mod tests {
         a_published_aggregate_is_pushed_and_announced(rig());
         a_peer_that_comes_back_is_not_sent_its_chunks_again(rig());
         aggregates_are_dropped_after_their_tracking_window(rig());
+        an_answer_in_time_makes_up_for_an_unanswered_request(rig());
+        unanswered_requests_are_forgiven_over_a_few_slots(rig());
+        aggregates_the_node_would_ignore_are_not_requested(rig());
+        an_aggregate_the_node_comes_to_cover_is_no_longer_requested(rig());
     }
 
     fn a_header_is_checked_before_its_chunks_are_kept(mut rig: Rig) {
@@ -5237,8 +5457,10 @@ mod tests {
         rig.receive(&first, peer_1, Some(metadata(&[3], &[])), None);
         rig.receive(&second, peer_2, Some(metadata(&[3], &[])), None);
         let now = after_request_delay(rig.aggregate(&first));
-        let peers = std::mem::take(&mut rig.service.peers);
-        rig.aggregate(&first).request_missing_chunks(&peers, now);
+        let mut peers = std::mem::take(&mut rig.service.peers);
+        let host = rig.service.host.clone();
+        rig.aggregate(&first)
+            .request_missing_chunks(&mut peers, now, &host);
         rig.service.peers = peers;
         assert_eq!(requested_chunks(&receiver_1), vec![3]);
 
@@ -5509,5 +5731,155 @@ mod tests {
         clean_up_at(&mut rig, SLOT + TRACKED_SLOTS_AFTER_OWN + 1);
         assert!(!rig.tracks(&test));
         assert!(rig.service.held.is_empty());
+    }
+
+    /// Lets every chunk of `test` that we lack be requested from now on, as once `REQUEST_DELAY`
+    /// has passed, and requests them.
+    fn request_after_the_delay(rig: &mut Rig, test: &TestAggregate) {
+        let aggregate = rig.aggregate(test);
+        if let Some(tracked_since) = aggregate.tracked_since.checked_sub(REQUEST_DELAY) {
+            aggregate.tracked_since = tracked_since;
+        }
+        rig.service.request_missing_chunks();
+    }
+
+    /// A peer that answers a request in time makes up for one it left unanswered, down to none.
+    /// A chunk that arrives after its request timed out, or that we did not ask the peer for,
+    /// does not.
+    fn an_answer_in_time_makes_up_for_an_unanswered_request(mut rig: Rig) {
+        let test = test_aggregate(7, &[0], 0);
+        rig.hold(&test, &[0]);
+        let (peer_id, receiver) = rig.add_peer();
+        rig.service
+            .peers
+            .get_mut(&peer_id)
+            .unwrap()
+            .unanswered_requests = 1;
+        let unanswered = |rig: &Rig| rig.service.peers[&peer_id].unanswered_requests;
+
+        // The peer is asked for each chunk it announces, and sends it in time.
+        for (have, expected) in [(&[1][..], 0), (&[1, 2], 0)] {
+            rig.receive(&test, peer_id, Some(metadata(have, &[])), None);
+            let _ = sent(&receiver);
+            request_after_the_delay(&mut rig, &test);
+            let requested = requested_chunks(&receiver);
+            assert_eq!(requested, have[have.len() - 1..]);
+            rig.receive(&test, peer_id, None, Some(test.piece(requested[0], false)));
+            assert_eq!(unanswered(&rig), expected);
+        }
+
+        // It is asked for the next one, which it does not send in time. Another peer has the
+        // chunk too, and is asked instead.
+        rig.receive(&test, peer_id, Some(metadata(&[1, 2, 3], &[])), None);
+        let _ = sent(&receiver);
+        request_after_the_delay(&mut rig, &test);
+        assert_eq!(requested_chunks(&receiver), vec![3]);
+        let (other, other_receiver) = rig.add_peer();
+        rig.receive(&test, other, Some(metadata(&[3], &[])), None);
+        let _ = sent(&other_receiver);
+        let aggregate = rig.aggregate(&test);
+        let timeout = aggregate.request_timeout();
+        if let Chunk::Unknown {
+            requested: ChunkRequest::Pending { sent_at, .. },
+        } = &mut aggregate.chunks[3]
+        {
+            *sent_at = sent_at.checked_sub(timeout).unwrap();
+        }
+        rig.service.request_missing_chunks();
+        assert_eq!(unanswered(&rig), 1);
+        assert_eq!(requested_chunks(&other_receiver), vec![3]);
+        assert!(sent(&receiver).is_empty());
+
+        // Its late answer makes up for nothing, nor does a chunk it was not asked for.
+        rig.receive(&test, peer_id, None, Some(test.piece(3, false)));
+        rig.receive(&test, peer_id, None, Some(test.piece(5, false)));
+        assert!(rig.holds_chunk(&test, 3) && rig.holds_chunk(&test, 5));
+        assert_eq!(unanswered(&rig), 1);
+        // Nor does an answer to a request of it that timed out and was not made again.
+        rig.aggregate(&test).chunks[6] = Chunk::Unknown {
+            requested: ChunkRequest::TimedOut { peer_id },
+        };
+        rig.receive(&test, peer_id, None, Some(test.piece(6, false)));
+        assert_eq!(unanswered(&rig), 1);
+        assert_eq!(rig.service.peers[&other].unanswered_requests, 0);
+        assert!(rig.reports().is_empty());
+    }
+
+    /// What a peer left unanswered is halved whenever the tracking window moves on.
+    fn unanswered_requests_are_forgiven_over_a_few_slots(mut rig: Rig) {
+        let (peer_id, _receiver) = rig.add_peer();
+        rig.service
+            .peers
+            .get_mut(&peer_id)
+            .unwrap()
+            .unanswered_requests = 5;
+        for expected in [2, 1, 0, 0] {
+            rig.service.clean_up();
+            assert_eq!(rig.service.peers[&peer_id].unanswered_requests, expected);
+        }
+    }
+
+    /// An aggregate the node would ignore once complete, as one it saw or holds covers it, is
+    /// not requested once its header is held. The chunks we hold of it are still served.
+    fn aggregates_the_node_would_ignore_are_not_requested(mut rig: Rig) {
+        let test = test_aggregate(7, &[0], 0);
+        rig.state.lock().unwrap().covered.push(test.id);
+        rig.track(&test);
+        let (peer_id, receiver) = rig.add_peer();
+
+        rig.receive(
+            &test,
+            peer_id,
+            Some(metadata(&[3, 4, 5], &[])),
+            Some(test.piece(3, true)),
+        );
+        rig.header_passes(&test, peer_id);
+        assert!(rig.holds_chunk(&test, 3));
+        assert!(rig.aggregate(&test).covered);
+        let _ = sent(&receiver);
+        request_after_the_delay(&mut rig, &test);
+        assert!(requested_chunks(&receiver).is_empty());
+        assert!(
+            rig.aggregate(&test)
+                .next_request_at(Instant::now())
+                .is_none()
+        );
+
+        let (requester, requester_receiver) = rig.add_peer();
+        rig.receive(&test, requester, Some(metadata(&[], &[3])), None);
+        assert_eq!(sent_chunks(&requester_receiver), vec![(3, true)]);
+        assert!(rig.reports().is_empty());
+    }
+
+    /// Once the node comes to cover an aggregate whose chunks are being requested, as one of its
+    /// aggregators proved one with all of its attesters, no further chunk is requested. The node
+    /// is asked only when a request is about to be made.
+    fn an_aggregate_the_node_comes_to_cover_is_no_longer_requested(mut rig: Rig) {
+        let test = test_aggregate(7, &[0], 0);
+        rig.hold(&test, &[0]);
+        let (peer_id, receiver) = rig.add_peer();
+        rig.receive(&test, peer_id, Some(metadata(&[1, 2], &[])), None);
+        let _ = sent(&receiver);
+        let asks = |rig: &Rig| rig.state.lock().unwrap().coverage_asks;
+
+        request_after_the_delay(&mut rig, &test);
+        let requested = requested_chunks(&receiver);
+        assert_eq!(requested.len(), 1);
+        assert_eq!(asks(&rig), 1);
+        // The peer is busy with that request, so nothing is about to be requested.
+        rig.service.request_missing_chunks();
+        assert_eq!(asks(&rig), 1);
+
+        rig.state.lock().unwrap().covered.push(test.id);
+        rig.receive(&test, peer_id, None, Some(test.piece(requested[0], false)));
+        rig.service.request_missing_chunks();
+        assert!(requested_chunks(&receiver).is_empty());
+        assert!(rig.aggregate(&test).covered);
+        assert!(
+            rig.aggregate(&test)
+                .next_request_at(Instant::now())
+                .is_none()
+        );
+        assert_eq!(asks(&rig), 2);
     }
 }
