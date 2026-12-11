@@ -41,17 +41,28 @@ on:
 permissions:
   contents: read
 
-# Only pushes to main share a group: back-to-back pushes cancel the superseded
-# run, so an older run can never finish last and overwrite `unstable` with an
-# older commit's image; the cancelled commit gets no `sha-<7>` image and no
-# binary or changelog check. Every other run (a release-candidate tag push, a
-# manual dry run) gets a group of its own, keyed by its run id. A group holds
-# one running and one pending run, and a new pending run replaces the older
-# one even with `cancel-in-progress` off, so a shared group would let a third
-# dry run of a ref cancel the second while it waits. With a group per run, no
-# tag push or dry run ever cancels, or is cancelled by, another run.
+# A push shares a group with the other pushes of its ref, and a dry run gets a
+# group of its own. A group holds one running and one pending run, and a newer
+# pending run replaces the waiting one even with `cancel-in-progress` off.
+#
+#   push to main      -> back-to-back pushes cancel the superseded run; the
+#                        cancelled commit gets no `sha-<7>` image and no binary
+#                        or changelog check. Re-running an older run is not
+#                        covered by that, since it builds the older commit, so
+#                        publish-docker reads main's live head before moving
+#                        `unstable`: when this run's commit is no longer it,
+#                        the run publishes only its `sha-<7>` images and leaves
+#                        `unstable` where it is.
+#   push tag          -> `cancel-in-progress` is off, so a second push of the
+#                        same candidate tag waits for the running one instead
+#                        of racing it to publish the tag's manifests and
+#                        release assets. Different tags run side by side.
+#   workflow_dispatch -> a group per run id, so a dry run never cancels, or is
+#                        cancelled by, another run: in a shared group a third
+#                        dry run of a ref would replace the second while it
+#                        waits.
 concurrency:
-  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-main', github.workflow) || format('{0}-{1}', github.workflow, github.run_id) }}
+  group: ${{ github.event_name == 'workflow_dispatch' && format('{0}-dispatch-{1}', github.workflow, github.run_id) || format('{0}-{1}', github.workflow, github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 env:
@@ -77,6 +88,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       image_tag: ${{ steps.meta.outputs.image_tag }}
+      arch_tag: ${{ steps.meta.outputs.arch_tag }}
       channel: ${{ steps.meta.outputs.channel }}
       version: ${{ steps.meta.outputs.version }}
       variants: ${{ steps.meta.outputs.variants }}
@@ -128,11 +140,16 @@ jobs:
             fi
 
             image_tag="$tag"
+            arch_tag="$tag"
             variants='["default","minimal"]'
           else
             version="dev-${SHA::7}"
             channel="$REF_NAME"
             image_tag=unstable
+            # The per-arch images publish-docker stitches. Named after the
+            # commit, not `unstable`, so a later push cannot replace them
+            # before a re-run of this commit's publish-docker reads them.
+            arch_tag="sha-${SHA::7}"
             variants='["default","minimal","shadow"]'
           fi
 
@@ -141,6 +158,7 @@ jobs:
           {
             echo "candidate=$candidate"
             echo "image_tag=$image_tag"
+            echo "arch_tag=$arch_tag"
             echo "channel=$channel"
             echo "version=$version"
             echo "variants=$variants"
@@ -195,7 +213,7 @@ jobs:
             ${{ matrix.variant == 'default' && env.ETHREX_BUILD_ARGS || '' }}
             ${{ matrix.variant == 'shadow' && env.SHADOW_BUILD_ARGS || '' }}
           push: ${{ needs.meta.outputs.publish == 'true' }}
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.meta.outputs.image_tag }}${{ env.SUFFIX }}-${{ matrix.arch.name }}
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.meta.outputs.arch_tag }}${{ env.SUFFIX }}-${{ matrix.arch.name }}
           platforms: linux/${{ matrix.arch.name }}
           # The layer cache lives in the registry, beside the images, not in the
           # Actions cache: `mode=max` exports every intermediate layer, which
@@ -234,27 +252,50 @@ jobs:
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           TAG: ${{ needs.meta.outputs.image_tag }}
+          ARCH_TAG: ${{ needs.meta.outputs.arch_tag }}
           VARIANTS: ${{ needs.meta.outputs.variants }}
           REF_TYPE: ${{ github.ref_type }}
           SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+
+          # `unstable` follows main's head. A re-run of a run that a later push
+          # superseded builds an older commit, so it leaves `unstable` alone
+          # and publishes only that commit's `sha-<7>`. Decided once, so every
+          # variant gets the same answer, and before anything is published: a
+          # head that cannot be read fails the job rather than guessing.
+          move_floating=true
+          if [ "$REF_TYPE" = "branch" ] && [ "$TAG" = "unstable" ]; then
+            if ! head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha') \
+              || ! [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::could not read the head of main, so cannot tell whether $SHA is still it"
+              exit 1
+            fi
+            if [ "$head_sha" != "$SHA" ]; then
+              move_floating=false
+              echo "::notice::main is at $head_sha, not $SHA: publishing sha-${SHA::7} only, $TAG stays where it is"
+            fi
+          fi
+
           for variant in $(jq -r '.[]' <<< "$VARIANTS"); do
             suffix=""
             if [ "$variant" != "default" ]; then suffix="-$variant"; fi
 
+            tags=()
+            if [ "$move_floating" = true ]; then
+              tags+=(-t "$IMAGE:$TAG$suffix")
+            fi
             # `unstable` moves with every push, so main images also get an
             # immutable sha tag. A release-candidate tag is immutable already.
-            extra_tags=()
             if [ "$REF_TYPE" = "branch" ]; then
-              extra_tags=(-t "$IMAGE:sha-${SHA::7}$suffix")
+              tags+=(-t "$IMAGE:sha-${SHA::7}$suffix")
             fi
 
             docker buildx imagetools create \
-              -t "$IMAGE:$TAG$suffix" \
-              "${extra_tags[@]}" \
-              "$IMAGE:$TAG$suffix-amd64" \
-              "$IMAGE:$TAG$suffix-arm64"
+              "${tags[@]}" \
+              "$IMAGE:$ARCH_TAG$suffix-amd64" \
+              "$IMAGE:$ARCH_TAG$suffix-arm64"
           done
 
   # A job of its own so the OIDC and attestation permissions are granted only
