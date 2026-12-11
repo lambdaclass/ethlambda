@@ -816,6 +816,12 @@ pub(crate) mod tests {
         fn new_proposer_preferences(&self, _proposal_slot: u64) -> Result<(), ActorError> {
             Ok(())
         }
+        fn new_attester_slashing(
+            &self,
+            _slashing: Box<ethlambda_types::beacon::containers::electra::AttesterSlashing>,
+        ) -> Result<(), ActorError> {
+            Ok(())
+        }
     }
 
     /// A sidecar the checks cannot judge yet goes back to the chain actor to

@@ -982,6 +982,12 @@ pub(crate) mod tests {
         fn new_proposer_preferences(&self, _: u64) -> Result<(), ActorError> {
             Ok(())
         }
+        fn new_attester_slashing(
+            &self,
+            _: Box<ethlambda_types::beacon::containers::electra::AttesterSlashing>,
+        ) -> Result<(), ActorError> {
+            Ok(())
+        }
     }
 
     /// A blob whose every field element is below the BLS modulus.
