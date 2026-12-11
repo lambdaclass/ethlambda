@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-59520b50.js";
+            window.path_to_searchindex_js = "searchindex-a70e994f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1402,6 +1402,10 @@ and <code>api-token.txt</code> is then neither read nor written. That file is th
 operator’s: the client only reads it, trimmed and held to the same checks, and
 a missing or refused one stops it at startup rather than being replaced with a
 generated token.</p>
+<p>A keystore <code>POST /eth/v1/keystores</code> imports must carry the <code>pubkey</code> ERC-2335
+requires, hex with or without <code>0x</code>, and it must be the public key of the
+secret the keystore holds. One that names no key, or names another one, is
+<code>error</code>, and its key is neither saved nor registered.</p>
 <p>It serves <code>GET</code>, <code>POST</code> and <code>DELETE /eth/v1/remotekeys</code> for the keys a
 Web3Signer holds. The two routes partition the store: <code>/keystores</code> lists and
 deletes local keys only, <code>/remotekeys</code> remote keys only, and a key asked of the
