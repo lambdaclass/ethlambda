@@ -1282,6 +1282,11 @@ operator's: the client only reads it, trimmed and held to the same checks, and
 a missing or refused one stops it at startup rather than being replaced with a
 generated token.
 
+A keystore `POST /eth/v1/keystores` imports must carry the `pubkey` ERC-2335
+requires, hex with or without `0x`, and it must be the public key of the
+secret the keystore holds. One that names no key, or names another one, is
+`error`, and its key is neither saved nor registered.
+
 It serves `GET`, `POST` and `DELETE /eth/v1/remotekeys` for the keys a
 Web3Signer holds. The two routes partition the store: `/keystores` lists and
 deletes local keys only, `/remotekeys` remote keys only, and a key asked of the

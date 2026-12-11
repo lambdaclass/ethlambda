@@ -720,8 +720,24 @@ fn prepare_import(
     };
 
     let keystore = Keystore::from_json(json).map_err(KeyStatus::error)?;
+    // Read before the deliberately slow key derivation, so a keystore that
+    // names no public key, or one that is not 48 bytes of hex, costs nothing
+    // to refuse.
+    let named = named_pubkey(&keystore)?;
     let secret = keystore.decrypt(password).map_err(KeyStatus::error)?;
     let pubkey = ValidatorStore::derive_pubkey(&secret).map_err(KeyStatus::error)?;
+    // The key the keystore names is the validator the operator is importing,
+    // and the one its slashing-protection history is filed under. A keystore
+    // naming one validator while holding another's secret would otherwise be
+    // imported as the secret's, which no history sent for the named key
+    // covers. Judged before anything is written, so it leaves nothing behind.
+    if pubkey != named {
+        return Err(KeyStatus::error(format!(
+            "the keystore's pubkey {} is not the public key of its secret, {}",
+            encode_hex(&named.0),
+            encode_hex(&pubkey.0)
+        )));
+    }
 
     // A key a remote signer holds, by the file or by the store, is
     // `duplicate` here, the mirror of what `/eth/v1/remotekeys` answers for a
@@ -742,6 +758,20 @@ fn prepare_import(
         persist_import(context, definitions, &pubkey, json, password).map_err(KeyStatus::error)?;
 
     Ok((pubkey, secret, overwritten, overrides))
+}
+
+/// The public key a keystore names in its `pubkey` field, which ERC-2335
+/// requires of a keystore holding a private key. Hex with or without the
+/// `0x` prefix, as the format's own examples omit it.
+fn named_pubkey(keystore: &Keystore) -> std::result::Result<BlsPubkey, KeyStatus> {
+    let Some(text) = keystore.pubkey.as_deref() else {
+        return Err(KeyStatus::error(
+            "the keystore names no pubkey, which ERC-2335 requires",
+        ));
+    };
+    parse_pubkey(text).map_err(|err| {
+        KeyStatus::error(format!("the keystore's pubkey is not a public key: {err}"))
+    })
 }
 
 /// What `persist_import` found at the two paths it writes, so an undone
@@ -3699,6 +3729,139 @@ mod tests {
             "version": 4
         })
         .to_string()
+    }
+
+    /// A secret whose last byte is `seed`, and the public key it derives.
+    fn secret_with_pubkey(seed: u8) -> ([u8; 32], BlsPubkey) {
+        let mut secret = [0u8; 32];
+        secret[31] = seed;
+        let pubkey = ValidatorStore::derive_pubkey(&secret).expect("derives");
+        (secret, pubkey)
+    }
+
+    /// [`build_test_keystore_json`] with its `pubkey` field set to `pubkey`,
+    /// or taken out for `None`.
+    fn keystore_naming(secret: &[u8; 32], password: &str, pubkey: Option<String>) -> String {
+        let mut keystore: serde_json::Value =
+            serde_json::from_str(&build_test_keystore_json(secret, password)).expect("json");
+        let fields = keystore.as_object_mut().expect("an object");
+        match pubkey {
+            Some(pubkey) => fields.insert("pubkey".to_string(), pubkey.into()),
+            None => fields.remove("pubkey"),
+        };
+        keystore.to_string()
+    }
+
+    /// Nothing of `pubkey` is left anywhere an import writes: not in the
+    /// store, the definitions file, the keystore and password files, or the
+    /// slashing-protection record.
+    async fn assert_nothing_written_for(
+        context: &KeymanagerContext,
+        protection: &crate::slashing_protection::SharedProtection,
+        pubkey: &BlsPubkey,
+    ) {
+        assert!(!context.store.read().await.contains(pubkey));
+        let definitions = ValidatorDefinitions::open(&context.validators_dir).expect("opens");
+        assert!(
+            definitions.keyed().all(|(key, _)| key != *pubkey),
+            "{definitions:?}"
+        );
+        let base = encode_hex(&pubkey.0);
+        assert!(!context.validators_dir.join(format!("{base}.json")).exists());
+        assert!(!context.secrets_dir.join(&base).exists());
+        assert!(!protection.lock().expect("not poisoned").contains(pubkey));
+    }
+
+    /// ERC-2335 requires `pubkey` of a keystore holding a private key: one
+    /// without it is an `error`, and nothing of its key is written.
+    #[tokio::test]
+    async fn a_keystore_without_a_pubkey_is_refused_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (context, protection) = context_with_record(dir.path());
+        let app = router(context.clone(), TOKEN.to_string());
+        let (secret, pubkey) = secret_with_pubkey(11);
+        let request = serde_json::json!({
+            "keystores": [keystore_naming(&secret, "pw", None)],
+            "passwords": ["pw"],
+        });
+
+        let (status, body) = send(app, authed("POST", "/eth/v1/keystores", request)).await;
+
+        assert_eq!(status, StatusCode::OK, "got {body}");
+        assert_eq!(body["data"][0]["status"], "error", "got {body}");
+        let message = body["data"][0]["message"].as_str().expect("a message");
+        assert!(message.contains("pubkey"), "{message}");
+        assert_nothing_written_for(&context, &protection, &pubkey).await;
+    }
+
+    /// A keystore naming validator A while holding B's secret is an `error`,
+    /// and neither A nor B is written, while a keystore in the same request
+    /// whose pubkey is its own secret's imports.
+    #[tokio::test]
+    async fn a_keystore_naming_another_key_is_refused_beside_one_that_matches() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (context, protection) = context_with_record(dir.path());
+        let app = router(context.clone(), TOKEN.to_string());
+        let (_, named) = secret_with_pubkey(12);
+        let (held, held_pubkey) = secret_with_pubkey(13);
+        let (valid, valid_pubkey) = secret_with_pubkey(14);
+        let request = serde_json::json!({
+            "keystores": [
+                keystore_naming(&held, "pw-b", Some(encode_hex(&named.0))),
+                build_test_keystore_json(&valid, "pw-c"),
+            ],
+            "passwords": ["pw-b", "pw-c"],
+        });
+
+        let (status, body) = send(app, authed("POST", "/eth/v1/keystores", request)).await;
+
+        assert_eq!(status, StatusCode::OK, "got {body}");
+        assert_eq!(body["data"][0]["status"], "error", "got {body}");
+        let message = body["data"][0]["message"].as_str().expect("a message");
+        assert!(message.contains(&encode_hex(&named.0)), "{message}");
+        assert_eq!(body["data"][1]["status"], "imported", "got {body}");
+        assert_nothing_written_for(&context, &protection, &named).await;
+        assert_nothing_written_for(&context, &protection, &held_pubkey).await;
+        assert_eq!(context.store.read().await.pubkeys(), vec![valid_pubkey]);
+        assert!(
+            protection
+                .lock()
+                .expect("not poisoned")
+                .contains(&valid_pubkey)
+        );
+    }
+
+    /// The pubkey is read as ERC-2335 writes it, bare hex, and with the `0x`
+    /// prefix too; one that is not 48 bytes of hex is an `error`.
+    #[tokio::test]
+    async fn a_keystore_pubkey_is_read_with_or_without_its_prefix() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(
+            context_with_dirs(store.clone(), dir.path()),
+            TOKEN.to_string(),
+        );
+        let (bare, bare_pubkey) = secret_with_pubkey(15);
+        let (prefixed, prefixed_pubkey) = secret_with_pubkey(16);
+        let (short, _) = secret_with_pubkey(17);
+        let request = serde_json::json!({
+            "keystores": [
+                keystore_naming(&bare, "pw", Some(hex::encode(bare_pubkey.0))),
+                keystore_naming(&prefixed, "pw", Some(encode_hex(&prefixed_pubkey.0))),
+                keystore_naming(&short, "pw", Some("0x1234".to_string())),
+            ],
+            "passwords": ["pw", "pw", "pw"],
+        });
+
+        let (status, body) = send(app, authed("POST", "/eth/v1/keystores", request)).await;
+
+        assert_eq!(status, StatusCode::OK, "got {body}");
+        assert_eq!(body["data"][0]["status"], "imported", "got {body}");
+        assert_eq!(body["data"][1]["status"], "imported", "got {body}");
+        assert_eq!(body["data"][2]["status"], "error", "got {body}");
+        let held = store.read().await;
+        assert!(held.contains(&bare_pubkey) && held.contains(&prefixed_pubkey));
+        assert_eq!(held.len(), 2);
     }
 
     /// Finding 3: `require_bearer` must reject a wrong token of a different
