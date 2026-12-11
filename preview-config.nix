@@ -16,7 +16,7 @@
 # Ports:
 #   QUIC (P2P):    9001-9004 (UDP)
 #   API RPC:       8081-8084 (TCP)  -- serves /lean/v0/* API endpoints
-#   Metrics:       8085-8088 (TCP)  -- serves /metrics and /debug/pprof/*
+#   Metrics:       8085-8088 (TCP)  -- serves /metrics and /debug/jemalloc/heap
 #
 # Prerequisites:
 #   - Podman (rootless, with dockerCompat) for genesis generation tools:

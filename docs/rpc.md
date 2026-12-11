@@ -89,9 +89,10 @@ one the node does not check:
   build a payload.
 - **On a lean node, who aggregates.** `POST /lean/v0/admin/aggregator` switches
   the aggregator role on or off.
-- **On the metrics server, heap profiles.** `/debug/pprof/allocs` and its
-  flamegraph take a jemalloc heap profile on request. A default Linux build
-  has profiling on from startup; other platforms answer `501`.
+- **On the metrics server, heap profiles.** `/debug/jemalloc/heap` writes a
+  jemalloc heap dump on request, one at a time: a request while one is being
+  written is a `503`. A default Linux build has profiling on from startup;
+  other platforms answer `501`.
 
 ## API Server (`:5052`)
 
@@ -1940,12 +1941,26 @@ is sent once.
 |--------|------|----------|-------------|
 | `GET` | `/metrics` | text | Prometheus-format metrics |
 | `GET` | `/health` | JSON | Liveness check (same payload as the API health endpoint) |
-| `GET` | `/debug/pprof/allocs` | pprof | jemalloc heap profile |
-| `GET` | `/debug/pprof/allocs/flamegraph` | SVG | jemalloc heap flamegraph |
+| `GET` | `/debug/jemalloc/heap` | bytes | Raw jemalloc heap dump (`heap_v2`) |
 
 The metrics endpoint reads from the global Prometheus registry and needs no store access. See [Metrics](./metrics.md) for the full list of exposed series.
 
-Heap-profiling endpoints are backed by jemalloc's built-in profiler and are **only functional on Linux**; other platforms return `501 Not Implemented`. On Linux they return `500` if profiling was not enabled at startup.
+The heap-profiling endpoint is backed by jemalloc's built-in profiler and is **only functional on Linux**; other platforms return `501 Not Implemented`. On Linux it returns `500` if profiling was not enabled at startup, and `503` at once while another dump is being written. One dump runs at a time, and it keeps that slot until it finishes, even if its client disconnects.
+
+The dump is jemalloc's own format: sampled stacks of raw return addresses followed by the process's memory map. It is served as `application/octet-stream`, not text, since the map's file paths need not be UTF-8. It names no build, so the response carries the running binary's GNU build ID, in hex, as an `X-Ethlambda-Build-Id` header when the binary has one. The node does not symbolize or convert the dump. `tooling/heap-profile` turns it into a pprof profile or a flamegraph offline, given the same `ethlambda` binary (`jeprof` reads it too):
+
+```bash
+curl -D headers.txt -o heap.txt http://<node>:5054/debug/jemalloc/heap
+grep -i '^x-ethlambda-build-id' headers.txt    # the build that wrote the dump
+cargo run --manifest-path tooling/heap-profile/Cargo.toml --release -- flamegraph heap.txt --binary ./ethlambda --build-id <id> -o heap.svg
+cargo run --manifest-path tooling/heap-profile/Cargo.toml --release -- pprof heap.txt --binary ./ethlambda --build-id <id> -o heap.pb.gz
+```
+
+Run these from the repository root, with the node's `ethlambda` binary copied there: `--manifest-path` builds the tool without changing directory, so `heap.txt` and `./ethlambda` resolve where the dump was saved.
+
+With `--build-id`, the binary's own build ID must match the node's, and the pprof profile records it. Without it, the tool only checks that the binary's segments fit the pages the dump's memory map lists, which catches a build laid out differently (another version, profile or feature set) but not a rebuild whose segments land on the same pages, as after a small change.
+
+These replace `/debug/pprof/allocs` and `/debug/pprof/allocs/flamegraph`, which converted in the node. Doing that pulled in a pprof encoder whose prost feature flags Cargo would have applied to the node's own protobuf decoding; the tool's README has the details.
 
 ## Test-Driver Endpoints (Hive)
 
@@ -1966,5 +1981,6 @@ When the binary boots with `HIVE_LEAN_TEST_DRIVER=1` (any of `1`/`true`/`yes`), 
 | JSON | `application/json; charset=utf-8` |
 | SSE | `text/event-stream` |
 | SSZ | `application/octet-stream` |
+| Heap dump | `application/octet-stream` |
 | Prometheus metrics | `text/plain; version=0.0.4; charset=utf-8` |
 | HTML | `text/html; charset=utf-8` |
