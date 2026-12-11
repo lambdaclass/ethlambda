@@ -1,11 +1,11 @@
 //! Reading jemalloc's `heap_v2` dump.
 
-use std::io::Cursor;
+use std::{borrow::Cow, io::Cursor};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 /// Where jemalloc starts the copy of `/proc/self/maps` it appends to a dump.
-const MAPS_MARKER: &str = "MAPPED_LIBRARIES:";
+const MAPS_MARKER: &[u8] = b"MAPPED_LIBRARIES:";
 
 /// One sampled stack.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,41 +22,76 @@ pub struct Stack {
 pub struct MapEntry {
     pub start: u64,
     pub end: u64,
+    /// Whether the mapping is executable (`x` in its permissions).
+    pub executable: bool,
     /// Offset in the mapped file of `start`.
     pub offset: u64,
-    /// The mapped file, or a pseudo-path such as `[heap]`; `None` when
+    /// The mapped file, or a pseudo-path such as `[heap]`, byte for byte as
+    /// the kernel lists it: a Linux path need not be UTF-8. `None` when
     /// anonymous.
-    pub path: Option<String>,
+    pub path: Option<Vec<u8>>,
 }
 
 impl MapEntry {
-    /// `start-end perms offset dev inode [path]`. The path, last, may itself
-    /// contain spaces.
-    fn parse(line: &str) -> Result<Self> {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        let [range, _perms, offset, _dev, _inode, path @ ..] = fields.as_slice() else {
-            bail!("malformed memory map line: {line:?}");
+    /// `start-end perms offset dev inode [path]`. The path, last, is kept
+    /// exactly: it may contain spaces, runs of them included, and bytes that
+    /// are not UTF-8.
+    fn parse(line: &[u8]) -> Result<Self> {
+        let malformed = || {
+            anyhow!(
+                "malformed memory map line: {:?}",
+                String::from_utf8_lossy(line)
+            )
         };
+        let mut rest = line;
+        let mut fields = [""; 5];
+        for field in &mut fields {
+            let (word, after) = next_field(rest).ok_or_else(malformed)?;
+            *field = std::str::from_utf8(word).map_err(|_| malformed())?;
+            rest = after;
+        }
+        let [range, perms, offset, _dev, _inode] = fields;
         let (start, end) = range
             .split_once('-')
-            .with_context(|| format!("malformed address range: {line:?}"))?;
+            .with_context(|| format!("malformed address range: {range:?}"))?;
+        let [_, _, execute, _] = perms.as_bytes() else {
+            bail!("malformed permissions: {perms:?}");
+        };
         let hex = |field: &str| {
             u64::from_str_radix(field, 16).with_context(|| format!("not hex: {field:?}"))
         };
-        let path = (!path.is_empty()).then(|| path.join(" "));
+        // The kernel pads the inode with spaces up to the path; the path
+        // itself starts with `/` or `[`.
+        let path = rest.trim_ascii_start();
         Ok(Self {
             start: hex(start)?,
             end: hex(end)?,
+            executable: *execute == b'x',
             offset: hex(offset)?,
-            path,
+            path: (!path.is_empty()).then(|| path.to_vec()),
         })
     }
 
-    /// Whether `path` names a file rather than `[heap]`, `[vdso]` and the
-    /// like.
-    pub fn file(&self) -> Option<&str> {
-        self.path.as_deref().filter(|path| !path.starts_with('['))
+    /// The mapped file's path, unless the mapping is anonymous or a
+    /// pseudo-path such as `[heap]` or `[vdso]`.
+    pub fn file_bytes(&self) -> Option<&[u8]> {
+        self.path.as_deref().filter(|path| !path.starts_with(b"["))
     }
+
+    /// [`Self::file_bytes`] for display, with invalid UTF-8 replaced.
+    pub fn file_display(&self) -> Option<Cow<'_, str>> {
+        self.file_bytes().map(String::from_utf8_lossy)
+    }
+}
+
+/// The first whitespace-separated field of `bytes`, and what follows it.
+fn next_field(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let bytes = bytes.trim_ascii_start();
+    let end = bytes
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(bytes.len());
+    (end > 0).then(|| bytes.split_at(end))
 }
 
 /// A parsed dump.
@@ -68,7 +103,17 @@ pub struct HeapDump {
 
 impl HeapDump {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let profile = pprof_util::parse_jeheap(Cursor::new(bytes), None)
+        // The memory map is bytes, not necessarily UTF-8, and `parse_jeheap`
+        // reads text lines, failing on the first that is not UTF-8. It is
+        // handed the stacks alone.
+        let marker = bytes
+            .windows(MAPS_MARKER.len())
+            .position(|window| window == MAPS_MARKER);
+        let (stacks, maps) = match marker {
+            Some(at) => (&bytes[..at], Some(&bytes[at + MAPS_MARKER.len()..])),
+            None => (bytes, None),
+        };
+        let profile = pprof_util::parse_jeheap(Cursor::new(stacks), None)
             .context("not a jemalloc heap_v2 dump")?;
         let stacks = profile
             .stacks
@@ -79,14 +124,16 @@ impl HeapDump {
             })
             .collect();
 
-        // Paths in the map are bytes, not necessarily UTF-8.
-        let text = String::from_utf8_lossy(bytes);
-        let Some((_, maps)) = text.split_once(MAPS_MARKER) else {
-            bail!("the dump has no {MAPS_MARKER} section; jemalloc writes it on Linux only");
+        let Some(maps) = maps else {
+            bail!(
+                "the dump has no {} section; jemalloc writes it on Linux only",
+                String::from_utf8_lossy(MAPS_MARKER)
+            );
         };
         let maps = maps
-            .lines()
-            .filter(|line| !line.trim().is_empty())
+            .split(|&byte| byte == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .filter(|line| !line.trim_ascii().is_empty())
             .map(MapEntry::parse)
             .collect::<Result<_>>()?;
 
@@ -131,19 +178,65 @@ MAPPED_LIBRARIES:
             MapEntry {
                 start: 0x560000001000,
                 end: 0x560000003000,
+                executable: true,
                 offset: 0x1000,
-                path: Some("/usr/local/bin/ethlambda".into()),
+                path: Some(b"/usr/local/bin/ethlambda".to_vec()),
             }
         );
-        assert_eq!(dump.maps[2].file(), None);
-        assert_eq!(dump.maps[3].file(), Some("/lib/my lib.so"));
+        assert!(!dump.maps[0].executable);
+        assert_eq!(dump.maps[2].file_bytes(), None);
+        assert_eq!(
+            dump.maps[3].file_display().as_deref(),
+            Some("/lib/my lib.so")
+        );
         assert_eq!(dump.maps[4].path, None);
     }
 
     #[test]
+    fn map_paths_are_kept_byte_for_byte() {
+        // A directory and a file name that are not UTF-8, a path with runs
+        // of spaces (one of them trailing), and a line ending in `\r\n`.
+        let mut dump = DUMP.as_bytes().to_vec();
+        dump.extend_from_slice(
+            b"7f0000004000-7f0000005000 r-xp 00000000 08:01 9    /opt/caf\xe9/eth\xfflambda\n\
+              7f0000006000-7f0000007000 r--p 00001000 08:01 10   /tmp/a  b   c  \r\n",
+        );
+        let dump = HeapDump::parse(&dump).unwrap();
+
+        assert_eq!(dump.stacks.len(), 1);
+        let [.., non_utf8, spaced] = dump.maps.as_slice() else {
+            panic!("{:?}", dump.maps);
+        };
+        assert_eq!(
+            non_utf8.file_bytes(),
+            Some(&b"/opt/caf\xe9/eth\xfflambda"[..])
+        );
+        assert!(non_utf8.executable);
+        assert_eq!(
+            non_utf8.file_display().as_deref(),
+            Some("/opt/caf\u{fffd}/eth\u{fffd}lambda")
+        );
+        assert_eq!(spaced.file_bytes(), Some(&b"/tmp/a  b   c  "[..]));
+        assert_eq!(spaced.offset, 0x1000);
+    }
+
+    #[test]
     fn a_dump_without_a_memory_map_is_refused() {
-        let truncated = DUMP.split(MAPS_MARKER).next().unwrap();
+        let truncated = DUMP.split("MAPPED_LIBRARIES:").next().unwrap();
         let err = HeapDump::parse(truncated.as_bytes()).unwrap_err();
-        assert!(err.to_string().contains(MAPS_MARKER), "{err}");
+        assert!(err.to_string().contains("MAPPED_LIBRARIES:"), "{err}");
+    }
+
+    #[test]
+    fn a_malformed_map_line_is_refused() {
+        for line in [
+            "560000000000-560000001000 r--p 00000000 08:01\n",
+            "560000000000 r--p 00000000 08:01 42 /bin/x\n",
+            "560000000000-560000001000 r-p 00000000 08:01 42 /bin/x\n",
+            "560000000000-zz r--p 00000000 08:01 42 /bin/x\n",
+        ] {
+            let dump = format!("{DUMP}{line}");
+            assert!(HeapDump::parse(dump.as_bytes()).is_err(), "{line:?}");
+        }
     }
 }

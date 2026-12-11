@@ -1,8 +1,12 @@
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use heap_profile::{dump::HeapDump, flamegraph, pprof, symbols::Symbolizer};
+use heap_profile::{
+    dump::HeapDump,
+    flamegraph, pprof,
+    symbols::{Symbolizer, parse_build_id},
+};
 
 /// Turn a heap dump from ethlambda's `/debug/jemalloc/heap` into a pprof
 /// profile or a flamegraph, symbolized against the binary that produced it.
@@ -34,11 +38,26 @@ struct Args {
     /// The binary's path as the dump's memory map lists it, when its file
     /// name differs from `--binary`'s.
     #[arg(long)]
-    mapped_as: Option<String>,
+    mapped_as: Option<OsString>,
+
+    /// The node's build ID: the `X-Ethlambda-Build-Id` header of the dump's
+    /// response, in hex. The binary's own GNU build ID must equal it, and is
+    /// then written into the pprof profile. Without it, only the binary's
+    /// segment layout is checked against the dump, which another build with
+    /// the same layout would pass.
+    #[arg(long, value_parser = build_id)]
+    build_id: Option<BuildId>,
 
     /// Where to write the output.
     #[arg(short, long)]
     output: PathBuf,
+}
+
+#[derive(Clone)]
+struct BuildId(Vec<u8>);
+
+fn build_id(text: &str) -> Result<BuildId> {
+    parse_build_id(text).map(BuildId)
 }
 
 type Render = fn(&HeapDump, &mut Symbolizer) -> Result<Vec<u8>>;
@@ -54,7 +73,12 @@ fn main() -> Result<()> {
     let bytes =
         std::fs::read(&args.dump).with_context(|| format!("reading {}", args.dump.display()))?;
     let dump = HeapDump::parse(&bytes)?;
-    let mut symbolizer = Symbolizer::new(&dump.maps, &args.binary, args.mapped_as.as_deref())?;
+    let mut symbolizer = Symbolizer::new(
+        &dump.maps,
+        &args.binary,
+        args.mapped_as.as_deref(),
+        args.build_id.as_ref().map(|BuildId(id)| id.as_slice()),
+    )?;
     let output = render(&dump, &mut symbolizer)?;
     std::fs::write(&args.output, output)
         .with_context(|| format!("writing {}", args.output.display()))?;

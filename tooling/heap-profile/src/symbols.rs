@@ -4,14 +4,23 @@
 //! the ELF virtual address the symbols are keyed by, plus the load bias the
 //! kernel chose for that process. The bias follows from the dump's memory map
 //! and the binary's loadable segments: a map line saying file offset `o` is at
-//! address `a` puts the segment holding `o` at `a`. Every line naming the
-//! binary must agree on it, which is also how a binary from another build is
-//! caught: its segments sit at other offsets or have other sizes.
+//! address `a` puts the segment holding `o` at `a`. Every executable line
+//! naming the binary must imply the same bias, and every other line must map a
+//! segment at it, unless it is a copy of the whole file that the process
+//! mapped for itself.
+//!
+//! That checks layout, not identity, and only to the page. jemalloc's
+//! `heap_v2` dump names no build, so a binary from another build is caught
+//! when its segments fall on other pages, as another version, profile or
+//! feature set usually does; a rebuild whose segments land on the same pages,
+//! as after a small change, passes. The node sends its GNU build ID beside the
+//! dump (`X-Ethlambda-Build-Id`); given that, the binary's own build ID must
+//! match it too.
 
-use std::{collections::HashMap, path::Path, rc::Rc};
+use std::{collections::HashMap, ffi::OsStr, ops::Range, path::Path, rc::Rc};
 
 use anyhow::{Context, Result, anyhow, bail};
-use object::{Object, ObjectSegment};
+use object::{Object, ObjectSegment, SegmentFlags};
 
 use crate::dump::MapEntry;
 
@@ -23,6 +32,8 @@ pub struct Segment {
     pub offset: u64,
     pub filesz: u64,
     pub align: u64,
+    /// Loaded executable (`PF_X`).
+    pub executable: bool,
 }
 
 impl Segment {
@@ -31,17 +42,78 @@ impl Segment {
     }
 
     fn align_up(&self, value: u64) -> u64 {
-        self.align_down(value + self.align.max(1) - 1)
+        self.align_down(value.saturating_add(self.align.max(1) - 1))
     }
 
     /// Whether a mapping starting at file offset `offset` maps this segment.
     /// The kernel maps from the page holding the segment's first byte.
     fn holds_offset(&self, offset: u64) -> bool {
-        self.align_down(self.offset) <= offset && offset < self.offset + self.filesz.max(1)
+        self.align_down(self.offset) <= offset
+            && offset < self.offset.saturating_add(self.filesz.max(1))
     }
 }
 
+/// The load biases under which `entry` maps part of one of `segments`.
+/// Adjacent segments can share a file page, so one line may fit more than one.
+fn biases<'a>(entry: &MapEntry, segments: impl IntoIterator<Item = &'a Segment>) -> Vec<u64> {
+    segments
+        .into_iter()
+        .filter(|segment| segment.holds_offset(entry.offset))
+        .filter_map(|segment| {
+            // `entry.offset` may be below the segment's own offset (the page
+            // start) as well as above it (a later mapping of it).
+            let vaddr = segment
+                .vaddr
+                .wrapping_add(entry.offset)
+                .wrapping_sub(segment.offset);
+            let bias = entry.start.wrapping_sub(vaddr);
+            // A mapping never reaches past its segment's last page.
+            let end = entry.end.wrapping_sub(bias);
+            let segment_end = segment.vaddr.saturating_add(segment.memsz);
+            (end <= segment.align_up(segment_end)).then_some(bias)
+        })
+        .collect()
+}
+
+/// Whether `entry` maps part of the binary loaded at `bias`. An executable
+/// line has to map an executable segment.
+fn maps_image(entry: &MapEntry, segments: &[Segment], bias: u64) -> bool {
+    let candidates = segments
+        .iter()
+        .filter(|segment| segment.executable || !entry.executable);
+    biases(entry, candidates).contains(&bias)
+}
+
+/// The addresses the binary's loadable segments take up when loaded at
+/// `bias`, from the first segment's first page to the last one's last.
+fn image_span(segments: &[Segment], bias: u64) -> Range<u64> {
+    let start = segments
+        .iter()
+        .map(|segment| segment.align_down(segment.vaddr))
+        .min()
+        .unwrap_or(0);
+    let end = segments
+        .iter()
+        .map(|segment| segment.align_up(segment.vaddr.saturating_add(segment.memsz)))
+        .max()
+        .unwrap_or(0);
+    bias.wrapping_add(start)..bias.wrapping_add(end)
+}
+
+/// Whether `entry` is the process's own copy of the whole binary file rather
+/// than part of the loaded image: read-only, from offset 0, and clear of the
+/// image. A backtrace maps the executable this way to read its symbols, and
+/// keeps it mapped.
+fn is_file_copy(entry: &MapEntry, image: &Range<u64>) -> bool {
+    !entry.executable && entry.offset == 0 && (entry.end <= image.start || entry.start >= image.end)
+}
+
 /// The load bias the map lines for the binary imply.
+///
+/// The executable lines decide it, against the executable segments, and must
+/// all agree on one. Every other line must then map a segment at that bias,
+/// unless it is a copy of the file outside the image ([`is_file_copy`]), which
+/// says nothing about where the binary was loaded.
 pub fn load_bias(entries: &[&MapEntry], segments: &[Segment]) -> Result<u64> {
     let mismatch = || {
         anyhow!(
@@ -49,36 +121,86 @@ pub fn load_bias(entries: &[&MapEntry], segments: &[Segment]) -> Result<u64> {
              use the exact `ethlambda` build (same image) that produced the dump"
         )
     };
-    // Adjacent segments can share a file page, so one line may fit more than
-    // one segment: keep every bias a line allows and settle on the one all
-    // lines allow.
+    let executable_segments: Vec<&Segment> = segments
+        .iter()
+        .filter(|segment| segment.executable)
+        .collect();
     let mut common: Option<Vec<u64>> = None;
-    for entry in entries {
-        let allowed: Vec<u64> = segments
-            .iter()
-            .filter(|segment| segment.holds_offset(entry.offset))
-            .filter_map(|segment| {
-                // `entry.offset` may be below the segment's own offset (the
-                // page start) as well as above it (a later mapping of it).
-                let vaddr = segment
-                    .vaddr
-                    .wrapping_add(entry.offset)
-                    .wrapping_sub(segment.offset);
-                let bias = entry.start.wrapping_sub(vaddr);
-                // A mapping never reaches past its segment's last page.
-                let end = entry.end.wrapping_sub(bias);
-                (end <= segment.align_up(segment.vaddr + segment.memsz)).then_some(bias)
-            })
-            .collect();
+    for entry in entries.iter().filter(|entry| entry.executable) {
+        let allowed = biases(entry, executable_segments.iter().copied());
         common = Some(match common {
             None => allowed,
             Some(common) => common.into_iter().filter(|b| allowed.contains(b)).collect(),
         });
     }
-    match common.as_deref() {
-        Some([bias]) => Ok(*bias),
-        _ => Err(mismatch()),
+    let bias = match common.as_deref() {
+        Some([bias]) => *bias,
+        Some(_) => return Err(mismatch()),
+        None => bail!(
+            "the dump's memory map has no executable mapping of the binary: \
+             check --binary and --mapped-as"
+        ),
+    };
+
+    let image = image_span(segments, bias);
+    let stray = entries.iter().find(|entry| {
+        !entry.executable && !maps_image(entry, segments, bias) && !is_file_copy(entry, &image)
+    });
+    match stray {
+        Some(_) => Err(mismatch()),
+        None => Ok(bias),
     }
+}
+
+/// A path's bytes, as `/proc/<pid>/maps` lists them.
+fn os_bytes(path: &OsStr) -> &[u8] {
+    #[cfg(unix)]
+    {
+        std::os::unix::ffi::OsStrExt::as_bytes(path)
+    }
+    #[cfg(not(unix))]
+    {
+        path.as_encoded_bytes()
+    }
+}
+
+/// Whether `entry` maps the binary: the file `mapped_as` names, or by default
+/// any file named `file_name`. Paths are compared as bytes, since they need not
+/// be UTF-8.
+fn names_binary(entry: &MapEntry, file_name: Option<&[u8]>, mapped_as: Option<&[u8]>) -> bool {
+    match (entry.file_bytes(), mapped_as) {
+        (Some(path), Some(mapped_as)) => path == mapped_as,
+        (Some(path), None) => {
+            let base = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+            file_name.is_some_and(|name| base == name)
+        }
+        (None, _) => false,
+    }
+}
+
+/// A build ID as hex, as the node's `X-Ethlambda-Build-Id` header carries it:
+/// either case, with or without `0x`.
+pub fn parse_build_id(text: &str) -> Result<Vec<u8>> {
+    let trimmed = text.trim();
+    let digits = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if digits.is_empty()
+        || !digits.len().is_multiple_of(2)
+        || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        bail!("not a build ID: {text:?} (expected an even number of hex digits)");
+    }
+    (0..digits.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&digits[at..at + 2], 16))
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("not a build ID: {text:?}"))
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// One frame of a resolved address; several when calls were inlined,
@@ -103,7 +225,11 @@ impl Frame {
 /// A file the dumped process had mapped.
 #[derive(Clone, Debug)]
 pub struct MappedObject {
+    /// The path the dump's memory map lists, with invalid UTF-8 replaced.
     pub path: String,
+    /// The binary's GNU build ID, only once it matched the one the caller
+    /// expected. The dump names no build, so an unchecked ID would name the
+    /// file given rather than the build that ran.
     pub build_id: Option<Vec<u8>>,
     /// Whether its addresses resolve to functions (only the binary's do).
     pub symbolized: bool,
@@ -137,8 +263,15 @@ pub struct Symbolizer {
 
 impl Symbolizer {
     /// `mapped_as` names the binary as the dump's map lists it; by default the
-    /// map line whose file name matches `binary`'s.
-    pub fn new(maps: &[MapEntry], binary: &Path, mapped_as: Option<&str>) -> Result<Self> {
+    /// map line whose file name matches `binary`'s. With `expected_build_id`,
+    /// the binary's GNU build ID must equal it, and is then recorded on the
+    /// binary's [`MappedObject`].
+    pub fn new(
+        maps: &[MapEntry],
+        binary: &Path,
+        mapped_as: Option<&OsStr>,
+        expected_build_id: Option<&[u8]>,
+    ) -> Result<Self> {
         let data =
             std::fs::read(binary).with_context(|| format!("reading {}", binary.display()))?;
         let file = object::File::parse(&*data)
@@ -153,20 +286,38 @@ impl Symbolizer {
                     offset,
                     filesz,
                     align: segment.align(),
+                    executable: matches!(
+                        segment.flags(),
+                        SegmentFlags::Elf { p_flags, .. } if p_flags.contains(object::elf::PF_X)
+                    ),
                 }
             })
             .collect();
-        let build_id = file.build_id().ok().flatten().map(<[u8]>::to_vec);
-
-        let file_name = binary.file_name().and_then(|name| name.to_str());
-        let is_binary = |entry: &MapEntry| match (entry.file(), mapped_as) {
-            (Some(path), Some(mapped_as)) => path == mapped_as,
-            (Some(path), None) => Path::new(path).file_name().and_then(|n| n.to_str()) == file_name,
-            (None, _) => false,
+        let build_id = match expected_build_id {
+            None => None,
+            Some(expected) => match file.build_id() {
+                Ok(Some(actual)) if actual == expected => Some(actual.to_vec()),
+                Ok(Some(actual)) => bail!(
+                    "{} has build ID {}, not {}: it is not the build that produced the dump",
+                    binary.display(),
+                    to_hex(actual),
+                    to_hex(expected)
+                ),
+                Ok(None) => bail!(
+                    "{} has no GNU build ID to check against {}",
+                    binary.display(),
+                    to_hex(expected)
+                ),
+                Err(err) => bail!("reading the build ID of {}: {err}", binary.display()),
+            },
         };
+
+        let file_name = binary.file_name().map(os_bytes);
+        let mapped_as = mapped_as.map(os_bytes);
+        let is_binary = |entry: &MapEntry| names_binary(entry, file_name, mapped_as);
         let binary_entries: Vec<&MapEntry> = maps.iter().filter(|entry| is_binary(entry)).collect();
         let Some(first) = binary_entries.first() else {
-            let mut mapped: Vec<&str> = maps.iter().filter_map(MapEntry::file).collect();
+            let mut mapped: Vec<_> = maps.iter().filter_map(MapEntry::file_display).collect();
             mapped.dedup();
             bail!(
                 "no file in the dump's memory map is named like {}; pass --mapped-as with one of: {}",
@@ -177,24 +328,35 @@ impl Symbolizer {
         let bias = load_bias(&binary_entries, &segments)?;
 
         let mut objects = vec![MappedObject {
-            path: first.file().unwrap_or_default().to_owned(),
+            path: first.file_display().unwrap_or_default().into_owned(),
             build_id,
             symbolized: true,
         }];
+        // Objects are told apart by their path's bytes: two paths that are not
+        // UTF-8 can display alike.
+        let mut object_files: Vec<&[u8]> = vec![first.file_bytes().unwrap_or_default()];
         let mut regions = Vec::new();
         for entry in maps {
-            let Some(path) = entry.file() else { continue };
+            let Some(path) = entry.file_bytes() else {
+                continue;
+            };
             let (object, base) = if is_binary(entry) {
+                // A copy of the file the process mapped for itself holds no
+                // code, and its addresses are not the image's.
+                if !maps_image(entry, &segments, bias) {
+                    continue;
+                }
                 (0, bias)
             } else {
-                let index = match objects.iter().position(|object| object.path == path) {
+                let index = match object_files.iter().position(|file| *file == path) {
                     Some(index) => index,
                     None => {
                         objects.push(MappedObject {
-                            path: path.to_owned(),
+                            path: String::from_utf8_lossy(path).into_owned(),
                             build_id: None,
                             symbolized: false,
                         });
+                        object_files.push(path);
                         objects.len() - 1
                     }
                 };
@@ -304,6 +466,7 @@ mod tests {
             offset: 0x0,
             filesz: 0x1_2345,
             align: 0x1000,
+            executable: false,
         },
         Segment {
             vaddr: 0x1_3345,
@@ -311,6 +474,7 @@ mod tests {
             offset: 0x1_2345,
             filesz: 0x40_0000,
             align: 0x1000,
+            executable: true,
         },
         Segment {
             vaddr: 0x41_4345,
@@ -318,50 +482,150 @@ mod tests {
             offset: 0x41_2345,
             filesz: 0x2_0000,
             align: 0x1000,
+            executable: false,
         },
     ];
 
-    fn entry(start: u64, end: u64, offset: u64) -> MapEntry {
+    const BIAS: u64 = 0x5555_5555_4000;
+
+    fn entry(start: u64, end: u64, perms: &str, offset: u64) -> MapEntry {
         MapEntry {
             start,
             end,
+            executable: perms.as_bytes()[2] == b'x',
             offset,
-            path: Some("/usr/local/bin/ethlambda".into()),
+            path: Some(b"/usr/local/bin/ethlambda".to_vec()),
         }
+    }
+
+    /// How the kernel maps [`SEGMENTS`] at [`BIAS`].
+    fn image() -> Vec<MapEntry> {
+        vec![
+            entry(BIAS, BIAS + 0x1_3000, "r--p", 0x0),
+            entry(BIAS + 0x1_3000, BIAS + 0x41_4000, "r-xp", 0x1_2000),
+            entry(BIAS + 0x41_4000, BIAS + 0x42_4000, "r--p", 0x41_2000),
+            entry(BIAS + 0x42_4000, BIAS + 0x43_4000, "rw-p", 0x42_2000),
+        ]
+    }
+
+    fn bias_of(entries: &[MapEntry]) -> Result<u64> {
+        load_bias(&entries.iter().collect::<Vec<_>>(), &SEGMENTS)
     }
 
     #[test]
     fn every_mapping_of_a_matching_binary_implies_one_bias() {
-        let bias = 0x5555_5555_4000;
-        let entries = [
-            entry(bias, bias + 0x1_3000, 0x0),
-            entry(bias + 0x1_3000, bias + 0x41_4000, 0x1_2000),
-            entry(bias + 0x41_4000, bias + 0x42_4000, 0x41_2000),
-            entry(bias + 0x42_4000, bias + 0x43_4000, 0x42_2000),
-        ];
-        let entries: Vec<&MapEntry> = entries.iter().collect();
-        assert_eq!(load_bias(&entries, &SEGMENTS).unwrap(), bias);
+        assert_eq!(bias_of(&image()).unwrap(), BIAS);
     }
 
     #[test]
     fn a_binary_from_another_build_is_refused() {
-        let bias = 0x5555_5555_4000;
         // The text mapping is larger than this binary's text segment.
-        let entries = [
-            entry(bias, bias + 0x1_3000, 0x0),
-            entry(bias + 0x1_3000, bias + 0x51_4000, 0x1_2000),
-        ];
-        let entries: Vec<&MapEntry> = entries.iter().collect();
-        let err = load_bias(&entries, &SEGMENTS).unwrap_err();
+        let mut entries = image();
+        entries[1].end += 0x10_0000;
+        let err = bias_of(&entries).unwrap_err();
         assert!(err.to_string().contains("does not match"), "{err}");
 
         // The text mapping's offset implies another bias than the first line.
-        let entries = [
-            entry(bias, bias + 0x1_3000, 0x0),
-            entry(bias + 0x2_3000, bias + 0x41_4000, 0x1_2000),
-        ];
-        let entries: Vec<&MapEntry> = entries.iter().collect();
-        assert!(load_bias(&entries, &SEGMENTS).is_err());
+        let mut entries = image();
+        entries[1].start += 0x1_0000;
+        entries[1].end += 0x1_0000;
+        assert!(bias_of(&entries).is_err());
+
+        // The text agrees, but the RELRO mapping does not fit at its bias.
+        let mut entries = image();
+        entries[2].start += 0x1000;
+        entries[2].end += 0x1000;
+        assert!(bias_of(&entries).is_err());
+    }
+
+    #[test]
+    fn the_process_mapping_its_own_file_is_not_part_of_the_image() {
+        // A backtrace maps the whole executable read-only, from offset 0,
+        // wherever there is room: longer than any segment, and at no bias.
+        let mut entries = image();
+        entries.push(entry(0x7f00_0000_0000, 0x7f00_0050_0000, "r--p", 0x0));
+        assert_eq!(bias_of(&entries).unwrap(), BIAS);
+    }
+
+    #[test]
+    fn an_offset_zero_mapping_inside_the_image_must_still_fit() {
+        // A first segment longer than this binary's, where the image is: the
+        // mark of another build, not of a copy of the file.
+        let mut entries = image();
+        entries[0].end += 0x1_0000;
+        assert!(bias_of(&entries).is_err());
+
+        // Overlapping the image only in part is no better.
+        let mut entries = image();
+        entries.push(entry(BIAS - 0x1000, BIAS + 0x1000, "r--p", 0x0));
+        assert!(bias_of(&entries).is_err());
+
+        // Clear of the image but from another offset: not a copy of the file.
+        let mut entries = image();
+        entries.push(entry(0x7f00_0000_0000, 0x7f00_0000_1000, "r--p", 0x41_2000));
+        assert!(bias_of(&entries).is_err());
+    }
+
+    #[test]
+    fn executable_lines_must_map_executable_segments() {
+        // Executable, but where the read-only first segment is.
+        let mut entries = image();
+        entries[0] = entry(BIAS, BIAS + 0x1_3000, "r-xp", 0x0);
+        assert!(bias_of(&entries).is_err());
+
+        // No executable line at all.
+        let entries: Vec<MapEntry> = image().into_iter().filter(|e| !e.executable).collect();
+        let err = bias_of(&entries).unwrap_err();
+        assert!(err.to_string().contains("no executable mapping"), "{err}");
+    }
+
+    #[test]
+    fn the_binary_is_matched_by_its_path_bytes() {
+        let at = |path: &[u8]| MapEntry {
+            path: Some(path.to_vec()),
+            ..entry(0, 0x1000, "r-xp", 0)
+        };
+        let non_utf8 = at(b"/opt/caf\xe9/eth\xfflambda");
+        assert!(names_binary(&non_utf8, Some(b"eth\xfflambda"), None));
+        assert!(!names_binary(&non_utf8, Some(b"ethlambda"), None));
+        assert!(names_binary(
+            &non_utf8,
+            None,
+            Some(b"/opt/caf\xe9/eth\xfflambda")
+        ));
+        // `--mapped-as` names the whole path, not a file name.
+        assert!(!names_binary(&non_utf8, None, Some(b"eth\xfflambda")));
+
+        let spaced = at(b"/opt/my  bin/ethlambda");
+        assert!(names_binary(&spaced, Some(b"ethlambda"), None));
+        assert!(names_binary(&spaced, None, Some(b"/opt/my  bin/ethlambda")));
+        assert!(!names_binary(&spaced, None, Some(b"/opt/my bin/ethlambda")));
+
+        assert!(!names_binary(&at(b"[heap]"), Some(b"[heap]"), None));
+        assert!(!names_binary(&at(b"/usr/bin/x"), None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_strings_are_compared_as_their_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = OsStr::from_bytes(b"eth\xfflambda");
+        assert_eq!(os_bytes(name), b"eth\xfflambda");
+        let binary = Path::new(OsStr::from_bytes(b"/tmp/eth\xfflambda"));
+        assert_eq!(
+            binary.file_name().map(os_bytes),
+            Some(&b"eth\xfflambda"[..])
+        );
+    }
+
+    #[test]
+    fn a_build_id_is_read_as_hex() {
+        assert_eq!(parse_build_id("0aFf").unwrap(), [0x0a, 0xff]);
+        assert_eq!(parse_build_id("0x0aff").unwrap(), [0x0a, 0xff]);
+        assert_eq!(parse_build_id(" 0X0AFF\r\n").unwrap(), [0x0a, 0xff]);
+        for bad in ["", "0x", "abc", "zz", "+f", "0a ff", "0x0x0a"] {
+            assert!(parse_build_id(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// The real thing: this test binary's own memory map and file, resolving
@@ -375,14 +639,31 @@ mod tests {
         }
         std::hint::black_box(heap_profile_marker_function());
 
-        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let exe_len = std::fs::metadata(&exe).unwrap().len();
+        let mut maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        // A copy of the whole file, as a backtrace leaves mapped, a gigabyte
+        // above the loaded image.
+        let exe_path = exe.to_str().unwrap();
+        let image_end = maps
+            .lines()
+            .filter(|line| line.ends_with(exe_path))
+            .filter_map(|line| line.split(['-', ' ']).nth(1))
+            .filter_map(|end| u64::from_str_radix(end, 16).ok())
+            .max()
+            .unwrap();
+        let copy = (image_end + (1 << 30)) & !0xfff;
+        let copy_end = copy + exe_len.next_multiple_of(0x1000);
+        maps.push_str(&format!(
+            "{copy:x}-{copy_end:x} r--p 00000000 00:00 0 {exe_path}\n"
+        ));
         let dump = format!("heap_v2/524288\n\nMAPPED_LIBRARIES:\n{maps}");
         let maps = crate::dump::HeapDump::parse(dump.as_bytes()).unwrap().maps;
-        let exe = std::env::current_exe().unwrap();
-        let mut symbolizer = Symbolizer::new(&maps, &exe, None).unwrap();
+        let mut symbolizer = Symbolizer::new(&maps, &exe, None, None).unwrap();
+        assert_eq!(symbolizer.objects()[0].build_id, None, "not checked");
 
         // `resolve` steps back one byte from a return address.
-        let address = heap_profile_marker_function as usize as u64 + 1;
+        let address = heap_profile_marker_function as *const () as usize as u64 + 1;
         let resolved = symbolizer.resolve(address);
         assert_eq!(resolved.object, Some(0));
         let names: Vec<&str> = resolved
@@ -395,6 +676,26 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("heap_profile_marker_function")),
             "{names:?}"
+        );
+        // The copy's addresses are not the binary's.
+        assert_ne!(symbolizer.resolve(copy + 0x1001).object, Some(0));
+
+        // With the build ID it was built with, the binary's is checked and
+        // recorded; with another, it is refused.
+        let data = std::fs::read(&exe).unwrap();
+        let own = object::File::parse(&*data).unwrap().build_id().unwrap();
+        let own = own.expect("Linux toolchains link with a GNU build ID");
+        let checked = Symbolizer::new(&maps, &exe, None, Some(own)).unwrap();
+        assert_eq!(checked.objects()[0].build_id.as_deref(), Some(own));
+        let mut other = own.to_vec();
+        other[0] ^= 0xff;
+        let err = Symbolizer::new(&maps, &exe, None, Some(&other))
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("not the build that produced the dump"),
+            "{err}"
         );
     }
 }
