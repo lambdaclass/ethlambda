@@ -328,7 +328,7 @@ jobs:
             exit 0
           fi
           status=0
-          for manifest in Cargo.toml tooling/event-monitor/Cargo.toml tooling/heap-profile/Cargo.toml; do
+          for manifest in Cargo.toml tooling/event-monitor/Cargo.toml tooling/heap-profile/Cargo.toml fuzz/Cargo.toml; do
             if ! cargo +nightly-2026-06-21 update --dry-run -Z min-publish-age --manifest-path "$manifest" > cooldown.txt 2>&1; then
               # Drop the index/git refresh chatter so the excerpt is the actual error; %0A = newline in annotations
               msg=$(grep -v '^ *Updating ' cooldown.txt | head -20 | sed ':a;N;$!ba;s/\n/%0A/g')

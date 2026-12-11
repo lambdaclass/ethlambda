@@ -99,9 +99,11 @@ use crate::beacon::graffiti::{self, OwnVersion};
 use crate::beacon::publication::{
     BroadcastQuery, BroadcastValidation, block_imported, import_status, proposer_equivocates,
 };
-use crate::beacon::{ApiError, BodyEncoding, validator::FeeRecipients, validator::head};
+use crate::beacon::{
+    ApiError, BodyEncoding, to_json_bytes, validator::FeeRecipients, validator::head,
+};
 use crate::metrics::{inc_bid_rejection, inc_builder_fallback, inc_payload_source};
-use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
+use crate::shared::content::{Encoding, with_consensus_version};
 use crate::shared::optimistic::block_is_optimistic;
 
 /// One KZG proof per cell of every blob, fulu's `kzg_proofs` bound.
@@ -670,6 +672,7 @@ async fn get_block(
     Extension(sync_status): Extension<SyncStatusController>,
     builder: Option<Extension<Arc<Builder>>>,
     prepared: Option<Extension<PreparedPayloads>>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
     // Before anything is produced: an `Accept` refusing both encodings can be
@@ -716,6 +719,7 @@ async fn get_block(
     let graffiti = query.graffiti.unwrap_or(Bytes32::ZERO);
     let produced = produce(
         &store,
+        &RpcAdmission::of(admission),
         &engine,
         &sync_pool,
         &fee_recipients,
@@ -730,32 +734,23 @@ async fn get_block(
             ..Default::default()
         },
         graffiti,
+        encoding,
     )
     .await;
-    let (produced, payload_value, fork) = match produced {
+    let ProducedAnswer {
+        body,
+        payload_value,
+        fork,
+        blinded,
+    } = match produced {
         Ok(produced) => produced,
         Err(err) => return err.into_response(),
     };
-
-    let blinded = matches!(produced, Produced::Blinded(_));
-    let mut response = match (encoding, produced) {
-        (Encoding::Ssz, Produced::Full(contents)) => ssz_response(contents.to_ssz()),
-        (Encoding::Ssz, Produced::Blinded(block)) => ssz_response(block.to_ssz()),
-        (Encoding::Json, Produced::Full(contents)) => crate::json_response(serde_json::json!({
-            "version": fork.as_str(),
-            "execution_payload_blinded": false,
-            "execution_payload_value": payload_value,
-            "consensus_block_value": "0",
-            "data": contents,
-        })),
-        (Encoding::Json, Produced::Blinded(block)) => crate::json_response(serde_json::json!({
-            "version": fork.as_str(),
-            "execution_payload_blinded": true,
-            "execution_payload_value": payload_value,
-            "consensus_block_value": "0",
-            "data": block,
-        })),
+    let content_type = match encoding {
+        Encoding::Ssz => crate::SSZ_CONTENT_TYPE,
+        Encoding::Json => crate::JSON_CONTENT_TYPE,
     };
+    let mut response = crate::beacon::body_response(body.into(), content_type);
     let headers = response.headers_mut();
     headers.insert(
         "eth-execution-payload-blinded",
@@ -768,6 +763,54 @@ async fn get_block(
     // payloads' values alone, and nothing else on this node reads it.
     headers.insert("eth-consensus-block-value", HeaderValue::from_static("0"));
     with_consensus_version(response, fork)
+}
+
+/// `produceBlockV3`'s body and what its headers say.
+struct ProducedAnswer {
+    body: Vec<u8>,
+    payload_value: String,
+    fork: ForkName,
+    blinded: bool,
+}
+
+/// `produceBlockV3`'s JSON body, its fields in the order the `json!` value
+/// it replaced wrote them (sorted by name).
+#[derive(serde::Serialize)]
+struct ProducedBlockJson<'a, T> {
+    consensus_block_value: &'static str,
+    data: &'a T,
+    execution_payload_blinded: bool,
+    execution_payload_value: &'a str,
+    version: &'static str,
+}
+
+/// `produced`, encoded as `encoding` says, written straight from the typed
+/// block without an intermediate `serde_json::Value` of the whole block and
+/// its blobs. Blocking: the body runs to megabytes of blobs.
+fn encode_produced(
+    produced: &Produced,
+    payload_value: &str,
+    fork: ForkName,
+    encoding: Encoding,
+) -> Result<Vec<u8>, ApiError> {
+    match (encoding, produced) {
+        (Encoding::Ssz, Produced::Full(contents)) => Ok(contents.to_ssz()),
+        (Encoding::Ssz, Produced::Blinded(block)) => Ok(block.to_ssz()),
+        (Encoding::Json, Produced::Full(contents)) => to_json_bytes(&ProducedBlockJson {
+            consensus_block_value: "0",
+            data: contents,
+            execution_payload_blinded: false,
+            execution_payload_value: payload_value,
+            version: fork.as_str(),
+        }),
+        (Encoding::Json, Produced::Blinded(block)) => to_json_bytes(&ProducedBlockJson {
+            consensus_block_value: "0",
+            data: block,
+            execution_payload_blinded: true,
+            execution_payload_value: payload_value,
+            version: fork.as_str(),
+        }),
+    }
 }
 
 /// What `produceBlockV3` answers with.
@@ -833,9 +876,20 @@ struct BuilderRequest<'a> {
 /// The head state is advanced to `slot` on a blocking thread, as
 /// `produceBlockV4` does: behind a stalled network, the head can be epochs
 /// short of the slot, and that advance is the work the proposal needs.
+///
+/// The CPU-heavy halves run on the blocking pool under the proposal gate
+/// (`RpcAdmission::proposal_jobs`), so block production never queues behind
+/// the registry reads and large bodies the other gates admit, nor behind a
+/// flood of duty or `liveness` requests filling the duty gate: the head state's
+/// advance, and, once the payload and the bid are in, everything else in one
+/// task: the payload's blobs converted, the block's contents packed (every
+/// operation's signature and the sync aggregate checked), the chosen block
+/// built (a state transition), and the answer encoded. No permit is held
+/// across the execution client's build or the builder's bid.
 #[allow(clippy::too_many_arguments)]
 async fn produce(
     store: &Store,
+    admission: &RpcAdmission,
     engine: &EngineClient,
     sync_pool: &SharedSyncCommitteePool,
     fee_recipients: &FeeRecipients,
@@ -847,30 +901,32 @@ async fn produce(
     randao_reveal: BlsSignature,
     options: BlockProcessingOptions<'static>,
     graffiti: Bytes32,
-) -> Result<(Produced, String, ForkName), ApiError> {
+    encoding: Encoding,
+) -> Result<ProducedAnswer, ApiError> {
     let config = store.config();
     let advance_store = store.clone();
     let advance_config = Arc::clone(&config);
-    let (head_root, state) = tokio::task::spawn_blocking(move || {
-        let (head_root, head_state) = head(&advance_store)?;
-        if slot <= head_state.slot() {
-            return Err(ApiError::BadRequest("slot is not after the head block"));
-        }
-        let state = advance_for_proposal(
-            &advance_store,
-            head_root,
-            &head_state,
-            slot,
-            &advance_config,
-        )
-        .map_err(|err| {
-            warn!(%slot, %err, "Advancing the head state to the proposal slot failed");
-            ApiError::Internal("advancing the head state failed")
-        })?;
-        Ok((head_root, state))
-    })
-    .await
-    .map_err(|_| ApiError::Internal("advancing the head state failed"))??;
+    let (head_root, state) = admission
+        .proposal_jobs
+        .run_blocking(move || {
+            let (head_root, head_state) = head(&advance_store)?;
+            if slot <= head_state.slot() {
+                return Err(ApiError::BadRequest("slot is not after the head block"));
+            }
+            let state = advance_for_proposal(
+                &advance_store,
+                head_root,
+                &head_state,
+                slot,
+                &advance_config,
+            )
+            .map_err(|err| {
+                warn!(%slot, %err, "Advancing the head state to the proposal slot failed");
+                ApiError::Internal("advancing the head state failed")
+            })?;
+            Ok((head_root, state))
+        })
+        .await??;
     let fork = state.fork_name();
     let proposer =
         ethlambda_state_transition::beacon::helpers::accessors::get_beacon_proposer_index(&state)
@@ -902,15 +958,65 @@ async fn produce(
         graffiti::execution_client_version(engine, own_version),
     );
     let graffiti = graffiti::with_client_versions(graffiti, el_version.as_ref(), own_version);
-    let local = built.and_then(|built| local_parts(built, slot));
-    // Nothing to build a block from: skip the packing, whose sync aggregate
-    // costs a BLS verification.
-    let (local, mut bid) = match (local, bid) {
-        (Err(err), None) => return Err(err),
-        pair => pair,
-    };
-    let packed = pack(store, sync_pool, &state, head_root, slot, &config);
+    let has_builder = builder.is_some();
+    let store = store.clone();
+    let sync_pool = sync_pool.clone();
+    admission
+        .proposal_jobs
+        .run_blocking(move || {
+            let local = built.and_then(|built| local_parts(built, slot));
+            // Nothing to build a block from: skip the packing, whose sync
+            // aggregate costs a BLS verification.
+            let (local, bid) = match (local, bid) {
+                (Err(err), None) => return Err(err),
+                pair => pair,
+            };
+            let packed = pack(&store, &sync_pool, &state, head_root, slot, &config);
+            let (produced, payload_value) = build_chosen(
+                &store,
+                &state,
+                &config,
+                local,
+                bid,
+                &packed,
+                has_builder,
+                boost_factor,
+                proposer,
+                slot,
+                randao_reveal,
+                options,
+                graffiti,
+            )?;
+            let body = encode_produced(&produced, &payload_value, fork, encoding)?;
+            Ok(ProducedAnswer {
+                body,
+                payload_value,
+                fork,
+                blinded: matches!(produced, Produced::Blinded(_)),
+            })
+        })
+        .await?
+}
 
+/// The block the payloads' values choose ([`choice::choose`]) built, falling
+/// back to the other payload when it fails to build, and its payload's value
+/// in wei as a decimal string. Blocking: a state transition per block built.
+#[allow(clippy::too_many_arguments)]
+fn build_chosen(
+    store: &Store,
+    state: &BeaconState,
+    config: &Config,
+    local: Result<LocalParts, ApiError>,
+    mut bid: Option<BuilderBid>,
+    packed: &Packed,
+    has_builder: bool,
+    boost_factor: u64,
+    proposer: u64,
+    slot: Slot,
+    randao_reveal: BlsSignature,
+    options: BlockProcessingOptions<'static>,
+    graffiti: Bytes32,
+) -> Result<(Produced, String), ApiError> {
     let local_offer = local.as_ref().ok().map(|parts| LocalOffer {
         value: wei_u128(&parts.built.block_value),
         should_override_builder: parts.built.should_override_builder,
@@ -937,11 +1043,11 @@ async fn produce(
                     continue;
                 };
                 let blinded = blinded_block(
-                    &state,
-                    &config,
+                    state,
+                    config,
                     &pubkey_indices,
                     message,
-                    &packed,
+                    packed,
                     randao_reveal,
                     graffiti,
                     options,
@@ -961,7 +1067,7 @@ async fn produce(
                     inc_payload_source(Source::Builder.label());
                     let value = decimal(&blinded.value);
                     info!(%slot, proposer, %value, "Produced a blinded block around the builder's bid");
-                    return Ok((Produced::Blinded(blinded.block), value, fork));
+                    return Ok((Produced::Blinded(blinded.block), value));
                 }
             }
             Source::Local => {
@@ -969,19 +1075,19 @@ async fn produce(
                     continue;
                 };
                 let assembled = local_block(
-                    &state,
+                    state,
                     parts,
-                    &packed,
+                    packed,
                     randao_reveal,
                     graffiti,
-                    &config,
+                    config,
                     &pubkey_indices,
                     options,
                     slot,
                 );
                 match assembled {
                     Ok((contents, value)) => {
-                        if builder.is_some() {
+                        if has_builder {
                             inc_payload_source(Source::Local.label());
                         }
                         let block = &contents.block;
@@ -998,7 +1104,7 @@ async fn produce(
                             graffiti = %graffiti::display(&block.body.graffiti),
                             "Produced block"
                         );
-                        return Ok((Produced::Full(contents), decimal(&value), fork));
+                        return Ok((Produced::Full(contents), decimal(&value)));
                     }
                     Err(err) => local_error = Some(err),
                 }
@@ -1019,7 +1125,11 @@ fn pack(
     slot: Slot,
     config: &Config,
 ) -> Packed {
-    let candidates = store.attestation_pool().block_candidates();
+    // The pool's lock is held only for the copy: every bucket's BLS
+    // aggregation runs after the guard is dropped, so gossip inserts and API
+    // reads never wait on it.
+    let snapshot = store.attestation_pool().snapshot_block_candidates();
+    let candidates = snapshot.aggregate();
     let attestations = pack_attestations(state, candidates);
     let operation_candidates = {
         let pool = store.operation_pool();
@@ -1560,6 +1670,71 @@ mod tests {
         let uri = produce_uri(slot, &infinity_reveal(), "");
         let (status, _) = respond(app, Request::get(uri).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// `produceBlockV3`'s CPU work runs under the proposal gate and no
+    /// other: with it full a production is a `503`, while with the duty gate
+    /// full (a flood of duty or `liveness` requests) or `jobs` full it
+    /// answers, and a malformed request is a `400` before the gate. The body
+    /// is the value the `json!` body it replaced wrote: its five fields and
+    /// the block contents.
+    #[tokio::test]
+    async fn production_is_admitted_through_the_proposal_gate() {
+        use crate::beacon::admission::Gate;
+        let (store, head_slot) = fulu_store();
+        let slot = head_slot + 1;
+        let engine = super::super::validator_client_tests::fake_execution_client(0).await;
+        let full = || Gate::new("full", 1, 0, std::time::Duration::ZERO);
+        let proposals_full = RpcAdmission {
+            proposal_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let duties_full = RpcAdmission {
+            duty_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let jobs_full = RpcAdmission {
+            jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let _proposal = proposals_full.proposal_jobs.try_enter().unwrap();
+        let _duty = duties_full.duty_jobs.try_enter().unwrap();
+        let _job = jobs_full.jobs.try_enter().unwrap();
+        let with = |admission: &RpcAdmission| {
+            produce_app(store.clone(), Some(engine.clone())).layer(Extension(admission.clone()))
+        };
+        let get = |uri: String| Request::get(uri).body(Body::empty()).unwrap();
+        let uri = produce_uri(slot, &infinity_reveal(), "&skip_randao_verification");
+
+        let (status, _) = respond(with(&proposals_full), get(uri.clone())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, json) = respond(with(&duties_full), get(uri.clone())).await;
+        assert_eq!(status, StatusCode::OK, "a full duty gate: {json}");
+        let (status, _) = respond(
+            with(&proposals_full),
+            get(produce_uri(
+                slot,
+                &"00".repeat(96),
+                "&skip_randao_verification",
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, json) = respond(with(&jobs_full), get(uri)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let contents: FuluBlockContents =
+            serde_json::from_value(json["data"].clone()).expect("the block contents");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "version": "fulu",
+                "execution_payload_blinded": false,
+                "execution_payload_value": json["execution_payload_value"],
+                "consensus_block_value": "0",
+                "data": contents,
+            })
+        );
     }
 
     #[tokio::test]

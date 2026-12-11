@@ -21,7 +21,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use ethlambda_network_api::{
-    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, GossipEvent,
+    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, GossipEvent, GossipEventKind,
 };
 use ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome};
@@ -481,12 +481,14 @@ impl Validated {
 ///
 /// Only on `Accept`, since each event names objects that passed the topic's
 /// rules. A queued envelope has not, so `execution_payload_gossip` waits for
-/// the copy that does. Behind the subscriber check, because a bid is cloned
-/// into the event.
+/// the copy that does. Each cloned payload is behind its own topic's
+/// subscriber check (`has_subscribers_for`), so a node whose subscribers all
+/// follow other topics (a validator client's `head` stream) clones nothing.
 fn publish_gossip_event(server: &P2PServer, object: &Validated) {
     let Some(sink) = &server.gossip_events else {
         return;
     };
+    let wanted = |kind| sink.has_subscribers_for(kind);
     let event = match object {
         Validated::Envelope(envelope) => GossipEvent::ExecutionPayloadGossip {
             slot: envelope.message.payload.slot_number,
@@ -494,24 +496,32 @@ fn publish_gossip_event(server: &P2PServer, object: &Validated) {
             block_hash: envelope.message.payload.block_hash,
             block_root: envelope.message.beacon_block_root,
         },
-        Validated::ExecutionPayloadBid { bid, .. } if sink.has_subscribers() => {
+        Validated::ExecutionPayloadBid { bid, .. }
+            if wanted(GossipEventKind::ExecutionPayloadBid) =>
+        {
             GossipEvent::ExecutionPayloadBid(bid.clone())
         }
-        Validated::ProposerPreferences(preferences) if sink.has_subscribers() => {
+        Validated::ProposerPreferences(preferences)
+            if wanted(GossipEventKind::ProposerPreferences) =>
+        {
             GossipEvent::ProposerPreferences(preferences.clone())
         }
-        Validated::PayloadAttestation(message) if sink.has_subscribers() => {
+        Validated::PayloadAttestation(message)
+            if wanted(GossipEventKind::PayloadAttestationMessage) =>
+        {
             GossipEvent::PayloadAttestationMessage(message.clone())
         }
         // The highest-rate event the node has (every attestation on its
-        // backbone subnets), so nothing is cloned for a node nobody listens
-        // to. Any subscriber turns it on, whatever its topics.
-        Validated::Attestation { attestation, .. } if sink.has_subscribers() => {
+        // backbone subnets), so nothing is cloned unless something follows
+        // `single_attestation` itself.
+        Validated::Attestation { attestation, .. }
+            if wanted(GossipEventKind::SingleAttestation) =>
+        {
             GossipEvent::SingleAttestation(attestation.clone())
         }
         // The four operation events, whatever the fork: an attester
         // slashing's JSON is the same in electra's container and gloas's.
-        Validated::Operation(operation) if sink.has_subscribers() => {
+        Validated::Operation(operation) if wanted(GossipEventKind::of_operation(operation)) => {
             GossipEvent::Operation(operation.clone())
         }
         _ => return,
@@ -1596,10 +1606,12 @@ mod tests {
         assert!(chain.aggregates.lock().unwrap().is_empty());
     }
 
-    /// A sink that keeps what p2p reported, with a switchable audience.
+    /// A sink that keeps what p2p reported, with a switchable audience:
+    /// subscribed to everything, or with `only`, to those kinds alone.
     #[derive(Default)]
     struct RecordingSink {
         subscribed: bool,
+        only: Option<Vec<GossipEventKind>>,
         events: std::sync::Mutex<Vec<GossipEvent>>,
     }
 
@@ -1608,9 +1620,56 @@ mod tests {
             self.subscribed
         }
 
+        fn has_subscribers_for(&self, kind: GossipEventKind) -> bool {
+            match &self.only {
+                Some(kinds) => kinds.contains(&kind),
+                None => self.subscribed,
+            }
+        }
+
         fn emit(&self, event: GossipEvent) {
             self.events.lock().unwrap().push(event);
         }
+    }
+
+    /// The attestation's clone is asked for by its own topic: a sink whose
+    /// subscribers follow other topics alone (it still has subscribers)
+    /// gets nothing, one following `single_attestation` gets the event.
+    #[tokio::test]
+    async fn a_subnet_attestation_is_cloned_only_for_its_own_topic() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let forward = |server: &P2PServer| {
+            Validated::Attestation {
+                attestation: Box::new(electra_attestation(5, 1)),
+                subnet_id: 0,
+            }
+            .forward(server, Instant::now(), Outcome::Accept)
+        };
+
+        let elsewhere = Arc::new(RecordingSink {
+            subscribed: true,
+            only: Some(vec![
+                GossipEventKind::ExecutionPayloadBid,
+                GossipEventKind::VoluntaryExit,
+            ]),
+            ..Default::default()
+        });
+        server.gossip_events = Some(elsewhere.clone());
+        forward(&server);
+        assert!(elsewhere.events.lock().unwrap().is_empty());
+
+        let own = Arc::new(RecordingSink {
+            subscribed: true,
+            only: Some(vec![GossipEventKind::SingleAttestation]),
+            ..Default::default()
+        });
+        server.gossip_events = Some(own.clone());
+        forward(&server);
+        let events = own.events.lock().unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [GossipEvent::SingleAttestation(_)]
+        ));
     }
 
     /// A subnet attestation reaches the event sink on `Accept` alone, and only

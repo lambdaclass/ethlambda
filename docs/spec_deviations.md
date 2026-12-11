@@ -831,6 +831,28 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
 - **Consequence:** one KZG batch over the custody columns per `getBlobsV2`
   hit, on the blocking pool, between the answer and publication.
 
+## Only a supernode reconstructs data columns
+
+- **The specification:** fulu `das-core.md`, "Reconstruction and
+  cross-seeding": any node that has obtained at least half of a block's
+  columns SHOULD reconstruct the rest, and MUST expose a rebuilt column as if
+  received over the network, sending it to its topic mesh when subscribed to
+  the column's subnet.
+- **ethlambda:** only a node whose custody set is every column
+  (`custody_columns.len() == NUMBER_OF_COLUMNS`: `--supernode`, a
+  `--custody-group-count` of `NUMBER_OF_CUSTODY_GROUPS`, or validators that
+  raised it there) reconstructs (`crates/blockchain/src/beacon_reconstruction.rs`).
+  A node custodying 64 to 127 columns never does, though it may hold half of a
+  block's columns. Rebuilt columns are also checked before they leave, as
+  columns built from the execution client's blobs are (see above).
+- **Why:** such a node is subscribed to its own custody subnets only, so most
+  of what it rebuilt would be columns it neither stores nor can send to a
+  mesh, and the recovery (a few hundred milliseconds of CPU per block with
+  blobs) would buy it nothing it samples.
+- **Consequence:** on a network short of supernodes, a column whose every
+  custodian missed it is recovered only by the supernodes that hold half the
+  block, not also by the larger custody sets.
+
 ## `forkchoiceUpdated` for a gloas head
 
 - The head hash follows the head node: `bid.block_hash` for a FULL head,

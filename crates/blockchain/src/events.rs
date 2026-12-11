@@ -16,8 +16,8 @@
 //! trait lives in `ethlambda-network-api`.
 //!
 //! The bus is intentionally best-effort: emission never blocks the actor, and
-//! a slow subscriber loses events (the bounded broadcast channel overwrites
-//! its backlog) rather than back-pressuring consensus.
+//! a slow subscriber loses events (its topic's bounded broadcast channel
+//! overwrites its backlog) rather than back-pressuring consensus.
 //!
 //! One bus carries both chains' events, but a node runs one chain and so only
 //! ever emits one family: lean's variants (bare integers, `slot` standing in
@@ -26,10 +26,14 @@
 //! surface accepts its own set of [`Topic`] names ([`Topic::LEAN`],
 //! [`Topic::BEACON`]).
 
-use std::sync::Arc;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+use std::task::{Context, Poll};
 
 use ethlambda_engine::building::{PayloadAttributesV3, PayloadAttributesV4};
-use ethlambda_network_api::{BlockAnnouncement, GossipEvent, GossipEventSink};
+use ethlambda_network_api::{BlockAnnouncement, GossipEvent, GossipEventKind, GossipEventSink};
 use ethlambda_state_transition::beacon::helpers::accessors::get_block_root_at_slot;
 use ethlambda_storage::{Chain, Store};
 use ethlambda_types::ShortRoot;
@@ -49,7 +53,8 @@ use ethlambda_types::checkpoint::Checkpoint;
 use ethlambda_types::primitives::H256;
 use serde::Serialize;
 use std::str::FromStr;
-use tokio::sync::broadcast;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio_util::sync::ReusableBoxFuture;
 use tracing::warn;
 
 /// Wire-visible topic names for chain events.
@@ -230,7 +235,85 @@ impl Topic {
             Topic::ProposerPreferences => "proposer_preferences",
         }
     }
+
+    /// The topic's position in [`Topic::ALL`], which is not declaration
+    /// order: the index of its channel on the [`EventBus`]. A compile-time
+    /// check below holds the two together.
+    pub const fn index(self) -> usize {
+        match self {
+            Topic::Head => 0,
+            Topic::Block => 1,
+            Topic::JustifiedCheckpoint => 2,
+            Topic::FinalizedCheckpoint => 3,
+            Topic::BlockGossip => 4,
+            Topic::Attestation => 5,
+            Topic::Aggregate => 6,
+            Topic::ChainReorg => 7,
+            Topic::DataColumnSidecar => 8,
+            Topic::SingleAttestation => 9,
+            Topic::VoluntaryExit => 10,
+            Topic::BlsToExecutionChange => 11,
+            Topic::ProposerSlashing => 12,
+            Topic::AttesterSlashing => 13,
+            Topic::ContributionAndProof => 14,
+            Topic::LightClientFinalityUpdate => 15,
+            Topic::LightClientOptimisticUpdate => 16,
+            Topic::PayloadAttributes => 17,
+            Topic::BlobSidecar => 18,
+            Topic::HeadV2 => 19,
+            Topic::ExecutionPayload => 20,
+            Topic::ExecutionPayloadGossip => 21,
+            Topic::ExecutionPayloadAvailable => 22,
+            Topic::ExecutionPayloadBid => 23,
+            Topic::PayloadAttestationMessage => 24,
+            Topic::FastConfirmation => 25,
+            Topic::ProposerPreferences => 26,
+        }
+    }
+
+    /// Whether the topic can carry many events a slot (one per vote,
+    /// aggregate, column, blob or bid), so its channel gets the bus's whole
+    /// capacity where every other topic's (a handful of events a slot at
+    /// most) gets at most [`LOW_RATE_TOPIC_CAPACITY`].
+    const fn is_high_rate(self) -> bool {
+        matches!(
+            self,
+            Topic::Attestation
+                | Topic::SingleAttestation
+                | Topic::Aggregate
+                | Topic::DataColumnSidecar
+                | Topic::BlobSidecar
+                | Topic::ExecutionPayloadBid
+                | Topic::PayloadAttestationMessage
+        )
+    }
+
+    /// The capacity of this topic's channel on a bus of `capacity`.
+    const fn channel_capacity(self, capacity: usize) -> usize {
+        if self.is_high_rate() || capacity <= LOW_RATE_TOPIC_CAPACITY {
+            capacity
+        } else {
+            LOW_RATE_TOPIC_CAPACITY
+        }
+    }
 }
+
+/// How many topics there are, and so how many per-topic channels a bus holds.
+const TOPIC_COUNT: usize = Topic::ALL.len();
+
+// `Topic::index` is each topic's position in `Topic::ALL`: what makes it a
+// valid index into the bus's per-topic arrays, and keeps `ALL` free of
+// repeats.
+const _: () = {
+    let mut position = 0;
+    while position < TOPIC_COUNT {
+        assert!(
+            Topic::ALL[position].index() == position,
+            "Topic::index must be the topic's position in Topic::ALL"
+        );
+        position += 1;
+    }
+};
 
 /// Error returned by [`Topic::from_str`] for a name matching no topic, and by
 /// [`Topic::parse_accepted`] for one outside the accepted set.
@@ -359,9 +442,10 @@ pub enum ChainEvent {
     /// Beacon `single_attestation`: a subnet attestation passed the
     /// `beacon_attestation_{subnet_id}` rules. Boxed for the reason
     /// [`ChainEvent::BeaconAttestation`] is. It is also the highest-rate
-    /// topic, so the clone is only made while a client is subscribed, though
-    /// to any topic: the bus does not track which ones (see
-    /// [`EventBus::has_subscribers`]).
+    /// topic, so the clone is only made while a client is subscribed (p2p
+    /// asks [`EventBus::has_subscribers`] through its gossip-event sink,
+    /// which counts a subscriber to any topic), and it travels on a channel
+    /// of its own, so a subscriber to other topics is never woken by it.
     SingleAttestation(Box<electra::SingleAttestation>),
     /// Beacon `voluntary_exit`: an exit passed the `voluntary_exit` rules,
     /// from gossip or `POST /eth/v1/beacon/pool/voluntary_exits`. The four
@@ -735,58 +819,102 @@ impl From<&PayloadAttributesV4> for BeaconPayloadAttributesV4 {
     }
 }
 
-/// Capacity of the chain-event broadcast channel.
+/// Capacity of the chain-event broadcast channels: the every-event channel
+/// behind [`EventBus::subscribe`], and each high-rate topic's own (see
+/// [`Topic::is_high_rate`]).
 ///
 /// Chosen so a briefly-stalled subscriber is skipped past (lagged) rather than
 /// back-pressuring the actor. Lagged subscribers re-sync via the blocks
 /// endpoints.
 ///
-/// All topics share this one ring buffer, so the high-rate `attestation` and
-/// `aggregate` events (roughly one per validator per slot) dominate its
-/// occupancy: the window a slow subscriber can tolerate is
-/// `capacity / total_event_rate`, not per-topic. Sized for a few minutes of
-/// history at devnet validator counts; a per-topic split behind the
-/// [`EventBus`] facade is the escape hatch if the shared window bites.
+/// Each topic has its own ring (see [`EventBus`]), so the window a slow
+/// subscriber can tolerate is `capacity / rate` of the topics it asked for:
+/// the high-rate `attestation`, `single_attestation` and `aggregate` events
+/// (roughly one per validator per slot) cannot crowd a `head` subscriber's
+/// history out. Sized for a few minutes of history at devnet
+/// validator counts.
 const CHAIN_EVENT_CHANNEL_CAPACITY: usize = 8192;
 
-/// Cloneable handle to the chain-event broadcast channel.
+/// The most events a low-rate topic's channel holds: a handful of events a
+/// slot at most, so this is many epochs of history, and a ring sized for the
+/// high-rate topics would only hold memory.
+const LOW_RATE_TOPIC_CAPACITY: usize = 512;
+
+/// Cloneable handle to the chain-event broadcast channels.
 ///
 /// What `main` builds and hands out: the HTTP server subscribes through a
 /// clone, and [`crate::BlockChainServer`] publishes through the one it wraps
 /// in its [`ChainEvents`] (never `Option`, never threaded into `store.rs`).
 /// Call sites that must stay eventless (spec tests, `test_driver.rs`) simply
 /// never construct a live bus.
+///
+/// Every topic has a channel of its own, so a subscriber is woken only by
+/// the topics it asked for ([`EventBus::subscribe_topics`]): a `head`
+/// subscriber neither wakes for, nor lags behind, a burst of attestations.
+/// One more channel carries every event, for [`EventBus::subscribe`]. An
+/// event goes only to the channels that have a receiver, and is not built
+/// into a [`SharedEvent`] at all when none has.
 #[derive(Clone)]
 pub struct EventBus {
-    tx: broadcast::Sender<SharedEvent>,
+    channels: Arc<Channels>,
+}
+
+/// The channels every clone of one [`EventBus`] shares.
+struct Channels {
+    /// Every event, whatever its topic.
+    all: broadcast::Sender<SharedEvent>,
+    /// One channel per topic, at [`Topic::index`].
+    by_topic: [broadcast::Sender<SharedEvent>; TOPIC_COUNT],
+    /// How many live [`TopicSubscription`]s name each topic, at
+    /// [`Topic::index`]: what [`EventBus::has_subscribers_for`] reads instead
+    /// of locking the topic's channel. In an `Arc` of its own, so a
+    /// subscription that counts itself here does not keep the senders, and
+    /// with them its own receivers, open.
+    subscriptions: Arc<[AtomicUsize; TOPIC_COUNT]>,
+    /// The next event's [`SharedEvent::seq`].
+    next_seq: AtomicU64,
 }
 
 /// One emitted event as every subscriber receives it: behind an `Arc`, so the
 /// ring buffer and each receiver hold a pointer rather than a copy of the
-/// payload, with its topic beside it, so a subscriber filters before it
-/// touches the payload, and its JSON encoded at most once, by the first
-/// subscriber that wants it, however many want it.
+/// payload, with its topic beside it, and its encodings made at most once, by
+/// the first subscriber that wants each, however many want it.
 #[derive(Clone)]
 pub struct SharedEvent(Arc<SharedEventInner>);
 
 struct SharedEventInner {
     topic: Topic,
+    /// The order the bus emitted it in, across every topic.
+    seq: u64,
     event: ChainEvent,
     /// `None` once encoding was tried and failed.
-    json: std::sync::OnceLock<Option<Arc<str>>>,
+    json: OnceLock<Option<Arc<str>>>,
+    /// The whole SSE frame; `None` once encoding was tried and failed.
+    sse_frame: OnceLock<Option<Arc<[u8]>>>,
 }
 
 impl SharedEvent {
-    pub fn new(event: ChainEvent) -> Self {
+    fn new(event: ChainEvent, seq: u64) -> Self {
         Self(Arc::new(SharedEventInner {
             topic: event.topic(),
+            seq,
             event,
-            json: std::sync::OnceLock::new(),
+            json: OnceLock::new(),
+            sse_frame: OnceLock::new(),
         }))
     }
 
     pub fn topic(&self) -> Topic {
         self.0.topic
+    }
+
+    /// The event's place in the order the bus emitted every event, whatever
+    /// its topic: a later emission has a higher number. Events emitted one
+    /// after the other (a `block` then the `head` it made) are numbered in
+    /// that order; events emitted concurrently from different threads are
+    /// numbered in whichever order they took a number.
+    pub fn seq(&self) -> u64 {
+        self.0.seq
     }
 
     pub fn event(&self) -> &ChainEvent {
@@ -808,12 +936,68 @@ impl SharedEvent {
             .get_or_init(|| encode(&self.0.event).map(Arc::from))
             .clone()
     }
+
+    /// The event as one complete SSE frame, `event: <topic>\ndata:
+    /// <payload>\n\n`, with `encode`'s answer as the payload: framed the
+    /// first time any subscriber asks and shared after that, so however many
+    /// subscribers stream it, it is encoded and framed once and each writes
+    /// the same bytes. `None` when the event does not encode.
+    ///
+    /// Every subscriber asks for the same encoding (the event stream's JSON
+    /// payload), which is what makes caching the first answer sound. The
+    /// framing is [`sse_frame`]'s.
+    pub fn sse_frame_with(
+        &self,
+        encode: impl FnOnce(&ChainEvent) -> Option<String>,
+    ) -> Option<Arc<[u8]>> {
+        self.0
+            .sse_frame
+            .get_or_init(|| {
+                let data = encode(&self.0.event)?;
+                Some(Arc::from(sse_frame(self.0.topic.as_str(), &data)))
+            })
+            .clone()
+    }
+}
+
+/// `data` framed as one server-sent event named `event`: `event: <event>\n`,
+/// then `data: <data>\n`, then the blank line that ends the event. Byte for
+/// byte what axum's `Event::default().event(event).data(data)` writes.
+///
+/// A line break inside `data` would end its field early, so each `\n` or `\r`
+/// is kept and followed by a new `data: ` prefix, which a client's parser
+/// joins back into the one payload; JSON never carries one raw, so the
+/// payload is otherwise copied whole. An empty `data` writes no `data:` line.
+fn sse_frame(event: &str, data: &str) -> Vec<u8> {
+    const EVENT: &[u8] = b"event: ";
+    const DATA: &[u8] = b"data: ";
+    const LINE_BREAKS: [char; 2] = ['\r', '\n'];
+    let mut frame = Vec::with_capacity(EVENT.len() + event.len() + DATA.len() + data.len() + 3);
+    frame.extend_from_slice(EVENT);
+    frame.extend_from_slice(event.as_bytes());
+    frame.push(b'\n');
+    if !data.is_empty() {
+        frame.extend_from_slice(DATA);
+        if data.contains(LINE_BREAKS) {
+            for line in data.split_inclusive(LINE_BREAKS) {
+                frame.extend_from_slice(line.as_bytes());
+                if line.ends_with(LINE_BREAKS) {
+                    frame.extend_from_slice(DATA);
+                }
+            }
+        } else {
+            frame.extend_from_slice(data.as_bytes());
+        }
+        frame.push(b'\n');
+    }
+    frame.push(b'\n');
+    frame
 }
 
 /// A receiver that hands out each event as an owned [`ChainEvent`], for the
 /// consumers that want the value itself rather than the shared form (the
-/// actor's own tests among them). The event stream reads
-/// [`EventBus::subscribe_shared`] instead, which copies nothing.
+/// actor's own tests among them). The event stream reads a
+/// [`TopicSubscription`] instead, which copies nothing.
 pub struct EventReceiver(broadcast::Receiver<SharedEvent>);
 
 impl EventReceiver {
@@ -826,52 +1010,331 @@ impl EventReceiver {
     }
 }
 
-impl EventBus {
-    pub fn new(capacity: usize) -> Self {
-        let (tx, _) = broadcast::channel(capacity);
-        Self { tx }
+/// What [`TopicSubscription::poll_recv`] hands out.
+#[derive(Clone)]
+pub enum Received {
+    /// The next event, in the order the bus emitted them.
+    Event(SharedEvent),
+    /// One of the subscription's topics fell behind: its channel overwrote
+    /// this many events the subscriber never read.
+    Lagged(u64),
+}
+
+/// A pending `recv` on one topic's receiver, which it owns and hands back
+/// with the result.
+type RecvOutcome = (
+    Result<SharedEvent, RecvError>,
+    broadcast::Receiver<SharedEvent>,
+);
+
+async fn recv_owned(mut receiver: broadcast::Receiver<SharedEvent>) -> RecvOutcome {
+    let result = receiver.recv().await;
+    (result, receiver)
+}
+
+/// One subscribed topic's channel, read through a `recv` that stays pending
+/// across polls (so the channel wakes the subscriber) and is restarted in
+/// the same allocation after each event.
+struct TopicReceiver {
+    next: ReusableBoxFuture<'static, RecvOutcome>,
+    /// The next event, received but not handed out yet: kept until it is
+    /// the earliest any of the subscription's topics holds.
+    peeked: Option<SharedEvent>,
+    /// Every sender is gone, so nothing more arrives.
+    closed: bool,
+}
+
+impl TopicReceiver {
+    fn new(receiver: broadcast::Receiver<SharedEvent>) -> Self {
+        Self {
+            next: ReusableBoxFuture::new(recv_owned(receiver)),
+            peeked: None,
+            closed: false,
+        }
     }
 
-    /// Publish an event to all current subscribers.
+    /// Receive into `peeked` if it is empty and an event is waiting, never
+    /// waiting for one (a pending channel keeps `cx`'s waker). A gap in the
+    /// channel is handed back instead of stored, so the caller reports it
+    /// ahead of the events after it.
+    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Option<u64> {
+        if self.peeked.is_some() || self.closed {
+            return None;
+        }
+        let Poll::Ready((result, receiver)) = self.next.poll(cx) else {
+            return None;
+        };
+        match result {
+            Ok(event) => self.peeked = Some(event),
+            Err(RecvError::Lagged(skipped)) => {
+                self.next.set(recv_owned(receiver));
+                return Some(skipped);
+            }
+            // The completed `recv` is never polled again: `closed` guards it.
+            Err(RecvError::Closed) => {
+                self.closed = true;
+                return None;
+            }
+        }
+        self.next.set(recv_owned(receiver));
+        None
+    }
+
+    /// [`Self::poll_fill`] outside tokio's cooperative budget, so an event
+    /// already in the channel is received even when the task has spent its
+    /// budget (an exhausted budget makes the receive answer `Pending`).
+    /// [`TopicSubscription::poll_recv`] charges the budget once per call
+    /// instead.
+    fn poll_fill_unconstrained(&mut self, cx: &mut Context<'_>) -> Option<u64> {
+        let fill =
+            tokio::task::unconstrained(std::future::poll_fn(|cx| Poll::Ready(self.poll_fill(cx))));
+        match std::pin::pin!(fill).poll(cx) {
+            Poll::Ready(skipped) => skipped,
+            Poll::Pending => None,
+        }
+    }
+}
+
+/// A subscription's topics, counted in [`Channels::subscriptions`] until it
+/// is dropped.
+struct CountedTopics {
+    subscriptions: Arc<[AtomicUsize; TOPIC_COUNT]>,
+    /// The subscribed topics' [`Topic::index`]es, each once.
+    indices: Vec<usize>,
+}
+
+impl Drop for CountedTopics {
+    fn drop(&mut self) {
+        for &index in &self.indices {
+            if let Some(count) = self.subscriptions.get(index) {
+                count.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Several topics' channels read as one stream of events, in the order the
+/// bus emitted them ([`SharedEvent::seq`]): what [`EventBus::subscribe_topics`]
+/// hands out.
+///
+/// Each topic keeps its own channel, so a topic the subscriber did not ask
+/// for never wakes it and never makes it lag. Across its own topics the
+/// order is kept by holding each topic's next event until it is the
+/// earliest of those already received: a `block` is handed out before the
+/// `head` it made, however the two channels are polled.
+pub struct TopicSubscription {
+    receivers: Vec<TopicReceiver>,
+    /// Declared after `receivers`, so the count drops only once they are
+    /// gone: [`EventBus::has_subscribers_for`] never answers no while one of
+    /// them can still receive.
+    _counted: CountedTopics,
+}
+
+impl TopicSubscription {
+    /// The next event across the subscribed topics, or a gap one of them
+    /// fell into, if any is waiting; `Pending` (with `cx`'s waker kept by
+    /// every topic) when none is, and `Ready(None)` once every topic's
+    /// channel has closed.
     ///
-    /// Never blocks, never fails: without subscribers this is a no-op, and a
-    /// send error (every subscriber dropped since the guard) is ignored.
+    /// The event handed out is the earliest the subscription holds, and one
+    /// publisher's events come out in the order it emitted them. Topics are
+    /// polled one after another, so a topic can be found empty just before
+    /// its publisher sends to it and then to a topic polled after it (a
+    /// `block`, then its `head`). So whenever the subscription holds an
+    /// event while one of its open topics is empty, every empty topic is
+    /// polled once more before choosing: the publisher's earlier send
+    /// happened before the later one already received, so the second look
+    /// finds it. An event still on its way from another thread, emitted
+    /// earlier by a different publisher, can still be delivered later:
+    /// across concurrent emitters the order is whatever their sends make it.
+    ///
+    /// Each call spends one unit of tokio's cooperative budget, taken up
+    /// front: with the budget spent it answers `Pending` and wakes the task
+    /// at once, so a loop over busy topics yields to the executor like any
+    /// tokio receive. Past that gate both passes receive outside the budget,
+    /// since a receive that ran out of it would read a channel holding
+    /// events as empty and could hide a `block` behind its `head` mid-merge.
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<Received>> {
+        let coop = std::task::ready!(tokio::task::coop::poll_proceed(cx));
+        for receiver in &mut self.receivers {
+            if let Some(skipped) = receiver.poll_fill_unconstrained(cx) {
+                coop.made_progress();
+                return Poll::Ready(Some(Received::Lagged(skipped)));
+            }
+        }
+        let holds_an_event = self
+            .receivers
+            .iter()
+            .any(|receiver| receiver.peeked.is_some());
+        let has_an_empty_topic = self
+            .receivers
+            .iter()
+            .any(|receiver| receiver.peeked.is_none() && !receiver.closed);
+        if holds_an_event && has_an_empty_topic {
+            for receiver in &mut self.receivers {
+                if let Some(skipped) = receiver.poll_fill_unconstrained(cx) {
+                    coop.made_progress();
+                    return Poll::Ready(Some(Received::Lagged(skipped)));
+                }
+            }
+        }
+        let earliest = self
+            .receivers
+            .iter_mut()
+            .filter_map(|receiver| Some((receiver.peeked.as_ref()?.seq(), receiver)))
+            .min_by_key(|(seq, _)| *seq)
+            .and_then(|(_, receiver)| receiver.peeked.take());
+        match earliest {
+            Some(event) => {
+                coop.made_progress();
+                Poll::Ready(Some(Received::Event(event)))
+            }
+            None if self.receivers.iter().all(|receiver| receiver.closed) => Poll::Ready(None),
+            None => Poll::Pending,
+        }
+    }
+
+    /// [`Self::poll_recv`], waiting for an event, a gap, or the end.
+    pub async fn recv(&mut self) -> Option<Received> {
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
+    }
+}
+
+impl EventBus {
+    /// A bus whose high-rate topics, and the every-event channel, hold
+    /// `capacity` events each, and whose other topics hold
+    /// `capacity.min(`[`LOW_RATE_TOPIC_CAPACITY`]`)`. A zero `capacity` is
+    /// taken as one, since a channel cannot hold none.
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        let by_topic = std::array::from_fn(|index| {
+            let capacity = Topic::ALL
+                .get(index)
+                .map_or(capacity, |topic| topic.channel_capacity(capacity));
+            broadcast::channel(capacity).0
+        });
+        Self {
+            channels: Arc::new(Channels {
+                all: broadcast::channel(capacity).0,
+                by_topic,
+                subscriptions: Arc::new(std::array::from_fn(|_| AtomicUsize::new(0))),
+                next_seq: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Publish an event to every current subscriber of its topic, and to
+    /// every every-event receiver.
+    ///
+    /// Never blocks, never fails: without a receiver for it this is a no-op
+    /// that builds nothing, and a send error (every subscriber dropped since
+    /// the check) is ignored.
     pub fn emit(&self, event: ChainEvent) {
-        if self.tx.receiver_count() == 0 {
+        let topic = event.topic();
+        let topic_tx = self
+            .channels
+            .by_topic
+            .get(topic.index())
+            .filter(|tx| tx.receiver_count() > 0);
+        let all_tx = Some(&self.channels.all).filter(|tx| tx.receiver_count() > 0);
+        if topic_tx.is_none() && all_tx.is_none() {
             return;
         }
-        let _ = self.tx.send(SharedEvent::new(event));
+        let seq = self.channels.next_seq.fetch_add(1, Ordering::Relaxed);
+        let shared = SharedEvent::new(event, seq);
+        match (topic_tx, all_tx) {
+            (Some(topic_tx), Some(all_tx)) => {
+                let _ = all_tx.send(shared.clone());
+                let _ = topic_tx.send(shared);
+            }
+            (Some(tx), None) | (None, Some(tx)) => {
+                let _ = tx.send(shared);
+            }
+            (None, None) => {}
+        }
     }
 
     /// Subscribe a new receiver observing every event emitted from now on,
     /// as owned values.
     pub fn subscribe(&self) -> EventReceiver {
-        EventReceiver(self.tx.subscribe())
+        EventReceiver(self.channels.all.subscribe())
     }
 
     /// Subscribe a new receiver observing every event emitted from now on, in
-    /// the shared form: what the event stream reads, filtering by
-    /// [`SharedEvent::topic`] before it touches the payload.
+    /// the shared form.
     pub fn subscribe_shared(&self) -> broadcast::Receiver<SharedEvent> {
-        self.tx.subscribe()
+        self.channels.all.subscribe()
     }
 
-    /// Whether any receiver is attached, the same test [`EventBus::emit`]
-    /// runs.
+    /// Subscribe to `topics` alone, from now on, read as one stream in
+    /// emission order (see [`TopicSubscription`]). A topic named twice is
+    /// subscribed once.
+    pub fn subscribe_topics(&self, topics: &[Topic]) -> TopicSubscription {
+        let mut indices: Vec<usize> = Vec::with_capacity(topics.len());
+        for topic in topics {
+            let index = topic.index();
+            if index < TOPIC_COUNT && !indices.contains(&index) {
+                indices.push(index);
+            }
+        }
+        // Counted before any receiver exists, so `has_subscribers_for` never
+        // answers no while one can receive.
+        for &index in &indices {
+            if let Some(count) = self.channels.subscriptions.get(index) {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let receivers = indices
+            .iter()
+            .filter_map(|&index| self.channels.by_topic.get(index))
+            .map(|tx| TopicReceiver::new(tx.subscribe()))
+            .collect();
+        TopicSubscription {
+            receivers,
+            _counted: CountedTopics {
+                subscriptions: Arc::clone(&self.channels.subscriptions),
+                indices,
+            },
+        }
+    }
+
+    /// Whether anything would receive an event of `topic`: a subscription
+    /// naming it, or an every-event receiver.
     ///
-    /// For emission sites whose payload costs something to build (a state
-    /// read, a clone of an aggregate): asking first lets a node with no
+    /// For emission sites whose payload costs something to build (a block
+    /// root, a clone of an aggregate): asking first lets a node with no such
     /// subscriber skip that work, where `emit` alone would build the payload
-    /// only to drop it. Any subscriber counts, whatever topics it filters on,
-    /// since filtering happens after the event is received.
+    /// only to drop it. A subscriber to other topics alone does not count.
+    pub fn has_subscribers_for(&self, topic: Topic) -> bool {
+        self.channels
+            .subscriptions
+            .get(topic.index())
+            .is_some_and(|count| count.load(Ordering::Relaxed) > 0)
+            || self.channels.all.receiver_count() > 0
+    }
+
+    /// Whether anything is subscribed at all, to any topic.
+    ///
+    /// For emission sites that build several topics' events at once, or
+    /// whose topic is not known before the payload is: any subscriber
+    /// counts, whatever topics it asked for. A site emitting one topic asks
+    /// [`EventBus::has_subscribers_for`] instead.
     pub fn has_subscribers(&self) -> bool {
-        self.tx.receiver_count() > 0
+        self.channels
+            .subscriptions
+            .iter()
+            .any(|count| count.load(Ordering::Relaxed) > 0)
+            || self.channels.all.receiver_count() > 0
     }
 }
 
 impl GossipEventSink for EventBus {
     fn has_subscribers(&self) -> bool {
         EventBus::has_subscribers(self)
+    }
+
+    fn has_subscribers_for(&self, kind: GossipEventKind) -> bool {
+        EventBus::has_subscribers_for(self, gossip_event_topic(kind))
     }
 
     fn emit(&self, event: GossipEvent) {
@@ -913,6 +1376,22 @@ impl GossipEventSink for EventBus {
             },
         };
         EventBus::emit(self, event);
+    }
+}
+
+/// The topic a [`GossipEvent`] of `kind` goes out on: the one
+/// [`GossipEventSink::emit`]'s conversion gives its [`ChainEvent`].
+fn gossip_event_topic(kind: GossipEventKind) -> Topic {
+    match kind {
+        GossipEventKind::ExecutionPayloadGossip => Topic::ExecutionPayloadGossip,
+        GossipEventKind::ExecutionPayloadBid => Topic::ExecutionPayloadBid,
+        GossipEventKind::PayloadAttestationMessage => Topic::PayloadAttestationMessage,
+        GossipEventKind::ProposerPreferences => Topic::ProposerPreferences,
+        GossipEventKind::SingleAttestation => Topic::SingleAttestation,
+        GossipEventKind::VoluntaryExit => Topic::VoluntaryExit,
+        GossipEventKind::ProposerSlashing => Topic::ProposerSlashing,
+        GossipEventKind::AttesterSlashing => Topic::AttesterSlashing,
+        GossipEventKind::BlsToExecutionChange => Topic::BlsToExecutionChange,
     }
 }
 
@@ -1090,7 +1569,11 @@ impl ChainEvents {
         block_root: H256,
         verdict: PayloadStatusEnum,
     ) {
-        if !self.bus.has_subscribers() {
+        if !self.bus.has_subscribers_for(Topic::ExecutionPayload)
+            && !self
+                .bus
+                .has_subscribers_for(Topic::ExecutionPayloadAvailable)
+        {
             return;
         }
         self.bus
@@ -1117,7 +1600,9 @@ impl ChainEvents {
         block: &SignedBeaconBlock,
         announcement: BlockAnnouncement,
     ) {
-        if announcement == BlockAnnouncement::Silent || !self.bus.has_subscribers() {
+        if announcement == BlockAnnouncement::Silent
+            || !self.bus.has_subscribers_for(Topic::BlockGossip)
+        {
             return;
         }
         let slot = block.slot();
@@ -1134,7 +1619,7 @@ impl ChainEvents {
     /// Lean `attestation`: a single vote that passed validation and signature
     /// verification. The ~3 KB XMSS signature is not carried.
     pub(crate) fn publish_lean_attestation(&self, attestation: &SignedAttestation) {
-        if !self.bus.has_subscribers() {
+        if !self.bus.has_subscribers_for(Topic::Attestation) {
             return;
         }
         self.bus.emit(ChainEvent::Attestation {
@@ -1156,7 +1641,7 @@ impl ChainEvents {
     /// conditions. Behind the subscriber check, since building the payload
     /// clones the attestation.
     pub(crate) fn publish_beacon_aggregate(&self, aggregate: &SignedAggregateAndProof) {
-        if !self.bus.has_subscribers() {
+        if !self.bus.has_subscribers_for(Topic::Attestation) {
             return;
         }
         let attestation = BeaconAttestationEvent::from(aggregate);
@@ -1164,9 +1649,20 @@ impl ChainEvents {
             .emit(ChainEvent::BeaconAttestation(Box::new(attestation)));
     }
 
-    /// Whether anyone is listening: see [`EventBus::has_subscribers`].
-    pub(crate) fn has_subscribers(&self) -> bool {
-        self.bus.has_subscribers()
+    /// Whether anything would receive a `topic` event: see
+    /// [`EventBus::has_subscribers_for`].
+    pub(crate) fn has_subscribers_for(&self, topic: Topic) -> bool {
+        self.bus.has_subscribers_for(topic)
+    }
+
+    /// Whether anything listens for `payload_attributes`: a subscription
+    /// naming that topic, or an every-event receiver, never a subscriber to
+    /// other topics alone. The one answer the payload attributes' guards
+    /// read: whether to compute them for a listener when no payload build
+    /// needs them, and whether to publish an event at once or hold it for
+    /// the first listener.
+    pub(crate) fn listens_for_payload_attributes(&self) -> bool {
+        self.has_subscribers_for(Topic::PayloadAttributes)
     }
 
     /// Beacon `payload_attributes`.
@@ -1807,6 +2303,539 @@ mod tests {
         bus.emit(head_event(1));
     }
 
+    fn attestation_event(slot: u64) -> ChainEvent {
+        ChainEvent::Attestation {
+            validator_id: slot,
+            data: test_attestation_data(slot),
+        }
+    }
+
+    /// What a subscription holds right now, without waiting.
+    fn poll_now(subscription: &mut TopicSubscription) -> Poll<Option<Received>> {
+        subscription.poll_recv(&mut Context::from_waker(std::task::Waker::noop()))
+    }
+
+    /// Every event a subscription holds right now, in the order it hands
+    /// them out, gaps as `Err`.
+    fn drain_now(subscription: &mut TopicSubscription) -> Vec<Result<ChainEvent, u64>> {
+        std::iter::from_fn(|| match poll_now(subscription) {
+            Poll::Ready(Some(Received::Event(event))) => Some(Ok(event.event().clone())),
+            Poll::Ready(Some(Received::Lagged(skipped))) => Some(Err(skipped)),
+            Poll::Ready(None) | Poll::Pending => None,
+        })
+        .collect()
+    }
+
+    fn slot_of(event: &ChainEvent) -> u64 {
+        match event {
+            ChainEvent::Head { slot, .. }
+            | ChainEvent::Block { slot, .. }
+            | ChainEvent::Attestation {
+                data: AttestationData { slot, .. },
+                ..
+            } => *slot,
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    /// The index is each topic's position in `Topic::ALL`, which is not
+    /// declaration order; the compile-time check says the same.
+    #[test]
+    fn every_topic_indexes_its_own_channel() {
+        for (position, topic) in Topic::ALL.iter().enumerate() {
+            assert_eq!(topic.index(), position, "{topic:?}");
+        }
+        assert_eq!(Topic::PayloadAttributes.index(), 17);
+        assert_eq!(Topic::SingleAttestation.index(), 9);
+    }
+
+    /// The frame is the event's whole SSE frame, encoded and framed once
+    /// however many times (or by however many subscribers) it is asked for.
+    #[test]
+    fn an_event_is_framed_once_with_its_topic_and_payload() {
+        let bus = EventBus::new(4);
+        let mut first = bus.subscribe_topics(&[Topic::Head]);
+        let mut second = bus.subscribe_topics(&[Topic::Head]);
+        bus.emit(head_event(7));
+        let (Poll::Ready(Some(Received::Event(a))), Poll::Ready(Some(Received::Event(b)))) =
+            (poll_now(&mut first), poll_now(&mut second))
+        else {
+            panic!("both subscribers hold the head event");
+        };
+        let encodings = AtomicUsize::new(0);
+        let encode = |event: &ChainEvent| {
+            encodings.fetch_add(1, Ordering::Relaxed);
+            serde_json::to_string(event).ok()
+        };
+        let frames = [
+            a.sse_frame_with(encode).unwrap(),
+            a.sse_frame_with(encode).unwrap(),
+            b.sse_frame_with(encode).unwrap(),
+        ];
+        assert_eq!(encodings.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&frames[0], &frames[1]) && Arc::ptr_eq(&frames[0], &frames[2]));
+
+        let json = serde_json::to_string(&head_event(7)).unwrap();
+        let expected = format!("event: head\ndata: {json}\n\n");
+        assert_eq!(&*frames[0], expected.as_bytes());
+    }
+
+    /// A payload with line breaks is split into `data:` lines at each one,
+    /// the break kept, as axum's `Event::data` splits it; an empty payload
+    /// writes no `data:` line; and a payload that does not encode has no
+    /// frame, every time it is asked for.
+    #[test]
+    fn a_frame_splits_a_payload_at_its_line_breaks() {
+        assert_eq!(
+            sse_frame("head", "a\nb\r\nc\rd"),
+            b"event: head\ndata: a\ndata: b\rdata: \ndata: c\rdata: d\n\n"
+        );
+        assert_eq!(
+            sse_frame("head", "a\n"),
+            b"event: head\ndata: a\ndata: \n\n"
+        );
+        assert_eq!(sse_frame("head", ""), b"event: head\n\n");
+
+        let unencodable = SharedEvent::new(head_event(1), 0);
+        assert!(unencodable.sse_frame_with(|_| None).is_none());
+        assert!(
+            unencodable
+                .sse_frame_with(|_| Some("late".into()))
+                .is_none(),
+            "the failure is kept"
+        );
+    }
+
+    /// Counts how many times it was woken.
+    struct CountingWaker(AtomicUsize);
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A flood on one topic, past its channel's capacity, makes that topic's
+    /// own subscriber lag and leaves a subscriber to another topic untouched:
+    /// never woken, nothing to hand out, no gap, and its next event on time.
+    #[test]
+    fn a_flood_on_one_topic_never_reaches_another_topics_subscriber() {
+        let capacity = 4;
+        let bus = EventBus::new(capacity);
+        let mut head = bus.subscribe_topics(&[Topic::Head]);
+        let mut attestations = bus.subscribe_topics(&[Topic::Attestation]);
+        let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        assert!(
+            head.poll_recv(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        for slot in 0..(capacity as u64 * 2) {
+            bus.emit(attestation_event(slot));
+        }
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0, "head was never woken");
+
+        assert!(poll_now(&mut head).is_pending(), "nothing for head");
+        let flooded = drain_now(&mut attestations);
+        assert!(matches!(flooded.first(), Some(&Err(skipped)) if skipped == capacity as u64));
+        assert_eq!(flooded.len(), 1 + capacity);
+
+        assert!(
+            head.poll_recv(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        bus.emit(head_event(9));
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "woken by its own topic");
+        let delivered = drain_now(&mut head);
+        assert_eq!(delivered.len(), 1);
+        assert!(matches!(delivered[0], Ok(ChainEvent::Head { slot: 9, .. })));
+    }
+
+    /// Across its topics a subscription hands events out in the order the
+    /// bus emitted them, whichever topic it names first, and a topic named
+    /// twice is subscribed once.
+    #[test]
+    fn a_subscription_keeps_the_emission_order_across_its_topics() {
+        let bus = EventBus::new(16);
+        let mut both = bus.subscribe_topics(&[Topic::Head, Topic::Block, Topic::Head]);
+        bus.emit(ChainEvent::Block {
+            slot: 1,
+            block: H256::ZERO,
+        });
+        bus.emit(head_event(2));
+        bus.emit(head_event(3));
+        bus.emit(ChainEvent::Block {
+            slot: 4,
+            block: H256::ZERO,
+        });
+
+        let topics: Vec<(Topic, u64)> = drain_now(&mut both)
+            .into_iter()
+            .map(|event| {
+                let event = event.expect("no gap");
+                (event.topic(), slot_of(&event))
+            })
+            .collect();
+        assert_eq!(
+            topics,
+            [
+                (Topic::Block, 1),
+                (Topic::Head, 2),
+                (Topic::Head, 3),
+                (Topic::Block, 4),
+            ]
+        );
+    }
+
+    /// How many `block`/`head` pairs a [`spawn_pair_publisher`] emits.
+    const PUBLISHED_PAIRS: u64 = 1_000_000;
+
+    /// A publisher on its own thread emitting, for each slot from one to
+    /// [`PUBLISHED_PAIRS`], a `block` and then its `head`, at most one pair
+    /// ahead of the slot [`PairOrder`] last reported consumed, so no channel
+    /// lags and the `block` often lands just as the subscription polls. It gives up once the consumer is gone.
+    fn spawn_pair_publisher(
+        bus: EventBus,
+        consumed: Arc<AtomicU64>,
+    ) -> std::thread::JoinHandle<()> {
+        const MAX_PAIRS_AHEAD: u64 = 1;
+        std::thread::spawn(move || {
+            for slot in 1..=PUBLISHED_PAIRS {
+                while slot > consumed.load(Ordering::Acquire) + MAX_PAIRS_AHEAD {
+                    if Arc::strong_count(&consumed) == 1 {
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+                bus.emit(ChainEvent::Block {
+                    slot,
+                    block: H256::ZERO,
+                });
+                bus.emit(head_event(slot));
+            }
+        })
+    }
+
+    /// Checks a [`spawn_pair_publisher`]'s events arrive as it emitted them:
+    /// each slot's `block`, then its `head`, slot after slot.
+    struct PairOrder {
+        last_block: u64,
+        last_head: u64,
+        consumed: Arc<AtomicU64>,
+    }
+
+    impl PairOrder {
+        fn new() -> Self {
+            Self {
+                last_block: 0,
+                last_head: 0,
+                consumed: Arc::new(AtomicU64::new(0)),
+            }
+        }
+
+        fn done(&self) -> bool {
+            self.last_head == PUBLISHED_PAIRS
+        }
+
+        fn check(&mut self, received: Received) {
+            let event = match received {
+                Received::Event(event) => event,
+                Received::Lagged(skipped) => panic!("lagged by {skipped}"),
+            };
+            match *event.event() {
+                ChainEvent::Block { slot, .. } => {
+                    assert_eq!(slot, self.last_head + 1, "block {slot} out of order");
+                    self.last_block = slot;
+                }
+                ChainEvent::Head { slot, .. } => {
+                    assert_eq!(
+                        slot, self.last_block,
+                        "head {slot} handed out before its block"
+                    );
+                    self.last_head = slot;
+                    self.consumed.store(slot, Ordering::Release);
+                }
+                ref other => panic!("unexpected event: {other:?}"),
+            }
+        }
+    }
+
+    /// A publisher's `block` is never handed out after the `head` it emitted
+    /// next, even when the `block` lands while the subscription is between
+    /// its two topics: found empty on the `block` channel, then the `head`
+    /// already waiting on the next one. Polled in a tight loop, so that
+    /// window is hit often.
+    #[test]
+    fn a_publishers_block_is_never_handed_out_after_its_head() {
+        let bus = EventBus::new(64);
+        let mut subscription = bus.subscribe_topics(&[Topic::Block, Topic::Head]);
+        let mut order = PairOrder::new();
+        let publisher = spawn_pair_publisher(bus, Arc::clone(&order.consumed));
+        while !order.done() {
+            match poll_now(&mut subscription) {
+                Poll::Ready(Some(received)) => order.check(received),
+                Poll::Ready(None) => panic!("the bus closed early"),
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+        publisher.join().expect("the publisher finished");
+    }
+
+    /// The same order on a runtime, where every receive spends the task's
+    /// cooperative budget and the loop yields whenever it runs out. The
+    /// exact case of a receive taking the last of it is pinned by
+    /// `a_receive_on_the_last_unit_of_budget_still_merges_in_order`.
+    #[tokio::test]
+    async fn a_publishers_block_is_never_handed_out_after_its_head_on_a_runtime() {
+        let bus = EventBus::new(64);
+        let mut subscription = bus.subscribe_topics(&[Topic::Block, Topic::Head]);
+        let mut order = PairOrder::new();
+        let publisher = spawn_pair_publisher(bus, Arc::clone(&order.consumed));
+        while !order.done() {
+            let received = subscription.recv().await.expect("the bus closed early");
+            order.check(received);
+        }
+        publisher.join().expect("the publisher finished");
+    }
+
+    /// More events than tokio's cooperative budget lets one task poll receive.
+    const BUDGET_BURNER_EVENTS: u64 = 512;
+
+    /// A receiver whose channel already holds `count` events (its sender
+    /// returned, to keep the channel open).
+    fn receiver_holding(count: u64) -> (broadcast::Sender<SharedEvent>, TopicReceiver) {
+        let (tx, rx) = broadcast::channel(count as usize);
+        for seq in 0..count {
+            assert!(tx.send(SharedEvent::new(head_event(seq), seq)).is_ok());
+        }
+        (tx, TopicReceiver::new(rx))
+    }
+
+    /// Receive from `receiver` until it stops filling, which with events
+    /// still waiting means the task's cooperative budget is spent, or until
+    /// `limit` events were received. Returns how many it received.
+    fn receive_up_to(receiver: &mut TopicReceiver, cx: &mut Context<'_>, limit: u64) -> u64 {
+        let mut received = 0;
+        while received < limit
+            && receiver.poll_fill(cx).is_none()
+            && receiver.peeked.take().is_some()
+        {
+            received += 1;
+        }
+        received
+    }
+
+    /// [`receive_up_to`] with no limit: spends the task's whole budget.
+    fn spend_budget(receiver: &mut TopicReceiver, cx: &mut Context<'_>) -> u64 {
+        receive_up_to(receiver, cx, u64::MAX)
+    }
+
+    /// The topic and slot of the event `poll_recv` answers with, which must
+    /// be one.
+    fn next_event(subscription: &mut TopicSubscription, cx: &mut Context<'_>) -> (Topic, u64) {
+        match subscription.poll_recv(cx) {
+            Poll::Ready(Some(Received::Event(event))) => {
+                (event.event().topic(), slot_of(event.event()))
+            }
+            _ => panic!("an event is waiting"),
+        }
+    }
+
+    /// A receive that takes the last unit of the task's cooperative budget
+    /// still reads every topic: neither pass runs out of budget halfway, so
+    /// it answers with the earliest event rather than `Pending` or a `head`
+    /// ahead of its `block`. The next receive, with the budget spent,
+    /// yields, and the task resumes in order on a fresh budget.
+    #[tokio::test]
+    async fn a_receive_on_the_last_unit_of_budget_still_merges_in_order() {
+        let bus = EventBus::new(16);
+        let mut both = bus.subscribe_topics(&[Topic::Block, Topic::Head]);
+        for slot in [1, 2] {
+            bus.emit(ChainEvent::Block {
+                slot,
+                block: H256::ZERO,
+            });
+            bus.emit(head_event(slot));
+        }
+        let (_tx, mut burner) = receiver_holding(BUDGET_BURNER_EVENTS);
+        let budget = std::future::poll_fn(|cx| Poll::Ready(spend_budget(&mut burner, cx))).await;
+        assert!(
+            (2..BUDGET_BURNER_EVENTS / 2).contains(&budget),
+            "budget {budget} measured"
+        );
+        // A fresh poll, so a fresh budget of the size just measured.
+        tokio::task::yield_now().await;
+        std::future::poll_fn(|cx| {
+            let left = 1;
+            assert_eq!(receive_up_to(&mut burner, cx, budget - left), budget - left);
+            assert_eq!(next_event(&mut both, cx), (Topic::Block, 1));
+            assert!(both.poll_recv(cx).is_pending(), "the budget is spent");
+            Poll::Ready(())
+        })
+        .await;
+        let mut rest = Vec::new();
+        for _ in 0..3 {
+            let Some(Received::Event(event)) = both.recv().await else {
+                panic!("an event is waiting");
+            };
+            rest.push((event.event().topic(), slot_of(event.event())));
+        }
+        assert_eq!(
+            rest,
+            [(Topic::Head, 1), (Topic::Block, 2), (Topic::Head, 2)]
+        );
+    }
+
+    /// A loop receiving from two topics that never run dry yields to the
+    /// executor once its cooperative budget is spent, so another task on a
+    /// single-threaded runtime gets to run. Without the budget gate, a spent
+    /// budget only made a receive read the topic it had just taken from as
+    /// empty while the other held an event, so the second look, outside the
+    /// budget, always found the next one and the loop never yielded.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_receive_loop_over_busy_topics_lets_other_tasks_run() {
+        let backlog = 64;
+        let bus = EventBus::new(backlog as usize * 2);
+        let mut both = bus.subscribe_topics(&[Topic::Block, Topic::Head]);
+        for slot in 0..backlog {
+            bus.emit(ChainEvent::Block {
+                slot,
+                block: H256::ZERO,
+            });
+            bus.emit(head_event(slot));
+        }
+        let sibling_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sibling = tokio::spawn({
+            let sibling_ran = Arc::clone(&sibling_ran);
+            async move { sibling_ran.store(true, Ordering::Release) }
+        });
+        let mut next_slot = backlog;
+        let mut received = 0;
+        let (mut last_block, mut last_head) = (None, None);
+        while !sibling_ran.load(Ordering::Acquire) {
+            assert!(
+                received < BUDGET_BURNER_EVENTS * 8,
+                "{received} receives and the loop never yielded"
+            );
+            let Some(Received::Event(event)) = both.recv().await else {
+                panic!("the backlog never runs dry or lags");
+            };
+            received += 1;
+            // Put one back on the topic just read, keeping both backlogged.
+            match *event.event() {
+                ChainEvent::Block { slot, .. } => {
+                    assert_eq!(last_head.map_or(0, |head| head + 1), slot, "in order");
+                    last_block = Some(slot);
+                    bus.emit(ChainEvent::Block {
+                        slot: next_slot,
+                        block: H256::ZERO,
+                    });
+                }
+                ChainEvent::Head { slot, .. } => {
+                    assert_eq!(last_block, Some(slot), "a head after its block");
+                    last_head = Some(slot);
+                    bus.emit(head_event(next_slot));
+                    next_slot += 1;
+                }
+                ref other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        sibling.await.expect("the sibling finished");
+    }
+
+    /// Once a task has spent its cooperative budget, a receive answers
+    /// `Pending` with events still waiting; the recheck's receive, outside
+    /// the budget, still gets the next one.
+    #[tokio::test]
+    async fn a_recheck_receives_past_a_spent_budget() {
+        let (_tx, mut receiver) = receiver_holding(BUDGET_BURNER_EVENTS);
+        std::future::poll_fn(|cx| {
+            let received = spend_budget(&mut receiver, cx);
+            assert!(received < BUDGET_BURNER_EVENTS, "the budget ran out first");
+            assert_eq!(receiver.poll_fill_unconstrained(cx), None, "no gap");
+            let next = receiver.peeked.take().expect("received past the budget");
+            assert_eq!(next.seq(), received);
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    /// High-rate topics get the bus's whole capacity, the rest at most
+    /// `LOW_RATE_TOPIC_CAPACITY`, and a bus smaller than that keeps its own
+    /// capacity on every topic.
+    #[test]
+    fn low_rate_topics_hold_at_most_their_own_capacity() {
+        let bus = EventBus::new(LOW_RATE_TOPIC_CAPACITY * 2);
+        let mut head = bus.subscribe_topics(&[Topic::Head]);
+        let mut attestations = bus.subscribe_topics(&[Topic::Attestation]);
+        let emitted = LOW_RATE_TOPIC_CAPACITY as u64 + 10;
+        for slot in 0..emitted {
+            bus.emit(head_event(slot));
+            bus.emit(attestation_event(slot));
+        }
+        assert!(matches!(drain_now(&mut head).first(), Some(&Err(10))));
+        let attestations = drain_now(&mut attestations);
+        assert_eq!(
+            attestations.len() as u64,
+            emitted,
+            "no gap: {attestations:?}"
+        );
+
+        assert_eq!(Topic::Head.channel_capacity(2), 2);
+        assert_eq!(Topic::Attestation.channel_capacity(2), 2);
+        // A zero capacity is taken as one rather than refused.
+        let tiny = EventBus::new(0);
+        let mut head = tiny.subscribe_topics(&[Topic::Head]);
+        tiny.emit(head_event(1));
+        assert_eq!(drain_now(&mut head).len(), 1);
+    }
+
+    /// A subscription counts only for the topics it names, and only while
+    /// it lives; an every-event receiver counts for every topic.
+    #[test]
+    fn subscribers_are_counted_per_topic_while_they_live() {
+        let bus = EventBus::new(4);
+        assert!(!bus.has_subscribers());
+        let head = bus.subscribe_topics(&[Topic::Head]);
+        assert!(bus.has_subscribers());
+        assert!(bus.has_subscribers_for(Topic::Head));
+        assert!(!bus.has_subscribers_for(Topic::Attestation));
+        drop(head);
+        assert!(!bus.has_subscribers());
+        assert!(!bus.has_subscribers_for(Topic::Head));
+
+        let every = bus.subscribe();
+        assert!(bus.has_subscribers_for(Topic::Attestation));
+        drop(every);
+        assert!(!bus.has_subscribers_for(Topic::Attestation));
+    }
+
+    /// Without a subscriber to its topic, an event is never built into a
+    /// shared event: no sequence number is taken for it.
+    #[test]
+    fn an_event_nobody_subscribed_to_takes_no_sequence_number() {
+        let bus = EventBus::new(4);
+        let mut head = bus.subscribe_topics(&[Topic::Head]);
+        bus.emit(attestation_event(1));
+        bus.emit(head_event(2));
+        let Poll::Ready(Some(Received::Event(event))) = poll_now(&mut head) else {
+            panic!("the head event");
+        };
+        assert_eq!(event.seq(), 0);
+    }
+
+    /// Once every sender is gone, a subscription hands out what it still
+    /// holds and then ends.
+    #[tokio::test]
+    async fn a_subscription_ends_with_the_bus() {
+        let bus = EventBus::new(4);
+        let mut head = bus.subscribe_topics(&[Topic::Head]);
+        bus.emit(head_event(1));
+        drop(bus);
+        assert!(matches!(head.recv().await, Some(Received::Event(_))));
+        assert!(head.recv().await.is_none());
+    }
+
     #[test]
     fn topic_maps_every_variant() {
         let block = H256::ZERO;
@@ -2349,6 +3378,103 @@ mod tests {
                 Topic::VoluntaryExit,
                 Topic::AttesterSlashing,
             ]
+        );
+    }
+
+    /// One gossip event of every kind, each operation included.
+    fn one_gossip_event_of_each_kind() -> Vec<GossipEvent> {
+        let indexed = || electra::IndexedAttestation {
+            attesting_indices: Default::default(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        vec![
+            GossipEvent::ExecutionPayloadGossip {
+                slot: 10,
+                builder_index: 42,
+                block_hash: root(PAYLOAD_HASH),
+                block_root: root(BLOCK),
+            },
+            GossipEvent::ExecutionPayloadBid(Box::default()),
+            GossipEvent::ProposerPreferences(Box::default()),
+            GossipEvent::PayloadAttestationMessage(gloas::PayloadAttestationMessage {
+                validator_index: 1,
+                data: Default::default(),
+                signature: Default::default(),
+            }),
+            GossipEvent::SingleAttestation(Box::new(electra::SingleAttestation {
+                committee_index: 1,
+                attester_index: 2,
+                data: Default::default(),
+                signature: Default::default(),
+            })),
+            GossipEvent::Operation(Box::new(BeaconOperation::VoluntaryExit(Default::default()))),
+            GossipEvent::Operation(Box::new(BeaconOperation::ProposerSlashing(
+                Default::default(),
+            ))),
+            GossipEvent::Operation(Box::new(BeaconOperation::AttesterSlashing(
+                electra::AttesterSlashing {
+                    attestation_1: indexed(),
+                    attestation_2: indexed(),
+                },
+            ))),
+            GossipEvent::Operation(Box::new(BeaconOperation::BlsToExecutionChange(
+                capella::SignedBLSToExecutionChange {
+                    message: capella::BLSToExecutionChange {
+                        validator_index: 1,
+                        from_bls_pubkey: Default::default(),
+                        to_execution_address: Default::default(),
+                    },
+                    signature: Default::default(),
+                },
+            ))),
+        ]
+    }
+
+    /// The sink's per-kind answer is the bus's for the topic the event of
+    /// that kind actually goes out on: a subscriber to exactly that topic
+    /// receives the event, and makes `has_subscribers_for` say yes for that
+    /// kind and no other. An every-event subscriber makes it yes for all, and
+    /// a subscriber to an unrelated topic (`head`) for none, though
+    /// `has_subscribers` still says yes.
+    #[tokio::test]
+    async fn the_sink_answers_per_kind_for_the_topic_each_event_goes_out_on() {
+        let events = one_gossip_event_of_each_kind();
+        for event in &events {
+            let bus = EventBus::new(8);
+            let sink: &dyn GossipEventSink = &bus;
+            let topic = gossip_event_topic(event.kind());
+            let mut subscription = bus.subscribe_topics(&[topic]);
+            for other in &events {
+                assert_eq!(
+                    sink.has_subscribers_for(other.kind()),
+                    other.kind() == event.kind(),
+                    "{:?} asked while subscribed to {topic:?}",
+                    other.kind()
+                );
+            }
+            sink.emit(event.clone());
+            let Some(Received::Event(received)) = subscription.recv().await else {
+                panic!("expected the {:?} event", event.kind());
+            };
+            assert_eq!(received.topic(), topic);
+        }
+
+        let bus = EventBus::new(8);
+        let sink: &dyn GossipEventSink = &bus;
+        let _head = bus.subscribe_topics(&[Topic::Head]);
+        assert!(sink.has_subscribers());
+        assert!(
+            events
+                .iter()
+                .all(|event| !sink.has_subscribers_for(event.kind())),
+            "a head subscriber wants none of them"
+        );
+        let _all = bus.subscribe();
+        assert!(
+            events
+                .iter()
+                .all(|event| sink.has_subscribers_for(event.kind()))
         );
     }
 

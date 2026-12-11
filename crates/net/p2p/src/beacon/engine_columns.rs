@@ -1,6 +1,9 @@
 //! Data column sidecars this node built from its own execution client's blob
 //! pool (`engine_getBlobsV2`), handed over by the chain actor with
-//! `SidecarOrigin::ExecutionLayer`.
+//! `SidecarOrigin::ExecutionLayer`, or rebuilt from half of a block's columns
+//! by a supernode, handed over with `SidecarOrigin::Reconstruction`. Both are
+//! exposed "as if received over the network", so both take the path below;
+//! only their counters and log lines differ ([`BuiltHere`]).
 //!
 //! The fulu p2p spec says a client that takes blobs from its local execution
 //! layer MUST behave as if the sidecar had arrived by gossip. In particular it
@@ -78,13 +81,43 @@ impl PublishedColumns {
     }
 }
 
+/// How this node came to hold the columns [`publish_and_forward`] exposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuiltHere {
+    /// From the execution client's blobs (`engine_getBlobsV2`).
+    ExecutionLayer,
+    /// Rebuilt from at least half of the block's stored columns.
+    Reconstruction,
+}
+
+impl BuiltHere {
+    fn count(self, result: &str, count: u64) {
+        match self {
+            Self::ExecutionLayer => metrics::inc_data_columns_from_execution_layer(result, count),
+            Self::Reconstruction => metrics::inc_data_columns_from_reconstruction(result, count),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ExecutionLayer => "Execution-layer",
+            Self::Reconstruction => "Reconstructed",
+        }
+    }
+}
+
 /// Record each sidecar in the seen cache, publish the newly recorded ones on
 /// their subnets, and hand them to the chain actor.
-pub(crate) fn publish_and_forward(server: &mut P2PServer, sidecars: Vec<DataColumnSidecar>) {
+pub(crate) fn publish_and_forward(
+    server: &mut P2PServer,
+    sidecars: Vec<DataColumnSidecar>,
+    built: BuiltHere,
+) {
     let Some(beacon) = server.wire.beacon() else {
         error!(
             columns = sidecars.len(),
-            "Execution-layer columns reached a lean node; dropping them"
+            source = built.label(),
+            "Columns built by this node reached a lean node; dropping them"
         );
         return;
     };
@@ -171,20 +204,21 @@ pub(crate) fn publish_and_forward(server: &mut P2PServer, sidecars: Vec<DataColu
             no_digest = unpublished,
             already_seen,
             not_custody,
-            "Execution-layer data columns"
+            "{} data columns",
+            built.label()
         );
     }
-    metrics::inc_data_columns_from_execution_layer("published", published);
-    metrics::inc_data_columns_from_execution_layer("no_digest", unpublished);
-    metrics::inc_data_columns_from_execution_layer("already_seen", already_seen);
-    metrics::inc_data_columns_from_execution_layer("not_custody", not_custody);
+    built.count("published", published);
+    built.count("no_digest", unpublished);
+    built.count("already_seen", already_seen);
+    built.count("not_custody", not_custody);
 
     if forwarded.is_empty() {
         return;
     }
     if let Some(blockchain) = &server.blockchain {
         let _ = blockchain.new_data_column_sidecars(forwarded).inspect_err(
-            |err| error!(%err, "Failed to hand the execution-layer columns to the chain"),
+            |err| error!(%err, source = built.label(), "Failed to hand columns built here to the chain"),
         );
     }
 }
@@ -240,11 +274,49 @@ mod tests {
     async fn newly_seen_custody_columns_are_forwarded_in_one_batch_and_recorded() {
         let (mut server, chain) = server_custodying(&[1, 2]).await;
 
-        publish_and_forward(&mut server, vec![sidecar(1), sidecar(2)]);
+        publish_and_forward(
+            &mut server,
+            vec![sidecar(1), sidecar(2)],
+            BuiltHere::ExecutionLayer,
+        );
 
         assert_eq!(forwarded_indices(&chain), [vec![1, 2]]);
         assert!(server.seen_columns.contains(SLOT, PROPOSER, 1));
         assert!(server.seen_columns.contains(SLOT, PROPOSER, 2));
+    }
+
+    /// A supernode's reconstructed columns take the execution layer's path:
+    /// recorded as seen, published on their subnets, forwarded in one batch,
+    /// and counted under their own source.
+    #[tokio::test]
+    async fn reconstructed_columns_are_recorded_published_and_forwarded() {
+        let custody: Vec<u64> = (0..128).collect();
+        let (mut server, chain) = server_custodying(&custody).await;
+        let (swarm_handle, mut commands) = SwarmHandle::capturing();
+        server.swarm_handle = swarm_handle;
+        let published_before = reconstruction_count("published");
+
+        publish_and_forward(
+            &mut server,
+            vec![sidecar(64), sidecar(127)],
+            BuiltHere::Reconstruction,
+        );
+
+        assert_eq!(forwarded_indices(&chain), [vec![64, 127]]);
+        assert!(server.seen_columns.contains(SLOT, PROPOSER, 64));
+        assert!(server.seen_columns.contains(SLOT, PROPOSER, 127));
+        let mut published = 0;
+        while let Ok(command) = commands.try_recv() {
+            if matches!(command, SwarmCommand::Publish { .. }) {
+                published += 1;
+            }
+        }
+        assert_eq!(published, 2);
+        assert_eq!(reconstruction_count("published"), published_before + 2);
+    }
+
+    fn reconstruction_count(result: &str) -> u64 {
+        metrics::data_columns_from_reconstruction_total(result)
     }
 
     /// What goes on the wire is what gossip validation decodes: the fulu
@@ -262,7 +334,11 @@ mod tests {
         };
         let digest = beacon.digest_for_slot(SLOT);
 
-        publish_and_forward(&mut server, vec![sidecar(1), sidecar(2), sidecar(9)]);
+        publish_and_forward(
+            &mut server,
+            vec![sidecar(1), sidecar(2), sidecar(9)],
+            BuiltHere::ExecutionLayer,
+        );
 
         let mut published = Vec::new();
         while let Ok(command) = commands.try_recv() {
@@ -291,7 +367,11 @@ mod tests {
         server.swarm_handle = swarm_handle;
         assert!(server.seen_columns.record(SLOT, PROPOSER, 1));
 
-        publish_and_forward(&mut server, vec![sidecar(1), sidecar(2)]);
+        publish_and_forward(
+            &mut server,
+            vec![sidecar(1), sidecar(2)],
+            BuiltHere::ExecutionLayer,
+        );
 
         assert_eq!(forwarded_indices(&chain), [vec![1, 2]]);
         let mut published = 0;
@@ -314,7 +394,7 @@ mod tests {
         let (swarm_handle, mut commands) = SwarmHandle::capturing();
         server.swarm_handle = swarm_handle;
 
-        publish_and_forward(&mut server, vec![sidecar(1)]);
+        publish_and_forward(&mut server, vec![sidecar(1)], BuiltHere::ExecutionLayer);
 
         let Ok(SwarmCommand::Publish { topic, data, .. }) = commands.try_recv() else {
             panic!("column 1 is new and custodied, so it is published");
@@ -366,8 +446,16 @@ mod tests {
             )
         };
 
-        publish_and_forward(&mut server, vec![gloas_sidecar(1), gloas_sidecar(9)]);
-        publish_and_forward(&mut server, vec![gloas_sidecar(1)]);
+        publish_and_forward(
+            &mut server,
+            vec![gloas_sidecar(1), gloas_sidecar(9)],
+            BuiltHere::ExecutionLayer,
+        );
+        publish_and_forward(
+            &mut server,
+            vec![gloas_sidecar(1)],
+            BuiltHere::ExecutionLayer,
+        );
 
         assert!(server.seen_block_columns.contains(root, 1));
         assert!(!server.seen_block_columns.contains(root, 9));
@@ -389,7 +477,11 @@ mod tests {
     async fn a_column_outside_the_custody_set_is_dropped_and_not_recorded() {
         let (mut server, chain) = server_custodying(&[1]).await;
 
-        publish_and_forward(&mut server, vec![sidecar(1), sidecar(9)]);
+        publish_and_forward(
+            &mut server,
+            vec![sidecar(1), sidecar(9)],
+            BuiltHere::ExecutionLayer,
+        );
 
         assert_eq!(forwarded_indices(&chain), [vec![1]]);
         assert!(!server.seen_columns.contains(SLOT, PROPOSER, 9));
@@ -399,7 +491,7 @@ mod tests {
     async fn a_batch_with_nothing_new_sends_the_chain_nothing() {
         let (mut server, chain) = server_custodying(&[1]).await;
 
-        publish_and_forward(&mut server, vec![sidecar(9)]);
+        publish_and_forward(&mut server, vec![sidecar(9)], BuiltHere::ExecutionLayer);
 
         assert!(forwarded_indices(&chain).is_empty());
     }

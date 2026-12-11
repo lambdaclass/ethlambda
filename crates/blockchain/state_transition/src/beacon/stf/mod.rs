@@ -147,6 +147,7 @@ impl OwnedBlockCaches {
     }
 }
 
+// spec-ref: phase0/beacon-chain.md#state_transition
 /// Applies a signed block to the state.
 ///
 /// With `validate_result` set, the proposer's signature and the block's committed
@@ -353,6 +354,7 @@ fn proposer_signature_set(
     bls::SignatureSet::single(&proposer, signing_root, signature)
 }
 
+// spec-ref: phase0/beacon-chain.md#process_slots
 /// Advances the state to `slot`, running epoch processing at each boundary and
 /// upgrading the state's shape at each fork boundary crossed.
 ///
@@ -440,6 +442,8 @@ fn upgrade_at_fork_boundary(state: &mut BeaconState, config: &Config) -> Result<
     Ok(())
 }
 
+// spec-ref: phase0/beacon-chain.md#process_slot
+// spec-ref: gloas/beacon-chain.md#process_slot
 /// Records the outgoing slot's state and block roots.
 ///
 /// The `latest_block_header.state_root` fixup is the resolution of a

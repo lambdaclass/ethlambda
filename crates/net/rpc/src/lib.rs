@@ -181,9 +181,39 @@ async fn serve(
     app: Router,
     shutdown: CancellationToken,
 ) -> Result<(), std::io::Error> {
-    let addr = SocketAddr::new(address, port);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(address, port)).await?;
+    serve_listener(listener, app, shutdown).await
+}
+
+/// [`serve`] on a listener already bound, which is what lets a test serve on
+/// a port the system picked.
+///
+/// Every accepted connection gets `TCP_NODELAY`: an API answer is usually one
+/// small write, and Nagle's algorithm would hold it back waiting for the
+/// client's delayed ACK, adding up to tens of milliseconds to a read that
+/// took a fraction of one. Through axum's [`ListenerExt::tap_io`], so accept
+/// errors keep axum's own handling (retried, with a pause on resource
+/// exhaustion such as running out of file descriptors).
+///
+/// Each connection speaks HTTP/1.1, or HTTP/2 over cleartext when the client
+/// opens with HTTP/2's preface (prior knowledge, `h2c`): a validator client
+/// can then multiplex its duty requests over one connection.
+///
+/// [`ListenerExt::tap_io`]: axum::serve::ListenerExt::tap_io
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: CancellationToken,
+) -> Result<(), std::io::Error> {
+    use axum::serve::ListenerExt as _;
+
+    let addr = listener.local_addr()?;
     tracing::info!(%addr, "HTTP server listening");
+    let listener = listener.tap_io(|stream| {
+        let _ = stream
+            .set_nodelay(true)
+            .inspect_err(|err| tracing::debug!(%err, "Setting TCP_NODELAY failed"));
+    });
     let app = app.layer(Extension(events::ShutdownSignal::of(&shutdown)));
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
@@ -682,6 +712,10 @@ pub(crate) mod test_utils {
         /// When set, the attestation, aggregate, bid and payload attestation
         /// publishes fail as a stopped actor would.
         pub(crate) fail_publishes: std::sync::atomic::AtomicBool,
+        /// How many of the next attestation, aggregate, bid and payload
+        /// attestation publishes fail as a stopped actor's would, whatever
+        /// [`Self::fail_publishes`] says; each failure takes one off.
+        pub(crate) fail_next_publishes: std::sync::atomic::AtomicUsize,
         /// When set, `publish_beacon_block` fails as a stopped actor would.
         pub(crate) fail_blocks: std::sync::atomic::AtomicBool,
         pub(crate) envelopes: std::sync::Mutex<
@@ -714,12 +748,17 @@ pub(crate) mod test_utils {
     }
 
     impl RecordingNetwork {
-        /// A stopped actor's answer while [`Self::fail_publishes`] is set.
+        /// A stopped actor's answer while [`Self::fail_publishes`] is set, or
+        /// while [`Self::fail_next_publishes`] counts any left.
         fn refuse_if_failing(&self) -> Result<(), spawned_concurrency::error::ActorError> {
-            if self
-                .fail_publishes
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
+            use std::sync::atomic::Ordering;
+            let counted = self
+                .fail_next_publishes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if counted || self.fail_publishes.load(Ordering::Relaxed) {
                 return Err(spawned_concurrency::error::ActorError::ActorStopped);
             }
             Ok(())
@@ -1044,11 +1083,36 @@ pub(crate) mod test_utils {
         config: Config,
         genesis_time: u64,
     ) -> (Store, H256) {
+        beacon_store_on(
+            Arc::new(InMemoryBackend::default()),
+            state,
+            config,
+            genesis_time,
+        )
+    }
+
+    /// [`beacon_store_with_config`] on `backend`, which the caller keeps, so a
+    /// test can write rows the store's own API would never write (a block
+    /// row that no longer decodes, say).
+    pub(crate) fn beacon_store_with_config_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        state: BeaconState,
+        config: Config,
+    ) -> (Store, H256) {
+        beacon_store_on(backend, state, config, 1_606_824_023)
+    }
+
+    fn beacon_store_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        state: BeaconState,
+        config: Config,
+        genesis_time: u64,
+    ) -> (Store, H256) {
         let slot = state.slot();
         let block = phase0_beacon_block(slot, H256::ZERO);
         let root = block.message_hash_tree_root();
         let mut store = Store::init_beacon(
-            Arc::new(InMemoryBackend::default()),
+            backend,
             genesis_time,
             config,
             root,
@@ -1251,12 +1315,20 @@ pub(crate) mod test_utils {
     }
 
     pub(crate) fn beacon_fixture(anchor_slot: u64) -> BeaconFixture {
+        beacon_fixture_on(Arc::new(InMemoryBackend::default()), anchor_slot)
+    }
+
+    /// [`beacon_fixture`] on a backend the caller keeps, to edit its rows.
+    pub(crate) fn beacon_fixture_on(
+        backend: Arc<dyn StorageBackend>,
+        anchor_slot: u64,
+    ) -> BeaconFixture {
         let anchor_block = phase0_beacon_block(anchor_slot, H256::ZERO);
         let anchor_root = anchor_block.message_hash_tree_root();
         let anchor_state = phase0_beacon_state(anchor_slot, H256::ZERO);
 
         let mut store = Store::init_beacon(
-            Arc::new(InMemoryBackend::default()),
+            backend,
             1_606_824_023,
             Config::mainnet(),
             anchor_root,
@@ -1302,6 +1374,23 @@ pub(crate) mod test_utils {
             head_slot,
         }
     }
+
+    /// Deletes every block summary row (`beacon_api/v1/block/<root>`), leaving
+    /// the blocks as a directory written before the index has them: stored,
+    /// but answered from the block row alone.
+    pub(crate) fn forget_block_summaries(backend: &dyn StorageBackend) {
+        // `ethlambda_storage::beacon_api_index`'s key prefix for summaries;
+        // `0` is the byte after `/`, so the range covers exactly those rows.
+        let mut batch = backend.begin_write().unwrap();
+        batch
+            .delete_range(
+                Table::Metadata,
+                b"beacon_api/v1/block/",
+                b"beacon_api/v1/block0",
+            )
+            .unwrap();
+        batch.commit().unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1316,6 +1405,54 @@ mod tests {
     use tower::ServiceExt;
 
     use super::test_utils::create_test_state;
+
+    /// The listener `serve` runs answers HTTP/1.1 and HTTP/2 over cleartext
+    /// (prior knowledge) alike, and a cancelled token stops it through the
+    /// graceful path, with both clients' connections still open, rather than
+    /// at the drain deadline.
+    #[tokio::test]
+    async fn serve_answers_http1_and_h2c_and_stops_on_cancel() {
+        let listener = tokio::net::TcpListener::bind((IpAddr::from([127, 0, 0, 1]), 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn(serve_listener(listener, app, shutdown.clone()));
+        let url = format!("http://{addr}/ping");
+
+        let http1 = reqwest::Client::builder().http1_only().build().unwrap();
+        let h2c = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        for (client, version) in [
+            (&http1, reqwest::Version::HTTP_11),
+            (&h2c, reqwest::Version::HTTP_2),
+        ] {
+            // Twice each, so the second request rides the kept-alive
+            // connection the first one opened.
+            for _ in 0..2 {
+                let response = client.get(&url).send().await.unwrap();
+                assert_eq!(response.version(), version);
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.text().await.unwrap(), "pong");
+            }
+        }
+
+        let started = std::time::Instant::now();
+        shutdown.cancel();
+        let served = tokio::time::timeout(HTTP_DRAIN_TIMEOUT / 2, server)
+            .await
+            .expect("graceful shutdown finishes well inside the drain deadline")
+            .unwrap();
+        assert!(served.is_ok(), "{served:?}");
+        assert!(started.elapsed() < HTTP_DRAIN_TIMEOUT / 2);
+
+        let refused = reqwest::Client::new().get(&url).send().await;
+        assert!(refused.is_err(), "the listener is closed: {refused:?}");
+        drop((http1, h2c));
+    }
 
     #[tokio::test]
     async fn test_get_latest_justified_checkpoint() {

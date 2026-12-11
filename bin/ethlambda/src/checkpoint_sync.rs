@@ -268,6 +268,8 @@ pub enum CheckpointSyncError {
 /// transfer within the time limit.
 pub(crate) fn build_client() -> Result<Client, CheckpointSyncError> {
     Ok(Client::builder()
+        // rustls, not whatever backend reqwest's unified features pick (#944).
+        .use_rustls_tls()
         .connect_timeout(CHECKPOINT_CONNECT_TIMEOUT)
         .read_timeout(CHECKPOINT_READ_TIMEOUT)
         .build()?)

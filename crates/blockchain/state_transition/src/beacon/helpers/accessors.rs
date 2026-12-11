@@ -14,7 +14,8 @@ use rayon::prelude::*;
 // is unaffected by its move to `ethlambda-storage`; see [`CommitteeCacheExt`]
 // below for what this crate still contributes.
 pub use ethlambda_storage::{
-    ActiveBalanceCache, ActiveBalanceKey, CommitteeCache, Lookup, PubkeyIndexCache, ShufflingKey,
+    ActiveBalanceCache, ActiveBalanceKey, AttesterDutyIndex, CommitteeCache, Lookup,
+    PubkeyIndexCache, ShufflingKey,
 };
 
 use crate::beacon::bls::{AggregatePubkey, CommitteeKeySums, IndexedPubkey};
@@ -107,6 +108,7 @@ pub fn get_validator_churn_limit(state: &BeaconState, config: &Config) -> u64 {
         .max(active / config.churn_limit_quotient)
 }
 
+// spec-ref: phase0/beacon-chain.md#get_seed
 /// The seed for `epoch` and `domain_type`.
 ///
 /// The mix is read from far enough back that the seed for an epoch is fixed
@@ -341,6 +343,18 @@ pub trait CommitteeCacheExt {
     /// times the sums alone: the committees are the shuffling every
     /// attestation of the epoch needs anyway, warm or not.
     fn warm_key_sums(&self, state: &BeaconState, epoch: Epoch);
+
+    /// `epoch`'s attester index as `state` names it: each validator's
+    /// committee and position, built from the resident committees the first
+    /// time it is asked for and shared on the shuffling's key, as the
+    /// committees are.
+    ///
+    /// Never derives the committees: the caller asks for them first
+    /// ([`Self::committees`]), which leaves them resident. `None` for an
+    /// epoch `state` cannot key, a shuffling evicted between the two calls,
+    /// or one too large to pack (see [`AttesterDutyIndex::new`]); the caller
+    /// then scans the committees it already holds, which answers the same.
+    fn attester_index(&self, state: &BeaconState, epoch: Epoch) -> Option<Arc<AttesterDutyIndex>>;
 }
 
 impl CommitteeCacheExt for CommitteeCache {
@@ -390,6 +404,10 @@ impl CommitteeCacheExt for CommitteeCache {
             let _timing = crate::metrics::time_key_sums_warm();
             build_committee_key_sums(state, &committees, epoch)
         });
+    }
+
+    fn attester_index(&self, state: &BeaconState, epoch: Epoch) -> Option<Arc<AttesterDutyIndex>> {
+        self.get_or_init_attester_index(shuffling_key(state, epoch)?)
     }
 }
 
@@ -582,6 +600,18 @@ pub trait PubkeyIndexCacheExt {
     /// does no scan.
     fn verified_index(&self, state: &BeaconState, pubkey: &BlsPubkey) -> Option<ValidatorIndex>;
 
+    /// [`Self::verified_index`] for every key of `pubkeys`, in order: the
+    /// table is brought up to `state`'s registry length once, then the keys
+    /// are looked up under one read lock per [`PUBKEY_LOOKUP_CHUNK`] of them,
+    /// with no allocation per key. `None` where no candidate survives, which
+    /// is not proof the key is absent: the caller finds those with one
+    /// registry pass, and records what it finds ([`PubkeyIndexCache::insert`]).
+    fn verified_indices(
+        &self,
+        state: &BeaconState,
+        pubkeys: &[&BlsPubkey],
+    ) -> Vec<Option<ValidatorIndex>>;
+
     /// The index holding `pubkey` in `state`, exactly as a position search of
     /// the registry would answer: the cache when it verifies, otherwise that
     /// search, whose answer is then recorded in the table
@@ -591,26 +621,60 @@ pub trait PubkeyIndexCacheExt {
     fn validator_index(&self, state: &BeaconState, pubkey: &BlsPubkey) -> Option<ValidatorIndex>;
 }
 
+/// How many pubkeys [`PubkeyIndexCacheExt::verified_indices`] looks up per
+/// hold of the table's read lock. A request can name the whole registry by
+/// pubkey, and a write (block import's ingest of new validators) waits for
+/// every read hold to end, so the hold is bounded to this many lookups, each
+/// a binary search and one verifying tree descent, rather than spanning the
+/// whole batch.
+pub const PUBKEY_LOOKUP_CHUNK: usize = 1024;
+
+/// Brings `cache` up to `state`'s registry length: the positions it has not
+/// ingested yet are scanned outside its lock, and `extend` skips whatever a
+/// racing caller ingested first. The first call on a fresh table ingests the
+/// whole registry once.
+fn cover_registry(cache: &PubkeyIndexCache, state: &BeaconState) {
+    let covered = cache.covered_len();
+    if state.validator_count() > covered {
+        let tail: Vec<u64> = state
+            .iter_validators_from(covered)
+            .map(|validator| PubkeyIndexCache::key_of(&validator.pubkey))
+            .collect();
+        cache.extend(covered, &tail);
+    }
+}
+
+/// Whether `state`'s validator at `index` holds `pubkey`: the check every
+/// candidate the table answers passes before it is believed.
+fn holds_pubkey(state: &BeaconState, index: u64, pubkey: &BlsPubkey) -> bool {
+    index < state.validator_count() as u64
+        && state
+            .validator(index)
+            .is_ok_and(|validator| validator.pubkey == *pubkey)
+}
+
 impl PubkeyIndexCacheExt for PubkeyIndexCache {
     fn verified_index(&self, state: &BeaconState, pubkey: &BlsPubkey) -> Option<ValidatorIndex> {
-        let count = state.validator_count();
-        let covered = self.covered_len();
-        if count > covered {
-            // Scanned outside the table's lock; `extend` skips whatever a
-            // racing caller already ingested. The first call on a fresh table
-            // ingests the whole registry once.
-            let tail: Vec<u64> = state
-                .iter_validators_from(covered)
-                .map(|validator| PubkeyIndexCache::key_of(&validator.pubkey))
-                .collect();
-            self.extend(covered, &tail);
+        cover_registry(self, state);
+        self.find_candidate(pubkey, |index| holds_pubkey(state, index, pubkey))
+    }
+
+    fn verified_indices(
+        &self,
+        state: &BeaconState,
+        pubkeys: &[&BlsPubkey],
+    ) -> Vec<Option<ValidatorIndex>> {
+        cover_registry(self, state);
+        let mut found = Vec::with_capacity(pubkeys.len());
+        for chunk in pubkeys.chunks(PUBKEY_LOOKUP_CHUNK) {
+            // Only the state is read under the lock, never this cache again.
+            self.with_reader(|reader| {
+                found.extend(chunk.iter().map(|pubkey| {
+                    reader.find_candidate(pubkey, |index| holds_pubkey(state, index, pubkey))
+                }));
+            });
         }
-        self.candidates(pubkey).into_iter().find(|index| {
-            *index < count as u64
-                && state
-                    .validator(*index)
-                    .is_ok_and(|validator| validator.pubkey == *pubkey)
-        })
+        found
     }
 
     fn validator_index(&self, state: &BeaconState, pubkey: &BlsPubkey) -> Option<ValidatorIndex> {
@@ -1353,6 +1417,56 @@ mod tests {
         assert_eq!(cache.verified_index(&state, &twin), Some(10));
         assert_eq!(cache.validator_index(&state, &first), Some(2));
         assert_eq!(cache.validator_index(&state, &twin), Some(10));
+    }
+
+    /// The batch answers what one lookup per key answers, in order and with
+    /// repeats kept: a candidate from another fork refused, a prefix twin
+    /// placed, an absent key `None`, and a batch longer than one chunk read
+    /// across several holds of the lock with nothing dropped at the seams.
+    #[test]
+    fn a_batch_of_lookups_agrees_with_one_lookup_per_key() {
+        let mut ours = with_validators(16);
+        let first = pubkey_at(&ours, 2);
+        let mut twin = first;
+        twin.0[47] ^= 0xFF;
+        append_validator(&mut ours, twin);
+        let cache = PubkeyIndexCache::default();
+        // Fed first by a fork where index 4 holds a different key.
+        let mut other_fork = ours.clone();
+        let foreign = BlsPubkey([0xCD; 48]);
+        other_fork.validator_mut(4).unwrap().pubkey = foreign;
+        cache.verified_index(&other_fork, &foreign);
+
+        let absent = BlsPubkey([0xEE; 48]);
+        let own = pubkey_at(&ours, 4);
+        let mut keys: Vec<BlsPubkey> = vec![first, twin, foreign, absent, own, first];
+        keys.extend((0..PUBKEY_LOOKUP_CHUNK as u64 + 5).map(|i| pubkey_at(&ours, i % 17)));
+        let refs: Vec<&BlsPubkey> = keys.iter().collect();
+
+        let batched = cache.verified_indices(&ours, &refs);
+        let single: Vec<Option<u64>> = keys
+            .iter()
+            .map(|key| cache.verified_index(&ours, key))
+            .collect();
+        assert_eq!(batched, single);
+        assert_eq!(
+            &batched[..6],
+            &[Some(2), Some(16), None, None, None, Some(2)]
+        );
+        assert!(cache.verified_indices(&ours, &[]).is_empty());
+    }
+
+    /// A batch on a fresh table ingests the registry first, as one lookup
+    /// does, so it answers from the cache with no scan of its own.
+    #[test]
+    fn a_batch_covers_the_registry_before_looking_up() {
+        let state = with_validators(12);
+        let cache = PubkeyIndexCache::default();
+        let keys: Vec<BlsPubkey> = (0..12).map(|i| pubkey_at(&state, i)).collect();
+        let refs: Vec<&BlsPubkey> = keys.iter().collect();
+        let found = cache.verified_indices(&state, &refs);
+        assert_eq!(cache.covered_len(), 12);
+        assert_eq!(found, (0..12).map(Some).collect::<Vec<_>>());
     }
 
     #[test]

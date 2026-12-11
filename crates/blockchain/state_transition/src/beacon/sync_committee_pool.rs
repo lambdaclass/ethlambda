@@ -115,54 +115,59 @@ impl SyncCommitteePool {
     /// set, or the messages alone when no contribution is held. `None` when
     /// neither exists. When the signatures cannot be combined, the held
     /// contribution alone.
+    ///
+    /// Aggregates while the caller holds the pool's lock; a caller that does
+    /// not need that should take [`Self::snapshot_contribution`] under the
+    /// lock and aggregate after releasing it.
     pub fn contribution(
         &self,
         slot: Slot,
         beacon_block_root: Root,
         subcommittee_index: u64,
     ) -> Option<SyncCommitteeContribution> {
+        self.snapshot_contribution(slot, beacon_block_root, subcommittee_index)
+            .aggregate()
+    }
+
+    /// What [`Self::contribution`] combines for `(slot, beacon_block_root,
+    /// subcommittee_index)`, copied out so the BLS aggregation runs after the
+    /// pool's lock is released ([`ContributionSnapshot::aggregate`]): the
+    /// held contribution, and the signature of every position a message
+    /// filled.
+    pub fn snapshot_contribution(
+        &self,
+        slot: Slot,
+        beacon_block_root: Root,
+        subcommittee_index: u64,
+    ) -> ContributionSnapshot {
         let key = (beacon_block_root, subcommittee_index);
         let held = self
             .contributions
             .get(&slot)
-            .and_then(|by_key| by_key.get(&key));
-        let messages = self.messages.get(&slot).and_then(|by_key| by_key.get(&key));
-
-        let mut contribution = held.cloned().unwrap_or_else(|| SyncCommitteeContribution {
+            .and_then(|by_key| by_key.get(&key))
+            .cloned();
+        let messages = self
+            .messages
+            .get(&slot)
+            .and_then(|by_key| by_key.get(&key))
+            .map(|signatures| {
+                signatures
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, signature)| {
+                        signature.map(|signature| (position, signature))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        ContributionSnapshot {
             slot,
             beacon_block_root,
             subcommittee_index,
-            aggregation_bits: Default::default(),
-            signature: BlsSignature::default(),
-        });
-        let mut signatures: Vec<BlsSignature> =
-            held.map(|held| held.signature).into_iter().collect();
-        let held_signatures = signatures.len();
-        for (position, signature) in messages.into_iter().flatten().enumerate() {
-            let Some(signature) = signature else { continue };
-            if contribution.aggregation_bits.get(position).unwrap_or(true) {
-                continue;
-            }
-            contribution
-                .aggregation_bits
-                .set(position, true)
-                .expect("the position is below the subcommittee size");
-            signatures.push(*signature);
+            held,
+            messages,
         }
-        if signatures.is_empty() {
-            return None;
-        }
-        if signatures.len() > held_signatures {
-            match bls::aggregate(&signatures) {
-                Ok(signature) => contribution.signature = signature,
-                // A pooled signature that fails to combine is not expected, since
-                // everything pooled was verified. Fall back to what was held.
-                Err(_) => return held.cloned(),
-            }
-        }
-        Some(contribution)
     }
-
     /// The aggregate for a block at `slot + 1` whose parent is
     /// `beacon_block_root`: per subcommittee, [`Self::contribution`]'s bits at
     /// `subcommittee * SYNC_SUBCOMMITTEE_SIZE + i`, the signatures combined.
@@ -201,9 +206,94 @@ impl SyncCommitteePool {
     }
 
     /// Drop every slot before `slot`.
+    ///
+    /// Every insert calls this, so when nothing is older than `slot` (every
+    /// insert of a slot but its first) it returns after reading each map's
+    /// first key, without splitting either map. Judged from the oldest slot
+    /// held, never from the slot last pruned at, so a message for an older
+    /// slot inserted since is still dropped.
     pub fn prune_before(&mut self, slot: Slot) {
+        if !holds_slot_before(&self.messages, slot) && !holds_slot_before(&self.contributions, slot)
+        {
+            return;
+        }
         self.messages = self.messages.split_off(&slot);
         self.contributions = self.contributions.split_off(&slot);
+    }
+}
+
+/// One contribution's worth of the pool, copied out by
+/// [`SyncCommitteePool::snapshot_contribution`] so the BLS aggregation that
+/// turns it into a contribution runs without the pool's lock.
+#[derive(Debug, Clone)]
+pub struct ContributionSnapshot {
+    slot: Slot,
+    beacon_block_root: Root,
+    subcommittee_index: u64,
+    /// The held contribution with the most participants.
+    held: Option<SyncCommitteeContribution>,
+    /// Every position a pooled message filled, with its signature, in
+    /// position order.
+    messages: Vec<(usize, BlsSignature)>,
+}
+
+impl ContributionSnapshot {
+    /// The contribution, exactly as [`SyncCommitteePool::contribution`]
+    /// answers: the held one extended by every message at a position it does
+    /// not set, or the messages alone. Aggregates BLS signatures, so call it
+    /// off the lock and off an async worker.
+    pub fn aggregate(self) -> Option<SyncCommitteeContribution> {
+        let held = self.held;
+        let mut contribution = held.clone().unwrap_or_else(|| SyncCommitteeContribution {
+            slot: self.slot,
+            beacon_block_root: self.beacon_block_root,
+            subcommittee_index: self.subcommittee_index,
+            aggregation_bits: Default::default(),
+            signature: BlsSignature::default(),
+        });
+        let mut signatures: Vec<BlsSignature> = held
+            .as_ref()
+            .map(|held| held.signature)
+            .into_iter()
+            .collect();
+        let held_signatures = signatures.len();
+        for (position, signature) in self.messages {
+            if contribution.aggregation_bits.get(position).unwrap_or(true) {
+                continue;
+            }
+            contribution
+                .aggregation_bits
+                .set(position, true)
+                .expect("the position is below the subcommittee size");
+            signatures.push(signature);
+        }
+        if signatures.is_empty() {
+            return None;
+        }
+        if signatures.len() > held_signatures {
+            match bls::aggregate(&signatures) {
+                Ok(signature) => contribution.signature = signature,
+                // A pooled signature that fails to combine is not expected,
+                // since everything pooled was verified. Fall back to what was
+                // held.
+                Err(_) => return held,
+            }
+        }
+        Some(contribution)
+    }
+}
+
+/// Whether `by_slot` holds anything for a slot before `slot`: its first key,
+/// the oldest.
+fn holds_slot_before<V>(by_slot: &BTreeMap<Slot, V>, slot: Slot) -> bool {
+    by_slot.keys().next().is_some_and(|&oldest| oldest < slot)
+}
+
+impl SyncCommitteePool {
+    /// Whether nothing is held, for tests.
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.messages.is_empty() && self.contributions.is_empty()
     }
 }
 
@@ -449,5 +539,73 @@ mod tests {
         pool.insert_message(&newer, &seats);
         assert!(pool.sync_aggregate(SLOT, root()).is_none());
         assert!(pool.sync_aggregate(newer.slot, root()).is_some());
+    }
+
+    /// A contribution copied out under the lock aggregates, after the pool
+    /// has moved on, to what the pool itself answered when it was copied:
+    /// messages alone, a held contribution extended by them, and nothing at
+    /// all for a key with neither.
+    #[test]
+    fn a_contribution_snapshot_aggregates_like_the_pool() {
+        let state = state_with_committees(sync_committee_size_for_tests());
+        let mut pool = SyncCommitteePool::default();
+        let (first, seats) = message_for(&state, 0, root());
+        let (second, second_seats) = message_for(&state, 1, root());
+        let subcommittee = seats[0].0;
+        pool.insert_message(&first, &seats);
+        let alone = pool.snapshot_contribution(SLOT, root(), subcommittee);
+        let expected = pool.contribution(SLOT, root(), subcommittee).unwrap();
+        pool.insert_message(&second, &second_seats);
+        assert_eq!(
+            alone.aggregate(),
+            Some(expected),
+            "the later message is not in it"
+        );
+
+        let held = pool_contribution(&[(&first, &seats)], subcommittee);
+        let mut with_held = SyncCommitteePool::default();
+        with_held.insert_contribution(held);
+        with_held.insert_message(&second, &second_seats);
+        assert_eq!(
+            with_held
+                .snapshot_contribution(SLOT, root(), subcommittee)
+                .aggregate(),
+            with_held.contribution(SLOT, root(), subcommittee)
+        );
+        assert!(
+            pool.snapshot_contribution(SLOT, Root::repeat_byte(3), subcommittee)
+                .aggregate()
+                .is_none()
+        );
+    }
+
+    /// The prune returns early only when nothing older than its slot is
+    /// held, judged from the oldest slot held rather than the slot it last
+    /// ran at: a message for an older slot inserted after a prune is still
+    /// dropped by the next prune at the same slot, and so is a contribution.
+    #[test]
+    fn an_older_message_inserted_after_a_prune_is_dropped_by_the_next_one() {
+        let state = state_with_committees(sync_committee_size_for_tests());
+        let mut pool = SyncCommitteePool::default();
+        let (message, seats) = message_for(&state, 0, root());
+        let mut newer = message.clone();
+        newer.slot = SLOT + 20;
+        assert!(pool.insert_message(&newer, &seats));
+        pool.prune_before(newer.slot);
+        assert!(pool.sync_aggregate(newer.slot, root()).is_some());
+
+        // Its own insert prunes before `SLOT - RETAINED_SLOTS` only.
+        assert!(pool.insert_message(&message, &seats));
+        let contribution = pool.contribution(SLOT, root(), seats[0].0).unwrap();
+        assert!(pool.insert_contribution(contribution));
+        assert!(pool.sync_aggregate(SLOT, root()).is_some());
+
+        pool.prune_before(newer.slot);
+        assert!(pool.sync_aggregate(SLOT, root()).is_none());
+        assert!(pool.contribution(SLOT, root(), seats[0].0).is_none());
+        assert!(pool.sync_aggregate(newer.slot, root()).is_some());
+
+        pool.prune_before(newer.slot + 1);
+        assert!(pool.is_empty());
     }
 }

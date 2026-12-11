@@ -19,7 +19,7 @@ use serde::{Serialize, ser::Error as _};
 
 use crate::{
     beacon::{
-        ApiError, Envelope, accepted_encoding, admission::RpcAdmission, encoded_response,
+        ApiError, Envelope, Flagged, accepted_encoding, admission::RpcAdmission, encoded_response,
         to_json_bytes,
     },
     shared::{
@@ -78,9 +78,11 @@ impl Serialize for BlockAttestations<'_> {
     }
 }
 
-/// Run `answer`, which reads and decodes a block, on the blocking pool under
-/// the API's job gate: every route here decodes the whole block, which can
-/// run to megabytes, and none of it runs on the async runtime.
+/// Run `answer`, which reads a block, on the blocking pool under the API's
+/// job gate: every route here but `/root` reads the whole block, which can
+/// run to megabytes, and decodes it (all but the SSZ block, served as
+/// stored), and `/root` decodes one too for a block the summary index does
+/// not cover yet, so none of it runs on the async runtime.
 async fn on_blocking_pool<F>(admission: Option<Extension<RpcAdmission>>, answer: F) -> Response
 where
     F: FnOnce() -> Response + Send + 'static,
@@ -174,8 +176,8 @@ fn blinded_block_body(
 
 /// Resolve `block_id` and load the block it names.
 ///
-/// Shared by both handlers here and by `headers.rs`, so the id semantics are
-/// written once.
+/// Shared by every handler here that needs the whole block, so the id
+/// semantics are written once.
 pub(crate) fn load(store: &Store, block_id: &str) -> Result<(H256, SignedBeaconBlock), ApiError> {
     let id = BlockId::parse(block_id)?;
     let root = id.resolve_beacon(store)?;
@@ -187,6 +189,32 @@ pub(crate) fn load(store: &Store, block_id: &str) -> Result<(H256, SignedBeaconB
         })?
         .ok_or(ApiError::NotFound("block not found"))?;
     Ok((root, block))
+}
+
+/// Resolve `block_id` and read the slot and fork of the block it names, off
+/// its summary row (`Store::api_indexed_block_summary`, ~200 bytes), the
+/// block decoded only when the index does not cover it yet. For a handler
+/// that needs nothing else of the block: decoding one runs to megabytes.
+/// A root that names no stored block is a `404` either way.
+pub(crate) fn locate(store: &Store, block_id: &str) -> Result<(H256, u64, ForkName), ApiError> {
+    let root = BlockId::parse(block_id)?.resolve_beacon(store)?;
+    let read_failed = |err: ethlambda_storage::Error| {
+        tracing::warn!(%err, %root, "Reading a block for the Beacon API failed");
+        ApiError::Internal("store read failed")
+    };
+    match store
+        .api_indexed_block_summary(&root)
+        .map_err(read_failed)?
+    {
+        Some(summary) => Ok((root, summary.slot, summary.fork)),
+        None => {
+            let block = store
+                .get_signed_block(&root)
+                .map_err(read_failed)?
+                .ok_or(ApiError::NotFound("block not found"))?;
+            Ok((root, block.slot(), block.fork_name()))
+        }
+    }
 }
 
 async fn get_block(
@@ -206,29 +234,47 @@ async fn get_block(
 }
 
 fn block_response(store: &Store, block_id: &str, encoding: Encoding) -> Response {
+    if encoding == Encoding::Ssz {
+        return match load_ssz(store, block_id) {
+            Ok((fork, bytes)) => with_consensus_version(ssz_response(bytes), fork),
+            Err(err) => err.into_response(),
+        };
+    }
     let (root, block) = match load(store, block_id) {
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
     let fork = block.fork_name();
-
-    let response = match encoding {
-        Encoding::Ssz => ssz_response(block.to_ssz()),
-        Encoding::Json => {
-            let finalized = match is_finalized(store, root, block.slot()) {
-                Ok(finalized) => finalized,
-                Err(err) => return err.into_response(),
-            };
-            crate::json_response(Envelope {
-                version: fork.as_str(),
-                execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, root),
-                finalized,
-                data: block,
-            })
-        }
+    let finalized = match is_finalized(store, root, block.slot()) {
+        Ok(finalized) => finalized,
+        Err(err) => return err.into_response(),
     };
-
+    let response = crate::json_response(Envelope {
+        version: fork.as_str(),
+        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, root),
+        finalized,
+        data: block,
+    });
     with_consensus_version(response, fork)
+}
+
+/// Resolve `block_id` and read the block's SSZ as it is stored, with the fork
+/// its row is tagged with (`Store::get_signed_block_raw_ssz`).
+///
+/// The SSZ answer is the stored encoding itself, so it is served without
+/// encoding the block again: the same bytes `load` and `to_ssz()` would give.
+/// The store serves a row only once it decodes (a repeat read of a row it
+/// already decoded is a byte comparison), so a row whose tag does not name a
+/// beacon fork, or whose bytes do not decode, is a `500` here as on `load`.
+fn load_ssz(store: &Store, block_id: &str) -> Result<(ForkName, Vec<u8>), ApiError> {
+    let root = BlockId::parse(block_id)?.resolve_beacon(store)?;
+    store
+        .get_signed_block_raw_ssz(&root)
+        .map_err(|err| {
+            tracing::warn!(%err, %root, "Reading a block for the Beacon API failed");
+            ApiError::Internal("store read failed")
+        })?
+        .ok_or(ApiError::NotFound("block not found"))
 }
 
 async fn get_block_root(
@@ -239,21 +285,45 @@ async fn get_block_root(
     on_blocking_pool(admission, move || block_root_response(&store, &block_id)).await
 }
 
-fn block_root_response(store: &Store, block_id: &str) -> Response {
-    let (root, block) = match load(store, block_id) {
-        Ok(found) => found,
-        Err(err) => return err.into_response(),
-    };
-    let finalized = match is_finalized(store, root, block.slot()) {
-        Ok(finalized) => finalized,
-        Err(err) => return err.into_response(),
-    };
+/// The `data` of `GET /eth/v1/beacon/blocks/{block_id}/root`.
+#[derive(Serialize)]
+struct RootData {
+    root: H256,
+}
 
-    crate::json_response(serde_json::json!({
-        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, root),
-        "finalized": finalized,
-        "data": { "root": root },
-    }))
+fn block_root_response(store: &Store, block_id: &str) -> Response {
+    match block_root_body(store, block_id) {
+        Ok(body) => crate::beacon::body_response(body.into(), crate::JSON_CONTENT_TYPE),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// The root's answer needs nothing of the block but its slot (for
+/// `finalized`), so it is read off the block's summary row, ~200 bytes, and
+/// the block is decoded only when the index does not cover it yet. A root
+/// that names no stored block is a `404` either way.
+fn block_root_body(store: &Store, block_id: &str) -> Result<Vec<u8>, ApiError> {
+    let root = BlockId::parse(block_id)?.resolve_beacon(store)?;
+    let read_failed = |err: ethlambda_storage::Error| {
+        tracing::warn!(%err, %root, "Reading a block for the Beacon API failed");
+        ApiError::Internal("store read failed")
+    };
+    let slot = match store
+        .api_indexed_block_summary(&root)
+        .map_err(read_failed)?
+    {
+        Some(summary) => summary.slot,
+        None => store
+            .get_signed_block(&root)
+            .map_err(read_failed)?
+            .ok_or(ApiError::NotFound("block not found"))?
+            .slot(),
+    };
+    to_json_bytes(&Flagged {
+        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, root),
+        finalized: is_finalized(store, root, slot)?,
+        data: RootData { root },
+    })
 }
 
 /// Whether the block `root` at `slot` is finalized: at or below the finalized
@@ -504,6 +574,106 @@ mod tests {
             electra_block(false, 0),
             electra_block(true, 0),
         ]
+    }
+
+    /// The SSZ answer is the stored encoding served as it is: for a block of
+    /// every fork, byte for byte `to_ssz()` of the block, under its fork's
+    /// `Eth-Consensus-Version`, and the same bytes by root and by slot. A row
+    /// whose tag names no beacon fork (unknown, lean's, or no row bytes at
+    /// all) is a `500`, never bytes served under a guessed fork; the JSON
+    /// answer, which decodes, refuses the same rows.
+    #[tokio::test]
+    async fn an_ssz_block_is_its_stored_encoding_and_a_bad_tag_a_500() {
+        use ethlambda_storage::{StorageBackend, Table, backend::InMemoryBackend};
+        use ethlambda_types::beacon::containers::altair;
+        use libssz::SszEncode as _;
+        use std::sync::Arc;
+
+        const SSZ: &str = "application/octet-stream";
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::default());
+        let fixture = crate::test_utils::beacon_fixture_on(Arc::clone(&backend), ANCHOR_SLOT);
+        let mut store = fixture.store.clone();
+        let head = store.get_signed_block(&fixture.head_root).unwrap().unwrap();
+        let altair = SignedBeaconBlock::Altair(altair::SignedBeaconBlock {
+            message: altair::BeaconBlock {
+                slot: 70,
+                proposer_index: 3,
+                parent_root: H256::repeat_byte(1),
+                state_root: H256::repeat_byte(2),
+                body: altair::BeaconBlockBody::default(),
+            },
+            signature: Default::default(),
+        });
+        let gloas = crate::test_utils::gloas_beacon_block(
+            71,
+            H256::repeat_byte(1),
+            H256::repeat_byte(3),
+            H256::repeat_byte(4),
+        );
+        let mut blocks = vec![head, altair, gloas];
+        blocks.extend(payload_blocks());
+        let mut forks = std::collections::BTreeSet::new();
+        for block in &blocks {
+            let root = block.message_hash_tree_root();
+            if root != fixture.head_root {
+                store.insert_signed_block(root, block.clone()).unwrap();
+            }
+            let fork = block.fork_name();
+            forks.insert(fork);
+            let (status, headers, ssz) = send(
+                &store,
+                &format!("/eth/v2/beacon/blocks/0x{root:x}"),
+                Some(SSZ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{fork}");
+            assert_eq!(headers.get("eth-consensus-version").unwrap(), fork.as_str());
+            assert_eq!(
+                headers.get(axum::http::header::CONTENT_TYPE).unwrap(),
+                crate::SSZ_CONTENT_TYPE
+            );
+            assert_eq!(ssz.as_ref(), block.to_ssz().as_slice(), "{fork}");
+        }
+        assert_eq!(forks.len(), 8, "every beacon fork: {forks:?}");
+        let (status, headers, by_slot) = send(&store, "/eth/v2/beacon/blocks/65", Some(SSZ)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("eth-consensus-version").unwrap(), "phase0");
+        assert_eq!(by_slot.as_ref(), blocks[0].to_ssz().as_slice());
+
+        let absent = format!("/eth/v2/beacon/blocks/0x{:x}", H256::repeat_byte(0x99));
+        assert_eq!(
+            send(&store, &absent, Some(SSZ)).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        let head = format!("/eth/v2/beacon/blocks/0x{:x}", fixture.head_root);
+        let payload = blocks[0].to_ssz();
+        let unknown_tag = [&[0xee_u8][..], &payload].concat();
+        let lean_tag = [&[ForkName::Lean.selector()][..], &payload].concat();
+        for row in [unknown_tag, lean_tag, Vec::new()] {
+            let mut batch = backend.begin_write().unwrap();
+            batch
+                .put_batch(
+                    Table::BlockHeaders,
+                    vec![(fixture.head_root.to_ssz(), row.clone())],
+                )
+                .unwrap();
+            batch.commit().unwrap();
+            let (status, _, body) = send(&store, &head, Some(SSZ)).await;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{:?}: {}",
+                row.first(),
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(
+                send(&store, &head, None).await.0,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{:?}",
+                row.first()
+            );
+        }
     }
 
     #[tokio::test]

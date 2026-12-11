@@ -108,7 +108,20 @@ impl PayloadAttestationPool {
     }
 
     /// Drop every message for a slot before `slot`.
+    ///
+    /// Every insert calls this, so when nothing is older than `slot` it
+    /// returns after reading the oldest key, without splitting the map.
+    /// Judged from the oldest slot held, never from the slot last pruned at,
+    /// so a message for an older slot inserted since is still dropped.
     pub fn prune_before(&mut self, slot: Slot) {
+        if self
+            .messages
+            .keys()
+            .next()
+            .is_none_or(|&oldest| oldest >= slot)
+        {
+            return;
+        }
         self.messages = self.messages.split_off(&slot);
     }
 }
@@ -177,5 +190,24 @@ mod tests {
         pool.prune_before(6);
         assert_eq!(pool.all(None).len(), 1);
         assert!(pool.all(Some(5)).is_empty());
+    }
+
+    /// The prune returns early only when nothing older than its slot is
+    /// held, judged from the oldest slot held: a message for an older slot
+    /// inserted after a prune is still dropped by the next prune at the same
+    /// slot, and a prune with nothing older changes nothing.
+    #[test]
+    fn an_older_message_inserted_after_a_prune_is_dropped_by_the_next_one() {
+        let mut pool = PayloadAttestationPool::default();
+        pool.insert(message(1, 10, 1, true));
+        pool.prune_before(9);
+        assert_eq!(pool.all(None).len(), 1, "nothing older than 9 is held");
+
+        // Its own insert prunes before slot 3 only.
+        assert!(pool.insert(message(2, 4, 1, true)));
+        assert_eq!(pool.all(Some(4)).len(), 1);
+        pool.prune_before(9);
+        assert!(pool.all(Some(4)).is_empty());
+        assert_eq!(pool.all(Some(10)).len(), 1);
     }
 }

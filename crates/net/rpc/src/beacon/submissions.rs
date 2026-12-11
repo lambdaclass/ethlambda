@@ -152,6 +152,48 @@ pub(crate) enum Reservation {
     AlreadyPublished,
 }
 
+/// What [`SubmissionLedger::try_claim_prefix`] found for one message.
+#[derive(Debug)]
+pub(crate) enum TryClaim {
+    /// What [`SubmissionLedger::claim`] answers when it does not wait: a
+    /// fresh claim, the identical message already published, or a refusal.
+    Settled(Result<Reservation, &'static str>),
+    /// The identical message is being published by another request: only
+    /// [`SubmissionLedger::claim`], which waits for that to settle, can say
+    /// how this one goes.
+    InFlight,
+    /// The ledger holds as many claims of the kind as it may. Some of them
+    /// may be the caller's own, taken for earlier messages of its batch, and
+    /// one of those given back (a failed publish) makes room: only
+    /// [`SubmissionLedger::claim`], asked once the caller's earlier claims
+    /// have settled, can say whether this one is refused.
+    Full,
+}
+
+/// How many of a batch's messages, from the first, form its next run: the
+/// messages claimed together ([`SubmissionLedger::try_claim_prefix`]) and
+/// settled together, ended before the first one whose `(period, validator)`
+/// an earlier message of the run names. `keys` is each message's key, `None`
+/// for one that claims nothing, which never ends a run.
+///
+/// A repeated key waits for the run before it to settle, whatever its root:
+/// how the earlier message went (published, or refused and its key given
+/// back) decides how the repeat goes, as it would with one message handled
+/// at a time. Every run but an empty batch's holds at least one message.
+pub(crate) fn distinct_run_len(
+    keys: impl IntoIterator<Item = Option<(u64, ValidatorIndex)>>,
+) -> usize {
+    let mut seen = HashSet::new();
+    let mut len = 0;
+    for key in keys {
+        if key.is_some_and(|key| !seen.insert(key)) {
+            break;
+        }
+        len += 1;
+    }
+    len
+}
+
 /// What [`SubmissionLedger::claim_operation`] found.
 #[derive(Debug)]
 pub(crate) enum OperationClaim {
@@ -311,29 +353,63 @@ impl Claim {
     /// Record the claimed submission as published.
     pub(crate) fn commit(mut self) {
         let mut ledger = lock(&self.shared.ledger);
-        match &self.key {
-            ClaimKey::Message {
-                kind,
-                period,
-                validator,
-                root,
-            } => {
-                ledger
-                    .claims_mut(*kind)
-                    .held
-                    .insert((*period, *validator), Held::Published(*root));
-            }
-            ClaimKey::Operation { keys, operation } => {
-                for key in keys {
-                    ledger.operations_in_flight.remove(key);
-                }
-                ledger.operations.record(operation);
-                ledger.published_operations.insert(operation_id(operation));
-            }
-        }
+        record_commit(&mut ledger, &self.key);
         self.committed = true;
         drop(ledger);
         self.shared.settled.notify_waiters();
+    }
+}
+
+impl Claim {
+    /// [`Self::commit`] for every one of `claims`, under one lock of their
+    /// ledger and with one wake of its waiters, rather than one of each per
+    /// claim. Claims from another ledger (none, in practice) are committed
+    /// one by one.
+    pub(crate) fn commit_all(claims: Vec<Claim>) {
+        let Some(first) = claims.first() else {
+            return;
+        };
+        let shared = Arc::clone(&first.shared);
+        let mut others = Vec::new();
+        {
+            let mut ledger = lock(&shared.ledger);
+            for mut claim in claims {
+                if !Arc::ptr_eq(&claim.shared, &shared) {
+                    others.push(claim);
+                    continue;
+                }
+                record_commit(&mut ledger, &claim.key);
+                claim.committed = true;
+            }
+        }
+        shared.settled.notify_waiters();
+        for claim in others {
+            claim.commit();
+        }
+    }
+}
+
+/// What committing the claim on `key` records in `ledger`.
+fn record_commit(ledger: &mut Ledger, key: &ClaimKey) {
+    match key {
+        ClaimKey::Message {
+            kind,
+            period,
+            validator,
+            root,
+        } => {
+            ledger
+                .claims_mut(*kind)
+                .held
+                .insert((*period, *validator), Held::Published(*root));
+        }
+        ClaimKey::Operation { keys, operation } => {
+            for key in keys {
+                ledger.operations_in_flight.remove(key);
+            }
+            ledger.operations.record(operation);
+            ledger.published_operations.insert(operation_id(operation));
+        }
     }
 }
 
@@ -379,7 +455,9 @@ impl SubmissionLedger {
 
     /// What is held for `kind`'s `(period, validator)`, read before
     /// validating: the identical message (by `root`) already published, a
-    /// different one published, or nothing. Takes no claim.
+    /// different one published, or nothing. Takes no claim. One key's
+    /// [`Self::check_all`], which the handlers use for a whole batch.
+    #[cfg(test)]
     pub(crate) fn check(
         &self,
         kind: Kind,
@@ -387,12 +465,31 @@ impl SubmissionLedger {
         validator: ValidatorIndex,
         root: Root,
     ) -> Result<Reservation, &'static str> {
+        self.check_all(kind, [(period, validator, root)])
+            .pop()
+            .unwrap_or(Ok(Reservation::Fresh(None)))
+    }
+
+    /// [`Self::check`] for each of `keys` (`(period, validator, root)`), in
+    /// order, under one lock rather than one per message.
+    pub(crate) fn check_all(
+        &self,
+        kind: Kind,
+        keys: impl IntoIterator<Item = (u64, ValidatorIndex, Root)>,
+    ) -> Vec<Result<Reservation, &'static str>> {
         let ledger = lock(&self.0.ledger);
-        match ledger.claims(kind).held.get(&(period, validator)) {
-            Some(Held::Published(held)) if *held == root => Ok(Reservation::AlreadyPublished),
-            Some(Held::Published(_)) => Err(kind.already_published()),
-            Some(Held::InFlight(_)) | None => Ok(Reservation::Fresh(None)),
-        }
+        let claims = ledger.claims(kind);
+        keys.into_iter()
+            .map(
+                |(period, validator, root)| match claims.held.get(&(period, validator)) {
+                    Some(Held::Published(held)) if *held == root => {
+                        Ok(Reservation::AlreadyPublished)
+                    }
+                    Some(Held::Published(_)) => Err(kind.already_published()),
+                    Some(Held::InFlight(_)) | None => Ok(Reservation::Fresh(None)),
+                },
+            )
+            .collect()
     }
 
     /// Claim `kind`'s `(period, validator)` for a validated message, by
@@ -463,6 +560,93 @@ impl SubmissionLedger {
                 return Err(kind.still_in_flight());
             }
         }
+    }
+
+    /// [`Self::claim`] for `keys` (`(period, validator, root)`), in order,
+    /// under one lock and without ever waiting, up to the first key it
+    /// cannot answer without waiting: a batch's claims taken at once rather
+    /// than one lock per message.
+    ///
+    /// That key is the last answered, as [`TryClaim::InFlight`] (the
+    /// identical message held in flight for another request) or
+    /// [`TryClaim::Full`] (no room for another claim), and nothing after it
+    /// is claimed. The caller settles (commits, or drops) every claim this
+    /// call gave it first, then asks [`Self::claim`] for that key, so no
+    /// request ever waits on another while holding a claim the other may be
+    /// waiting on, and a claim given back by a failed publish earlier in the
+    /// batch is room for the next message, as it would be with one message
+    /// claimed at a time. Then it goes on with the keys after it.
+    ///
+    /// `keys` must name each `(period, validator)` once: a later message for
+    /// a key an earlier one claimed would find that claim in flight.
+    pub(crate) fn try_claim_prefix(
+        &self,
+        kind: Kind,
+        keys: impl IntoIterator<Item = (u64, ValidatorIndex, Root)>,
+    ) -> Vec<TryClaim> {
+        let mut ledger = lock(&self.0.ledger);
+        let claims = ledger.claims_mut(kind);
+        let mut answers = Vec::new();
+        for (period, validator, root) in keys {
+            claims.advance_to(period);
+            let answer = match claims.held.get(&(period, validator)) {
+                Some(Held::Published(held)) if *held == root => {
+                    TryClaim::Settled(Ok(Reservation::AlreadyPublished))
+                }
+                Some(Held::InFlight(held)) if *held == root => TryClaim::InFlight,
+                Some(_) => TryClaim::Settled(Err(kind.already_published())),
+                None if claims.held.len() >= kind.max_claims() => TryClaim::Full,
+                None => {
+                    claims
+                        .held
+                        .insert((period, validator), Held::InFlight(root));
+                    TryClaim::Settled(Ok(Reservation::Fresh(Some(Claim {
+                        shared: Arc::clone(&self.0),
+                        key: ClaimKey::Message {
+                            kind,
+                            period,
+                            validator,
+                            root,
+                        },
+                        committed: false,
+                    }))))
+                }
+            };
+            let stops = matches!(answer, TryClaim::InFlight | TryClaim::Full);
+            answers.push(answer);
+            if stops {
+                break;
+            }
+        }
+        answers
+    }
+
+    /// Fill `kind`'s records with `count` published messages at `period`,
+    /// for validators from `first_validator` on: a ledger near its bound
+    /// without a claim taken per message.
+    #[cfg(test)]
+    pub(crate) fn fill_for_test(
+        &self,
+        kind: Kind,
+        period: u64,
+        first_validator: ValidatorIndex,
+        count: usize,
+    ) {
+        let mut ledger = lock(&self.0.ledger);
+        let claims = ledger.claims_mut(kind);
+        claims.advance_to(period);
+        for validator in (first_validator..).take(count) {
+            claims
+                .held
+                .insert((period, validator), Held::Published(Root::ZERO));
+        }
+    }
+
+    /// How many more claims of `kind` the ledger takes before it is full.
+    #[cfg(test)]
+    pub(crate) fn room_for_test(&self, kind: Kind) -> usize {
+        kind.max_claims()
+            .saturating_sub(lock(&self.0.ledger).claims(kind).held.len())
     }
 
     /// Whether gossip's first-per-validator rule lets `operation` through,
@@ -865,5 +1049,153 @@ mod tests {
             Ok(OperationClaim::AlreadyPublished)
         ));
         assert!(ledger.claim_operation(&attester_slashing(&[5])).is_err());
+    }
+
+    /// The shape of each of `answers`, the fresh claims among them pushed
+    /// onto `claims`.
+    fn shapes(answers: Vec<TryClaim>, claims: &mut Vec<Claim>) -> Vec<&'static str> {
+        answers
+            .into_iter()
+            .map(|answer| match answer {
+                TryClaim::Settled(Ok(Reservation::Fresh(Some(claim)))) => {
+                    claims.push(claim);
+                    "fresh"
+                }
+                TryClaim::Settled(Ok(Reservation::AlreadyPublished)) => "published",
+                TryClaim::Settled(Ok(Reservation::Fresh(None))) => "unclaimed",
+                TryClaim::Settled(Err(_)) => "refused",
+                TryClaim::InFlight => "in flight",
+                TryClaim::Full => "full",
+            })
+            .collect()
+    }
+
+    /// The batch claim answers every key as `claim` would without waiting:
+    /// fresh keys claimed, a published identical message `AlreadyPublished`,
+    /// a different message under a held key refused, and the identical
+    /// message in flight for another request `InFlight`, where it stops,
+    /// claiming nothing past it, for the caller to settle what it holds and
+    /// then ask `claim`. Its claims commit together and wake a request
+    /// waiting on one; one dropped uncommitted gives its key back.
+    #[tokio::test]
+    async fn a_batch_claims_as_claim_would_and_commits_at_once() {
+        let ledger = SubmissionLedger::default();
+        let root = |byte| Root::repeat_byte(byte);
+        claim(&ledger, 5, 1, root(1)).await.commit();
+        claim(&ledger, 5, 2, root(2)).await.commit();
+        let held_elsewhere = claim(&ledger, 5, 3, root(3)).await;
+        let _other_in_flight = claim(&ledger, 5, 4, root(4)).await;
+
+        let mut claims = Vec::new();
+        let answers = ledger.try_claim_prefix(
+            Kind::Attestation,
+            [
+                (5, 1, root(1)),
+                (5, 2, root(9)),
+                (5, 3, root(3)),
+                (5, 7, root(7)),
+            ],
+        );
+        assert_eq!(
+            shapes(answers, &mut claims),
+            ["published", "refused", "in flight"],
+            "nothing past the in-flight key is answered"
+        );
+        assert!(
+            matches!(
+                ledger.check(Kind::Attestation, 5, 7, root(7)),
+                Ok(Reservation::Fresh(None))
+            ),
+            "nor claimed"
+        );
+        let answers = ledger.try_claim_prefix(
+            Kind::Attestation,
+            [(5, 4, root(9)), (5, 5, root(5)), (5, 6, root(6))],
+        );
+        assert_eq!(shapes(answers, &mut claims), ["refused", "fresh", "fresh"]);
+
+        // A request waiting on one of the batch's claims is woken by the
+        // batch's single commit and answered as published.
+        let waiting = {
+            let ledger = ledger.clone();
+            tokio::spawn(async move { ledger.claim(Kind::Attestation, 5, 5, root(5)).await })
+        };
+        tokio::task::yield_now().await;
+        let dropped = claims.pop().unwrap();
+        drop(dropped);
+        Claim::commit_all(claims);
+        assert!(matches!(
+            waiting.await.unwrap(),
+            Ok(Reservation::AlreadyPublished)
+        ));
+        assert!(matches!(
+            ledger.check(Kind::Attestation, 5, 5, root(5)),
+            Ok(Reservation::AlreadyPublished)
+        ));
+        assert!(
+            matches!(
+                ledger.check(Kind::Attestation, 5, 6, root(6)),
+                Ok(Reservation::Fresh(None))
+            ),
+            "the dropped claim gave its key back"
+        );
+        drop(held_elsewhere);
+        Claim::commit_all(Vec::new());
+    }
+
+    /// A run ends before the first key it already names, whatever comes
+    /// after; a message with no key never ends one.
+    #[test]
+    fn a_run_ends_before_its_first_repeated_key() {
+        assert_eq!(distinct_run_len([]), 0);
+        assert_eq!(distinct_run_len([Some((5, 1)), None, Some((5, 2))]), 3);
+        assert_eq!(
+            distinct_run_len([Some((5, 1)), Some((5, 2)), Some((5, 1)), Some((5, 3))]),
+            2
+        );
+        assert_eq!(distinct_run_len([Some((5, 1)), Some((6, 1))]), 2);
+        assert_eq!(distinct_run_len([None, None]), 2);
+    }
+
+    /// Near its bound, the batch claim stops at the first message it has no
+    /// room for, `Full`, rather than refusing it: an earlier claim of the
+    /// same batch given back (its publish failed) makes room, and `claim`,
+    /// asked once that has settled, takes it. Only a ledger still full then
+    /// refuses the message, as one claimed at a time would be.
+    #[tokio::test]
+    async fn a_full_ledger_stops_the_batch_and_a_claim_given_back_makes_room() {
+        for kind in ALL {
+            let ledger = SubmissionLedger::default();
+            let root = |byte| Root::repeat_byte(byte);
+            let room = ledger.room_for_test(kind);
+            ledger.fill_for_test(kind, 5, 1_000_000, room - 1);
+
+            let mut claims = Vec::new();
+            let answers =
+                ledger.try_claim_prefix(kind, [(5, 1, root(1)), (5, 2, root(2)), (5, 3, root(3))]);
+            assert_eq!(
+                shapes(answers, &mut claims),
+                ["fresh", "full"],
+                "{kind:?}: stops at the first message with no room"
+            );
+            assert!(matches!(
+                ledger.check(kind, 5, 3, root(3)),
+                Ok(Reservation::Fresh(None))
+            ));
+
+            // The first message's publish failed: its claim is given back,
+            // and the second is claimed in its place.
+            drop(claims.pop());
+            claim_of(&ledger, kind, 5, 2, root(2)).await.commit();
+
+            // Published, it keeps its room: the third is refused.
+            assert_eq!(
+                ledger.claim(kind, 5, 3, root(3)).await.unwrap_err(),
+                kind.too_many(),
+                "{kind:?}"
+            );
+            let answers = ledger.try_claim_prefix(kind, [(5, 3, root(3))]);
+            assert_eq!(shapes(answers, &mut claims), ["full"], "{kind:?}");
+        }
     }
 }

@@ -13,8 +13,16 @@
 //! state through the empty slots, at most [`max_advance_slots`] of them, under
 //! the API's reconstruction admission. A state whose base has been pruned, or
 //! that lies further than that from one, is a `404`, never a different state.
+//!
+//! A state the store does not hold in memory (the finalized one, two epochs
+//! behind the head, is usually not) is rebuilt without entering the store's
+//! cache, which holds what consensus is about to need, and is kept instead in
+//! the API's own small cache ([`RpcStateCache`]), as is every state advanced
+//! for a request. Concurrent requests for one state share one rebuild or
+//! advance: only the request leading it takes a reconstruction permit, so a
+//! burst for the new finalized state is one rebuild and no `503`s.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ethlambda_state_transition::beacon::block_production::advance_to_slot;
 use ethlambda_storage::{CacheKey, Store};
@@ -28,9 +36,125 @@ use ethlambda_types::{
 };
 
 use crate::{
-    beacon::{ApiError, admission::RpcAdmission},
+    beacon::{
+        ApiError,
+        admission::{Gate, RpcAdmission},
+        coalesce::{Flight, SingleFlight, WeightedLru},
+    },
     shared::block_id::{BlockId, IdError, genesis_root},
 };
+
+/// How many states [`RpcStateCache`] keeps: enough for the finalized and
+/// justified states to stay resident through their epoch, beside two states
+/// rebuilt for other ids, while bounding what the API holds beyond the
+/// store's own cache. The states share most of their registry with the
+/// store's resident ones (see `Store::get_state_without_caching`), so each
+/// costs far less than a whole state.
+pub(crate) const RPC_STATE_CACHE_CAPACITY: usize = 4;
+
+/// What [`RpcStateCache`] keys a state by: the block whose stored state it
+/// was built from, and the slot it was advanced to (`None`: as stored).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RpcStateKey {
+    pub(crate) block_root: H256,
+    pub(crate) target_slot: Option<u64>,
+}
+
+/// The states the Beacon API rebuilt or advanced, beside the store's cache:
+/// the last [`RPC_STATE_CACHE_CAPACITY`] of them, and the builds under way.
+///
+/// A block root names one stored state, and advancing it to a slot is
+/// deterministic, so an entry never goes stale; the response flags
+/// (finality, optimism) are worked out per request and never kept here. A
+/// state the store already holds in memory (the head, recent states) is
+/// answered from there and never takes one of these entries.
+pub(crate) struct RpcStateCache {
+    states: Mutex<WeightedLru<RpcStateKey, Arc<BeaconState>>>,
+    flights: SingleFlight<RpcStateKey, Arc<BeaconState>>,
+}
+
+impl Default for RpcStateCache {
+    fn default() -> Self {
+        Self {
+            states: Mutex::new(WeightedLru::new(RPC_STATE_CACHE_CAPACITY)),
+            flights: SingleFlight::default(),
+        }
+    }
+}
+
+impl RpcStateCache {
+    /// `key`'s state, if it is still kept.
+    pub(crate) fn cached(&self, key: &RpcStateKey) -> Option<Arc<BeaconState>> {
+        self.states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+    }
+
+    fn keep(&self, key: RpcStateKey, state: Arc<BeaconState>) {
+        self.states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, state, 1);
+    }
+
+    /// `key`'s state: `resident`'s (a state the store holds in memory) or a
+    /// kept one when there is one, otherwise the answer of the build under
+    /// way for `key`, or `build`'s own.
+    ///
+    /// Only the request leading the build takes a `gate` permit (queueing
+    /// for it as any request does, and a `503` when that fails, which its
+    /// followers get too); every other request for `key` waits for the
+    /// leader's answer, at most the gate's deadline, without a permit or a
+    /// queue place. `build` runs on the blocking pool with the permit and
+    /// the flight moved into it, so it finishes and answers the followers
+    /// even if the leading request goes away. A state it builds is kept
+    /// before the flight ends; an error is handed to the followers and kept
+    /// nowhere.
+    pub(crate) async fn get_or_build<F>(
+        self: &Arc<Self>,
+        gate: &Gate,
+        key: RpcStateKey,
+        resident: impl Fn() -> Option<Arc<BeaconState>>,
+        build: F,
+    ) -> Result<Arc<BeaconState>, ApiError>
+    where
+        F: FnOnce() -> Result<Arc<BeaconState>, ApiError> + Send + 'static,
+    {
+        let cached = || resident().or_else(|| self.cached(&key));
+        let lead = |flight: Flight<RpcStateKey, Arc<BeaconState>>| async move {
+            let permit = match gate.enter().await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    flight.publish(Err(err.clone()));
+                    return Err(err);
+                }
+            };
+            let cache = Arc::clone(self);
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let built = build();
+                if let Ok(state) = &built {
+                    cache.keep(key, Arc::clone(state));
+                }
+                flight.publish(built.clone());
+                built
+            })
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "A Beacon API state rebuild task failed");
+                ApiError::Internal("the request's work did not complete")
+            })?
+        };
+        self.flights.run(key, gate.max_wait(), cached, lead).await
+    }
+
+    /// How many builds are under way, for tests.
+    #[cfg(test)]
+    pub(crate) fn flights(&self) -> usize {
+        self.flights.len()
+    }
+}
 
 /// The most empty slots a state is advanced through to answer a request: two
 /// epochs, so a checkpoint whose block sits up to an epoch before its boundary
@@ -152,11 +276,23 @@ pub(crate) async fn resolve(
 ) -> Result<ResolvedState, ApiError> {
     let id = StateId::parse(raw)?;
     let location = locate(store, admission, id).await?;
-    let base = base_state(store, admission, location.block_root).await?;
-
     let state = match location.target_slot {
-        None => base,
-        Some(target) => advance(store, admission, location.block_root, base, target).await?,
+        None => base_state(store, admission, location.block_root).await?,
+        // A state already advanced and kept needs no base: looked up first,
+        // so an evicted base is not rebuilt only to find it.
+        Some(target) => {
+            let advanced = RpcStateKey {
+                block_root: location.block_root,
+                target_slot: Some(target),
+            };
+            match admission.states.cached(&advanced) {
+                Some(state) => state,
+                None => {
+                    let base = base_state(store, admission, location.block_root).await?;
+                    advance(store, admission, location.block_root, base, target).await?
+                }
+            }
+        }
     };
     // Only a `0x` id needs the root now, to check the state is the one it
     // named; everyone else gets it from `canonical_state_root` if they ask.
@@ -343,24 +479,33 @@ async fn canonical_slot_of_state_root(
     .await
 }
 
-/// `block_root`'s stored state: from memory when resident, otherwise rebuilt
-/// under the reconstruction gate. A `404` when the block has no state on
-/// record (never imported, or pruned below finality).
+/// `block_root`'s stored state: from the store's memory when resident (never
+/// copied into the API's cache), else kept by the API, else rebuilt under the
+/// reconstruction gate, once for every request wanting it at the same time,
+/// and kept by the API rather than the store (see [`RpcStateCache`]). A `404`
+/// when the block has no state on record (never imported, or pruned below
+/// finality).
 async fn base_state(
     store: &Store,
     admission: &RpcAdmission,
     block_root: H256,
 ) -> Result<Arc<BeaconState>, ApiError> {
-    if let Some(state) = store.cached_state(CacheKey::BlockState(block_root)) {
-        return Ok(state);
-    }
+    let key = RpcStateKey {
+        block_root,
+        target_slot: None,
+    };
+    let resident = || store.cached_state(CacheKey::BlockState(block_root));
     let reader = store.clone();
+    let build = move || {
+        reader
+            .get_state_without_caching(&block_root)
+            .map_err(storage_failed)?
+            .ok_or(ApiError::NotFound("state not available"))
+    };
     admission
-        .state_reconstructions
-        .run_blocking(move || reader.get_state(&block_root))
-        .await?
-        .map_err(storage_failed)?
-        .ok_or(ApiError::NotFound("state not available"))
+        .states
+        .get_or_build(&admission.state_reconstructions, key, resident, build)
+        .await
 }
 
 /// `base` advanced to `target`. A state already there is returned as it is;
@@ -395,20 +540,27 @@ async fn advance(
     {
         return Ok(state);
     }
+    // Advanced once for every request wanting it at the same time, and kept.
+    let key = RpcStateKey {
+        block_root,
+        target_slot: Some(target),
+    };
     let config = store.config();
-    admission
-        .state_reconstructions
-        .run_blocking(move || {
-            advance_to_slot(&base, target, &config).map(|mut state| {
+    let build = move || {
+        advance_to_slot(&base, target, &config)
+            .map(|mut state| {
                 state.apply_pending_mutations();
                 Arc::new(state)
             })
-        })
-        .await?
-        .map_err(|err| {
-            tracing::warn!(%err, target, "Advancing a state for the Beacon API failed");
-            ApiError::Internal("advancing the state failed")
-        })
+            .map_err(|err| {
+                tracing::warn!(%err, target, "Advancing a state for the Beacon API failed");
+                ApiError::Internal("advancing the state failed")
+            })
+    };
+    admission
+        .states
+        .get_or_build(&admission.state_reconstructions, key, || None, build)
+        .await
 }
 
 #[cfg(test)]
@@ -656,6 +808,369 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(by_root.known_root, Some(root));
+    }
+
+    fn state_at(slot: u64) -> Arc<BeaconState> {
+        Arc::new(BeaconState::Phase0(crate::test_utils::phase0_beacon_state(
+            slot,
+            H256::ZERO,
+        )))
+    }
+
+    async fn until(condition: impl Fn() -> bool) {
+        for _ in 0..2000 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        panic!("the condition never held");
+    }
+
+    /// A burst for one state while its build runs takes the build's one
+    /// permit and no other: with a one-permit gate that queues nobody, every
+    /// request but the leader would be a `503` if it went to the gate. All
+    /// get the leader's own state, which is kept once the build ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burst_for_one_state_builds_it_once_under_one_permit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = Arc::new(RpcStateCache::default());
+        let gate = Gate::new("test", 1, 0, std::time::Duration::from_secs(10));
+        let key = RpcStateKey {
+            block_root: H256::repeat_byte(1),
+            target_slot: None,
+        };
+        let built = state_at(5);
+        let builds = Arc::new(AtomicUsize::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        let tasks: Vec<_> = (0..32)
+            .map(|_| {
+                let (cache, gate, built, builds, released) = (
+                    cache.clone(),
+                    gate.clone(),
+                    built.clone(),
+                    builds.clone(),
+                    released.clone(),
+                );
+                tokio::spawn(async move {
+                    let build = move || {
+                        builds.fetch_add(1, Ordering::SeqCst);
+                        // Parked until the test releases it, so every other
+                        // request arrives while it runs.
+                        let _ = released.lock().unwrap().recv();
+                        Ok(built)
+                    };
+                    cache.get_or_build(&gate, key, || None, build).await
+                })
+            })
+            .collect();
+        until(|| builds.load(Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(gate.available(), 0, "the leader holds the permit");
+        assert_eq!(cache.flights(), 1);
+        release.send(()).unwrap();
+        for task in tasks {
+            let state = task.await.unwrap().expect("no request was refused");
+            assert!(Arc::ptr_eq(&state, &built));
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "built once");
+        assert_eq!(cache.flights(), 0, "the flight is gone");
+        assert_eq!(gate.available(), 1, "the permit is back");
+        assert!(
+            cache
+                .cached(&key)
+                .is_some_and(|kept| Arc::ptr_eq(&kept, &built))
+        );
+    }
+
+    /// The same through `resolve`: a burst for the finalized state, which the
+    /// store does not hold in memory, rebuilds it once (every request gets
+    /// one `Arc`) with a one-permit gate that queues nobody, so no `503`. The
+    /// rebuild is kept by the API and leaves the store's cache as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_burst_for_an_uncached_state_is_one_rebuild_and_no_503() {
+        let fixture = beacon_fixture(ANCHOR_SLOT);
+        let store = fixture.store;
+        let anchor = CacheKey::BlockState(fixture.anchor_root);
+        store.uncache_state(anchor);
+        let admission = RpcAdmission {
+            state_reconstructions: Gate::new("test", 1, 0, std::time::Duration::from_secs(10)),
+            ..RpcAdmission::default()
+        };
+        let burst = (0..32).map(|_| resolve(&store, &admission, "finalized"));
+        let resolved = futures_util::future::join_all(burst).await;
+        let states: Vec<Arc<BeaconState>> = resolved
+            .into_iter()
+            .map(|resolved| resolved.expect("no request was refused").state)
+            .collect();
+        for state in &states {
+            assert!(Arc::ptr_eq(state, &states[0]), "one rebuild, not copies");
+        }
+        assert_eq!(states[0].slot(), ANCHOR_SLOT);
+        assert!(
+            store.cached_state(anchor).is_none(),
+            "the store's cache was left alone"
+        );
+        let key = RpcStateKey {
+            block_root: fixture.anchor_root,
+            target_slot: None,
+        };
+        assert!(admission.states.cached(&key).is_some(), "kept by the API");
+        assert_eq!(admission.states.flights(), 0);
+        assert_eq!(admission.state_reconstructions.available(), 1);
+    }
+
+    /// A state resident in the store's cache (the head) is answered from it
+    /// and never takes one of the API's entries.
+    #[tokio::test]
+    async fn a_resident_state_takes_no_entry_of_the_apis_cache() {
+        let fixture = beacon_fixture(ANCHOR_SLOT);
+        let admission = RpcAdmission::default();
+        assert!(
+            fixture
+                .store
+                .cached_state(CacheKey::BlockState(fixture.head_root))
+                .is_some()
+        );
+        resolve(&fixture.store, &admission, "head").await.unwrap();
+        let key = RpcStateKey {
+            block_root: fixture.head_root,
+            target_slot: None,
+        };
+        assert!(admission.states.cached(&key).is_none());
+    }
+
+    /// Concurrent requests for one skipped slot advance its state once, and
+    /// the advanced state is kept: asked again with the reconstruction gate
+    /// full, it is still answered, where an admission with nothing kept is a
+    /// `503`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_advanced_state_is_shared_and_kept() {
+        use ethlambda_storage::ForkCheckpoints;
+        let fixture = beacon_fixture(ANCHOR_SLOT);
+        let mut store = fixture.store;
+        let config = store.config();
+        let base = store.get_state(&fixture.head_root).unwrap().unwrap();
+        let head_slot = fixture.head_slot + 3;
+        let block = crate::test_utils::phase0_beacon_block(head_slot, fixture.head_root);
+        let root = block.message_hash_tree_root();
+        let mut post = advance_to_slot(&base, head_slot, &config).unwrap();
+        let header = post.latest_block_header_mut();
+        header.slot = head_slot;
+        header.parent_root = fixture.head_root;
+        header.state_root = H256::ZERO;
+        store.insert_signed_block(root, block).unwrap();
+        store.insert_state(root, post).unwrap();
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(root))
+            .unwrap();
+
+        let skipped = (head_slot - 1).to_string();
+        // A queue of none refuses a second leader at once; the deadline is
+        // what a follower waits for the leader, so it is a real one.
+        let admission = RpcAdmission {
+            state_reconstructions: Gate::new("test", 1, 0, std::time::Duration::from_secs(10)),
+            ..RpcAdmission::default()
+        };
+        let burst = (0..16).map(|_| resolve(&store, &admission, &skipped));
+        let states: Vec<Arc<BeaconState>> = futures_util::future::join_all(burst)
+            .await
+            .into_iter()
+            .map(|resolved| resolved.expect("no request was refused").state)
+            .collect();
+        for state in &states {
+            assert!(Arc::ptr_eq(state, &states[0]), "advanced once");
+        }
+        let key = RpcStateKey {
+            block_root: fixture.head_root,
+            target_slot: Some(head_slot - 1),
+        };
+        assert!(
+            admission
+                .states
+                .cached(&key)
+                .is_some_and(|kept| Arc::ptr_eq(&kept, &states[0]))
+        );
+
+        // The base leaves the store's cache too, so only the kept advanced
+        // state, looked up before any base, can answer without a permit.
+        store.uncache_state(CacheKey::BlockState(fixture.head_root));
+        let _held = admission.state_reconstructions.try_enter().unwrap();
+        let again = resolve(&store, &admission, &skipped)
+            .await
+            .expect("kept, so no permit is needed");
+        assert!(Arc::ptr_eq(&again.state, &states[0]));
+        let nothing_kept = RpcAdmission {
+            states: Arc::new(RpcStateCache::default()),
+            ..admission.clone()
+        };
+        let refused = resolve(&store, &nothing_kept, &skipped).await;
+        assert_eq!(
+            status(refused.err().unwrap()),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// A leader cancelled while it still queues for its permit leaves no
+    /// flight behind, and the request that was following it leads the build
+    /// itself rather than waiting forever; following took no queue place.
+    #[tokio::test]
+    async fn a_cancelled_leader_neither_hangs_its_followers_nor_leaks_its_flight() {
+        let cache = Arc::new(RpcStateCache::default());
+        let gate = Gate::new("test", 1, 4, std::time::Duration::from_secs(10));
+        let held = gate.try_enter().unwrap();
+        let key = RpcStateKey {
+            block_root: H256::repeat_byte(2),
+            target_slot: Some(9),
+        };
+        let leader = {
+            let (cache, gate) = (cache.clone(), gate.clone());
+            tokio::spawn(async move {
+                let never = || -> Result<Arc<BeaconState>, ApiError> {
+                    panic!("a leader cancelled before its permit never builds")
+                };
+                cache.get_or_build(&gate, key, || None, never).await
+            })
+        };
+        until(|| cache.flights() == 1 && gate.waiting() == 1).await;
+        let built = state_at(9);
+        let follower = {
+            let (cache, gate, built) = (cache.clone(), gate.clone(), built.clone());
+            tokio::spawn(async move {
+                cache
+                    .get_or_build(&gate, key, || None, move || Ok(built))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(gate.waiting(), 1, "the follower takes no queue place");
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        // The follower leads now, and queues for the permit in its turn.
+        until(|| gate.waiting() == 1 && cache.flights() == 1).await;
+        drop(held);
+        let state = tokio::time::timeout(std::time::Duration::from_secs(5), follower)
+            .await
+            .expect("the follower did not hang")
+            .unwrap()
+            .expect("it built the state itself");
+        assert!(Arc::ptr_eq(&state, &built));
+        assert_eq!(cache.flights(), 0, "no flight leaked");
+        assert_eq!(gate.waiting(), 0);
+        assert_eq!(gate.available(), 1);
+    }
+
+    /// A leader whose request goes away once its build runs still finishes
+    /// it: the build owns the flight, so its follower gets the leader's own
+    /// state rather than building one, and the state is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leader_cancelled_mid_build_still_answers_its_followers() {
+        let cache = Arc::new(RpcStateCache::default());
+        let gate = Gate::new("test", 1, 0, std::time::Duration::from_secs(10));
+        let key = RpcStateKey {
+            block_root: H256::repeat_byte(4),
+            target_slot: Some(3),
+        };
+        let built = state_at(3);
+        let (started, has_started) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let leader = {
+            let (cache, gate, built) = (cache.clone(), gate.clone(), built.clone());
+            tokio::spawn(async move {
+                let build = move || {
+                    let _ = started.send(());
+                    let _ = released.recv();
+                    Ok(built)
+                };
+                cache.get_or_build(&gate, key, || None, build).await
+            })
+        };
+        tokio::task::spawn_blocking(move || has_started.recv())
+            .await
+            .unwrap()
+            .expect("the leader's build started");
+        let follower = {
+            let (cache, gate) = (cache.clone(), gate.clone());
+            tokio::spawn(async move {
+                let never =
+                    || -> Result<Arc<BeaconState>, ApiError> { panic!("a follower never builds") };
+                cache.get_or_build(&gate, key, || None, never).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        assert_eq!(cache.flights(), 1, "the build still runs");
+        release.send(()).unwrap();
+        let state = tokio::time::timeout(std::time::Duration::from_secs(5), follower)
+            .await
+            .expect("the follower did not hang")
+            .unwrap()
+            .expect("the leader's answer");
+        assert!(Arc::ptr_eq(&state, &built));
+        assert!(
+            cache
+                .cached(&key)
+                .is_some_and(|kept| Arc::ptr_eq(&kept, &built))
+        );
+        assert_eq!(cache.flights(), 0);
+        until(|| gate.available() == 1).await;
+    }
+
+    /// A failed build is handed to its followers and kept nowhere: the next
+    /// request builds again.
+    #[tokio::test]
+    async fn a_failed_build_is_not_kept() {
+        let cache = Arc::new(RpcStateCache::default());
+        let gate = Gate::new("test", 1, 4, std::time::Duration::from_secs(10));
+        let key = RpcStateKey {
+            block_root: H256::repeat_byte(3),
+            target_slot: None,
+        };
+        let failed = cache
+            .get_or_build(
+                &gate,
+                key,
+                || None,
+                || Err(ApiError::NotFound("state not available")),
+            )
+            .await;
+        assert!(matches!(failed, Err(ApiError::NotFound(_))));
+        assert!(cache.cached(&key).is_none());
+        let built = state_at(1);
+        let rebuilt = cache
+            .get_or_build(&gate, key, || None, {
+                let built = built.clone();
+                move || Ok(built)
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&rebuilt, &built));
+    }
+
+    /// The API keeps at most `RPC_STATE_CACHE_CAPACITY` states.
+    #[test]
+    fn the_apis_cache_is_bounded() {
+        let cache = RpcStateCache::default();
+        for slot in 0..(RPC_STATE_CACHE_CAPACITY as u64 + 3) {
+            let key = RpcStateKey {
+                block_root: H256::repeat_byte(slot as u8),
+                target_slot: Some(slot),
+            };
+            cache.keep(key, state_at(slot));
+        }
+        let kept = (0..(RPC_STATE_CACHE_CAPACITY as u64 + 3))
+            .filter(|slot| {
+                cache
+                    .cached(&RpcStateKey {
+                        block_root: H256::repeat_byte(*slot as u8),
+                        target_slot: Some(*slot),
+                    })
+                    .is_some()
+            })
+            .count();
+        assert_eq!(kept, RPC_STATE_CACHE_CAPACITY);
     }
 
     #[tokio::test]

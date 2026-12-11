@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use ethlambda_storage::CacheKey;
 use ethlambda_types::ShortRoot;
+use rayon::prelude::*;
 use tracing::debug;
 
 use super::{
@@ -550,6 +551,39 @@ pub fn kzg_verdicts(items: &[(&AnyDataColumnSidecar, &PendingKzg)]) -> Vec<Chain
         .zip(items)
         .map(|(sidecar, (_, pending))| kzg_verdict_ref(sidecar, pending))
         .collect()
+}
+
+/// The most columns one KZG batch verifies, wherever a block's columns are
+/// verified in sub-batches.
+///
+/// One batch costs about 3 ms plus 0.55 ms per column (9 blobs, one core:
+/// one column 3.2 ms, 8 columns 7.9 ms, 16 columns 12.6 ms, 128 columns
+/// 73 ms). At 16, a node's 8 sampled columns are one batch, a third of the
+/// CPU of eight separate checks; a supernode's 128 are 8 batches, about 13 ms
+/// of wall-clock with 8 cores free where one batch takes 73 ms; and a failed
+/// batch's one-by-one re-check covers 16 columns at most.
+pub const KZG_BATCH_COLUMNS: usize = 16;
+
+/// [`kzg_verdicts`] over sub-batches of at most [`KZG_BATCH_COLUMNS`],
+/// verified on rayon's pool at once: the same verdicts, in the same order.
+///
+/// For a caller holding many columns of one block on one thread (the columns
+/// built from the execution client's blobs, or rebuilt by reconstruction,
+/// up to every column of a block), which would otherwise verify all of them
+/// in one batch on one core. A failed sub-batch re-checks only its own
+/// columns one by one. Up to [`KZG_BATCH_COLUMNS`] items stay on the calling
+/// thread.
+pub fn kzg_verdicts_in_parallel(
+    items: &[(&AnyDataColumnSidecar, &PendingKzg)],
+) -> Vec<ChainVerdict> {
+    if items.len() <= KZG_BATCH_COLUMNS {
+        return kzg_verdicts(items);
+    }
+    items
+        .par_chunks(KZG_BATCH_COLUMNS)
+        .map(kzg_verdicts)
+        .collect::<Vec<_>>()
+        .concat()
 }
 
 /// What [`judge_header_against_parent`] does when the parent state's proposer
@@ -1922,6 +1956,33 @@ mod tests {
     fn a_batch_of_valid_columns_keeps_every_one() {
         let items = real_sidecars(2, &[0, 7, 64]);
         assert_eq!(verdicts_of(&items), vec![ChainVerdict::Keep; 3]);
+    }
+
+    /// Sub-batches on rayon's pool give the verdicts one batch gives, in the
+    /// same order, a forged column in one sub-batch costing only that one.
+    #[test]
+    fn parallel_sub_batches_give_the_verdicts_of_one_batch() {
+        let all: Vec<u64> = (0..40).collect();
+        let mut items = real_sidecars(1, &all);
+        let AnyDataColumnSidecar::Fulu(forged) = &mut items[21].0 else {
+            unreachable!("real_sidecars builds fulu sidecars");
+        };
+        let mut cell = forged.column[0].to_vec();
+        cell[31] ^= 1;
+        forged.column[0] = libssz_types::SszVector::try_from(cell).expect("exact cell size");
+
+        let refs: Vec<_> = items.iter().map(|(s, p)| (s, p)).collect();
+        let parallel = kzg_verdicts_in_parallel(&refs);
+        let mut expected = vec![ChainVerdict::Keep; all.len()];
+        expected[21] = ChainVerdict::Drop(Outcome::Reject(RejectReason::Kzg));
+        assert_eq!(parallel, expected);
+        assert_eq!(parallel, verdicts_of(&items));
+        // At or under one sub-batch it is the single batch itself.
+        assert_eq!(
+            kzg_verdicts_in_parallel(&refs[..KZG_BATCH_COLUMNS]).len(),
+            KZG_BATCH_COLUMNS
+        );
+        assert!(kzg_verdicts_in_parallel(&[]).is_empty());
     }
 
     /// The verdict the specification's own per-sidecar check gives, the one

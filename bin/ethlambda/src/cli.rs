@@ -402,6 +402,21 @@ pub(crate) struct MainnetOptions {
     )]
     pub(crate) custody_group_count: u64,
 
+    /// Run as a supernode: custody every custody group
+    /// (`NUMBER_OF_CUSTODY_GROUPS`), so every column of every block.
+    ///
+    /// The same as `--custody-group-count 128`, which it cannot be combined
+    /// with: the node subscribes to all 128 `data_column_sidecar` subnets,
+    /// advertises `cgc=128` in its ENR and `MetaData`, and stores and serves
+    /// every column. A node custodying every column, whichever way it got
+    /// there (this flag, the count, or its validators raising it), also
+    /// rebuilds a block's missing columns once it holds half of them and
+    /// publishes the rebuilt ones, as fulu's "Reconstruction and
+    /// cross-seeding" asks of it. It costs storage and bandwidth in
+    /// proportion: every column of every block within the retention window.
+    #[arg(long, conflicts_with = "custody_group_count")]
+    pub(crate) supernode: bool,
+
     /// How far behind the wall clock a block must be before it may be imported
     /// optimistically on age alone.
     ///
@@ -533,6 +548,20 @@ pub(crate) struct MainnetOptions {
     /// proxy, the time and size limits) holds either way.
     #[arg(long)]
     pub(crate) allow_private_builder_urls: bool,
+}
+
+impl MainnetOptions {
+    /// The custody group count the operator asked for: every group with
+    /// `--supernode`, else `--custody-group-count`. A floor, like the flag
+    /// itself: the validators attached to the node can raise it (see
+    /// `beacon::startup_custody`).
+    pub(crate) fn effective_custody_group_count(&self) -> u64 {
+        if self.supernode {
+            ethlambda_types::beacon::constants::NUMBER_OF_CUSTODY_GROUPS
+        } else {
+            self.custody_group_count
+        }
+    }
 }
 
 /// `--builder`'s value, refused while the flags are parsed unless it is an

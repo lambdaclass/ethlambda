@@ -233,8 +233,17 @@ formulas, one per build, both from the final tag's source tarball:
 
 | Formula | Builds | Apple silicon bottle from |
 |---------|--------|---------------------------|
-| `ethlambda` | `cargo install --features include-ethrex` (ethrex embedded) | `ethlambda-macos-aarch64` |
+| `ethlambda` | `cargo rustc --release --locked --package ethlambda --bin ethlambda --features include-ethrex` (ethrex embedded) | `ethlambda-macos-aarch64` |
 | `ethlambda-minimal` | `cargo install`, no features | `ethlambda-minimal-macos-aarch64` |
+
+The `ethlambda` formula does not use `cargo install`. With `include-ethrex`,
+`cargo install --locked` cannot resolve v2.0.0's dependencies: it resolves them
+twice in one process, and on the second pass cargo reads two ethrex crates
+(`ethrex-repl`, `ethrex-monitor`) at the version of ethrex's nested `tooling`
+workspace, not the one `Cargo.lock` names. `cargo rustc` resolves once, as the
+`cargo build` the release workflow runs does, and is not affected.
+lambdaclass/ethrex#7741 fixes the layout in ethrex; once the ethrex this
+repository pins carries it, the formula can go back to `cargo install`.
 
 Apple silicon installs the bottle, repackaged from the release binary, so it
 gets the same binary the release ships; every other platform builds from source.
@@ -369,6 +378,7 @@ The Dockerfile accepts build arguments for customizing the build:
 | `NO_DEFAULT_FEATURES` | `""` | Set to `--no-default-features` to drop default features |
 | `LOCKED` | `--locked` | Set empty to build without `--locked` |
 | `SHADOW` | `""` | Set to `1` to inject the Shadow simulator's Cargo patch |
+| `SOURCE_DATE_EPOCH` | `0` | Reproducible-builds timestamp exported to build scripts that embed a date (e.g. `$(git log -1 --format=%ct)`) |
 
 Example with custom args:
 

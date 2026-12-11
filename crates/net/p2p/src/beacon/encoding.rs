@@ -32,7 +32,9 @@
 //! full block.
 
 use std::io;
+use std::sync::{Arc, LazyLock};
 
+use ethlambda_storage::{StoredDataColumn, StoredDataColumns};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::DataColumnSidecar;
 use ethlambda_types::beacon::containers::SignedBeaconBlock;
@@ -43,7 +45,8 @@ use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::Root;
 use libp2p::futures::{AsyncRead, AsyncWrite};
 use libssz::{SszDecode, SszEncode};
-use tracing::warn;
+use tokio::sync::Semaphore;
+use tracing::{error, warn};
 
 use super::decode;
 use super::fork_schedule::ForkSchedule;
@@ -53,10 +56,10 @@ use super::messages::{
 };
 use super::protocols::{self, MAX_REQUEST_BLOCKS_DENEB};
 use super::size_bounds;
-use crate::req_resp::codec::write_success_chunk;
+use crate::req_resp::codec::{write_error_chunk, write_success_chunk};
 use crate::req_resp::encoding::{ChunkLimits, MAX_PAYLOAD_SIZE, invalid, read_chunked_response};
 use crate::req_resp::envelopes::{ENVELOPE_RESPONSE_BYTE_BUDGET, EnvelopeAnswer};
-use crate::req_resp::messages::BlocksByRangeRequest;
+use crate::req_resp::messages::{BlocksByRangeRequest, ResponseCode, error_message};
 
 /// This chain's wire body for a slot window. Every field is shared, since this
 /// is the wire the shared request's `step` exists for.
@@ -272,6 +275,141 @@ where
         write_success_chunk(io, label, &digest, encoded).await?;
     }
     Ok(())
+}
+
+/// How many rows of a stored column answer one blocking read takes at most:
+/// what a batch holds in memory between its read and its chunks (a sidecar
+/// is a cell, a commitment and a proof per blob, so tens to a few hundred
+/// KiB), and how much a stream reads before the peer has taken any of it.
+const STORED_COLUMN_BATCH_ROWS: usize = 16;
+
+/// How many lookups one blocking read makes at most, hits and misses
+/// together: what bounds the work of a batch that mostly misses (a peer
+/// asking for columns this node never custodied).
+const STORED_COLUMN_BATCH_LOOKUPS: usize = 128;
+
+/// How many stored column answers may read from the store at once, across
+/// every peer. Each batch takes one permit for its read and gives it back
+/// before its chunks are written, so a slow peer holds none while it is being
+/// written to, and however many streams are open, at most this many blocking
+/// threads read columns: the rest of the blocking pool stays for everything
+/// else that runs there.
+const MAX_STORED_COLUMN_READERS: usize = 8;
+
+static STORED_COLUMN_READERS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_STORED_COLUMN_READERS)));
+
+/// What one read of a stored column answer produced: the rows to send, in
+/// order, and why the answer has to end after them, if it does.
+struct StoredColumnBatch {
+    rows: Vec<StoredDataColumn>,
+    failure: Option<String>,
+}
+
+/// Write one of this node's own column answers (by range or by root), reading
+/// the stored rows out of the store a bounded batch at a time.
+///
+/// The same chunks as [`write_data_column_sidecars_response`], without the
+/// answer ever being in memory whole or a sidecar being re-encoded: a batch
+/// holds at most [`STORED_COLUMN_BATCH_ROWS`] rows, and the next is read only
+/// once the peer has taken this one. The context bytes come from the row's
+/// slot, the block's own epoch, so an answer spanning a fork boundary labels
+/// each chunk with its own fork, exactly as when the sidecar is in hand.
+///
+/// Each batch is read on the blocking pool, under one of
+/// [`MAX_STORED_COLUMN_READERS`] permits: the reads are RocksDB point lookups
+/// that may go to disk (a cold blob file) or run through a long stretch of
+/// misses, and the stream's task is a Tokio worker that must not wait on
+/// either. Every row is checked there before it is handed back
+/// ([`StoredDataColumns::next_checked_batch`]): it must decode as its slot's
+/// fork and name the slot, block root and column it is keyed under.
+///
+/// A row that fails to read, fails that check, or is too large for one chunk
+/// ends the answer: the rows before it go out, then one `SERVER_ERROR` chunk,
+/// the terminal error a responder may send after success chunks, and the
+/// stream closes. The peer is told the answer stopped short instead of
+/// reading an apparently complete one, and a corrupt row never goes out as a
+/// `SUCCESS` chunk this node's score answers for. A column this node does not
+/// hold is a miss, left out, as the protocols allow.
+pub async fn write_stored_data_column_sidecars_response<T>(
+    io: &mut T,
+    label: &'static str,
+    config: &Config,
+    genesis_validators_root: Root,
+    answer: &mut StoredDataColumns,
+) -> io::Result<()>
+where
+    T: AsyncWrite + Unpin + Send,
+{
+    while !answer.is_exhausted() {
+        let StoredColumnBatch { rows, failure } = read_stored_column_batch(answer).await;
+        for row in rows {
+            let epoch = row.slot / preset::slots_per_epoch();
+            let digest = compute_fork_digest(config, genesis_validators_root, epoch);
+            write_success_chunk(io, label, &digest, row.ssz).await?;
+        }
+        if let Some(failure) = failure {
+            error!(%failure, "Failed to serve a stored data column sidecar; ending the answer");
+            let message = error_message("failed to read data column sidecars");
+            return write_error_chunk(io, label, ResponseCode::SERVER_ERROR, &message).await;
+        }
+    }
+    Ok(())
+}
+
+/// Read and check the next batch of `answer` on the blocking pool, under a
+/// [`STORED_COLUMN_READERS`] permit; see
+/// [`write_stored_data_column_sidecars_response`]. An empty batch with no
+/// failure is a run of misses: the caller asks again until `answer` is
+/// exhausted.
+async fn read_stored_column_batch(answer: &mut StoredDataColumns) -> StoredColumnBatch {
+    let failed = |failure: String| StoredColumnBatch {
+        rows: Vec::new(),
+        failure: Some(failure),
+    };
+    let Ok(permit) = Arc::clone(&STORED_COLUMN_READERS).acquire_owned().await else {
+        // Never closed; a closed one only means no read can be made.
+        return failed("the column reader permits are closed".to_owned());
+    };
+    let mut rest = answer.take_remaining();
+    let read = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut rows = Vec::new();
+        let mut failure = None;
+        for row in rest.next_checked_batch(STORED_COLUMN_BATCH_ROWS, STORED_COLUMN_BATCH_LOOKUPS) {
+            match row {
+                Ok(row) if fits_one_chunk(row.ssz.len()) => rows.push(row),
+                Ok(row) => {
+                    failure = Some(format!(
+                        "the data column sidecar stored for column {} of block {} at slot {} is \
+                         {} bytes, more than one chunk carries",
+                        row.index,
+                        row.root,
+                        row.slot,
+                        row.ssz.len()
+                    ));
+                    break;
+                }
+                Err(err) => {
+                    failure = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+        (rest, StoredColumnBatch { rows, failure })
+    })
+    .await;
+    match read {
+        Ok((rest, batch)) => {
+            // After a failure the answer ends whatever is left of it.
+            if batch.failure.is_none() {
+                *answer = rest;
+            }
+            batch
+        }
+        // `answer` stays the exhausted one `take_remaining` left behind.
+        Err(err) => failed(format!("the column read task failed: {err}")),
+    }
 }
 
 /// Read a data column sidecar response: one `DataColumnSidecar` per chunk,
