@@ -4,9 +4,10 @@ name: Release
 # candidates:
 #
 #   push to main         -> `unstable`, `unstable-minimal` and `unstable-shadow`,
-#                           plus the immutable `sha-<7>` of each. `unstable`
-#                           only moves forward, to a commit newer than the one
-#                           it serves (see publish-docker). Also builds the
+#                           plus the immutable `sha-<7>` of each. The three
+#                           `unstable` tags only move forward, and together, to
+#                           a commit newer than the ones they serve (see
+#                           publish-docker). Also builds the
 #                           release binaries and the changelog without publishing
 #                           them, so a break in that path shows up on the commit
 #                           that caused it (or, when that commit's run was
@@ -275,29 +276,35 @@ jobs:
 
           variant_names=$(jq -r '.[]' <<< "$VARIANTS")
 
-          # The variants whose floating tag (`unstable`, `unstable-minimal`,
-          # ...) this run moves. A candidate's tags are its own, so they always
-          # go out. `unstable` only moves forward: each variant's tag is
-          # compared with the commit its published image was built from, which
-          # the image names in its `org.opencontainers.image.revision` label
-          # (the Dockerfile sets it from GIT_COMMIT). The tag moves when this
-          # run's commit descends from that one, and stays when the published
-          # one is newer, as it is for a re-run of an older run. Nothing else
-          # is waited for, so a newer push whose run has not published, or
-          # never will (it failed, or a later push replaced it while it
-          # waited), does not hold `unstable` back. Main's runs serialize (see
-          # `concurrency`), so no other run moves a tag between this check and
-          # the publish below. Every variant is decided before anything is
-          # published, and a tag or commit that cannot be read fails the job
-          # rather than guessing.
-          moving=()
+          # Whether this run moves the floating tags (`unstable`,
+          # `unstable-minimal`, ...). A candidate's tags are its own, so they
+          # always go out. `unstable` only moves forward, and all its variants
+          # move together: each variant's tag is compared with the commit its
+          # published image was built from, which the image names in its
+          # `org.opencontainers.image.revision` label (the Dockerfile sets it
+          # from GIT_COMMIT). When any variant already serves a commit newer
+          # than this run's, as it does for a re-run of an older run, no
+          # variant moves and only the `sha-<7>` tags go out. Otherwise every
+          # variant moves to this run's commit, which also brings back
+          # together variants a run that failed partway through publishing
+          # left on different commits. Deciding per variant could leave
+          # `unstable` on a newer commit and `unstable-minimal` on an older
+          # one. Nothing else is waited for, so a newer push whose run has not
+          # published, or never will (it failed, or a later push replaced it
+          # while it waited), does not hold `unstable` back. Main's runs
+          # serialize (see `concurrency`), so no other run moves a tag between
+          # this check and the publish below. Every variant is checked before
+          # anything is published, and a tag or commit that cannot be read
+          # fails the job rather than guessing.
+          any_behind=false
+          # `<tag>=<commit>` for each variant already published.
+          served=()
           for variant in $variant_names; do
             suffix=""
             if [ "$variant" != "default" ]; then suffix="-$variant"; fi
             floating="$IMAGE:$TAG$suffix"
 
             if [ "$REF_TYPE" != "branch" ] || [ "$TAG" != "unstable" ]; then
-              moving+=("$variant")
               continue
             fi
 
@@ -311,8 +318,7 @@ jobs:
               # matched exactly: a looser match could mistake a registry error
               # for a missing tag and move the tag back.
               if grep -qxF "ERROR: $floating: not found" "$err"; then
-                echo "$floating does not exist yet: publishing it at $SHA"
-                moving+=("$variant")
+                echo "$floating does not exist yet"
                 continue
               fi
               cat "$err" >&2
@@ -335,10 +341,10 @@ jobs:
               exit 1
             fi
             current="$revisions"
+            served+=("${floating##*:}=$current")
 
             if [ "$current" = "$SHA" ]; then
-              echo "$floating already serves $SHA: publishing it again"
-              moving+=("$variant")
+              echo "$floating already serves $SHA"
               continue
             fi
 
@@ -350,11 +356,11 @@ jobs:
             fi
             case "$status" in
               ahead | identical)
-                echo "$floating serves $current, an ancestor of $SHA: moving it forward"
-                moving+=("$variant")
+                echo "$floating serves $current, an ancestor of $SHA"
                 ;;
               behind)
-                echo "::notice::$floating serves $current, which is newer than $SHA: publishing sha-${SHA::7}$suffix only, $floating stays where it is"
+                echo "::notice::$floating serves $current, which is newer than $SHA"
+                any_behind=true
                 ;;
               diverged)
                 echo "::error::$floating serves $current, which is neither an ancestor nor a descendant of $SHA (was main's history rewritten?), so this run cannot tell which is newer; $by_hand"
@@ -367,18 +373,31 @@ jobs:
             esac
           done
 
+          move_floating=true
+          if [ "$any_behind" = true ]; then
+            move_floating=false
+            echo "::notice::an unstable image already serves a commit newer than $SHA, so no unstable tag moves: publishing the sha-${SHA::7} tags only"
+            commits=$(printf '%s\n' "${served[@]#*=}" | sort -u | wc -l)
+            if [ "$commits" -gt 1 ]; then
+              echo "::warning::the unstable images serve different commits (${served[*]}), which a run that failed partway through publishing them leaves behind. This run leaves them as they are; re-run the Release run of the newest of these commits to move every unstable image onto it"
+            fi
+          elif [ "$REF_TYPE" = "branch" ] && [ "$TAG" = "unstable" ]; then
+            echo "moving every unstable tag to $SHA"
+          fi
+
           for variant in $variant_names; do
             suffix=""
             if [ "$variant" != "default" ]; then suffix="-$variant"; fi
 
             tags=()
-            if [[ " ${moving[*]} " == *" $variant "* ]]; then
+            if [ "$move_floating" = true ]; then
               tags+=(-t "$IMAGE:$TAG$suffix")
             fi
             # `unstable` moves on as newer commits publish, and is left alone
-            # by a run whose commit is older than the one it serves, so main
-            # images also get an immutable sha tag: the one name that always
-            # reaches this commit. A release-candidate tag is immutable already.
+            # by a run whose commit is older than one an `unstable` image
+            # serves, so main images also get an immutable sha tag: the one
+            # name that always reaches this commit. A release-candidate tag is
+            # immutable already.
             if [ "$REF_TYPE" = "branch" ]; then
               tags+=(-t "$IMAGE:sha-${SHA::7}$suffix")
             fi

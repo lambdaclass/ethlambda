@@ -489,7 +489,7 @@ following tags:
 | `X.Y.Z` | A specific release |
 | `X.Y.Z-rc.N` | A release candidate, promoted to `X.Y.Z`/`latest` once tested |
 | `devnetX` | Stable image for a specific devnet (e.g. `devnet4`) |
-| `unstable` | Built from the latest main commit |
+| `unstable` | The newest successfully published commit from `main` |
 | `sha-XXXXXXX` | Specific commit |
 
 Each tag embeds ethrex as the beacon node's execution client, like
