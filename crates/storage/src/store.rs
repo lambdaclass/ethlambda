@@ -6579,7 +6579,26 @@ impl Store {
     /// one here (`NOT_VALIDATED` while an execution client is configured), and
     /// [`Store::has_unvalidated_block_payloads`] counts it until a `VALID`
     /// answer moves it by name.
+    ///
+    /// Finality's sweep calls this on every tick and import, on either chain.
+    /// Working out the payload `keep` builds on decodes blocks, so it is done
+    /// only on a beacon store and only when an entry is actually up for
+    /// dropping: a lean store never holds a gloas verdict, and with nothing
+    /// to drop the walk could only fail a read for no answer.
     pub fn prune_beacon_block_payload_statuses(&mut self, finalized_slot: u64, keep: H256) {
+        if self.chain != Chain::Beacon {
+            return;
+        }
+        let needs_prune = self
+            .beacon
+            .lock()
+            .unwrap()
+            .block_payload_statuses
+            .iter()
+            .any(|(root, (slot, _status))| *slot < finalized_slot && *root != keep);
+        if !needs_prune {
+            return;
+        }
         // Worked out before the lock: the walk reads the scratch itself.
         let base = self.gloas_payload_base(keep);
         self.beacon
@@ -12887,7 +12906,7 @@ mod tests {
 
     #[test]
     fn block_payload_statuses_default_to_not_validated_and_prune_below_finality() {
-        let mut store = Store::test_store();
+        let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
         let below = H256::repeat_byte(1);
         let at = H256::repeat_byte(2);
         assert!(
@@ -15897,14 +15916,18 @@ mod tests {
         }
 
         /// A backend whose reads can be made to fail, for the read paths the
-        /// Beacon API takes.
+        /// Beacon API takes. It counts every read it is asked for, failed or
+        /// not, so a test can tell a path that reads nothing from one whose
+        /// failed read is swallowed.
         struct FailingReads {
             inner: InMemoryBackend,
             failing: std::sync::atomic::AtomicBool,
+            reads: std::sync::atomic::AtomicUsize,
         }
 
         impl StorageBackend for FailingReads {
             fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if self.failing.load(std::sync::atomic::Ordering::Acquire) {
                     return Err("the backend refuses reads".into());
                 }
@@ -15923,6 +15946,7 @@ mod tests {
             let backend = Arc::new(FailingReads {
                 inner: InMemoryBackend::new(),
                 failing: std::sync::atomic::AtomicBool::new(false),
+                reads: std::sync::atomic::AtomicUsize::new(0),
             });
             let mut store = beacon_test_store(backend.clone());
             let block = gloas_test_block(9, H256::repeat_byte(1));
@@ -15964,6 +15988,7 @@ mod tests {
             let backend = Arc::new(FailingReads {
                 inner: InMemoryBackend::new(),
                 failing: std::sync::atomic::AtomicBool::new(false),
+                reads: std::sync::atomic::AtomicUsize::new(0),
             });
             // A gloas finalized block building on its gloas parent's payload:
             // the empty bids' hashes match, so the derived link is FULL.
@@ -16027,6 +16052,97 @@ mod tests {
             batch.delete_batch(Table::Metadata, keys).unwrap();
             batch.commit().unwrap();
             assert_cautious("a missing row");
+        }
+
+        /// Finality's sweep prunes the gloas verdicts on every tick and import,
+        /// on either chain. A lean store holds no payload to keep a verdict
+        /// for, so neither the prune nor the finalized-base lookups may read
+        /// it: its blocks decode through readers that panic on a failed read.
+        /// The verdict below the bound makes the chain, not an empty map, what
+        /// stops the walk.
+        #[test]
+        fn a_lean_store_prunes_payload_verdicts_without_reading() {
+            let backend = Arc::new(FailingReads {
+                inner: InMemoryBackend::new(),
+                failing: std::sync::atomic::AtomicBool::new(false),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut store = Store::from_anchor_state(
+                backend.clone(),
+                State::from_genesis(0, vec![]),
+                DEFAULT_MILLISECONDS_PER_SLOT,
+            );
+            let finalized = store.latest_finalized().expect("finalized");
+            let below = H256::repeat_byte(1);
+            store.insert_beacon_block_payload_status(
+                below,
+                finalized.slot,
+                PayloadStatusEnum::Valid,
+            );
+            assert!(store.has_beacon_block_payload_status(below));
+            store.state_writer.flush();
+
+            backend
+                .failing
+                .store(true, std::sync::atomic::Ordering::Release);
+            let reads = backend.reads.load(std::sync::atomic::Ordering::Acquire);
+            store.prune_beacon_block_payload_statuses(finalized.slot + 1, finalized.root);
+            assert!(
+                store.has_beacon_block_payload_status(below),
+                "the prune leaves a lean store alone"
+            );
+            assert_eq!(store.beacon_finalized_payload_base(), None);
+            assert_eq!(store.beacon_finalized_execution_base(), None);
+            assert_eq!(
+                backend.reads.load(std::sync::atomic::Ordering::Acquire),
+                reads,
+                "a lean store reads nothing"
+            );
+        }
+
+        /// On a beacon store the walk for the verdict to keep runs only when
+        /// an entry is up for dropping: below the bound and not the finalized
+        /// root's own. With none, the sweep reads nothing; with one, it still
+        /// asks, and drops it.
+        #[test]
+        fn a_beacon_prune_with_nothing_to_drop_reads_nothing() {
+            let backend = Arc::new(FailingReads {
+                inner: InMemoryBackend::new(),
+                failing: std::sync::atomic::AtomicBool::new(false),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut store = beacon_test_store(backend.clone());
+            store.state_writer.flush();
+            backend
+                .failing
+                .store(true, std::sync::atomic::Ordering::Release);
+            let keep = H256::repeat_byte(1);
+            let reads_of_one_prune = |store: &mut Store| {
+                let before = backend.reads.load(std::sync::atomic::Ordering::Acquire);
+                store.prune_beacon_block_payload_statuses(5, keep);
+                backend.reads.load(std::sync::atomic::Ordering::Acquire) - before
+            };
+
+            assert_eq!(reads_of_one_prune(&mut store), 0, "an empty map");
+
+            let at_bound = H256::repeat_byte(2);
+            store.insert_beacon_block_payload_status(keep, 3, PayloadStatusEnum::Valid);
+            store.insert_beacon_block_payload_status(at_bound, 5, PayloadStatusEnum::Valid);
+            assert_eq!(
+                reads_of_one_prune(&mut store),
+                0,
+                "only the kept root's own verdict is below the bound"
+            );
+
+            let below = H256::repeat_byte(3);
+            store.insert_beacon_block_payload_status(below, 4, PayloadStatusEnum::Valid);
+            assert!(
+                reads_of_one_prune(&mut store) > 0,
+                "an entry to drop asks which verdict to keep"
+            );
+            assert!(!store.has_beacon_block_payload_status(below));
+            assert!(store.has_beacon_block_payload_status(keep));
+            assert!(store.has_beacon_block_payload_status(at_bound));
         }
     }
 }

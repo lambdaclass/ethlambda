@@ -163,11 +163,11 @@ impl Store {
     /// The gloas block whose payload verdict the finalized block's flag is
     /// read from: the latest FULL payload the finalized block builds on.
     ///
-    /// `None` when there is no such verdict to keep: the finalized block is
-    /// pre-gloas, the payload it builds on is a pre-gloas block's (which the
-    /// optimistic set and its persisted record answer for), it is an anchor
-    /// with nothing stored below it, or it (or the finalized checkpoint)
-    /// cannot be read.
+    /// `None` when there is no such verdict to keep: the store is lean, the
+    /// finalized block is pre-gloas, the payload it builds on is a pre-gloas
+    /// block's (which the optimistic set and its persisted record answer
+    /// for), it is an anchor with nothing stored below it, or it (or the
+    /// finalized checkpoint) cannot be read.
     ///
     /// That block is below the finalized one, where finality prunes scratch
     /// verdicts and neither a resume's reseeding nor a `VALID` answer's walk
@@ -175,6 +175,9 @@ impl Store {
     /// seeds it on resume and validates it by name
     /// ([`Self::beacon_finalized_execution_base`]).
     pub fn beacon_finalized_payload_base(&self) -> Option<H256> {
+        if self.chain != Chain::Beacon {
+            return None;
+        }
         let finalized = self.try_latest_finalized()?.root;
         self.gloas_payload_base(finalized)
     }
@@ -187,10 +190,14 @@ impl Store {
     ///
     /// Every walk a `VALID` answer starts stops at the finalized block, one
     /// payload above this one, so the chain actor validates it by name.
-    /// `None` when the finalized block is pre-gloas (its payload is its own,
-    /// which those walks reach), it is an anchor with nothing stored below
-    /// it, or it (or the finalized checkpoint) cannot be read.
+    /// `None` when the store is lean, the finalized block is pre-gloas (its
+    /// payload is its own, which those walks reach), it is an anchor with
+    /// nothing stored below it, or it (or the finalized checkpoint) cannot be
+    /// read.
     pub fn beacon_finalized_execution_base(&self) -> Option<H256> {
+        if self.chain != Chain::Beacon {
+            return None;
+        }
         let finalized = self.try_latest_finalized()?.root;
         match self.finalized_verdict_source(finalized) {
             VerdictSource::PayloadVerdict(base) => Some(base),
@@ -221,7 +228,14 @@ impl Store {
     /// from the stored blocks alone, so it does not change while the
     /// finalized root does not. An `Unknown` is not remembered: it is a
     /// failed read, which a later one may not repeat.
+    ///
+    /// A lean store has no payload to read a flag from, and its blocks decode
+    /// through readers that panic on a failed read, so it answers `Unknown`
+    /// without reading anything: the walk would reach the same answer.
     fn finalized_verdict_source(&self, finalized: H256) -> VerdictSource {
+        if self.chain != Chain::Beacon {
+            return VerdictSource::Unknown;
+        }
         if let Some((root, source)) = self.beacon.lock().unwrap().finalized_verdict_source
             && root == finalized
         {
