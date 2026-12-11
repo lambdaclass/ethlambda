@@ -1125,10 +1125,21 @@ pub(crate) fn spawn_stateful_checks(
                 return match gossip::aggregate::recheck_with_evicted_state(&store, aggregate, pace)
                 {
                     Ok(indices) => {
+                        crate::metrics::inc_evicted_state_rechecks("accepted");
                         *attesting_indices = indices;
                         Outcome::Accept
                     }
-                    Err(outcome) => outcome,
+                    Err(outcome) => {
+                        let unavailable =
+                            outcome == Outcome::Ignore(IgnoreReason::StateUnavailable);
+                        let result = if unavailable {
+                            "unavailable"
+                        } else {
+                            "refused"
+                        };
+                        crate::metrics::inc_evicted_state_rechecks(result);
+                        outcome
+                    }
                 };
             }
             object.stateful_checks(&store)

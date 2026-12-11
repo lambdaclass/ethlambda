@@ -606,6 +606,26 @@ pub(crate) fn inc_parked_votes(kind: &str, result: &str) {
         .inc();
 }
 
+static LEAN_BEACON_GOSSIP_EVICTED_STATE_RECHECKS_TOTAL: LazyLock<IntCounterVec> =
+    LazyLock::new(|| {
+        register_int_counter_vec!(
+            "lean_beacon_gossip_evicted_state_rechecks_total",
+            "Aggregates checked again against a vote state read back from storage, by result",
+            &["result"]
+        )
+        .unwrap()
+    });
+
+/// Count one aggregate checked against its evicted vote state (see
+/// `gossip::aggregate::recheck_with_evicted_state`): `accepted`,
+/// `unavailable` (no read allowed or none found, so its votes are lost), or
+/// `refused` (read back, and the aggregate failed a check).
+pub(crate) fn inc_evicted_state_rechecks(result: &str) {
+    LEAN_BEACON_GOSSIP_EVICTED_STATE_RECHECKS_TOTAL
+        .with_label_values(&[result])
+        .inc();
+}
+
 /// Set how many votes are parked right now.
 pub(crate) fn set_parked_votes(count: usize) {
     static LEAN_BEACON_GOSSIP_PARKED_VOTES: LazyLock<IntGauge> = LazyLock::new(|| {

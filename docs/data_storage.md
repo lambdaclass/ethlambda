@@ -738,6 +738,8 @@ rows arrive is bounded per slot instead: a slot keeps sidecars for at most
 actor already holds exempt. Made-up roots can fill a slot ahead of an honest
 block this node does not hold yet; that block's sidecars are then dropped
 rather than parked, and its columns fetched by root once the block is held.
+That includes columns range sync fetched ahead of their block; the by-root
+fetch for a held block is exempt.
 The chain checks do not require a sidecar's
 `parent_root` to name a block this node knows. Every parked fulu sidecar,
 gossiped or fetched, has had its header's signature checked against the head

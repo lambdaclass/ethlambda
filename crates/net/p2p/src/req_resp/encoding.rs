@@ -156,9 +156,13 @@ where
     // Grown with what the decoder produces, as the compressed frame is with
     // what arrives: the lengths above are the peer's claims (the size prefix,
     // each block's own header), and a buffer sized on them would be committed
-    // before a byte of it is shown to decompress.
+    // before a byte of it is shown to decompress. It starts at twice the
+    // compressed bytes actually received, a size the peer paid for in
+    // bandwidth and about what SSZ payloads decompress to, so a typical
+    // payload is not grown by doubling from empty.
     let decoder = snap::read::FrameDecoder::new(frame.as_slice());
-    let mut uncompressed = Vec::new();
+    let initial_capacity = expected_uncompressed_size.min(frame.len().saturating_mul(2));
+    let mut uncompressed = Vec::with_capacity(initial_capacity);
     io::Read::read_to_end(
         &mut io::Read::take(decoder, expected_uncompressed_size as u64),
         &mut uncompressed,
@@ -169,8 +173,9 @@ where
             "snappy frame decompressed to less than its declared size",
         ));
     }
-    // Growing by doubling can leave up to twice the payload's size reserved,
-    // and the payload is held well past this function (a range answer keeps
+    // Growing by doubling, or a starting size above what the frame decoded
+    // to, can leave up to twice the payload's size reserved, and the payload
+    // is held well past this function (a range answer keeps
     // every chunk until it is handed over): give the slack back.
     uncompressed.shrink_to_fit();
 
@@ -510,6 +515,20 @@ mod tests {
             unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
                 unsafe { System.dealloc(ptr, layout) };
                 let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(layout.size())));
+            }
+
+            // Forwarded to the system's own `realloc`, which can grow in
+            // place, rather than the trait's default alloc-copy-free: this
+            // allocator serves every test in the crate's test binary.
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                let grown = unsafe { System.realloc(ptr, layout, new_size) };
+                if !grown.is_null() {
+                    let _ = LIVE.try_with(|live| {
+                        live.set(live.get().saturating_sub(layout.size()) + new_size);
+                        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
+                    });
+                }
+                grown
             }
         }
 

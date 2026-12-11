@@ -192,7 +192,9 @@ impl BlockChainServer {
     /// does not get past the bound. Made-up roots can still fill a slot ahead
     /// of an honest block this actor does not hold yet: that block's sidecars
     /// are then dropped, not parked, and its columns fetched by root once the
-    /// block is held. No header is judged here, which would cost a signature
+    /// block is held. That includes sidecars range sync fetched, which can
+    /// arrive before their block does; the by-root fetch for a held block is
+    /// exempt. No header is judged here, which would cost a signature
     /// check on this actor for every sidecar naming a forged one. Unlike the old count cap, this does not
     /// starve a follower behind the tip: an honest slot has one root, or a
     /// few on a fork, however many slots ahead of the head it is.
