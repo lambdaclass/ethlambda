@@ -211,18 +211,66 @@ The first release has no changelog, as there is nothing to compare against.
 
 #### Testing checklist
 
-> [!NOTE]
-> **TBD.** The checklist every candidate must pass is not written yet: the
-> checks, the devnets or hosts to run them on, and the commands to upgrade each
-> one. It will replace the interim guidance below.
+Before promoting, run through the following checks on the candidate's artifacts:
 
-Until the checklist exists, run `ghcr.io/lambdaclass/ethlambda:X.Y.Z-rc.N` on the current devnet and confirm
-it keeps finalizing alongside the other clients, and that `--version` reports
-`vX.Y.Z-rc.N`. If the release changes what is stored on disk, check what it does
-with an existing data directory.
+- [ ] Verify `--version` on the candidate: `docker run --rm ghcr.io/lambdaclass/ethlambda:X.Y.Z-rc.N --version`
+  reports `vX.Y.Z-rc.N`. If the release changes what is stored on disk, also
+  verify the candidate starts cleanly over an existing data directory.
+- [ ] Upgrade `ethrex-ethdocker-mainnet`
+- [ ] Launch multisync on `ethrex-multisync-main`
+- [ ] If a devnet is active for the release, verify the candidate keeps syncing
+  and finalizing alongside the other clients on it.
+
+Both hosts are shared with ethrex's
+[release process](https://github.com/lambdaclass/ethrex/blob/main/docs/developers/release-process.md):
+each always runs ethrex and ethlambda, each at its latest released version or
+its active release candidate. Testing an ethlambda candidate moves ethlambda to
+it; ethrex stays on its own latest release or active candidate.
 
 If a fix is needed, commit it to `release/vX.Y.Z`, push, and tag the next
 candidate (`vX.Y.Z-rc.2`). The final tag must point at the commit that was tested.
+
+The commands for each host follow. Replace `X.Y.Z-rc.N` with the candidate under
+test.
+
+#### `ethrex-ethdocker-mainnet`
+
+ethrex is the execution client and ethlambda the consensus client, through
+eth-docker's own `ethlambda-cl-only.yml` (`CORE_FILES=ethrex.yml:ethlambda-cl-only.yml`
+in `.env`). `ETHREX_SRC_BUILD_TARGET` stays on the latest ethrex release tag (or
+ethrex's active release candidate, when both releases are in flight); only
+`ETHLAMBDA_DOCKER_TAG` moves, to `X.Y.Z-rc.N`. It is a
+`ghcr.io/lambdaclass/ethlambda` image tag, so it has no leading `v`.
+
+```bash
+ssh admin@ethrex-ethdocker-mainnet
+cd eth-docker/
+# In .env, set:
+#   ETHLAMBDA_DOCKER_TAG=X.Y.Z-rc.N
+#   ETHREX_SRC_BUILD_TARGET=<latest ethrex release tag or active RC>
+nano .env
+./ethd update
+./ethd up
+```
+
+#### `ethrex-multisync-main`
+
+Runs ethrex and ethlambda on `hoodi`, `sepolia` and `mainnet` through ethrex's
+`tooling/sync/docker-compose.multisync.yaml`, each at its latest released version
+or its active release candidate. `MULTISYNC_BRANCH` picks the ethrex side (the
+latest ethrex release tag, or `release/vA.B.C` while an ethrex release is in
+flight) and `ETHLAMBDA_IMAGE` the ethlambda side.
+
+```bash
+ssh admin@ethrex-multisync-main
+cd ethrex/tooling/sync/
+tmux kill-session -t sync 2>/dev/null || true   # drop a leftover sync session from a previous RC
+tmux new-session -d -s sync "make multisync-loop-auto MULTISYNC_BRANCH=<ethrex-release-tag-or-branch> ETHLAMBDA_IMAGE=ghcr.io/lambdaclass/ethlambda:X.Y.Z-rc.N 2>&1"
+```
+
+Check progress later with `tmux attach -t sync` (detach with `Ctrl-b` then `d`),
+and confirm the consensus containers run the candidate with
+`docker ps --format '{{.Names}} {{.Image}}'`.
 
 ### 5. Promote the candidate
 
