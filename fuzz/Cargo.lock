@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-crypto"
-version = "1.0.0"
+version = "2.0.1"
 dependencies = [
  "blst",
  "ethlambda-metrics",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-metrics"
-version = "1.0.0"
+version = "2.0.1"
 dependencies = [
  "prometheus",
  "thiserror 2.0.18",
@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-network-api"
-version = "1.0.0"
+version = "2.0.1"
 dependencies = [
  "ethlambda-types",
  "spawned-concurrency",
@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-p2p"
-version = "1.0.0"
+version = "2.0.1"
 dependencies = [
  "either",
  "ethlambda-metrics",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-ssz-tree"
-version = "1.0.0"
+version = "2.0.1"
 dependencies = [
  "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
  "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
@@ -2085,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-state-transition"
-version = "1.0.0"
+version = "2.0.1"
 dependencies = [
  "blst",
  "c-kzg",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-storage"
-version = "1.0.0"
+version = "2.0.1"
 dependencies = [
  "ethlambda-crypto",
  "ethlambda-metrics",
@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-telemetry"
-version = "1.0.0"
+version = "2.0.1"
 dependencies = [
  "ethlambda-metrics",
  "hex",
@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-types"
-version = "1.0.0"
+version = "2.0.1"
 dependencies = [
  "ethlambda-ssz-tree",
  "hex",
@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-validator"
-version = "1.0.0"
+version = "2.0.1"
 dependencies = [
  "aes",
  "async-trait",
