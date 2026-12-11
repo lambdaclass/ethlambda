@@ -34,7 +34,9 @@ use ethlambda_state_transition::beacon::{
     stf::block::RandaoVerification,
     sync_committee_pool::SharedSyncCommitteePool,
 };
-use ethlambda_storage::Store;
+use ethlambda_storage::{
+    StorageBackend, StorageReadView, StorageWriteBatch, Store, Table, backend::InMemoryBackend,
+};
 use ethlambda_types::{
     beacon::{
         config::Config,
@@ -51,6 +53,7 @@ use ethlambda_types::{
             },
         },
         fork::ForkName,
+        fork_choice::PayloadStatus,
         primitives::{BlsPubkey, BlsSignature, ExecutionAddress, HashTreeRoot as _},
         signing::{compute_epoch_at_slot, compute_start_slot_at_epoch},
     },
@@ -60,11 +63,13 @@ use http_body_util::BodyExt as _;
 use libssz::{SszDecode as _, SszEncode as _};
 use tower::ServiceExt as _;
 
-use super::{Prepared, prepare, routes as produce_routes};
+use super::{
+    MAX_PARENT_PAYLOAD_WALK, ParentPayloadGasLimit, Prepared, prepare, routes as produce_routes,
+};
 use crate::{
     CustodyColumns,
-    beacon::{bids, proposer_preferences, validator::FeeRecipients},
-    test_utils::{RecordingNetwork, beacon_store_with_head_block, gloas_beacon_block},
+    beacon::{ApiError, bids, proposer_preferences, validator::FeeRecipients},
+    test_utils::{RecordingNetwork, beacon_store_with_head_block_on, gloas_beacon_block},
 };
 
 /// The slot the block is built for. The head block sits one slot earlier, and
@@ -309,6 +314,17 @@ impl World {
     /// The head block on `state` and `config`, on a clock where `clock_slot`
     /// is running.
     fn build(config: Config, state: BeaconState, clock_slot: u64) -> Self {
+        let backend = Arc::new(InMemoryBackend::default());
+        Self::build_on(backend, config, state, clock_slot)
+    }
+
+    /// [`World::build`] with the store on `backend`.
+    fn build_on(
+        backend: Arc<dyn StorageBackend>,
+        config: Config,
+        state: BeaconState,
+        clock_slot: u64,
+    ) -> Self {
         let genesis = genesis_block();
         let genesis_root = genesis.message_hash_tree_root();
         let block = gloas_beacon_block(
@@ -321,7 +337,8 @@ impl World {
         let mut header = state.latest_block_header().clone();
         header.state_root = state.hash_tree_root();
         let head_root = header.hash_tree_root();
-        let mut store = beacon_store_with_head_block(
+        let mut store = beacon_store_with_head_block_on(
+            backend,
             state.clone(),
             config.clone(),
             block,
@@ -471,7 +488,8 @@ impl World {
 
     /// `bid` pooled as gossip would have pooled it: a bid passes the gossip
     /// rules only once the payload it extends is known, which is also where
-    /// production reads that payload's gas limit from.
+    /// production reads that payload's gas limit from when the chain does not
+    /// name it, as none of the stored blocks of [`World::build`] does.
     fn prime_bid(&self, bid: &SignedExecutionPayloadBid) {
         self.reveal_parent_payload();
         assert!(self.market.record_bid(bid.clone()));
@@ -480,12 +498,131 @@ impl World {
     /// The parent payload bids are judged against becomes known to gossip, as
     /// its envelope arriving would make it.
     fn reveal_parent_payload(&self) {
+        self.record_parent_payload(30_000_000);
+    }
+
+    /// The builder market records a payload under the hash of the one bids
+    /// are judged against, at `gas_limit`, as recording any envelope claiming
+    /// that hash would.
+    fn record_parent_payload(&self, gas_limit: u64) {
         let prepared = self.prepared();
         let mut envelope = crate::test_utils::gloas_envelope(self.head_root, HEAD_SLOT);
         envelope.message.payload.block_hash = prepared.inputs.head_block_hash;
-        envelope.message.payload.gas_limit = 30_000_000;
+        envelope.message.payload.gas_limit = gas_limit;
         self.market.record_execution_payload(&envelope.message);
     }
+
+    /// [`World::proposing`] with the chain behind the head as the head state
+    /// says it is: the head block builds on the payload the state's bid names
+    /// as its parent, which the block before it committed to and revealed at
+    /// [`PARENT_PAYLOAD_GAS_LIMIT`] (its envelope verified and stored). The
+    /// head is pinned to its empty branch, so `produceBlockV4` extends that
+    /// payload. With `decoy`, a block between the two commits to that same
+    /// payload hash, on it, at another gas limit, and reveals nothing: a bid
+    /// `process_execution_payload_bid` refuses, so only a store that holds one
+    /// anyway shows that the chain's answer is the verified envelope's.
+    fn with_verified_parent_payload(decoy: bool) -> Self {
+        let backend = Arc::new(InMemoryBackend::default());
+        Self::with_verified_parent_payload_on(backend, decoy, 0).0
+    }
+
+    /// [`World::with_verified_parent_payload`] with the store on `backend`
+    /// and, below the head, `empty` more blocks that build on the parent
+    /// payload and commit to a payload never revealed, as blocks on an empty
+    /// branch do. Also the root of the block that revealed the parent payload.
+    fn with_verified_parent_payload_on(
+        backend: Arc<dyn StorageBackend>,
+        decoy: bool,
+        empty: u64,
+    ) -> (Self, H256) {
+        let mut world = Self::build_on(backend, chain_config(), chain_state(), SLOT);
+        let BeaconState::Gloas(inner) = &world.state else {
+            unreachable!("built as gloas")
+        };
+        let state_bid = inner.latest_execution_payload_bid.clone();
+        let parent_hash = state_bid.parent_block_hash;
+
+        let genesis_root = genesis_block().message_hash_tree_root();
+        let revealer = gloas_block_at_gas_limit(
+            1,
+            genesis_root,
+            H256::ZERO,
+            parent_hash,
+            PARENT_PAYLOAD_GAS_LIMIT,
+        );
+        let revealer_root = revealer.message_hash_tree_root();
+        world
+            .store
+            .insert_signed_block(revealer_root, revealer)
+            .unwrap();
+        let mut envelope = crate::test_utils::gloas_envelope(revealer_root, 1);
+        envelope.message.payload.block_hash = parent_hash;
+        envelope.message.payload.gas_limit = PARENT_PAYLOAD_GAS_LIMIT;
+        world.store.insert_verified_payload(1, &envelope);
+
+        let mut head_parent = revealer_root;
+        let mut slot = 1;
+        if decoy {
+            slot += 1;
+            let decoy =
+                gloas_block_at_gas_limit(slot, head_parent, parent_hash, parent_hash, 31_000_000);
+            head_parent = decoy.message_hash_tree_root();
+            world.store.insert_signed_block(head_parent, decoy).unwrap();
+        }
+        for _ in 0..empty {
+            slot += 1;
+            let block =
+                gloas_block_at_gas_limit(slot, head_parent, parent_hash, UNREVEALED, 31_000_000);
+            head_parent = block.message_hash_tree_root();
+            world.store.insert_signed_block(head_parent, block).unwrap();
+        }
+        assert!(slot < HEAD_SLOT, "the blocks fit below the head");
+        let head = gloas_block_at_gas_limit(
+            HEAD_SLOT,
+            head_parent,
+            parent_hash,
+            state_bid.block_hash,
+            state_bid.gas_limit,
+        );
+        world
+            .store
+            .insert_signed_block(world.head_root, head)
+            .unwrap();
+        world
+            .store
+            .set_head_payload_status(world.head_root, PayloadStatus::Empty);
+        assert_eq!(world.prepared().inputs.head_block_hash, parent_hash);
+        (world, revealer_root)
+    }
+}
+
+/// The gas limit [`World::with_verified_parent_payload`]'s parent payload was
+/// revealed at.
+const PARENT_PAYLOAD_GAS_LIMIT: u64 = 30_000_000;
+
+/// The payload a block on an empty branch committed to and never revealed.
+const UNREVEALED: H256 = H256::repeat_byte(0x66);
+
+/// A gloas block at `slot` on `parent_root` whose bid commits to `block_hash`
+/// on `parent_block_hash`, at `gas_limit`.
+fn gloas_block_at_gas_limit(
+    slot: u64,
+    parent_root: H256,
+    parent_block_hash: H256,
+    block_hash: H256,
+    gas_limit: u64,
+) -> SignedBeaconBlock {
+    let mut block = gloas_beacon_block(slot, parent_root, parent_block_hash, block_hash);
+    let SignedBeaconBlock::Gloas(inner) = &mut block else {
+        unreachable!("built as gloas")
+    };
+    inner
+        .message
+        .body
+        .signed_execution_payload_bid
+        .message
+        .gas_limit = gas_limit;
+    block
 }
 
 struct Reply {
@@ -1055,11 +1192,11 @@ async fn no_bid_is_taken_on_a_parent_payload_this_node_does_not_know() {
     assert!(!self_built(&reply));
 }
 
-/// The parent payload's gas limit, by block hash: the market's record of the
-/// payload when gossip saw its envelope, else the advanced state's latest bid
-/// when that bid is for this payload, else unknown.
+/// The parent payload's gas limit, by block hash: the chain's when it names
+/// the payload, else, when the chain does not hold it, the builder market's
+/// record of it, else unknown.
 #[test]
-fn the_parent_gas_limit_comes_from_the_known_payload_or_the_states_own_bid() {
+fn the_parent_gas_limit_comes_from_the_chain_and_the_known_payload_only_without_it() {
     let world = World::proposing();
     let mut prepared = world.prepared();
     let BeaconState::Gloas(state) = &prepared.state else {
@@ -1067,25 +1204,360 @@ fn the_parent_gas_limit_comes_from_the_known_payload_or_the_states_own_bid() {
     };
     let state_bid = state.latest_execution_payload_bid.clone();
     // `chain_state` builds on the empty branch: the payload the build extends
-    // is not the one the state's latest bid is for.
+    // is not the one the state's latest bid is for, and no stored block of
+    // `World::build` commits to it, so the chain does not name it.
     assert_ne!(prepared.inputs.head_block_hash, state_bid.block_hash);
+    assert_eq!(
+        prepared.parent_payload_gas_limit,
+        ParentPayloadGasLimit::Absent
+    );
     assert_eq!(
         super::parent_payload_gas_limit(&world.market, &prepared),
         None
     );
-
     world.reveal_parent_payload();
     assert_eq!(
         super::parent_payload_gas_limit(&world.market, &prepared),
         Some(30_000_000)
     );
 
-    let market = SharedBuilderMarket::default();
+    // Built on the head's full payload, the state's latest bid names it, and
+    // a market entry recorded under its hash at another gas limit does not
+    // replace it.
     prepared.inputs.head_block_hash = state_bid.block_hash;
+    prepared.parent_payload_gas_limit = super::verified_parent_payload_gas_limit(
+        &world.store,
+        &prepared.state,
+        prepared.head_root,
+        state_bid.block_hash,
+    )
+    .unwrap();
     assert_eq!(
-        super::parent_payload_gas_limit(&market, &prepared),
+        prepared.parent_payload_gas_limit,
+        ParentPayloadGasLimit::Verified(state_bid.gas_limit)
+    );
+    let poisoned = SharedBuilderMarket::default();
+    let mut envelope = crate::test_utils::gloas_envelope(world.head_root, HEAD_SLOT);
+    envelope.message.payload.block_hash = state_bid.block_hash;
+    envelope.message.payload.gas_limit = 31_000_000;
+    poisoned.record_execution_payload(&envelope.message);
+    assert_eq!(
+        super::parent_payload_gas_limit(&poisoned, &prepared),
         Some(state_bid.gas_limit)
     );
+}
+
+/// The head's chain names the parent payload on the empty branch: the block
+/// whose verified envelope revealed it, passing over a stored block whose bid
+/// commits to the same hash but revealed nothing. A state bid for its own
+/// parent block hash names no payload, since the hash cannot say which branch
+/// the build is on. The state transition refuses both bids; these are the
+/// answers for a store or state holding one anyway.
+#[test]
+fn the_chain_names_the_parent_payload_its_verified_envelope_revealed() {
+    for decoy in [false, true] {
+        let world = World::with_verified_parent_payload(decoy);
+        let prepared = world.prepared();
+        assert_eq!(
+            prepared.parent_payload_gas_limit,
+            ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
+            "{decoy}"
+        );
+
+        let parent_hash = prepared.inputs.head_block_hash;
+        let mut state = prepared.state.clone();
+        let BeaconState::Gloas(inner) = &mut state else {
+            unreachable!("built as gloas")
+        };
+        inner.latest_execution_payload_bid.block_hash = parent_hash;
+        inner.latest_execution_payload_bid.gas_limit = 31_000_000;
+        assert_eq!(
+            super::verified_parent_payload_gas_limit(
+                &world.store,
+                &state,
+                prepared.head_root,
+                parent_hash
+            )
+            .unwrap(),
+            ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
+            "{decoy}"
+        );
+    }
+}
+
+/// A pre-gloas block's own payload is the parent payload when it has the
+/// hash: the fulu-to-gloas boundary, where the first gloas blocks build on
+/// the last fulu payload. The walk ends at the first pre-gloas block either
+/// way, every payload before it being older than its own.
+#[test]
+fn the_chain_names_a_pre_gloas_parent_payload_by_its_own_hash() {
+    use ethlambda_types::beacon::containers::electra;
+    let parent_hash = World::proposing().prepared().inputs.head_block_hash;
+    for (fulu_hash, named) in [
+        (
+            parent_hash,
+            ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
+        ),
+        (H256::repeat_byte(0x55), ParentPayloadGasLimit::Absent),
+    ] {
+        let mut world = World::proposing();
+        let mut body = electra::BeaconBlockBody::empty();
+        body.execution_payload.block_hash = fulu_hash;
+        body.execution_payload.gas_limit = PARENT_PAYLOAD_GAS_LIMIT;
+        let fulu = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot: 1,
+                proposer_index: 0,
+                parent_root: H256::ZERO,
+                state_root: H256::ZERO,
+                body,
+            },
+            signature: Default::default(),
+        });
+        let fulu_root = fulu.message_hash_tree_root();
+        world.store.insert_signed_block(fulu_root, fulu).unwrap();
+        let BeaconState::Gloas(inner) = &world.state else {
+            unreachable!("built as gloas")
+        };
+        let state_bid = inner.latest_execution_payload_bid.clone();
+        let head = gloas_block_at_gas_limit(
+            HEAD_SLOT,
+            fulu_root,
+            parent_hash,
+            state_bid.block_hash,
+            state_bid.gas_limit,
+        );
+        world
+            .store
+            .insert_signed_block(world.head_root, head)
+            .unwrap();
+        world
+            .store
+            .set_head_payload_status(world.head_root, PayloadStatus::Empty);
+
+        assert_eq!(
+            world.prepared().parent_payload_gas_limit,
+            named,
+            "{fulu_hash:?}"
+        );
+    }
+}
+
+/// A builder market entry recorded under the parent payload's hash at another
+/// gas limit (what an envelope claiming that hash used to leave there) cannot
+/// move the gas limit bids are checked against off the one the chain names:
+/// with the parent at 30M and the target at 30M, a 30M bid is taken, and the
+/// step towards that target from a claimed 31M parent is not, with or without
+/// a stored block committing to the same hash in between.
+#[tokio::test]
+async fn a_market_entry_under_the_parent_hash_cannot_move_the_gas_limit_bids_step_from() {
+    // `is_gas_limit_target_compatible(31M, _, 30M)` holds only here.
+    let step_from_claimed = 31_000_000 - (31_000_000 / 1024 - 1);
+    for decoy in [false, true] {
+        for (gas_limit, taken) in [(30_000_000, true), (step_from_claimed, false)] {
+            let world = World::with_verified_parent_payload(decoy);
+            let engine = fake_engine(1, false).await;
+            world.prepare_proposer(address(0xaa));
+            world.record_parent_payload(31_000_000);
+            assert_eq!(world.prepared().inputs.target_gas_limit, 30_000_000);
+            let bid = world.bid_with_gas_limit(5, address(0xaa), gas_limit);
+            assert!(world.market.record_bid(bid));
+
+            let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+
+            assert_eq!(reply.status, StatusCode::OK, "{decoy} {gas_limit}");
+            assert_eq!(!self_built(&reply), taken, "{decoy} {gas_limit}");
+        }
+    }
+}
+
+/// Blocks that each skipped their payload (the head among them) all build on
+/// the payload the block below them revealed, so that is the parent payload,
+/// at the gas limit its verified envelope names, however many there are, and
+/// a builder market entry under its hash does not replace it.
+#[test]
+fn the_chain_names_the_parent_payload_below_a_run_of_empty_blocks() {
+    for empty in [1, 2, 5] {
+        let backend = Arc::new(InMemoryBackend::default());
+        let (world, _revealer) = World::with_verified_parent_payload_on(backend, false, empty);
+        let prepared = world.prepared();
+        assert_eq!(
+            prepared.parent_payload_gas_limit,
+            ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
+            "{empty}"
+        );
+        world.record_parent_payload(31_000_000);
+        assert_eq!(
+            super::parent_payload_gas_limit(&world.market, &prepared),
+            Some(PARENT_PAYLOAD_GAS_LIMIT),
+            "{empty}"
+        );
+    }
+}
+
+/// The walk for the parent payload passes at most [`MAX_PARENT_PAYLOAD_WALK`]
+/// blocks: with that many empty blocks above the one that revealed it the
+/// chain still names it, and with one more the walk stops short. The gas limit
+/// bids step from is then unknown, so no bid is taken: the builder market's
+/// entry under the parent hash does not stand in for a payload the chain may
+/// still hold. The walk's answer is still an `Ok`, which `prepare` does not
+/// fail on, so the local build goes ahead.
+#[test]
+fn the_walk_for_the_parent_payload_stops_at_its_bound_and_no_market_entry_stands_in() {
+    let backend = Arc::new(InMemoryBackend::default());
+    let (world, revealer_root) = World::with_verified_parent_payload_on(backend, false, 0);
+    let mut prepared = world.prepared();
+    let parent_hash = prepared.inputs.head_block_hash;
+    world.record_parent_payload(31_000_000);
+
+    // A run of empty blocks on the revealer, its top block standing in for
+    // the head.
+    let mut store = world.store.clone();
+    let mut top = revealer_root;
+    let mut run = 0;
+    for (run_length, walked, gas_limit) in [
+        (
+            MAX_PARENT_PAYLOAD_WALK,
+            ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
+            Some(PARENT_PAYLOAD_GAS_LIMIT),
+        ),
+        (
+            MAX_PARENT_PAYLOAD_WALK + 1,
+            ParentPayloadGasLimit::WalkLimitReached,
+            None,
+        ),
+    ] {
+        while run < run_length {
+            run += 1;
+            let block =
+                gloas_block_at_gas_limit(1 + run as u64, top, parent_hash, UNREVEALED, 31_000_000);
+            top = block.message_hash_tree_root();
+            store.insert_signed_block(top, block).unwrap();
+        }
+        let answer =
+            super::verified_parent_payload_gas_limit(&store, &prepared.state, top, parent_hash)
+                .unwrap();
+        assert_eq!(answer, walked, "{run_length}");
+        prepared.parent_payload_gas_limit = answer;
+        assert_eq!(
+            super::parent_payload_gas_limit(&world.market, &prepared),
+            gas_limit,
+            "{run_length}"
+        );
+    }
+}
+
+/// The backend's error type, which the storage crate does not name.
+type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+/// An in-memory backend whose reads of one block's row in one table fail once
+/// armed, as a RocksDB read of a damaged file would. The keys of both tables
+/// the parent payload walk reads end in the block's root.
+#[derive(Default)]
+struct FailingReads {
+    inner: InMemoryBackend,
+    failing: Mutex<Option<(Table, H256)>>,
+}
+
+struct FailingView<'a> {
+    inner: Box<dyn StorageReadView + 'a>,
+    failing: Option<(Table, H256)>,
+}
+
+impl StorageBackend for FailingReads {
+    fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+        Ok(Box::new(FailingView {
+            inner: self.inner.begin_read()?,
+            failing: *self.failing.lock().unwrap(),
+        }))
+    }
+
+    fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+        self.inner.begin_write()
+    }
+}
+
+impl StorageReadView for FailingView<'_> {
+    fn read(
+        &self,
+        table: Table,
+        key: &[u8],
+        read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+    ) -> Result<bool, BackendError> {
+        let failing = self
+            .failing
+            .is_some_and(|(failing, root)| failing == table && key.ends_with(root.as_slice()));
+        if failing {
+            return Err("the row is unreadable".into());
+        }
+        self.inner.read(table, key, read_fn)
+    }
+
+    fn prefix_iterator(
+        &self,
+        table: Table,
+        prefix: &[u8],
+    ) -> Result<
+        Box<dyn Iterator<Item = Result<ethlambda_storage::StorageEntry, BackendError>> + '_>,
+        BackendError,
+    > {
+        self.inner.prefix_iterator(table, prefix)
+    }
+
+    fn first_at_or_after(
+        &self,
+        table: Table,
+        key: &[u8],
+    ) -> Result<Option<ethlambda_storage::StorageEntry>, BackendError> {
+        self.inner.first_at_or_after(table, key)
+    }
+}
+
+/// A block or envelope on the head's chain that the store fails to read is an
+/// error, not a payload the chain does not hold: the walk reports it, and
+/// production fails with a `500` rather than take the builder market's entry
+/// under the parent hash for the parent payload's gas limit. Here the block
+/// that revealed the parent payload, and then its verified envelope, cannot
+/// be read.
+#[test]
+fn a_failed_read_on_the_heads_chain_fails_production_and_never_falls_back_to_the_market() {
+    for table in [Table::BlockHeaders, Table::ExecutionPayloadEnvelopes] {
+        let backend = Arc::new(FailingReads::default());
+        let (world, revealer_root) =
+            World::with_verified_parent_payload_on(backend.clone(), false, 1);
+        let prepared = world.prepared();
+        world.record_parent_payload(31_000_000);
+        assert_eq!(
+            super::parent_payload_gas_limit(&world.market, &prepared),
+            Some(PARENT_PAYLOAD_GAS_LIMIT),
+            "{table:?}"
+        );
+
+        *backend.failing.lock().unwrap() = Some((table, revealer_root));
+
+        let walked = super::verified_parent_payload_gas_limit(
+            &world.store,
+            &prepared.state,
+            prepared.head_root,
+            prepared.inputs.head_block_hash,
+        );
+        assert!(walked.is_err(), "{table:?}: {walked:?}");
+        let prepared = prepare(
+            &world.store,
+            &world.market,
+            SLOT,
+            randao_reveal(&world.advanced()),
+            RandaoVerification::Verify,
+        );
+        assert!(
+            matches!(
+                prepared,
+                Err(ApiError::Internal(message))
+                    if message == "reading the head's chain for the parent payload failed"
+            ),
+            "{table:?}"
+        );
+    }
 }
 
 /// A bid's gas limit must be what the EIP-1559 step from the parent payload's

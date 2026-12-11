@@ -1165,6 +1165,20 @@ pub(crate) mod test_utils {
         root: H256,
         clock_slot: u64,
     ) -> Store {
+        let backend = Arc::new(InMemoryBackend::default());
+        beacon_store_with_head_block_on(backend, state, config, block, root, clock_slot)
+    }
+
+    /// [`beacon_store_with_head_block`] on `backend`, which the caller keeps,
+    /// so a test can make its reads fail.
+    pub(crate) fn beacon_store_with_head_block_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        state: BeaconState,
+        config: Config,
+        block: SignedBeaconBlock,
+        root: H256,
+        clock_slot: u64,
+    ) -> Store {
         let slot = state.slot();
         let slot_secs = config.slot_duration_ms / 1000;
         let now_secs = std::time::SystemTime::now()
@@ -1173,7 +1187,7 @@ pub(crate) mod test_utils {
             .as_secs();
         let genesis = now_secs - clock_slot * slot_secs - 1;
         let mut store = Store::init_beacon(
-            Arc::new(InMemoryBackend::default()),
+            backend,
             genesis,
             config,
             root,

@@ -851,9 +851,20 @@ proposer's fee recipient, and at a gas limit compatible with the proposer's
 target (`is_gas_limit_target_compatible` from the parent payload's gas limit;
 consensus-specs #5916). Both values are the ones the local build uses: the
 preferences' when held, else the `prepare_beacon_proposer` (or
-`--fallback-fee-recipient`) recipient and the parent bid's gas limit. No bid is
-considered when no recipient is known for the proposer, or when the node does
-not know the parent payload's gas limit. The best bid is the highest
+`--fallback-fee-recipient`) recipient and the parent bid's gas limit. The
+parent payload's gas limit is the chain's: the advanced state's latest bid when
+the build extends that bid's own payload, else the block on the head's chain
+whose verified envelope (before gloas, whose own payload) has the parent
+payload's hash. The walk down the head's chain passes at most 64 blocks (two
+epochs of blocks that skipped their payload). Only when the chain does not hold
+the payload (below a checkpoint anchor, an anchor block whose envelope is not
+stored, or a payload the execution client found invalid) is the one the builder
+market recorded from that payload's envelope used. A walk that reaches its
+bound leaves the gas limit unknown, the market's entry included, and a block or
+envelope on the head's chain that the store fails to read fails the whole
+production with a `500`, the local build included. No bid is considered when no
+recipient is known for the proposer, or when the node does not know the parent
+payload's gas limit. The best bid is the highest
 whose `value + execution_payment` is at least the config's `min_bid`. It wins iff
 `builder_boost_factor * bid_gwei > floor(local_value_wei / 10^7)` (the
 specification's weighting of the local value by 100, in integers), and the local
@@ -913,9 +924,12 @@ bounded by its own deadline, the wait's or 2 seconds after the look that found
 it, whichever is later: it queues for a publish permit no later than that, and
 a gate still full then, or a load still running then, is a `503`. So a block
 found by the wait's last look still loads, and the whole wait ends within 6
-seconds. The envelope must fulfill the block's bid
-(builder index and block hash), the blobs must match the bid's commitments, the
-signature must verify under `DOMAIN_BEACON_BUILDER` against the block's
+seconds. The envelope must fulfill the block's bid (builder index, gas limit
+and block hash), its payload must hash to that block hash
+(`compute_execution_block_hash` over the payload, the envelope's
+`parent_beacon_block_root` and its execution requests, gossip's own rule), the
+blobs must match the bid's commitments, the signature
+must verify under `DOMAIN_BEACON_BUILDER` against the block's
 post-state, and every data column built from the blobs must carry one cell and
 one proof per commitment; when the blobs came in the body, its cell proofs must
 also verify against the commitments. Any failure is a `400`. The cached blobs'
