@@ -14,9 +14,10 @@
 //!
 //! This node's ENR lives in one lock-free slot that discovery serves from.
 //! discv5's IP voting re-signs it when the address moves, [`LocalEnrWriter`]
-//! re-signs it when a fork boundary moves the `eth2` entry, and [`LocalEnr`]
-//! reads it for the Beacon API. The P2P actor saves it to the data directory
-//! at startup, when a fork boundary moves it and when the actor stops
+//! re-signs it when a fork boundary moves the `eth2` and `nfd` entries or the
+//! joined sync committee subnets move `syncnets`, and [`LocalEnr`] reads it
+//! for the Beacon API. The P2P actor saves it to the data directory at
+//! startup, when either edit moves it and when the actor stops
 //! ([`dial::save_served_enr`]), and whenever a dial tick finds it moved
 //! ([`dial::save_served_enr_on_tick`], which waits a while after a failed
 //! save), so the next start's record follows it ([`spawn_discovery`]'s
@@ -36,6 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use ethlambda_types::beacon::primitives::ForkDigest;
 use ethrex_p2p::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoveryServer};
 use ethrex_p2p::types::{LocalNode, Node, NodeRecord, SharedLocalNode};
 use libssz::SszEncode;
@@ -43,11 +45,13 @@ use secp256k1::SecretKey;
 use spawned_concurrency::tasks::ActorRef;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::Bootnode;
 use admission::LeanFilter;
-use enr::{ETH2_ENR_KEY, EnrForkId, LocalEnrParams, build_local_enr_after};
+use enr::{
+    ETH2_ENR_KEY, EnrForkId, LocalEnrParams, NFD_ENR_KEY, SYNCNETS_ENR_KEY, build_local_enr_after,
+};
 
 /// Dials per second the loop opens when this node has no peers at all.
 ///
@@ -152,6 +156,9 @@ pub struct DiscoverySpawnConfig {
     pub target_peers: usize,
     /// The `eth2` entry to publish and to compare discovered peers against.
     pub fork_id: EnrForkId,
+    /// The `nfd` entry to publish, or `None` to omit it: on a beacon chain
+    /// that schedules fulu, the next digest at the epoch `fork_id` is for.
+    pub next_fork_digest: Option<ForkDigest>,
     /// The `cgc` entry to publish, or `None` to omit it.
     pub custody_group_count: Option<u64>,
 }
@@ -248,6 +255,7 @@ pub async fn spawn_discovery(
         subscription_subnets: config.subscription_subnets,
         attestation_committee_count: config.attestation_committee_count,
         fork_id: config.fork_id,
+        next_fork_digest: config.next_fork_digest,
         custody_group_count: config.custody_group_count,
     };
     let local_node = params.local_node();
@@ -436,43 +444,62 @@ pub(crate) struct LocalEnrWriter {
 }
 
 impl LocalEnrWriter {
-    /// Serve `fork_id` as this node's `eth2` entry.
+    /// Serve `fork_id` as this node's `eth2` entry and, when given,
+    /// `next_fork_digest` as its `nfd` entry (fulu's `p2p-interface.md`,
+    /// "Next fork digest"). `None` leaves `nfd` as it is, so a record that
+    /// has none (lean's, or one on a chain that schedules no fulu) gets none.
     ///
-    /// Does nothing when the served record already carries it. Every edit bumps
-    /// `seq`, and a bumped `seq` sends each peer that next sees our PING or PONG
-    /// back for the whole record, so a call that changes nothing must not edit.
+    /// Does nothing when the served record already carries both. Every edit
+    /// bumps `seq`, and a bumped `seq` sends each peer that next sees our PING
+    /// or PONG back for the whole record, so a call that changes nothing must
+    /// not edit.
     ///
-    /// Otherwise the record is re-signed once with `seq` one higher, and peers
-    /// that discover this node after a fork boundary read the digest it is on
-    /// now. Without this they would read the startup digest and reject the
-    /// record, so a long-running node would grow harder to find with every
-    /// boundary until it restarted.
-    pub(crate) fn publish_fork_id(&self, fork_id: &EnrForkId) {
+    /// Otherwise the record is re-signed once with `seq` one higher, carrying
+    /// both entries, and peers that discover this node after a fork boundary
+    /// read the digest it is on now and the one it moves to next. Without this
+    /// they would read the startup digest and reject the record, so a
+    /// long-running node would grow harder to find with every boundary until
+    /// it restarted.
+    pub(crate) fn publish_fork_id(
+        &self,
+        fork_id: &EnrForkId,
+        next_fork_digest: Option<ForkDigest>,
+    ) {
         let eth2 = fork_id.to_ssz();
+        let nfd = next_fork_digest.map(|digest| digest.to_vec());
         let served = self.local_node.load();
-        let unchanged = served
-            .record
-            .pairs()
-            .extra(ETH2_ENR_KEY)
-            .is_some_and(|served| served.as_ref() == eth2.as_slice());
+        let pairs = served.record.pairs();
+        let serves = |key: &[u8], value: &[u8]| {
+            pairs
+                .extra(key)
+                .is_some_and(|served| served.as_ref() == value)
+        };
+        let unchanged =
+            serves(ETH2_ENR_KEY, &eth2) && nfd.as_ref().is_none_or(|nfd| serves(NFD_ENR_KEY, nfd));
         if unchanged {
             return;
         }
 
         // The edit runs again on a newer record whenever IP voting swaps one in
-        // first, so it must come out the same every time: it only replaces the
-        // one entry, from bytes computed once above.
+        // first, so it must come out the same every time: it only replaces
+        // these entries, from bytes computed once above.
         let edited = self.local_node.edit_record(&self.signer, |entries| {
             let stored = entries.set_extra(ETH2_ENR_KEY, eth2.clone());
             debug_assert!(stored, "eth2 is outside the ENR dictionary");
+            if let Some(nfd) = &nfd {
+                let stored = entries.set_extra(NFD_ENR_KEY, nfd.clone());
+                debug_assert!(stored, "nfd is outside the ENR dictionary");
+            }
         });
         let fork_digest = hex::encode(fork_id.fork_digest);
         let next_fork_epoch = fork_id.next_fork_epoch;
+        let next_fork_digest = next_fork_digest.map(hex::encode);
         let _ = edited
             .inspect(|local_node| {
                 info!(
                     %fork_digest,
                     next_fork_epoch,
+                    next_fork_digest = ?next_fork_digest,
                     enr_seq = local_node.record.seq,
                     "Serving a new eth2 entry in the local ENR"
                 )
@@ -482,7 +509,53 @@ impl LocalEnrWriter {
                     %err,
                     %fork_digest,
                     next_fork_epoch,
+                    next_fork_digest = ?next_fork_digest,
                     "Could not republish the local ENR's eth2 entry; peers keep reading the old one"
+                )
+            });
+    }
+
+    /// Serve `syncnets`, the SSZ bitvector of the sync committee subnets this
+    /// node is joined to, as its ENR's `syncnets` entry (altair's
+    /// `p2p-interface.md`, "Sync committee bitfield"). The caller hands in
+    /// the bits `MetaData.syncnets` carries, which that specification asks the
+    /// ENR to mirror.
+    ///
+    /// Does nothing when the served record already carries them, for the
+    /// reason [`Self::publish_fork_id`] gives. Otherwise the record is
+    /// re-signed once with `seq` one higher, with that one entry replaced, or
+    /// added to a record built without it.
+    pub(crate) fn publish_syncnets(&self, syncnets: &[u8]) {
+        let unchanged = self
+            .local_node
+            .load()
+            .record
+            .pairs()
+            .extra(SYNCNETS_ENR_KEY)
+            .is_some_and(|served| served.as_ref() == syncnets);
+        if unchanged {
+            return;
+        }
+
+        // Replays on a newer record the same way `publish_fork_id`'s edit does.
+        let edited = self.local_node.edit_record(&self.signer, |entries| {
+            let stored = entries.set_extra(SYNCNETS_ENR_KEY, syncnets.to_vec());
+            debug_assert!(stored, "syncnets is outside the ENR dictionary");
+        });
+        let syncnets = hex::encode(syncnets);
+        let _ = edited
+            .inspect(|local_node| {
+                debug!(
+                    %syncnets,
+                    enr_seq = local_node.record.seq,
+                    "Serving a new syncnets entry in the local ENR"
+                )
+            })
+            .inspect_err(|err| {
+                warn!(
+                    %err,
+                    %syncnets,
+                    "Could not republish the local ENR's syncnets entry; peers keep reading the old one"
                 )
             });
     }
@@ -586,6 +659,7 @@ mod tests {
             advertise_ip,
             target_peers: DEFAULT_DISCOVERY_TARGET_PEERS,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: None,
         }
     }
@@ -672,7 +746,7 @@ mod tests {
         let advertised_before = handle.local_enr.advertised();
         let next = new_fork_id();
 
-        handle.local_enr_writer.publish_fork_id(&next);
+        handle.local_enr_writer.publish_fork_id(&next, None);
 
         let after = handle.local_enr_writer.served_record();
         assert_eq!(eth2_of(&after), next);
@@ -721,7 +795,9 @@ mod tests {
 
         // `config` publishes `EnrForkId::local()`, and `transition::apply`
         // offers the entry on every call, boundary or not.
-        handle.local_enr_writer.publish_fork_id(&EnrForkId::local());
+        handle
+            .local_enr_writer
+            .publish_fork_id(&EnrForkId::local(), None);
 
         let after = handle.local_enr_writer.served_record();
         assert_eq!(
@@ -733,6 +809,148 @@ mod tests {
             before.encode_to_vec(),
             "the record is byte for byte the one served before"
         );
+    }
+
+    /// The `nfd` entry a record carries, as its raw bytes.
+    fn nfd_of(record: &NodeRecord) -> Option<Vec<u8>> {
+        record.pairs().extra(NFD_ENR_KEY).map(|raw| raw.to_vec())
+    }
+
+    /// `nfd` goes out with `eth2`, the 4-byte digest as an ENR byte string,
+    /// in one edit, and a call that does not name one leaves it alone.
+    #[tokio::test]
+    async fn a_next_fork_digest_is_served_with_the_fork_id_in_one_edit() {
+        let handle = spawn(config(0, None)).await.expect("discovery spawns");
+        let writer = &handle.local_enr_writer;
+        let start = writer.served_record();
+        assert_eq!(nfd_of(&start), None, "a start given none has none");
+        let next = new_fork_id();
+
+        writer.publish_fork_id(&next, Some([1, 2, 3, 4]));
+        let both = writer.served_record();
+        assert_eq!(eth2_of(&both), next);
+        assert_eq!(nfd_of(&both), Some(vec![1, 2, 3, 4]));
+        assert_eq!(both.seq, start.seq + 1);
+        assert!(both.verify_signature(), "re-signed with the node key");
+
+        // The same pair again, or the same `eth2` with no `nfd` named: no edit.
+        writer.publish_fork_id(&next, Some([1, 2, 3, 4]));
+        writer.publish_fork_id(&next, None);
+        assert_eq!(writer.served_record().encode_to_vec(), both.encode_to_vec());
+
+        // `nfd` moving alone is an edit too, and `eth2` stays as it was.
+        writer.publish_fork_id(&next, Some([0; 4]));
+        let moved = writer.served_record();
+        assert_eq!(nfd_of(&moved), Some(vec![0; 4]));
+        assert_eq!(eth2_of(&moved), next);
+        assert_eq!(moved.seq, both.seq + 1);
+    }
+
+    /// `syncnets` is served as given, added to a record built without it, in
+    /// one edit that leaves every other entry as it was, and a call that
+    /// changes no bit edits nothing.
+    #[tokio::test]
+    async fn syncnets_are_served_as_given_and_nothing_else_moves() {
+        let handle = spawn(config(0, None)).await.expect("discovery spawns");
+        let writer = &handle.local_enr_writer;
+        writer.publish_fork_id(&new_fork_id(), Some([1, 2, 3, 4]));
+        let syncnets_of = |record: &NodeRecord| {
+            record
+                .pairs()
+                .extra(SYNCNETS_ENR_KEY)
+                .map(|raw| raw.to_vec())
+        };
+        // Everything but `syncnets`, the extra entries sorted: an edit keeps
+        // the entry it replaced last, so their order may differ alone.
+        let others = |record: &NodeRecord| {
+            let pairs = record.pairs();
+            let mut extra: Vec<_> = pairs
+                .extra_fields
+                .iter()
+                .filter(|(key, _)| key.as_ref() != SYNCNETS_ENR_KEY)
+                .cloned()
+                .collect();
+            extra.sort();
+            (
+                pairs.ip,
+                pairs.udp_port,
+                pairs.tcp_port,
+                pairs.secp256k1,
+                extra,
+            )
+        };
+        let before = writer.served_record();
+        assert_eq!(syncnets_of(&before), None, "built lean-shaped, without it");
+
+        writer.publish_syncnets(&[0b0000_0010]);
+        let joined = writer.served_record();
+        assert_eq!(syncnets_of(&joined), Some(vec![0b0000_0010]));
+        assert_eq!(joined.seq, before.seq + 1);
+        assert!(joined.verify_signature(), "re-signed with the node key");
+        assert_eq!(others(&joined), others(&before));
+        assert_eq!(nfd_of(&joined), Some(vec![1, 2, 3, 4]));
+
+        writer.publish_syncnets(&[0b0000_0010]);
+        assert_eq!(
+            writer.served_record().encode_to_vec(),
+            joined.encode_to_vec()
+        );
+
+        writer.publish_syncnets(&[0]);
+        let cleared = writer.served_record();
+        assert_eq!(syncnets_of(&cleared), Some(vec![0]));
+        assert_eq!(cleared.seq, joined.seq + 1);
+        assert_eq!(others(&cleared), others(&before));
+    }
+
+    /// A start given a next fork digest serves it from the record's first
+    /// signature, as the 4-byte byte string an edit writes.
+    #[tokio::test]
+    async fn the_startup_record_carries_the_next_fork_digest_it_is_given() {
+        let handle = spawn(DiscoverySpawnConfig {
+            next_fork_digest: Some([1, 2, 3, 4]),
+            ..config(0, None)
+        })
+        .await
+        .expect("discovery spawns");
+
+        let served = decode_enr(&handle.local_enr.current().expect("the served ENR encodes"));
+        assert_eq!(nfd_of(&served), Some(vec![1, 2, 3, 4]));
+    }
+
+    /// A restart builds its record from what it is given, not from the last
+    /// record's entries: a last record without `nfd`, or with a stale one,
+    /// gives way to the given digest at once, above the last `seq`.
+    #[tokio::test]
+    async fn a_restart_serves_the_next_fork_digest_it_is_given() {
+        for last_nfd in [None, Some([9; 4])] {
+            let restart = DiscoverySpawnConfig {
+                next_fork_digest: Some([1, 2, 3, 4]),
+                ..config(0, None)
+            };
+            let signer = SecretKey::from_slice(&restart.node_key).expect("a valid key");
+            let last = enr::build_local_enr(&LocalEnrParams {
+                signer,
+                ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+                discovery_port: 9000,
+                p2p_port: restart.p2p_port,
+                subscription_subnets: restart.subscription_subnets.clone(),
+                attestation_committee_count: restart.attestation_committee_count,
+                fork_id: restart.fork_id,
+                next_fork_digest: last_nfd,
+                custody_group_count: None,
+            })
+            .expect("the last record builds");
+
+            let handle =
+                spawn_discovery(restart, DEFAULT_DISCOVERY_TARGET_PEERS, Some(last.clone()))
+                    .await
+                    .expect("discovery spawns");
+
+            let served = decode_enr(&handle.local_enr.current().expect("the served ENR encodes"));
+            assert_eq!(nfd_of(&served), Some(vec![1, 2, 3, 4]), "{last_nfd:?}");
+            assert!(served.seq > last.seq, "and peers take it over the last one");
+        }
     }
 
     /// Over real discv5 on loopback: a node started on one digest that moves to
@@ -754,7 +972,7 @@ mod tests {
         let startup = node.local_enr_writer.served_record();
         let startup_enr = startup.enr_url().expect("the startup ENR encodes");
         assert_eq!(eth2_of(&startup), EnrForkId::local());
-        node.local_enr_writer.publish_fork_id(&new);
+        node.local_enr_writer.publish_fork_id(&new, None);
         let node_id = Node::from_enr(&startup).expect("a valid node").node_id();
 
         let mut peer_config = config(0, loopback);
@@ -835,6 +1053,7 @@ mod tests {
             subscription_subnets: restart.subscription_subnets.clone(),
             attestation_committee_count: restart.attestation_committee_count,
             fork_id: restart.fork_id,
+            next_fork_digest: None,
             custody_group_count: None,
         })
         .expect("the last record builds");
@@ -861,6 +1080,7 @@ mod tests {
             subscription_subnets: restart.subscription_subnets.clone(),
             attestation_committee_count: restart.attestation_committee_count,
             fork_id: restart.fork_id,
+            next_fork_digest: None,
             custody_group_count: None,
         })
         .expect("the last record builds");

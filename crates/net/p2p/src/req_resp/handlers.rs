@@ -3787,6 +3787,7 @@ pub(crate) mod tests {
                 advertise_ip: None,
                 target_peers: 0,
                 fork_id: EnrForkId::local(),
+                next_fork_digest: None,
                 custody_group_count: None,
             },
             0,

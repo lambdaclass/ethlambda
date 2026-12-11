@@ -265,18 +265,24 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
     }
 
     let fork_id = wire.schedule.enr_fork_id(epoch);
+    let next_fork_digest = wire.schedule.enr_next_fork_digest(epoch);
     let also_admitted: Vec<ForkDigest> = wire
         .window_topics
         .iter()
         .map(|topics| topics.fork_digest)
         .collect();
     // Without discovery there is no admission policy to update and no ENR to
-    // serve. The ENR is offered the entry on every call, not only on a switch:
-    // it skips one it already carries, so this costs nothing between
-    // boundaries and keeps the served record on the schedule's answer.
+    // serve. The ENR is offered the entries on every call, not only on a
+    // switch: it skips what it already carries, so this costs nothing between
+    // boundaries and keeps the served record on the schedule's answer. The
+    // record built at startup already carries both for the startup epoch, so
+    // the first call, made at once, edits nothing unless a boundary passed in
+    // between.
     if let Some(state) = &server.discovery {
         state.filter().set_fork_id(fork_id, also_admitted);
-        state.local_enr_writer().publish_fork_id(&fork_id);
+        state
+            .local_enr_writer()
+            .publish_fork_id(&fork_id, next_fork_digest);
     }
     // At once rather than on the next dial tick, so a node stopped before
     // that tick still restarts above the record peers now hold. Writes only
@@ -298,10 +304,15 @@ fn sync_committee_topic(digest: ForkDigest, subnet_id: u64) -> IdentTopic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::enr::{ETH2_ENR_KEY, EnrForkId};
+    use crate::beacon::fork_schedule::ForkSchedule;
+    use crate::discovery::enr::{ETH2_ENR_KEY, EnrForkId, NFD_ENR_KEY};
     use crate::test_support::unconnected_beacon_server;
+    use ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
     use ethlambda_types::beacon::fork::ForkName;
+    use ethlambda_types::beacon::primitives::Root;
     use libssz_types::SszList;
+    use std::collections::HashSet;
+    use std::net::{IpAddr, Ipv4Addr};
 
     use ethlambda_types::beacon::config::BlobScheduleEntry;
 
@@ -504,6 +515,134 @@ mod tests {
         assert_eq!(crossed.fork_digest, schedule.digest_at(BPO));
         assert_eq!(crossed_seq, seq + 1);
         assert!(crossed_saved, "the crossing's record is saved at once");
+    }
+
+    /// The `nfd` entry discovery serves, as its raw bytes.
+    fn served_nfd(server: &P2PServer) -> Option<Vec<u8>> {
+        server
+            .discovery
+            .as_ref()
+            .expect("the test server runs discovery")
+            .local_enr_writer()
+            .served_record()
+            .pairs()
+            .extra(NFD_ENR_KEY)
+            .map(|raw| raw.to_vec())
+    }
+
+    #[tokio::test]
+    async fn the_served_nfd_moves_with_eth2_at_every_boundary() {
+        let mut server = unconnected_beacon_server(config(), 0).await;
+        let schedule = server.wire.beacon().expect("beacon").schedule.clone();
+
+        // The test server's record is built without one, and the first call
+        // adds it, before fulu too: the chain schedules fulu.
+        apply(&mut server, FULU - 1);
+        assert_eq!(served_nfd(&server), Some(schedule.digest_at(FULU).to_vec()));
+        let (_, seq, _) = served_eth2(&server);
+        apply(&mut server, FULU - 1);
+        assert_eq!(served_eth2(&server).1, seq, "unchanged, so not re-signed");
+
+        // At each boundary `eth2` and `nfd` move together, under one new
+        // `seq`, and that record is saved at once.
+        apply(&mut server, FULU);
+        let (eth2, crossed_seq, saved) = served_eth2(&server);
+        assert_eq!(eth2, schedule.enr_fork_id(FULU));
+        assert_eq!(served_nfd(&server), Some(schedule.digest_at(BPO).to_vec()));
+        assert_eq!(crossed_seq, seq + 1);
+        assert!(saved);
+
+        apply(&mut server, BPO);
+        assert_eq!(
+            served_nfd(&server),
+            Some(schedule.digest_at(GLOAS).to_vec())
+        );
+        assert_eq!(served_eth2(&server).1, seq + 2);
+
+        // Past the last scheduled fork, the zero digest.
+        apply(&mut server, GLOAS);
+        assert_eq!(served_nfd(&server), Some(vec![0u8; 4]));
+        assert_eq!(served_eth2(&server).1, seq + 3);
+    }
+
+    /// The test server with its discovery started at `epoch` as `P2P::spawn`
+    /// starts a beacon node's: the record built with the `eth2` and `nfd`
+    /// entries the schedule names at that epoch, the pair `wire_params`
+    /// derives, and no `apply` run on it yet.
+    async fn server_started_at(config: Config, epoch: Epoch) -> P2PServer {
+        let mut server = unconnected_beacon_server(config, 0).await;
+        let schedule = &server.wire.beacon().expect("beacon").schedule;
+        let fork_id = schedule.enr_fork_id(epoch);
+        let next_fork_digest = schedule.enr_next_fork_digest(epoch);
+        let discovery = crate::discovery::spawn_discovery(
+            crate::discovery::DiscoverySpawnConfig {
+                node_key: secp256k1::SecretKey::new(&mut rand::rngs::OsRng)
+                    .secret_bytes()
+                    .to_vec(),
+                bind_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+                discovery_port: 0,
+                p2p_port: 0,
+                subscription_subnets: HashSet::new(),
+                attestation_committee_count: 1,
+                bootnodes: Vec::new(),
+                advertise_ip: None,
+                target_peers: 0,
+                fork_id,
+                next_fork_digest,
+                custody_group_count: None,
+            },
+            0,
+            None,
+        )
+        .await
+        .expect("discovery spawns");
+        server.discovery = Some(crate::discovery::dial::DiscoveryState::new(
+            discovery,
+            libp2p::PeerId::random(),
+        ));
+        server
+    }
+
+    /// The record a node starts with already serves `nfd`, before any
+    /// `apply`, and the first `apply`, at the startup epoch, has nothing to
+    /// edit: the record and its `seq` stay as they were.
+    #[tokio::test]
+    async fn the_startup_record_serves_nfd_before_the_first_apply() {
+        let schedule = ForkSchedule::new(&config(), Root::ZERO);
+        let record = |server: &P2PServer| {
+            use ethrex_rlp::encode::RLPEncode;
+            let discovery = server.discovery.as_ref().expect("discovery runs");
+            discovery.local_enr_writer().served_record().encode_to_vec()
+        };
+        for (epoch, nfd) in [
+            (FULU - 1, schedule.digest_at(FULU)),
+            (BPO, schedule.digest_at(GLOAS)),
+            (GLOAS, [0u8; 4]),
+        ] {
+            let mut server = server_started_at(config(), epoch).await;
+            assert_eq!(served_nfd(&server), Some(nfd.to_vec()), "at {epoch}");
+            let (eth2, seq, _) = served_eth2(&server);
+            assert_eq!(eth2, schedule.enr_fork_id(epoch), "at {epoch}");
+            let started = record(&server);
+
+            apply(&mut server, epoch);
+            assert_eq!(record(&server), started, "at {epoch}: not re-signed");
+            assert_eq!(served_eth2(&server).1, seq, "at {epoch}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chain_that_schedules_no_fulu_serves_no_nfd() {
+        let mut config = config()
+            .with_fork_epoch(ForkName::Fulu, FAR_FUTURE_EPOCH)
+            .with_fork_epoch(ForkName::Gloas, FAR_FUTURE_EPOCH);
+        config.blob_schedule = SszList::new();
+        let mut server = unconnected_beacon_server(config, 0).await;
+        let schedule = server.wire.beacon().expect("beacon").schedule.clone();
+
+        apply(&mut server, 10);
+        assert_eq!(served_eth2(&server).0, schedule.enr_fork_id(10));
+        assert_eq!(served_nfd(&server), None);
     }
 
     #[tokio::test]

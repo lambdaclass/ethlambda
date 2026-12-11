@@ -479,6 +479,7 @@ mod tests {
             subscription_subnets: subnets.iter().copied().collect(),
             attestation_committee_count: COMMITTEE_COUNT,
             fork_id,
+            next_fork_digest: None,
             custody_group_count: None,
         })
         .expect("a record builds")

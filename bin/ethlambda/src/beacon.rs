@@ -33,7 +33,7 @@ use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::constants;
 use ethlambda_types::beacon::containers::BeaconState;
 use ethlambda_types::beacon::preset;
-use ethlambda_types::beacon::primitives::{Epoch, Root, Slot};
+use ethlambda_types::beacon::primitives::{Epoch, ForkDigest, Root, Slot};
 use ethlambda_types::enr::EnrForkId;
 use tracing::{info, warn};
 
@@ -122,6 +122,9 @@ pub struct BeaconWireParams {
     /// The `eth2` ENR entry: published in this node's record, and compared
     /// against every record discv5 turns up.
     pub fork_id: EnrForkId,
+    /// The `nfd` ENR entry, for the same epoch as `fork_id`, or `None` on a
+    /// chain that schedules no fulu.
+    pub next_fork_digest: Option<ForkDigest>,
 }
 
 /// The custody a beacon node starts with: how many custody groups it
@@ -325,6 +328,10 @@ pub fn wire_params(
         ),
         None => info!("No fork or blob-schedule boundary is scheduled"),
     }
+    // The `nfd` entry at the epoch `fork_id` is for, so the record discovery
+    // builds at startup carries both entries the running node serves, and its
+    // first fork-schedule pass has nothing to re-sign.
+    let next_fork_digest = schedule.enr_next_fork_digest(epoch);
 
     // The node id is the discv5 one, so what this node custodies here is what
     // any peer computes for it from its ENR. It stays the same across restarts
@@ -382,6 +389,7 @@ pub fn wire_params(
             attestation_subnets,
         },
         fork_id,
+        next_fork_digest,
     })
 }
 
@@ -626,6 +634,17 @@ mod tests {
         // The digest is whatever fork the wall clock lands in, so it is not
         // pinned here; that it agrees with the ENR entry is the invariant.
         assert_eq!(params.wire.fork_digest, params.fork_id.fork_digest);
+        // Mainnet schedules fulu, so `nfd` is derived too, at the same epoch:
+        // the digest `eth2`'s `next_fork_epoch` points at, or the zero digest
+        // with no boundary ahead.
+        let schedule = ForkSchedule::new(&params.wire.config, mainnet_gvr());
+        let next = params.fork_id.next_fork_epoch;
+        let pointed_at = if next == FAR_FUTURE_EPOCH {
+            [0; 4]
+        } else {
+            schedule.digest_at(next)
+        };
+        assert_eq!(params.next_fork_digest, Some(pointed_at));
         // Mainnet's wall clock is past fulu and no later fork is defined, so
         // fulu is the only fork the wire can name.
         assert_eq!(params.wire.fork, ForkName::Fulu);

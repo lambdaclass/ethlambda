@@ -18,11 +18,24 @@
 //! rather than a genesis-derived value, so every field of [`EnrForkId`] is
 //! fixed. The `eth2` check therefore separates lean from non-lean, but not one
 //! lean devnet from another.
+//!
+//! A beacon chain that schedules fulu also carries `nfd = SSZ(ForkDigest)`,
+//! the next fork's digest (fulu's `p2p-interface.md`, "Next fork digest"). It
+//! is not built in here: the beacon wire's fork schedule knows it, and writes
+//! it with `eth2` through [`super::LocalEnrWriter::publish_fork_id`] at
+//! startup and at every boundary.
+//!
+//! A beacon record also carries `syncnets`, the
+//! `SSZ(Bitvector[SYNC_COMMITTEE_SUBNET_COUNT])` of the sync committee subnets
+//! the node is joined to (altair's `p2p-interface.md`, "Sync committee
+//! bitfield"): all zero when built, then kept equal to `MetaData.syncnets`
+//! through [`super::LocalEnrWriter::publish_syncnets`].
 
 use std::collections::HashSet;
 use std::net::IpAddr;
 
 use ethlambda_network_api::AdvertisedRecord;
+use ethlambda_types::beacon::primitives::ForkDigest;
 use ethlambda_types::time::unix_now_ms;
 use ethrex_p2p::types::{INITIAL_ENR_SEQ, Node, NodeRecord, NodeRecordPairs};
 use ethrex_p2p::utils::{node_id, public_key_from_signing_key};
@@ -32,12 +45,15 @@ use secp256k1::SecretKey;
 use tracing::warn;
 
 use super::DiscoveryError;
+use crate::beacon::messages::SyncnetsBits;
 use crate::dial_addrs;
 
 pub(crate) const QUIC_ENR_KEY: &[u8] = b"quic";
 pub(crate) const ETH2_ENR_KEY: &[u8] = b"eth2";
 pub(crate) const ATTNETS_ENR_KEY: &[u8] = b"attnets";
 pub(crate) const CGC_ENR_KEY: &[u8] = b"cgc";
+pub(crate) const NFD_ENR_KEY: &[u8] = b"nfd";
+pub(crate) const SYNCNETS_ENR_KEY: &[u8] = b"syncnets";
 
 // The `eth2` entry's container, its two "no fork is planned" constants, and the
 // lean fork digest. They live in `ethlambda-types` rather than here because the
@@ -153,6 +169,13 @@ pub(crate) struct LocalEnrParams {
     /// digest from the fork schedule and the anchor's genesis validators root
     /// at startup, so this cannot be reached for internally.
     pub(crate) fork_id: EnrForkId,
+    /// The `nfd` entry to publish (fulu's `p2p-interface.md`, "Next fork
+    /// digest"), or `None` to omit it.
+    ///
+    /// On the beacon wire, once the chain schedules fulu, the schedule's next
+    /// digest at the epoch `fork_id` is for, so the record carries it from its
+    /// first signature. `None` on lean, and on a chain that schedules no fulu.
+    pub(crate) next_fork_digest: Option<ForkDigest>,
     /// The `cgc` entry to publish, or `None` to omit it.
     ///
     /// On the beacon wire, the custody group count the node started with
@@ -163,6 +186,9 @@ pub(crate) struct LocalEnrParams {
     /// process: nothing writes it into the served record after startup
     /// (`LocalEnrWriter` could, as it does `eth2`), so a runtime raise reaches
     /// `MetaData` only. `None` on lean, which has no data-availability domain.
+    ///
+    /// Also what marks the record a beacon one, which carries `syncnets` from
+    /// the start (see `local_pairs`).
     pub(crate) custody_group_count: Option<u64>,
 }
 
@@ -187,7 +213,7 @@ impl LocalEnrParams {
 
     /// The full entry set this node advertises.
     ///
-    /// The three consensus entries go through `set_extra`/`set_extra_int`,
+    /// The consensus entries go through `set_extra`/`set_extra_int`,
     /// which pick the RLP codec once. Encoding them by hand is the trap that
     /// helper exists for: a bare `Vec<u8>` hits the generic `Vec<T>` impl and
     /// encodes as a *list* of per-byte scalars rather than a byte string, which
@@ -205,17 +231,26 @@ impl LocalEnrParams {
         }
 
         // Each setter answers whether the entry was stored, which is `false`
-        // only for a key the record already has a typed field for. All three
-        // below are outside that dictionary, and the tests assert each one lands
+        // only for a key the record already has a typed field for. Every one
+        // below is outside that dictionary, and the tests assert each one lands
         // in the built record, so the answers are not checked here.
         let attnets = encode_attnets(&self.subscription_subnets, self.attestation_committee_count);
         pairs.set_extra(ATTNETS_ENR_KEY, attnets);
         pairs.set_extra(ETH2_ENR_KEY, self.fork_id.to_ssz());
+        if let Some(digest) = self.next_fork_digest {
+            pairs.set_extra(NFD_ENR_KEY, digest.to_vec());
+        }
         if let Some(quic_port) = dialable_port(self.p2p_port) {
             pairs.set_extra_int(QUIC_ENR_KEY, quic_port.into());
         }
         if let Some(count) = self.custody_group_count {
             pairs.set_extra_int(CGC_ENR_KEY, count);
+            // Only a beacon record carries `cgc`, and a beacon record carries
+            // altair's `syncnets` too: all zero at startup, as
+            // `MetaData.syncnets` is, since no validator client has asked
+            // this node to join a sync committee subnet yet.
+            // `LocalEnrWriter::publish_syncnets` keeps the two in step after.
+            pairs.set_extra(SYNCNETS_ENR_KEY, SyncnetsBits::default().to_ssz());
         }
         pairs
     }
@@ -466,6 +501,7 @@ mod tests {
             subscription_subnets: HashSet::from([1u64, 4]),
             attestation_committee_count: 8,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: None,
         }
     }
@@ -603,6 +639,7 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: None,
         };
         let expected = params.local_node().node_id().0;
@@ -678,6 +715,7 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: supplied,
+            next_fork_digest: None,
             custody_group_count: None,
         })
         .expect("ENR builds");
@@ -704,10 +742,35 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: Some(4),
         })
         .expect("ENR builds");
         assert_eq!(with_cgc.pairs().extra_int::<u64>(CGC_ENR_KEY), Some(4));
+    }
+
+    #[test]
+    fn a_beacon_record_starts_with_an_all_zero_syncnets_and_a_lean_one_has_none() {
+        // Sync committees are altair's; lean has none to advertise.
+        assert_eq!(build().pairs().extra(SYNCNETS_ENR_KEY), None);
+
+        let beacon = build_local_enr(&LocalEnrParams {
+            signer: secp256k1::SecretKey::new(&mut rand::rngs::OsRng),
+            ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+            discovery_port: 9010,
+            p2p_port: 9001,
+            subscription_subnets: HashSet::new(),
+            attestation_committee_count: 64,
+            fork_id: EnrForkId::local(),
+            next_fork_digest: None,
+            custody_group_count: Some(4),
+        })
+        .expect("ENR builds");
+        // SYNC_COMMITTEE_SUBNET_COUNT is 4: one byte, no bit set, the bytes
+        // MetaData's empty `syncnets` encodes to.
+        let syncnets = beacon.pairs().extra(SYNCNETS_ENR_KEY).expect("syncnets");
+        assert_eq!(syncnets.as_ref(), [0u8]);
+        assert_eq!(syncnets.as_ref(), SyncnetsBits::default().to_ssz());
     }
 
     #[test]
@@ -724,6 +787,7 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: Some(4),
         })
         .expect("ENR builds");
@@ -804,6 +868,7 @@ mod tests {
             subscription_subnets: HashSet::from([1u64]),
             attestation_committee_count: 8,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: None,
         })
         .expect("ENR builds");
@@ -854,6 +919,7 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: None,
         })
         .expect("ENR builds")
@@ -984,6 +1050,7 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: None,
         };
 
