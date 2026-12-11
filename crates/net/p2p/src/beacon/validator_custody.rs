@@ -100,8 +100,9 @@ pub(crate) enum CustodyRun {
     /// The attached validators require `required` groups, and `highest` is
     /// the record after it (never lower than `required`).
     Required { required: u64, highest: u64 },
-    /// None of the attached validators is in the finalized state's registry:
-    /// no requirement, and nothing recorded.
+    /// No validator is attached: no requirement, and nothing recorded. An
+    /// attached index the finalized state's registry does not hold yet still
+    /// requires the floor.
     NoneAttached,
     /// The finalized state could not be read. The run is retried at the next
     /// slot.
@@ -266,7 +267,8 @@ pub(crate) fn conclude(
 
 /// [`conclude`] off the fork choice's balances snapshot for the finalized
 /// checkpoint: the same effective balances, without a state. An index the
-/// checkpoint's registry did not hold is skipped, as the state's would be.
+/// checkpoint's registry did not hold adds no balance, as the state's would
+/// not, and still counts as attached.
 pub(crate) fn conclude_from_balances(
     store: &Store,
     balances: &JustifiedBalances,
@@ -275,13 +277,12 @@ pub(crate) fn conclude_from_balances(
     let known = attached.iter().filter(|&&index| {
         usize::try_from(index).is_ok_and(|index| index < balances.validator_count())
     });
-    let mut any = false;
     let total = known.fold(0u64, |total, &index| {
-        any = true;
         total.saturating_add(balances.effective_balance(index))
     });
     let config = store.config();
-    let required = any.then(|| das::validators_custody_requirement(total, &config));
+    let required =
+        (!attached.is_empty()).then(|| das::validators_custody_requirement(total, &config));
     record(store, required)
 }
 
@@ -472,14 +473,25 @@ mod tests {
         assert_eq!(store.validator_custody_count(), Some(10));
     }
 
-    /// Attached validators the finalized state does not know raise nothing.
+    /// Attached validators the finalized state does not hold yet add no
+    /// balance, but a node with any validator attached owes the floor
+    /// (consensus-specs #5918). Only a run with none attached records nothing.
     #[test]
-    fn a_run_with_no_known_validator_records_nothing() {
+    fn a_run_with_only_unknown_validators_records_the_floor() {
         let store = empty_store();
         let state = ethlambda_state_transition::beacon::helpers::test_state::with_validators(4);
 
-        assert_eq!(conclude(&store, &state, &[1_000]), CustodyRun::NoneAttached);
+        assert_eq!(conclude(&store, &state, &[]), CustodyRun::NoneAttached);
         assert_eq!(store.validator_custody_count(), None);
+
+        assert_eq!(
+            conclude(&store, &state, &[1_000]),
+            CustodyRun::Required {
+                required: 8,
+                highest: 8,
+            }
+        );
+        assert_eq!(store.validator_custody_count(), Some(8));
     }
 
     #[test]
@@ -534,7 +546,8 @@ mod tests {
     /// With the fork choice's balances snapshot for the finalized checkpoint
     /// cached, a run reads the effective balances off it and needs no state:
     /// ten validators at 32 ETH require ten groups, an index the snapshot's
-    /// registry did not hold is skipped, and none known records nothing.
+    /// registry did not hold is skipped, that index alone still requires the
+    /// floor, and none attached records nothing.
     #[test]
     fn a_run_reads_the_finalized_balances_snapshot_without_a_state() {
         let store = empty_store();
@@ -561,8 +574,12 @@ mod tests {
         );
         assert_eq!(
             compute(&store, finalized, &[1_000]),
-            CustodyRun::NoneAttached
+            CustodyRun::Required {
+                required: 8,
+                highest: 10,
+            }
         );
+        assert_eq!(compute(&store, finalized, &[]), CustodyRun::NoneAttached);
     }
 
     /// The actor's half: a requirement completes the epoch and raises the

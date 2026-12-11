@@ -54,31 +54,33 @@ pub fn sampling_size(custody_group_count: u64) -> u64 {
 /// custody: fulu `validator.md`, "Validator custody",
 /// `get_validators_custody_requirement`.
 ///
-/// `None` when no index in `validator_indices` names a validator in `state`'s
-/// registry. The specification's function answers
-/// `VALIDATOR_CUSTODY_REQUIREMENT` for an empty list, but its prose applies
-/// the requirement only to "any node with at least one validator attached",
-/// so a node whose validator client named nobody this state knows (none
-/// attached, or indices of validators not yet deposited) owes nothing beyond
-/// its own `CUSTODY_REQUIREMENT`. Answering the floor there would raise every
-/// plain follower to it.
+/// `None` when `validator_indices` is empty. The specification's function
+/// answers `VALIDATOR_CUSTODY_REQUIREMENT` for an empty list, but its prose
+/// applies the requirement only to "any node with at least one validator
+/// attached", so a node with none attached owes nothing beyond its own
+/// `CUSTODY_REQUIREMENT`. Answering the floor there would raise every plain
+/// follower to it.
 ///
-/// Unknown indices are skipped rather than refused: they come from a
+/// An index `state`'s registry does not hold (a validator whose deposit is
+/// not finalized yet, say) contributes no balance, but it is still a
+/// validator attached, so the node owes at least the floor (consensus-specs
+/// #5918). Such indices are skipped rather than refused: they come from a
 /// validator client's API calls, not from the chain.
 pub fn get_validators_custody_requirement(
     state: &BeaconState,
     validator_indices: &[ValidatorIndex],
     config: &Config,
 ) -> Option<u64> {
-    let mut attached = false;
+    if validator_indices.is_empty() {
+        return None;
+    }
     let mut total_node_balance: Gwei = 0;
     for &index in validator_indices {
         if let Ok(validator) = state.validator(index) {
-            attached = true;
             total_node_balance = total_node_balance.saturating_add(validator.effective_balance);
         }
     }
-    attached.then(|| validators_custody_requirement(total_node_balance, config))
+    Some(validators_custody_requirement(total_node_balance, config))
 }
 
 /// The arithmetic half of [`get_validators_custody_requirement`]: one custody
@@ -380,20 +382,28 @@ mod tests {
     }
 
     #[test]
-    fn unknown_validators_count_for_nothing() {
+    fn unknown_validators_add_no_balance_but_are_still_attached() {
         let config = Config::mainnet();
-        let state = crate::beacon::helpers::test_state::with_validators(4);
-        // An index past the registry is skipped, not refused.
+        let mut state = crate::beacon::helpers::test_state::with_validators(4);
+        state.validator_mut(1).unwrap().effective_balance = 320 * ETH;
+        // An index past the registry is skipped, not refused: it adds nothing
+        // to the balance.
         assert_eq!(
             get_validators_custody_requirement(&state, &[1, 1_000], &config),
-            Some(8)
+            Some(10)
         );
-        // No validator this state knows: no requirement at all, rather than
-        // the floor a node with a validator attached would owe.
+        // Only validators this state does not hold yet, as a validator whose
+        // deposit is not finalized is: still a node with validators attached,
+        // so the floor (consensus-specs #5918).
         assert_eq!(
             get_validators_custody_requirement(&state, &[1_000], &config),
-            None
+            Some(config.validator_custody_requirement)
         );
+        assert_eq!(
+            get_validators_custody_requirement(&state, &[4, u64::MAX], &config),
+            Some(config.validator_custody_requirement)
+        );
+        // No validator attached at all: no requirement, rather than the floor.
         assert_eq!(
             get_validators_custody_requirement(&state, &[], &config),
             None
