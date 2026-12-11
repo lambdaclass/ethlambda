@@ -1,4 +1,4 @@
-.PHONY: help fmt lint inert-paths-check bench update cooldown-check docker-build shadow-build shadow-docker-build run-devnet test test-consensus test-node test-ethrex test-beacon test-beacon-mainnet test-beacon-minimal consensus-spec-tests cryptography-specs docs docs-deps docs-serve slashing-protection-interchange-tests
+.PHONY: help fmt lint inert-paths-check bench update cooldown-check update-cargo-lock check-cargo-lock docker-build shadow-build shadow-docker-build run-devnet test test-consensus test-node test-ethrex test-beacon test-beacon-mainnet test-beacon-minimal consensus-spec-tests cryptography-specs docs docs-deps docs-serve slashing-protection-interchange-tests
 
 help: ## 📚 Show help for each of the Makefile recipes
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -169,6 +169,28 @@ cooldown-check: ## 🔎 Fail if a lockfile pins crates younger than the publish-
 		if [ -n "$$hits" ]; then echo "ERROR: $$manifest pins crates younger than the publish-age cooldown:"; echo "$$hits"; status=1; fi; \
 	done; \
 	exit $$status
+
+# The lockfiles of the root workspace and of the three standalone ones that
+# declare their own [workspace] (fuzz/, tooling/event-monitor/ and
+# tooling/rpc_bench/). `cargo metadata` resolves conservatively: it changes
+# only what the manifests no longer match, which after a `[workspace.package]`
+# version bump is the `ethlambda-*` entries, and upgrades no external crate
+# (for the root lockfile it writes the same file `cargo update --workspace`
+# does). For the release version bump only (RELEASE.md, step 2): dependency
+# updates go through `make update`, under the publish-age cooldown.
+update-cargo-lock: ## 📦 Update the Cargo.lock files to match their manifests, upgrading no dependency
+	cargo metadata --format-version 1 > /dev/null
+	cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
+	cargo metadata --format-version 1 --manifest-path tooling/event-monitor/Cargo.toml > /dev/null
+	cargo metadata --format-version 1 --manifest-path tooling/rpc_bench/Cargo.toml > /dev/null
+
+# Same lockfiles, read-only: `--locked` fails instead of writing. CI's Lint job
+# runs this target.
+check-cargo-lock: ## 🔍 Fail if a Cargo.lock file is out of sync with its manifest
+	cargo metadata --locked --format-version 1 > /dev/null
+	cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
+	cargo metadata --locked --format-version 1 --manifest-path tooling/event-monitor/Cargo.toml > /dev/null
+	cargo metadata --locked --format-version 1 --manifest-path tooling/rpc_bench/Cargo.toml > /dev/null
 
 BENCH_ARGS ?= synthetic --mock-crypto
 

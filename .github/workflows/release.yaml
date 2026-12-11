@@ -7,7 +7,8 @@ name: Release
 #                           plus the immutable `sha-<7>` of each. Also builds the
 #                           release binaries and the changelog without publishing
 #                           them, so a break in that path shows up on the commit
-#                           that caused it rather than on the next tag.
+#                           that caused it (or on the push that superseded it:
+#                           see `concurrency`) rather than on the next tag.
 #   push tag vX.Y.Z-rc.N -> `X.Y.Z-rc.N` and `X.Y.Z-rc.N-minimal`, the release
 #                           binaries, and a GitHub pre-release with those
 #                           binaries attached.
@@ -40,9 +41,18 @@ on:
 permissions:
   contents: read
 
+# Only pushes to main share a group: back-to-back pushes cancel the superseded
+# run, so an older run can never finish last and overwrite `unstable` with an
+# older commit's image; the cancelled commit gets no `sha-<7>` image and no
+# binary or changelog check. Every other run (a release-candidate tag push, a
+# manual dry run) gets a group of its own, keyed by its run id. A group holds
+# one running and one pending run, and a new pending run replaces the older
+# one even with `cancel-in-progress` off, so a shared group would let a third
+# dry run of a ref cancel the second while it waits. With a group per run, no
+# tag push or dry run ever cancels, or is cancelled by, another run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-main', github.workflow) || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 env:
   REGISTRY: ghcr.io

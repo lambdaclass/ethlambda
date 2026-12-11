@@ -93,6 +93,17 @@ jobs:
           cache-key: lint
           components: rustfmt, clippy
 
+      # Each lockfile against its own manifest, writing nothing: the root one
+      # and the standalone fuzz/, tooling/event-monitor/ and tooling/rpc_bench/
+      # workspaces'. A version bump that left one lockfile's `ethlambda-*`
+      # entries behind fails here, before anything compiles, rather than in
+      # whichever later `--locked` build first reaches that workspace. The
+      # Makefile target lists the four. Lint skips only a change that is all
+      # documentation (see detect-changes), so any `Cargo.toml` or
+      # `Cargo.lock` change runs this check.
+      - name: Check Cargo.lock files
+        run: make check-cargo-lock
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
