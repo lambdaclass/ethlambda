@@ -227,6 +227,7 @@ impl BlockChainServer {
             return;
         }
 
+        let mut vouched_by = None;
         if !self.root_fits(parked.block_root, parked.slot) {
             let Some(proposer) = self.header_vouched_for(&sidecar, parked.block_root) else {
                 trace!(
@@ -236,9 +237,7 @@ impl BlockChainServer {
                 );
                 return;
             };
-            self.column_parking
-                .vouched
-                .insert((parked.slot, proposer), parked.block_root);
+            vouched_by = Some(proposer);
         }
 
         // The bytes go to disk before the key goes in the map, so a failed
@@ -262,6 +261,11 @@ impl BlockChainServer {
         self.column_parking
             .root_slots
             .insert(parked.block_root, parked.slot);
+        if let Some(proposer) = vouched_by {
+            self.column_parking
+                .vouched
+                .insert((parked.slot, proposer), parked.block_root);
+        }
         let inserted = self
             .sidecars_awaiting_parent
             .entry(awaited)

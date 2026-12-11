@@ -5001,8 +5001,11 @@ impl Store {
     /// reads are rationed:
     ///
     /// - One root is read at a time. A check for the root being read waits for
-    ///   that read and takes its outcome, without running `read` itself; one
-    ///   for another root goes on without the state.
+    ///   that read and takes its outcome, without running `read` itself, but
+    ///   only [`MAX_GOSSIP_READ_WAITERS`] wait at once and each for at most
+    ///   [`GOSSIP_READ_WAIT`]: a waiting check holds its caller's validation
+    ///   permit, which the rest of gossip needs. Past either, and for another
+    ///   root, a check goes on without the state.
     /// - A new root is read no sooner than `pace` after the last read that
     ///   found a state. A `read` that finds nothing (`read` is where a caller
     ///   refuses a root it should not rebuild) leaves the pace as it was, so a
@@ -5023,13 +5026,18 @@ impl Store {
         }
         match reads.running {
             Some(running) if running == root => {
-                while reads.running == Some(root) {
-                    reads = self
-                        .gossip_reads
-                        .done
-                        .wait(reads)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if reads.waiting >= MAX_GOSSIP_READ_WAITERS {
+                    return None;
                 }
+                reads.waiting += 1;
+                let (mut reads, _) = self
+                    .gossip_reads
+                    .done
+                    .wait_timeout_while(reads, GOSSIP_READ_WAIT, |reads| {
+                        reads.running == Some(root)
+                    })
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                reads.waiting -= 1;
                 return reads.kept_for(&root);
             }
             Some(_) => return None,
@@ -7552,6 +7560,27 @@ impl Store {
         try_block_slot(self.backend.as_ref(), self.chain, root)
     }
 
+    /// `root`'s `LiveChain` row, its slot and parent root, by two point reads
+    /// (the block's slot from its own row, then the row under that slot and
+    /// `root`) rather than a scan. `None` when no block is stored under `root`
+    /// or it has no row: finality has pruned it, or it was never indexed.
+    ///
+    /// For a gossip check that walks a few parents back from a vote block,
+    /// where [`Self::block_index`] would scan every unfinalized block.
+    pub fn live_chain_entry(&self, root: &H256) -> Option<(u64, H256)> {
+        let slot = self.stored_block_slot(root).ok().flatten()?;
+        let view = self.backend.begin_read().ok()?;
+        let key = encode_slot_root_key(slot, root);
+        let parent = view
+            .read_with(Table::LiveChain, &key, |bytes| {
+                H256::from_ssz_bytes(bytes).ok()
+            })
+            .ok()
+            .flatten()
+            .flatten()?;
+        Some((slot, parent))
+    }
+
     /// The slot below which every verified sidecar has been pruned
     /// ([`Self::prune_data_columns_before`]); zero before the first prune.
     ///
@@ -7733,6 +7762,16 @@ fn write_signed_block(
 /// [`Store::keep_gossip_loaded_state`].
 type LoadedState = (H256, Arc<BeaconState>);
 
+/// How many checks may wait at once on a state being read back for gossip
+/// ([`Store::read_back_gossip_state`]). Each holds a blocking thread and its
+/// caller's validation permit while it waits, so this is kept small beside
+/// the pools those permits come from.
+pub const MAX_GOSSIP_READ_WAITERS: usize = 8;
+
+/// The longest a check waits on a state being read back for gossip
+/// ([`Store::read_back_gossip_state`]) before it goes on without it.
+pub const GOSSIP_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// [`Store::read_back_gossip_state`]'s bookkeeping, and the condition the
 /// checks waiting on a read are woken by.
 #[derive(Default)]
@@ -7747,6 +7786,8 @@ struct GossipReadState {
     kept: Option<LoadedState>,
     /// The root being read back.
     running: Option<H256>,
+    /// How many checks are waiting on that read.
+    waiting: usize,
     /// When the last read that found a state ended.
     last_read: Option<Instant>,
 }
@@ -12851,6 +12892,52 @@ mod tests {
         assert!(leader.join().unwrap().is_some());
         assert!(joiner.join().unwrap().is_some());
         assert!(store.gossip_loaded_state(&root).is_some());
+    }
+
+    /// Past [`MAX_GOSSIP_READ_WAITERS`] waiting on a read, a check for the
+    /// same root goes on at once; one that waits gives up after
+    /// [`GOSSIP_READ_WAIT`].
+    #[test]
+    fn waits_on_a_gossip_read_back_are_capped_and_timed_out() {
+        let store = Store::test_store();
+        let root = H256::repeat_byte(1);
+        let none = std::time::Duration::ZERO;
+        store.gossip_reads.lock().running = Some(root);
+
+        store.gossip_reads.lock().waiting = MAX_GOSSIP_READ_WAITERS;
+        let started = Instant::now();
+        assert!(
+            store
+                .read_back_gossip_state(root, none, || panic!("a waiter reads nothing"))
+                .is_none()
+        );
+        assert!(started.elapsed() < GOSSIP_READ_WAIT);
+
+        store.gossip_reads.lock().waiting = 0;
+        let started = Instant::now();
+        assert!(
+            store
+                .read_back_gossip_state(root, none, || panic!("a waiter reads nothing"))
+                .is_none()
+        );
+        assert!(started.elapsed() >= GOSSIP_READ_WAIT);
+        assert_eq!(store.gossip_reads.lock().waiting, 0);
+    }
+
+    /// A stored block's `LiveChain` row is found by point reads; a root with
+    /// no stored block has none.
+    #[test]
+    fn a_live_chain_entry_is_read_by_root() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_test_store(backend);
+        let parent = H256::repeat_byte(1);
+        let indexed = H256::repeat_byte(2);
+        store
+            .insert_signed_block(indexed, beacon_test_block(11, parent))
+            .expect("insert block");
+
+        assert_eq!(store.live_chain_entry(&indexed), Some((11, parent)));
+        assert_eq!(store.live_chain_entry(&H256::repeat_byte(4)), None);
     }
 
     /// Only a read that finds a state spends the pace: a refused root does

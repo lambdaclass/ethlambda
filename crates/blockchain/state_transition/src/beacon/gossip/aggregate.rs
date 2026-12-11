@@ -579,17 +579,16 @@ fn cached_registry_state(store: &Store) -> Option<Arc<BeaconState>> {
 ///   the vote state's. A load therefore takes a validator's key to cause.
 /// - One root is read back at a time, and a new root at most once per `pace`
 ///   ([`Store::read_back_gossip_state`]). A check for the root already being
-///   read waits for that read and takes its outcome, so the burst of
-///   aggregates one block gets shares one read rather than all but the first
-///   being ignored.
+///   read waits for that read (a few at once, briefly) and takes its
+///   outcome, so the burst of aggregates one block gets shares one read.
 /// - The read itself first has fork choice's block index put the vote block
-///   on a chain from the finalized checkpoint through the aggregate's target
-///   ([`on_fork_choice_chain`]), the two ancestry rules otherwise answered
-///   from the state read back. A root refused there is not rebuilt, and does
-///   not spend the pace. The target's epoch is the vote's, in
-///   the clock's current or previous epoch ([`cheap_checks`]), so only blocks
-///   fork choice still holds, on a branch reaching a recent epoch, qualify;
-///   a pruned or finalized-away root is never rebuilt.
+///   on the aggregate's target's chain ([`on_fork_choice_chain`]), a rule
+///   otherwise answered from the state read back, in a walk of a few point
+///   reads. The target's epoch is the vote's, in the clock's current or
+///   previous epoch ([`cheap_checks`]), so only blocks fork choice still
+///   holds, on a branch reaching a recent epoch, qualify; a pruned or
+///   finalized-away root is never rebuilt. A root refused there is not
+///   rebuilt, and does not spend the pace.
 ///
 /// So a validator key can make the node rebuild at most one state per
 /// `pace`, and only of a block fork choice holds.
@@ -644,24 +643,34 @@ pub fn recheck_with_evicted_state(
     committee_checks_with(store, &verified, aggregate, &mut VerifyNow)
 }
 
-/// Whether fork choice's own block index puts `aggregate`'s vote block on a
-/// chain from the finalized checkpoint through its target: the two ancestry
-/// rules [`committee_checks`] answers from the vote state, answered from
-/// `LiveChain` instead, before that state is read back. `false` also when
-/// the walk cannot finish, as for a block finality has pruned.
+/// Whether fork choice's own block index puts `aggregate`'s vote block on
+/// its target's chain, the target being the vote block's ancestor at the
+/// target epoch's first slot: the rule [`committee_checks`] answers from the
+/// vote state, answered from `LiveChain` instead, before that state is read
+/// back. `false` also when the walk leaves `LiveChain`, as for a block
+/// finality has pruned.
+///
+/// Walked parent by parent with point reads ([`Store::live_chain_entry`]),
+/// not a scan of the whole index: the target's epoch is the vote's, in the
+/// clock's current or previous epoch ([`cheap_checks`]), and a stored block
+/// is not ahead of the clock, so the walk stops within about two epochs of
+/// blocks. That keeps a refused root about as cheap as the checks before it.
+/// The finalized checkpoint's ancestry is left to the checks run on the
+/// state read back: `LiveChain` holds no block below the finalized one, so
+/// only a branch that split off above it could fail there.
 fn on_fork_choice_chain(store: &Store, aggregate: &SignedAggregateAndProof) -> bool {
-    let root = aggregate.data().beacon_block_root;
     let (target_epoch, target_root) = aggregate.target();
-    let finalized = store.beacon_finalized_checkpoint();
-    let index = store.block_index();
-    let ancestor = |epoch| {
-        crate::beacon::fork_choice::get_ancestor_or_missing(
-            &index,
-            root,
-            compute_start_slot_at_epoch(epoch),
-        )
-    };
-    ancestor(finalized.epoch) == Ok(finalized.root) && ancestor(target_epoch) == Ok(target_root)
+    let target_start = compute_start_slot_at_epoch(target_epoch);
+    let mut root = aggregate.data().beacon_block_root;
+    loop {
+        let Some((slot, parent)) = store.live_chain_entry(&root) else {
+            return false;
+        };
+        if slot <= target_start {
+            return root == target_root;
+        }
+        root = parent;
+    }
 }
 
 /// The pace [`recheck_with_evicted_state`] reads new roots back at under
