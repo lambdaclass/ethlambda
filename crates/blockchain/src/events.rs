@@ -1925,9 +1925,10 @@ fn publish_beacon_head_change(
         root: head,
         slot: new_slot,
     };
-    // From gloas on, whether the payload the head builds on is validated: a
-    // gloas block never enters the optimistic set `is_beacon_optimistic` reads.
-    let execution_optimistic = store.is_beacon_block_optimistic(head);
+    // Not the optimistic set `is_beacon_optimistic` reads, which a gloas block
+    // never enters: see `head_node_is_optimistic`.
+    let execution_optimistic =
+        head_node_is_optimistic(store, head, head_state.fork_name(), payload_status);
 
     if !new_chain.contains(previous.head, old_slot) {
         let ancestor_slot = common_ancestor_slot(store, &new_chain, previous);
@@ -2008,14 +2009,45 @@ fn publish_beacon_payload_arrived(
     };
     // Same block, same epoch: never a transition. Only ever called for a
     // head the view now holds as FULL.
+    let full = Some(PayloadStatus::Full);
+    let execution_optimistic = head_node_is_optimistic(store, head, head_state.fork_name(), full);
     events.emit(head_v2_event(
         &head_state,
         &new_chain,
         state_root,
-        Some(PayloadStatus::Full),
+        full,
         false,
-        store.is_beacon_block_optimistic(head),
+        execution_optimistic,
     ));
+}
+
+/// Whether the head node, the block `head` of `fork` with the payload status
+/// fork choice picked it with, rests on a payload that is not `VALID`: the
+/// `execution_optimistic` its `head`, `head_v2` and `chain_reorg` events
+/// carry.
+///
+/// From gloas on a head is a node, not a block (gloas `optimistic-sync.md`,
+/// "Modified `is_optimistic`"). Its FULL node references the block's own
+/// payload alone ([`Store::is_beacon_payload_optimistic`]), which can still be
+/// `SYNCING` on a `VALID` parent's, and once that payload is `VALID` the
+/// execution layer has validated the chain through it, whatever verdict on
+/// the parent's has yet to arrive. Its EMPTY node references the payload the
+/// block builds on ([`Store::is_beacon_block_optimistic`]). Before gloas a
+/// block's payload is its own, which the block's flag already reads. A
+/// `payload_status` of `None` is not FULL, as [`payload_status_label`] reads
+/// it. The Beacon API's node endpoints judge the head the same way, in the
+/// API crate this one cannot depend on.
+fn head_node_is_optimistic(
+    store: &Store,
+    head: H256,
+    fork: ForkName,
+    payload_status: Option<PayloadStatus>,
+) -> bool {
+    if fork >= ForkName::Gloas && payload_status == Some(PayloadStatus::Full) {
+        store.is_beacon_payload_optimistic(head)
+    } else {
+        store.is_beacon_block_optimistic(head)
+    }
 }
 
 /// The `head_v2` event for `new_chain`'s head, versioned by its state's fork.
@@ -2163,6 +2195,7 @@ fn common_ancestor_slot(store: &Store, new_chain: &NewChain<'_>, previous: &Even
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethlambda_state_transition::beacon::helpers::test_state;
     use ethlambda_storage::{ForkCheckpoints, backend::InMemoryBackend};
     use ethlambda_types::constants::DEFAULT_MILLISECONDS_PER_SLOT;
     use ethlambda_types::{
@@ -3647,5 +3680,176 @@ mod tests {
             panic!("expected a single_attestation event");
         };
         assert_eq!(*received, attestation);
+    }
+
+    // -- the head's optimism under gloas ---------------------------------
+
+    const ANCHOR: H256 = H256([0xa0; 32]);
+    const P: H256 = H256([0xb1; 32]);
+    const Q: H256 = H256([0xc1; 32]);
+    const HEAD: H256 = H256([0xb2; 32]);
+
+    /// A gloas block whose bid names `parent_block_hash` and `block_hash`.
+    fn gloas_block(
+        slot: u64,
+        parent_root: H256,
+        parent_block_hash: H256,
+        block_hash: H256,
+    ) -> SignedBeaconBlock {
+        let mut body = gloas::BeaconBlockBody::default();
+        let bid = &mut body.signed_execution_payload_bid.message;
+        bid.parent_block_hash = parent_block_hash;
+        bid.block_hash = block_hash;
+        SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+            message: gloas::BeaconBlock {
+                slot,
+                proposer_index: 0,
+                parent_root,
+                state_root: H256::ZERO,
+                body,
+            },
+            signature: Default::default(),
+        })
+    }
+
+    /// A gloas store:
+    ///
+    /// ```text
+    /// ANCHOR(0) - P(1) - HEAD(2)
+    ///           \ Q(1)
+    /// ```
+    ///
+    /// `HEAD` builds on `P`'s FULL payload. Each block has a gloas post-state
+    /// whose `block_roots` name its chain. `P`'s payload has the verdict
+    /// `parent_verdict`, and `HEAD`'s own `head_verdict`. The head row is
+    /// `head`.
+    fn gloas_heads(
+        parent_verdict: PayloadStatusEnum,
+        head_verdict: PayloadStatusEnum,
+        head: H256,
+    ) -> Store {
+        let hash = |n: u8| H256::repeat_byte(n);
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::new()),
+            0,
+            ethlambda_types::beacon::config::Config::mainnet(),
+            ANCHOR,
+            Checkpoint {
+                root: ANCHOR,
+                slot: 0,
+            },
+            0,
+        );
+        for (root, block, chain) in [
+            (ANCHOR, gloas_block(0, H256::ZERO, hash(0), hash(1)), vec![]),
+            (P, gloas_block(1, ANCHOR, hash(1), hash(2)), vec![ANCHOR]),
+            (Q, gloas_block(1, ANCHOR, hash(1), hash(5)), vec![ANCHOR]),
+            (HEAD, gloas_block(2, P, hash(2), hash(3)), vec![ANCHOR, P]),
+        ] {
+            let mut state = test_state::with_validators_at(ForkName::Gloas, 1);
+            *state.slot_mut() = block.slot();
+            for (slot, ancestor) in chain.into_iter().enumerate() {
+                state.block_roots_mut()[slot] = ancestor;
+            }
+            store
+                .insert_signed_block(root, block)
+                .expect("insert block");
+            store.insert_state(root, state).expect("insert state");
+        }
+        store.insert_beacon_block_payload_status(P, 1, parent_verdict);
+        store.insert_beacon_block_payload_status(HEAD, 2, head_verdict);
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(head))
+            .expect("set head");
+        store
+    }
+
+    /// Each event on `rx` as its topic and `execution_optimistic`, with the
+    /// `payload_status` a `head_v2` names.
+    fn optimism_flags(rx: &mut EventReceiver) -> Vec<(Topic, bool, Option<&'static str>)> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| match &event {
+                ChainEvent::BeaconChainReorg(reorg) => {
+                    (event.topic(), reorg.execution_optimistic, None)
+                }
+                ChainEvent::BeaconHead(head) => (event.topic(), head.execution_optimistic, None),
+                ChainEvent::BeaconHeadV2(head) => (
+                    event.topic(),
+                    head.data.execution_optimistic,
+                    Some(head.data.payload_status),
+                ),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A FULL gloas head reads its own payload alone, an EMPTY one the payload
+    /// its block builds on. On a `VALID` parent payload, a head whose own is
+    /// not yet `VALID` is optimistic as a FULL node, not as an EMPTY one. On a
+    /// parent payload whose verdict lags behind the head's own `VALID` one,
+    /// the other way round. Every event of the move carries the same flag,
+    /// `chain_reorg` included.
+    #[test]
+    fn a_head_moves_events_read_a_full_heads_own_payload() {
+        use PayloadStatusEnum::{Accepted, Syncing, Valid};
+        for (status, parent_verdict, verdict, optimistic) in [
+            (PayloadStatus::Empty, Valid, Syncing, false),
+            (PayloadStatus::Full, Valid, Syncing, true),
+            (PayloadStatus::Full, Valid, Accepted, true),
+            (PayloadStatus::Full, Valid, Valid, false),
+            (PayloadStatus::Full, Syncing, Valid, false),
+            (PayloadStatus::Empty, Syncing, Valid, true),
+        ] {
+            let mut store = gloas_heads(parent_verdict, verdict, Q);
+            let mut events = ChainEvents::new(EventBus::new(16), &store);
+            let mut rx = events.subscribe();
+
+            store.set_head_payload_status(HEAD, status);
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(HEAD))
+                .expect("move the head");
+            events.publish_beacon_changes(&store, 2);
+
+            let label = match status {
+                PayloadStatus::Full => "full",
+                _ => "empty",
+            };
+            assert_eq!(
+                optimism_flags(&mut rx),
+                [
+                    (Topic::ChainReorg, optimistic, None),
+                    (Topic::Head, optimistic, None),
+                    (Topic::HeadV2, optimistic, Some(label)),
+                ],
+                "{status:?} on {verdict:?}, parent {parent_verdict:?}"
+            );
+        }
+    }
+
+    /// The second `head_v2`, for a head whose payload arrived, is a FULL
+    /// node's: optimistic until that payload is `VALID`, and not once it is,
+    /// even while the verdict on the payload it builds on lags behind.
+    #[test]
+    fn a_payload_arrival_reads_the_heads_own_payload() {
+        use PayloadStatusEnum::{Syncing, Valid};
+        for (parent_verdict, verdict, optimistic) in [
+            (Valid, Syncing, true),
+            (Valid, Valid, false),
+            (Syncing, Valid, false),
+        ] {
+            let store = gloas_heads(parent_verdict, verdict, HEAD);
+            store.set_head_payload_status(HEAD, PayloadStatus::Empty);
+            let mut events = ChainEvents::new(EventBus::new(16), &store);
+            let mut rx = events.subscribe();
+
+            store.set_head_payload_status(HEAD, PayloadStatus::Full);
+            events.publish_beacon_changes(&store, 2);
+
+            assert_eq!(
+                optimism_flags(&mut rx),
+                [(Topic::HeadV2, optimistic, Some("full"))],
+                "{verdict:?}, parent {parent_verdict:?}"
+            );
+        }
     }
 }
