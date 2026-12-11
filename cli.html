@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a70e994f.js";
+            window.path_to_searchindex_js = "searchindex-4c0375b7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1396,7 +1396,9 @@ Client certificates are not supported.</p>
 <code>api-token.txt</code> in the validators directory and generated there on first start
 if absent. The token file is written <code>0600</code> and a file too short to be a real
 token, or holding a character an <code>Authorization</code> header cannot carry (anything
-but visible ASCII, spaces and tabs), is refused rather than accepted.</p>
+but visible ASCII, spaces and tabs), is refused rather than accepted. A
+request with no <code>Authorization</code> header is a <code>401</code>, and one whose credential
+is not this token a <code>403</code>, each with a JSON <code>message</code>.</p>
 <p><code>--keymanager-token-file</code> names another file to read the token from instead,
 and <code>api-token.txt</code> is then neither read nor written. That file is the
 operator’s: the client only reads it, trimmed and held to the same checks, and
@@ -1409,14 +1411,16 @@ secret the keystore holds. One that names no key, or names another one, is
 <p>It serves <code>GET</code>, <code>POST</code> and <code>DELETE /eth/v1/remotekeys</code> for the keys a
 Web3Signer holds. The two routes partition the store: <code>/keystores</code> lists and
 deletes local keys only, <code>/remotekeys</code> remote keys only, and a key asked of the
-wrong route is <code>not_found</code>. An import of a key either route already holds is
-<code>duplicate</code>. <code>POST /remotekeys</code> persists each key to the definitions file and
-registers it in the slashing-protection record before it starts signing, the
-same order the keystores import uses, and <code>readonly</code> is always <code>false</code>: this
-client has no key it cannot delete. These routes carry no slashing-protection
-history, since the specification gives them no field for it: a remote key
-imported with no record starts as never having signed, and <code>DELETE /remotekeys</code> leaves the record in place. <code>DELETE /keystores</code> exports nothing
-for a key a remote signer holds.</p>
+wrong route is <code>not_found</code>, except that <code>DELETE /keystores</code> answers <code>error</code> for
+a key a remote signer holds, naming <code>/remotekeys</code>. An import of a key either
+route already holds is <code>duplicate</code>, a local key included, so a keystore imported
+again leaves the key as it is. <code>POST /remotekeys</code> persists each key to the
+definitions file and registers it in the slashing-protection record before it
+starts signing, the same order the keystores import uses, and <code>readonly</code> is
+always <code>false</code>: this client has no key it cannot delete. These routes carry no
+slashing-protection history, since the specification gives them no field for it:
+a remote key imported with no record starts as never having signed, and <code>DELETE /remotekeys</code> leaves the record in place. <code>DELETE /keystores</code> exports nothing for
+a key a remote signer holds.</p>
 <p>A delete through either route reads the definitions file once and saves it
 once for the whole request, and takes the keys out of memory in between, so a
 request naming hundreds of keys does not hold up the duties’ signatures. The
@@ -1482,10 +1486,10 @@ the enabled entry, the one a restart reads.</p>
 <p>The fields may also be put in the file by hand before the client starts; a
 malformed one refuses startup, before any keystore is decrypted. Deleting a
 keystore drops its entry and its
-values with it. Importing a key whose entry is already in the file, a
-re-import or one that enables a disabled entry, keeps the entry’s values and
-runs with them at once; if one of them is malformed the import is refused and
-nothing is written.</p>
+values with it. Importing a key whose entry is already in the file but which
+this client does not run, one that enables a disabled entry say, keeps the
+entry’s values and runs with them at once; if one of them is malformed the
+import is refused and nothing is written.</p>
 <p>A few answers worth knowing: <code>GET feerecipient</code> is a <code>500</code> when the validator
 has no address and there is no <code>--suggested-fee-recipient</code> default, as
 Lighthouse answers it; <code>POST feerecipient</code> refuses the zero address, as the
@@ -1494,13 +1498,19 @@ carry, <code>--graffiti-file</code> included, and an empty string when no graffi
 anywhere; <code>POST graffiti</code> refuses text over 32 bytes rather than
 truncating it; <code>POST gas_limit</code> refuses <code>0</code>, as <code>--gas-limit</code> does; and every
 route answers <code>404</code> for a key this client does not hold.</p>
-<p>The keystore routes carry slashing-protection history. <code>POST</code> refuses every
-key in the request if its <code>slashing_protection</code> does not parse or is for
-another chain, and otherwise writes that history before any key is saved, so a
-key never loads ahead of it; a validator the history names without a keystore
-in the request gets a record too. <code>DELETE</code>
+<p>The keystore routes carry slashing-protection history. <code>POST</code> is a <code>400</code> that
+imports nothing if its <code>slashing_protection</code> does not parse, refuses every key
+in the request if the history is for another chain, and otherwise writes that
+history before any key is saved, so a key never loads ahead of it; a validator
+the history names without a keystore in the request gets a record too. <code>DELETE</code>
 returns the deleted keys’ records as a minimal EIP-3076 interchange, answering
-<code>not_active</code> for a key that is gone but still has a record.</p>
+<code>not_active</code> for a key that is gone but still has a record. When the record
+cannot be read for that export, every key it would have covered is <code>error</code>,
+and the interchange names no validator.</p>
+<p>A request body that is not the route’s JSON, on any of the four keystore and
+remote key routes, is a <code>400</code> with a JSON <code>message</code> that changes nothing, and
+so is a <code>POST /eth/v1/keystores</code> whose <code>keystores</code> and <code>passwords</code> differ in
+length.</p>
 <p>The specification requires TLS. This binds to <code>--http-address</code>, loopback by
 default; exposing it further means putting a TLS terminator in front.</p>
 <h3 id="builder-configuration"><a class="header" href="#builder-configuration">Builder configuration</a></h3>

@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a70e994f.js";
+            window.path_to_searchindex_js = "searchindex-4c0375b7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -492,7 +492,11 @@ operation a block already included and a peer re-gossips is IGNOREd rather than
 REJECTed. An attester slashing’s range and slashability checks run before its
 BLS checks. What Accepts goes into <code>Store::operation_pool</code>, which block
 production packs from, fulu and gloas blocks alike (see
-<a href="./rpc.html#validator-endpoints">rpc.md</a>). The rules run against an electra, fulu
+<a href="./rpc.html#validator-endpoints">rpc.md</a>). An accepted attester slashing also
+goes to the chain actor, as one submitted to the Beacon API’s pool does, and
+fork choice runs <code>on_attester_slashing</code> on it at once: the validators on both
+halves stop counting towards any block’s weight before a block includes it.
+The rules run against an electra, fulu
 or gloas head; an older head IGNOREs (<code>state_unavailable</code>). Gloas changes none
 of the four rules, only the attester slashing’s container: EIP-7688 makes
 <code>IndexedAttestation</code> progressive, which changes its merkle root and drops the
@@ -961,7 +965,15 @@ asking for more than 128 is running older logic rather than misbehaving.</p>
 empty slots skipped: <code>BlockRoots</code> holds one root per slot on the branch ending
 at the current head, so a sibling block at a slot the head does not descend from
 is never read. A root answer follows the order the roots were asked in, and
-leaves out any root this node does not hold.</p>
+leaves out any root this node does not hold. A range whose <code>start_slot</code> is
+below the earliest canonical block this node holds, the anchor block, gets
+<code>RESOURCE_UNAVAILABLE</code>: no block below it was ever written, and an empty or
+partial answer would read as skipped slots. That block can sit below
+<code>Store::anchor_slot</code>, the checkpoint state’s slot, when the slots between them
+were empty, and a range starting at it is served. The boundary is the lowest
+slot <code>BlockRoots</code> names, read back on each request, so it holds across a
+restart, and it is never above <code>Store::anchor_slot</code>. A range starting at or
+above it is answered as above.</p>
 <h3 id="context-bytes"><a class="header" href="#context-bytes">Context bytes</a></h3>
 <p>Every successful block chunk carries a four-byte <code>ForkDigest</code> between the result
 byte and the payload:</p>
