@@ -1274,7 +1274,9 @@ Off unless `--enable-keymanager` is passed. It serves `GET`, `POST` and
 `api-token.txt` in the validators directory and generated there on first start
 if absent. The token file is written `0600` and a file too short to be a real
 token, or holding a character an `Authorization` header cannot carry (anything
-but visible ASCII, spaces and tabs), is refused rather than accepted.
+but visible ASCII, spaces and tabs), is refused rather than accepted. A
+request with no `Authorization` header is a `401`, and one whose credential
+is not this token a `403`, each with a JSON `message`.
 
 `--keymanager-token-file` names another file to read the token from instead,
 and `api-token.txt` is then neither read nor written. That file is the
@@ -1285,8 +1287,10 @@ generated token.
 It serves `GET`, `POST` and `DELETE /eth/v1/remotekeys` for the keys a
 Web3Signer holds. The two routes partition the store: `/keystores` lists and
 deletes local keys only, `/remotekeys` remote keys only, and a key asked of the
-wrong route is `not_found`. An import of a key either route already holds is
-`duplicate`. `POST /remotekeys` persists each key to the definitions file and
+wrong route is `not_found`, except that `DELETE /keystores` answers `error` for
+a key a remote signer holds, naming `/remotekeys`. An import of a key either
+route already holds is `duplicate`, a local key included, so a keystore
+imported again leaves the key as it is. `POST /remotekeys` persists each key to the definitions file and
 registers it in the slashing-protection record before it starts signing, the
 same order the keystores import uses, and `readonly` is always `false`: this
 client has no key it cannot delete. These routes carry no slashing-protection
@@ -1361,10 +1365,10 @@ the enabled entry, the one a restart reads.
 The fields may also be put in the file by hand before the client starts; a
 malformed one refuses startup, before any keystore is decrypted. Deleting a
 keystore drops its entry and its
-values with it. Importing a key whose entry is already in the file, a
-re-import or one that enables a disabled entry, keeps the entry's values and
-runs with them at once; if one of them is malformed the import is refused and
-nothing is written.
+values with it. Importing a key whose entry is already in the file but which
+this client does not run, one that enables a disabled entry say, keeps the
+entry's values and runs with them at once; if one of them is malformed the
+import is refused and nothing is written.
 
 A few answers worth knowing: `GET feerecipient` is a `500` when the validator
 has no address and there is no `--suggested-fee-recipient` default, as
@@ -1375,13 +1379,20 @@ anywhere; `POST graffiti` refuses text over 32 bytes rather than
 truncating it; `POST gas_limit` refuses `0`, as `--gas-limit` does; and every
 route answers `404` for a key this client does not hold.
 
-The keystore routes carry slashing-protection history. `POST` refuses every
-key in the request if its `slashing_protection` does not parse or is for
-another chain, and otherwise writes that history before any key is saved, so a
-key never loads ahead of it; a validator the history names without a keystore
-in the request gets a record too. `DELETE`
+The keystore routes carry slashing-protection history. `POST` is a `400` that
+imports nothing if its `slashing_protection` does not parse, refuses every key
+in the request if the history is for another chain, and otherwise writes that
+history before any key is saved, so a key never loads ahead of it; a validator
+the history names without a keystore in the request gets a record too. `DELETE`
 returns the deleted keys' records as a minimal EIP-3076 interchange, answering
-`not_active` for a key that is gone but still has a record.
+`not_active` for a key that is gone but still has a record. When the record
+cannot be read for that export, every key it would have covered is `error`,
+and the interchange names no validator.
+
+A request body that is not the route's JSON, on any of the four keystore and
+remote key routes, is a `400` with a JSON `message` that changes nothing, and
+so is a `POST /eth/v1/keystores` whose `keystores` and `passwords` differ in
+length.
 
 The specification requires TLS. This binds to `--http-address`, loopback by
 default; exposing it further means putting a TLS terminator in front.

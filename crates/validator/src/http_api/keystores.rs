@@ -41,8 +41,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::{Json, extract::State};
-use ethlambda_types::beacon::primitives::BlsPubkey;
+use axum::{Json, extract::State, extract::rejection::JsonRejection};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Root};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -51,6 +51,7 @@ use zeroize::Zeroizing;
 use crate::Error;
 use crate::beacon_node::dto::{encode_hex, parse_pubkey};
 use crate::http_api::KeymanagerContext;
+use crate::http_api::proposer::ApiError;
 use crate::keys::keystore::Keystore;
 use crate::keys::{SigningDefinition, ValidatorDefinition, ValidatorDefinitions, ValidatorStore};
 use crate::proposer_settings::Overrides;
@@ -78,6 +79,10 @@ pub struct ListResponse {
 #[derive(Debug, Serialize)]
 pub struct ListedKeystore {
     pub validating_pubkey: String,
+    /// Left out when unknown, which it always is here: the specification
+    /// types it a string, present only when the imported keystore had one,
+    /// so `null` is not a value it allows.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub derivation_path: Option<String>,
     pub readonly: bool,
 }
@@ -177,10 +182,24 @@ pub async fn list(State(context): State<KeymanagerContext>) -> Json<ListResponse
     })
 }
 
+/// `POST /eth/v1/keystores`.
+///
+/// A request the specification's import flow refuses outright is a `400`
+/// that touches nothing: a body that is not the request's JSON, keystores
+/// and passwords that do not pair up, or a `slashing_protection` that does
+/// not parse. Past those, every keystore gets its own status.
 pub async fn import(
     State(context): State<KeymanagerContext>,
-    Json(mut request): Json<ImportRequest>,
-) -> Json<StatusResponse> {
+    body: Result<Json<ImportRequest>, JsonRejection>,
+) -> Result<Json<StatusResponse>, ApiError> {
+    let Json(mut request) = body?;
+    if request.keystores.len() != request.passwords.len() {
+        return Err(ApiError::BadRequest(format!(
+            "request carries {} keystores and {} passwords; each keystore needs exactly one",
+            request.keystores.len(),
+            request.passwords.len()
+        )));
+    }
     if request.keystores.len() > MAX_KEYSTORES_PER_IMPORT {
         let message = format!(
             "request carries {} keystores, more than the limit of {MAX_KEYSTORES_PER_IMPORT}",
@@ -195,7 +214,7 @@ pub async fn import(
             .iter()
             .map(|_| KeyStatus::error(&message))
             .collect();
-        return Json(StatusResponse { data });
+        return Ok(Json(StatusResponse { data }));
     }
 
     // The history is parsed once, off every lock, and written before any key
@@ -205,6 +224,12 @@ pub async fn import(
     // blocking pool: a complete-format interchange runs to tens of megabytes
     // (see `KEYMANAGER_BODY_LIMIT`), and the executor thread this handler
     // runs on also drives the duty services.
+    //
+    // One that does not parse, or is of an interchange version this client
+    // does not read, is the request's fault: a `400`, as the specification's
+    // import flow answers a history it fails to read, with nothing written.
+    // One that parses but cannot be written (for another chain, or a record
+    // that cannot be saved) fails every key instead, below.
     let history = match request.slashing_protection.take() {
         None => None,
         Some(interchange) => {
@@ -212,24 +237,21 @@ pub async fn import(
                 crate::slashing_protection::SlashingProtection::stage(&interchange)
             })
             .await
-            .unwrap_or_else(|err| {
-                Err(Error::SlashingProtection {
-                    path: "interchange".to_string(),
-                    reason: format!("could not be parsed: {err}"),
+            .map_err(|err| {
+                ApiError::Internal(format!("slashing_protection could not be parsed: {err}"))
+            })?
+            .map_err(|err| {
+                warn!(%err, "Refusing an import whose slashing_protection does not parse");
+                ApiError::BadRequest(format!("slashing_protection could not be read: {err}"))
+            })?;
+            let staged = Arc::new(staged);
+            let absorbed = staged.clone();
+            let written =
+                crate::slashing_protection::blocking(&context.protection, move |protection| {
+                    protection.absorb(Some(&absorbed), &[])
                 })
-            });
-            let written = match staged {
-                Ok(staged) => {
-                    let staged = Arc::new(staged);
-                    let absorbed = staged.clone();
-                    crate::slashing_protection::blocking(&context.protection, move |protection| {
-                        protection.absorb(Some(&absorbed), &[])
-                    })
-                    .await
-                    .map(|absorbed| (staged, absorbed))
-                }
-                Err(err) => Err(err),
-            };
+                .await
+                .map(|absorbed| (staged, absorbed));
             match written {
                 Ok((staged, absorbed)) => {
                     info!(
@@ -262,7 +284,7 @@ pub async fn import(
                         .iter()
                         .map(|_| KeyStatus::error(&message))
                         .collect();
-                    return Json(StatusResponse { data });
+                    return Ok(Json(StatusResponse { data }));
                 }
             }
         }
@@ -293,7 +315,7 @@ pub async fn import(
                 .iter()
                 .map(|_| KeyStatus::error(&message))
                 .collect();
-            return Json(StatusResponse { data });
+            return Ok(Json(StatusResponse { data }));
         }
     };
 
@@ -328,14 +350,21 @@ pub async fn import(
     // keymanager writer takes it first, so neither the store nor the file
     // can change between this read and those inserts; nothing this request
     // does adds a remote entry either, so the set stays true to its end.
-    let mut held_remotely: HashSet<BlsPubkey> = context
-        .store
-        .read()
-        .await
-        .remote_entries()
-        .into_iter()
-        .map(|(pubkey, _)| pubkey)
-        .collect();
+    //
+    // Beside them, the keys this process already signs with from a local
+    // keystore, which gains each key this request saves, so the second copy
+    // of a key named twice finds the first.
+    let (mut held_remotely, mut held_locally): (HashSet<BlsPubkey>, HashSet<BlsPubkey>) = {
+        let store = context.store.read().await;
+        (
+            store
+                .remote_entries()
+                .into_iter()
+                .map(|(pubkey, _)| pubkey)
+                .collect(),
+            store.local_pubkeys().into_iter().collect(),
+        )
+    };
     held_remotely.extend(
         definitions
             .keyed()
@@ -345,13 +374,18 @@ pub async fn import(
     let mut prepared = Vec::with_capacity(request.keystores.len());
     for (position, json) in request.keystores.iter().enumerate() {
         let password = request.passwords.get(position).map(String::as_str);
-        prepared.push(prepare_import(
+        let result = prepare_import(
             &context,
             &held_remotely,
+            &held_locally,
             &mut definitions,
             json,
             password,
-        ));
+        );
+        if let Ok((pubkey, _, _, _)) = &result {
+            held_locally.insert(*pubkey);
+        }
+        prepared.push(result);
     }
 
     // Every persisted key is registered in one durable write, before any of
@@ -459,12 +493,10 @@ pub async fn import(
         .into_iter()
         .map(|result| match (result, &registration) {
             (Ok((pubkey, secret, _, overrides)), Ok(_)) => {
-                let held = store.contains(&pubkey);
                 let status = finish_import(&mut store, &secret);
                 // The file holds this key's entry, enabled, with these
-                // overrides, so the settings must hold them too. For a key
-                // already loaded this changes nothing. For an entry this
-                // import enables (one that was disabled, or one a failed
+                // overrides, so the settings must hold them too. For an entry
+                // this import enables (one that was disabled, or one a failed
                 // delete left behind after forgetting the key's settings)
                 // nothing else would load them before the next restart: the
                 // file would name one fee recipient while the process paid
@@ -479,11 +511,10 @@ pub async fn import(
                 if status.status == "imported" {
                     context.settings.seed(&pubkey, overrides);
                     // Under the store's write guard with the insert, so the
-                    // duty loop never sees the key before it is checked. Not
-                    // for a key this process already held (a password
-                    // rotation re-imports one): it never left, and checking
-                    // it again would only cost it two to three epochs.
-                    if !held && let Some(doppelganger) = context.signing.doppelganger() {
+                    // duty loop never sees the key before it is checked.
+                    // Always a key this process did not hold: `prepare_import`
+                    // answers `duplicate` for one it does.
+                    if let Some(doppelganger) = context.signing.doppelganger() {
                         doppelganger.register_now(pubkey, &context.clock);
                     }
                 }
@@ -500,7 +531,7 @@ pub async fn import(
     drop(store);
     drop(_definitions_guard);
 
-    Json(StatusResponse { data })
+    Ok(Json(StatusResponse { data }))
 }
 
 /// What [`undo_import`] could not undo, by the step that failed, since the
@@ -711,6 +742,7 @@ type Persisted = (BlsPubkey, Zeroizing<[u8; 32]>, Overwritten, Overrides);
 fn prepare_import(
     context: &KeymanagerContext,
     held_remotely: &HashSet<BlsPubkey>,
+    held_locally: &HashSet<BlsPubkey>,
     definitions: &mut ValidatorDefinitions,
     json: &str,
     password: Option<&str>,
@@ -725,11 +757,14 @@ fn prepare_import(
 
     // A key a remote signer holds, by the file or by the store, is
     // `duplicate` here, the mirror of what `/eth/v1/remotekeys` answers for a
-    // local one: neither route silently replaces the other's entry. Judged
+    // local one: neither route silently replaces the other's entry. So is a
+    // key this process already signs with from a local keystore, the
+    // specification's "already known" (an earlier keystore of this request
+    // included): it is left as it is, files, entry and settings. Judged
     // before anything is written, so a `duplicate` never leaves files behind.
-    // Re-importing a key this route already holds is still `imported`, since
-    // that is how a password is rotated.
-    if held_remotely.contains(&pubkey) {
+    // A key the definitions file lists but this process does not run (a
+    // disabled entry, or one a failed delete left) is not held, and imports.
+    if held_remotely.contains(&pubkey) || held_locally.contains(&pubkey) {
         return Err(KeyStatus::duplicate());
     }
 
@@ -850,9 +885,10 @@ fn persist_import(
     };
 
     // `write_private_no_symlink` still overwrites an existing *regular*
-    // file, so re-importing the same key (rotating its password, or simply
-    // retrying) behaves exactly as a plain `std::fs::write` would; it only
-    // refuses to follow a symlink planted at the path ahead of time.
+    // file, so importing a key whose files are already there (a delete leaves
+    // them on disk, and a disabled entry keeps them) behaves exactly as a
+    // plain `std::fs::write` would; it only refuses to follow a symlink
+    // planted at the path ahead of time.
     // Taken before the writes, to be put back if this import is undone.
     let overwritten = Overwritten {
         keystore: regular_file_bytes(&keystore_path)?,
@@ -996,10 +1032,13 @@ fn absolute(path: PathBuf) -> crate::Result<PathBuf> {
     })
 }
 
+/// `DELETE /eth/v1/keystores`. A body that is not the request's JSON is a
+/// `400` that deletes nothing; past it, every key gets its own status.
 pub async fn delete(
     State(context): State<KeymanagerContext>,
-    Json(request): Json<DeleteRequest>,
-) -> Json<DeleteResponse> {
+    body: Result<Json<DeleteRequest>, JsonRejection>,
+) -> Result<Json<DeleteResponse>, ApiError> {
+    let Json(request) = body?;
     // Taken before `store`'s write lock, the same order `import` uses, so the
     // two handlers never deadlock against each other. See
     // `KeymanagerContext::definitions_lock`: this is what makes the read and
@@ -1047,13 +1086,16 @@ pub async fn delete(
         Err(err) => {
             // With the record unreadable, nothing here can tell a key with no
             // history from one whose history could not be read, so every key
-            // that parsed becomes an error, as Prysm answers: a `not_found`
-            // here would tell a migrator there is nothing to carry. A
-            // malformed pubkey keeps its own error. The deletions themselves
-            // already happened and are not undone: the keys' records are
-            // kept, so a retry answers `not_active` with their history. The
-            // field is required, so it carries an empty string rather than
-            // an interchange that would read as "nothing signed".
+            // that parsed becomes an error: a `not_found` here would tell a
+            // migrator there is nothing to carry. A malformed pubkey keeps its
+            // own error. The deletions themselves already happened and are not
+            // undone: the keys' records are kept, so a retry answers
+            // `not_active` with their history. The interchange is the one the
+            // specification's delete flow names for this case, valid metadata
+            // and no data, which no caller can take for a history since every
+            // key it could have covered is an error. Its chain is the signing
+            // context's, the one the record was opened for, which reading the
+            // record has no part in.
             warn!(%err, "Deleted keys whose slashing-protection history could not be exported");
             let message = format!("slashing_protection could not be exported: {err}");
             let data = results
@@ -1063,10 +1105,10 @@ pub async fn delete(
                     None => status,
                 })
                 .collect();
-            return Json(DeleteResponse {
+            return Ok(Json(DeleteResponse {
                 data,
-                slashing_protection: String::new(),
-            });
+                slashing_protection: empty_interchange(context.signing.genesis_validators_root),
+            }));
         }
     };
 
@@ -1087,9 +1129,22 @@ pub async fn delete(
         })
         .collect();
 
-    Json(DeleteResponse {
+    Ok(Json(DeleteResponse {
         data,
         slashing_protection,
+    }))
+}
+
+/// A minimal EIP-3076 interchange for `genesis_validators_root` that names no
+/// validator: its metadata, and `data` empty.
+fn empty_interchange(genesis_validators_root: Root) -> String {
+    crate::slashing_protection::file::render(
+        genesis_validators_root,
+        std::iter::empty::<(&BlsPubkey, &crate::slashing_protection::Record)>(),
+    )
+    .unwrap_or_else(|err| {
+        warn!(%err, "Could not encode an empty slashing-protection interchange");
+        String::new()
     })
 }
 
@@ -1139,8 +1194,8 @@ fn judge_delete(
 /// What a route decided about one key of a delete, with the store's write
 /// lock held and before the definitions file is saved.
 pub(super) enum Judged {
-    /// The other route's key: `not_found` here, with nothing more said or
-    /// exported about it.
+    /// The other route's key: answered as [`Origin::other_routes`] says,
+    /// with nothing exported about it.
     OtherRoutes,
     /// This route holds nothing for the key, in the file or in the store.
     Absent,
@@ -1306,7 +1361,7 @@ pub(super) async fn delete_keys(
                 Err(status) => return (None, status),
             };
             let status = match judged {
-                Judged::OtherRoutes => return (None, KeyStatus::not_found()),
+                Judged::OtherRoutes => return (None, origin.other_routes()),
                 Judged::Absent => absent(),
                 Judged::Removed { left } => {
                     if let Err(message) = &saved {
@@ -1380,6 +1435,27 @@ impl Origin {
 
     fn owns(self, signing: &SigningDefinition) -> bool {
         Self::of(signing) == self
+    }
+
+    /// What a delete through this route answers for a key that is the other
+    /// route's ([`Judged::OtherRoutes`]), always with nothing exported.
+    ///
+    /// `DELETE /eth/v1/keystores` answers `error` for a key a remote signer
+    /// holds: the key was found, and this client goes on signing with it (or
+    /// does again at its next start, for an entry only the file lists), which
+    /// is the specification's `error`, where its `not_found` would read as a
+    /// key this client does not have. `DELETE /eth/v1/remotekeys` answers
+    /// `not_found` for a local key, its route's word for a key it has no
+    /// signer entry for.
+    fn other_routes(self) -> KeyStatus {
+        match self {
+            Self::Local => KeyStatus::error(
+                "a remote signer holds this key, which this route does not remove, so this \
+                 client still signs with it, or will after a restart; delete it through \
+                 /eth/v1/remotekeys",
+            ),
+            Self::Remote => KeyStatus::not_found(),
+        }
     }
 
     /// What a delete through this route answers when it removed what was its
@@ -1511,25 +1587,33 @@ mod tests {
             .expect("request")
     }
 
+    /// No token found is a `401`, with the specification's JSON error body.
     #[tokio::test]
     async fn a_request_without_a_token_is_rejected() {
         let request = Request::builder()
             .uri("/eth/v1/keystores")
             .body(Body::empty())
             .expect("request");
-        let (status, _) = send(app(), request).await;
+        let (status, body) = send(app(), request).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body["message"].is_string(), "got {body}");
     }
 
+    /// A token found but not this keymanager's is a `403`, not a `401`, with
+    /// the specification's JSON error body; so is a credential of another
+    /// scheme, which is a token found all the same.
     #[tokio::test]
-    async fn a_request_with_the_wrong_token_is_rejected() {
-        let request = Request::builder()
-            .uri("/eth/v1/keystores")
-            .header("authorization", "Bearer wrong")
-            .body(Body::empty())
-            .expect("request");
-        let (status, _) = send(app(), request).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    async fn a_request_with_the_wrong_token_is_forbidden() {
+        for header in ["Bearer wrong", "Basic dGVzdC10b2tlbg=="] {
+            let request = Request::builder()
+                .uri("/eth/v1/keystores")
+                .header("authorization", header)
+                .body(Body::empty())
+                .expect("request");
+            let (status, body) = send(app(), request).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{header}");
+            assert!(body["message"].is_string(), "{header}: got {body}");
+        }
     }
 
     /// Defence in depth for the empty-token bypass.
@@ -1555,7 +1639,7 @@ mod tests {
             .expect("request");
 
         let (status, _) = send(app, request).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     /// A key whose persist fails must not be left in the shared definitions
@@ -1782,8 +1866,8 @@ mod tests {
     }
 
     /// With doppelganger protection on, an imported key is checked before it
-    /// signs, like every key loaded at startup; one this process already
-    /// holds (a password rotation) keeps the standing it has.
+    /// signs, like every key loaded at startup; importing one this process
+    /// already holds is a `duplicate` that keeps the standing it has.
     #[tokio::test]
     async fn an_imported_key_is_withheld_by_doppelganger_protection() {
         use ethlambda_types::beacon::config::Config;
@@ -1819,15 +1903,15 @@ mod tests {
         // Cleared since, as at genesis; the same key imported again stays so.
         doppelganger.register(keystore_pubkey(), 0);
         let (_, body) = send(app, import()).await;
-        assert_eq!(body["data"][0]["status"], "imported", "got {body}");
+        assert_eq!(body["data"][0]["status"], "duplicate", "got {body}");
         assert!(doppelganger.allows_signing(&keystore_pubkey()));
     }
 
-    /// Re-importing a key (a password rotation, or a retry) rebuilds its
-    /// entry from the new keystore; the fee recipient, graffiti and gas limit
-    /// the entry held stay on it.
+    /// Importing a key this process already holds is the specification's
+    /// `duplicate`, and leaves the key as it was: one entry, with the fee
+    /// recipient, graffiti and gas limit it held.
     #[tokio::test]
-    async fn a_reimported_key_keeps_its_persisted_overrides() {
+    async fn importing_a_held_key_again_is_a_duplicate_that_changes_nothing() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Arc::new(RwLock::new(ValidatorStore::new()));
         let context = context_with_dirs(store.clone(), dir.path());
@@ -1851,11 +1935,12 @@ mod tests {
 
         let (status, body) = send(app, authed("POST", "/eth/v1/keystores", import)).await;
         assert_eq!(status, StatusCode::OK, "got {body}");
-        assert_eq!(body["data"][0]["status"], "imported", "got {body}");
+        assert_eq!(body["data"][0]["status"], "duplicate", "got {body}");
 
         let definitions = ValidatorDefinitions::open(dir.path()).expect("opens");
-        assert_eq!(definitions.0.len(), 1, "one entry, not a duplicate");
+        assert_eq!(definitions.0.len(), 1, "one entry, not a second one");
         assert_eq!(definitions.0[0].graffiti.as_deref(), Some("kept"));
+        assert_eq!(store.read().await.len(), 1);
     }
 
     /// The public key of [`keystore_json`]'s keystore.
@@ -2201,10 +2286,13 @@ mod tests {
             "no history for a key the next start would load again"
         );
 
-        // Asked again, the key is the other route's and nothing else: not
-        // `not_active`, which would hand its history over after all.
+        // Asked again, the key is the other route's and nothing else: an
+        // `error` naming that route, never `not_active`, which would hand its
+        // history over after all.
         let (_, body) = send(app, delete()).await;
-        assert_eq!(body["data"][0]["status"], "not_found", "got {body}");
+        assert_eq!(body["data"][0]["status"], "error", "got {body}");
+        let message = body["data"][0]["message"].as_str().expect("a message");
+        assert!(message.contains("/eth/v1/remotekeys"), "{message}");
         assert_eq!(exported(&body)["data"], serde_json::json!([]));
     }
 
@@ -2748,8 +2836,8 @@ mod tests {
         assert!(replaced.contains("the undo's reason"), "{replaced}");
     }
 
-    /// A request whose history does not parse as an interchange is refused
-    /// whole, importing nothing: `{}` has neither metadata nor data. History
+    /// A request whose history does not parse as an interchange is a `400`,
+    /// importing nothing: `{}` has neither metadata nor data. History
     /// that does parse is imported with its keys (see
     /// `an_import_brings_its_slashing_protection_history`).
     #[tokio::test]
@@ -2758,7 +2846,7 @@ mod tests {
         let context = context_with_dirs(Arc::new(RwLock::new(ValidatorStore::new())), dir.path());
         let store = context.store.clone();
 
-        let (_, body) = send(
+        let (status, body) = send(
             router(context, TOKEN.to_string()),
             authed(
                 "POST",
@@ -2771,12 +2859,13 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(body["data"][0]["status"], "error", "got {body}");
-        // Refused for the history, and for its shape: not for the keystore,
-        // and not for some later step.
-        let message = body["data"][0]["message"].as_str().unwrap_or_default();
+        // A `400` for the whole request, as the specification answers a
+        // history it fails to read, refused for the history's shape: not for
+        // the keystore, and not for some later step.
+        assert_eq!(status, StatusCode::BAD_REQUEST, "got {body}");
+        let message = body["message"].as_str().unwrap_or_default();
         assert!(
-            message.starts_with("slashing_protection was not imported")
+            message.starts_with("slashing_protection could not be read")
                 && message.contains("malformed"),
             "got {body}"
         );
@@ -2790,8 +2879,9 @@ mod tests {
     }
 
     /// The same keystore twice in one request, with the registration failing:
-    /// the second copy snapshotted what the first one wrote, and the undo must
-    /// still end with what was there before the request.
+    /// the second copy is a `duplicate` of the first and writes nothing, and
+    /// the undo of the first still ends with what was there before the
+    /// request.
     #[tokio::test]
     async fn a_failed_registration_restores_the_state_before_a_duplicated_import() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -2819,7 +2909,7 @@ mod tests {
         )
         .await;
         assert_eq!(body["data"][0]["status"], "error", "got {body}");
-        assert_eq!(body["data"][1]["status"], "error", "got {body}");
+        assert_eq!(body["data"][1]["status"], "duplicate", "got {body}");
         assert!(
             ValidatorDefinitions::open(dir.path())
                 .expect("opens")
@@ -3629,7 +3719,7 @@ mod tests {
             passwords: Zeroizing::new(vec![PASSWORD.to_string()]),
             slashing_protection: None,
         };
-        let handle = tokio::spawn(import(State(context.clone()), Json(request)));
+        let handle = tokio::spawn(import(State(context.clone()), Ok(Json(request))));
 
         // Give the spawned task every chance to run up to the point where it
         // blocks on the lock. It has no other await point before that: if it
@@ -3644,7 +3734,10 @@ mod tests {
         );
 
         drop(guard);
-        let Json(response) = handle.await.expect("import task did not panic");
+        let Json(response) = handle
+            .await
+            .expect("import task did not panic")
+            .expect("a well-formed request");
         assert_eq!(response.data[0].status, "imported", "got {response:?}");
     }
 
@@ -3715,6 +3808,179 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         let (status, _) = send(app(), request).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// Keystores and passwords that do not pair up are the specification's
+    /// first refusal: a `400` for the whole request, with nothing judged or
+    /// written, its history included.
+    #[tokio::test]
+    async fn keystores_and_passwords_that_do_not_pair_up_are_a_bad_request() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (context, protection) = context_with_record(dir.path());
+        let app = router(context.clone(), TOKEN.to_string());
+
+        for (keystores, passwords) in [
+            (vec![keystore_json(), keystore_json()], vec![PASSWORD]),
+            (vec![keystore_json()], vec![PASSWORD, PASSWORD]),
+        ] {
+            let request = serde_json::json!({
+                "keystores": keystores,
+                "passwords": passwords,
+                "slashing_protection": history(ZERO_ROOT, 100, 5, 10),
+            });
+            let (status, body) =
+                send(app.clone(), authed("POST", "/eth/v1/keystores", request)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "got {body}");
+            assert!(body["message"].is_string(), "got {body}");
+        }
+        assert!(context.store.read().await.is_empty());
+        assert!(
+            ValidatorDefinitions::open(dir.path())
+                .expect("opens")
+                .0
+                .is_empty()
+        );
+        assert!(protection.lock().expect("not poisoned").is_empty());
+    }
+
+    /// The same keystore twice in one request is imported once: the second
+    /// copy finds the first and is a `duplicate`, writing nothing more.
+    #[tokio::test]
+    async fn a_keystore_named_twice_in_one_request_is_imported_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(
+            context_with_dirs(store.clone(), dir.path()),
+            TOKEN.to_string(),
+        );
+        let secret = {
+            let mut bytes = [0u8; 32];
+            bytes[31] = 21;
+            bytes
+        };
+        let keystore = build_test_keystore_json(&secret, "pw");
+        let request = serde_json::json!({
+            "keystores": [keystore.clone(), keystore],
+            "passwords": ["pw", "pw"],
+        });
+
+        let (status, body) = send(app, authed("POST", "/eth/v1/keystores", request)).await;
+
+        assert_eq!(status, StatusCode::OK, "got {body}");
+        assert_eq!(body["data"][0]["status"], "imported", "got {body}");
+        assert_eq!(body["data"][1]["status"], "duplicate", "got {body}");
+        assert_eq!(store.read().await.len(), 1);
+        assert_eq!(
+            ValidatorDefinitions::open(dir.path())
+                .expect("opens")
+                .0
+                .len(),
+            1
+        );
+    }
+
+    /// A body that is not the route's request is a `400` with the
+    /// specification's JSON error body on every keystore and remote key
+    /// route, not axum's own `415` or `422` in plain text.
+    #[tokio::test]
+    async fn a_body_that_is_not_the_request_is_a_bad_request() {
+        for (method, uri) in [
+            ("POST", "/eth/v1/keystores"),
+            ("DELETE", "/eth/v1/keystores"),
+            ("POST", "/eth/v1/remotekeys"),
+            ("DELETE", "/eth/v1/remotekeys"),
+        ] {
+            let (status, body) = send(app(), authed(method, uri, serde_json::json!({}))).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} {uri}: got {body}"
+            );
+            assert!(body["message"].is_string(), "{method} {uri}: got {body}");
+
+            let not_json = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from("not json"))
+                .expect("request");
+            let (status, body) = send(app(), not_json).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} {uri}: got {body}"
+            );
+            assert!(body["message"].is_string(), "{method} {uri}: got {body}");
+        }
+    }
+
+    /// A delete whose export cannot read the record answers `error` for every
+    /// key it could have covered, and carries the interchange the
+    /// specification names for that case: valid metadata, for this client's
+    /// chain, and no data, rather than an empty string.
+    #[tokio::test]
+    async fn a_delete_whose_export_fails_carries_an_empty_interchange() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (context, protection) = context_with_record(dir.path());
+        let app = router(context, TOKEN.to_string());
+        let (_, body) = send(app.clone(), import_request()).await;
+        assert_eq!(body["data"][0]["status"], "imported", "got {body}");
+        // A bug while the record is held poisons it, and every later access
+        // fails.
+        let held = protection.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = held.lock().expect("not poisoned yet");
+            panic!("a bug while holding the record");
+        })
+        .join();
+
+        let (status, body) = send(
+            app,
+            authed(
+                "DELETE",
+                "/eth/v1/keystores",
+                serde_json::json!({ "pubkeys": [KEYSTORE_PUBKEY] }),
+            ),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "got {body}");
+        assert_eq!(body["data"][0]["status"], "error", "got {body}");
+        let exported: serde_json::Value =
+            serde_json::from_str(body["slashing_protection"].as_str().expect("a string"))
+                .expect("an interchange");
+        assert_eq!(
+            exported["metadata"]["interchange_format_version"], "5",
+            "got {exported}"
+        );
+        assert_eq!(
+            exported["metadata"]["genesis_validators_root"], ZERO_ROOT,
+            "got {exported}"
+        );
+        assert_eq!(exported["data"], serde_json::json!([]), "got {exported}");
+    }
+
+    /// `derivation_path` is a string when known and absent otherwise, never
+    /// `null`, which the specification's schema does not allow.
+    #[tokio::test]
+    async fn a_listed_keystore_leaves_out_an_unknown_derivation_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(context_with_dirs(store, dir.path()), TOKEN.to_string());
+        let (_, body) = send(app.clone(), import_request()).await;
+        assert_eq!(body["data"][0]["status"], "imported", "got {body}");
+
+        let (status, body) = send(
+            app,
+            authed("GET", "/eth/v1/keystores", serde_json::json!({})),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "got {body}");
+        let listed = &body["data"][0];
+        assert_eq!(listed["validating_pubkey"], KEYSTORE_PUBKEY, "got {body}");
+        assert!(listed.get("derivation_path").is_none(), "got {body}");
     }
 }
