@@ -538,9 +538,18 @@ fn signed_leaves() -> &'static Mutex<Option<LeafRecord>> {
 /// The directory is never deleted: a static is never dropped.
 #[cfg(test)]
 pub(crate) fn open_test_leaf_record() {
+    open_leaf_record(test_leaf_record_dir(), 0).expect("opens the test leaf record");
+}
+
+/// The directory [`open_test_leaf_record`] opens this process's leaf record
+/// in. A test that imports a PQ keystore imports into it: an import opens the
+/// record in its validators directory, and a process keeps one record.
+#[cfg(test)]
+pub(crate) fn test_leaf_record_dir() -> &'static Path {
     static DIRECTORY: OnceLock<tempfile::TempDir> = OnceLock::new();
-    let directory = DIRECTORY.get_or_init(|| tempfile::tempdir().expect("temp dir"));
-    open_leaf_record(directory.path(), 0).expect("opens the test leaf record");
+    DIRECTORY
+        .get_or_init(|| tempfile::tempdir().expect("temp dir"))
+        .path()
 }
 
 /// Opens `validators_dir`'s leaf record and takes it as this process's: the
@@ -646,10 +655,8 @@ pub fn derive_and_register(
     .1
 }
 
-/// Derives and registers an ERC-8517 account's PQ key, verifying
-/// `declared_pubkey` (when supplied by an ERC-8519 keystore) against all 32
-/// bytes of the derived leanXMSS public key, and returning `(handle, Derived)`
-/// where `handle` is `pubkey_override` or `BlsPubkey([0u8; 16] ++ xmss_pubkey)`.
+/// Derives and registers an ERC-8517 account's PQ key: [`derive_account`],
+/// then [`register_prepared`]. Returns `(handle, Derived)`.
 pub fn derive_and_register_account(
     account_seed: &[u8; 32],
     role: pq_keys::PqRole,
@@ -659,6 +666,47 @@ pub fn derive_and_register_account(
     current_slot: Slot,
     cached: Option<&XmssCacheRecord>,
 ) -> Result<(BlsPubkey, Derived), String> {
+    let prepared = derive_account(
+        account_seed,
+        role,
+        declared_pubkey,
+        pubkey_override,
+        stored_path_hint,
+        current_slot,
+        cached,
+    )?;
+    Ok(register_prepared(prepared))
+}
+
+/// A PQ key [`derive_account`] derived and checked, not yet in the registry:
+/// nothing signs with it until [`register_prepared`] puts it there, and one
+/// dropped instead was never visible to a signer.
+pub struct PreparedPqKey {
+    handle: BlsPubkey,
+    key: PqKey,
+    derived: Derived,
+}
+
+impl PreparedPqKey {
+    /// The handle the key registers under.
+    pub fn handle(&self) -> BlsPubkey {
+        self.handle
+    }
+}
+
+/// Derives an ERC-8517 account's PQ key without registering it, verifying
+/// `declared_pubkey` (when supplied by an ERC-8519 keystore) against all 32
+/// bytes of the derived leanXMSS public key. The key's handle is
+/// `pubkey_override` or `BlsPubkey([0u8; 16] ++ xmss_pubkey)`.
+pub fn derive_account(
+    account_seed: &[u8; 32],
+    role: pq_keys::PqRole,
+    declared_pubkey: Option<[u8; 32]>,
+    pubkey_override: Option<BlsPubkey>,
+    stored_path_hint: Option<&Path>,
+    current_slot: Slot,
+    cached: Option<&XmssCacheRecord>,
+) -> Result<PreparedPqKey, String> {
     let started = Instant::now();
     let expected_pubkey = declared_pubkey
         .as_ref()
@@ -743,28 +791,82 @@ pub fn derive_and_register_account(
         "Derived a validator's PQ key"
     );
     let (_, vrf_seed) = pq_keys::seeds_for_role(account_seed, role);
-    let key = Arc::new(PqKey {
+    let key = PqKey {
         xmss,
         vrf_seed,
         vrf: OnceLock::new(),
         request_key,
         storing: Mutex::new(tree_mac_key(account_seed)),
-    });
+    };
     if source != KeySource::Stored || trees_built > 0 {
         store_trees(&pubkey, &key);
     }
-    let mut registry = registry().write().expect("PQ key registry poisoned");
-    registry.by_request.insert(request_key, pubkey);
-    registry.by_bls.insert(pubkey, key);
-    Ok((
-        pubkey,
-        Derived {
+    Ok(PreparedPqKey {
+        handle: pubkey,
+        key,
+        derived: Derived {
             source,
             key_time,
             trees_built,
             tree_time,
         },
-    ))
+    })
+}
+
+/// Puts `prepared` in the registry, so its handle signs from now on, and
+/// returns the handle and what the derivation did.
+///
+/// A handle that already holds the same key (a re-import, or a password
+/// rotation, of a key this process holds) keeps the one it holds, with the
+/// VRF tree and the bottom trees it has. The fresh key would have to read or
+/// build them again, and the validator's proposals would fail until it had.
+pub fn register_prepared(prepared: PreparedPqKey) -> (BlsPubkey, Derived) {
+    let PreparedPqKey {
+        handle,
+        key,
+        derived,
+    } = prepared;
+    let mut registry = registry().write().expect("PQ key registry poisoned");
+    let held = registry
+        .by_bls
+        .get(&handle)
+        .is_some_and(|held| held.request_key == key.request_key && held.vrf_seed == key.vrf_seed);
+    if !held {
+        registry.by_request.insert(key.request_key, handle);
+        registry.by_bls.insert(handle, Arc::new(key));
+        #[cfg(test)]
+        count_registration(&handle);
+    }
+    (handle, derived)
+}
+
+/// How many times each handle's key was put in the registry, for the tests
+/// that check a key is never registered, rather than registered and removed
+/// again before they look.
+#[cfg(test)]
+fn registrations() -> &'static Mutex<HashMap<BlsPubkey, usize>> {
+    static REGISTRATIONS: OnceLock<Mutex<HashMap<BlsPubkey, usize>>> = OnceLock::new();
+    REGISTRATIONS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn count_registration(pubkey: &BlsPubkey) {
+    *registrations()
+        .lock()
+        .expect("PQ registration count poisoned")
+        .entry(*pubkey)
+        .or_default() += 1;
+}
+
+/// How many times `pubkey`'s key has been put in the registry in this process.
+#[cfg(test)]
+pub(crate) fn times_registered(pubkey: &BlsPubkey) -> usize {
+    registrations()
+        .lock()
+        .expect("PQ registration count poisoned")
+        .get(pubkey)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// The longest [`prepare_tree`] can take and still have found the tree in
@@ -1616,6 +1718,33 @@ pub(crate) mod tests {
         ));
     }
 
+    /// A handle that already holds the same key keeps it when that key is
+    /// registered again, with the VRF tree it has; a different key under the
+    /// handle replaces it.
+    #[test]
+    fn registering_a_held_key_again_keeps_the_held_one() {
+        let pubkey = BlsPubkey([49; 48]);
+        let secret = [49u8; 32];
+        derive_and_register(pubkey, &secret, 0, None);
+        let directory = tempfile::tempdir().unwrap();
+        let state = stand_in_state_record(pq_keys::vrf_seed(&secret));
+        adopt_vrf_state(&pubkey, &state, directory.path()).unwrap();
+        assert!(vrf_proof(&pubkey, 9).is_ok());
+        let registered = times_registered(&pubkey);
+
+        derive_and_register(pubkey, &secret, 0, None);
+        assert!(vrf_proof(&pubkey, 9).is_ok(), "the held key was replaced");
+        assert_eq!(times_registered(&pubkey), registered);
+
+        derive_and_register(pubkey, &[50; 32], 0, None);
+        assert!(matches!(
+            vrf_proof(&pubkey, 9),
+            Err(PqSignError::VrfTreeNotReady)
+        ));
+        assert_eq!(times_registered(&pubkey), registered + 1);
+        unregister(&pubkey);
+    }
+
     /// An unregistered key signs nothing.
     /// Registered again, it cannot sign at the leaves it spent.
     #[test]
@@ -2002,7 +2131,7 @@ pub(crate) mod tests {
     /// A record of a `vrf_state_url` file for `vrf_seed`: leaf 0's true
     /// branch in its first subtree and arbitrary siblings above, which is all
     /// a record's own check (folding leaf 0 to the root) reads.
-    fn stand_in_state_record(vrf_seed: vrf::Node) -> Vec<u8> {
+    pub(crate) fn stand_in_state_record(vrf_seed: vrf::Node) -> Vec<u8> {
         let mut branch = vrf::VrfTree::with_depth(vrf_seed, 16).compact_state().1;
         branch.extend((16..31).map(|height| [height as u8; 32]));
         let root = vrf::fold_vrf_branch(&vrf::compute_vrf_secret(&vrf_seed, 0), &branch, 0);

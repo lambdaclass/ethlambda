@@ -564,6 +564,36 @@ pub(crate) mod tests {
         "version": 5
     }"#;
 
+    /// An ERC-8519 keystore of `account_seed` under `password`, on
+    /// [`ERC8519_PBKDF2`]'s KDF, cipher and path, declaring the leanXMSS
+    /// public key the seed derives. For a test that needs a PQ keystore whose
+    /// key no other test registers or asserts on.
+    pub(crate) fn pq_keystore_json(account_seed: &[u8; 32], password: &str) -> String {
+        use sha2::Digest as _;
+
+        let template = Keystore::from_json(ERC8519_PBKDF2).expect("parses");
+        let derived = template
+            .derive_key::<64>(&normalize_password(password))
+            .expect("derives the key");
+        let iv = template
+            .decode_hex(&template.crypto.cipher.params.iv)
+            .expect("hex");
+        let mut message = account_seed.to_vec();
+        template
+            .apply_aes_256_ctr(&derived[..32], &iv, &mut message)
+            .expect("encrypts");
+        let mut checksum = sha2::Sha256::new();
+        checksum.update(&derived[32..64]);
+        checksum.update(&message);
+        let pubkey = pq_keys::xmss_key(account_seed).public_key().to_bytes();
+
+        let mut json: serde_json::Value = serde_json::from_str(ERC8519_PBKDF2).expect("parses");
+        json["crypto"]["cipher"]["message"] = hex::encode(&message).into();
+        json["crypto"]["checksum"]["message"] = hex::encode(checksum.finalize()).into();
+        json["pubkey"] = hex::encode(pubkey).into();
+        json.to_string()
+    }
+
     #[test]
     fn decrypts_the_scrypt_vector() {
         let keystore = Keystore::from_json(SCRYPT).expect("parses");
