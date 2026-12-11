@@ -146,6 +146,12 @@ pub use req_resp::{request_beacon_block_by_root, request_beacon_blocks_by_range}
 /// refuses a network whose value differs from this one.
 pub use req_resp::MAX_PAYLOAD_SIZE;
 
+/// The raw-snappy decode the gossip handler runs every payload through, bounded
+/// by a topic's own limit ([`beacon::size_bounds::gossip_payload_bound`]) or
+/// `MAX_PAYLOAD_SIZE`. Public so the fuzz harness decodes gossip with the
+/// handler's own function rather than a copy of it.
+pub use gossipsub::{DecompressError, decompress_message_within};
+
 // 5ms, 10ms, 20ms, 40ms, 80ms, 160ms, 320ms, 640ms, 1280ms, 2560ms
 //
 // This ladder, not a separate wall-clock budget, is what actually bounds how

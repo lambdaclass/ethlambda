@@ -100,12 +100,14 @@ pub fn validators_custody_requirement(total_node_balance: Gwei, config: &Config)
         .min(constants::NUMBER_OF_CUSTODY_GROUPS)
 }
 
+// spec-ref: fulu/p2p-interface.md#compute_subnet_for_data_column_sidecar
 /// The gossip subnet a data column sidecar travels on:
 /// `p2p-interface.md`, `compute_subnet_for_data_column_sidecar`.
 pub fn compute_subnet_for_data_column_sidecar(column_index: ColumnIndex) -> u64 {
     column_index % constants::DATA_COLUMN_SIDECAR_SUBNET_COUNT
 }
 
+// spec-ref: fulu/das-core.md#get_custody_groups
 /// The custody groups `node_id` is assigned, sorted ascending.
 ///
 /// `node_id` is the discv5 node id, 32 bytes big endian, which is how a peer
@@ -151,6 +153,7 @@ pub fn get_custody_groups(
     Ok(groups)
 }
 
+// spec-ref: fulu/das-core.md#compute_columns_for_custody_group
 /// The columns belonging to `custody_group`: an interleave, not a contiguous
 /// block. A group holds `custody_group`, then
 /// `custody_group + NUMBER_OF_CUSTODY_GROUPS`, and so on, striding across the

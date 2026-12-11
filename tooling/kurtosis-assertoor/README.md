@@ -68,6 +68,21 @@ removing the enclave. The Commit-Boost check below runs on its own runner, next
 to assertoor when both run. A failure on `main` posts the commit, each failed
 battery with its failed tests or unmet conditions, and the run URL to Slack.
 
+## Minimal-preset batteries
+
+Two minimal-preset batteries (6 s slots, 8-slot epochs) run the stability,
+block-proposal, sync and blob checks in ~10-15 minutes, with lighthouse, ethlambda
+and an ethlambda beacon node validated by a lighthouse validator client:
+
+| Args file | Workflow | Triggers | What it adds |
+|---|---|---|---|
+| `minimal_params.yaml` | `kurtosis_minimal.yml` | daily, PRs touching either file, dispatch (`image`) | A fast daily check against ethrex |
+| `multi_el_params.yaml` | `multi_el_interop.yml` | weekly (Sunday 07:00 UTC), PRs touching either file, dispatch (`el`, `image`) | The same devnet, with the third beacon node a supernode, once per execution client (ethrex, reth, geth, nethermind, besu), to check ethlambda's Engine API calls against each. The workflow rewrites every `el_type` with `yq`; a pull request runs ethrex and reth, and each client uploads `multi-el-<el>-dump-<run id>-<attempt>` |
+
+To run one client by hand: `gh workflow run multi_el_interop.yml --ref <branch> -f el=geth`.
+Both workflows repeat `ETHEREUM_PACKAGE_REF` and both params files repeat the
+assertoor commit, so bump them with the ones in `network_params.yaml` and `kurtosis_assertoor.yml`.
+
 ## Commit-Boost check
 
 Starts the same three participants with `mev_type: commit-boost`

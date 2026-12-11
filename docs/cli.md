@@ -515,7 +515,7 @@ slot's end, so a node serving a wrong one cannot park a duty past its slot.
 | `--metrics-port` | `5064` | Prometheus metrics port |
 | `--keymanager-port` | `5062` | Keymanager API port. Only bound with `--enable-keymanager` |
 | `--suggested-fee-recipient` | none | Execution address to receive block rewards, `0x`-prefixed, for every validator the keymanager API gives no address of its own. Optional, and startup warns when it is absent: without it the beacon node pays its own fallback address (on ethlambda, `beacon --fallback-fee-recipient`), which is the zero address unless its operator set one, and may not be yours. The addresses reach each beacon node as one `prepare_beacon_proposer` request every slot, listing each validator that has an index on chain and an address, as Lighthouse's validator client sends it. The zero address is accepted, as every other client accepts it, but reported at error at startup: it burns the rewards, and builder registrations and proposer preferences sign it for the builder to pay |
-| `--gas-limit` | the network's schedule, else `60000000` | The gas limit every validator targets, unless the keymanager API gives it its own. Before gloas it goes into builder registrations (with `--builder-proposals`). From gloas it goes into the proposer preferences, which are published for every proposal, and the beacon node builds this client's own payloads toward it as well. Without it, each validator targets the gas limit the network's `GAS_LIMIT_SCHEDULE` (served on the beacon node's `/eth/v1/config/spec`) names for the proposal's epoch, and `60000000` for an epoch the schedule names none or a node that does not serve it, as Lighthouse does; Sepolia's and Platåberget's schedules name `200000000`, so neither needs the flag. Must be positive |
+| `--gas-limit` | the network's schedule, else `60000000` | The gas limit every validator targets, unless the keymanager API gives it its own. Before gloas it goes into builder registrations (with `--builder-proposals`). From gloas it goes into the proposer preferences, which are published for every proposal, and the beacon node builds this client's own payloads toward it as well. Without it, each validator targets the gas limit the network's `GAS_LIMIT_SCHEDULE` (served on the beacon node's `/eth/v1/config/spec`) names for the proposal's epoch, and `60000000` for an epoch the schedule names none or a node that does not serve it, as Lighthouse does; Sepolia's, Hoodi's and Platåberget's schedules name `200000000`, so none of them needs the flag. Must be positive |
 | `--graffiti` | none | Text for the graffiti field of proposed blocks, for every validator the keymanager API gives no graffiti of its own. Conflicts with `--graffiti-file`, as in Lighthouse. At most 32 bytes as UTF-8, right-padded with zeros. Refused rather than truncated if longer. Without it a block request carries no graffiti and the beacon node applies its own default; an ethlambda beacon node appends both clients' versions to whatever the graffiti is (see [`rpc.md`](rpc.md#validator-endpoints)). See [Graffiti](#graffiti) |
 | `--graffiti-file` | none | A file of per-validator graffiti in Lighthouse's format (`default: <text>`, `<0xpubkey>: <text>`), read again before every proposal and ahead of the keymanager API's per-validator graffiti. Conflicts with `--graffiti`, as in Lighthouse. A file that does not parse refuses startup; once running, a bad read logs a warning and the validator's own graffiti applies, else none. See [Graffiti](#graffiti) |
 | `--enable-keymanager` | off | Serve the keymanager API: keystores, remote keys, plus each validator's own fee recipient, graffiti and gas limit. Off by default because it mutates key material |
@@ -1245,13 +1245,27 @@ wrote for local keystores loads as it is; those fields are not kept when the
 file is next rewritten. The `url` must not carry credentials, a query string
 or a fragment.
 
-The signer is reached over HTTP or HTTPS. HTTPS is verified against the Mozilla
-root store bundled into the binary (`webpki-roots`), **not** the operating
-system's trust store, and no other CA can be added: a signer behind an internal
-or self-signed CA fails every TLS handshake, and every signature for its keys
-is then counted as a signing failure. Client certificates are not supported
-either. Put such a signer behind a certificate from a public CA, or reach it
-over plain HTTP on a private network.
+The signer is reached over HTTP or HTTPS. HTTPS is verified against the
+operating system's trust store plus the Mozilla root store bundled into the
+binary (`webpki-roots`), as is every HTTPS request ethlambda itself makes
+(checkpoint sync, the Engine API, a builder relay, the builders that builder
+preferences are forwarded to, the beacon node API, ClickHouse telemetry;
+embedded ethrex's own requests read the system store alone). A signer behind
+an internal CA is therefore reached once
+that CA is in the system store: on Debian or Ubuntu (the image included), a
+certificate under `/usr/local/share/ca-certificates/` and a run of
+`update-ca-certificates`. `SSL_CERT_FILE` (a PEM file) or `SSL_CERT_DIR` (a
+directory) replaces the system store rather than adding to it, and embedded
+ethrex reads them too, with no compiled-in roots to fall back on. One of them
+must therefore name a copy of the whole store with the CA added (say
+`/etc/ssl/certs/ca-certificates.crt` with the CA appended), never the CA alone,
+which would leave ethrex unable to reach any public endpoint.
+The store is read when a client is built, which for all but a signer added
+through the keymanager API is at startup, so a CA added later takes a restart.
+There is no per-signer CA option (Lighthouse's
+`root_certificate_path`), and a signer whose CA is in neither store fails every
+TLS handshake, every signature for its keys then counting as a signing failure.
+Client certificates are not supported.
 
 ### The keymanager API
 

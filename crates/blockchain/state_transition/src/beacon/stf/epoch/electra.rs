@@ -361,6 +361,7 @@ impl SlashingsContext {
 // Pending deposits
 // ---------------------------------------------------------------------------
 
+// spec-ref: electra/beacon-chain.md#process_pending_deposits
 /// Drains a balance-churn-limited amount of [`electra::PendingDeposit`]s into
 /// the validator registry.
 ///
@@ -673,6 +674,7 @@ fn add_validator_from_pending_deposit(
 // Pending consolidations
 // ---------------------------------------------------------------------------
 
+// spec-ref: electra/beacon-chain.md#process_pending_consolidations
 /// Applies queued validator consolidations (EIP-7251), moving each eligible
 /// source's balance to its target.
 ///
@@ -753,6 +755,7 @@ pub fn process_pending_consolidations(state: &mut BeaconState, _config: &Config)
 // Effective balance updates
 // ---------------------------------------------------------------------------
 
+// spec-ref: electra/beacon-chain.md#process_effective_balance_updates
 /// Moves each validator's effective balance toward its actual balance,
 /// replacing `super::process_effective_balance_updates` for this fork.
 ///

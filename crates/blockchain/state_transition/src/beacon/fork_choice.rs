@@ -1779,6 +1779,7 @@ fn snapshot_attestation_score(
     Ok(attestation_score)
 }
 
+// spec-ref: phase0/fork-choice.md#get_weight
 /// The LMD GHOST weight of `root`: [`get_attestation_score`] against the
 /// justified checkpoint's state, plus the proposer boost if it applies.
 ///
@@ -4401,6 +4402,7 @@ pub fn get_node_children(
     }
 }
 
+// spec-ref: gloas/fork-choice.md#get_head
 /// `get_head` (gloas `fork-choice.md`, modified): the LMD GHOST head as a
 /// full [`ForkChoiceNode`], breaking a weight tie between a block's full and
 /// empty branches with [`get_payload_status_tiebreaker`] rather than weight
@@ -6421,6 +6423,7 @@ fn apply_payload_attestation_message(
     Ok(())
 }
 
+// spec-ref: gloas/fork-choice.md#on_execution_payload_envelope
 /// `on_execution_payload_envelope` (gloas `fork-choice.md`): verifies a
 /// builder's payload envelope against the block it belongs to and, if it
 /// holds, records the payload as verified, which is what lets a block build
