@@ -72,10 +72,11 @@ pub(crate) trait Host: Send + 'static {
     /// The fork digest of the epoch of `slot`.
     fn fork_digest_at(&self, slot: Slot) -> ForkDigest;
 
-    /// The validators that can aggregate at `slot`, by the head state: the
-    /// aggregation committees of every committee of the slot. `None` when the
-    /// head state does not cover the slot, as while syncing.
-    fn aggregators_at(&self, slot: Slot) -> Option<Vec<ValidatorIndex>>;
+    /// Whether `aggregator_index` can aggregate at `slot`, by the head state:
+    /// `Some(true)` if it is in the aggregation committee of some committee
+    /// of the slot, `Some(false)` if not, and `None` when the head state does
+    /// not cover the slot yet, as while syncing or warming up.
+    fn is_eligible_aggregator(&self, slot: Slot, aggregator_index: ValidatorIndex) -> Option<bool>;
 
     /// The slots whose aggregates are in their tracking window, see
     /// [`tracked_slots`], if the clock is past genesis.
@@ -1393,9 +1394,12 @@ impl<H: Host> AggregateDisseminationService<H> {
             return IdCheck::Ignore;
         }
         // The aggregator is in the aggregation committee of one of the committees of the slot.
-        match self.host.aggregators_at(id.slot) {
-            Some(aggregators) if aggregators.contains(&id.aggregator_index) => {}
-            Some(_) => {
+        match self
+            .host
+            .is_eligible_aggregator(id.slot, id.aggregator_index)
+        {
+            Some(true) => {}
+            Some(false) => {
                 debug!(
                     slot = %id.slot,
                     aggregator_index = id.aggregator_index,
@@ -4345,8 +4349,12 @@ mod tests {
             FORK_DIGEST
         }
 
-        fn aggregators_at(&self, _slot: Slot) -> Option<Vec<ValidatorIndex>> {
-            Some(self.aggregators.clone())
+        fn is_eligible_aggregator(
+            &self,
+            _slot: Slot,
+            aggregator_index: ValidatorIndex,
+        ) -> Option<bool> {
+            Some(self.aggregators.contains(&aggregator_index))
         }
 
         fn tracked_slots(&self) -> Option<RangeInclusive<Slot>> {
