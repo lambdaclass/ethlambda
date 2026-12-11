@@ -67,6 +67,9 @@ impl clap::builder::TypedValueParser for ClickHouseUrlParser {
     }
 }
 
+/// The values `--log-level` takes, on `node`, `beacon` and `validator`.
+pub(crate) const LOG_LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
+
 /// Flags every sub-command takes, with the same meaning on each.
 ///
 /// `--node-key` and `--checkpoint-sync-url` used to be declared once per
@@ -106,6 +109,12 @@ pub(crate) struct CommonOptions {
     pub(crate) api_port: u16,
     #[arg(long, default_value = "5054")]
     pub(crate) metrics_port: u16,
+    /// Lowest level to log. `info` when unset.
+    ///
+    /// `RUST_LOG` still applies on top of it, for per-target directives
+    /// (`RUST_LOG=ethlambda_p2p=trace`).
+    #[arg(long, value_name = "LEVEL", value_parser = LOG_LEVELS)]
+    pub(crate) log_level: Option<String>,
     /// Directory for RocksDB storage
     #[arg(long, default_value = "./data")]
     pub(crate) data_dir: PathBuf,

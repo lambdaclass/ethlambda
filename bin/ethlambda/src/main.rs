@@ -90,11 +90,11 @@ fn main() -> eyre::Result<()> {
         // `Network`. The sub-command is only how the choice is spelled on the
         // command line.
         Command::Node(options) => {
-            init_node_logging()?;
+            init_node_logging(options.common.log_level.as_deref())?;
             run(options.into())
         }
         Command::Beacon(options) => {
-            init_node_logging()?;
+            init_node_logging(options.common.log_level.as_deref())?;
             run(options.into())
         }
         // The benchmark is synchronous, CPU-bound work, so it runs on this
@@ -111,7 +111,7 @@ fn main() -> eyre::Result<()> {
             era::run(options)
         }
         Command::Validator(options) => {
-            init_node_logging()?;
+            init_node_logging(options.log_level.as_deref())?;
             validator::run(options)
         }
         // A one-shot command whose stdout may carry a pre-signed exit, so its
@@ -134,7 +134,7 @@ fn main() -> eyre::Result<()> {
     }
 }
 
-/// The level the node logs at when `RUST_LOG` says nothing.
+/// The level the node logs at when `--log-level` and `RUST_LOG` say nothing.
 const NODE_LOG_LEVEL: &str = "info";
 
 /// gossipsub's warnings are dropped; only its errors show.
@@ -147,18 +147,23 @@ const NODE_LOG_LEVEL: &str = "info";
 /// scoring handles too, so none of them is an operator's concern.
 const GOSSIPSUB_LOG_CAP: &str = "libp2p_gossipsub=error";
 
-/// Node logging: [`NODE_LOG_LEVEL`] and [`GOSSIPSUB_LOG_CAP`], amended by
-/// `RUST_LOG`, on stdout.
-fn init_node_logging() -> eyre::Result<()> {
+/// Node logging: `--log-level` (else [`NODE_LOG_LEVEL`]) and
+/// [`GOSSIPSUB_LOG_CAP`], amended by `RUST_LOG`, on stdout.
+fn init_node_logging(log_level: Option<&str>) -> eyre::Result<()> {
     let rust_log = std::env::var(EnvFilter::DEFAULT_ENV).ok();
-    let subscriber = Registry::default()
-        .with(tracing_subscriber::fmt::layer().with_filter(node_log_filter(rust_log.as_deref())));
+    let filter = node_log_filter(log_level, rust_log.as_deref());
+    let subscriber = Registry::default().with(tracing_subscriber::fmt::layer().with_filter(filter));
     tracing::subscriber::set_global_default(subscriber)
         .wrap_err("failed to set global tracing subscriber")
 }
 
-/// The node's log filter: [`GOSSIPSUB_LOG_CAP`], then the `RUST_LOG`
-/// directives when there are any, else [`NODE_LOG_LEVEL`].
+/// The node's log filter: the `--log-level` floor when the flag is given,
+/// [`GOSSIPSUB_LOG_CAP`], then the `RUST_LOG` directives when there are any,
+/// else [`NODE_LOG_LEVEL`].
+///
+/// `--log-level` is a floor `RUST_LOG` adds to, so `--log-level debug` with
+/// `RUST_LOG=ethlambda_p2p=trace` logs everything at DEBUG and that crate at
+/// TRACE. Without the flag, the rules are the ones `RUST_LOG` always had.
 ///
 /// A `RUST_LOG` directive on a target the defaults name replaces the default
 /// (`libp2p_gossipsub=warn` brings the warnings back), one on any other target
@@ -169,12 +174,12 @@ fn init_node_logging() -> eyre::Result<()> {
 /// rather than passed as the default directive. A bare `RUST_LOG=debug` leaves
 /// the cap in place, since the more specific directive wins; name the crate to
 /// see its chatter.
-fn node_log_filter(rust_log: Option<&str>) -> EnvFilter {
-    let directives = match rust_log.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(rust_log) => format!("{GOSSIPSUB_LOG_CAP},{rust_log}"),
-        None => format!("{NODE_LOG_LEVEL},{GOSSIPSUB_LOG_CAP}"),
-    };
-    EnvFilter::builder().parse_lossy(directives)
+fn node_log_filter(log_level: Option<&str>, rust_log: Option<&str>) -> EnvFilter {
+    let rust_log = rust_log.map(str::trim).filter(|value| !value.is_empty());
+    let floor = log_level.or(rust_log.is_none().then_some(NODE_LOG_LEVEL));
+    // An absent part is an empty directive, which the parser skips.
+    let directives = [floor, Some(GOSSIPSUB_LOG_CAP), rust_log].map(Option::unwrap_or_default);
+    EnvFilter::builder().parse_lossy(directives.join(","))
 }
 
 /// Benchmark logging: WARN and above, on stderr, so that the report owns stdout
@@ -2864,8 +2869,9 @@ mod tests {
     }
 
     /// Emits one event per (target, level) of interest under a subscriber
-    /// built from `node_log_filter(rust_log)` and returns what got written.
-    fn logged_with(rust_log: Option<&str>) -> String {
+    /// built from `node_log_filter(log_level, rust_log)` and returns what got
+    /// written.
+    fn logged_with(log_level: Option<&str>, rust_log: Option<&str>) -> String {
         use std::io::Write;
         use std::sync::{Arc, Mutex};
 
@@ -2889,7 +2895,7 @@ mod tests {
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_writer(move || writer.clone())
-                .with_filter(node_log_filter(rust_log)),
+                .with_filter(node_log_filter(log_level, rust_log)),
         );
         tracing::subscriber::with_default(subscriber, || {
             tracing::warn!(target: "libp2p_gossipsub::behaviour", "gossipsub-warn");
@@ -2905,7 +2911,7 @@ mod tests {
     /// warnings, which are the send-queue-full flood; its errors still show.
     #[test]
     fn node_logging_drops_gossipsub_warnings_by_default() {
-        let out = logged_with(None);
+        let out = logged_with(None, None);
         assert!(out.contains("p2p-info"), "INFO floor missing: {out}");
         assert!(
             out.contains("gossipsub-error"),
@@ -2925,7 +2931,7 @@ mod tests {
     /// its other directives are honored as before.
     #[test]
     fn rust_log_lifts_the_gossipsub_cap_and_keeps_its_other_directives() {
-        let out = logged_with(Some("info,libp2p_gossipsub=warn,ethlambda_p2p=debug"));
+        let out = logged_with(None, Some("info,libp2p_gossipsub=warn,ethlambda_p2p=debug"));
         assert!(out.contains("gossipsub-warn"), "cap not lifted: {out}");
         assert!(out.contains("p2p-debug"), "other directive dropped: {out}");
     }
@@ -2934,9 +2940,30 @@ mod tests {
     /// `from_env_lossy` always did, and the cap stays in place.
     #[test]
     fn rust_log_without_a_floor_still_replaces_it() {
-        let out = logged_with(Some("ethlambda_p2p=debug"));
+        let out = logged_with(None, Some("ethlambda_p2p=debug"));
         assert!(out.contains("p2p-debug"), "{out}");
         assert!(!out.contains("gossipsub-warn"), "cap lost: {out}");
+    }
+
+    /// `--log-level` moves the floor in both directions, and the gossipsub
+    /// cap stays in place.
+    #[test]
+    fn log_level_sets_the_floor_and_keeps_the_gossipsub_cap() {
+        let out = logged_with(Some("debug"), None);
+        assert!(out.contains("p2p-debug"), "floor not lowered: {out}");
+        assert!(!out.contains("gossipsub-warn"), "cap lost: {out}");
+        let out = logged_with(Some("warn"), None);
+        assert!(!out.contains("p2p-info"), "floor not raised: {out}");
+        assert!(out.contains("gossipsub-error"), "{out}");
+    }
+
+    /// `RUST_LOG` directives add to the `--log-level` floor rather than
+    /// replace it, and one naming gossipsub still lifts the cap.
+    #[test]
+    fn rust_log_layers_on_top_of_the_log_level_floor() {
+        let out = logged_with(Some("debug"), Some("libp2p_gossipsub=warn"));
+        assert!(out.contains("p2p-debug"), "floor replaced: {out}");
+        assert!(out.contains("gossipsub-warn"), "cap not lifted: {out}");
     }
 
     /// The duty subnet is the first explicitly assigned subnet, so an operator

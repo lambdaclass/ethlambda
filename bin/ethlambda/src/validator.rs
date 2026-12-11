@@ -102,6 +102,12 @@ pub(crate) struct ValidatorOptions {
     #[arg(long, default_value = "5064")]
     pub(crate) metrics_port: u16,
 
+    /// Lowest level to log. `info` when unset.
+    ///
+    /// `RUST_LOG` still applies on top of it, for per-target directives.
+    #[arg(long, value_name = "LEVEL", value_parser = crate::cli::LOG_LEVELS)]
+    pub(crate) log_level: Option<String>,
+
     /// Text to put in the graffiti field of every block this client proposes,
     /// unless the keymanager API gives a validator its own. Cannot be given
     /// with `--graffiti-file`, as in Lighthouse.
@@ -665,6 +671,7 @@ mod tests {
             keymanager_port: 5062,
             keymanager_token_file: None,
             metrics_port: 5064,
+            log_level: None,
             graffiti: Some(graffiti.to_string()),
             graffiti_file: None,
             suggested_fee_recipient: None,

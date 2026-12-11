@@ -323,6 +323,29 @@ mod tests {
         }
     }
 
+    /// `node`, `beacon` and `validator` all take `--log-level`, and only the
+    /// five level names.
+    #[test]
+    fn the_long_running_sub_commands_take_a_log_level() {
+        let validator = "validator --beacon-nodes http://x --validators-dir v --secrets-dir s";
+        let node = with_node_token()[1..].join(" ");
+        for sub_command in [node.as_str(), "beacon", validator] {
+            let parse = |level| {
+                let args = format!("ethlambda {sub_command} --log-level {level}");
+                try_parse_from(args.split(' ').map(OsString::from))
+            };
+            let level = match parse("debug").expect("a level name parses") {
+                Command::Node(options) => options.common.log_level,
+                Command::Beacon(options) => options.common.log_level,
+                Command::Validator(options) => options.log_level,
+                other => panic!("unexpected sub-command: {other:?}"),
+            };
+            assert_eq!(level.as_deref(), Some("debug"), "for {sub_command}");
+            let err = parse("verbose").expect_err("not a level name");
+            assert_eq!(err.kind(), ErrorKind::InvalidValue, "for {sub_command}");
+        }
+    }
+
     /// Parse `beacon` with the given extra flags and return the custody count.
     fn beacon_custody_group_count(extra: &[&str]) -> Result<u64, clap::Error> {
         let mut args = vec!["ethlambda", BEACON];
