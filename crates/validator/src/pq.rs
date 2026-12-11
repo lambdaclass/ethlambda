@@ -832,8 +832,17 @@ pub fn register_prepared(prepared: PreparedPqKey) -> (BlsPubkey, Derived) {
         .get(&handle)
         .is_some_and(|held| held.request_key == key.request_key && held.vrf_seed == key.vrf_seed);
     if !held {
-        registry.by_request.insert(key.request_key, handle);
-        registry.by_bls.insert(handle, Arc::new(key));
+        let request_key = key.request_key;
+        let replaced = registry.by_bls.insert(handle, Arc::new(key));
+        // A key replaced under the handle takes its request key with it: one
+        // still mapped to the handle would resolve to the new key.
+        if let Some(replaced) = replaced
+            && replaced.request_key != request_key
+            && registry.by_request.get(&replaced.request_key) == Some(&handle)
+        {
+            registry.by_request.remove(&replaced.request_key);
+        }
+        registry.by_request.insert(request_key, handle);
         #[cfg(test)]
         count_registration(&handle);
     }
@@ -1736,19 +1745,34 @@ pub(crate) mod tests {
         assert!(vrf_proof(&pubkey, 9).is_ok(), "the held key was replaced");
         assert_eq!(times_registered(&pubkey), registered);
 
+        // A different key replaces it, and the replaced key's request key
+        // names nothing any more.
+        let replaced_request = request_key(&pubkey).unwrap();
         derive_and_register(pubkey, &[50; 32], 0, None);
         assert!(matches!(
             vrf_proof(&pubkey, 9),
             Err(PqSignError::VrfTreeNotReady)
         ));
         assert_eq!(times_registered(&pubkey), registered + 1);
+        let new_request = request_key(&pubkey).unwrap();
+        assert_ne!(new_request, replaced_request);
+        assert_eq!(
+            bls_for_request_key(&replaced_request),
+            None,
+            "the replaced key's request key still resolves"
+        );
+        assert_eq!(bls_for_request_key(&new_request), Some(pubkey));
+
         unregister(&pubkey);
+        assert_eq!(bls_for_request_key(&replaced_request), None);
+        assert_eq!(bls_for_request_key(&new_request), None);
     }
 
     /// An unregistered key signs nothing.
     /// Registered again, it cannot sign at the leaves it spent.
     #[test]
     fn an_unregistered_key_signs_nothing_and_keeps_its_leaves() {
+        open_test_leaf_record();
         let pubkey = BlsPubkey([37; 48]);
         derive_and_register(pubkey, &[37; 32], 0, None);
         let request = request_key(&pubkey).unwrap();
