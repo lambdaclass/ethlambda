@@ -32,6 +32,11 @@
 //! the pool is still full. Validating first is not optional: a peer that
 //! relays invalid operations has its gossipsub score cut.
 //!
+//! A published attester slashing also reaches this node's fork choice: the
+//! network actor hands it to the chain actor, which runs
+//! `on_attester_slashing` on it, as it does for one accepted from gossip.
+//! Nothing here touches fork choice itself.
+//!
 //! `POST /eth/v2/beacon/pool/attester_slashings` requires
 //! `Eth-Consensus-Version` (electra, fulu or gloas), as the Beacon API does.
 

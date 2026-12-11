@@ -14,7 +14,13 @@ pub struct Keystore {
     /// The key-derivation, checksum and cipher parameters, plus the
     /// encrypted secret.
     pub crypto: Crypto,
-    /// The validator's BLS public key, hex-encoded.
+    /// The validator's BLS public key, hex-encoded, with or without `0x`.
+    ///
+    /// ERC-2335 requires it of a keystore holding a private key. `decrypt`
+    /// never reads it, so a keystore loaded at startup decrypts without it.
+    /// The keymanager import refuses a keystore that lacks it or names a key
+    /// other than its secret's (`http_api::keystores`), and discovery reads
+    /// it to name the definitions entry it writes.
     pub pubkey: Option<String>,
     /// The keystore's HD derivation path (e.g. `m/12381/60/0/0`).
     ///
