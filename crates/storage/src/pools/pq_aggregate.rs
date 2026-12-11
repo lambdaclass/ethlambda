@@ -129,6 +129,29 @@ impl PqAggregatePool {
         }
     }
 
+    /// Whether the pool holds an aggregate for `slot`, `data_root` and
+    /// `committee` whose attesters include all of `attesting_indices`, which
+    /// are distinct and need not be sorted: an aggregate of those attesters
+    /// would not improve on it. Searches the held aggregate's sorted attesters
+    /// for each, allocating nothing.
+    pub fn is_covered(
+        &self,
+        slot: Slot,
+        data_root: Root,
+        committee: u64,
+        attesting_indices: &[ValidatorIndex],
+    ) -> bool {
+        self.by_slot
+            .get(&slot)
+            .and_then(|held| held.get(&(data_root, committee)))
+            .is_some_and(|current| {
+                attesting_indices.len() <= current.attesting_indices.len()
+                    && attesting_indices
+                        .iter()
+                        .all(|index| current.attesting_indices.binary_search(index).is_ok())
+            })
+    }
+
     /// Every aggregate held for a slot at or below `latest_slot`.
     pub fn candidates(&self, latest_slot: Slot) -> Vec<Arc<PooledPqAggregate>> {
         self.by_slot
@@ -232,5 +255,38 @@ mod tests {
             pool.insert_outcome(aggregate(5, 0, &[2, 3]), false),
             PqPoolInsert::NotBetter
         );
+    }
+
+    #[test]
+    fn an_aggregate_is_covered_by_a_held_one_with_all_of_its_attesters() {
+        let data_root = |slot| {
+            AttestationData {
+                slot,
+                ..Default::default()
+            }
+            .hash_tree_root()
+        };
+        let mut pool = PqAggregatePool::default();
+        assert!(!pool.is_covered(5, data_root(5), 0, &[1]), "an empty pool");
+
+        // Held sorted, asked about in committee order.
+        pool.insert(aggregate(5, 0, &[7, 3, 5]));
+        for attesters in [&[5, 3, 7][..], &[7, 3], &[5]] {
+            assert!(
+                pool.is_covered(5, data_root(5), 0, attesters),
+                "{attesters:?}"
+            );
+        }
+        // One attester more, or another one.
+        for attesters in [&[3, 5, 7, 9][..], &[3, 4], &[9]] {
+            assert!(
+                !pool.is_covered(5, data_root(5), 0, attesters),
+                "{attesters:?}"
+            );
+        }
+        // Another committee, vote or slot.
+        assert!(!pool.is_covered(5, data_root(5), 1, &[3]));
+        assert!(!pool.is_covered(5, Root::repeat_byte(1), 0, &[3]));
+        assert!(!pool.is_covered(6, data_root(6), 0, &[3]));
     }
 }

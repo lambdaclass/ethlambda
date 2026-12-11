@@ -3712,11 +3712,7 @@ pub(crate) mod tests {
                 ethlambda_state_transition::beacon::gossip::SeenPayloadAttestations::new(
                     crate::SEEN_PAYLOAD_ATTESTATIONS_CAPACITY,
                 ),
-            seen_aggregates:
-                ethlambda_state_transition::beacon::gossip::aggregate::SeenAggregates::new(
-                    crate::seen_aggregates_capacity(),
-                    crate::seen_aggregates_capacity(),
-                ),
+            seen_aggregates: crate::shared_seen_aggregates(),
             seen_attestations:
                 ethlambda_state_transition::beacon::gossip::attestation::SeenAttestations::new(
                     crate::seen_attestations_capacity(backbone_attestation_subnets),

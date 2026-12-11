@@ -33,7 +33,7 @@ use std::{
     num::{NonZeroU8, NonZeroUsize},
     ops::Range,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -373,6 +373,18 @@ const SEEN_PAYLOAD_ATTESTATIONS_CAPACITY: NonZeroUsize = NonZeroUsize::new(4096)
 fn seen_aggregates_capacity() -> NonZeroUsize {
     NonZeroUsize::new((max_aggregates_per_slot() * slots_per_epoch() * 2) as usize)
         .expect("non-zero")
+}
+
+/// [`SeenAggregates`], shared: the P2P actor records the aggregates it accepts,
+/// and the Waggle services' hosts read it to stop fetching an aggregate the
+/// actor would ignore once complete (`beacon::waggle::NodeHost`). A guard is
+/// held for one call, never across an `.await` nor while taking another lock.
+pub(crate) type SharedSeenAggregates = Arc<RwLock<SeenAggregates>>;
+
+/// An empty [`SharedSeenAggregates`], of [`seen_aggregates_capacity`].
+fn shared_seen_aggregates() -> SharedSeenAggregates {
+    let capacity = seen_aggregates_capacity();
+    Arc::new(RwLock::new(SeenAggregates::new(capacity, capacity)))
 }
 
 /// Capacity of the accepted-attestation cache, keyed by `(target_epoch,
@@ -1698,10 +1710,7 @@ impl P2P {
             seen_payload_attestations: SeenPayloadAttestations::new(
                 SEEN_PAYLOAD_ATTESTATIONS_CAPACITY,
             ),
-            seen_aggregates: SeenAggregates::new(
-                seen_aggregates_capacity(),
-                seen_aggregates_capacity(),
-            ),
+            seen_aggregates: shared_seen_aggregates(),
             seen_attestations: SeenAttestations::new(seen_attestations_capacity(
                 backbone_attestation_subnets,
             )),
@@ -1912,7 +1921,8 @@ pub struct P2PServer {
     pub(crate) seen_payload_attestations: SeenPayloadAttestations,
     /// Accepted `beacon_aggregate_and_proof`s, by `(target_epoch,
     /// aggregator_index)` and by `(hash_tree_root(data), committee_index)`.
-    pub(crate) seen_aggregates: SeenAggregates,
+    /// Shared with the Waggle services' hosts, which only read it.
+    pub(crate) seen_aggregates: SharedSeenAggregates,
     /// Accepted `beacon_attestation_{subnet_id}`s, by `(target_epoch,
     /// attester_index)`.
     pub(crate) seen_attestations: SeenAttestations,
@@ -4284,11 +4294,7 @@ pub(crate) mod test_support {
                 ethlambda_state_transition::beacon::gossip::payload_attestation::SeenPayloadAttestations::new(
                     crate::SEEN_PAYLOAD_ATTESTATIONS_CAPACITY,
                 ),
-            seen_aggregates:
-                ethlambda_state_transition::beacon::gossip::aggregate::SeenAggregates::new(
-                    crate::seen_aggregates_capacity(),
-                    crate::seen_aggregates_capacity(),
-                ),
+            seen_aggregates: crate::shared_seen_aggregates(),
             seen_attestations:
                 ethlambda_state_transition::beacon::gossip::attestation::SeenAttestations::new(
                     crate::seen_attestations_capacity(backbone_attestation_subnets),

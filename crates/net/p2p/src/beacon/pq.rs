@@ -150,7 +150,11 @@ impl PqValidated {
                     return false;
                 };
                 let bits = gossip::pq::aggregation_bits(signed);
-                server.seen_aggregates.record_parts(&key, &bits)
+                let mut seen = server
+                    .seen_aggregates
+                    .write()
+                    .expect("seen aggregates lock poisoned");
+                seen.record_parts(&key, &bits)
             }
             Self::Attestation { attestation, .. } => server
                 .seen_attestations
@@ -570,7 +574,11 @@ pub(crate) fn triage(
     let store = &server.store;
     let cheap = match &decoded {
         PqGossip::Aggregate(signed) => {
-            gossip::pq::aggregate_cheap_checks(&server.seen_aggregates, store, signed, now_ms)
+            let seen = server
+                .seen_aggregates
+                .read()
+                .expect("seen aggregates lock poisoned");
+            gossip::pq::aggregate_cheap_checks(&seen, store, signed, now_ms)
         }
         PqGossip::Attestation(attestation) => gossip::pq::attestation_cheap_checks(
             &server.seen_attestations,
@@ -748,7 +756,11 @@ pub(crate) fn publish_pq_gossip(
             let _ = pool_aggregate(&server.store, aggregate, attesting_indices);
             if let Some(key) = gossip::pq::aggregate_key(aggregate) {
                 let bits = gossip::pq::aggregation_bits(aggregate);
-                server.seen_aggregates.record_parts(&key, &bits);
+                let mut seen = server
+                    .seen_aggregates
+                    .write()
+                    .expect("seen aggregates lock poisoned");
+                seen.record_parts(&key, &bits);
             }
             (
                 beacon_topics::topic_name(digest, beacon_topics::BEACON_AGGREGATE_AND_PROOF),
