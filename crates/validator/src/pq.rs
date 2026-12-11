@@ -50,7 +50,7 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use ethlambda_crypto::leanvm_lean_xmss::{self, LeanXmssExpandedSecretKey};
@@ -963,6 +963,137 @@ pub fn request_key(pubkey: &BlsPubkey) -> Option<[u8; 48]> {
     key(pubkey).map(|key| key.request_key)
 }
 
+/// The signatures under way, per key: counted from the key's lookup until the signature exists.
+#[derive(Default)]
+struct InFlight {
+    counts: Mutex<HashMap<BlsPubkey, usize>>,
+    ended: Condvar,
+}
+
+fn in_flight() -> &'static InFlight {
+    static IN_FLIGHT: OnceLock<InFlight> = OnceLock::new();
+    IN_FLIGHT.get_or_init(Default::default)
+}
+
+/// One signature under way with a key, counted in [`in_flight`] until it is dropped.
+pub(crate) struct Signing(BlsPubkey);
+
+impl Drop for Signing {
+    fn drop(&mut self) {
+        let in_flight = in_flight();
+        let mut counts = in_flight.counts.lock().expect("PQ signing count poisoned");
+        let count = counts
+            .get_mut(&self.0)
+            .expect("a signature is counted until it drops");
+        *count -= 1;
+        // A wait is for a key's entry to go, so only its removal wakes one.
+        if *count == 0 {
+            counts.remove(&self.0);
+            in_flight.ended.notify_all();
+        }
+    }
+}
+
+/// `pubkey`'s key, with a signature counted as under way until the [`Signing`] drops.
+/// The lookup and the count happen under the registry's read lock.
+/// So a removal from the registry, under its write lock, either comes first and this finds no key, or comes after the count.
+fn begin_signing(registry: &Registry, pubkey: &BlsPubkey) -> Option<(Arc<PqKey>, Signing)> {
+    let key = registry.by_bls.get(pubkey)?.clone();
+    *in_flight()
+        .counts
+        .lock()
+        .expect("PQ signing count poisoned")
+        .entry(*pubkey)
+        .or_default() += 1;
+    Some((key, Signing(*pubkey)))
+}
+
+/// Blocks until no signature of `pubkey`'s key is under way: until the key's
+/// count of signatures in flight is zero.
+/// A signature counts from its key's lookup in the registry, before it claims its leaf.
+/// The count does not tell a signature begun before the call from one begun
+/// after it, so a caller that needs later signatures refused takes the key
+/// out of the registry first ([`unregister`]). Then none begins, and the
+/// wait ends once the ones already counted exist; without that, the count can
+/// reach zero and a new signature begin right after this returns.
+/// The leaves of the signatures waited for stay in the leaf record.
+pub fn wait_for_signatures(pubkey: &BlsPubkey) {
+    let in_flight = in_flight();
+    let counts = in_flight.counts.lock().expect("PQ signing count poisoned");
+    let _ended = in_flight
+        .ended
+        .wait_while(counts, |counts| counts.contains_key(pubkey))
+        .expect("PQ signing count poisoned");
+}
+
+/// [`wait_for_signatures`] for each of `pubkeys`, on tokio's blocking pool.
+///
+/// An error when the wait could not be confirmed: the blocking task failed
+/// (it panicked, or the runtime is shutting down), so a signature of one of
+/// `pubkeys` may still be under way.
+pub async fn finish_signatures(pubkeys: Vec<BlsPubkey>) -> Result<(), String> {
+    if pubkeys.is_empty() {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        fail_if_told(&pubkeys);
+        pubkeys.iter().for_each(wait_for_signatures);
+    })
+    .await
+    .map_err(|err| format!("could not wait for the PQ signatures under way: {err}"))
+}
+
+/// The keys whose wait in [`finish_signatures`] fails the way a failed
+/// blocking task does, for the tests of a delete whose wait is not confirmed.
+#[cfg(test)]
+fn failing_waits() -> &'static Mutex<std::collections::HashSet<BlsPubkey>> {
+    static FAILING: OnceLock<Mutex<std::collections::HashSet<BlsPubkey>>> = OnceLock::new();
+    FAILING.get_or_init(Default::default)
+}
+
+/// Makes every later [`finish_signatures`] that waits for `pubkey` fail.
+#[cfg(test)]
+pub(crate) fn fail_wait_for(pubkey: BlsPubkey) {
+    failing_waits()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pubkey);
+}
+
+/// Panics, failing the blocking task it runs on, when one of `pubkeys` was
+/// given to [`fail_wait_for`]. The lock is let go first, so the panic does
+/// not poison it for the other tests' waits.
+#[cfg(test)]
+fn fail_if_told(pubkeys: &[BlsPubkey]) {
+    let told = {
+        let failing = failing_waits()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pubkeys.iter().any(|pubkey| failing.contains(pubkey))
+    };
+    if told {
+        panic!("injected failure of a wait for PQ signatures");
+    }
+}
+
+/// [`begin_signing`] for a test that holds a signature under way.
+#[cfg(test)]
+pub(crate) fn hold_signature(pubkey: &BlsPubkey) -> Option<Signing> {
+    let registry = registry().read().expect("PQ key registry poisoned");
+    begin_signing(&registry, pubkey).map(|(_, signing)| signing)
+}
+
+/// How many signatures of `pubkey` are counted as under way.
+#[cfg(test)]
+fn signatures_under_way(pubkey: &BlsPubkey) -> usize {
+    let counts = in_flight()
+        .counts
+        .lock()
+        .expect("PQ signing count poisoned");
+    counts.get(pubkey).copied().unwrap_or(0)
+}
+
 fn key(pubkey: &BlsPubkey) -> Option<Arc<PqKey>> {
     registry()
         .read()
@@ -1334,10 +1465,7 @@ fn sign_batch(
     requests
         .par_iter()
         .zip(checked)
-        .map(|(request, checked)| {
-            let (key, leaf_index) = checked?;
-            Ok(sign_claimed(request, &key, leaf_index))
-        })
+        .map(|(request, checked)| Ok(checked?.sign(request)))
         .collect()
 }
 
@@ -1348,22 +1476,32 @@ fn sign_batch(
 /// position, and claims nothing. So is a request whose key `context`'s
 /// doppelganger protection has not cleared.
 /// With no leaf record open, every request is an error and nothing is signed.
+///
+/// Each request that has a key is counted as under way from its lookup until its signature exists.
 fn claim_batch(
     context: &SigningContext,
     requests: &[SignRequest],
-) -> Vec<Result<(Arc<PqKey>, u32), PqSignError>> {
-    let mut checked: Vec<Result<(Arc<PqKey>, u32), PqSignError>> = requests
-        .iter()
-        .map(|request| {
-            if !context.doppelganger_allows(&request.pubkey) {
-                return Err(PqSignError::DoppelgangerProtected(request.pubkey));
-            }
-            let key = key(&request.pubkey).ok_or(PqSignError::UnknownValidator)?;
-            let leaf_index = u32::try_from(request.leaf)
-                .map_err(|_| PqSignError::LeafOutOfRange(request.leaf))?;
-            Ok((key, leaf_index))
-        })
-        .collect();
+) -> Vec<Result<Claimed, PqSignError>> {
+    let mut checked: Vec<Result<Claimed, PqSignError>> = {
+        let registry = registry().read().expect("PQ key registry poisoned");
+        requests
+            .iter()
+            .map(|request| {
+                if !context.doppelganger_allows(&request.pubkey) {
+                    return Err(PqSignError::DoppelgangerProtected(request.pubkey));
+                }
+                let (key, signing) = begin_signing(&registry, &request.pubkey)
+                    .ok_or(PqSignError::UnknownValidator)?;
+                let leaf_index = u32::try_from(request.leaf)
+                    .map_err(|_| PqSignError::LeafOutOfRange(request.leaf))?;
+                Ok(Claimed {
+                    key,
+                    leaf_index,
+                    signing,
+                })
+            })
+            .collect()
+    };
     // Checked before the claim, so an unsignable leaf is not recorded as spent.
     let claimable: Vec<SignRequest> = requests
         .iter()
@@ -1400,6 +1538,24 @@ fn claim_in(
             .iter()
             .map(|_| Err(PqSignError::NoRecord))
             .collect(),
+    }
+}
+
+/// A request ready to sign, counted as a signature under way.
+struct Claimed {
+    key: Arc<PqKey>,
+    /// The request's leaf, as leanXMSS indexes it.
+    leaf_index: u32,
+    signing: Signing,
+}
+
+impl Claimed {
+    /// The signature at the claimed leaf.
+    /// The count ends once the signature exists.
+    fn sign(self, request: &SignRequest) -> XmssSignature {
+        let signature = sign_claimed(request, &self.key, self.leaf_index);
+        drop(self.signing);
+        signature
     }
 }
 
@@ -1452,8 +1608,7 @@ pub fn sign_each(
             .zip(checked)
             .enumerate()
             .for_each(|(position, (request, checked))| {
-                let signed =
-                    checked.map(|(key, leaf_index)| sign_claimed(request, &key, leaf_index));
+                let signed = checked.map(|claimed| claimed.sign(request));
                 // A receiver that is gone abandoned the duty, as when its
                 // slot ended: the leaf is spent either way.
                 let _ = sender.send((position, signed));
@@ -1697,6 +1852,90 @@ pub(crate) mod tests {
         sign(&context, &pubkey, leaf, root)
             .await
             .expect("a cleared key signs");
+    }
+
+    /// A wait for a key's signatures returns once the last one counted ends, and not before.
+    /// The leaf a claimed signature spent stays spent.
+    #[test]
+    fn a_wait_returns_once_the_keys_signatures_under_way_end() {
+        open_test_leaf_record();
+        let pubkey = BlsPubkey([53; 48]);
+        derive_and_register(pubkey, &[53; 32], 0, None);
+        let request = request(pubkey, slot_leaf(7, LEAF_OFFSET_PTC_ATTESTER), 3);
+        let claimed = claim_batch(&context(), &[request])
+            .pop()
+            .expect("one answer")
+            .expect("claims the leaf");
+        let second = hold_signature(&pubkey).expect("a registered key");
+
+        let (ended, waited) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            wait_for_signatures(&pubkey);
+            ended.send(()).expect("the test waits");
+        });
+        assert!(
+            waited.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the wait returned with two signatures under way"
+        );
+        drop(claimed);
+        assert!(
+            waited.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the wait returned with one signature under way"
+        );
+        drop(second);
+        waited
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the wait returns once the last signature ends");
+        waiter.join().expect("the waiter ends");
+
+        assert!(matches!(
+            sign_now(&pubkey, request.leaf, Root::from([4; 32])),
+            Err(PqSignError::LeafUsed(_))
+        ));
+    }
+
+    /// A wait is for one key: another key's signature under way does not hold it.
+    #[test]
+    fn a_wait_ignores_another_keys_signatures() {
+        let (pubkey, other) = (BlsPubkey([55; 48]), BlsPubkey([56; 48]));
+        derive_and_register(other, &[56; 32], 0, None);
+        let held = hold_signature(&other).expect("a registered key");
+        let (ended, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            wait_for_signatures(&pubkey);
+            let _ = ended.send(());
+        });
+        waited
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the wait does not wait for another key");
+        drop(held);
+    }
+
+    /// A batch counts its signature until the signature exists.
+    /// The leaf is in a bottom tree the key has not built, so the signature takes seconds.
+    #[test]
+    fn a_batch_counts_its_signature_until_it_exists() {
+        open_test_leaf_record();
+        let pubkey = BlsPubkey([47; 48]);
+        derive_and_register(pubkey, &[47; 32], 0, None);
+        let request = request(pubkey, slot_leaf(5000, LEAF_OFFSET_PTC_ATTESTER), 1);
+        let signer = std::thread::spawn(move || sign_batch(&context(), &[request]));
+        let started = Instant::now();
+        while signatures_under_way(&pubkey) == 0 && !signer.is_finished() {
+            assert!(started.elapsed() < Duration::from_secs(30), "never counted");
+            std::thread::yield_now();
+        }
+        // Building the bottom tree takes seconds, well past this.
+        std::thread::sleep(Duration::from_millis(100));
+        let counted = signatures_under_way(&pubkey);
+        assert!(
+            signer.is_finished() || counted == 1,
+            "a signature still being made is counted {counted} times"
+        );
+        wait_for_signatures(&pubkey);
+        let signed = signer.join().expect("the signer ends");
+        assert!(signed[0].is_ok());
+        assert_eq!(signatures_under_way(&pubkey), 0);
     }
 
     #[test]
