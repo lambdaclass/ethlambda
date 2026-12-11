@@ -759,6 +759,10 @@ fn prepare_import(
         }
     };
 
+    // Checked before the PQ leaf record is opened or the PQ key derived
+    // below, so a refused import does neither. A key a remote signer holds
+    // must never be registered here too (see `import`): two signers would
+    // each spend its one-time leaves.
     if held_remotely.contains(&pubkey) {
         return Err(KeyStatus::duplicate());
     }
@@ -2718,6 +2722,51 @@ mod tests {
         assert!(
             !on_disk.0[0].enabled && !on_disk.0[0].signing.is_remote(),
             "the disabled local entry must be untouched"
+        );
+    }
+
+    /// A PQ keystore for a key a remote signer already holds is `duplicate`,
+    /// and its key is never registered to sign here: two signers of one key
+    /// would each spend its one-time leaves.
+    #[tokio::test]
+    async fn a_pq_import_of_a_remote_key_registers_nothing() {
+        // The ERC-8519 vector's key, which no test registers (see
+        // `pq_test_keystore`), so this needs no `PQ_KEYSTORE` guard.
+        let keystore = crate::keys::keystore::tests::ERC8519_PBKDF2;
+        let declared: serde_json::Value = serde_json::from_str(keystore).expect("parses");
+        let declared = hex::decode(declared["pubkey"].as_str().expect("a string")).expect("hex");
+        let handle = BlsPubkey(
+            ethlambda_types::beacon::primitives::XmssPubkey(declared.try_into().expect("32 bytes"))
+                .to_request_key()
+                .0,
+        );
+        let signer = "https://signer.example:9000";
+        let mut store = ValidatorStore::new();
+        store.insert_remote(handle, signer).expect("a valid url");
+        let store = Arc::new(RwLock::new(store));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let app = router(
+            context_with_dirs(store.clone(), dir.path()),
+            TOKEN.to_string(),
+        );
+
+        let (status, body) = send(
+            app,
+            authed(
+                "POST",
+                "/eth/v1/keystores",
+                serde_json::json!({ "keystores": [keystore], "passwords": [PASSWORD] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "duplicate", "got {body}");
+        assert_eq!(crate::pq::bls_for_request_key(&handle.0), None);
+        assert_eq!(crate::pq::request_key(&handle), None);
+        assert_eq!(
+            store.read().await.remote_url(&handle).as_deref(),
+            Some(signer),
+            "the remote entry must survive"
         );
     }
 
