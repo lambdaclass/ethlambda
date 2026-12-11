@@ -470,7 +470,7 @@ scoring P3 there would penalize every mesh peer for this node's own gap. All
 64 attestation subnets get parameters, not just the backbone ones, because
 aggregator duties join others at runtime.
 
-Three differences from lighthouse:
+Four differences from lighthouse:
 
 - `mesh_n` is this node's `D` (8), not lighthouse's 5. It only enters the
   first-message-delivery cap.
@@ -490,17 +490,58 @@ Three differences from lighthouse:
   lagging freshest-known block as a stalled network, and reported `synced`
   through a 10-minute catch-up up to 98 slots behind on the mainnet
   follower.)
-- **Leaving a topic waits out the peers' backoff.** Gossipsub's default
-  backoff after unsubscribing (10 s) is shorter than its prune backoff
-  (60 s), and a rust-libp2p peer that sees a mesh peer unsubscribe backs off
-  from it for the longer one, which the leaver's PRUNE cannot shorten. An
-  aggregator subnet left when its duty expires and rejoined within that
-  window for the next one (a duty in the last slots of epoch N, none in N+1,
-  one in N+2) re-grafts into peers that reject the graft and charge a
-  behaviour penalty. `PRUNE_BACKOFF` sets both backoffs to the prune value,
-  so the node waits out the same window and is not penalized. Neither
-  consensus-specs nor lighthouse sets these: the spec defers gossipsub v1.1's
-  extra parameters, and lighthouse keeps the defaults.
+- **The backoffs are swapped: 10 s after a prune, 60 s after leaving.**
+  Gossipsub's defaults are the other way round, a 60 s prune backoff and a
+  10 s unsubscribe backoff, and libp2p-gossipsub 0.50 applies the prune
+  backoff to a mesh peer that unsubscribes, before it reads the PRUNE that
+  follows, and never shortens a backoff once set. Both directions matter:
+  - *A peer leaving.* A peer on gossipsub's defaults (Lodestar, Prysm, Teku,
+    Nimbus) leaves a topic with a 10 s backoff in its PRUNE and grafts again
+    once that is over. At 60 s each of those grafts was refused and charged a
+    behaviour penalty, one per topic, and a peer rejoining about 40 topics at
+    once went past the graylist on that alone. A 50/50 Lodestar/ethlambda
+    devnet reproduced it: both ethlambda nodes disconnected their Lodestar
+    peers at about -20000, with no invalid message delivered, and a
+    two-swarm test in `crates/net/p2p/src/lib.rs` replays the sequence.
+    `PRUNE_BACKOFF` is 10 s, the default unsubscribe backoff, so the graft
+    lands after it. It is also what this node's PRUNE carries when it prunes
+    a peer for any other reason, so such a peer may graft again after 10 s
+    rather than 60 s.
+  - *This node leaving.* A rust-libp2p peer on the default prune backoff
+    (lighthouse, or an ethlambda from before this change) that sees this
+    node unsubscribe backs off from it for 60 s, which this node's PRUNE
+    cannot shorten. An aggregator subnet left when its duty expires and
+    rejoined within that window for the next one (a duty in the last slots
+    of epoch N, none in N+1, one in N+2) would re-graft into peers that
+    reject the graft and charge a behaviour penalty. `UNSUBSCRIBE_BACKOFF`
+    is 60 s, so the node waits out the same window. Gossipsub sizes its
+    backoff bookkeeping by the prune backoff and rechecks a longer one every
+    17 heartbeats, so the rejoin can come up to about 12 s later than that.
+
+  Neither consensus-specs nor lighthouse sets these: the spec defers
+  gossipsub v1.1's extra parameters, and lighthouse keeps the defaults.
+- **A burst of data columns is not charged to peers.** A proposal's columns
+  come at once, and two gossipsub defaults turned this node's lag, or a
+  peer's, into that peer's score. Each forward that waits in a peer's send
+  queue past `forward_queue_duration` (1 s by default) costs the peer a slow
+  peer penalty (`slow_peer_weight`, -10 a time), and a peer below zero is
+  pruned from every mesh at the next heartbeat. Each message id an IWANT
+  asked for that has not arrived after `iwant_followup_time` (3 s by
+  default) is a broken promise, one behaviour penalty per id
+  (libp2p-gossipsub tracks every id, not one per request as
+  go-libp2p-pubsub does), and the messages a subscribed topic gets by IWANT
+  are from every peer outside its mesh, which under blob load means columns
+  asked of peers loaded by the same burst. Past the behaviour penalty's
+  threshold every late id costs quadratically more, so one slot's late
+  answers can take an honest peer past the graylist.
+  `FORWARD_QUEUE_DURATION` is 5 s, gossipsub's own publish queue duration,
+  and `IWANT_FOLLOWUP_TIME` is 12 s, one mainnet slot and Lodestar's
+  `gossipsubIWantFollowupMs`, which Lodestar raised for its own I/O lag. A
+  peer that does not answer at all is still charged, only later. Publishing
+  goes to the mesh, topped up to `mesh_n` with other subscribers when it is
+  smaller, not to every subscriber (`flood_publish` off, as on lighthouse),
+  which keeps a proposal's columns from filling every column subscriber's
+  queue at once.
 
 The block, aggregate and attestation parameters depend on the active
 validator count, so the p2p actor rebuilds them every slot from the head's

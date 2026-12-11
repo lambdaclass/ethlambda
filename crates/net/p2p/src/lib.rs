@@ -1242,19 +1242,67 @@ pub enum SwarmBuildError {
 /// [`beacon::scoring::ScoreSettings`].
 pub(crate) const MESH_N: usize = 8;
 
-/// How long gossipsub waits before grafting a peer again after either side
-/// pruned the other, and, for this node, after leaving a topic before grafting
-/// into it again.
+/// How long gossipsub backs off from a peer after either side pruned the
+/// other, and, the case this value is chosen for, after a mesh peer
+/// unsubscribes from a topic.
 ///
-/// The two are the same on purpose. A rust-libp2p peer (another ethlambda,
-/// lighthouse) that sees a mesh peer unsubscribe backs off from it for its own
-/// prune backoff, and the shorter one carried by the leaver's PRUNE cannot
-/// shorten that. With gossipsub's shorter default for leaving, rejoining a topic
-/// inside that window sends grafts every such peer rejects and penalizes, so
-/// the mesh stays empty either way and the node pays a behaviour penalty for
-/// it. Leaving an aggregator subnet at the end of a duty and rejoining it for
-/// one two epochs later does exactly that.
-const PRUNE_BACKOFF: Duration = Duration::from_secs(60);
+/// Gossipsub v1.1's default *unsubscribe* backoff (10 s), not its prune
+/// backoff (60 s). libp2p-gossipsub 0.50 backs off from a mesh peer that sends
+/// UNSUBSCRIBE for this value, before it reads the PRUNE that follows, and a
+/// backoff once set is never shortened. A peer on the gossipsub defaults
+/// (Lodestar, Prysm, Teku, Nimbus) leaves a topic with a 10 s backoff in that
+/// PRUNE and grafts again once it is over. At 60 s here every such graft was
+/// refused and charged a behaviour penalty, one per topic, and that penalty is
+/// quadratic past its threshold: a peer rejoining about 40 topics at once went
+/// past the graylist on it alone and was disconnected.
+///
+/// It is also the backoff this node's PRUNE carries when it prunes a peer for
+/// any reason other than leaving the topic, so such a peer may graft again
+/// after 10 s rather than 60 s. And being no longer than gossipsub's
+/// `graft_flood_threshold` (10 s), it makes every graft refused for a backoff
+/// draw gossipsub's extra flood penalty, not only one inside the first 10 s.
+const PRUNE_BACKOFF: Duration = Duration::from_secs(10);
+
+/// How long this node waits, after leaving a topic, before grafting into it
+/// again, and the backoff its PRUNE carries to the mesh it leaves.
+///
+/// Longer than [`PRUNE_BACKOFF`] on purpose. A rust-libp2p peer on the default
+/// prune backoff (lighthouse, an ethlambda from before the split) that sees a
+/// mesh peer unsubscribe backs off from it for 60 s, which the leaver's PRUNE
+/// cannot shorten. Rejoining a topic inside that window sends grafts every
+/// such peer rejects and penalizes, so the mesh stays empty either way and the
+/// node pays a behaviour penalty for it. Leaving an aggregator subnet at the
+/// end of a duty and rejoining it for one two epochs later does exactly that.
+///
+/// Gossipsub sizes its backoff bookkeeping by [`PRUNE_BACKOFF`] and rechecks a
+/// longer backoff once per turn of it, every 17 heartbeats, so the rejoin may
+/// wait up to about 12 s past this. Waiting longer is the safe side.
+const UNSUBSCRIBE_BACKOFF: Duration = Duration::from_secs(60);
+
+/// How long a message this node forwards may wait in a peer's send queue
+/// before gossipsub drops it.
+///
+/// Gossipsub's publish queue duration (5 s), up from its 1 s default for
+/// forwards. A proposal's data column sidecars arrive and are forwarded
+/// together, and on a busy uplink some wait in a queue for more than a
+/// second. Gossipsub charges each forward that expires to the peer whose queue
+/// it was in (`slow_peer_weight`, -10 a time), not to this node, and a peer
+/// below zero is pruned from every mesh at the next heartbeat: one burst of
+/// this node's own lag could strip an honest peer from all of them.
+const FORWARD_QUEUE_DURATION: Duration = Duration::from_secs(5);
+
+/// How long a peer has to deliver a message this node asked it for with
+/// IWANT before gossipsub counts the promise as broken.
+///
+/// 12 s, one mainnet slot and Lodestar's `gossipsubIWantFollowupMs`, up from
+/// gossipsub's 3 s default. libp2p-gossipsub tracks every message id in an
+/// IWANT, not one per request as go-libp2p-pubsub does, and charges a
+/// behaviour penalty for each one still missing. A subscribed topic's
+/// messages come by IWANT from every peer outside its mesh, which under blob
+/// load means a proposal's columns, asked of peers loaded by the same burst:
+/// they answer late, not never. At 3 s one slot's late answers took honest
+/// peers past the graylist on the quadratic behaviour penalty.
+const IWANT_FOLLOWUP_TIME: Duration = Duration::from_secs(12);
 
 /// The most messages one inbound gossipsub RPC may carry.
 ///
@@ -1289,6 +1337,14 @@ pub(crate) const MESSAGE_CACHE_WINDOW: Duration =
 /// the two networks: lean's is its slot duration times a 3-slot justification
 /// lookback times two, mainnet's epoch is 32 slots of 12s.
 ///
+/// The backoffs are asymmetric ([`PRUNE_BACKOFF`] 10 s, [`UNSUBSCRIBE_BACKOFF`]
+/// 60 s) so that neither a peer leaving a topic on gossipsub's defaults nor this
+/// node leaving one is penalized on rejoining. Publishing goes to the mesh, not
+/// to every subscriber, and [`FORWARD_QUEUE_DURATION`] and
+/// [`IWANT_FOLLOWUP_TIME`] are longer than gossipsub's defaults: without them a
+/// burst of data columns drove honest peers below zero, and then past the
+/// graylist, for this node's own lag or theirs.
+///
 /// `validate_messages` holds every received message until the application
 /// reports a verdict for it. Beacon only: every beacon topic gets one from
 /// `beacon::verdict`, while lean handlers produce none, so turning it on there
@@ -1312,7 +1368,15 @@ pub(crate) fn gossipsub_config(
         .history_length(GOSSIPSUB_HISTORY_LENGTH)
         .history_gossip(3)
         .prune_backoff(PRUNE_BACKOFF)
-        .unsubscribe_backoff(PRUNE_BACKOFF)
+        .unsubscribe_backoff(UNSUBSCRIBE_BACKOFF)
+        // Publish to the mesh, as lighthouse does, topped up to `mesh_n` with
+        // other subscribers when it is smaller, rather than to every
+        // subscriber. Flooding sent a proposal's data columns to every peer on
+        // each column subnet at once, and the queues that filled are what
+        // expire the forwards behind them.
+        .flood_publish(false)
+        .forward_queue_duration(FORWARD_QUEUE_DURATION)
+        .iwant_followup_time(IWANT_FOLLOWUP_TIME)
         .duplicate_cache_time(seen_ttl)
         .validation_mode(ValidationMode::Anonymous)
         .message_id_fn(compute_message_id)
@@ -4796,6 +4860,212 @@ mod tests {
         let config = gossipsub_config(Duration::from_secs(1), true);
         assert!(config.unsubscribe_backoff() >= peers_backoff);
         assert!(config.unsubscribe_backoff() >= config.prune_backoff());
+    }
+
+    /// A peer on gossipsub's defaults (Lodestar, Prysm, Teku, Nimbus) leaves a
+    /// topic with the default unsubscribe backoff in its PRUNE and grafts again
+    /// once that is over. What this node holds such a peer to is its own prune
+    /// backoff, which gossipsub applies on the UNSUBSCRIBE before reading the
+    /// PRUNE, so it must be no longer.
+    #[test]
+    fn a_peer_leaving_on_the_defaults_may_graft_again_once_its_backoff_ends() {
+        let peers_backoff = libp2p::gossipsub::Config::default().unsubscribe_backoff();
+        let config = gossipsub_config(Duration::from_secs(1), true);
+        assert!(config.prune_backoff() <= peers_backoff);
+    }
+
+    /// A proposal's data columns go to the mesh rather than to every
+    /// subscriber, and neither a forward queued behind them nor a column
+    /// asked for by IWANT is held against a peer for arriving late.
+    #[test]
+    fn a_burst_of_columns_is_not_charged_to_honest_peers() {
+        let config = gossipsub_config(Duration::from_secs(1), true);
+        assert!(!config.flood_publish());
+        assert!(config.forward_queue_duration() >= config.publish_queue_duration());
+        assert!(config.iwant_followup_time() >= Duration::from_secs(12));
+    }
+
+    /// The Lodestar sequence from lambdaclass/ethlambda#1061 on two real
+    /// swarms. A peer on gossipsub's defaults (10 s unsubscribe backoff, 60 s
+    /// prune backoff) leaves topics on which it is in this node's mesh, then
+    /// joins them again 10.5 s later, once its own backoff is over, and grafts
+    /// this node. This node, the built beacon swarm with its own gossipsub
+    /// config and peer scoring, must take every graft rather than refuse it
+    /// with a behaviour penalty.
+    ///
+    /// Ten attestation subnets: past the behaviour penalty's threshold (6), so
+    /// ten refused grafts would also take the score below zero. Gossipsub's
+    /// backoffs run on the wall clock, so this takes about 11 s.
+    #[tokio::test]
+    async fn a_peer_regrafting_after_the_default_unsubscribe_backoff_keeps_its_score() {
+        use libp2p::gossipsub::{ConfigBuilder, IdentTopic};
+
+        const DIGEST: [u8; 4] = [0x8c, 0x9f, 0x62, 0xfe];
+        const SUBNETS: u64 = 10;
+        /// When Lodestar grafted again after leaving, in the live reproduction.
+        const REGRAFT_AFTER: Duration = Duration::from_millis(10_500);
+
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let mut node = build_swarm(SwarmConfig {
+            node_key: vec![7u8; 32],
+            bootnodes: Vec::new(),
+            listening_socket: "127.0.0.1:0".parse().expect("valid socket"),
+            target_peers: crate::discovery::DEFAULT_DISCOVERY_TARGET_PEERS,
+            agent_version: "ethlambda/test",
+            wire: WireConfig::Beacon(Box::new(crate::beacon::swarm::BeaconWireConfig {
+                fork_digest: DIGEST,
+                fork: ethlambda_types::beacon::fork::ForkName::Fulu,
+                genesis_time: config.genesis_time,
+                config,
+                genesis_validators_root: ethlambda_types::beacon::primitives::Root::ZERO,
+                custody_columns: Vec::new(),
+                custody_group_count: ethlambda_types::beacon::constants::CUSTODY_REQUIREMENT,
+                custody_since_slot: 0,
+                attached_validators: Default::default(),
+                attestation_subnets: Vec::new(),
+            })),
+        })
+        .expect("beacon swarm builds");
+
+        // Gossipsub's defaults for every backoff. The short heartbeat only
+        // makes the peer notice its own backoff is over promptly, as
+        // gossipsub checks backoffs on its heartbeat.
+        let peer_config = ConfigBuilder::default()
+            .validation_mode(ValidationMode::Anonymous)
+            .heartbeat_interval(Duration::from_millis(100))
+            .heartbeat_initial_delay(Duration::ZERO)
+            .build()
+            .expect("valid gossipsub config");
+        assert_eq!(peer_config.unsubscribe_backoff(), Duration::from_secs(10));
+        assert_eq!(peer_config.prune_backoff(), Duration::from_secs(60));
+        let peer_gossipsub =
+            libp2p::gossipsub::Behaviour::new(MessageAuthenticity::Anonymous, peer_config)
+                .expect("peer gossipsub builds");
+        let mut peer = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_quic()
+            .with_behaviour(|_| peer_gossipsub)
+            .expect("peer behaviour builds")
+            .with_swarm_config(|swarm| swarm.with_idle_connection_timeout(Duration::from_secs(60)))
+            .build();
+        let peer_id = *peer.local_peer_id();
+
+        let topics: Vec<IdentTopic> = (0..SUBNETS)
+            .map(|subnet| IdentTopic::new(beacon::topics::attestation_topic_name(DIGEST, subnet)))
+            .collect();
+        for topic in &topics {
+            let gossipsub = &mut node.swarm.behaviour_mut().gossipsub;
+            gossipsub.subscribe(topic).expect("node subscribes");
+            assert!(
+                gossipsub.get_topic_params(topic).is_some(),
+                "the subnet is scored"
+            );
+            peer.behaviour_mut()
+                .subscribe(topic)
+                .expect("peer subscribes");
+        }
+
+        let node_quic_addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = node.swarm.select_next_some().await
+                && address.iter().any(|p| matches!(p, Protocol::QuicV1))
+            {
+                break address
+                    .with_p2p(node.local_peer_id)
+                    .expect("failed to add peer ID to multiaddr");
+            }
+        };
+        peer.dial(node_quic_addr).expect("dial is accepted");
+
+        // Drives both swarms until `done` holds of the node's gossipsub, for
+        // at most `limit`, and returns whether it did.
+        async fn drive_until(
+            node: &mut BuiltSwarm,
+            peer: &mut libp2p::Swarm<libp2p::gossipsub::Behaviour>,
+            limit: Duration,
+            done: impl Fn(&Gossipsub) -> bool,
+        ) -> bool {
+            let deadline = tokio::time::Instant::now() + limit;
+            while tokio::time::Instant::now() < deadline {
+                if done(&node.swarm.behaviour().gossipsub) {
+                    return true;
+                }
+                tokio::select! {
+                    _ = node.swarm.select_next_some() => {}
+                    _ = peer.select_next_some() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+            done(&node.swarm.behaviour().gossipsub)
+        }
+        let peer_in_every_mesh = |gossipsub: &Gossipsub| {
+            topics
+                .iter()
+                .all(|topic| gossipsub.mesh_peers(&topic.hash()).any(|id| *id == peer_id))
+        };
+        let peer_in_no_mesh = |gossipsub: &Gossipsub| {
+            topics
+                .iter()
+                .all(|topic| gossipsub.mesh_peers(&topic.hash()).all(|id| *id != peer_id))
+        };
+
+        let meshed = drive_until(
+            &mut node,
+            &mut peer,
+            Duration::from_secs(10),
+            peer_in_every_mesh,
+        )
+        .await;
+        assert!(meshed, "the peer joins the node's mesh on every subnet");
+
+        // The peer leaves: an UNSUBSCRIBE, then a PRUNE carrying its 10 s.
+        for topic in &topics {
+            peer.behaviour_mut().unsubscribe(topic);
+        }
+        let left = drive_until(
+            &mut node,
+            &mut peer,
+            Duration::from_secs(5),
+            peer_in_no_mesh,
+        )
+        .await;
+        assert!(left, "the node sees the peer leave every subnet");
+        // Timed from when the node saw the leave, so its own backoff for the
+        // peer started no later than this.
+        let left_at = tokio::time::Instant::now();
+
+        drive_until(&mut node, &mut peer, REGRAFT_AFTER, |_| false).await;
+        let elapsed = left_at.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(10),
+            "rejoined after {elapsed:?}"
+        );
+        for topic in &topics {
+            peer.behaviour_mut()
+                .subscribe(topic)
+                .expect("peer subscribes again");
+        }
+
+        let regrafted = drive_until(
+            &mut node,
+            &mut peer,
+            Duration::from_secs(5),
+            peer_in_every_mesh,
+        )
+        .await;
+        let score = node
+            .swarm
+            .behaviour()
+            .gossipsub
+            .peer_score(&peer_id)
+            .expect("the beacon swarm scores peers");
+        assert!(
+            regrafted,
+            "the node refused the peer's grafts after its unsubscribe backoff (score {score})"
+        );
+        assert!(
+            score >= 0.0,
+            "the node charged the peer for grafting after its backoff: score {score}"
+        );
     }
 
     /// An honest go-libp2p-pubsub peer answers an IWANT with every message it
