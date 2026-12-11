@@ -1085,6 +1085,42 @@ pub async fn delete(
     // signer still signs with it.
     let results = delete_keys(&context, &request.pubkeys, Origin::Local, judge_delete).await;
 
+    // A PQ signature counted before its key left the store is made before this answers.
+    // Otherwise the operator is told the key is gone while this process still signs with it.
+    // Its leaf is in the leaf record already, claimed before the signature began.
+    // None begins once the wait starts: `judge_delete` took each key's PQ key
+    // out of the registry, under its write lock, and a signature is counted
+    // at its key's lookup there, under the read lock.
+    let gone: Vec<BlsPubkey> = {
+        let store = context.store.read().await;
+        results
+            .iter()
+            .filter_map(|(pubkey, _)| *pubkey)
+            .filter(|pubkey| !store.contains(pubkey))
+            .collect()
+    };
+    let results = match crate::pq::finish_signatures(gone.clone()).await {
+        Ok(()) => results,
+        // With the wait not confirmed, a signature of these keys may still be
+        // under way. So none is answered `deleted`, and none has its history
+        // handed over below, which goes only with `deleted` and `not_found`: a
+        // key run elsewhere on that history could sign at the same leaf again.
+        Err(err) => {
+            warn!(%err, keys = gone.len(), "Could not confirm that deleted keys' PQ signatures ended");
+            let message = format!(
+                "the key was removed, but its PQ signatures under way could not be confirmed \
+                 to have ended: {err}"
+            );
+            results
+                .into_iter()
+                .map(|(pubkey, status)| match pubkey {
+                    Some(key) if gone.contains(&key) => (pubkey, KeyStatus::error(&message)),
+                    _ => (pubkey, status),
+                })
+                .collect()
+        }
+    };
+
     // Exported only now, with the keys out of the store: a signature with one
     // of them was either asked for before the write lock above was granted,
     // and is in the record, or can no longer happen. That holds because the
@@ -2119,6 +2155,151 @@ mod tests {
             "the field is required even when empty"
         );
         assert!(store.read().await.is_empty());
+    }
+
+    /// A delete answers only once the PQ signature under way with its key exists.
+    #[tokio::test]
+    async fn a_delete_waits_for_the_pq_signature_under_way() {
+        // Not the keystore's key, which other tests import and delete.
+        let mut secret = [0x11; 32];
+        secret[31] = 0x43;
+        let mut store = ValidatorStore::new();
+        let pubkey = store.insert_secret("held", &secret).expect("inserts");
+        crate::pq::derive_and_register(pubkey, &secret, 0, None);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let app = router(
+            context_with_dirs(Arc::new(RwLock::new(store)), dir.path()),
+            TOKEN.to_string(),
+        );
+
+        let signing = crate::pq::hold_signature(&pubkey).expect("a registered key");
+        let mut delete = tokio::spawn(send(
+            app,
+            authed(
+                "DELETE",
+                "/eth/v1/keystores",
+                serde_json::json!({ "pubkeys": [encode_hex(&pubkey.0)] }),
+            ),
+        ));
+        let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut delete).await;
+        assert!(
+            early.is_err(),
+            "the delete answered with a signature under way"
+        );
+
+        drop(signing);
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(30), delete)
+            .await
+            .expect("the delete answers once the signature exists")
+            .expect("the delete task ends");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
+    }
+
+    /// A delete takes the key's PQ key out of the registry before it waits for
+    /// the signatures under way, so none begins while it waits: the wait
+    /// ends once the ones already counted exist, and the delete answers.
+    #[tokio::test]
+    async fn a_delete_refuses_new_pq_signatures_while_it_waits() {
+        // Not a key another test imports, deletes or signs with.
+        let mut secret = [0x11; 32];
+        secret[31] = 0x44;
+        let mut store = ValidatorStore::new();
+        let pubkey = store.insert_secret("held", &secret).expect("inserts");
+        crate::pq::derive_and_register(pubkey, &secret, 0, None);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let app = router(
+            context_with_dirs(Arc::new(RwLock::new(store)), dir.path()),
+            TOKEN.to_string(),
+        );
+
+        let signing = crate::pq::hold_signature(&pubkey).expect("a registered key");
+        let delete = tokio::spawn(send(
+            app,
+            authed(
+                "DELETE",
+                "/eth/v1/keystores",
+                serde_json::json!({ "pubkeys": [encode_hex(&pubkey.0)] }),
+            ),
+        ));
+        let started = std::time::Instant::now();
+        while crate::pq::request_key(&pubkey).is_some() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the delete left the key registered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            crate::pq::hold_signature(&pubkey).is_none(),
+            "a signature began while the delete waited"
+        );
+        assert!(
+            !delete.is_finished(),
+            "the delete answered with a signature under way"
+        );
+
+        drop(signing);
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(30), delete)
+            .await
+            .expect("the delete answers once the signature exists")
+            .expect("the delete task ends");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
+    }
+
+    /// A delete whose wait for a key's PQ signatures could not be confirmed
+    /// answers `error` for the key, not `deleted`, and hands over none of its
+    /// history: a signature may still be under way, and a migrated key could
+    /// sign at its leaf again.
+    #[tokio::test]
+    async fn a_delete_whose_pq_wait_fails_withholds_the_keys_history() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (context, protection) = context_with_record(dir.path());
+        // Not a key another test imports, deletes or signs with.
+        let mut secret = [0x11; 32];
+        secret[31] = 0x45;
+        let pubkey = context
+            .store
+            .write()
+            .await
+            .insert_secret("held", &secret)
+            .expect("inserts");
+        crate::pq::derive_and_register(pubkey, &secret, 0, None);
+        // A record the key signed under, so there is history a `deleted`
+        // would hand over.
+        {
+            let mut protection = protection.lock().expect("not poisoned");
+            protection.absorb(None, &[pubkey]).expect("registers");
+            protection
+                .check_and_record_block(&pubkey, 1 << 40)
+                .expect("written")
+                .expect("allowed");
+        }
+        crate::pq::fail_wait_for(pubkey);
+        let app = router(context, TOKEN.to_string());
+
+        let (status, body) = send(
+            app,
+            authed(
+                "DELETE",
+                "/eth/v1/keystores",
+                serde_json::json!({ "pubkeys": [encode_hex(&pubkey.0)] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "error", "got {body}");
+        let message = body["data"][0]["message"].as_str().expect("a message");
+        assert!(message.contains("PQ signatures"), "{message}");
+        let exported: serde_json::Value =
+            serde_json::from_str(body["slashing_protection"].as_str().expect("a string"))
+                .expect("json");
+        assert_eq!(
+            exported["data"],
+            serde_json::json!([]),
+            "history handed over for a key whose signatures may still be under way"
+        );
     }
 
     /// With doppelganger protection on, an imported key is checked before it
