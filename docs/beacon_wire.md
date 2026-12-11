@@ -77,10 +77,10 @@ message's fork comes from its own topic's digest, and a `Status` on either
 digest is answered, but range sync starts only from a peer on the current
 digest (or the next one, within clock skew of the boundary).
 
-One gap: the ENR this node serves over discv5 keeps the `eth2` entry it started
-with, because ethrex's `DiscoveryServer` offers no way to replace its record at
-runtime. Peers already connected are unaffected; peers discovering the node
-after a boundary read the stale digest and reject the record.
+The ENR this node serves over discv5 moves too: at the boundary its `eth2`
+entry is replaced with the new `ENRForkID` and the record is re-signed under a
+higher `seq`, so peers discovering the node afterwards read the digest it is on
+now. See [discovery.md](./discovery.md#the-enr).
 
 ## Gossip
 
@@ -338,7 +338,11 @@ operation a block already included and a peer re-gossips is IGNOREd rather than
 REJECTed. An attester slashing's range and slashability checks run before its
 BLS checks. What Accepts goes into `Store::operation_pool`, which block
 production packs from, fulu and gloas blocks alike (see
-[rpc.md](./rpc.md#validator-endpoints)). The rules run against an electra, fulu
+[rpc.md](./rpc.md#validator-endpoints)). An accepted attester slashing also
+goes to the chain actor, as one submitted to the Beacon API's pool does, and
+fork choice runs `on_attester_slashing` on it at once: the validators on both
+halves stop counting towards any block's weight before a block includes it.
+The rules run against an electra, fulu
 or gloas head; an older head IGNOREs (`state_unavailable`). Gloas changes none
 of the four rules, only the attester slashing's container: EIP-7688 makes
 `IndexedAttestation` progressive, which changes its merkle root and drops the
@@ -705,7 +709,7 @@ verifications per slot, so nothing is joined without a request.
 | Piece | Behaviour |
 | --- | --- |
 | State | `BeaconWire::sync_committee_subnets`: subnet to `until_epoch`, extended with the later of two requests; ids of 4 or more are dropped |
-| Advertised | MetaData v2 and v3 `syncnets` is built from that set, and the sequence number moves whenever the set does. The ENR carries no `syncnets` entry: ethrex's `DiscoveryServer` cannot replace the served record at runtime, the same known gap as the `eth2` entry |
+| Advertised | MetaData v2 and v3 `syncnets` is built from that set, and the sequence number moves whenever the set does. The ENR carries no `syncnets` entry: the served record can be edited at runtime now (`discovery::LocalEnrWriter`, which moves `eth2` at a boundary), but nothing writes the subscription set to it |
 | Left | the 12 s sweep leaves a subnet once the wall epoch reaches its `until_epoch`, and prunes the sync committee pool |
 | Fork boundaries | `beacon::transition::apply` subscribes the set under each digest it joins and unsubscribes it under each it leaves, like the aggregator attestation subnets |
 | Validation | the cheap half runs inline, the stateful half on `spawn_blocking` under `SYNC_VALIDATION_PERMITS`, a pool of its own since the burst coincides with the attestations'. An accepted message is pooled with the seats its signature verified; neither it nor a contribution reaches the chain actor |
@@ -806,7 +810,15 @@ A range answer comes off the canonical branch in ascending slot order, with
 empty slots skipped: `BlockRoots` holds one root per slot on the branch ending
 at the current head, so a sibling block at a slot the head does not descend from
 is never read. A root answer follows the order the roots were asked in, and
-leaves out any root this node does not hold.
+leaves out any root this node does not hold. A range whose `start_slot` is
+below the earliest canonical block this node holds, the anchor block, gets
+`RESOURCE_UNAVAILABLE`: no block below it was ever written, and an empty or
+partial answer would read as skipped slots. That block can sit below
+`Store::anchor_slot`, the checkpoint state's slot, when the slots between them
+were empty, and a range starting at it is served. The boundary is the lowest
+slot `BlockRoots` names, read back on each request, so it holds across a
+restart, and it is never above `Store::anchor_slot`. A range starting at or
+above it is answered as above.
 
 ### Context bytes
 
@@ -1364,7 +1376,7 @@ yet:
 | Piece | Where | What it does |
 | --- | --- | --- |
 | Attached validators | `ethlambda_network_api::AttachedValidators`, filled by the Beacon API | Every index named to `beacon_committee_subscriptions` (aggregator or not) and `prepare_beacon_proposer`, with the epoch it was last named in. One not named again for `EXPIRY_EPOCHS` (2) epochs stops counting, so a detached validator client stops raising custody |
-| Requirement | `das::get_validators_custody_requirement` | Off the latest finalized state's effective balances, as the specification says, once an epoch. Not the head's: the record never falls, so a raise read off a branch that is later reorged out would stay for good. The p2p actor (`beacon::validator_custody::refresh`) starts the run; the computation goes to a `spawn_blocking` task (`compute`), which takes the effective balances from the fork choice's `JustifiedBalances` snapshot for the finalized checkpoint when it is cached (it keeps the last 8 epoch boundaries) and otherwise reads the state that snapshot is built from, whose rebuild would stall the actor: `fork_choice::checkpoint_state`, the checkpoint block's post-state advanced to its epoch's first slot, not the post-state itself, which is an epoch behind when that slot was empty and may hold other effective balances, so the count recorded for a checkpoint does not depend on what was cached; a panic there reports the run unavailable. The outcome comes back as `ValidatorCustodyComputed` (`finish`). An unreadable state retries the run at the next slot. With no attached validator in the registry there is no requirement at all, not the floor of 8: a plain follower is never raised. Indices the state does not know are skipped |
+| Requirement | `das::get_validators_custody_requirement` | Off the latest finalized state's effective balances, as the specification says, once an epoch. Not the head's: the record never falls, so a raise read off a branch that is later reorged out would stay for good. The p2p actor (`beacon::validator_custody::refresh`) starts the run; the computation goes to a `spawn_blocking` task (`compute`), which takes the effective balances from the fork choice's `JustifiedBalances` snapshot for the finalized checkpoint when it is cached (it keeps the last 8 epoch boundaries) and otherwise reads the state that snapshot is built from, whose rebuild would stall the actor: `fork_choice::checkpoint_state`, the checkpoint block's post-state advanced to its epoch's first slot, not the post-state itself, which is an epoch behind when that slot was empty and may hold other effective balances, so the count recorded for a checkpoint does not depend on what was cached; a panic there reports the run unavailable. The outcome comes back as `ValidatorCustodyComputed` (`finish`). An unreadable state retries the run at the next slot. With no validator attached there is no requirement at all, not the floor of 8: a plain follower is never raised. An index the state does not hold yet (a validator whose deposit is not finalized) adds no balance but still counts as attached, so it requires the floor (consensus-specs #5918) |
 | Highest count | `Store::raise_validator_custody_count`, metadata key `validator_custody_count` | Only ever raised. Absent in an older directory, which reads as nothing recorded; `DB_VERSION` did not change |
 | Startup | `beacon::startup_custody` in the binary | Custodies and advertises the larger of `--custody-group-count` and the recorded count. The record is the validators' requirement alone, so the flag stays the operator's floor above it |
 | Runtime | `beacon::validator_custody::apply` | Raises `MetaData` v3's `custody_group_count` (and `/eth/v1/node/identity`'s copy), under a new sequence number, up to the startup count's `sampling_size`: groups the node already subscribes to, stores, requires for availability and serves. At the default count that is 8, all one attached validator requires. A requirement past it is recorded and warned about; the next start applies it |
@@ -1379,9 +1391,10 @@ Known gaps:
   at startup, so a requirement past the startup sampling size takes a restart.
   Advertising and custodying therefore never disagree: the runtime raise stays
   inside the held set.
-- **The ENR's `cgc` keeps its startup value until a restart.** ethrex's
-  `DiscoveryServer` cannot replace the record it serves, the same gap as the
-  `eth2` entry at a fork boundary. A runtime raise reaches `MetaData` only,
+- **The ENR's `cgc` keeps its startup value until a restart.** Nothing writes
+  it into the served record yet: `discovery::LocalEnrWriter` moves the `eth2`
+  entry at a fork boundary and could move `cgc` the same way. A runtime raise
+  reaches `MetaData` only,
   which understates nothing a peer relies on: a peer reading only the record
   asks this node for fewer columns than it holds.
 - **No backfill.** After a start that grew the set, `earliest_available_slot`
@@ -1432,7 +1445,7 @@ the disk-growth gauge for
 in full in [metrics.md](./metrics.md) rather than repeated here.
 
 `ethlambda beacon` serves these on `--metrics-port`, alongside `/health` and
-the `/debug/pprof` heap-profiling routes, through the same `start_rpc_server`
+the `/debug/jemalloc/heap` heap-profiling route, through the same `start_rpc_server`
 entry point `ethlambda node` uses: one HTTP call site in `run_node` serves both
 chains. It also binds `--api-port` and mounts the `/lean/v0` API, off the empty
 in-memory `Store` and the default `AggregatorController`, `SyncStatusController`

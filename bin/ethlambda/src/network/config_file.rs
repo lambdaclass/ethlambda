@@ -267,11 +267,12 @@ mod tests {
 
     #[test]
     fn the_gas_limit_schedule_is_claimed_rather_than_ignored() {
-        // The devnet's is empty, Sepolia's and Platåberget's are not; none is
-        // reported as ignored any more.
+        // The devnet's is empty, Sepolia's, Hoodi's and Platåberget's are not;
+        // none is reported as ignored any more.
         for text in [
             DEVNET,
             include_str!("../../assets/sepolia/config.yaml"),
+            include_str!("../../assets/hoodi/config.yaml"),
             include_str!("../../assets/plataberget/config.yaml"),
         ] {
             let parsed = ConfigFile::parse(text).unwrap();

@@ -61,10 +61,10 @@ one `CommonOptions` struct flattened into each.
 | `--http-address` | `127.0.0.1` | Bind address for both HTTP servers |
 | `--api-port` | `5052` | API server port. `beacon` binds it too, off its own anchored store rather than an empty one; the lean-shaped `/lean/v0` routes still don't answer for it (see [`beacon` flags](#beacon-flags) below) |
 | `--metrics-port` | `5054` | Metrics and debug server port. Equal to `--api-port` merges the routers onto one listener |
-| `--node-key` | `<data-dir>/node.key` | Hex file holding the secp256k1 key that is this node's libp2p and discv5 identity. When omitted, the key stored in `--data-dir` as `node.key` is used, generated and stored there (mode `0600`) on the directory's first start, so the PeerId and ENR stay the same across restarts until the directory is wiped |
+| `--node-key` | `<data-dir>/node.key` | Hex file holding the secp256k1 key that is this node's libp2p and discv5 identity. When omitted, the key stored in `--data-dir` as `node.key` is used, generated and stored there (mode `0600`) on the directory's first start, so the PeerId and the discv5 node id stay the same across restarts until the directory is wiped. The ENR's text does not: the record is signed anew at every start, at a higher `seq` (see [Peer discovery](./discovery.md)) |
 | `--checkpoint-sync-url` | see below | API base URLs, tried in order until one answers. Supplies `node`'s starting state on the lean API, and `beacon`'s anchor on a standard Beacon API; required on a fresh `beacon` data directory only for a built-in network, since a loaded network anchors at its own `genesis.ssz` instead. See [`checkpoint_sync.md`](checkpoint_sync.md) |
 | `--discovery.port` | `9000` | discv5 UDP port; must differ from `--gossipsub-port`. See [Peer discovery](./discovery.md) |
-| `--discovery.advertise-ip` | bind address | IP published in the ENR |
+| `--discovery.advertise-ip` | last record's address, else bind address | IP published in the ENR; discv5 IP voting cannot replace it. Unset or unspecified (`0.0.0.0`, `::`), the ENR starts from the address of the last record this node served, kept in `--data-dir`, when this node key signed it and it names a real address in the discovery socket's family, and otherwise from the bind address (`0.0.0.0`); either way IP voting stays on and replaces it once peers agree on this node's external address. See [Peer discovery](./discovery.md) |
 | `--discovery.target-peers` | `200` | Connected-peer count above which discovery stops dialing |
 | `--telemetry.clickhouse-url` | off | ClickHouse HTTP endpoint for per-block `block_events` rows; also read from `ETHLAMBDA_TELEMETRY_CLICKHOUSE_URL`, the place for a URL with a password. See [Block telemetry](./telemetry.md) |
 | `--telemetry.client-name` | `--node-id` / `ethlambda@<hostname>` | `meta_client_name` on those rows; requires the URL |
@@ -178,9 +178,9 @@ already holds: `MetaData`'s `custody_group_count` rises (under a new sequence
 number) as far as the startup count's sampling size, which at the default is
 the 8 groups one attached validator requires. A requirement past that is
 recorded and logged as a warning, and the next start custodies and advertises
-it. The ENR's `cgc` keeps its startup value until a restart, the same
-limitation as the fork digest's `eth2` entry (ethrex's `DiscoveryServer`
-cannot replace the record it serves).
+it. The ENR's `cgc` keeps its startup value until a restart: the fork digest's
+`eth2` entry is republished at each boundary, but nothing writes `cgc` into the
+served record yet.
 
 With neither execution flag, what happens depends on the build. A build with
 the `include-ethrex` feature starts its embedded ethrex and validates payloads
@@ -515,7 +515,7 @@ slot's end, so a node serving a wrong one cannot park a duty past its slot.
 | `--metrics-port` | `5064` | Prometheus metrics port |
 | `--keymanager-port` | `5062` | Keymanager API port. Only bound with `--enable-keymanager` |
 | `--suggested-fee-recipient` | none | Execution address to receive block rewards, `0x`-prefixed, for every validator the keymanager API gives no address of its own. Optional, and startup warns when it is absent: without it the beacon node pays its own fallback address (on ethlambda, `beacon --fallback-fee-recipient`), which is the zero address unless its operator set one, and may not be yours. The addresses reach each beacon node as one `prepare_beacon_proposer` request every slot, listing each validator that has an index on chain and an address, as Lighthouse's validator client sends it. The zero address is accepted, as every other client accepts it, but reported at error at startup: it burns the rewards, and builder registrations and proposer preferences sign it for the builder to pay |
-| `--gas-limit` | the network's schedule, else `60000000` | The gas limit every validator targets, unless the keymanager API gives it its own. Before gloas it goes into builder registrations (with `--builder-proposals`). From gloas it goes into the proposer preferences, which are published for every proposal, and the beacon node builds this client's own payloads toward it as well. Without it, each validator targets the gas limit the network's `GAS_LIMIT_SCHEDULE` (served on the beacon node's `/eth/v1/config/spec`) names for the proposal's epoch, and `60000000` for an epoch the schedule names none or a node that does not serve it, as Lighthouse does; Sepolia's and Platåberget's schedules name `200000000`, so neither needs the flag. Must be positive |
+| `--gas-limit` | the network's schedule, else `60000000` | The gas limit every validator targets, unless the keymanager API gives it its own. Before gloas it goes into builder registrations (with `--builder-proposals`). From gloas it goes into the proposer preferences, which are published for every proposal, and the beacon node builds this client's own payloads toward it as well. Without it, each validator targets the gas limit the network's `GAS_LIMIT_SCHEDULE` (served on the beacon node's `/eth/v1/config/spec`) names for the proposal's epoch, and `60000000` for an epoch the schedule names none or a node that does not serve it, as Lighthouse does; Sepolia's, Hoodi's and Platåberget's schedules name `200000000`, so none of them needs the flag. Must be positive |
 | `--graffiti` | none | Text for the graffiti field of proposed blocks, for every validator the keymanager API gives no graffiti of its own. Conflicts with `--graffiti-file`, as in Lighthouse. At most 32 bytes as UTF-8, right-padded with zeros. Refused rather than truncated if longer. Without it a block request carries no graffiti and the beacon node applies its own default; an ethlambda beacon node appends both clients' versions to whatever the graffiti is (see [`rpc.md`](rpc.md#validator-endpoints)). See [Graffiti](#graffiti) |
 | `--graffiti-file` | none | A file of per-validator graffiti in Lighthouse's format (`default: <text>`, `<0xpubkey>: <text>`), read again before every proposal and ahead of the keymanager API's per-validator graffiti. Conflicts with `--graffiti`, as in Lighthouse. A file that does not parse refuses startup; once running, a bad read logs a warning and the validator's own graffiti applies, else none. See [Graffiti](#graffiti) |
 | `--enable-keymanager` | off | Serve the keymanager API: keystores, remote keys, plus each validator's own fee recipient, graffiti and gas limit. Off by default because it mutates key material |
@@ -1252,13 +1252,27 @@ wrote for local keystores loads as it is; those fields are not kept when the
 file is next rewritten. The `url` must not carry credentials, a query string
 or a fragment.
 
-The signer is reached over HTTP or HTTPS. HTTPS is verified against the Mozilla
-root store bundled into the binary (`webpki-roots`), **not** the operating
-system's trust store, and no other CA can be added: a signer behind an internal
-or self-signed CA fails every TLS handshake, and every signature for its keys
-is then counted as a signing failure. Client certificates are not supported
-either. Put such a signer behind a certificate from a public CA, or reach it
-over plain HTTP on a private network.
+The signer is reached over HTTP or HTTPS. HTTPS is verified against the
+operating system's trust store plus the Mozilla root store bundled into the
+binary (`webpki-roots`), as is every HTTPS request ethlambda itself makes
+(checkpoint sync, the Engine API, a builder relay, the builders that builder
+preferences are forwarded to, the beacon node API, ClickHouse telemetry;
+embedded ethrex's own requests read the system store alone). A signer behind
+an internal CA is therefore reached once
+that CA is in the system store: on Debian or Ubuntu (the image included), a
+certificate under `/usr/local/share/ca-certificates/` and a run of
+`update-ca-certificates`. `SSL_CERT_FILE` (a PEM file) or `SSL_CERT_DIR` (a
+directory) replaces the system store rather than adding to it, and embedded
+ethrex reads them too, with no compiled-in roots to fall back on. One of them
+must therefore name a copy of the whole store with the CA added (say
+`/etc/ssl/certs/ca-certificates.crt` with the CA appended), never the CA alone,
+which would leave ethrex unable to reach any public endpoint.
+The store is read when a client is built, which for all but a signer added
+through the keymanager API is at startup, so a CA added later takes a restart.
+There is no per-signer CA option (Lighthouse's
+`root_certificate_path`), and a signer whose CA is in neither store fails every
+TLS handshake, every signature for its keys then counting as a signing failure.
+Client certificates are not supported.
 
 ### The keymanager API
 
@@ -1267,7 +1281,9 @@ Off unless `--enable-keymanager` is passed. It serves `GET`, `POST` and
 `api-token.txt` in the validators directory and generated there on first start
 if absent. The token file is written `0600` and a file too short to be a real
 token, or holding a character an `Authorization` header cannot carry (anything
-but visible ASCII, spaces and tabs), is refused rather than accepted.
+but visible ASCII, spaces and tabs), is refused rather than accepted. A
+request with no `Authorization` header is a `401`, and one whose credential
+is not this token a `403`, each with a JSON `message`.
 
 `--keymanager-token-file` names another file to read the token from instead,
 and `api-token.txt` is then neither read nor written. That file is the
@@ -1275,18 +1291,25 @@ operator's: the client only reads it, trimmed and held to the same checks, and
 a missing or refused one stops it at startup rather than being replaced with a
 generated token.
 
+A keystore `POST /eth/v1/keystores` imports must carry the `pubkey` ERC-2335
+requires, hex with or without `0x`, and it must be the public key of the
+secret the keystore holds. One that names no key, or names another one, is
+`error`, and its key is neither saved nor registered.
+
 It serves `GET`, `POST` and `DELETE /eth/v1/remotekeys` for the keys a
 Web3Signer holds. The two routes partition the store: `/keystores` lists and
 deletes local keys only, `/remotekeys` remote keys only, and a key asked of the
-wrong route is `not_found`. An import of a key either route already holds is
-`duplicate`. `POST /remotekeys` persists each key to the definitions file and
-registers it in the slashing-protection record before it starts signing, the
-same order the keystores import uses, and `readonly` is always `false`: this
-client has no key it cannot delete. These routes carry no slashing-protection
-history, since the specification gives them no field for it: a remote key
-imported with no record starts as never having signed, and `DELETE
-/remotekeys` leaves the record in place. `DELETE /keystores` exports nothing
-for a key a remote signer holds.
+wrong route is `not_found`, except that `DELETE /keystores` answers `error` for
+a key a remote signer holds, naming `/remotekeys`. An import of a key either
+route already holds is `duplicate`, a local key included, so a keystore imported
+again leaves the key as it is. `POST /remotekeys` persists each key to the
+definitions file and registers it in the slashing-protection record before it
+starts signing, the same order the keystores import uses, and `readonly` is
+always `false`: this client has no key it cannot delete. These routes carry no
+slashing-protection history, since the specification gives them no field for it:
+a remote key imported with no record starts as never having signed, and `DELETE
+/remotekeys` leaves the record in place. `DELETE /keystores` exports nothing for
+a key a remote signer holds.
 
 A delete through either route reads the definitions file once and saves it
 once for the whole request, and takes the keys out of memory in between, so a
@@ -1354,10 +1377,10 @@ the enabled entry, the one a restart reads.
 The fields may also be put in the file by hand before the client starts; a
 malformed one refuses startup, before any keystore is decrypted. Deleting a
 keystore drops its entry and its
-values with it. Importing a key whose entry is already in the file, a
-re-import or one that enables a disabled entry, keeps the entry's values and
-runs with them at once; if one of them is malformed the import is refused and
-nothing is written.
+values with it. Importing a key whose entry is already in the file but which
+this client does not run, one that enables a disabled entry say, keeps the
+entry's values and runs with them at once; if one of them is malformed the
+import is refused and nothing is written.
 
 A few answers worth knowing: `GET feerecipient` is a `500` when the validator
 has no address and there is no `--suggested-fee-recipient` default, as
@@ -1368,13 +1391,20 @@ anywhere; `POST graffiti` refuses text over 32 bytes rather than
 truncating it; `POST gas_limit` refuses `0`, as `--gas-limit` does; and every
 route answers `404` for a key this client does not hold.
 
-The keystore routes carry slashing-protection history. `POST` refuses every
-key in the request if its `slashing_protection` does not parse or is for
-another chain, and otherwise writes that history before any key is saved, so a
-key never loads ahead of it; a validator the history names without a keystore
-in the request gets a record too. `DELETE`
+The keystore routes carry slashing-protection history. `POST` is a `400` that
+imports nothing if its `slashing_protection` does not parse, refuses every key
+in the request if the history is for another chain, and otherwise writes that
+history before any key is saved, so a key never loads ahead of it; a validator
+the history names without a keystore in the request gets a record too. `DELETE`
 returns the deleted keys' records as a minimal EIP-3076 interchange, answering
-`not_active` for a key that is gone but still has a record.
+`not_active` for a key that is gone but still has a record. When the record
+cannot be read for that export, every key it would have covered is `error`,
+and the interchange names no validator.
+
+A request body that is not the route's JSON, on any of the four keystore and
+remote key routes, is a `400` with a JSON `message` that changes nothing, and
+so is a `POST /eth/v1/keystores` whose `keystores` and `passwords` differ in
+length.
 
 The specification requires TLS. This binds to `--http-address`, loopback by
 default; exposing it further means putting a TLS terminator in front.

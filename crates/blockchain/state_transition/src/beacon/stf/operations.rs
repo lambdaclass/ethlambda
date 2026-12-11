@@ -269,6 +269,7 @@ fn verify_proposer_slashing(
     Ok(proposer_index)
 }
 
+// spec-ref: phase0/beacon-chain.md#process_proposer_slashing
 /// Slashes a proposer caught signing two different headers for the same
 /// slot. See [`verify_proposer_slashing`] for the shared prologue this
 /// delegates to.
@@ -340,6 +341,7 @@ pub(crate) fn slash_attesting_index_intersection(
     Ok(())
 }
 
+// spec-ref: phase0/beacon-chain.md#process_attester_slashing
 /// Slashes every slashable validator in the overlap of two conflicting
 /// attestations' attesting sets. See [`slash_attesting_index_intersection`]
 /// for the shared walk this delegates to once both indexed attestations
@@ -635,6 +637,7 @@ pub fn apply_deposit(
     Ok(())
 }
 
+// spec-ref: phase0/beacon-chain.md#process_deposit
 /// Verifies a deposit's merkle proof, then applies it.
 ///
 /// The index advances before the deposit is applied, and advances

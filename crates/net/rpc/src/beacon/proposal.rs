@@ -106,11 +106,11 @@ use crate::metrics::{inc_bid_rejection, inc_builder_fallback, inc_payload_source
 use crate::shared::content::{Encoding, with_consensus_version};
 use crate::shared::optimistic::block_is_optimistic;
 
-/// One KZG proof per cell of every blob, fulu's `kzg_proofs` bound.
-pub(crate) type CellKzgProofs = SszList<
-    KzgProof,
-    { preset::FIELD_ELEMENTS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK },
->;
+/// One KZG proof per cell of every blob, fulu's `kzg_proofs` bound:
+/// `CellKZGProofs`, `CELLS_PER_EXT_BLOB * MAX_BLOB_COMMITMENTS_PER_BLOCK`
+/// (consensus-specs #5911).
+pub(crate) type CellKzgProofs =
+    SszList<KzgProof, { preset::CELLS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;
 pub(crate) type Blobs = SszList<Blob, { preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;
 
 /// Fulu's `BlockContents`, the Beacon API's envelope for an unblinded block
@@ -1585,6 +1585,24 @@ pub(crate) fn decimal(value: &ethlambda_types::beacon::primitives::Uint256) -> S
 
 #[cfg(test)]
 mod tests {
+    /// `CellKZGProofs` holds one proof per cell of at most
+    /// `MAX_BLOB_COMMITMENTS_PER_BLOCK` blobs (consensus-specs #5911), and a
+    /// list one longer does not decode.
+    #[test]
+    fn cell_kzg_proofs_are_bounded_by_cells_not_field_elements() {
+        use libssz::SszDecode as _;
+
+        let limit = preset::CELLS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK;
+        assert_eq!(CellKzgProofs::new().max_capacity(), limit);
+        let proof = [0xc0u8; 48];
+        let over = proof.repeat(limit + 1);
+        assert!(CellKzgProofs::from_ssz_bytes(&over).is_err());
+        assert_eq!(
+            CellKzgProofs::from_ssz_bytes(&over[48..]).unwrap().len(),
+            limit
+        );
+    }
+
     use super::test_support::*;
     use super::*;
     use crate::test_utils::{RecordingNetwork, beacon_store_with_config};

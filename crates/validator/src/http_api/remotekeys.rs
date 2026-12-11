@@ -4,7 +4,9 @@
 //! The counterpart of `/eth/v1/keystores`, and shaped like it, with the key
 //! material replaced by a URL. The two routes partition the store: this one
 //! lists and deletes remote keys only, that one local keys only, and a key
-//! asked of the wrong route is `not_found`. An import here of a key the
+//! asked of the wrong route is `not_found` here (`/eth/v1/keystores`
+//! answers `error` for a remote key, which it does not remove while this
+//! client still signs with it). An import here of a key the
 //! other route holds is `duplicate`, since the specification's word for "the
 //! pubkey is already known to the validator client" covers both.
 //!
@@ -30,7 +32,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, extract::rejection::JsonRejection};
 use ethlambda_types::beacon::primitives::BlsPubkey;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -41,6 +43,7 @@ use crate::http_api::KeymanagerContext;
 use crate::http_api::keystores::{
     DeleteRequest, Judged, KeyStatus, Left, Origin, StatusResponse, delete_keys, save_definitions,
 };
+use crate::http_api::proposer::ApiError;
 use crate::keys::{
     SigningDefinition, ValidatorDefinition, ValidatorDefinitions, ValidatorStore, Web3Signer,
 };
@@ -98,17 +101,20 @@ pub const MAX_REMOTE_KEYS_PER_IMPORT: usize = 1000;
 /// `None` for a duplicate, or the status to answer with instead.
 type Prepared = std::result::Result<Option<(BlsPubkey, Arc<Web3Signer>)>, KeyStatus>;
 
+/// `POST /eth/v1/remotekeys`. A body that is not the request's JSON is a
+/// `400` that imports nothing; past it, every key gets its own status.
 pub async fn import(
     State(context): State<KeymanagerContext>,
-    Json(request): Json<ImportRequest>,
-) -> Json<StatusResponse> {
+    body: Result<Json<ImportRequest>, JsonRejection>,
+) -> Result<Json<StatusResponse>, ApiError> {
+    let Json(request) = body?;
     let fail_all = |message: &str| {
         let data = request
             .remote_keys
             .iter()
             .map(|_| KeyStatus::error(message))
             .collect();
-        Json(StatusResponse { data })
+        Ok(Json(StatusResponse { data }))
     };
 
     if request.remote_keys.len() > MAX_REMOTE_KEYS_PER_IMPORT {
@@ -273,7 +279,7 @@ pub async fn import(
         .collect();
     drop(store);
 
-    Json(StatusResponse { data })
+    Ok(Json(StatusResponse { data }))
 }
 
 /// Judge one key of an import and stage its definition: resolve the URL,
@@ -344,10 +350,13 @@ fn prepare_import(
     Ok(Some((pubkey, signer)))
 }
 
+/// `DELETE /eth/v1/remotekeys`. A body that is not the request's JSON is a
+/// `400` that deletes nothing; past it, every key gets its own status.
 pub async fn delete(
     State(context): State<KeymanagerContext>,
-    Json(request): Json<DeleteRequest>,
-) -> Json<StatusResponse> {
+    body: Result<Json<DeleteRequest>, JsonRejection>,
+) -> Result<Json<StatusResponse>, ApiError> {
+    let Json(request) = body?;
     let _definitions_guard = context.definitions_lock.lock().await;
 
     // Uncapped, and a migration off a signer deletes hundreds of keys in one
@@ -360,7 +369,7 @@ pub async fn delete(
         .map(|(_, status)| status)
         .collect();
 
-    Json(StatusResponse { data })
+    Ok(Json(StatusResponse { data }))
 }
 
 /// The keystores route's judgement, gated the other way: only a remote key is
@@ -861,8 +870,9 @@ mod tests {
         assert_eq!(statuses(&body), ["error", "error", "imported"]);
     }
 
-    /// The two routes partition the store: a key each one holds is
-    /// `not_found` to the other's delete, and only its own route removes it.
+    /// The two routes partition the store: only a key's own route removes
+    /// it. `DELETE /eth/v1/keystores` answers `error` for a remote key, which
+    /// is still signing, with nothing exported for it.
     #[tokio::test]
     async fn each_route_deletes_only_its_own_keys() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -891,10 +901,13 @@ mod tests {
             ),
         )
         .await;
-        // `not_found`, not `not_active`: the key has a slashing-protection
-        // record, but it is held, by the other route, and still signing. Its
-        // record is not handed over as though the key were gone.
-        assert_eq!(statuses(&body), ["not_found"]);
+        // `error`, not `not_found` or `not_active`: the key has a
+        // slashing-protection record, but it is held, by the other route, and
+        // still signing. Its record is not handed over as though the key were
+        // gone.
+        assert_eq!(statuses(&body), ["error"]);
+        let message = body["data"][0]["message"].as_str().expect("a message");
+        assert!(message.contains("/eth/v1/remotekeys"), "{message}");
         let exported: serde_json::Value =
             serde_json::from_str(body["slashing_protection"].as_str().expect("a string"))
                 .expect("an interchange");

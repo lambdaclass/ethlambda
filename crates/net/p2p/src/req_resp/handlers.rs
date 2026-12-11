@@ -2833,6 +2833,14 @@ pub(super) fn beacon_block_store_or_refuse(
 /// does permit answering a larger step with a single block, but that leniency
 /// is for a transition that finished years ago, and the spec's own requirement
 /// on the requester is a MUST.
+///
+/// A `start_slot` below the earliest canonical block this node holds (see
+/// [`earliest_servable_block_slot`]) is `RESOURCE_UNAVAILABLE`: no block below
+/// it was ever written, and `phase0/p2p-interface.md` names that code for a
+/// peer unable to reply to block requests. An empty or partial answer would
+/// read as skipped slots instead. A window that starts below that block and
+/// ends above it is refused as a whole, for the same reason: its first slots
+/// cannot be served.
 async fn handle_beacon_blocks_by_range_request(
     server: &mut P2PServer,
     peer: PeerId,
@@ -2843,28 +2851,22 @@ async fn handle_beacon_blocks_by_range_request(
         return;
     };
 
-    if request.count == 0 || request.count > MAX_BEACON_REQUEST_BLOCKS {
-        refuse(
-            server,
-            channel,
-            ResponseCode::INVALID_REQUEST,
-            "invalid BeaconBlocksByRange request",
-        );
-        return;
-    }
-    if request.step != 1 {
-        debug!(%peer, step = request.step, "BeaconBlocksByRange named a deprecated step");
-        refuse(
-            server,
-            channel,
-            ResponseCode::INVALID_REQUEST,
-            "BeaconBlocksByRange step must be 1",
-        );
-        return;
-    }
-
+    let blocks = match beacon_blocks_by_range(&server.store, &request) {
+        Ok(blocks) => blocks,
+        Err(refusal) => {
+            debug!(
+                %peer,
+                start_slot = request.start_slot,
+                count = request.count,
+                step = request.step,
+                reason = refusal.reason(),
+                "Refusing a BeaconBlocksByRange request"
+            );
+            refuse(server, channel, refusal.code(), refusal.reason());
+            return;
+        }
+    };
     let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
-    let blocks = canonical_blocks_by_range(&server.store, request.start_slot, count);
 
     trace!(
         %peer,
@@ -2876,6 +2878,82 @@ async fn handle_beacon_blocks_by_range_request(
     );
 
     respond(server, channel, ResponsePayload::Blocks(blocks));
+}
+
+/// Why a `BeaconBlocksByRange` request gets an error rather than an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlocksRangeRefusal {
+    /// A `count` of zero, or one above `MAX_REQUEST_BLOCKS`.
+    InvalidCount,
+    /// A `step` other than 1.
+    DeprecatedStep,
+    /// The `start_slot` is below the anchor block, the earliest canonical
+    /// block this chain reaches back to.
+    BeforeAnchor,
+}
+
+impl BlocksRangeRefusal {
+    fn code(self) -> ResponseCode {
+        match self {
+            Self::InvalidCount | Self::DeprecatedStep => ResponseCode::INVALID_REQUEST,
+            Self::BeforeAnchor => ResponseCode::RESOURCE_UNAVAILABLE,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidCount => "invalid BeaconBlocksByRange request",
+            Self::DeprecatedStep => "BeaconBlocksByRange step must be 1",
+            Self::BeforeAnchor => {
+                "requested range starts before this node's earliest available slot"
+            }
+        }
+    }
+}
+
+/// The answer to `BeaconBlocksByRange`: the canonical blocks in
+/// `[start_slot, start_slot + count)`, with `count` truncated to
+/// `MAX_REQUEST_BLOCKS_DENEB`. The window is judged before any block is read:
+/// its `count` and `step` first, then its start against the earliest block
+/// held.
+fn beacon_blocks_by_range(
+    store: &Store,
+    request: &BlocksByRangeRequest,
+) -> Result<Vec<SignedBeaconBlock>, BlocksRangeRefusal> {
+    if request.count == 0 || request.count > MAX_BEACON_REQUEST_BLOCKS {
+        return Err(BlocksRangeRefusal::InvalidCount);
+    }
+    if request.step != 1 {
+        return Err(BlocksRangeRefusal::DeprecatedStep);
+    }
+    if request.start_slot < earliest_servable_block_slot(store) {
+        return Err(BlocksRangeRefusal::BeforeAnchor);
+    }
+    let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
+    Ok(canonical_blocks_by_range(store, request.start_slot, count))
+}
+
+/// The lowest slot a `BeaconBlocksByRange` window may start at: the earliest
+/// slot the canonical index names, which is the anchor block's.
+///
+/// Not [`Store::anchor_slot`], the checkpoint state's slot: when that slot
+/// was empty the anchor block sits below it, held and indexed at its own
+/// slot, and a window starting there can be served. Never above the anchor
+/// slot either: an index with no row yet, or none at the anchor block (a
+/// directory indexed before the anchor's row was written), is served from
+/// the anchor slot on, as before.
+fn earliest_servable_block_slot(store: &Store) -> u64 {
+    let anchor_slot = store.anchor_slot();
+    match store.earliest_canonical_block_slot() {
+        Ok(earliest) => earliest.map_or(anchor_slot, |slot| slot.min(anchor_slot)),
+        Err(err) => {
+            warn!(
+                ?err,
+                anchor_slot, "Failed to read the earliest canonical block slot"
+            );
+            anchor_slot
+        }
+    }
 }
 
 /// Answer `beacon_blocks_by_root/2` with whichever of the roots is held.
@@ -3981,6 +4059,7 @@ pub(crate) mod tests {
                 custody_group_count: None,
             },
             0,
+            None,
         )
         .await
         .expect("discovery spawns");
@@ -4988,6 +5067,235 @@ pub(crate) mod tests {
             },
             signature: Default::default(),
         })
+    }
+
+    /// A beacon store whose anchor state is at `anchor_slot`, holding a fulu
+    /// block at each of `slots`, each indexed as the canonical block of its
+    /// slot. The first is the anchor block, indexed as `get_forkchoice_store`
+    /// indexes it; the rest stand in for the head's later moves.
+    fn beacon_store_anchored_at(anchor_slot: u64, slots: &[u64]) -> Store {
+        beacon_store_on(Arc::new(InMemoryBackend::new()), anchor_slot, slots)
+    }
+
+    /// [`beacon_store_anchored_at`] on `backend`, for a test that reopens it.
+    fn beacon_store_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        anchor_slot: u64,
+        slots: &[u64],
+    ) -> Store {
+        use ethlambda_storage::Table;
+        use ethlambda_types::checkpoint::Checkpoint;
+        use libssz::SszEncode as _;
+
+        let mut store = Store::init_beacon(
+            Arc::clone(&backend),
+            0,
+            Config::mainnet(),
+            H256::ZERO,
+            Checkpoint::default(),
+            anchor_slot,
+        );
+        let mut canonical = Vec::new();
+        for (position, &slot) in slots.iter().enumerate() {
+            let block = fulu_block_at(slot);
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block).expect("stored");
+            if position == 0 {
+                store.index_beacon_anchor(root).expect("anchor indexed");
+            } else {
+                canonical.push((slot.to_be_bytes().to_vec(), root.to_ssz()));
+            }
+        }
+        let mut batch = backend.begin_write().expect("write batch");
+        batch
+            .put_batch(Table::BlockRoots, canonical)
+            .expect("indexed");
+        batch.commit().expect("committed");
+        store
+    }
+
+    fn blocks_by_range(start_slot: u64, count: u64, step: u64) -> BlocksByRangeRequest {
+        BlocksByRangeRequest {
+            start_slot,
+            count,
+            step,
+        }
+    }
+
+    /// The slots of the blocks a range answer carries, or its refusal.
+    fn served_slots(
+        store: &Store,
+        request: BlocksByRangeRequest,
+    ) -> Result<Vec<u64>, BlocksRangeRefusal> {
+        beacon_blocks_by_range(store, &request)
+            .map(|blocks| blocks.iter().map(SignedBeaconBlock::slot).collect())
+    }
+
+    #[test]
+    fn a_block_range_starting_below_the_anchor_is_resource_unavailable() {
+        let store = beacon_store_anchored_at(64, &[64, 65, 67]);
+
+        // Wholly below the anchor: the window a peer one epoch behind the
+        // checkpoint asks for.
+        assert_eq!(
+            served_slots(&store, blocks_by_range(0, 64, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(63, 1, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+        // Starting below it and ending above it: the first slots cannot be
+        // served, so the window is refused rather than answered from the
+        // anchor on.
+        assert_eq!(
+            served_slots(&store, blocks_by_range(60, 10, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+        assert_eq!(
+            BlocksRangeRefusal::BeforeAnchor.code(),
+            ResponseCode::RESOURCE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn a_block_range_at_or_above_the_anchor_is_served() {
+        let store = beacon_store_anchored_at(64, &[64, 65, 67]);
+
+        assert_eq!(
+            served_slots(&store, blocks_by_range(64, 4, 1)),
+            Ok(vec![64, 65, 67])
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(65, 64, 1)),
+            Ok(vec![65, 67])
+        );
+        // Past every stored block: an empty answer, not a refusal.
+        assert_eq!(
+            served_slots(&store, blocks_by_range(100, 8, 1)),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_block_range_on_a_chain_anchored_at_genesis_is_served_from_slot_zero() {
+        let store = beacon_store_anchored_at(0, &[0, 1, 3]);
+
+        assert_eq!(
+            served_slots(&store, blocks_by_range(0, 4, 1)),
+            Ok(vec![0, 1, 3])
+        );
+        assert_eq!(served_slots(&store, blocks_by_range(2, 2, 1)), Ok(vec![3]));
+    }
+
+    /// A checkpoint state whose own slot was empty sits above its anchor
+    /// block, which is held and indexed at the block's slot: a window from
+    /// that block on is served, a skipped slot between the two included, and
+    /// only a window starting below the block is refused.
+    #[test]
+    fn a_block_range_from_an_anchor_block_below_the_anchor_state_is_served() {
+        // Anchor block at 60, checkpoint state at 64: slots 61 to 64 empty.
+        let store = beacon_store_anchored_at(64, &[60, 65, 67]);
+
+        assert_eq!(
+            served_slots(&store, blocks_by_range(60, 8, 1)),
+            Ok(vec![60, 65, 67])
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(61, 8, 1)),
+            Ok(vec![65, 67])
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(61, 3, 1)),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(59, 8, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+    }
+
+    /// The boundary is read back from the index rather than held in memory,
+    /// so a store reopened on the same backend serves from the anchor block,
+    /// not from the anchor state's slot.
+    #[test]
+    fn a_reopened_store_serves_a_block_range_from_its_anchor_block() {
+        let backend: Arc<dyn ethlambda_storage::StorageBackend> = Arc::new(InMemoryBackend::new());
+        drop(beacon_store_on(Arc::clone(&backend), 64, &[60, 65, 67]));
+
+        let store = Store::from_db_state(backend)
+            .expect("same format")
+            .expect("a stored chain");
+
+        assert_eq!(store.anchor_slot(), 64);
+        assert_eq!(
+            served_slots(&store, blocks_by_range(60, 8, 1)),
+            Ok(vec![60, 65, 67])
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(59, 8, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+    }
+
+    /// The boundary never rises above the anchor state's slot: an index with
+    /// no row yet, or one whose first row is above that slot (a directory
+    /// indexed before its anchor block's row was written), is served from
+    /// the anchor slot on.
+    #[test]
+    fn a_block_range_from_the_anchor_slot_is_served_whatever_the_index_holds() {
+        let unindexed = beacon_store_anchored_at(64, &[]);
+        assert_eq!(
+            served_slots(&unindexed, blocks_by_range(64, 8, 1)),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            served_slots(&unindexed, blocks_by_range(63, 8, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+
+        let indexed_above = beacon_store_anchored_at(64, &[70, 71]);
+        assert_eq!(
+            served_slots(&indexed_above, blocks_by_range(64, 8, 1)),
+            Ok(vec![70, 71])
+        );
+        assert_eq!(
+            served_slots(&indexed_above, blocks_by_range(63, 8, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+    }
+
+    /// The window's shape is judged ahead of the anchor: an empty, oversized
+    /// or stepped window is the asker's fault wherever it starts.
+    #[test]
+    fn a_malformed_block_range_is_an_invalid_request_wherever_it_starts() {
+        let store = beacon_store_anchored_at(64, &[64]);
+
+        for start_slot in [0, 64] {
+            assert_eq!(
+                served_slots(&store, blocks_by_range(start_slot, 0, 1)),
+                Err(BlocksRangeRefusal::InvalidCount)
+            );
+            assert_eq!(
+                served_slots(
+                    &store,
+                    blocks_by_range(start_slot, MAX_BEACON_REQUEST_BLOCKS + 1, 1)
+                ),
+                Err(BlocksRangeRefusal::InvalidCount)
+            );
+            assert_eq!(
+                served_slots(&store, blocks_by_range(start_slot, 1, 2)),
+                Err(BlocksRangeRefusal::DeprecatedStep)
+            );
+        }
+        assert_eq!(
+            BlocksRangeRefusal::InvalidCount.code(),
+            ResponseCode::INVALID_REQUEST
+        );
+        assert_eq!(
+            BlocksRangeRefusal::DeprecatedStep.code(),
+            ResponseCode::INVALID_REQUEST
+        );
     }
 
     #[tokio::test]

@@ -22,7 +22,8 @@ use tracing::{error, info, warn};
 
 use super::BeaconWire;
 use super::topics::{self, BeaconTopics};
-use crate::{P2PServer, Wire, discovery, metrics};
+use crate::discovery::dial::save_served_enr;
+use crate::{P2PServer, Wire, metrics};
 
 /// How far before a boundary a peer may already be on the next digest and still
 /// count as current: clocks disagree by up to the gossip clock disparity.
@@ -114,9 +115,10 @@ pub(crate) fn advance(server: &mut P2PServer) -> Option<Duration> {
 ///    aggregator-subnet topics already held for the current slot.
 /// 3. Leave the topics of every digest the window no longer covers.
 /// 4. If the current digest changed, switch what this node publishes and
-///    advertises: digest, fork, metadata sequence number, metric, and the
-///    `eth2` entry.
-/// 5. Point the admission filter at the new entry, admitting every held digest.
+///    advertises: digest, fork, metadata sequence number and metric.
+/// 5. Point the admission filter at the `eth2` entry the schedule prescribes at
+///    `epoch`, admitting every held digest, serve that entry in the ENR, and
+///    save the record to the data directory if it is not the one last saved.
 pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
     let mut changes = Changes::default();
     let Wire::Beacon(wire) = &mut server.wire else {
@@ -268,13 +270,20 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
         .iter()
         .map(|topics| topics.fork_digest)
         .collect();
-    // Without discovery there is no admission policy to update.
+    // Without discovery there is no admission policy to update and no ENR to
+    // serve. The ENR is offered the entry on every call, not only on a switch:
+    // it skips one it already carries, so this costs nothing between
+    // boundaries and keeps the served record on the schedule's answer.
     if let Some(state) = &server.discovery {
         state.filter().set_fork_id(fork_id, also_admitted);
+        state.local_enr_writer().publish_fork_id(&fork_id);
     }
-    if switched {
-        discovery::update_served_enr(&fork_id);
-    }
+    // At once rather than on the next dial tick, so a node stopped before
+    // that tick still restarts above the record peers now hold. Writes only
+    // when the record is not the one last saved: the edit above moved it, or
+    // an earlier save failed, which this retries without waiting out the
+    // dial tick's back-off.
+    save_served_enr(server);
     changes
 }
 
@@ -289,6 +298,7 @@ fn sync_committee_topic(digest: ForkDigest, subnet_id: u64) -> IdentTopic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::enr::{ETH2_ENR_KEY, EnrForkId};
     use crate::test_support::unconnected_beacon_server;
     use ethlambda_types::beacon::fork::ForkName;
     use libssz_types::SszList;
@@ -452,6 +462,48 @@ mod tests {
         assert_eq!(server.wire.beacon().unwrap().fork, ForkName::Fulu);
         apply(&mut server, GLOAS);
         assert_eq!(server.wire.beacon().unwrap().fork, ForkName::Gloas);
+    }
+
+    /// The `eth2` entry discovery serves, the `seq` it is served under, and
+    /// whether that record is the one saved to the data directory.
+    fn served_eth2(server: &P2PServer) -> (EnrForkId, u64, bool) {
+        use ethrex_rlp::encode::RLPEncode;
+        use libssz::SszDecode;
+        let record = server
+            .discovery
+            .as_ref()
+            .expect("the test server runs discovery")
+            .local_enr_writer()
+            .served_record();
+        let raw = record.pairs().extra(ETH2_ENR_KEY).expect("eth2 entry");
+        let fork_id = EnrForkId::from_ssz_bytes(&raw).expect("a valid ENRForkID");
+        let saved = server.store.local_enr().expect("the saved ENR reads");
+        (fork_id, record.seq, saved == Some(record.encode_to_vec()))
+    }
+
+    #[tokio::test]
+    async fn a_crossing_moves_the_served_eth2_entry_once() {
+        let mut server = unconnected_beacon_server(config(), 0).await;
+        let schedule = server.wire.beacon().expect("beacon").schedule.clone();
+
+        apply(&mut server, BPO - 1);
+        let (served, seq, saved) = served_eth2(&server);
+        assert_eq!(served, schedule.enr_fork_id(BPO - 1));
+        assert!(saved, "saved at once, not on the next dial tick");
+
+        // Between boundaries the entry is already right, so the record is left
+        // alone: a bumped `seq` would send peers back for an identical record.
+        apply(&mut server, BPO - 1);
+        assert_eq!(served_eth2(&server), (served, seq, true));
+
+        // At the boundary peers discovering the node read the new digest, under
+        // one new `seq`, and that record is the one saved.
+        apply(&mut server, BPO);
+        let (crossed, crossed_seq, crossed_saved) = served_eth2(&server);
+        assert_eq!(crossed, schedule.enr_fork_id(BPO));
+        assert_eq!(crossed.fork_digest, schedule.digest_at(BPO));
+        assert_eq!(crossed_seq, seq + 1);
+        assert!(crossed_saved, "the crossing's record is saved at once");
     }
 
     #[tokio::test]

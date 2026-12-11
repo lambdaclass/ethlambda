@@ -615,6 +615,12 @@ fn better_covered(
 ///
 /// With no vote since the memo, its signature is the aggregate as it is: no
 /// BLS work at all.
+///
+/// Valid votes whose signers' keys cancel (`P` and `-P`) add up to the point
+/// at infinity, which `bls_aggregate_signatures` (consensus-specs #5906)
+/// refuses: an aggregate there fails verification, so it must not be served
+/// or remembered. The memo alone is then the answer, a valid aggregate of
+/// the votes it covers; with no memo there is none.
 fn aggregate_votes(
     data: &AttestationData,
     committee_index: CommitteeIndex,
@@ -642,7 +648,13 @@ fn aggregate_votes(
     }
     let signature = match (memo, votes) {
         (Some(memo), []) => memo.signature,
-        _ => bls::aggregate(&signatures).ok()?,
+        _ => match bls::bls_aggregate_signatures(&signatures).ok()? {
+            Some(signature) => signature,
+            None => {
+                let memo = memo?;
+                return aggregate_votes(data, committee_index, committee_len, Some(memo), &[]);
+            }
+        },
     };
     let mut committee_bits = CommitteeBits::default();
     committee_bits.set(committee_index as usize, true).ok()?;
@@ -1278,5 +1290,69 @@ mod tests {
         assert!(pool.insert_aggregate(wide.clone()));
         let snapshot = pool.snapshot(Some(5), Some(0));
         assert_eq!(snapshot[0].best_aggregate().unwrap(), wide);
+    }
+
+    /// `signature` negated: the same compressed point with its sign flag
+    /// flipped. A validator with key `-P` signing what `P` signs produces it.
+    fn negated(signature: BlsSignature) -> BlsSignature {
+        let mut bytes = signature.0;
+        bytes[0] ^= 0x20;
+        BlsSignature(bytes)
+    }
+
+    /// Two valid votes on one `AttestationData` whose signatures add up to
+    /// the point at infinity, as votes of validators with keys `P` and `-P`
+    /// do (consensus-specs #5906).
+    fn cancelling_votes(slot: Slot, committee: u64) -> (SingleAttestation, SingleAttestation) {
+        let first = vote(slot, committee, 10);
+        let mut second = vote(slot, committee, 11);
+        second.signature = negated(first.signature);
+        assert_eq!(
+            bls::aggregate(&[first.signature, second.signature])
+                .unwrap()
+                .0,
+            bls::G2_POINT_AT_INFINITY,
+            "the two signatures cancel"
+        );
+        (first, second)
+    }
+
+    #[test]
+    fn votes_whose_signatures_cancel_aggregate_to_nothing_and_are_not_remembered() {
+        let mut pool = AttestationPool::default();
+        let root = data(5).hash_tree_root();
+        let (first, second) = cancelling_votes(5, 0);
+        pool.insert(&first, 0, 4);
+        pool.insert(&second, 1, 4);
+
+        assert_eq!(pool.aggregate(root, 5, 0), None);
+        assert!(pool.block_candidates().is_empty());
+        assert!(
+            pool.votes[&(root, 0)].memo.lock().unwrap().is_none(),
+            "no aggregate at infinity is remembered"
+        );
+    }
+
+    #[test]
+    fn a_vote_cancelling_the_remembered_aggregate_leaves_that_aggregate() {
+        let mut pool = AttestationPool::default();
+        let root = data(5).hash_tree_root();
+        let (first, second) = cancelling_votes(5, 0);
+        pool.insert(&first, 0, 4);
+        let remembered = pool.aggregate(root, 5, 0).unwrap();
+
+        pool.insert(&second, 1, 4);
+        assert_eq!(pool.aggregate(root, 5, 0), Some(remembered.clone()));
+        assert_eq!(pool.block_candidates(), vec![remembered]);
+        let memo = pool.votes[&(root, 0)].memo.lock().unwrap().clone().unwrap();
+        assert_eq!((memo.count, memo.signature), (1, first.signature));
+
+        // One more vote moves the sum off infinity, and every vote aggregates.
+        let third = vote(5, 0, 12);
+        pool.insert(&third, 2, 4);
+        assert_eq!(
+            pool.aggregate(root, 5, 0).unwrap(),
+            from_scratch(&[(0, first), (1, second), (2, third)], 4, 0)
+        );
     }
 }

@@ -272,6 +272,8 @@ impl HttpBeaconNode {
     ) -> Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let client = Client::builder()
+            // rustls, not whatever backend reqwest's unified features pick (#944).
+            .use_rustls_tls()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(connect_timeout)
             .build()

@@ -20,7 +20,9 @@ use ethlambda_types::{
     beacon::{
         config::Config,
         constants,
-        containers::{DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, gloas},
+        containers::{
+            DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, electra, gloas,
+        },
         preset,
         primitives::ValidatorIndex,
         signing::compute_epoch_at_slot,
@@ -2874,6 +2876,36 @@ impl BlockChainServer {
         }
     }
 
+    /// Run fork choice's `on_attester_slashing` on an attester slashing that
+    /// arrived on its own, accepted from gossip or submitted through the
+    /// Beacon API, rather than in a block (block import runs it for those).
+    ///
+    /// The specification runs it "immediately upon receiving a new attester
+    /// slashing from either within a block or directly on the wire": the
+    /// validators both attestations name join the equivocation set now, and
+    /// their votes leave every block's weight at once, rather than once some
+    /// block includes the slashing.
+    ///
+    /// `on_attester_slashing` checks both attestations again, against the
+    /// justified state rather than the head state gossip judged them under,
+    /// so this costs two aggregate signature checks on the actor's thread.
+    /// That is affordable because few arrive: neither producer sends one
+    /// that slashes no validator it has not already seen slashed. One that
+    /// fails the checks changes nothing, as for a block's own. Like an
+    /// aggregate's votes, the change reaches the head the next time it is
+    /// recomputed.
+    ///
+    /// Electra's container serves every fork that carries operations here:
+    /// gloas's has the same fields, and its `is_valid_indexed_attestation`
+    /// makes the same checks.
+    fn on_wire_attester_slashing(&mut self, slashing: electra::AttesterSlashing) {
+        let slashing = fork_choice::AttesterSlashing::Electra(slashing);
+        match fork_choice::on_attester_slashing(&mut self.store, &slashing) {
+            Ok(()) => debug!("Applied an attester slashing to fork choice"),
+            Err(err) => debug!(?err, "Ignoring an unusable attester slashing"),
+        }
+    }
+
     /// Apply every held aggregate whose slot has now passed, and prune what
     /// the clock and finality have put out of reach.
     ///
@@ -4040,8 +4072,11 @@ impl BlockChainServer {
         // once finality has passed it.
         self.store
             .prune_gossip_loaded_state(finalized_slot, finalized.root);
+        // The gloas verdicts share the horizon and keep two entries: the
+        // finalized block's own, and the one of the payload it builds on,
+        // which every finalized block's flag is read from.
         self.store
-            .prune_beacon_block_payload_statuses(finalized_slot);
+            .prune_beacon_block_payload_statuses(finalized_slot, finalized.root);
         // The parked blocks the Beacon API's equivocation check reads: no
         // publish is accepted below the finalized slot.
         self.store.prune_pending_block_proposers(finalized_slot);
@@ -4712,9 +4747,9 @@ impl BlockChainServer {
 // --- Manual Handler impls for network-api messages ---
 
 use ethlambda_network_api::p2p_to_block_chain::{
-    DataColumnSidecarsAwaitingParent, NewAggregatedAttestation, NewAttestation, NewBeaconAggregate,
-    NewBlock, NewDataColumnSidecars, NewExecutionPayloadEnvelope, NewPayloadAttestationMessage,
-    NewProposerPreferences,
+    DataColumnSidecarsAwaitingParent, NewAggregatedAttestation, NewAttestation,
+    NewAttesterSlashing, NewBeaconAggregate, NewBlock, NewDataColumnSidecars,
+    NewExecutionPayloadEnvelope, NewPayloadAttestationMessage, NewProposerPreferences,
 };
 
 impl Handler<InitP2P> for BlockChainServer {
@@ -4964,6 +4999,17 @@ impl Handler<NewBeaconAggregate> for BlockChainServer {
         // side of the mailbox can see, and it is where a backlog would show.
         metrics::observe_beacon_aggregate_mailbox_wait(msg.arrival.handed_off.elapsed());
         self.on_gossip_beacon_aggregate(msg.aggregate, msg.attesting_indices, msg.arrival);
+    }
+}
+
+impl Handler<NewAttesterSlashing> for BlockChainServer {
+    async fn handle(&mut self, msg: NewAttesterSlashing, _ctx: &Context<Self>) {
+        // Beacon-only, and dropped on a lean node, for the reason
+        // `NewBeaconAggregate` is.
+        let ChainDuties::Beacon = &self.duties else {
+            return;
+        };
+        self.on_wire_attester_slashing(*msg.slashing);
     }
 }
 
@@ -8463,6 +8509,218 @@ mod tests {
         );
         // The store clock is at slot 0, so a slot-10 aggregate waits.
         assert_eq!(server.beacon_aggregates.deferred_len(), 1);
+    }
+
+    /// How many validators the slashing fixtures below register.
+    const SLASHING_VALIDATORS: usize = 8;
+
+    /// A fulu block at `slot` on `parent_root`, told apart from a sibling by
+    /// its `proposer_index`.
+    fn slashing_fixture_block(
+        slot: u64,
+        parent_root: H256,
+        proposer_index: u64,
+        state_root: H256,
+    ) -> SignedBeaconBlock {
+        SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root,
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        })
+    }
+
+    /// A fork-choice store anchored, through `get_forkchoice_store`, on a
+    /// fulu state whose validators hold the keys `sign_for` signs under, so
+    /// its justified checkpoint resolves to that state. Two blocks, `a` and
+    /// `b`, build on the anchor in its own epoch. Validators 0 and 3 vote for
+    /// `a`, and 1, 2 and 4 for `b`, so `b` is the head.
+    ///
+    /// Returns the store, the anchor state, and the roots of `a` and `b`.
+    fn forked_store_with_votes(config: &Config) -> (Store, BeaconState, H256, H256) {
+        use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
+
+        let mut anchor_state = with_signing_validators_at(ForkName::Fulu, SLASHING_VALIDATORS);
+        let parent_root = anchor_state.latest_block_header().parent_root;
+        *anchor_state.latest_block_header_mut() = shared::BeaconBlockHeader {
+            slot: anchor_state.slot(),
+            proposer_index: 0,
+            parent_root,
+            state_root: H256::ZERO,
+            body_root: electra::BeaconBlockBody::empty().hash_tree_root(),
+        };
+        let anchor_block = slashing_fixture_block(
+            anchor_state.slot(),
+            parent_root,
+            0,
+            anchor_state.hash_tree_root(),
+        );
+        let anchor_root = anchor_block.message_hash_tree_root();
+        let mut store = fork_choice::get_forkchoice_store(
+            Arc::new(InMemoryBackend::default()),
+            anchor_state.clone(),
+            anchor_block,
+            config,
+        )
+        .expect("the anchor block matches its state");
+
+        // Each child is stored the way `on_block` leaves one for fork choice
+        // (block, post-state, pulled-up tip), without a state transition,
+        // which would need signed blocks nothing here depends on.
+        let slot = anchor_state.slot() + 1;
+        let mut child = |proposer_index| {
+            let block = slashing_fixture_block(slot, anchor_root, proposer_index, H256::ZERO);
+            let root = block.message_hash_tree_root();
+            let mut post_state = anchor_state.clone();
+            *post_state.slot_mut() = slot;
+            post_state.latest_block_header_mut().slot = slot;
+            *post_state.current_justified_checkpoint_mut() = shared::Checkpoint {
+                epoch: compute_epoch_at_slot(anchor_state.slot()),
+                root: anchor_root,
+            };
+            store.insert_signed_block(root, block).expect("stored");
+            store.insert_state(root, post_state).expect("stored");
+            fork_choice::compute_pulled_up_tip(&mut store, root, slot, config, None)
+                .expect("pulled-up tip");
+            root
+        };
+        let a = child(1);
+        let b = child(2);
+
+        for (validators, root) in [(&[0, 3][..], a), (&[1, 2, 4][..], b)] {
+            let data = shared::AttestationData {
+                slot,
+                index: 0,
+                beacon_block_root: root,
+                source: shared::Checkpoint::default(),
+                target: shared::Checkpoint {
+                    epoch: compute_epoch_at_slot(slot),
+                    root: anchor_root,
+                },
+            };
+            fork_choice::update_latest_messages(
+                &mut store,
+                validators,
+                data,
+                fork_choice::ForkRules::PreGloas,
+            );
+        }
+        (store, anchor_state, a, b)
+    }
+
+    /// A double vote in `state`'s epoch: the same target and two different
+    /// heads, each half signed by every validator it names.
+    fn double_vote(
+        state: &BeaconState,
+        first: &[u64],
+        second: &[u64],
+    ) -> electra::AttesterSlashing {
+        use ethlambda_state_transition::beacon::bls;
+        use ethlambda_state_transition::beacon::helpers::accessors::get_domain;
+        use ethlambda_state_transition::beacon::helpers::test_state::sign_for;
+        use ethlambda_types::beacon::constants::DOMAIN_BEACON_ATTESTER;
+        use ethlambda_types::beacon::signing::compute_signing_root;
+
+        let epoch = compute_epoch_at_slot(state.slot());
+        let domain = get_domain(state, DOMAIN_BEACON_ATTESTER, Some(epoch));
+        let half = |indices: &[u64], head: u8| {
+            let data = shared::AttestationData {
+                slot: state.slot(),
+                index: 0,
+                beacon_block_root: H256::repeat_byte(head),
+                source: shared::Checkpoint::default(),
+                target: shared::Checkpoint {
+                    epoch,
+                    root: H256::ZERO,
+                },
+            };
+            let message = compute_signing_root(data.hash_tree_root(), domain);
+            let signatures: Vec<_> = indices
+                .iter()
+                .map(|&index| sign_for(index as usize, message))
+                .collect();
+            electra::IndexedAttestation {
+                attesting_indices: indices.to_vec().try_into().expect("a short index list"),
+                data,
+                signature: bls::aggregate(&signatures).expect("aggregated"),
+            }
+        };
+        electra::AttesterSlashing {
+            attestation_1: half(first, 1),
+            attestation_2: half(second, 2),
+        }
+    }
+
+    /// A slashing from the wire takes the equivocators' votes out of every
+    /// weight at once, before any block includes it: only the validators on
+    /// both halves, and enough here to move the head. A repeat (gossip and
+    /// the Beacon API may both deliver one) changes nothing more.
+    #[test]
+    fn a_wire_attester_slashing_moves_the_head_off_the_equivocators_votes() {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let (store, anchor_state, a, b) = forked_store_with_votes(&config);
+        let weight = |store: &Store, root| {
+            fork_choice::get_weight(store, &store.block_index(), root, &config).expect("weighed")
+        };
+        let mut server = beacon_server(store);
+        let balance = weight(&server.store, a) / 2;
+        assert!(balance > 0);
+        assert_eq!(weight(&server.store, b), 3 * balance);
+        assert_eq!(
+            fork_choice::get_head(&mut server.store, &config).expect("a head"),
+            b
+        );
+
+        // Validators 1 and 2 are on both halves; 5 and 6 on one each.
+        let slashing = double_vote(&anchor_state, &[1, 2, 5], &[1, 2, 6]);
+        server.on_wire_attester_slashing(slashing.clone());
+
+        assert_eq!(server.store.equivocating_indices(), HashSet::from([1, 2]));
+        assert_eq!(weight(&server.store, a), 2 * balance);
+        assert_eq!(weight(&server.store, b), balance);
+        assert_eq!(
+            fork_choice::get_head(&mut server.store, &config).expect("a head"),
+            a
+        );
+
+        server.on_wire_attester_slashing(slashing);
+        assert_eq!(server.store.equivocating_indices(), HashSet::from([1, 2]));
+        assert_eq!(weight(&server.store, b), balance);
+        assert_eq!(
+            fork_choice::get_head(&mut server.store, &config).expect("a head"),
+            a
+        );
+    }
+
+    /// A slashing `on_attester_slashing` refuses leaves fork choice as it
+    /// was: one whose second half carries the first half's signature, and
+    /// one whose two halves are the same vote, which slashes nobody.
+    #[test]
+    fn a_wire_attester_slashing_that_fails_its_checks_changes_nothing() {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let (store, anchor_state, _a, b) = forked_store_with_votes(&config);
+        let mut server = beacon_server(store);
+
+        let mut forged = double_vote(&anchor_state, &[1, 2], &[1, 2]);
+        forged.attestation_2.signature = forged.attestation_1.signature;
+        server.on_wire_attester_slashing(forged);
+
+        let honest = double_vote(&anchor_state, &[1, 2], &[1, 2]);
+        let repeated_vote = electra::AttesterSlashing {
+            attestation_1: honest.attestation_1.clone(),
+            attestation_2: honest.attestation_1,
+        };
+        server.on_wire_attester_slashing(repeated_vote);
+
+        assert!(server.store.equivocating_indices().is_empty());
+        assert_eq!(
+            fork_choice::get_head(&mut server.store, &config).expect("a head"),
+            b
+        );
     }
 
     #[test]

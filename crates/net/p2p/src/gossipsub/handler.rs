@@ -1297,6 +1297,11 @@ pub fn join_aggregator_subnets(server: &mut P2PServer, subnets: Vec<(u64, u64)>)
 /// Gossip one operation on its topic, handed over by the Beacon API after
 /// validation. This node is subscribed to all four operation topics, so it
 /// reaches the mesh rather than relying on fanout.
+///
+/// An attester slashing is also passed to the chain actor, as an accepted
+/// gossip one would be: gossipsub never delivers a node its own messages, so
+/// the hand-off is the only way one submitted here reaches this node's fork
+/// choice before a block includes it.
 pub async fn publish_beacon_operation(server: &mut P2PServer, operation: BeaconOperation) {
     let kind = operation_kind(&operation);
     let Some(beacon) = server.wire.beacon() else {
@@ -1314,6 +1319,15 @@ pub async fn publish_beacon_operation(server: &mut P2PServer, operation: BeaconO
         .swarm_handle
         .publish(topic, compress_message(&operation.to_ssz()));
     debug!(kind, "Published operation to gossipsub");
+    if let BeaconOperation::AttesterSlashing(slashing) = operation
+        && let Some(ref blockchain) = server.blockchain
+    {
+        let _ = blockchain
+            .new_attester_slashing(Box::new(slashing))
+            .inspect_err(
+                |err| error!(%err, "Failed to hand the published attester slashing to the chain"),
+            );
+    }
 }
 
 /// The topic kind an operation travels on.
@@ -1543,9 +1557,9 @@ mod tests {
     #[tokio::test]
     async fn a_far_future_sidecar_is_ignored() {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
-        // `saturating_mul` in `is_future_slot` turns this into `u64::MAX`
-        // regardless of `slot_duration_ms`, putting the slot's start
-        // unreachably far beyond any real clock.
+        // `is_future_slot` compares it with the clock's own slot, which no
+        // real clock brings anywhere near `u64::MAX`, so its start time is
+        // never computed.
         let sidecar = valid_shaped_sidecar(u64::MAX, 0);
         let payload = sidecar.to_ssz();
 
@@ -1900,6 +1914,43 @@ mod tests {
         publish_beacon_aggregate(&mut server, aggregate.clone(), vec![3, 4]).await;
 
         assert_eq!(*chain.aggregates.lock().unwrap(), [(aggregate, vec![3, 4])]);
+    }
+
+    /// Gossip never delivers a node its own message, so the hand-off is the
+    /// only way the chain actor sees an attester slashing submitted through
+    /// the Beacon API before a block includes it. No other operation is
+    /// handed on.
+    #[tokio::test]
+    async fn a_published_attester_slashing_is_handed_to_the_chain() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let chain = std::sync::Arc::new(RecordingChain::default());
+        server.blockchain = Some(chain.clone());
+        let half = |head: u8| electra::IndexedAttestation {
+            attesting_indices: vec![3u64, 5].try_into().expect("a short index list"),
+            data: AttestationData {
+                beacon_block_root: ethlambda_types::beacon::primitives::Root::repeat_byte(head),
+                ..Default::default()
+            },
+            signature: Default::default(),
+        };
+        let slashing = electra::AttesterSlashing {
+            attestation_1: half(1),
+            attestation_2: half(2),
+        };
+
+        publish_beacon_operation(
+            &mut server,
+            BeaconOperation::VoluntaryExit(shared::SignedVoluntaryExit::default()),
+        )
+        .await;
+        assert!(chain.attester_slashings.lock().unwrap().is_empty());
+
+        publish_beacon_operation(
+            &mut server,
+            BeaconOperation::AttesterSlashing(slashing.clone()),
+        )
+        .await;
+        assert_eq!(*chain.attester_slashings.lock().unwrap(), [slashing]);
     }
 
     /// A payload that does not decode as a gloas envelope is the sender's

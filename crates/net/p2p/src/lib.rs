@@ -101,7 +101,7 @@ use crate::{
         dial::{
             DiscoveryState, dial_interval, dial_progress, dial_tick, forget_discovered_peer,
             lookup_target, report_connection_closed, report_peer_connected,
-            report_peer_disconnected,
+            report_peer_disconnected, save_served_enr, save_served_enr_on_tick,
         },
         enr::{dialable_port, read_ip, read_public_key, read_quic_port, read_tcp_port},
         spawn_discovery,
@@ -146,6 +146,12 @@ pub use req_resp::{request_beacon_block_by_root, request_beacon_blocks_by_range}
 /// payload. Public because a beacon `config.yaml` carries it too, and startup
 /// refuses a network whose value differs from this one.
 pub use req_resp::MAX_PAYLOAD_SIZE;
+
+/// The raw-snappy decode the gossip handler runs every payload through, bounded
+/// by a topic's own limit ([`beacon::size_bounds::gossip_payload_bound`]) or
+/// `MAX_PAYLOAD_SIZE`. Public so the fuzz harness decodes gossip with the
+/// handler's own function rather than a copy of it.
+pub use gossipsub::{DecompressError, decompress_message_within};
 
 // 5ms, 10ms, 20ms, 40ms, 80ms, 160ms, 320ms, 640ms, 1280ms, 2560ms
 //
@@ -1688,7 +1694,21 @@ impl P2P {
         let (discovery, local_enr) = match discovery {
             Some(config) => {
                 let lookup_target = lookup_target(&built.wire, config.target_peers);
-                let discovery = spawn_discovery(config, lookup_target).await?;
+                // The record this node last served, which the new one starts
+                // from. One that cannot be read or does not decode is as good
+                // as none: the start goes on from the clock and the configured
+                // address, as a first start would.
+                let previous = store
+                    .local_enr()
+                    .inspect_err(|err| warn!(%err, "Could not read the saved local ENR"))
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| {
+                        NodeRecord::decode(&bytes)
+                            .inspect_err(|err| warn!(%err, "Ignoring the saved local ENR"))
+                            .ok()
+                    });
+                let discovery = spawn_discovery(config, lookup_target, previous).await?;
                 let local_enr = discovery.local_enr.clone();
                 (Some(discovery), Some(local_enr))
             }
@@ -1788,6 +1808,12 @@ impl P2P {
             parked_votes: Default::default(),
             peer_scoring,
         };
+        // The startup record goes to disk now rather than at the first dial
+        // tick, so a node stopped before that tick still leaves the record it
+        // served (and the `seq` the next start must sign above). A failed
+        // write is logged, and dial ticks try again once the back-off after
+        // a failed save has passed (see `save_served_enr_on_tick`).
+        save_served_enr(&server);
         let scores_peers = server.peer_scoring.is_some();
         let discovery_enabled = server.discovery.is_some();
         let runs_validator_custody = server.wire.beacon().is_some();
@@ -2432,6 +2458,7 @@ impl P2PServer {
         let Some(target_peers) = self.discovery.as_ref().map(DiscoveryState::target_peers) else {
             return;
         };
+        save_served_enr_on_tick(self, Instant::now());
         let dialed = dial_tick(self, target_peers).await;
         // Rescheduled on every path out of the tick, so nothing above can stop
         // the loop. The gap is a function of how full the peer table is rather
@@ -2530,6 +2557,23 @@ impl P2PServer {
         ctx: &Context<Self>,
     ) {
         resume_range_batch_held_for_custody(self, ctx).await;
+    }
+
+    /// Actor lifecycle hook: stop discovery, then save the served ENR one last
+    /// time. discv5's IP voting can re-sign the record between the last dial
+    /// tick and a graceful shutdown, and the next start takes its address and
+    /// `seq` floor from what was saved; see [`save_served_enr`]. Stopping
+    /// discovery first is what keeps a vote from landing after the save, when
+    /// it stops within the 2 s [`DiscoveryState::stop_server`] waits for it.
+    /// One that does not is left running, and the save goes ahead with the
+    /// record as it stands, so a late vote can still race with it or follow
+    /// it.
+    #[stopped]
+    async fn on_stopped(&mut self, _ctx: &Context<Self>) {
+        if let Some(discovery) = self.discovery.as_ref() {
+            discovery.stop_server().await;
+        }
+        save_served_enr(self);
     }
 }
 
@@ -4172,8 +4216,8 @@ pub(crate) mod test_support {
 
     /// A chain actor stand-in recording what reaches it: each block's
     /// announcement, each aggregate with its attesting indices, each column
-    /// batch and each proposer preferences report. The rest of the protocol is
-    /// accepted and dropped.
+    /// batch, each proposer preferences report and each attester slashing.
+    /// The rest of the protocol is accepted and dropped.
     #[derive(Default)]
     pub(crate) struct RecordingChain {
         pub(crate) announcements: std::sync::Mutex<Vec<ethlambda_network_api::BlockAnnouncement>>,
@@ -4188,6 +4232,9 @@ pub(crate) mod test_support {
             std::sync::Mutex<Vec<Vec<ethlambda_types::beacon::containers::DataColumnSidecar>>>,
         /// Each `new_proposer_preferences` proposal slot, in arrival order.
         pub(crate) preference_slots: std::sync::Mutex<Vec<u64>>,
+        /// Each `new_attester_slashing`, in arrival order.
+        pub(crate) attester_slashings:
+            std::sync::Mutex<Vec<ethlambda_types::beacon::containers::electra::AttesterSlashing>>,
     }
 
     impl ethlambda_network_api::P2PToBlockChain for RecordingChain {
@@ -4259,6 +4306,13 @@ pub(crate) mod test_support {
             proposal_slot: u64,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.preference_slots.lock().unwrap().push(proposal_slot);
+            Ok(())
+        }
+        fn new_attester_slashing(
+            &self,
+            slashing: Box<ethlambda_types::beacon::containers::electra::AttesterSlashing>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.attester_slashings.lock().unwrap().push(*slashing);
             Ok(())
         }
     }
@@ -4362,6 +4416,7 @@ pub(crate) mod test_support {
                 custody_group_count: None,
             },
             0,
+            None,
         )
         .await
         .expect("discovery spawns");

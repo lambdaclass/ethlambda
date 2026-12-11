@@ -12,15 +12,17 @@ A release is cut as a **release candidate** (`vX.Y.Z-rc.N`), tested, and then
 **promoted** to the final version (`vX.Y.Z`). Promotion re-publishes the tested
 candidate's images rather than rebuilding them, so what ships is what was tested.
 
-Three workflows do the publishing:
+Three workflows do the publishing, and two more check what they publish:
 
 | Workflow | Trigger | Publishes |
 |----------|---------|-----------|
-| [Release](.github/workflows/release.yaml) | push to `main` | `unstable`, `sha-<7>` (and `-minimal` and `-shadow` twins). It also builds the binaries and the changelog, publishing neither, so a broken release path fails on the commit that broke it |
+| [Release](.github/workflows/release.yaml) | push to `main` | `unstable`, `sha-<7>` (and `-minimal` and `-shadow` twins). It also builds the binaries and the changelog, publishing neither, so a broken release path shows up on main rather than on the next tag. Runs on `main` wait for each other rather than cancel each other, so a newer push never cuts off a run in progress before it publishes every variant and its `sha-<7>`. `unstable` only moves forward, and its `-minimal` and `-shadow` twins move together with it: a run moves all three only when none of the published `unstable` images was built from a commit newer than its own (each image's `org.opencontainers.image.revision` label). When one was, as for a re-run of an older run, no `unstable` tag moves and the run publishes only its `sha-<7>` tags, so `unstable` never moves back; if the `unstable` images are on different commits (a run failed partway through publishing them), it also warns, and re-running the newest of those commits' Release run moves them all onto it. A run a later push overtook still moves them, since that push's run may fail or never run. A commit whose run was still waiting when a newer push landed is replaced by that push's run and gets no `sha-<7>` |
 | | push of a `vX.Y.Z-rc.N` tag | `X.Y.Z-rc.N` and `X.Y.Z-rc.N-minimal` images, binaries, GitHub pre-release |
 | | manual run, given a `vX.Y.Z-rc.N` tag | nothing: a dry run of pushing that tag on the chosen ref. It shows the pre-release it would create and keeps its assets as a workflow artifact |
 | [Release promotion](.github/workflows/release_promote.yaml) | a pre-release edited into a final release, or manual run | `X.Y.Z`, `latest` (and `-minimal` twins) |
 | [Publish Docker Image](.github/workflows/docker_publish.yaml) | manual run | devnet and other ad-hoc tags, plus `sha-<7>` (and `-minimal` and `-shadow` twins) |
+| [Release promotion smoke test](.github/workflows/pr_release_promotion_smoke.yaml) | pull request changing the image's build inputs, the release workflows or `Dockerfile.promote`, or manual run | nothing: checks Release and Release promotion still build and promote the way it reproduces, builds a throwaway `rc.smoke` minimal image, promotes it with the `Dockerfile.promote` Release promotion builds, and checks `--version` turns `-rc.smoke-` into `-stable-` on the same binary and that the image takes no `--ethrex.*` flags |
+| [Docker Security](.github/workflows/docker_security.yml) | pull request changing the `Dockerfile` or `build.rs`, weekly, or manual run | nothing: scans an image's OS packages for CVEs (a pull request's own minimal build, otherwise a published tag, `unstable` by default) and fails on a fixable CRITICAL one. Weekly, or on demand, it also checks that two clean builds produce the same binary |
 
 ## Docker image tags
 
@@ -29,7 +31,7 @@ Three workflows do the publishing:
 | `latest` | yes | the latest promoted release |
 | `X.Y.Z` | no | a promoted release |
 | `X.Y.Z-rc.N` | no | a release candidate |
-| `unstable` | yes | the latest commit on `main` |
+| `unstable` | yes | the newest successfully published commit from `main` |
 | `sha-<7chars>` | no | a specific commit (e.g. `sha-12f8377`) |
 | `devnetX` | yes | the latest image built with `devnetX` support, published by hand |
 
@@ -106,6 +108,34 @@ The release binaries are the candidate's, so they keep reporting `rc.N`.
 
 ### 1. Create the release branch
 
+First check that `main` pins ethrex to a release tag. Every ethrex crate in the
+build must come from a `tag` of `lambdaclass/ethrex`: not a `rev`, a `branch`,
+a fork or a local path, whether a manifest names it or a `[patch]` (in
+`Cargo.toml` or `.cargo/config.toml`) replaces it. A release must not ship a
+development commit of the execution client it embeds. The check reads what
+Cargo resolved, not what the manifests say, so it runs on a checkout of
+`origin/main` (it needs `jq`):
+
+```bash
+git fetch origin
+git switch --detach origin/main
+cargo metadata --locked --format-version 1 --features ethlambda/include-ethrex \
+  | jq -r '.packages[] | select(.name == "ethrex" or (.name | startswith("ethrex-"))) | "\(.name): \(.source // "path")"' \
+  | grep -v -E ': git\+https://github\.com/lambdaclass/ethrex(\.git)?\?tag='   # must print nothing
+```
+
+It lists every `ethrex` and `ethrex-*` crate in the build, the ones
+`Cargo.toml` pins and the ones they pull in, each with the source Cargo
+resolved it from (`path` for a local path), and drops those on an ethrex
+release tag. An error from `cargo metadata` (an out-of-date lockfile, say) is
+not a pass: the check did not run.
+
+If it prints anything, move the pin to an ethrex release tag in a PR to `main`
+first (the comment above the pin in `Cargo.toml` says what moving it involves),
+and cut the branch once it has merged. This applies to ethrex only: `leanvm`
+and the `libssz` crates are pinned by `rev` on purpose (see their comments in
+`Cargo.toml`). Then cut the branch:
+
 ```bash
 git switch -c release/vX.Y.Z origin/main
 ```
@@ -114,11 +144,36 @@ git switch -c release/vX.Y.Z origin/main
 
 Set `version` under `[workspace.package]` in the root `Cargo.toml` to `X.Y.Z`.
 Every workspace crate inherits it, so this is the only place to change. Then
-refresh the lockfile, which should only touch the `ethlambda-*` entries:
+refresh the lockfiles and check them:
 
 ```bash
-cargo update --workspace
+make update-cargo-lock   # Cargo.lock, fuzz/Cargo.lock, tooling/event-monitor/Cargo.lock, tooling/heap-profile/Cargo.lock and tooling/rpc_bench/Cargo.lock
+make check-cargo-lock    # must pass; CI's Lint job runs the same check
 ```
+
+`make update-cargo-lock` updates the five lockfiles in place and upgrades no
+dependency. The diff should only touch `ethlambda-*` entries, in `Cargo.lock`
+and `fuzz/Cargo.lock`. `tooling/event-monitor`, `tooling/heap-profile` and
+`tooling/rpc_bench` depend on no workspace crate and set their own versions, so
+their lockfiles do not change. Revert anything else, and leave dependency
+updates to `make update`, which keeps to the publish-age cooldown.
+
+Then confirm nothing still carries the version you are bumping from. That is
+the version `Cargo.toml` declared before your edit, which is not always the
+previous release's: `main` only gets a release's bump when step 7 merges it
+back. Before committing the bump, read it from `HEAD`:
+
+```bash
+PREV=$(git show HEAD:Cargo.toml | sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p')
+echo "bumping from $PREV"   # must name a version
+git grep -n "^version = \"$PREV\"" -- '*Cargo.toml'                                            # must print nothing
+git grep -n -A1 -E '^name = "ethlambda(-[a-z0-9-]+)?"$' -- '*Cargo.lock' | grep -F "\"$PREV\""   # must print nothing
+```
+
+The first catches a manifest that sets its own version rather than inheriting
+the workspace's, the second a lockfile left behind. The `^version` anchor keeps
+a dependency that happens to be at `$PREV` (`snap = "1.1.1"`, say) from
+matching.
 
 Commit and push the branch. The Release workflow refuses a tag whose `X.Y.Z`
 differs from this version, since the binary reports the Cargo version, not the
@@ -156,10 +211,12 @@ The first release has no changelog, as there is nothing to compare against.
 
 #### Testing checklist
 
-- [ ] TODO: list the checks every candidate must pass, with the devnets or
-  hosts to run them on and the commands to upgrade each one.
+> [!NOTE]
+> **TBD.** The checklist every candidate must pass is not written yet: the
+> checks, the devnets or hosts to run them on, and the commands to upgrade each
+> one. It will replace the interim guidance below.
 
-Until that list exists, run `ghcr.io/lambdaclass/ethlambda:X.Y.Z-rc.N` on the current devnet and confirm
+Until the checklist exists, run `ghcr.io/lambdaclass/ethlambda:X.Y.Z-rc.N` on the current devnet and confirm
 it keeps finalizing alongside the other clients, and that `--version` reports
 `vX.Y.Z-rc.N`. If the release changes what is stored on disk, check what it does
 with an existing data directory.
@@ -233,8 +290,17 @@ formulas, one per build, both from the final tag's source tarball:
 
 | Formula | Builds | Apple silicon bottle from |
 |---------|--------|---------------------------|
-| `ethlambda` | `cargo install --features include-ethrex` (ethrex embedded) | `ethlambda-macos-aarch64` |
+| `ethlambda` | `cargo rustc --release --locked --package ethlambda --bin ethlambda --features include-ethrex` (ethrex embedded) | `ethlambda-macos-aarch64` |
 | `ethlambda-minimal` | `cargo install`, no features | `ethlambda-minimal-macos-aarch64` |
+
+The `ethlambda` formula does not use `cargo install`. With `include-ethrex`,
+`cargo install --locked` cannot resolve v2.0.0's dependencies: it resolves them
+twice in one process, and on the second pass cargo reads two ethrex crates
+(`ethrex-repl`, `ethrex-monitor`) at the version of ethrex's nested `tooling`
+workspace, not the one `Cargo.lock` names. `cargo rustc` resolves once, as the
+`cargo build` the release workflow runs does, and is not affected.
+lambdaclass/ethrex#7741 fixes the layout in ethrex; once the ethrex this
+repository pins carries it, the formula can go back to `cargo install`.
 
 Apple silicon installs the bottle, repackaged from the release binary, so it
 gets the same binary the release ships; every other platform builds from source.
@@ -297,10 +363,27 @@ export V=X.Y.Z   # no `v` prefix
    silicon macOS. test-bot skips Intel macOS, which has no `rustup` bottle, so no
    CI builds the formulas there.
 
-### 7. Merge the release branch
+### 7. Merge the release branch back into `main`
 
-Open a PR from `release/vX.Y.Z` into `main` and merge it, so the version bump and
-any candidate fixes land on `main`.
+> [!IMPORTANT]
+> A release is not complete until `release/vX.Y.Z` is merged back into `main`.
+> Until it is:
+>
+> - `main` keeps the previous `[workspace.package]` version, so everything built
+>   from it (`unstable`, `sha-<7>`, devnet images) reports a version older than
+>   the release that already shipped.
+> - Every fix committed to `release/vX.Y.Z` for a later candidate is missing
+>   from `main`, so the next release can ship without it.
+
+Open a PR from `release/vX.Y.Z` into `main` and merge it. Before merging, run
+step 1's ethrex check (the `cargo metadata` pipeline, which must print
+nothing) on a checkout of the release branch's head. If a candidate fix moved
+the pin off a tag, move it back to an ethrex release tag first, so the merge
+never brings a development `rev` from a release branch into `main`.
+
+Merging does not change where the next release's changelog starts. `main` only
+squash-merges, so the `vX.Y.Z` tag never enters its history, and the changelog
+keeps counting from the commit `release/vX.Y.Z` was cut from (`git merge-base`).
 
 ## Distribution channels
 
@@ -369,6 +452,7 @@ The Dockerfile accepts build arguments for customizing the build:
 | `NO_DEFAULT_FEATURES` | `""` | Set to `--no-default-features` to drop default features |
 | `LOCKED` | `--locked` | Set empty to build without `--locked` |
 | `SHADOW` | `""` | Set to `1` to inject the Shadow simulator's Cargo patch |
+| `SOURCE_DATE_EPOCH` | `0` | Reproducible-builds timestamp exported to build scripts that embed a date (e.g. `$(git log -1 --format=%ct)`) |
 
 Example with custom args:
 

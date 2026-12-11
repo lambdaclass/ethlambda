@@ -1779,6 +1779,7 @@ fn snapshot_attestation_score(
     Ok(attestation_score)
 }
 
+// spec-ref: phase0/fork-choice.md#get_weight
 /// The LMD GHOST weight of `root`: [`get_attestation_score`] against the
 /// justified checkpoint's state, plus the proposer boost if it applies.
 ///
@@ -4401,6 +4402,7 @@ pub fn get_node_children(
     }
 }
 
+// spec-ref: gloas/fork-choice.md#get_head
 /// `get_head` (gloas `fork-choice.md`, modified): the LMD GHOST head as a
 /// full [`ForkChoiceNode`], breaking a weight tie between a block's full and
 /// empty branches with [`get_payload_status_tiebreaker`] rather than weight
@@ -4609,6 +4611,11 @@ pub fn verify_data_column_sidecar(sidecar: &fulu::DataColumnSidecar, config: &Co
 /// column against its own commitment and proof. Every cell shares
 /// `sidecar.index` as its cell index, since a column names one cell position
 /// across every blob in the block.
+///
+/// Never an `Err`: malformed input (a commitment or proof that is not a G1
+/// point, a cell holding a field element at or above the BLS modulus, lengths
+/// that disagree) fails verification, as consensus-specs #5904 makes the
+/// specification's function answer `False` where the KZG library raises.
 pub fn verify_data_column_sidecar_kzg_proofs(sidecar: &fulu::DataColumnSidecar) -> Result<bool> {
     verify_column_cells(
         sidecar.index,
@@ -4626,18 +4633,24 @@ pub fn verify_data_column_sidecar_kzg_proofs(sidecar: &fulu::DataColumnSidecar) 
 /// fulu's sidecar carries them, and gloas's takes them from the bid of the
 /// block it names. The cell check itself is the same, so it takes the four
 /// slices and nothing about either container.
+///
+/// Malformed input is `Ok(false)` rather than the batch's `Err`
+/// (consensus-specs #5904), so neither fork's function, nor the
+/// `is_data_available` built on it, raises where the specification's answers
+/// `False`.
 fn verify_column_cells(
     index: u64,
     column: &[fulu::Cell],
     commitments: &[KzgCommitment],
     proofs: &[KzgProof],
 ) -> Result<bool> {
-    verify_column_cells_batch(&[ColumnCells {
+    let verified = verify_column_cells_batch(&[ColumnCells {
         index,
         column,
         commitments,
         proofs,
-    }])
+    }]);
+    Ok(verified.unwrap_or(false))
 }
 
 /// One column's worth of input to [`verify_column_cells_batch`]: the cell
@@ -4719,7 +4732,8 @@ pub fn gloas_verify_data_column_sidecar(
 
 /// `verify_data_column_sidecar_kzg_proofs` (gloas `p2p-interface.md`,
 /// modified): [`verify_data_column_sidecar_kzg_proofs`] with `kzg_commitments`
-/// supplied by the caller rather than carried by the sidecar.
+/// supplied by the caller rather than carried by the sidecar. Malformed input
+/// fails verification here too (consensus-specs #5904).
 pub fn gloas_verify_data_column_sidecar_kzg_proofs(
     sidecar: &gloas::DataColumnSidecar,
     kzg_commitments: &[KzgCommitment],
@@ -6421,6 +6435,7 @@ fn apply_payload_attestation_message(
     Ok(())
 }
 
+// spec-ref: gloas/fork-choice.md#on_execution_payload_envelope
 /// `on_execution_payload_envelope` (gloas `fork-choice.md`): verifies a
 /// builder's payload envelope against the block it belongs to and, if it
 /// holds, records the payload as verified, which is what lets a block build

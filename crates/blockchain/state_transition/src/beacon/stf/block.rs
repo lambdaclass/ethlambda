@@ -246,6 +246,7 @@ pub fn process_block_altair(
     Ok(())
 }
 
+// spec-ref: phase0/beacon-chain.md#process_block_header
 /// Validates a block's header against the state and records it as the state's
 /// `latest_block_header`.
 ///

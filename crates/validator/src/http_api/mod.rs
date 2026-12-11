@@ -11,7 +11,7 @@ use std::sync::Arc;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use subtle::ConstantTimeEq as _;
@@ -313,15 +313,20 @@ struct ApiToken(String);
 ///
 /// Deliberately a blanket layer rather than a per-route guard: a route added
 /// later is authenticated by default rather than by remembering to add it.
+///
+/// The specification tells the two refusals apart, each with its JSON error
+/// body: `401` when no token is found, and `403` when one is found but is not
+/// this keymanager's. Any `Authorization` header counts as a token found,
+/// whatever its scheme.
 async fn require_bearer(request: Request, next: Next) -> Response {
     let expected = request
         .extensions()
         .get::<ApiToken>()
         .map(|token| token.0.clone());
 
-    let presented = request
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
+    let header = request.headers().get(axum::http::header::AUTHORIZATION);
+    let found = header.is_some();
+    let presented = header
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::to_string);
@@ -348,13 +353,21 @@ async fn require_bearer(request: Request, next: Next) -> Response {
     };
 
     if matches {
-        next.run(request).await
-    } else {
-        Response::builder()
-            .status(StatusCode::UNAUTHORIZED)
-            .body(axum::body::Body::empty())
-            .expect("static response")
+        return next.run(request).await;
     }
+    let (status, message) = if found {
+        (
+            StatusCode::FORBIDDEN,
+            "the bearer token is not this keymanager's",
+        )
+    } else {
+        (StatusCode::UNAUTHORIZED, "no bearer token")
+    };
+    (
+        status,
+        axum::Json(serde_json::json!({ "message": message })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
