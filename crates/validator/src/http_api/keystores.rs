@@ -364,7 +364,7 @@ pub async fn import(
     // the definitions guard, so a concurrent delete cannot interleave.
     let persisted: Vec<BlsPubkey> = prepared
         .iter()
-        .filter_map(|result| result.as_ref().ok().map(|(pubkey, _, _, _)| *pubkey))
+        .filter_map(|result| result.as_ref().ok().map(|(pubkey, _, _, _, _)| *pubkey))
         .collect();
     // Nothing to register for a request that saved no key.
     let registration = if persisted.is_empty() {
@@ -429,7 +429,7 @@ pub async fn import(
                     result
                         .as_ref()
                         .ok()
-                        .map(|(pubkey, _, overwritten, _)| (*pubkey, overwritten))
+                        .map(|(pubkey, _, overwritten, _, _)| (*pubkey, overwritten))
                 })
                 .collect();
             undo_import(&context, &mut definitions, &added, &replaced, &files)
@@ -458,7 +458,7 @@ pub async fn import(
     let data = prepared
         .into_iter()
         .map(|result| match (result, &registration) {
-            (Ok((pubkey, decrypted, _, overrides)), Ok(_)) => {
+            (Ok((pubkey, decrypted, _, overrides, prepared_pq)), Ok(_)) => {
                 let held = store.contains(&pubkey);
                 let status = finish_import(&mut store, pubkey, decrypted);
                 // The file holds this key's entry, enabled, with these
@@ -486,10 +486,20 @@ pub async fn import(
                     if !held && let Some(doppelganger) = context.signing.doppelganger() {
                         doppelganger.register_now(pubkey, &context.clock);
                     }
+                    // A registered PQ key signs, so it is registered only
+                    // now, under the store's write guard with the insert and
+                    // the check above. An import that failed before this, or
+                    // whose request went away at an await, drops its key
+                    // unregistered: no signer ever saw it. A key this process
+                    // already held keeps the PQ key it has, VRF tree and all
+                    // (see `crate::pq::register_prepared`).
+                    if let Some(prepared) = prepared_pq {
+                        crate::pq::register_prepared(prepared);
+                    }
                 }
                 status
             }
-            (Ok((pubkey, _, _, _)), Err(err)) => unregistered_status(
+            (Ok((pubkey, _, _, _, _)), Err(err)) => unregistered_status(
                 before.contains_key(&pubkey),
                 Undone::of(&rolled_back, &pubkey),
                 err,
@@ -702,13 +712,15 @@ fn remove_if_present(path: &Path) -> crate::Result<()> {
 }
 
 /// One key of an import that reached the disk: the key, its decrypted
-/// material, what its keystore and password files replaced, and the overrides
-/// its definitions entry carries, which are seeded once the key is in the store.
+/// material, what its keystore and password files replaced, the overrides its
+/// definitions entry carries, which are seeded once the key is in the store,
+/// and a PQ keystore's derived key, which is registered to sign only then.
 type Persisted = (
     BlsPubkey,
     crate::keys::keystore::DecryptedKeystore,
     Overwritten,
     Overrides,
+    Option<crate::pq::PreparedPqKey>,
 );
 
 /// Decrypt one keystore and persist it to disk: everything an import can do
@@ -730,11 +742,7 @@ fn prepare_import(
         crate::keys::keystore::DecryptedKeystore::Bls(secret) => {
             ValidatorStore::derive_pubkey(secret).map_err(KeyStatus::error)?
         }
-        crate::keys::keystore::DecryptedKeystore::PqAccount {
-            account_seed,
-            pubkey,
-            path,
-        } => {
+        crate::keys::keystore::DecryptedKeystore::PqAccount { pubkey, path, .. } => {
             if let Some(parsed) = path
                 && parsed.chain_id != context.signing.config.deposit_chain_id
             {
@@ -743,30 +751,11 @@ fn prepare_import(
                     parsed.chain_id, context.signing.config.deposit_chain_id
                 )));
             }
-            let current_slot = context.clock.now().unwrap_or(0);
-            // Opened before the key is registered, so the key never meets a
-            // closed record: a client started with no PQ key has none open
-            // yet, and with none open every leaf claim is refused.
-            crate::pq::open_leaf_record(&context.validators_dir, current_slot).map_err(|err| {
-                KeyStatus::error(format!("could not open the PQ leaf record: {err}"))
-            })?;
-            let role = Keystore::pq_role(*path);
-            let handle = BlsPubkey(
+            BlsPubkey(
                 ethlambda_types::beacon::primitives::XmssPubkey(*pubkey)
                     .to_request_key()
                     .0,
-            );
-            crate::pq::derive_and_register_account(
-                account_seed,
-                role,
-                Some(*pubkey),
-                Some(handle),
-                None,
-                current_slot,
-                None,
             )
-            .map_err(KeyStatus::error)?;
-            handle
         }
     };
 
@@ -774,10 +763,41 @@ fn prepare_import(
         return Err(KeyStatus::duplicate());
     }
 
+    // A PQ key is derived and checked against the keystore here, off the
+    // store's lock, but not registered: a registered key signs, so it is
+    // registered only once the key is in the store (see `import`).
+    let prepared_pq = match &decrypted {
+        crate::keys::keystore::DecryptedKeystore::Bls(_) => None,
+        crate::keys::keystore::DecryptedKeystore::PqAccount {
+            account_seed,
+            pubkey: xmss_pubkey,
+            path,
+        } => {
+            let current_slot = context.clock.now().unwrap_or(0);
+            // Opened before the key can sign, so the key never meets a closed
+            // record: a client started with no PQ key has none open yet, and
+            // with none open every leaf claim is refused.
+            crate::pq::open_leaf_record(&context.validators_dir, current_slot).map_err(|err| {
+                KeyStatus::error(format!("could not open the PQ leaf record: {err}"))
+            })?;
+            let prepared = crate::pq::derive_account(
+                account_seed,
+                Keystore::pq_role(*path),
+                Some(*xmss_pubkey),
+                Some(pubkey),
+                None,
+                current_slot,
+                None,
+            )
+            .map_err(KeyStatus::error)?;
+            Some(prepared)
+        }
+    };
+
     let (overwritten, overrides) =
         persist_import(context, definitions, &pubkey, json, password).map_err(KeyStatus::error)?;
 
-    Ok((pubkey, decrypted, overwritten, overrides))
+    Ok((pubkey, decrypted, overwritten, overrides, prepared_pq))
 }
 
 /// What `persist_import` found at the two paths it writes, so an undone
@@ -1162,6 +1182,10 @@ fn judge_delete(
         return Judged::OtherRoutes;
     }
     let in_memory = store.remove(pubkey);
+    // Its PQ key is unregistered too: a registered key signs every duty of its handle.
+    // A remote signer given the key later would otherwise sign beside it.
+    // The leaves it spent stay in the leaf record.
+    crate::pq::unregister(pubkey);
     // Whatever becomes of the definitions file, this process no longer signs
     // with the key, so its overrides have nothing left to apply to. A key
     // imported again starts on the defaults.
@@ -1775,6 +1799,271 @@ mod tests {
         assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
     }
 
+    /// Held by each test that imports [`pq_test_keystore`]: they share its
+    /// key, and the validators directory they import into.
+    static PQ_KEYSTORE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The account seed of [`pq_test_keystore`].
+    const PQ_TEST_SEED: [u8; 32] = [0x5e; 32];
+
+    /// A PQ keystore under [`PASSWORD`], and its key's handle. Its own account
+    /// seed rather than the ERC-8519 test vector's: other tests assert that the
+    /// vector's key is never registered, and these tests register this one.
+    fn pq_test_keystore() -> &'static (String, BlsPubkey) {
+        static KEYSTORE: std::sync::OnceLock<(String, BlsPubkey)> = std::sync::OnceLock::new();
+        KEYSTORE.get_or_init(|| {
+            let json = crate::keys::keystore::tests::pq_keystore_json(&PQ_TEST_SEED, PASSWORD);
+            let keystore: serde_json::Value = serde_json::from_str(&json).expect("parses");
+            let pubkey = hex::decode(keystore["pubkey"].as_str().expect("a string")).expect("hex");
+            let pubkey = ethlambda_types::beacon::primitives::XmssPubkey(
+                pubkey.try_into().expect("32 bytes"),
+            );
+            (json, pubkey.to_request_key())
+        })
+    }
+
+    /// [`pq_test_keystore`]'s key, unregistered, and with the files an import
+    /// of it leaves in the shared validators directory removed, when created
+    /// and when dropped. So a test starts from a clean directory and an
+    /// unregistered key, and leaves them so even when it fails.
+    struct PqTestKey(BlsPubkey);
+
+    impl PqTestKey {
+        fn new() -> Self {
+            let key = Self(pq_test_keystore().1);
+            key.clean();
+            key
+        }
+
+        fn clean(&self) {
+            crate::pq::unregister(&self.0);
+            let dir = crate::pq::test_leaf_record_dir();
+            let keystore = dir.join(format!("{}.json", encode_hex(&self.0.0)));
+            // A keystore file, or the directory a test put in its place.
+            let _ = std::fs::remove_file(&keystore);
+            let _ = std::fs::remove_dir(&keystore);
+            let _ = std::fs::remove_file(dir.join(crate::keys::definitions::DEFINITIONS_FILE));
+        }
+    }
+
+    impl Drop for PqTestKey {
+        fn drop(&mut self) {
+            self.clean();
+        }
+    }
+
+    /// A context for importing [`pq_test_keystore`]. Its validators directory
+    /// is the one this process's leaf record is open in: a PQ import opens the
+    /// record in its validators directory, and a process keeps one record. Its
+    /// password files go to `secrets`.
+    fn pq_context(store: SharedStore, secrets: &std::path::Path) -> KeymanagerContext {
+        crate::pq::open_test_leaf_record();
+        let mut context = context_with_dirs(store, crate::pq::test_leaf_record_dir());
+        context.secrets_dir = secrets.to_path_buf();
+        context
+    }
+
+    /// The status of an import of [`pq_test_keystore`] through `app`.
+    async fn import_pq_keystore(app: axum::Router) -> serde_json::Value {
+        let (status, body) = send(
+            app,
+            authed(
+                "POST",
+                "/eth/v1/keystores",
+                serde_json::json!({
+                    "keystores": [pq_test_keystore().0.as_str()],
+                    "passwords": [PASSWORD],
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        body["data"][0].clone()
+    }
+
+    /// One PQ signature of `pubkey` at `leaf` over a root of `byte`s.
+    fn pq_sign(
+        pubkey: BlsPubkey,
+        leaf: u64,
+        byte: u8,
+    ) -> std::result::Result<(), crate::pq::PqSignError> {
+        let root = ethlambda_types::beacon::primitives::Root::from([byte; 32]);
+        crate::pq::tests::sign_now(&pubkey, leaf, root).map(drop)
+    }
+
+    /// A slashing-protection record in `dir` whose writes fail: a directory is in its place.
+    fn unwritable_protection(
+        dir: &std::path::Path,
+    ) -> crate::slashing_protection::SharedProtection {
+        let root = ethlambda_types::beacon::primitives::Root::ZERO;
+        let protection =
+            crate::slashing_protection::SlashingProtection::open(dir, root, &[], false)
+                .expect("opens with no keys");
+        let record = protection.path().expect("persisted").to_path_buf();
+        std::fs::remove_file(&record).expect("removes the record");
+        std::fs::create_dir(&record).expect("a directory in its place");
+        crate::slashing_protection::SharedProtection::new(protection)
+    }
+
+    /// A PQ import that fails never puts its key in the registry, not even for
+    /// a moment: a signer that looked it up then could sign with a key that
+    /// was never loaded. This holds when the keystore write fails, when the
+    /// slashing-protection record cannot be written, and when a remote signer
+    /// holds the key.
+    #[tokio::test]
+    async fn a_failed_pq_import_never_registers_its_key() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let registered_before = crate::pq::times_registered(&handle);
+        let never_registered = || {
+            assert_eq!(crate::pq::request_key(&handle), None);
+            assert_eq!(
+                crate::pq::times_registered(&handle),
+                registered_before,
+                "the key was put in the registry"
+            );
+            assert!(matches!(
+                pq_sign(handle, 0, 1),
+                Err(crate::pq::PqSignError::UnknownValidator)
+            ));
+        };
+
+        // The keystore write fails: a directory is where it goes.
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let context = pq_context(Arc::new(RwLock::new(ValidatorStore::new())), secrets.path());
+        let [keystore_path, _] = written_paths(&context, &handle).expect("paths");
+        std::fs::create_dir(&keystore_path).expect("a directory in its place");
+        let status = import_pq_keystore(router(context, TOKEN.to_string())).await;
+        assert_eq!(status["status"], "error", "got {status}");
+        let message = status["message"].as_str().expect("a message");
+        assert!(
+            message.contains(&keystore_path.display().to_string()),
+            "{message}"
+        );
+        never_registered();
+        std::fs::remove_dir(&keystore_path).expect("removes the directory");
+
+        // The slashing-protection record fails.
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let record = tempfile::tempdir().expect("temp dir");
+        let mut context = pq_context(Arc::new(RwLock::new(ValidatorStore::new())), secrets.path());
+        context.protection = unwritable_protection(record.path());
+        let status = import_pq_keystore(router(context, TOKEN.to_string())).await;
+        assert_eq!(status["status"], "error", "got {status}");
+        let message = status["message"].as_str().expect("a message");
+        assert!(
+            message.contains("slashing-protection record could not be written"),
+            "{message}"
+        );
+        never_registered();
+
+        // A remote signer holds the key.
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let mut store = ValidatorStore::new();
+        store
+            .insert_remote(handle, "https://signer.example:9000")
+            .expect("a valid url");
+        let context = pq_context(Arc::new(RwLock::new(store)), secrets.path());
+        let status = import_pq_keystore(router(context, TOKEN.to_string())).await;
+        assert_eq!(status["status"], "duplicate", "got {status}");
+        never_registered();
+    }
+
+    /// A re-import of a PQ key the store holds (a password rotation, or a
+    /// retry) keeps the registered key, whether it fails or succeeds, and the
+    /// key keeps its VRF tree. A fresh key in its place would have none, and
+    /// the validator's proposals would fail until one was built.
+    #[tokio::test]
+    async fn a_pq_reimport_of_a_held_key_keeps_its_vrf_tree() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let context = pq_context(store.clone(), secrets.path());
+        let app = router(context.clone(), TOKEN.to_string());
+        let status = import_pq_keystore(app.clone()).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+
+        // The key's VRF tree, as a precomputed state gives it.
+        let vrf_seed = ethlambda_crypto::pq_keys::vrf_seed(&PQ_TEST_SEED);
+        let state = crate::pq::tests::stand_in_state_record(vrf_seed);
+        let trees = tempfile::tempdir().expect("temp dir");
+        crate::pq::adopt_vrf_state(&handle, &state, trees.path()).expect("adopts the state");
+        let proves = || crate::pq::vrf_proof(&handle, 9).is_ok();
+        assert!(proves());
+
+        // The keystore write fails.
+        let [keystore_path, _] = written_paths(&context, &handle).expect("paths");
+        std::fs::remove_file(&keystore_path).expect("removes the keystore");
+        std::fs::create_dir(&keystore_path).expect("a directory in its place");
+        let status = import_pq_keystore(app.clone()).await;
+        assert_eq!(status["status"], "error", "got {status}");
+        assert!(store.read().await.contains(&handle));
+        assert!(proves(), "a failed re-import replaced the registered key");
+        std::fs::remove_dir(&keystore_path).expect("removes the directory");
+
+        // The slashing-protection record fails: one that lacks the key, so the
+        // re-import writes to it.
+        let record = tempfile::tempdir().expect("temp dir");
+        let mut failing = context.clone();
+        failing.protection = unwritable_protection(record.path());
+        let status = import_pq_keystore(router(failing, TOKEN.to_string())).await;
+        assert_eq!(status["status"], "error", "got {status}");
+        let message = status["message"].as_str().expect("a message");
+        assert!(
+            message.contains("slashing-protection record could not be written"),
+            "{message}"
+        );
+        assert!(store.read().await.contains(&handle));
+        assert!(proves(), "a failed re-import replaced the registered key");
+
+        // A password rotation succeeds.
+        let status = import_pq_keystore(app).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        assert!(proves(), "a re-import replaced the registered key");
+    }
+
+    /// A deleted PQ key stops signing.
+    /// Imported again, it cannot sign at the leaves it spent.
+    #[tokio::test]
+    async fn a_deleted_pq_key_stops_signing_and_keeps_its_leaves() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(pq_context(store.clone(), secrets.path()), TOKEN.to_string());
+        let status = import_pq_keystore(app.clone()).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        let leaf = crate::pq::attestation_leaf(0);
+        pq_sign(handle, leaf, 1).expect("signs");
+
+        let (_, body) = send(
+            app.clone(),
+            authed(
+                "DELETE",
+                "/eth/v1/keystores",
+                serde_json::json!({ "pubkeys": [encode_hex(&handle.0)] }),
+            ),
+        )
+        .await;
+        assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
+        assert_eq!(crate::pq::request_key(&handle), None);
+        assert!(matches!(
+            pq_sign(handle, leaf + 1, 1),
+            Err(crate::pq::PqSignError::UnknownValidator)
+        ));
+
+        let status = import_pq_keystore(app).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        assert!(matches!(
+            pq_sign(handle, leaf, 2),
+            Err(crate::pq::PqSignError::LeafUsed(_))
+        ));
+    }
+
     #[tokio::test]
     async fn import_list_delete_round_trip() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -2340,7 +2629,9 @@ mod tests {
         let mut store = ValidatorStore::new();
         let mut definitions = ValidatorDefinitions::default();
         let mut held = Vec::new();
-        for last in 1..=3u8 {
+        // Not the keys of `test_support::store_with_keys`, under which other tests register PQ keys.
+        // A delete unregisters a key's PQ key from the process-wide registry.
+        for last in 0x41..=0x43u8 {
             let mut secret = [0u8; 32];
             secret[31] = last;
             let pubkey = store.insert_secret("test", &secret).expect("inserts");
