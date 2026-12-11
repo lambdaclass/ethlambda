@@ -338,7 +338,11 @@ operation a block already included and a peer re-gossips is IGNOREd rather than
 REJECTed. An attester slashing's range and slashability checks run before its
 BLS checks. What Accepts goes into `Store::operation_pool`, which block
 production packs from, fulu and gloas blocks alike (see
-[rpc.md](./rpc.md#validator-endpoints)). The rules run against an electra, fulu
+[rpc.md](./rpc.md#validator-endpoints)). An accepted attester slashing also
+goes to the chain actor, as one submitted to the Beacon API's pool does, and
+fork choice runs `on_attester_slashing` on it at once: the validators on both
+halves stop counting towards any block's weight before a block includes it.
+The rules run against an electra, fulu
 or gloas head; an older head IGNOREs (`state_unavailable`). Gloas changes none
 of the four rules, only the attester slashing's container: EIP-7688 makes
 `IndexedAttestation` progressive, which changes its merkle root and drops the
