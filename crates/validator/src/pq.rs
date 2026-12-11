@@ -50,7 +50,7 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use ethlambda_crypto::leanvm_lean_xmss::{self, LeanXmssExpandedSecretKey};
@@ -538,9 +538,18 @@ fn signed_leaves() -> &'static Mutex<Option<LeafRecord>> {
 /// The directory is never deleted: a static is never dropped.
 #[cfg(test)]
 pub(crate) fn open_test_leaf_record() {
+    open_leaf_record(test_leaf_record_dir(), 0).expect("opens the test leaf record");
+}
+
+/// The directory [`open_test_leaf_record`] opens this process's leaf record
+/// in. A test that imports a PQ keystore imports into it: an import opens the
+/// record in its validators directory, and a process keeps one record.
+#[cfg(test)]
+pub(crate) fn test_leaf_record_dir() -> &'static Path {
     static DIRECTORY: OnceLock<tempfile::TempDir> = OnceLock::new();
-    let directory = DIRECTORY.get_or_init(|| tempfile::tempdir().expect("temp dir"));
-    open_leaf_record(directory.path(), 0).expect("opens the test leaf record");
+    DIRECTORY
+        .get_or_init(|| tempfile::tempdir().expect("temp dir"))
+        .path()
 }
 
 /// Opens `validators_dir`'s leaf record and takes it as this process's: the
@@ -646,10 +655,8 @@ pub fn derive_and_register(
     .1
 }
 
-/// Derives and registers an ERC-8517 account's PQ key, verifying
-/// `declared_pubkey` (when supplied by an ERC-8519 keystore) against all 32
-/// bytes of the derived leanXMSS public key, and returning `(handle, Derived)`
-/// where `handle` is `pubkey_override` or `BlsPubkey([0u8; 16] ++ xmss_pubkey)`.
+/// Derives and registers an ERC-8517 account's PQ key: [`derive_account`],
+/// then [`register_prepared`]. Returns `(handle, Derived)`.
 pub fn derive_and_register_account(
     account_seed: &[u8; 32],
     role: pq_keys::PqRole,
@@ -659,6 +666,47 @@ pub fn derive_and_register_account(
     current_slot: Slot,
     cached: Option<&XmssCacheRecord>,
 ) -> Result<(BlsPubkey, Derived), String> {
+    let prepared = derive_account(
+        account_seed,
+        role,
+        declared_pubkey,
+        pubkey_override,
+        stored_path_hint,
+        current_slot,
+        cached,
+    )?;
+    Ok(register_prepared(prepared))
+}
+
+/// A PQ key [`derive_account`] derived and checked, not yet in the registry:
+/// nothing signs with it until [`register_prepared`] puts it there, and one
+/// dropped instead was never visible to a signer.
+pub struct PreparedPqKey {
+    handle: BlsPubkey,
+    key: PqKey,
+    derived: Derived,
+}
+
+impl PreparedPqKey {
+    /// The handle the key registers under.
+    pub fn handle(&self) -> BlsPubkey {
+        self.handle
+    }
+}
+
+/// Derives an ERC-8517 account's PQ key without registering it, verifying
+/// `declared_pubkey` (when supplied by an ERC-8519 keystore) against all 32
+/// bytes of the derived leanXMSS public key. The key's handle is
+/// `pubkey_override` or `BlsPubkey([0u8; 16] ++ xmss_pubkey)`.
+pub fn derive_account(
+    account_seed: &[u8; 32],
+    role: pq_keys::PqRole,
+    declared_pubkey: Option<[u8; 32]>,
+    pubkey_override: Option<BlsPubkey>,
+    stored_path_hint: Option<&Path>,
+    current_slot: Slot,
+    cached: Option<&XmssCacheRecord>,
+) -> Result<PreparedPqKey, String> {
     let started = Instant::now();
     let expected_pubkey = declared_pubkey
         .as_ref()
@@ -743,28 +791,91 @@ pub fn derive_and_register_account(
         "Derived a validator's PQ key"
     );
     let (_, vrf_seed) = pq_keys::seeds_for_role(account_seed, role);
-    let key = Arc::new(PqKey {
+    let key = PqKey {
         xmss,
         vrf_seed,
         vrf: OnceLock::new(),
         request_key,
         storing: Mutex::new(tree_mac_key(account_seed)),
-    });
+    };
     if source != KeySource::Stored || trees_built > 0 {
         store_trees(&pubkey, &key);
     }
-    let mut registry = registry().write().expect("PQ key registry poisoned");
-    registry.by_request.insert(request_key, pubkey);
-    registry.by_bls.insert(pubkey, key);
-    Ok((
-        pubkey,
-        Derived {
+    Ok(PreparedPqKey {
+        handle: pubkey,
+        key,
+        derived: Derived {
             source,
             key_time,
             trees_built,
             tree_time,
         },
-    ))
+    })
+}
+
+/// Puts `prepared` in the registry, so its handle signs from now on, and
+/// returns the handle and what the derivation did.
+///
+/// A handle that already holds the same key (a re-import, or a password
+/// rotation, of a key this process holds) keeps the one it holds, with the
+/// VRF tree and the bottom trees it has. The fresh key would have to read or
+/// build them again, and the validator's proposals would fail until it had.
+pub fn register_prepared(prepared: PreparedPqKey) -> (BlsPubkey, Derived) {
+    let PreparedPqKey {
+        handle,
+        key,
+        derived,
+    } = prepared;
+    let mut registry = registry().write().expect("PQ key registry poisoned");
+    let held = registry
+        .by_bls
+        .get(&handle)
+        .is_some_and(|held| held.request_key == key.request_key && held.vrf_seed == key.vrf_seed);
+    if !held {
+        let request_key = key.request_key;
+        let replaced = registry.by_bls.insert(handle, Arc::new(key));
+        // A key replaced under the handle takes its request key with it: one
+        // still mapped to the handle would resolve to the new key.
+        if let Some(replaced) = replaced
+            && replaced.request_key != request_key
+            && registry.by_request.get(&replaced.request_key) == Some(&handle)
+        {
+            registry.by_request.remove(&replaced.request_key);
+        }
+        registry.by_request.insert(request_key, handle);
+        #[cfg(test)]
+        count_registration(&handle);
+    }
+    (handle, derived)
+}
+
+/// How many times each handle's key was put in the registry, for the tests
+/// that check a key is never registered, rather than registered and removed
+/// again before they look.
+#[cfg(test)]
+fn registrations() -> &'static Mutex<HashMap<BlsPubkey, usize>> {
+    static REGISTRATIONS: OnceLock<Mutex<HashMap<BlsPubkey, usize>>> = OnceLock::new();
+    REGISTRATIONS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn count_registration(pubkey: &BlsPubkey) {
+    *registrations()
+        .lock()
+        .expect("PQ registration count poisoned")
+        .entry(*pubkey)
+        .or_default() += 1;
+}
+
+/// How many times `pubkey`'s key has been put in the registry in this process.
+#[cfg(test)]
+pub(crate) fn times_registered(pubkey: &BlsPubkey) -> usize {
+    registrations()
+        .lock()
+        .expect("PQ registration count poisoned")
+        .get(pubkey)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// The longest [`prepare_tree`] can take and still have found the tree in
@@ -811,8 +922,21 @@ pub fn indices_by_public_param<K: Copy + Eq + std::hash::Hash>(
         .collect()
 }
 
-/// Whether any key is registered: the network schedules PQ and this client
-/// derived its keys.
+/// Removes `pubkey`'s PQ key from the registry, so no later request signs with it.
+/// Neither its handle nor its request key finds it any more.
+/// The leaves it signed at stay in the leaf record.
+/// So the key signs none of them again if it is registered later in this process.
+pub fn unregister(pubkey: &BlsPubkey) {
+    let mut registry = registry().write().expect("PQ key registry poisoned");
+    let Some(key) = registry.by_bls.remove(pubkey) else {
+        return;
+    };
+    if registry.by_request.get(&key.request_key) == Some(pubkey) {
+        registry.by_request.remove(&key.request_key);
+    }
+}
+
+/// Whether any PQ key is registered in this process now.
 pub fn enabled() -> bool {
     !registry()
         .read()
@@ -837,6 +961,137 @@ pub fn bls_for_request_key(request_key: &[u8; 48]) -> Option<BlsPubkey> {
 /// The request-key form of `pubkey`'s PQ key, if it has one.
 pub fn request_key(pubkey: &BlsPubkey) -> Option<[u8; 48]> {
     key(pubkey).map(|key| key.request_key)
+}
+
+/// The signatures under way, per key: counted from the key's lookup until the signature exists.
+#[derive(Default)]
+struct InFlight {
+    counts: Mutex<HashMap<BlsPubkey, usize>>,
+    ended: Condvar,
+}
+
+fn in_flight() -> &'static InFlight {
+    static IN_FLIGHT: OnceLock<InFlight> = OnceLock::new();
+    IN_FLIGHT.get_or_init(Default::default)
+}
+
+/// One signature under way with a key, counted in [`in_flight`] until it is dropped.
+pub(crate) struct Signing(BlsPubkey);
+
+impl Drop for Signing {
+    fn drop(&mut self) {
+        let in_flight = in_flight();
+        let mut counts = in_flight.counts.lock().expect("PQ signing count poisoned");
+        let count = counts
+            .get_mut(&self.0)
+            .expect("a signature is counted until it drops");
+        *count -= 1;
+        // A wait is for a key's entry to go, so only its removal wakes one.
+        if *count == 0 {
+            counts.remove(&self.0);
+            in_flight.ended.notify_all();
+        }
+    }
+}
+
+/// `pubkey`'s key, with a signature counted as under way until the [`Signing`] drops.
+/// The lookup and the count happen under the registry's read lock.
+/// So a removal from the registry, under its write lock, either comes first and this finds no key, or comes after the count.
+fn begin_signing(registry: &Registry, pubkey: &BlsPubkey) -> Option<(Arc<PqKey>, Signing)> {
+    let key = registry.by_bls.get(pubkey)?.clone();
+    *in_flight()
+        .counts
+        .lock()
+        .expect("PQ signing count poisoned")
+        .entry(*pubkey)
+        .or_default() += 1;
+    Some((key, Signing(*pubkey)))
+}
+
+/// Blocks until no signature of `pubkey`'s key is under way: until the key's
+/// count of signatures in flight is zero.
+/// A signature counts from its key's lookup in the registry, before it claims its leaf.
+/// The count does not tell a signature begun before the call from one begun
+/// after it, so a caller that needs later signatures refused takes the key
+/// out of the registry first ([`unregister`]). Then none begins, and the
+/// wait ends once the ones already counted exist; without that, the count can
+/// reach zero and a new signature begin right after this returns.
+/// The leaves of the signatures waited for stay in the leaf record.
+pub fn wait_for_signatures(pubkey: &BlsPubkey) {
+    let in_flight = in_flight();
+    let counts = in_flight.counts.lock().expect("PQ signing count poisoned");
+    let _ended = in_flight
+        .ended
+        .wait_while(counts, |counts| counts.contains_key(pubkey))
+        .expect("PQ signing count poisoned");
+}
+
+/// [`wait_for_signatures`] for each of `pubkeys`, on tokio's blocking pool.
+///
+/// An error when the wait could not be confirmed: the blocking task failed
+/// (it panicked, or the runtime is shutting down), so a signature of one of
+/// `pubkeys` may still be under way.
+pub async fn finish_signatures(pubkeys: Vec<BlsPubkey>) -> Result<(), String> {
+    if pubkeys.is_empty() {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        fail_if_told(&pubkeys);
+        pubkeys.iter().for_each(wait_for_signatures);
+    })
+    .await
+    .map_err(|err| format!("could not wait for the PQ signatures under way: {err}"))
+}
+
+/// The keys whose wait in [`finish_signatures`] fails the way a failed
+/// blocking task does, for the tests of a delete whose wait is not confirmed.
+#[cfg(test)]
+fn failing_waits() -> &'static Mutex<std::collections::HashSet<BlsPubkey>> {
+    static FAILING: OnceLock<Mutex<std::collections::HashSet<BlsPubkey>>> = OnceLock::new();
+    FAILING.get_or_init(Default::default)
+}
+
+/// Makes every later [`finish_signatures`] that waits for `pubkey` fail.
+#[cfg(test)]
+pub(crate) fn fail_wait_for(pubkey: BlsPubkey) {
+    failing_waits()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pubkey);
+}
+
+/// Panics, failing the blocking task it runs on, when one of `pubkeys` was
+/// given to [`fail_wait_for`]. The lock is let go first, so the panic does
+/// not poison it for the other tests' waits.
+#[cfg(test)]
+fn fail_if_told(pubkeys: &[BlsPubkey]) {
+    let told = {
+        let failing = failing_waits()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pubkeys.iter().any(|pubkey| failing.contains(pubkey))
+    };
+    if told {
+        panic!("injected failure of a wait for PQ signatures");
+    }
+}
+
+/// [`begin_signing`] for a test that holds a signature under way.
+#[cfg(test)]
+pub(crate) fn hold_signature(pubkey: &BlsPubkey) -> Option<Signing> {
+    let registry = registry().read().expect("PQ key registry poisoned");
+    begin_signing(&registry, pubkey).map(|(_, signing)| signing)
+}
+
+/// How many signatures of `pubkey` are counted as under way.
+#[cfg(test)]
+fn signatures_under_way(pubkey: &BlsPubkey) -> usize {
+    let counts = in_flight()
+        .counts
+        .lock()
+        .expect("PQ signing count poisoned");
+    counts.get(pubkey).copied().unwrap_or(0)
 }
 
 fn key(pubkey: &BlsPubkey) -> Option<Arc<PqKey>> {
@@ -1210,10 +1465,7 @@ fn sign_batch(
     requests
         .par_iter()
         .zip(checked)
-        .map(|(request, checked)| {
-            let (key, leaf_index) = checked?;
-            Ok(sign_claimed(request, &key, leaf_index))
-        })
+        .map(|(request, checked)| Ok(checked?.sign(request)))
         .collect()
 }
 
@@ -1224,22 +1476,32 @@ fn sign_batch(
 /// position, and claims nothing. So is a request whose key `context`'s
 /// doppelganger protection has not cleared.
 /// With no leaf record open, every request is an error and nothing is signed.
+///
+/// Each request that has a key is counted as under way from its lookup until its signature exists.
 fn claim_batch(
     context: &SigningContext,
     requests: &[SignRequest],
-) -> Vec<Result<(Arc<PqKey>, u32), PqSignError>> {
-    let mut checked: Vec<Result<(Arc<PqKey>, u32), PqSignError>> = requests
-        .iter()
-        .map(|request| {
-            if !context.doppelganger_allows(&request.pubkey) {
-                return Err(PqSignError::DoppelgangerProtected(request.pubkey));
-            }
-            let key = key(&request.pubkey).ok_or(PqSignError::UnknownValidator)?;
-            let leaf_index = u32::try_from(request.leaf)
-                .map_err(|_| PqSignError::LeafOutOfRange(request.leaf))?;
-            Ok((key, leaf_index))
-        })
-        .collect();
+) -> Vec<Result<Claimed, PqSignError>> {
+    let mut checked: Vec<Result<Claimed, PqSignError>> = {
+        let registry = registry().read().expect("PQ key registry poisoned");
+        requests
+            .iter()
+            .map(|request| {
+                if !context.doppelganger_allows(&request.pubkey) {
+                    return Err(PqSignError::DoppelgangerProtected(request.pubkey));
+                }
+                let (key, signing) = begin_signing(&registry, &request.pubkey)
+                    .ok_or(PqSignError::UnknownValidator)?;
+                let leaf_index = u32::try_from(request.leaf)
+                    .map_err(|_| PqSignError::LeafOutOfRange(request.leaf))?;
+                Ok(Claimed {
+                    key,
+                    leaf_index,
+                    signing,
+                })
+            })
+            .collect()
+    };
     // Checked before the claim, so an unsignable leaf is not recorded as spent.
     let claimable: Vec<SignRequest> = requests
         .iter()
@@ -1276,6 +1538,24 @@ fn claim_in(
             .iter()
             .map(|_| Err(PqSignError::NoRecord))
             .collect(),
+    }
+}
+
+/// A request ready to sign, counted as a signature under way.
+struct Claimed {
+    key: Arc<PqKey>,
+    /// The request's leaf, as leanXMSS indexes it.
+    leaf_index: u32,
+    signing: Signing,
+}
+
+impl Claimed {
+    /// The signature at the claimed leaf.
+    /// The count ends once the signature exists.
+    fn sign(self, request: &SignRequest) -> XmssSignature {
+        let signature = sign_claimed(request, &self.key, self.leaf_index);
+        drop(self.signing);
+        signature
     }
 }
 
@@ -1328,8 +1608,7 @@ pub fn sign_each(
             .zip(checked)
             .enumerate()
             .for_each(|(position, (request, checked))| {
-                let signed =
-                    checked.map(|(key, leaf_index)| sign_claimed(request, &key, leaf_index));
+                let signed = checked.map(|claimed| claimed.sign(request));
                 // A receiver that is gone abandoned the duty, as when its
                 // slot ended: the leaf is spent either way.
                 let _ = sender.send((position, signed));
@@ -1389,7 +1668,7 @@ pub fn vrf_proof(pubkey: &BlsPubkey, slot: Slot) -> Result<Vec<Root>, PqSignErro
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// With no leaf record open, every request is refused and nothing is
@@ -1439,7 +1718,11 @@ mod tests {
     }
 
     /// One signature, on this thread.
-    fn sign_now(pubkey: &BlsPubkey, leaf: u64, root: Root) -> Result<XmssSignature, PqSignError> {
+    pub(crate) fn sign_now(
+        pubkey: &BlsPubkey,
+        leaf: u64,
+        root: Root,
+    ) -> Result<XmssSignature, PqSignError> {
         let request = SignRequest {
             pubkey: *pubkey,
             leaf,
@@ -1571,6 +1854,90 @@ mod tests {
             .expect("a cleared key signs");
     }
 
+    /// A wait for a key's signatures returns once the last one counted ends, and not before.
+    /// The leaf a claimed signature spent stays spent.
+    #[test]
+    fn a_wait_returns_once_the_keys_signatures_under_way_end() {
+        open_test_leaf_record();
+        let pubkey = BlsPubkey([53; 48]);
+        derive_and_register(pubkey, &[53; 32], 0, None);
+        let request = request(pubkey, slot_leaf(7, LEAF_OFFSET_PTC_ATTESTER), 3);
+        let claimed = claim_batch(&context(), &[request])
+            .pop()
+            .expect("one answer")
+            .expect("claims the leaf");
+        let second = hold_signature(&pubkey).expect("a registered key");
+
+        let (ended, waited) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            wait_for_signatures(&pubkey);
+            ended.send(()).expect("the test waits");
+        });
+        assert!(
+            waited.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the wait returned with two signatures under way"
+        );
+        drop(claimed);
+        assert!(
+            waited.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the wait returned with one signature under way"
+        );
+        drop(second);
+        waited
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the wait returns once the last signature ends");
+        waiter.join().expect("the waiter ends");
+
+        assert!(matches!(
+            sign_now(&pubkey, request.leaf, Root::from([4; 32])),
+            Err(PqSignError::LeafUsed(_))
+        ));
+    }
+
+    /// A wait is for one key: another key's signature under way does not hold it.
+    #[test]
+    fn a_wait_ignores_another_keys_signatures() {
+        let (pubkey, other) = (BlsPubkey([55; 48]), BlsPubkey([56; 48]));
+        derive_and_register(other, &[56; 32], 0, None);
+        let held = hold_signature(&other).expect("a registered key");
+        let (ended, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            wait_for_signatures(&pubkey);
+            let _ = ended.send(());
+        });
+        waited
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the wait does not wait for another key");
+        drop(held);
+    }
+
+    /// A batch counts its signature until the signature exists.
+    /// The leaf is in a bottom tree the key has not built, so the signature takes seconds.
+    #[test]
+    fn a_batch_counts_its_signature_until_it_exists() {
+        open_test_leaf_record();
+        let pubkey = BlsPubkey([47; 48]);
+        derive_and_register(pubkey, &[47; 32], 0, None);
+        let request = request(pubkey, slot_leaf(5000, LEAF_OFFSET_PTC_ATTESTER), 1);
+        let signer = std::thread::spawn(move || sign_batch(&context(), &[request]));
+        let started = Instant::now();
+        while signatures_under_way(&pubkey) == 0 && !signer.is_finished() {
+            assert!(started.elapsed() < Duration::from_secs(30), "never counted");
+            std::thread::yield_now();
+        }
+        // Building the bottom tree takes seconds, well past this.
+        std::thread::sleep(Duration::from_millis(100));
+        let counted = signatures_under_way(&pubkey);
+        assert!(
+            signer.is_finished() || counted == 1,
+            "a signature still being made is counted {counted} times"
+        );
+        wait_for_signatures(&pubkey);
+        let signed = signer.join().expect("the signer ends");
+        assert!(signed[0].is_ok());
+        assert_eq!(signatures_under_way(&pubkey), 0);
+    }
+
     #[test]
     fn a_request_key_maps_back_and_a_leaf_signs_once() {
         open_test_leaf_record();
@@ -1596,6 +1963,75 @@ mod tests {
         assert!(matches!(
             sign_now(&pubkey, 1 << 32, Root::from([1; 32])),
             Err(PqSignError::LeafOutOfRange(_))
+        ));
+    }
+
+    /// A handle that already holds the same key keeps it when that key is
+    /// registered again, with the VRF tree it has; a different key under the
+    /// handle replaces it.
+    #[test]
+    fn registering_a_held_key_again_keeps_the_held_one() {
+        let pubkey = BlsPubkey([49; 48]);
+        let secret = [49u8; 32];
+        derive_and_register(pubkey, &secret, 0, None);
+        let directory = tempfile::tempdir().unwrap();
+        let state = stand_in_state_record(pq_keys::vrf_seed(&secret));
+        adopt_vrf_state(&pubkey, &state, directory.path()).unwrap();
+        assert!(vrf_proof(&pubkey, 9).is_ok());
+        let registered = times_registered(&pubkey);
+
+        derive_and_register(pubkey, &secret, 0, None);
+        assert!(vrf_proof(&pubkey, 9).is_ok(), "the held key was replaced");
+        assert_eq!(times_registered(&pubkey), registered);
+
+        // A different key replaces it, and the replaced key's request key
+        // names nothing any more.
+        let replaced_request = request_key(&pubkey).unwrap();
+        derive_and_register(pubkey, &[50; 32], 0, None);
+        assert!(matches!(
+            vrf_proof(&pubkey, 9),
+            Err(PqSignError::VrfTreeNotReady)
+        ));
+        assert_eq!(times_registered(&pubkey), registered + 1);
+        let new_request = request_key(&pubkey).unwrap();
+        assert_ne!(new_request, replaced_request);
+        assert_eq!(
+            bls_for_request_key(&replaced_request),
+            None,
+            "the replaced key's request key still resolves"
+        );
+        assert_eq!(bls_for_request_key(&new_request), Some(pubkey));
+
+        unregister(&pubkey);
+        assert_eq!(bls_for_request_key(&replaced_request), None);
+        assert_eq!(bls_for_request_key(&new_request), None);
+    }
+
+    /// An unregistered key signs nothing.
+    /// Registered again, it cannot sign at the leaves it spent.
+    #[test]
+    fn an_unregistered_key_signs_nothing_and_keeps_its_leaves() {
+        open_test_leaf_record();
+        let pubkey = BlsPubkey([37; 48]);
+        derive_and_register(pubkey, &[37; 32], 0, None);
+        let request = request_key(&pubkey).unwrap();
+        let leaf = slot_leaf(0, LEAF_OFFSET_PTC_ATTESTER);
+        sign_now(&pubkey, leaf, Root::from([1; 32])).unwrap();
+
+        unregister(&pubkey);
+        assert_eq!(request_key(&pubkey), None);
+        assert_eq!(bls_for_request_key(&request), None);
+        assert!(matches!(
+            sign_now(&pubkey, leaf + 1, Root::from([1; 32])),
+            Err(PqSignError::UnknownValidator)
+        ));
+        // Unregistering twice is a no-op.
+        unregister(&pubkey);
+
+        derive_and_register(pubkey, &[37; 32], 0, None);
+        assert!(matches!(
+            sign_now(&pubkey, leaf, Root::from([2; 32])),
+            Err(PqSignError::LeafUsed(_))
         ));
     }
 
@@ -1958,7 +2394,7 @@ mod tests {
     /// A record of a `vrf_state_url` file for `vrf_seed`: leaf 0's true
     /// branch in its first subtree and arbitrary siblings above, which is all
     /// a record's own check (folding leaf 0 to the root) reads.
-    fn stand_in_state_record(vrf_seed: vrf::Node) -> Vec<u8> {
+    pub(crate) fn stand_in_state_record(vrf_seed: vrf::Node) -> Vec<u8> {
         let mut branch = vrf::VrfTree::with_depth(vrf_seed, 16).compact_state().1;
         branch.extend((16..31).map(|height| [height as u8; 32]));
         let root = vrf::fold_vrf_branch(&vrf::compute_vrf_secret(&vrf_seed, 0), &branch, 0);
