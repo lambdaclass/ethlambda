@@ -16,7 +16,7 @@ Three workflows do the publishing, and two more check what they publish:
 
 | Workflow | Trigger | Publishes |
 |----------|---------|-----------|
-| [Release](.github/workflows/release.yaml) | push to `main` | `unstable`, `sha-<7>` (and `-minimal` and `-shadow` twins). It also builds the binaries and the changelog, publishing neither, so a broken release path fails on the commit that broke it. A newer push to `main` cancels a run still in progress, so `unstable` never moves back to an older commit; the cancelled commit gets no `sha-<7>` |
+| [Release](.github/workflows/release.yaml) | push to `main` | `unstable`, `sha-<7>` (and `-minimal` and `-shadow` twins). It also builds the binaries and the changelog, publishing neither, so a broken release path fails on the commit that broke it. Runs on `main` wait for each other rather than cancel each other, so a newer push never cuts off a run in progress before it publishes every variant and its `sha-<7>`. Before moving `unstable` it checks `main`'s live head, so a run a later push overtook, or a re-run of an older one, publishes only its `sha-<7>` and `unstable` never moves back to an older commit. A commit whose run was still waiting when a newer push landed is replaced by that push's run and gets no `sha-<7>` |
 | | push of a `vX.Y.Z-rc.N` tag | `X.Y.Z-rc.N` and `X.Y.Z-rc.N-minimal` images, binaries, GitHub pre-release |
 | | manual run, given a `vX.Y.Z-rc.N` tag | nothing: a dry run of pushing that tag on the chosen ref. It shows the pre-release it would create and keeps its assets as a workflow artifact |
 | [Release promotion](.github/workflows/release_promote.yaml) | a pre-release edited into a final release, or manual run | `X.Y.Z`, `latest` (and `-minimal` twins) |

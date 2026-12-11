@@ -7,8 +7,9 @@ name: Release
 #                           plus the immutable `sha-<7>` of each. Also builds the
 #                           release binaries and the changelog without publishing
 #                           them, so a break in that path shows up on the commit
-#                           that caused it (or on the push that superseded it:
-#                           see `concurrency`) rather than on the next tag.
+#                           that caused it (or, when that commit's run was
+#                           replaced while it waited, on the push that replaced
+#                           it: see `concurrency`) rather than on the next tag.
 #   push tag vX.Y.Z-rc.N -> `X.Y.Z-rc.N` and `X.Y.Z-rc.N-minimal`, the release
 #                           binaries, and a GitHub pre-release with those
 #                           binaries attached.
@@ -42,28 +43,38 @@ permissions:
   contents: read
 
 # A push shares a group with the other pushes of its ref, and a dry run gets a
-# group of its own. A group holds one running and one pending run, and a newer
-# pending run replaces the waiting one even with `cancel-in-progress` off.
+# group of its own. `cancel-in-progress` is off for every event, so no newer
+# run cancels one that has started. A group still holds one running and one
+# pending run, and a newer pending run replaces the waiting one, which then
+# never runs.
 #
-#   push to main      -> back-to-back pushes cancel the superseded run; the
-#                        cancelled commit gets no `sha-<7>` image and no binary
-#                        or changelog check. Re-running an older run is not
-#                        covered by that, since it builds the older commit, so
-#                        publish-docker reads main's live head before moving
-#                        `unstable`: when this run's commit is no longer it,
+#   push to main      -> runs serialize. A newer push does not cancel a run in
+#                        progress, so that run publishes every variant and its
+#                        `sha-<7>` images, which era_replay.yml waits for, and
+#                        re-running an older run cannot cancel a newer one that
+#                        is running (it still replaces one that is waiting). A
+#                        commit whose run is replaced while waiting gets no
+#                        `sha-<7>` image and no binary or changelog check. A
+#                        run whose commit is no longer main's head (a later
+#                        push landed while it ran, or it is a re-run) builds an
+#                        older commit, so publish-docker reads main's live head
+#                        before moving `unstable`, and fails when it cannot
+#                        read it: when this run's commit is no longer the head,
 #                        the run publishes only its `sha-<7>` images and leaves
-#                        `unstable` where it is.
-#   push tag          -> `cancel-in-progress` is off, so a second push of the
-#                        same candidate tag waits for the running one instead
-#                        of racing it to publish the tag's manifests and
-#                        release assets. Different tags run side by side.
+#                        `unstable` where it is. The per-arch images it stitches
+#                        are named after its commit (meta's `arch_tag`), so no
+#                        other commit's images end up in its manifests.
+#   push tag          -> a second push of the same candidate tag waits for the
+#                        running one instead of racing it to publish the tag's
+#                        manifests and release assets. Different tags run side
+#                        by side.
 #   workflow_dispatch -> a group per run id, so a dry run never cancels, or is
 #                        cancelled by, another run: in a shared group a third
 #                        dry run of a ref would replace the second while it
 #                        waits.
 concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && format('{0}-dispatch-{1}', github.workflow, github.run_id) || format('{0}-{1}', github.workflow, github.ref) }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -260,11 +271,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          # `unstable` follows main's head. A re-run of a run that a later push
-          # superseded builds an older commit, so it leaves `unstable` alone
-          # and publishes only that commit's `sha-<7>`. Decided once, so every
-          # variant gets the same answer, and before anything is published: a
-          # head that cannot be read fails the job rather than guessing.
+          # `unstable` follows main's head. A run whose commit is no longer the
+          # head (a later push landed while it ran, or it is a re-run) builds an
+          # older commit, so it leaves `unstable` alone and publishes only that
+          # commit's `sha-<7>`. Decided once, so every variant gets the same
+          # answer, and before anything is published: a head that cannot be
+          # read fails the job rather than guessing.
           move_floating=true
           if [ "$REF_TYPE" = "branch" ] && [ "$TAG" = "unstable" ]; then
             if ! head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha') \
