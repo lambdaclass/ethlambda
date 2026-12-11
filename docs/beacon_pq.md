@@ -873,6 +873,3 @@ generated.
   network runs on files `ethlambda pq-keys` writes.
 - PQ block production does not weigh builder bids: it self-builds, and the
   PQ builder market it would read is filled but unused.
-- The pubkey index cache keys a pubkey by bytes 1 to 9, all zero for a PQ
-  key's request form: still correct (every candidate is verified, and a miss
-  scans), but every PQ lookup scans.

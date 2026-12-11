@@ -3,17 +3,21 @@
 //! Holds one epoch's attester duties at a time, plus a lookahead epoch, and
 //! discards them when the beacon node reports a different `dependent_root`: a
 //! reorg deeper than `MIN_SEED_LOOKAHEAD` changes the committee shuffling, and
-//! acting on the old schedule would attest from the wrong committee.
+//! acting on the old schedule would attest from the wrong committee. From
+//! fulu those roots are checked every slot, not only at each epoch's refresh
+//! (see [`DutiesService::follow_dependent_root`]).
 //!
 //! Proposer duties are held alongside them, in a separate map and on
-//! deliberately different terms. Three differences, all of them consequences of
-//! the proposer shuffling being fixed a whole epoch later than the committee
-//! shuffling:
+//! deliberately different terms:
 //!
-//! - **No lookahead.** Asking for the next epoch's proposers returns an answer
-//!   that the end of this epoch will rewrite, so holding it would be holding a
-//!   guess. Attester duties for the next epoch are already settled, which is
-//!   why those *are* prefetched.
+//! - **A lookahead only from fulu.** Since fulu, the state's
+//!   `proposer_lookahead` fixes an epoch's proposers by the end of the epoch
+//!   before it, so the next epoch's are fetched as the attester ones are, with
+//!   v2's `dependent_root` (see [`ProposerDutiesVersion`]). That is what lets
+//!   the duty loop propose at an epoch's first slot without asking the node
+//!   anything first. Before fulu the next epoch's proposers are not decided
+//!   until this one ends, so an answer now would be a guess: the current
+//!   epoch's are fetched at its first slot, with v1's root.
 //! - **Filtered on arrival.** The endpoint answers for every proposer in the
 //!   epoch, not for a submitted list, so all but this client's own entries are
 //!   dropped as they come in rather than at every lookup.
@@ -31,7 +35,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::constants::GENESIS_SLOT;
+use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset::{epochs_per_sync_committee_period, slots_per_epoch};
 use ethlambda_types::beacon::primitives::{Epoch, Root, Slot, ValidatorIndex};
 use tracing::{info, warn};
@@ -43,6 +49,38 @@ use crate::error::Result;
 /// The sync committee period `epoch` belongs to.
 pub fn sync_committee_period(epoch: Epoch) -> u64 {
     epoch / epochs_per_sync_committee_period()
+}
+
+/// Which proposer duties endpoint an epoch's schedule is fetched from.
+///
+/// The two list the same proposers and differ in the `dependent_root` they
+/// name: v1's is the last block before the epoch, v2's the last block before
+/// the epoch before it, the block fulu's `proposer_lookahead` fixes the
+/// epoch's proposers from. One epoch is always fetched from the same one, so
+/// the roots held for it compare like with like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposerDutiesVersion {
+    V1,
+    V2,
+}
+
+impl ProposerDutiesVersion {
+    /// v2 for an epoch whose proposers the epoch before it already fixed,
+    /// that is one whose previous epoch is fulu or later; v1 otherwise. The
+    /// fulu fork epoch itself is v1: its lookahead is computed at the fork,
+    /// not during the epoch before it.
+    pub fn for_epoch(config: &Config, epoch: Epoch) -> Self {
+        match epoch.checked_sub(1) {
+            Some(previous) if config.fork_at_epoch(previous) >= ForkName::Fulu => Self::V2,
+            _ => Self::V1,
+        }
+    }
+
+    /// Whether `epoch`'s proposers can be fetched during the epoch before it,
+    /// because they are already fixed.
+    pub fn fixed_ahead(config: &Config, epoch: Epoch) -> bool {
+        Self::for_epoch(config, epoch) == Self::V2
+    }
 }
 
 /// One epoch's schedule of some kind, and the block root it is derived from.
@@ -162,22 +200,46 @@ impl<B: BeaconNodeApi> DutiesService<B> {
     /// holds none of them, so keeping the whole list would mean storing
     /// thirty-two entries an epoch to answer "not us" with, and re-deciding
     /// that at every slot lookup instead of once here.
-    pub async fn refresh_proposers(&mut self, epoch: Epoch) -> Result<()> {
+    ///
+    /// `version` must be the same every time one epoch is fetched (see
+    /// [`ProposerDutiesVersion::for_epoch`]): the two name different roots.
+    pub async fn refresh_proposers(
+        &mut self,
+        epoch: Epoch,
+        version: ProposerDutiesVersion,
+    ) -> Result<()> {
         if self.indices.is_empty() {
             // Silent, unlike the attester path's one-shot warning: that
             // warning already fired for the same cause, and saying it twice
             // per epoch would make the log read as two separate faults.
             return Ok(());
         }
+        self.fetch_proposers(epoch, version).await.map(|_| ())
+    }
 
-        let fetched = self.beacon_node.proposer_duties(epoch).await?;
+    /// [`Self::refresh_proposers`] with indices resolved, returning the
+    /// `dependent_root` the node answered with.
+    async fn fetch_proposers(
+        &mut self,
+        epoch: Epoch,
+        version: ProposerDutiesVersion,
+    ) -> Result<Root> {
+        let fetched = match version {
+            ProposerDutiesVersion::V1 => self.beacon_node.proposer_duties(epoch).await?,
+            ProposerDutiesVersion::V2 => self.beacon_node.proposer_duties_v2(epoch).await?,
+        };
+        let root = fetched.dependent_root;
 
-        let unchanged = self
-            .proposers
-            .get(&epoch)
-            .is_some_and(|held| held.dependent_root == fetched.dependent_root);
-        if unchanged {
-            return Ok(());
+        let held = self.proposers.get(&epoch).map(|held| held.dependent_root);
+        match held {
+            Some(held) if held == root => return Ok(root),
+            Some(held) => warn!(
+                %epoch,
+                held = %hex::encode(&held.0[..4]),
+                fetched = %hex::encode(&root.0[..4]),
+                "Proposer duties invalidated by a reorg; replacing the schedule"
+            ),
+            None => {}
         }
 
         // The genesis slot is dropped along with other validators' entries.
@@ -213,11 +275,67 @@ impl<B: BeaconNodeApi> DutiesService<B> {
         self.proposers.insert(
             epoch,
             EpochDuties {
-                dependent_root: fetched.dependent_root,
+                dependent_root: root,
                 duties: mine,
             },
         );
-        Ok(())
+        Ok(root)
+    }
+
+    /// Check `epoch`'s held schedules against the node's v2 proposer duties,
+    /// refetching the attester schedule, and the payload committee one when
+    /// `ptc` is set, if a reorg moved the block they depend on. Returns
+    /// whether the attester schedule moved, which owes the node this client's
+    /// subnet subscriptions again.
+    ///
+    /// Only for an epoch whose proposers are fixed a whole epoch ahead (see
+    /// [`ProposerDutiesVersion`]), and `ptc` only for a gloas epoch other than
+    /// the fork's own, whose committee has a dependent root of its own.
+    ///
+    /// # One cheap request standing in for three
+    ///
+    /// v2's `dependent_root` for an epoch is the last block before the epoch
+    /// before it, which is the attester and payload committee schedules'
+    /// root too (beacon-APIs `attester.yaml`, `ptc.yaml`, `proposer.v2.yaml`).
+    /// A node answers it from the state's `proposer_lookahead`, where the
+    /// other two walk the epoch's committees. So the duty loop asks for this
+    /// one every slot and fetches the others only when it says they moved,
+    /// as Lighthouse asks for a few validators' attester duties first.
+    ///
+    /// # When a root counts as moved
+    ///
+    /// When it differs from the one the schedule is held with *and* from the
+    /// v2 root seen before this request (the held proposer schedule's). The
+    /// second condition is what stops a node whose roots disagree for any
+    /// other reason from costing a refetch, a full shuffle on some nodes,
+    /// every slot: that node's v2 root does not move, so it is refetched once
+    /// at most. A real reorg is still caught: it moves the v2 root, and the
+    /// epoch refresh fetches proposers before attesters, so an attester
+    /// schedule is never older than the proposer one beside it.
+    ///
+    /// A schedule not held at all is fetched, so a lookahead fetch that failed
+    /// at the epoch refresh is made good within a slot rather than an epoch.
+    pub async fn follow_dependent_root(&mut self, epoch: Epoch, ptc: bool) -> Result<bool> {
+        if self.indices.is_empty() {
+            return Ok(false);
+        }
+        let previous = self.proposers.get(&epoch).map(|held| held.dependent_root);
+        let root = self
+            .fetch_proposers(epoch, ProposerDutiesVersion::V2)
+            .await?;
+        let stale = |held: Option<Root>| match held {
+            None => true,
+            Some(held) => held != root && previous != Some(root),
+        };
+
+        let mut moved = false;
+        if stale(self.by_epoch.get(&epoch).map(|held| held.dependent_root)) {
+            moved = self.refresh(epoch).await?;
+        }
+        if ptc && stale(self.ptc.get(&epoch).map(|held| held.dependent_root)) {
+            self.refresh_ptc(epoch).await?;
+        }
+        Ok(moved)
     }
 
     /// Fetch `epoch`'s payload timeliness committee duties for this client's
@@ -320,6 +438,18 @@ impl<B: BeaconNodeApi> DutiesService<B> {
         self.ptc.contains_key(&epoch)
     }
 
+    /// Whether an attester schedule is held for `epoch`, an empty one
+    /// included.
+    pub fn holds_attesters(&self, epoch: Epoch) -> bool {
+        self.by_epoch.contains_key(&epoch)
+    }
+
+    /// Whether a proposer schedule is held for `epoch`, an empty one
+    /// included: "none of ours" is an answer too.
+    pub fn holds_proposers(&self, epoch: Epoch) -> bool {
+        self.proposers.contains_key(&epoch)
+    }
+
     /// Forget payload timeliness committee duties for epochs before `epoch`.
     pub fn prune_ptc_before(&mut self, epoch: Epoch) {
         self.ptc.retain(|held, _| *held >= epoch);
@@ -356,7 +486,8 @@ impl<B: BeaconNodeApi> DutiesService<B> {
 
     /// Refresh the current epoch and the one after it, and forget anything
     /// older. The lookahead is what lets subnet subscriptions be sent before
-    /// the duty slot arrives.
+    /// the duty slot arrives, and, from fulu, what lets the duty loop propose
+    /// at the next epoch's first slot without asking the node anything first.
     ///
     /// A failed lookahead fetch is logged and shrugged off rather than
     /// propagated: it is speculative, so losing it must never mask a genuine
@@ -368,35 +499,49 @@ impl<B: BeaconNodeApi> DutiesService<B> {
     /// never leaves a partial schedule behind either: this module is
     /// recoverable by construction, not by explicit retry logic, and the next
     /// call simply tries again.
-    pub async fn refresh_around(&mut self, current_epoch: Epoch) -> Result<bool> {
-        let mut changed = self.refresh(current_epoch).await?;
-
-        match self.refresh(current_epoch + 1).await {
-            Ok(lookahead_changed) => changed |= lookahead_changed,
-            Err(err) => warn!(
-                epoch = current_epoch + 1,
-                %err,
-                "Lookahead duties fetch failed; keeping the current epoch's result"
-            ),
-        }
-
-        // The current epoch only, and never the lookahead: next epoch's
-        // proposers are not decided until this one ends, so an answer now is a
-        // guess that would be overwritten anyway.
+    pub async fn refresh_around(&mut self, current_epoch: Epoch, config: &Config) -> Result<bool> {
+        // Proposers first: the one schedule a block can be waiting on. The
+        // next epoch's only once they are fixed (see the module doc).
         //
-        // Shrugged off like the lookahead rather than propagated, and for a
-        // sharper reason: the attester schedule for this epoch has already been
-        // fetched successfully by the time this runs, and returning an error
-        // here would throw that away and leave the caller holding the previous
-        // epoch's attester duties. Losing the proposer schedule costs at most a
-        // block; losing the attester one costs every validator's vote, every
+        // Shrugged off like the attester lookahead rather than propagated:
+        // returning an error here would throw away the attester fetches below
+        // and leave the caller holding the previous epoch's attester duties.
+        // Losing the proposer schedule costs at most a block, and the duty
+        // loop asks for it again before each slot's proposal while none is
+        // held; losing the attester one costs every validator's vote, every
         // slot, until the next refresh succeeds.
-        if let Err(err) = self.refresh_proposers(current_epoch).await {
+        let next_epoch = current_epoch + 1;
+        let current = ProposerDutiesVersion::for_epoch(config, current_epoch);
+        if let Err(err) = self.refresh_proposers(current_epoch, current).await {
             warn!(
                 epoch = current_epoch,
                 %err,
-                "Proposer duties fetch failed; this epoch's blocks will not be proposed"
+                "Proposer duties fetch failed; trying again before each slot's proposal"
             );
+        }
+        if ProposerDutiesVersion::fixed_ahead(config, next_epoch) {
+            let fetched = self
+                .refresh_proposers(next_epoch, ProposerDutiesVersion::V2)
+                .await;
+            let _ = fetched.inspect_err(|err| {
+                warn!(
+                    epoch = next_epoch,
+                    %err,
+                    "Lookahead proposer duties fetch failed; they are asked for again at that \
+                     epoch's first slot, ahead of its block"
+                );
+            });
+        }
+
+        let mut changed = self.refresh(current_epoch).await?;
+
+        match self.refresh(next_epoch).await {
+            Ok(lookahead_changed) => changed |= lookahead_changed,
+            Err(err) => warn!(
+                epoch = next_epoch,
+                %err,
+                "Lookahead duties fetch failed; keeping the current epoch's result"
+            ),
         }
 
         self.by_epoch.retain(|epoch, _| *epoch >= current_epoch);
@@ -520,10 +665,16 @@ mod tests {
             .with_duties(5, root(3), vec![duty(1337, 165, 2)]);
         let mut service = DutiesService::new(Arc::new(node), vec![1337]);
 
-        service.refresh_around(3).await.expect("epoch 3");
+        service
+            .refresh_around(3, &Config::mainnet())
+            .await
+            .expect("epoch 3");
         assert!(!service.at_slot(96, 3).is_empty());
 
-        service.refresh_around(4).await.expect("epoch 4");
+        service
+            .refresh_around(4, &Config::mainnet())
+            .await
+            .expect("epoch 4");
         assert!(
             service.at_slot(96, 3).is_empty(),
             "epoch 3 must have been dropped"
@@ -538,7 +689,10 @@ mod tests {
             .with_duties(4, root(2), vec![duty(1337, 130, 2)]);
         let mut service = DutiesService::new(Arc::new(node), vec![1337]);
 
-        service.refresh_around(3).await.expect("epoch 3");
+        service
+            .refresh_around(3, &Config::mainnet())
+            .await
+            .expect("epoch 3");
 
         // Epoch 4 must already be held before it is ever the current epoch:
         // that is the entire point of the lookahead, to have the schedule in
@@ -582,7 +736,10 @@ mod tests {
             vec![proposer(1337, 96), proposer(42, 97), proposer(1337, 98)],
         );
         let mut service = DutiesService::new(Arc::new(node), vec![1337]);
-        service.refresh_proposers(3).await.expect("refreshes");
+        service
+            .refresh_proposers(3, ProposerDutiesVersion::V1)
+            .await
+            .expect("refreshes");
 
         assert_eq!(
             service.proposer_at_slot(96, 3).map(|d| d.validator_index),
@@ -602,7 +759,10 @@ mod tests {
     async fn a_slot_with_no_proposer_duty_of_ours_answers_none() {
         let node = MockBeaconNode::new().with_proposers(3, root(1), vec![proposer(1337, 96)]);
         let mut service = DutiesService::new(Arc::new(node), vec![1337]);
-        service.refresh_proposers(3).await.expect("refreshes");
+        service
+            .refresh_proposers(3, ProposerDutiesVersion::V1)
+            .await
+            .expect("refreshes");
 
         assert!(service.proposer_at_slot(97, 3).is_none());
         // Right slot, wrong epoch: the lookup must be scoped, not blurred.
@@ -614,13 +774,19 @@ mod tests {
         let node =
             Arc::new(MockBeaconNode::new().with_proposers(3, root(1), vec![proposer(1337, 96)]));
         let mut service = DutiesService::new(node.clone(), vec![1337]);
-        service.refresh_proposers(3).await.expect("first");
+        service
+            .refresh_proposers(3, ProposerDutiesVersion::V1)
+            .await
+            .expect("first");
 
         // Same dependent root, different content. A node that answers this way
         // is contradicting itself, and the held schedule must win: the root is
         // what the schedule is keyed on.
         node.set_proposers(3, root(1), vec![proposer(1337, 99)]);
-        service.refresh_proposers(3).await.expect("second");
+        service
+            .refresh_proposers(3, ProposerDutiesVersion::V1)
+            .await
+            .expect("second");
 
         assert!(service.proposer_at_slot(96, 3).is_some());
         assert!(service.proposer_at_slot(99, 3).is_none());
@@ -631,13 +797,19 @@ mod tests {
         let node =
             Arc::new(MockBeaconNode::new().with_proposers(3, root(1), vec![proposer(1337, 96)]));
         let mut service = DutiesService::new(node.clone(), vec![1337]);
-        service.refresh_proposers(3).await.expect("first");
+        service
+            .refresh_proposers(3, ProposerDutiesVersion::V1)
+            .await
+            .expect("first");
 
         // A reorg past the last slot of epoch 2 re-shuffles this epoch's
         // proposers, which is a far shallower reorg than the one that would
         // move an attester.
         node.set_proposers(3, root(2), vec![proposer(1337, 99)]);
-        service.refresh_proposers(3).await.expect("second");
+        service
+            .refresh_proposers(3, ProposerDutiesVersion::V1)
+            .await
+            .expect("second");
 
         assert!(
             service.proposer_at_slot(96, 3).is_none(),
@@ -661,7 +833,7 @@ mod tests {
         let mut service = DutiesService::new(Arc::new(node), vec![1337]);
 
         service
-            .refresh_around(3)
+            .refresh_around(3, &Config::mainnet())
             .await
             .expect("a failed proposer fetch must not fail the refresh");
         assert!(
@@ -671,12 +843,13 @@ mod tests {
         assert!(service.proposer_at_slot(96, 3).is_none());
     }
 
-    /// Proposer duties for the next epoch are not decided until this one ends,
-    /// so prefetching them would hold a guess that the epoch boundary
-    /// overwrites. Attester duties *are* prefetched, which is why this has to
-    /// be asserted rather than assumed.
+    /// Before fulu, proposer duties for the next epoch are not decided until
+    /// this one ends, so prefetching them would hold a guess that the epoch
+    /// boundary overwrites. Attester duties *are* prefetched, which is why this
+    /// has to be asserted rather than assumed. (Mainnet's config puts epoch 3
+    /// long before fulu.)
     #[tokio::test]
-    async fn proposer_duties_are_not_prefetched_for_the_lookahead_epoch() {
+    async fn before_fulu_proposer_duties_are_not_prefetched_for_the_lookahead_epoch() {
         let node = Arc::new(
             MockBeaconNode::new()
                 .with_duties(3, root(1), vec![duty(1337, 96, 2)])
@@ -685,7 +858,10 @@ mod tests {
                 .with_proposers(4, root(2), vec![proposer(1337, 130)]),
         );
         let mut service = DutiesService::new(node.clone(), vec![1337]);
-        service.refresh_around(3).await.expect("epoch 3");
+        service
+            .refresh_around(3, &Config::mainnet())
+            .await
+            .expect("epoch 3");
 
         assert_eq!(
             node.proposer_duties_call_count(),
@@ -699,6 +875,296 @@ mod tests {
         );
     }
 
+    /// A config with fulu from genesis, so every epoch after the first has its
+    /// proposers fixed an epoch ahead.
+    fn fulu_config() -> Config {
+        [
+            ForkName::Altair,
+            ForkName::Bellatrix,
+            ForkName::Capella,
+            ForkName::Deneb,
+            ForkName::Electra,
+            ForkName::Fulu,
+        ]
+        .into_iter()
+        .fold(Config::mainnet(), |config, fork| {
+            config.with_fork_epoch(fork, 0)
+        })
+    }
+
+    #[test]
+    fn proposer_duties_are_v2_once_the_epoch_before_is_fulu() {
+        let mut config = fulu_config();
+        config.fulu_fork_epoch = 10;
+        let version = |epoch| ProposerDutiesVersion::for_epoch(&config, epoch);
+        assert_eq!(version(0), ProposerDutiesVersion::V1, "no epoch before");
+        assert_eq!(version(10), ProposerDutiesVersion::V1, "the fork epoch");
+        assert_eq!(version(11), ProposerDutiesVersion::V2);
+        assert!(!ProposerDutiesVersion::fixed_ahead(&config, 10));
+        assert!(ProposerDutiesVersion::fixed_ahead(&config, 11));
+    }
+
+    /// Every fork through PQ at genesis, as a PQ devnet schedules them.
+    fn pq_genesis_config() -> Config {
+        ForkName::ALL
+            .into_iter()
+            .fold(Config::mainnet(), |config, fork| {
+                config.with_fork_epoch(fork, 0)
+            })
+    }
+
+    /// PQ is built on fulu's lookahead, so a PQ-at-genesis chain is v2 from
+    /// its second epoch on, like a fulu one: genesis alone has no epoch before
+    /// it to have fixed its proposers.
+    #[test]
+    fn a_pq_genesis_chain_is_v2_from_its_second_epoch() {
+        let config = pq_genesis_config();
+        assert_eq!(config.fork_at_epoch(0), ForkName::Pq);
+        let version = |epoch| ProposerDutiesVersion::for_epoch(&config, epoch);
+        assert_eq!(version(0), ProposerDutiesVersion::V1, "no epoch before");
+        for epoch in [1, 2, 3, 1_000] {
+            assert_eq!(version(epoch), ProposerDutiesVersion::V2, "epoch {epoch}");
+            assert!(ProposerDutiesVersion::fixed_ahead(&config, epoch));
+        }
+        assert!(!ProposerDutiesVersion::fixed_ahead(&config, 0));
+    }
+
+    /// At PQ the epoch refresh fetches the next epoch's proposers too, so the
+    /// first slot of every epoch after genesis (`slot % 32 == 0`) has its
+    /// proposer held before the epoch starts. Genesis's own come from v1.
+    #[tokio::test]
+    async fn at_pq_genesis_the_next_epochs_proposers_are_prefetched_from_v2() {
+        let node = Arc::new(
+            MockBeaconNode::new()
+                .with_duties(0, root(1), vec![duty(1337, 5, 2)])
+                .with_duties(1, root(1), vec![duty(1337, 40, 2)])
+                .with_duties(2, root(2), vec![duty(1337, 70, 2)])
+                .with_proposers(0, root(1), vec![proposer(1337, 3)])
+                .with_proposers_v2(1, root(1), vec![proposer(1337, 32)])
+                .with_proposers_v2(2, root(2), vec![proposer(1337, 64)]),
+        );
+        let mut service = DutiesService::new(node.clone(), vec![1337]);
+        let config = pq_genesis_config();
+
+        service.refresh_around(0, &config).await.expect("epoch 0");
+        assert_eq!(node.proposer_duties_call_count(), 1, "genesis is v1");
+        assert_eq!(node.proposer_duties_v2_call_count(), 1);
+        assert!(service.proposer_at_slot(32, 1).is_some());
+
+        service.refresh_around(1, &config).await.expect("epoch 1");
+        assert_eq!(node.proposer_duties_call_count(), 1, "no v1 after genesis");
+        assert_eq!(node.proposer_duties_v2_call_count(), 3);
+        assert!(
+            service.proposer_at_slot(64, 2).is_some(),
+            "the next epoch's first slot is known before it starts"
+        );
+    }
+
+    /// From fulu the next epoch's proposers are fixed, so they are fetched
+    /// with the lookahead, from v2, and the duty loop holds them before that
+    /// epoch's first slot.
+    #[tokio::test]
+    async fn from_fulu_the_next_epochs_proposers_are_prefetched_from_v2() {
+        let node = Arc::new(
+            MockBeaconNode::new()
+                .with_duties(3, root(1), vec![duty(1337, 96, 2)])
+                .with_duties(4, root(2), vec![duty(1337, 130, 2)])
+                .with_proposers_v2(3, root(1), vec![proposer(1337, 97)])
+                .with_proposers_v2(4, root(2), vec![proposer(1337, 128)]),
+        );
+        let mut service = DutiesService::new(node.clone(), vec![1337]);
+        service
+            .refresh_around(3, &fulu_config())
+            .await
+            .expect("epoch 3");
+
+        assert_eq!(node.proposer_duties_call_count(), 0, "no v1 request");
+        assert_eq!(node.proposer_duties_v2_call_count(), 2);
+        assert!(service.proposer_at_slot(97, 3).is_some());
+        assert!(service.holds_proposers(4));
+        assert!(
+            service.proposer_at_slot(128, 4).is_some(),
+            "the next epoch's first slot is known before it starts"
+        );
+    }
+
+    /// A failed lookahead proposer fetch costs nothing else: the duty loop
+    /// asks again at the epoch's first slot.
+    #[tokio::test]
+    async fn a_failed_proposer_prefetch_does_not_fail_the_refresh() {
+        let node = Arc::new(
+            MockBeaconNode::new()
+                .with_duties(3, root(1), vec![duty(1337, 96, 2)])
+                .with_duties(4, root(2), vec![duty(1337, 130, 2)])
+                .with_proposers_v2(3, root(1), vec![proposer(1337, 97)]),
+        );
+        let mut service = DutiesService::new(node, vec![1337]);
+        service
+            .refresh_around(3, &fulu_config())
+            .await
+            .expect("refreshes");
+
+        assert!(service.holds_attesters(4));
+        assert!(!service.holds_proposers(4));
+    }
+
+    // ---- following dependent roots between refreshes (#827) -------------
+
+    /// A service holding epoch 3 and its lookahead, refreshed on a fulu chain
+    /// where every schedule of an epoch shares one root: `root(3)` for epoch 3
+    /// and `root(4)` for epoch 4.
+    async fn following(node: &Arc<MockBeaconNode>) -> DutiesService<MockBeaconNode> {
+        for (epoch, slot) in [(3, 96), (4, 130)] {
+            let epoch_root = root(epoch as u8);
+            node.set_duties(epoch, epoch_root, vec![duty(1337, slot, 2)]);
+            node.set_proposers_v2(epoch, epoch_root, vec![proposer(1337, slot + 1)]);
+            node.set_ptc_duties(epoch, epoch_root, vec![ptc_duty(1337, slot + 2)]);
+        }
+        let mut service = DutiesService::new(node.clone(), vec![1337]);
+        service
+            .refresh_around(3, &fulu_config())
+            .await
+            .expect("refreshes");
+        service.refresh_ptc(3).await.expect("ptc 3");
+        service.refresh_ptc(4).await.expect("ptc 4");
+        service
+    }
+
+    /// Roots that have not moved cost the one v2 request and nothing else.
+    #[tokio::test]
+    async fn unmoved_roots_cost_the_proposer_request_alone() {
+        let node = Arc::new(MockBeaconNode::new());
+        let mut service = following(&node).await;
+        let (attesters, ptc, v2) = (
+            node.duties_call_count(),
+            node.ptc_call_count(),
+            node.proposer_duties_v2_call_count(),
+        );
+
+        for epoch in [3, 4] {
+            let moved = service
+                .follow_dependent_root(epoch, true)
+                .await
+                .expect("checks");
+            assert!(!moved);
+        }
+
+        assert_eq!(node.duties_call_count(), attesters);
+        assert_eq!(node.ptc_call_count(), ptc);
+        assert_eq!(node.proposer_duties_v2_call_count(), v2 + 2);
+    }
+
+    /// The lookahead's root moving between two slots of an epoch, as a
+    /// one-slot reorg at the boundary moves it: the next check replaces the
+    /// attester, payload committee and proposer schedules, and reports the
+    /// attester move so the subscriptions are sent again.
+    #[tokio::test]
+    async fn a_moved_root_replaces_the_schedules_within_the_epoch() {
+        let node = Arc::new(MockBeaconNode::new());
+        let mut service = following(&node).await;
+
+        node.set_duties(4, root(9), vec![duty(1337, 140, 5)]);
+        node.set_proposers_v2(4, root(9), vec![proposer(1337, 141)]);
+        node.set_ptc_duties(4, root(9), vec![ptc_duty(1337, 142)]);
+        let moved = service
+            .follow_dependent_root(4, true)
+            .await
+            .expect("checks");
+
+        assert!(moved, "the attester schedule moved");
+        assert!(service.at_slot(130, 4).is_empty(), "the old duty is gone");
+        assert_eq!(service.at_slot(140, 4)[0].committee_index, 5);
+        assert!(service.proposer_at_slot(131, 4).is_none());
+        assert!(service.proposer_at_slot(141, 4).is_some());
+        assert!(service.ptc_at_slot(132, 4).is_empty());
+        assert_eq!(service.ptc_at_slot(142, 4).len(), 1);
+    }
+
+    /// The same for this epoch's schedules, which a reorg deeper than an epoch
+    /// moves: the slot after the check attests from the new schedule.
+    #[tokio::test]
+    async fn a_deep_reorg_replaces_this_epochs_attester_schedule() {
+        let node = Arc::new(MockBeaconNode::new());
+        let mut service = following(&node).await;
+
+        node.set_duties(3, root(8), vec![duty(1337, 100, 7)]);
+        node.set_proposers_v2(3, root(8), Vec::new());
+        assert!(
+            service
+                .follow_dependent_root(3, false)
+                .await
+                .expect("checks")
+        );
+
+        assert!(service.at_slot(96, 3).is_empty());
+        assert_eq!(service.at_slot(100, 3)[0].committee_index, 7);
+        assert!(
+            service.proposer_at_slot(97, 3).is_none(),
+            "this epoch's proposers follow the same root"
+        );
+    }
+
+    /// A node whose attester root never matches its v2 root, for whatever
+    /// reason, costs one attester refetch at most, not one every slot: on an
+    /// ethlambda node each is a full shuffle.
+    #[tokio::test]
+    async fn roots_that_disagree_without_moving_are_not_refetched_every_slot() {
+        let node = Arc::new(MockBeaconNode::new());
+        let mut service = following(&node).await;
+        node.set_proposers_v2(4, root(7), vec![proposer(1337, 131)]);
+
+        service
+            .follow_dependent_root(4, false)
+            .await
+            .expect("checks");
+        let after_first = node.duties_call_count();
+        for _ in 0..3 {
+            service
+                .follow_dependent_root(4, false)
+                .await
+                .expect("checks");
+        }
+
+        assert_eq!(node.duties_call_count(), after_first);
+        assert_eq!(service.at_slot(130, 4).len(), 1, "the schedule is kept");
+    }
+
+    /// A lookahead the epoch refresh failed to fetch is fetched by the next
+    /// check, rather than by the next epoch's first slot ahead of its block.
+    #[tokio::test]
+    async fn a_lookahead_the_refresh_missed_is_fetched_by_the_next_check() {
+        // No epoch 4 duties yet: the mock refuses the lookahead.
+        let node = Arc::new(
+            MockBeaconNode::new()
+                .with_duties(3, root(3), vec![duty(1337, 96, 2)])
+                .with_proposers_v2(3, root(3), Vec::new())
+                .with_proposers_v2(4, root(4), Vec::new()),
+        );
+        let mut service = DutiesService::new(node.clone(), vec![1337]);
+        service
+            .refresh_around(3, &fulu_config())
+            .await
+            .expect("this epoch");
+        assert!(!service.holds_attesters(4), "the lookahead failed");
+
+        node.set_duties(4, root(4), vec![duty(1337, 130, 2)]);
+        let moved = service
+            .follow_dependent_root(4, false)
+            .await
+            .expect("checks");
+
+        assert!(moved, "a first schedule is a move for the subscriptions");
+        assert_eq!(service.at_slot(130, 4).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn with_no_validators_no_root_is_checked() {
+        let node = Arc::new(MockBeaconNode::new());
+        let mut service = DutiesService::new(node.clone(), Vec::new());
+        assert!(!service.follow_dependent_root(4, true).await.expect("idles"));
+        assert_eq!(node.proposer_duties_v2_call_count(), 0);
+    }
+
     #[tokio::test]
     async fn refreshing_around_an_epoch_forgets_the_previous_ones_proposers() {
         let node = MockBeaconNode::new()
@@ -709,10 +1175,16 @@ mod tests {
             .with_proposers(4, root(2), vec![proposer(1337, 130)]);
         let mut service = DutiesService::new(Arc::new(node), vec![1337]);
 
-        service.refresh_around(3).await.expect("epoch 3");
+        service
+            .refresh_around(3, &Config::mainnet())
+            .await
+            .expect("epoch 3");
         assert!(service.proposer_at_slot(96, 3).is_some());
 
-        service.refresh_around(4).await.expect("epoch 4");
+        service
+            .refresh_around(4, &Config::mainnet())
+            .await
+            .expect("epoch 4");
         assert!(
             service.proposer_at_slot(96, 3).is_none(),
             "epoch 3's proposers must have been pruned"
@@ -732,7 +1204,10 @@ mod tests {
             vec![proposer(1337, 0), proposer(1337, 3)],
         );
         let mut service = DutiesService::new(Arc::new(node), vec![1337]);
-        service.refresh_proposers(0).await.expect("refreshes");
+        service
+            .refresh_proposers(0, ProposerDutiesVersion::V1)
+            .await
+            .expect("refreshes");
 
         assert!(
             service.proposer_at_slot(0, 0).is_none(),
@@ -748,7 +1223,10 @@ mod tests {
     async fn with_no_validators_no_proposer_duties_are_fetched() {
         let node = Arc::new(MockBeaconNode::new());
         let mut service = DutiesService::new(node.clone(), vec![]);
-        service.refresh_proposers(3).await.expect("no-op");
+        service
+            .refresh_proposers(3, ProposerDutiesVersion::V1)
+            .await
+            .expect("no-op");
         assert_eq!(node.proposer_duties_call_count(), 0);
     }
 
