@@ -806,7 +806,15 @@ A range answer comes off the canonical branch in ascending slot order, with
 empty slots skipped: `BlockRoots` holds one root per slot on the branch ending
 at the current head, so a sibling block at a slot the head does not descend from
 is never read. A root answer follows the order the roots were asked in, and
-leaves out any root this node does not hold.
+leaves out any root this node does not hold. A range whose `start_slot` is
+below the earliest canonical block this node holds, the anchor block, gets
+`RESOURCE_UNAVAILABLE`: no block below it was ever written, and an empty or
+partial answer would read as skipped slots. That block can sit below
+`Store::anchor_slot`, the checkpoint state's slot, when the slots between them
+were empty, and a range starting at it is served. The boundary is the lowest
+slot `BlockRoots` names, read back on each request, so it holds across a
+restart, and it is never above `Store::anchor_slot`. A range starting at or
+above it is answered as above.
 
 ### Context bytes
 
