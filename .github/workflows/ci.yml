@@ -93,6 +93,17 @@ jobs:
           cache-key: lint
           components: rustfmt, clippy
 
+      # Each lockfile against its own manifest, writing nothing: the root one
+      # and the standalone fuzz/, tooling/event-monitor/, tooling/heap-profile/
+      # and tooling/rpc_bench/ workspaces'. A version bump that left one
+      # lockfile's `ethlambda-*` entries behind fails here, before anything
+      # compiles, rather than in whichever later `--locked` build first reaches
+      # that workspace. The Makefile target lists the five. Lint skips only a
+      # change that is all documentation (see detect-changes), so any
+      # `Cargo.toml` or `Cargo.lock` change runs this check.
+      - name: Check Cargo.lock files
+        run: make check-cargo-lock
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -101,6 +112,12 @@ jobs:
       # `make lint` runs it too.
       - name: No build reads a docs-only path
         run: make inert-paths-check
+
+      # Dependency features must not change the default decode limits of the
+      # node's protobuf and JSON decoders. The Makefile target lists the flags
+      # it refuses.
+      - name: No dependency lifts a decoder's nesting limit
+        run: make prost-limit-check
 
       - name: Cargo check
         run: cargo check --locked --workspace --all-targets
@@ -213,9 +230,11 @@ jobs:
           cargo test -p ethlambda-types --lib --features preset-minimal
           cargo test -p ethlambda-state-transition --lib --features preset-minimal
 
-  # tooling/event-monitor declares its own [workspace] table, so both jobs above
-  # stop at the root members and never reach it. Hence its own job, and the
-  # `workspaces` input below pointing the cache at its target dir.
+  # tooling/event-monitor and tooling/heap-profile each declare their own
+  # [workspace] table, so both jobs above stop at the root members and never
+  # reach them. Hence their own job, and the `workspaces` input below pointing
+  # the cache at their target dirs. heap-profile must stay out of the root
+  # workspace: see its README.
   #
   # `--locked` so the committed Cargo.lock is actually enforced: without it
   # cargo silently resolves and rewrites the lockfile in CI, and a stale or
@@ -233,16 +252,30 @@ jobs:
         with:
           cache-key: tooling
           components: rustfmt, clippy
-          workspaces: tooling/event-monitor
+          workspaces: |
+            tooling/event-monitor
+            tooling/heap-profile
 
-      - name: Lint tooling
+      - name: Lint event-monitor
         working-directory: tooling/event-monitor
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Test tooling
+      - name: Test event-monitor
         working-directory: tooling/event-monitor
+        run: cargo test --locked
+
+      - name: Lint heap-profile
+        working-directory: tooling/heap-profile
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+
+      # Its end-to-end tests symbolize the test binary itself, and only run on
+      # Linux, which this runner is.
+      - name: Test heap-profile
+        working-directory: tooling/heap-profile
         run: cargo test --locked
 
   # The workspace suite in two halves; `CONSENSUS_CRATES` in the Makefile
@@ -306,7 +339,7 @@ jobs:
             exit 0
           fi
           status=0
-          for manifest in Cargo.toml tooling/event-monitor/Cargo.toml fuzz/Cargo.toml; do
+          for manifest in Cargo.toml tooling/event-monitor/Cargo.toml tooling/heap-profile/Cargo.toml fuzz/Cargo.toml; do
             if ! cargo +nightly-2026-06-21 update --dry-run -Z min-publish-age --manifest-path "$manifest" > cooldown.txt 2>&1; then
               # Drop the index/git refresh chatter so the excerpt is the actual error; %0A = newline in annotations
               msg=$(grep -v '^ *Updating ' cooldown.txt | head -20 | sed ':a;N;$!ba;s/\n/%0A/g')

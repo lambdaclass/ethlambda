@@ -1116,11 +1116,12 @@ mod tests {
     #[test]
     fn a_hostile_oversized_attnets_cannot_dominate_the_ranking() {
         // The honest peer claims one real subnet. The hostile peer claims none
-        // of them but pads its `attnets` with ~290 bytes of 0xFF, decoding to
-        // thousands of subnet ids no 8-subnet committee has. Unclamped, that
-        // raw count would outrank every honest peer forever.
+        // of them but pads its `attnets` with 100 bytes of 0xFF, decoding to
+        // 800 subnet ids no 8-subnet committee has. Unclamped, that raw count
+        // would outrank every honest peer forever. The padding stays well under
+        // EIP-778's 300-byte record limit, past which ethrex refuses to sign.
         let mut hostile_bits = vec![0u8; TEST_COMMITTEE_COUNT.div_ceil(8) as usize];
-        hostile_bits.extend(vec![0xffu8; 290]);
+        hostile_bits.extend(vec![0xffu8; 100]);
 
         let honest = record_with(|pairs| {
             set_attnets(pairs, &[3]);

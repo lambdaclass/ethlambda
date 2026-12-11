@@ -225,8 +225,12 @@ pub fn proposer_preferences_domain(
 }
 
 /// `now > slot_start + MAXIMUM_GOSSIP_CLOCK_DISPARITY`: the specification's
-/// `is_past_slot`.
+/// `is_past_slot`. A future slot is not a past one, checked first so a
+/// far-future slot's start time is never computed (consensus-specs #5895).
 pub(crate) fn is_past_slot(config: &Config, slot: Slot, now_ms: u64) -> bool {
+    if is_future_slot(config, slot, now_ms) {
+        return false;
+    }
     now_ms > slot_start_ms(config, slot).saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY)
 }
 
@@ -591,5 +595,31 @@ mod tests {
             proposer_preferences_domain(&config, root, 1),
             at(ForkName::Fulu)
         );
+    }
+
+    /// consensus-specs #5895: a future slot is never a past one, however far
+    /// ahead, and a slot the clock has left by more than the disparity is.
+    #[test]
+    fn a_far_future_slot_is_never_past() {
+        let config = Config {
+            genesis_time: 0,
+            ..Config::mainnet()
+        };
+        for slot in [1 << 63, u64::MAX] {
+            for now_ms in [0, config.slot_duration_ms, u64::MAX] {
+                assert!(!is_past_slot(&config, slot, now_ms), "{slot} {now_ms}");
+            }
+        }
+        let start_ms = 2 * config.slot_duration_ms;
+        assert!(!is_past_slot(
+            &config,
+            2,
+            start_ms + MAXIMUM_GOSSIP_CLOCK_DISPARITY
+        ));
+        assert!(is_past_slot(
+            &config,
+            2,
+            start_ms + MAXIMUM_GOSSIP_CLOCK_DISPARITY + 1
+        ));
     }
 }

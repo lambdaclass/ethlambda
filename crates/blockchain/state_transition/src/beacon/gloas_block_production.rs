@@ -240,7 +240,8 @@ pub fn pack_payload_attestations(
 /// The committee is `get_ptc(state, slot)`, so `state` must be within the
 /// window that function reads (the slot's epoch, the one after it, or one
 /// past `state`'s). Votes for another slot are skipped, and an aggregate that
-/// does not verify against `state` is dropped. The order is the data roots',
+/// does not verify against `state` is dropped, one at the point at infinity
+/// before it is verified (`bls_aggregate_signatures`, consensus-specs #5906). The order is the data roots',
 /// not a ranking: callers that must cap the count sort by seats themselves.
 pub fn aggregate_payload_attestations(
     state: &BeaconState,
@@ -287,7 +288,7 @@ pub fn aggregate_payload_attestations(
             let attestation = PayloadAttestation {
                 aggregation_bits,
                 data,
-                signature: bls::aggregate(&signatures).ok()?,
+                signature: bls::bls_aggregate_signatures(&signatures).ok().flatten()?,
             };
             let indexed = get_indexed_payload_attestation(state, &attestation, config).ok()?;
             is_valid_indexed_payload_attestation(state, &indexed).then_some((seats, attestation))
