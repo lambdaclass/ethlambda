@@ -1149,7 +1149,7 @@ mod tests {
         let mut moved = ethlambda_types::enr::EnrForkId::local();
         moved.fork_digest = [0xde, 0xad, 0xbe, 0xef];
         let discovery = server.discovery.as_ref().expect("discovery runs");
-        discovery.local_enr_writer().publish_fork_id(&moved);
+        discovery.local_enr_writer().publish_fork_id(&moved, None);
         save_served_enr(&server);
 
         let second = saved(&server).expect("saved");
@@ -1168,7 +1168,7 @@ mod tests {
         let mut moved = ethlambda_types::enr::EnrForkId::local();
         moved.fork_digest = fork_digest;
         let discovery = server.discovery.as_ref().expect("discovery runs");
-        discovery.local_enr_writer().publish_fork_id(&moved);
+        discovery.local_enr_writer().publish_fork_id(&moved, None);
     }
 
     /// A backend whose writes can be made to fail, as a full disk would make

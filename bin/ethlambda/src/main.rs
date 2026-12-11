@@ -242,6 +242,7 @@ struct DiscoveryWireEntries {
     subscription_subnets: HashSet<u64>,
     attestation_committee_count: u64,
     fork_id: ethlambda_types::enr::EnrForkId,
+    next_fork_digest: Option<ethlambda_types::beacon::primitives::ForkDigest>,
     custody_group_count: Option<u64>,
 }
 
@@ -714,6 +715,7 @@ async fn run_node(
                     subscription_subnets: subscribed_subnets,
                     attestation_committee_count,
                     fork_id: ethlambda_types::enr::EnrForkId::local(),
+                    next_fork_digest: None,
                     custody_group_count: None,
                 },
                 store,
@@ -847,6 +849,7 @@ async fn run_node(
                     attestation_committee_count:
                         ethlambda_p2p::beacon::constants::ATTESTATION_SUBNET_COUNT,
                     fork_id: params.fork_id,
+                    next_fork_digest: params.next_fork_digest,
                     // The count the custody set was computed for, which
                     // `MetaData` v3 also starts at. The record keeps it until
                     // a restart: a runtime raise reaches `MetaData` only.
@@ -888,6 +891,7 @@ async fn run_node(
         subscription_subnets: setup.discovery.subscription_subnets,
         attestation_committee_count: setup.discovery.attestation_committee_count,
         fork_id: setup.discovery.fork_id,
+        next_fork_digest: setup.discovery.next_fork_digest,
         custody_group_count: setup.discovery.custody_group_count,
     });
 

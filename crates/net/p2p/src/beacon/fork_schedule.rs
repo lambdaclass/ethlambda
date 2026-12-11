@@ -55,6 +55,9 @@ pub struct ForkSchedule {
     /// Never empty: the first entry is the genesis digest. Consecutive equal
     /// digests are merged, so each entry is a real change on the wire.
     entries: Vec<ScheduledDigest>,
+    /// Whether the chain schedules fulu, so whether its ENR carries `nfd`
+    /// ([`Self::enr_next_fork_digest`]).
+    fulu_scheduled: bool,
 }
 
 impl ForkSchedule {
@@ -89,7 +92,10 @@ impl ForkSchedule {
                 fork: config.fork_at_epoch(epoch),
             });
         }
-        Self { entries }
+        Self {
+            entries,
+            fulu_scheduled: config.fulu_fork_epoch != FAR_FUTURE_EPOCH,
+        }
     }
 
     /// Every scheduled digest, in activation order.
@@ -194,6 +200,27 @@ impl ForkSchedule {
                 next_fork_epoch: FAR_FUTURE_EPOCH,
             },
         }
+    }
+
+    /// The `nfd` ENR entry at `epoch` (fulu's `p2p-interface.md`, "Next fork
+    /// digest"): the digest of the next scheduled fork, a regular one or a
+    /// blob-parameters-only one, so the next entry of this schedule. With none
+    /// ahead, the type's default, the zero digest.
+    pub fn next_fork_digest(&self, epoch: Epoch) -> ForkDigest {
+        self.next_boundary_after(epoch)
+            .map_or_else(ForkDigest::default, |next| next.digest)
+    }
+
+    /// The `nfd` entry the ENR serves at `epoch`, [`Self::next_fork_digest`],
+    /// or `None` while the chain schedules no fulu: fulu's `p2p-interface.md`
+    /// adds it "once FULU_FORK_EPOCH is assigned any value other than
+    /// FAR_FUTURE_EPOCH", so before the fork as well as after it.
+    ///
+    /// One answer for the record built at startup and for every fork-schedule
+    /// pass after, so the first pass, at the startup epoch, has nothing to
+    /// re-sign.
+    pub fn enr_next_fork_digest(&self, epoch: Epoch) -> Option<ForkDigest> {
+        self.fulu_scheduled.then(|| self.next_fork_digest(epoch))
     }
 }
 
@@ -436,6 +463,51 @@ mod tests {
         let after = schedule.enr_fork_id(GLOAS);
         assert_eq!(after.fork_digest, schedule.digest_at(GLOAS));
         assert_eq!(after.next_fork_epoch, FAR_FUTURE_EPOCH);
+    }
+
+    #[test]
+    fn the_next_fork_digest_names_the_next_regular_or_bpo_boundary() {
+        let config = with_bpos();
+        let schedule = ForkSchedule::new(&config, gvr());
+        let digest = |epoch| compute_fork_digest(&config, gvr(), epoch);
+
+        // Before fulu, fulu's own digest; then each BPO's, then gloas's.
+        assert_eq!(schedule.next_fork_digest(FULU - 1), digest(FULU));
+        assert_eq!(schedule.next_fork_digest(FULU), digest(2_000));
+        assert_eq!(schedule.next_fork_digest(1_999), digest(2_000));
+        assert_eq!(schedule.next_fork_digest(2_000), digest(3_000));
+        assert_eq!(schedule.next_fork_digest(3_000), digest(GLOAS));
+        assert_eq!(schedule.next_fork_digest(GLOAS - 1), digest(GLOAS));
+        // Nothing is scheduled past gloas: the zero digest.
+        assert_eq!(schedule.next_fork_digest(GLOAS), [0u8; 4]);
+        assert_eq!(schedule.next_fork_digest(GLOAS + 1_000), [0u8; 4]);
+
+        // It is always the digest `eth2`'s `next_fork_*` point at.
+        for epoch in [FULU - 1, FULU, 2_000, 3_000, GLOAS - 1] {
+            let next = schedule.next_boundary_after(epoch).expect("a boundary");
+            assert_eq!(
+                schedule.enr_fork_id(epoch).next_fork_epoch,
+                next.activation_epoch
+            );
+            assert_eq!(schedule.next_fork_digest(epoch), next.digest);
+        }
+    }
+
+    #[test]
+    fn the_enr_carries_the_next_fork_digest_once_fulu_is_scheduled() {
+        let schedule = ForkSchedule::new(&with_bpos(), gvr());
+        for epoch in [0, FULU - 1, FULU, GLOAS] {
+            assert_eq!(
+                schedule.enr_next_fork_digest(epoch),
+                Some(schedule.next_fork_digest(epoch))
+            );
+        }
+
+        let no_fulu = fulu_then_gloas()
+            .with_fork_epoch(ForkName::Fulu, FAR_FUTURE_EPOCH)
+            .with_fork_epoch(ForkName::Gloas, FAR_FUTURE_EPOCH);
+        let schedule = ForkSchedule::new(&no_fulu, gvr());
+        assert_eq!(schedule.enr_next_fork_digest(10), None);
     }
 
     #[test]
