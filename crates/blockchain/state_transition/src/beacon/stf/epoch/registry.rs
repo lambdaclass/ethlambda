@@ -63,6 +63,8 @@ fn activation_churn_limit(state: &BeaconState, config: &Config) -> Result<u64> {
     }
 }
 
+// spec-ref: phase0/beacon-chain.md#process_registry_updates
+// spec-ref: deneb/beacon-chain.md#process_registry_updates
 /// Moves validators between activation and exit states.
 ///
 /// Three passes, and the order between them matters. The first marks

@@ -1,7 +1,7 @@
 # Peer discovery (discv5)
 
 ethlambda can find peers over
-[discv5](https://github.com/ethereum/devp2p/blob/master/discv5/discv5.md)
+[discv5](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5.md)
 instead of relying only on the static bootnode list. The implementation reuses
 [ethrex](https://github.com/lambdaclass/ethrex)'s discovery stack, with discv4
 disabled.

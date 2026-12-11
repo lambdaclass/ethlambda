@@ -1,0 +1,219 @@
+name: Fuzz
+
+# The fuzz harness in `fuzz/` (its own Cargo workspace and lockfile; see
+# `fuzz/README.md`). Two jobs:
+#
+# - `corpus-replay`, on every change that can affect a target: replays the
+#   committed seed corpus through every target on stable Rust, with the
+#   harness's lint and format checks. Deterministic and fast, so a crash
+#   found and fixed once cannot come back.
+# - `continuous-fuzz`, weekly and on demand: coverage-guided libFuzzer runs on
+#   nightly, uploading any crash it finds and the corpus it grew.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "fuzz/**"
+      - "crates/common/**"
+      - "crates/net/api/**"
+      - "crates/net/p2p/**"
+      - "crates/net/rpc/**"
+      - "crates/blockchain/state_transition/**"
+      - "crates/storage/**"
+      - "crates/validator/**"
+      - "Cargo.toml"
+      - ".cargo/config.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/fuzz.yml"
+  pull_request:
+    # The same list as `push`.
+    paths:
+      - "fuzz/**"
+      - "crates/common/**"
+      - "crates/net/api/**"
+      - "crates/net/p2p/**"
+      - "crates/net/rpc/**"
+      - "crates/blockchain/state_transition/**"
+      - "crates/storage/**"
+      - "crates/validator/**"
+      - "Cargo.toml"
+      - ".cargo/config.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    # Weekly, Sunday 03:00 UTC.
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Fuzz target to run (continuous-fuzz)"
+        required: false
+        type: choice
+        options:
+          - all
+          - ssz_roundtrip
+          - p2p_gossip_decode
+          - p2p_reqresp_decode
+          - rpc_parsers
+          - stf_block_fuzz
+          - stf_forkchoice_diff
+        default: all
+      duration_seconds:
+        description: "Seconds of fuzzing per target (1-1800)"
+        required: false
+        type: string
+        default: "120"
+
+permissions:
+  contents: read
+
+concurrency:
+  # One group per pull request; every other run (push, schedule, dispatch)
+  # gets its own, so two dispatches on `main` never cancel each other.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  corpus-replay:
+    name: Corpus replay (stable)
+    if: github.event_name != 'schedule'
+    runs-on: ${{ vars.ETHLAMBDA_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-key: fuzz-replay
+          components: clippy, rustfmt
+          workspaces: fuzz -> target
+
+      - name: Lint the harness
+        run: |
+          cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+          cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+
+      - name: Replay the seed corpus
+        run: cargo test --locked --manifest-path fuzz/Cargo.toml --profile release-fast
+
+  continuous-fuzz:
+    name: Continuous fuzzing (libFuzzer)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ vars.ETHLAMBDA_RUNNER || 'ubuntu-latest' }}
+    # Six targets at the 1800-second ceiling, plus the instrumented build.
+    timeout-minutes: 240
+    env:
+      # Pinned like every other toolchain here, so a weekly run is
+      # reproducible. cargo-fuzz needs nightly for its sanitizer flags.
+      FUZZ_TOOLCHAIN: nightly-2026-11-30
+      CARGO_FUZZ_VERSION: 0.13.1
+      # Scheduled runs have no inputs; these are their defaults.
+      TARGET_INPUT: ${{ inputs.target || 'all' }}
+      DURATION_INPUT: ${{ inputs.duration_seconds || '120' }}
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install the nightly toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
+
+      - name: Restore the build cache
+        uses: swatinem/rust-cache@v2.9.3
+        with:
+          key: fuzz-libfuzzer
+          workspaces: fuzz -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-fuzz
+        run: cargo "+$FUZZ_TOOLCHAIN" install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+
+      - name: Validate inputs
+        id: inputs
+        run: |
+          set -euo pipefail
+          all="ssz_roundtrip p2p_gossip_decode p2p_reqresp_decode rpc_parsers stf_block_fuzz stf_forkchoice_diff"
+          if ! [[ "$DURATION_INPUT" =~ ^[1-9][0-9]*$ ]] || [ "${#DURATION_INPUT}" -gt 4 ] || [ "$DURATION_INPUT" -gt 1800 ]; then
+            echo "::error::duration_seconds must be an integer from 1 to 1800, got '$DURATION_INPUT'"
+            exit 1
+          fi
+          if [ "$TARGET_INPUT" = "all" ]; then
+            targets="$all"
+          elif [[ " $all " == *" $TARGET_INPUT "* ]]; then
+            targets="$TARGET_INPUT"
+          else
+            echo "::error::unknown target '$TARGET_INPUT'"
+            exit 1
+          fi
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "duration=$DURATION_INPUT" >> "$GITHUB_OUTPUT"
+
+      - name: Build the instrumented targets
+        run: cargo "+$FUZZ_TOOLCHAIN" fuzz build --fuzz-dir fuzz
+
+      - name: Fuzz
+        env:
+          TARGETS: ${{ steps.inputs.outputs.targets }}
+          DURATION: ${{ steps.inputs.outputs.duration }}
+        run: |
+          set -uo pipefail
+          {
+            echo "## Fuzzing, ${DURATION}s per target"
+            echo
+            echo "| Target | Result | Runs |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          for target in $TARGETS; do
+            # New inputs go to a scratch corpus (the first directory), so the
+            # committed seeds are only read; the scratch one is uploaded below.
+            # `-max_len` above libFuzzer's default (the largest seed, at least
+            # 4096 bytes), so later-fork minimal states (over 10 KB) and the
+            # inputs grown from them stay reachable.
+            corpus="$RUNNER_TEMP/fuzz-corpus/$target"
+            mkdir -p "$corpus"
+            log="$RUNNER_TEMP/fuzz-$target.log"
+            if cargo "+$FUZZ_TOOLCHAIN" fuzz run --fuzz-dir fuzz "$target" "$corpus" "fuzz/corpus/$target" \
+                -- -max_total_time="$DURATION" -max_len=131072 > "$log" 2>&1; then
+              result="ok"
+            else
+              result="**crash**"
+              failed=1
+              echo "::error title=fuzz target $target failed::see the job log and the fuzz-artifacts upload"
+              tail -n 60 "$log"
+            fi
+            runs=$(grep -oE 'Done [0-9]+ runs' "$log" | tail -n 1 | grep -oE '[0-9]+' || echo "?")
+            echo "| \`$target\` | $result | $runs |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: fuzz-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+          overwrite: true
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload the grown corpus
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          overwrite: true
+          path: ${{ runner.temp }}/fuzz-corpus/
+          if-no-files-found: ignore
+          retention-days: 14

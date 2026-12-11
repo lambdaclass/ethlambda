@@ -17,6 +17,8 @@ pub fn run_backend_tests(backend: &dyn StorageBackend) {
     test_put_from_borrowed_bytes(backend);
     test_delete(backend);
     test_prefix_iterator(backend);
+    test_prefix_keys(backend);
+    test_first_at_or_after(backend);
     test_nonexistent_key(backend);
     test_contains(backend);
     test_read(backend);
@@ -25,6 +27,7 @@ pub fn run_backend_tests(backend: &dyn StorageBackend) {
     test_delete_range(backend);
     test_delete_range_then_put(backend);
     test_multiple_tables(backend);
+    test_snapshot_read_sees_what_a_read_sees(backend);
 }
 
 fn test_put_and_get(backend: &dyn StorageBackend) {
@@ -161,6 +164,45 @@ fn test_delete(backend: &dyn StorageBackend) {
     }
 }
 
+/// Over big-endian slot keys, as `BlockRoots` has them: the seek lands on
+/// the key itself when it is there, on the next one across any gap when it
+/// is not, and on nothing past the last key.
+fn test_first_at_or_after(backend: &dyn StorageBackend) {
+    let key = |slot: u64| slot.to_be_bytes().to_vec();
+    // Slots chosen so that byte order and numeric order would differ under a
+    // little-endian or a prefix-bound seek: 255 and 256 share no prefix.
+    let slots = [3u64, 255, 256, 1_000_000];
+    {
+        let mut batch = backend.begin_write().unwrap();
+        let rows = slots
+            .iter()
+            .map(|&slot| (key(slot), vec![slot as u8]))
+            .collect();
+        batch.put_batch(Table::BlockRoots, rows).unwrap();
+        batch.commit().unwrap();
+    }
+
+    let view = backend.begin_read().unwrap();
+    let found = |from: u64| {
+        view.first_at_or_after(Table::BlockRoots, &key(from))
+            .unwrap()
+            .map(|(found, value)| {
+                let slot = u64::from_be_bytes(found.as_ref().try_into().unwrap());
+                assert_eq!(&*value, &[slot as u8]);
+                slot
+            })
+    };
+    assert_eq!(found(0), Some(3));
+    assert_eq!(found(3), Some(3));
+    assert_eq!(found(4), Some(255));
+    assert_eq!(found(255), Some(255));
+    assert_eq!(found(256), Some(256));
+    assert_eq!(found(257), Some(1_000_000));
+    assert_eq!(found(1_000_000), Some(1_000_000));
+    assert_eq!(found(1_000_001), None);
+    assert_eq!(found(u64::MAX), None);
+}
+
 fn test_prefix_iterator(backend: &dyn StorageBackend) {
     // Write data with common prefix
     {
@@ -192,6 +234,41 @@ fn test_prefix_iterator(backend: &dyn StorageBackend) {
         assert_eq!(&*results[0].0, b"test_prefix:a");
         assert_eq!(&*results[1].0, b"test_prefix:b");
     }
+}
+
+fn test_prefix_keys(backend: &dyn StorageBackend) {
+    {
+        let mut batch = backend.begin_write().unwrap();
+        batch
+            .put_batch(
+                Table::DataColumns,
+                vec![
+                    (b"keys:b".to_vec(), vec![2; 8 * 1024]),
+                    (b"keys:a".to_vec(), vec![1; 16]),
+                    (b"keyz:a".to_vec(), b"other prefix".to_vec()),
+                    (b"key".to_vec(), b"shorter than the prefix".to_vec()),
+                ],
+            )
+            .unwrap();
+        batch.commit().unwrap();
+    }
+
+    let view = backend.begin_read().unwrap();
+    let keys: Vec<Box<[u8]>> = view
+        .prefix_keys(Table::DataColumns, b"keys:")
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    // The prefix iterator's keys, in the same ascending order, and nothing
+    // past the prefix: neither a longer key nor a shorter one sharing bytes.
+    let expected: Vec<Box<[u8]>> = vec![Box::from(&b"keys:a"[..]), Box::from(&b"keys:b"[..])];
+    assert_eq!(keys, expected);
+    assert_eq!(
+        view.prefix_keys(Table::DataColumns, b"none:")
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 fn test_nonexistent_key(backend: &dyn StorageBackend) {
@@ -351,4 +428,54 @@ fn test_multiple_tables(backend: &dyn StorageBackend) {
             Some(b"state".to_vec())
         );
     }
+}
+
+/// A snapshot view answers every read a plain view does, for data committed
+/// before it began. Nothing is written while it is held: the in-memory
+/// backend's views hold its read lock, so a commit would wait on the view.
+fn test_snapshot_read_sees_what_a_read_sees(backend: &dyn StorageBackend) {
+    {
+        let mut batch = backend.begin_write().unwrap();
+        batch
+            .put_batch(
+                Table::BlockRoots,
+                vec![
+                    (b"snap:a".to_vec(), b"first".to_vec()),
+                    (b"snap:b".to_vec(), vec![7; 8 * 1024]),
+                    (b"snaq:a".to_vec(), b"other prefix".to_vec()),
+                ],
+            )
+            .unwrap();
+        batch.commit().unwrap();
+    }
+
+    let plain = backend.begin_read().unwrap();
+    let snapshot = backend.begin_snapshot_read().unwrap();
+    for key in [&b"snap:a"[..], b"snap:b", b"snap:c"] {
+        assert_eq!(
+            snapshot.get(Table::BlockRoots, key).unwrap(),
+            plain.get(Table::BlockRoots, key).unwrap()
+        );
+    }
+    let entries = |view: &dyn crate::api::StorageReadView| -> Vec<crate::api::Entry> {
+        view.prefix_iterator(Table::BlockRoots, b"snap:")
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(entries(snapshot.as_ref()), entries(plain.as_ref()));
+    assert_eq!(entries(snapshot.as_ref()).len(), 2);
+    let keys: Vec<Box<[u8]>> = snapshot
+        .prefix_keys(Table::BlockRoots, b"snap:")
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(
+        snapshot
+            .first_at_or_after(Table::BlockRoots, b"snap:aa")
+            .unwrap()
+            .map(|(key, _)| key),
+        Some(Box::from(&b"snap:b"[..]))
+    );
 }

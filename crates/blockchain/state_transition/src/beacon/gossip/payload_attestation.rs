@@ -22,6 +22,7 @@ use std::num::NonZeroUsize;
 use ethlambda_storage::CacheKey;
 use lru::LruCache;
 
+use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
 use super::{IgnoreReason, Outcome, RejectReason, is_current_slot};
 use crate::beacon::bls;
 use crate::beacon::constants::DOMAIN_PTC_ATTESTER;
@@ -87,43 +88,71 @@ pub fn cheap_checks(
 /// The rules that need the voted block and the head state. Runs on a blocking
 /// thread.
 pub fn stateful_checks(store: &Store, message: &gloas::PayloadAttestationMessage) -> Outcome {
+    match stateful_checks_with(store, message, &mut VerifyNow) {
+        Ok(()) => Outcome::Accept,
+        Err(outcome) => outcome,
+    }
+}
+
+/// [`stateful_checks`] with the signature check collected rather than run,
+/// for the Beacon API to verify a whole batch's signatures together
+/// ([`super::signatures::settle`]). The signature is the message's last
+/// check, so an `Err` here is the exact verdict, except for a signature or
+/// key that does not decode, which the caller learns by running
+/// [`stateful_checks`] for it (see [`super::signatures`]).
+pub fn stateful_checks_unverified(
+    store: &Store,
+    message: &gloas::PayloadAttestationMessage,
+) -> Result<Unverified<()>, Outcome> {
+    let mut signatures = Collect::default();
+    stateful_checks_with(store, message, &mut signatures)?;
+    Ok(signatures.hold(()))
+}
+
+/// [`stateful_checks`], its signature check run by `signatures`; `Ok` is
+/// `Accept`.
+fn stateful_checks_with(
+    store: &Store,
+    message: &gloas::PayloadAttestationMessage,
+    signatures: &mut impl Signatures,
+) -> Result<(), Outcome> {
     let data = &message.data;
     let validator_index = message.validator_index;
     // [IGNORE] The voted block has been seen.
     let Some((block_slot, _)) = store.block_slot_and_state_root(&data.beacon_block_root) else {
-        return Outcome::Ignore(IgnoreReason::UnknownBlock);
+        return Err(Outcome::Ignore(IgnoreReason::UnknownBlock));
     };
     // [REJECT] The voted block passes validation: see the module documentation.
     match store.has_state(&data.beacon_block_root) {
         Ok(true) => {}
-        Ok(false) => return Outcome::Ignore(IgnoreReason::StateUnavailable),
-        Err(_) => return Outcome::Ignore(IgnoreReason::Internal),
+        Ok(false) => return Err(Outcome::Ignore(IgnoreReason::StateUnavailable)),
+        Err(_) => return Err(Outcome::Ignore(IgnoreReason::Internal)),
     }
     // [IGNORE] The voted block is at the assigned slot.
     if block_slot != data.slot {
-        return Outcome::Ignore(IgnoreReason::BlockNotAtSlot);
+        return Err(Outcome::Ignore(IgnoreReason::BlockNotAtSlot));
     }
 
     // The committee is read off the head state, as the specification says.
     // `head` is the root alone: `beacon_head` would decode the whole head block
     // for a slot nothing here reads.
     let Ok(head_root) = store.head() else {
-        return Outcome::Ignore(IgnoreReason::Internal);
+        return Err(Outcome::Ignore(IgnoreReason::Internal));
     };
     let Some(state) = store.cached_state(CacheKey::BlockState(head_root)) else {
-        return Outcome::Ignore(IgnoreReason::StateUnavailable);
+        return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     };
     // [REJECT] The validator index is valid.
     let Ok(validator) = state.validator(validator_index) else {
-        return Outcome::Reject(RejectReason::UnknownValidator);
+        return Err(Outcome::Reject(RejectReason::UnknownValidator));
     };
     // [REJECT] The validator is a member of the payload timeliness committee.
     // A slot the head's committee window cannot answer is not the sender's fault.
     let Ok(ptc) = get_ptc(&state, data.slot, &store.config()) else {
-        return Outcome::Ignore(IgnoreReason::PtcUnavailable);
+        return Err(Outcome::Ignore(IgnoreReason::PtcUnavailable));
     };
     if !ptc.contains(&validator_index) {
-        return Outcome::Reject(RejectReason::NotInPtc);
+        return Err(Outcome::Reject(RejectReason::NotInPtc));
     }
     // [REJECT] The signature is valid.
     let domain = get_domain(
@@ -136,10 +165,11 @@ pub fn stateful_checks(store: &Store, message: &gloas::PayloadAttestationMessage
         index: validator_index,
         pubkey: validator.pubkey,
     };
-    if !bls::verify(&validator, signing_root, &message.signature) {
-        return Outcome::Reject(RejectReason::BadSignature);
-    }
-    Outcome::Accept
+    // `bls::verify`'s check.
+    signatures.check(
+        bls::SignatureSet::single(&validator, signing_root, &message.signature),
+        Outcome::Reject(RejectReason::BadSignature),
+    )
 }
 
 /// [`cheap_checks`] then [`stateful_checks`], for callers with no reason to

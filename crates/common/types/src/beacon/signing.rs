@@ -7,7 +7,9 @@
 //! a message, such as a validator client, can reach them without taking on that
 //! crate's `blst`, `c-kzg` and RocksDB dependencies.
 
-use crate::beacon::constants::{DOMAIN_APPLICATION_BUILDER, DOMAIN_DEPOSIT};
+use crate::beacon::constants::{
+    DOMAIN_APPLICATION_BUILDER, DOMAIN_BUILDER_REQUEST_AUTH, DOMAIN_DEPOSIT,
+};
 use crate::beacon::containers::shared::{Fork, SigningData};
 use crate::beacon::fork_digest::compute_fork_data_root;
 use crate::beacon::preset;
@@ -84,6 +86,19 @@ pub fn compute_builder_domain(genesis_fork_version: Version) -> Domain {
     compute_domain(DOMAIN_APPLICATION_BUILDER, genesis_fork_version, Root::ZERO)
 }
 
+/// The domain a proposer signs a `BuilderRequestAuth` under: builder-specs'
+/// `compute_domain(DOMAIN_BUILDER_REQUEST_AUTH)`, so the genesis fork version
+/// and a zero validators root, exactly as [`compute_builder_domain`] builds
+/// its own. One authorization therefore verifies whatever fork the chain is
+/// in.
+pub fn compute_builder_request_auth_domain(genesis_fork_version: Version) -> Domain {
+    compute_domain(
+        DOMAIN_BUILDER_REQUEST_AUTH,
+        genesis_fork_version,
+        Root::ZERO,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +112,19 @@ mod tests {
             hex::decode("00000001f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a9")
                 .unwrap();
         assert_eq!(compute_builder_domain([0, 0, 0, 0]).to_vec(), expected);
+    }
+
+    /// The same fork data root as the builder domain above, behind
+    /// `0x0B000001`.
+    #[test]
+    fn the_mainnet_builder_request_auth_domain_is_the_builder_domain_retyped() {
+        let expected =
+            hex::decode("0b000001f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a9")
+                .unwrap();
+        assert_eq!(
+            compute_builder_request_auth_domain([0, 0, 0, 0]).to_vec(),
+            expected
+        );
     }
 
     #[test]

@@ -918,6 +918,7 @@ fn persist_import(
         suggested_fee_recipient: None,
         graffiti: None,
         gas_limit: None,
+        builder_config: None,
     };
     // How to put `definitions` back if the save below fails.
     //
@@ -928,22 +929,26 @@ fn persist_import(
     // signing. A validator the operator believes was never imported is exactly
     // the kind that ends up running in two places, which no local record can
     // see.
+    // Boxed: an entry carries its builder configuration, which makes it
+    // much larger than the empty `Appended`.
     enum Undo {
         Appended,
         Replaced {
             index: usize,
-            previous: ValidatorDefinition,
+            previous: Box<ValidatorDefinition>,
         },
     }
 
     let undo = match position {
         Some(index) => {
-            // A re-imported key keeps the fee recipient, graffiti and gas
-            // limit its entry held: only the keystore and password move.
+            // A re-imported key keeps the fee recipient, graffiti, gas limit
+            // and builder configuration its entry held: only the keystore and
+            // password move.
             let definition = definition.with_overrides_of(&definitions.0[index]);
+            let previous = std::mem::replace(&mut definitions.0[index], definition);
             Undo::Replaced {
                 index,
-                previous: std::mem::replace(&mut definitions.0[index], definition),
+                previous: Box::new(previous),
             }
         }
         None => {
@@ -974,7 +979,7 @@ fn persist_import(
                 Undo::Appended => {
                     definitions.0.pop();
                 }
-                Undo::Replaced { index, previous } => definitions.0[index] = previous,
+                Undo::Replaced { index, previous } => definitions.0[index] = *previous,
             }
             restore(&overwritten).inspect_err(|undo| {
                 tracing::error!(%undo, "Could not put a keystore whose entry failed to save back")
@@ -1628,6 +1633,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: Some("kept".to_string()),
             gas_limit: None,
+            builder_config: None,
         };
         let mut definitions = ValidatorDefinitions(vec![existing.clone()]);
 
@@ -1873,6 +1879,7 @@ mod tests {
             suggested_fee_recipient: Some(suggested_fee_recipient.to_string()),
             graffiti: Some("kept".to_string()),
             gas_limit: Some(30_000_000),
+            builder_config: None,
         }
     }
 
@@ -2097,6 +2104,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         });
         definitions.save(other.path()).expect("saves");
         let app = router(
@@ -2161,6 +2169,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }])
         .save(dir.path())
         .expect("saves");
@@ -2224,6 +2233,7 @@ mod tests {
                 suggested_fee_recipient: None,
                 graffiti: None,
                 gas_limit: None,
+                builder_config: None,
             });
             held.push(hex);
         }
@@ -2392,6 +2402,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         };
         ValidatorDefinitions(vec![previous.clone()])
             .save(dir.path())
@@ -2467,6 +2478,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         };
         ValidatorDefinitions(vec![previous.clone()])
             .save(dir.path())
@@ -2526,6 +2538,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         };
         ValidatorDefinitions(vec![previous.clone()])
             .save(dir.path())
@@ -2566,6 +2579,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }
     }
 

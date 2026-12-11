@@ -86,6 +86,7 @@ pub(super) fn weigh_with_totals(
     )
 }
 
+// spec-ref: altair/beacon-chain.md#process_inactivity_updates
 /// Updates every eligible validator's inactivity score from its previous
 /// epoch's timely-target participation.
 ///
@@ -408,6 +409,7 @@ pub fn process_participation_flag_updates(state: &mut BeaconState) -> Result<()>
     Ok(())
 }
 
+// spec-ref: altair/beacon-chain.md#process_sync_committee_updates
 /// Rotates in the next sync committee at each sync committee period boundary.
 ///
 /// Only fires once every [`preset::EPOCHS_PER_SYNC_COMMITTEE_PERIOD`] epochs;

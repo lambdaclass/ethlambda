@@ -18,7 +18,7 @@ use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::{Epoch, ForkDigest};
 use ethlambda_types::time::unix_now_ms;
 use libp2p::gossipsub::IdentTopic;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use super::BeaconWire;
 use super::topics::{self, BeaconTopics};
@@ -159,6 +159,30 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
         {
             kept.push(existing.swap_remove(index));
             continue;
+        }
+        // The subscription filter gates this node's own joins, and its list
+        // is built at startup for a clock that only moves forward: a digest
+        // the clock has stepped back to may not be on it. Joining it unlisted
+        // would be refused by gossipsub while everything below records it as
+        // held and leaves the digests the node was on, so it is listed first.
+        let every_topic = topics::every_topic(
+            entry.fork,
+            entry.digest,
+            wire.config.attestation_subnet_count,
+        );
+        let listed = server.subscription_allowlist.list(every_topic);
+        if listed > 0 {
+            warn!(
+                fork_digest = %hex::encode(entry.digest),
+                fork = entry.fork.as_str(),
+                activation_epoch = entry.activation_epoch,
+                epoch,
+                listed,
+                "Joining a fork digest that was not on the subscription allowlist: the clock \
+                 has moved back to before the digests listed at startup. Listed it; peers' \
+                 earlier subscriptions under it were dropped, so its meshes fill as peers \
+                 connect or subscribe again"
+            );
         }
         let joined = BeaconTopics::for_fork(
             entry.fork,
@@ -325,6 +349,57 @@ mod tests {
         assert_eq!(
             delay_until_epoch(&config, genesis, 1, genesis * 1000 + 2 * epoch_ms),
             Duration::ZERO
+        );
+    }
+
+    /// A clock stepped back to before the digests listed at startup has the
+    /// rollover join one the subscription filter does not list. It is listed
+    /// first: gossipsub would refuse the joins otherwise, while the node
+    /// recorded them as held and left the topics it was on.
+    #[tokio::test]
+    async fn a_digest_the_clock_steps_back_to_is_listed_before_it_is_joined() {
+        use crate::subscription_filter::Allowlist;
+
+        let config = config();
+        let mut server = unconnected_beacon_server(config.clone(), 0).await;
+        let schedule = server.wire.beacon().expect("beacon").schedule.clone();
+        let gloas = schedule.current_at(GLOAS + 10);
+        let bpo = schedule.current_at(BPO + 10);
+        let subnets = config.attestation_subnet_count;
+        // What a node started well into gloas lists, cut down to gloas's own
+        // digest: the one before it is not what this test steps back to.
+        server.subscription_allowlist =
+            Allowlist::of(topics::every_topic(gloas.fork, gloas.digest, subnets));
+        apply(&mut server, GLOAS + 10);
+        assert_eq!(digests(&server), (gloas.digest, vec![]));
+        let block_under = |digest| topics::topic_name(digest, "beacon_block");
+        assert!(
+            !server
+                .subscription_allowlist
+                .contains(&block_under(bpo.digest))
+        );
+
+        // Back across two boundaries, to an epoch only the BPO digest holds.
+        apply(&mut server, BPO + 10);
+        assert_eq!(digests(&server), (bpo.digest, vec![]));
+        let wire = server.wire.beacon().expect("beacon");
+        assert!(!wire.topics.topics.is_empty());
+        for topic in &wire.topics.topics {
+            assert!(
+                server
+                    .subscription_allowlist
+                    .contains(topic.hash().as_str()),
+                "{topic} was joined unlisted"
+            );
+        }
+        // The subnets joined on demand under that digest are listed with it.
+        let last_attnet = topics::attestation_topic_name(bpo.digest, subnets - 1);
+        assert!(server.subscription_allowlist.contains(&last_attnet));
+        // Nothing is taken off the list: gloas's digest comes back.
+        assert!(
+            server
+                .subscription_allowlist
+                .contains(&block_under(gloas.digest))
         );
     }
 

@@ -263,8 +263,15 @@ from the Beacon API, and no other way.
   so a factor of 100 is parity). The local build wins a tie, and
   `shouldOverrideBuilder` from the execution client is honored. With no
   execution client, or a failed local build, the best viable bid is taken.
-- **What it does not do:** the `builders` entries are decoded and ignored, so
-  no builder is asked for a bid over HTTP and no `Eth-Builder-Url` is returned.
+- **What it does not do:** the `builders` entries are decoded and not
+  consulted, so no builder is asked for a bid over HTTP and no
+  `Eth-Builder-Url` is returned (tracked in issue #929). The validator client
+  side is done: `ethlambda validator` resolves each key's builder configuration
+  (keymanager `builder_config`) and sends every builder in it with the
+  proposer's `SignedBuilderRequestAuth` for the slot, so a beacon node that does
+  ask builders gets what it needs, and this one will once #929 lands. Its
+  `builder_preferences` forwarding is served (`POST
+  /eth/v1/validator/builder_preferences`).
   Gossip bids are not filtered by `builder_pubkeys` either, since the Beacon API
   puts that list on each entry and it governs only that entry's own bid.
   `Eth-Consensus-Block-Value` stays `0`, because the consensus reward is not
@@ -280,6 +287,23 @@ from the Beacon API, and no other way.
   API client is a separate crate with its own failure modes and timeouts, and
   is left for a later phase for gloas. Fulu's builder API (MEV-Boost) is now
   served (`produceBlockV3` and `blinded_blocks`); gloas's is not.
+
+## `builder_preferences`: only publicly routable builders by default
+
+- **The specification:** `POST /eth/v1/validator/builder_preferences` has the
+  beacon node submit each entry to the builder its `url` names, and answer
+  `200` when every one was accepted.
+- **ethlambda:** the same, within an egress policy: a builder whose host
+  resolves to any address that is not publicly routable (loopback, private,
+  link-local, shared, documentation and other reserved ranges, IPv6 forms
+  embedding one) fails that entry, unless the node runs with
+  `--allow-private-builder-urls`. A URL with credentials, a query or a
+  fragment fails too, redirects are not followed, and a submission is bounded
+  in concurrency and time (see [rpc.md](./rpc.md#builder-preferences)).
+- **Why:** the URLs come from the request, so without the check a caller could
+  have the node open connections into its own network (cloud metadata
+  services, admin ports). Builders on public networks are unaffected; a devnet
+  opts in.
 
 ## Builder bids: the fee recipient is not checked
 
@@ -450,18 +474,19 @@ from the Beacon API, and no other way.
   the market's lock, and the limit holds however many of one builder's bids
   are in validation at once. A configurable minimum increment is a follow-up.
 
-## `skip_randao_verification` is ignored
+## `skip_randao_verification` takes no value
 
-- **The specification:** `produceBlockV4`'s `skip_randao_verification` lets a
-  caller skip the node's check of `randao_reveal`; when it is set, the reveal
-  must be the point at infinity.
-- **ethlambda:** the parameter is accepted and not honored. The block's state
-  root comes from running it through the state transition, which verifies the
-  reveal, so the endpoint checks the reveal against the slot's proposer up front
-  and answers `400` (`invalid randao_reveal`) for one that does not verify,
-  infinity included.
-- **Consequence:** a caller cannot get a block without a real reveal. Every
-  caller this client knows of (including its own validator client) sends one.
+- **The specification:** `produceBlockV3`'s and `produceBlockV4`'s
+  `skip_randao_verification` lets a caller skip the node's check of
+  `randao_reveal`; when it is set, the reveal must be the point at infinity.
+- **ethlambda:** honored, read the way Lighthouse reads it: the flag is
+  present without a value (`?skip_randao_verification` or
+  `?skip_randao_verification=`), and the reveal must then be the point at
+  infinity, which is not verified. A value (`=true` included) is a `400`
+  rather than a guess, and so is the flag with a real reveal, which would
+  otherwise produce a block against a reveal nothing checked. Without the flag
+  the reveal is checked against the slot's proposer up front, a `400`
+  (`invalid randao_reveal`) when it does not verify.
 
 ## A pre-gloas head counts as FULL in `attestation_data.index`
 
@@ -471,8 +496,10 @@ from the Beacon API, and no other way.
   which a pre-gloas block is.
 - **ethlambda:** at a gloas slot `data.index` is `0` when the head block is from
   the requested slot, `1` when fork choice holds the head's payload as FULL
-  (`Store::head_payload_status`, or one `get_head_node` walk when none is
-  recorded), and `1` for a pre-gloas head, the same boundary rule
+  (the status recorded for the head root the answer names,
+  `Store::payload_status_of_head`, or one `get_head_node` walk when none is
+  recorded for it, whose status counts only if it still picks that root;
+  otherwise `0`), and `1` for a pre-gloas head, the same boundary rule
   [fork choice applies](#the-fulu-to-gloas-fork-choice-boundary). So the first
   gloas slots vote for the last fulu block's payload.
 - **Why:** the vote should name the node fork choice itself walks to, and
@@ -509,38 +536,25 @@ when the head lags a period boundary, from a copy advanced across it.
   so this refuses rather than add a historical state lookup to a duty
   endpoint (`sync_duties`, `crates/net/rpc/src/beacon/validator.rs`).
 
-## `block_id` cannot name `genesis`, and `state_id` cannot be a state root
+## The anchor's own slot resolves through the named roots
 
-Two id forms the Beacon API defines return `404` here.
+`Table::BlockRoots` is the slot-to-root index every slot lookup reads, and
+`Store::update_checkpoints` is its only writer. That writer computes its delta
+by walking from the old head to the new one (`block_root_index_changes`,
+`crates/storage/src/store.rs`) and returns early when the two are the same
+root, which is exactly the situation at bootstrap: `Store::init_beacon` seeds
+`KEY_HEAD` with the anchor. `Store::index_beacon_anchor` writes the anchor's
+row at bootstrap now, but a directory bootstrapped before it existed has none.
 
-- **`genesis`, on either id.** `Table::BlockRoots` is the slot-to-root index
-  every slot lookup reads, and `Store::update_checkpoints` is its only writer.
-  That writer computes its delta by walking from the old head to the new one
-  (`block_root_index_changes`, `crates/storage/src/store.rs`) and returns early
-  when the two are the same root, which is exactly the situation at bootstrap:
-  `Store::init_beacon` seeds `KEY_HEAD` with the anchor. So the anchor's own
-  slot is never written to that index, on either chain, and a
-  checkpoint-synced directory has no genesis block to serve in any case.
-  `BlockId::Genesis` refuses outright rather than resolving to the anchor and
-  calling that genesis.
-- **A `state_id` given as a `0x…` root.** That id is a *state* root, and states
-  are stored keyed by **block** root (`Store::get_state`) with no reverse
-  index. Refusing is better than answering with a state that is right only when
-  the two roots happen to coincide. The refusal names the ids that do work.
-
-**The anchor's own slot is not among these.** It is missing from `BlockRoots`
-for the reason above, but it is the slot `checkpoint_sync.rs` asks a peer for
-immediately after reading that peer's finalized state, so a `404` there would
-make this node unusable as a checkpoint-sync source for any client.
+That slot is the one `checkpoint_sync.rs` asks a peer for immediately after
+reading that peer's finalized state, so a `404` there would make this node
+unusable as a checkpoint-sync source for any client.
 `anchored_root_at_slot` (`crates/net/rpc/src/shared/block_id.rs`) covers it: on
 an index miss it tries the roots the store can name (finalized, justified,
-head) and accepts one only when `Store::block_entry` confirms that root's block
-really sits at the slot asked for. A slot the store holds nothing at still
-answers `404`, since no candidate matches.
-
-This was found by running a mainnet follower and pointing a second one at its
-API: before the fallback existed, the second died with `peer served no block at
-the anchor slot 15265888`.
+head) and accepts one only when the root's block really sits at the slot asked
+for. A slot the store holds nothing at still answers `404`, since no candidate
+matches. `genesis` resolves only to a real slot-0 block, never to an anchor
+past genesis.
 
 ## The inactivity-leak check runs once per epoch step, not once per validator
 
@@ -817,6 +831,28 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
 - **Consequence:** one KZG batch over the custody columns per `getBlobsV2`
   hit, on the blocking pool, between the answer and publication.
 
+## Only a supernode reconstructs data columns
+
+- **The specification:** fulu `das-core.md`, "Reconstruction and
+  cross-seeding": any node that has obtained at least half of a block's
+  columns SHOULD reconstruct the rest, and MUST expose a rebuilt column as if
+  received over the network, sending it to its topic mesh when subscribed to
+  the column's subnet.
+- **ethlambda:** only a node whose custody set is every column
+  (`custody_columns.len() == NUMBER_OF_COLUMNS`: `--supernode`, a
+  `--custody-group-count` of `NUMBER_OF_CUSTODY_GROUPS`, or validators that
+  raised it there) reconstructs (`crates/blockchain/src/beacon_reconstruction.rs`).
+  A node custodying 64 to 127 columns never does, though it may hold half of a
+  block's columns. Rebuilt columns are also checked before they leave, as
+  columns built from the execution client's blobs are (see above).
+- **Why:** such a node is subscribed to its own custody subnets only, so most
+  of what it rebuilt would be columns it neither stores nor can send to a
+  mesh, and the recovery (a few hundred milliseconds of CPU per block with
+  blobs) would buy it nothing it samples.
+- **Consequence:** on a network short of supernodes, a column whose every
+  custodian missed it is recovered only by the supernodes that hold half the
+  block, not also by the larger custody sets.
+
 ## `forkchoiceUpdated` for a gloas head
 
 - The head hash follows the head node: `bid.block_hash` for a FULL head,
@@ -1017,3 +1053,80 @@ signature, whichever way the node answered. Three departures:
 - **Until:** Lighthouse's `ValidatorAttestationDataQuery` makes
   `committee_index` optional. The gloas query can then omit it again, as the
   Beacon API asks.
+
+## `/eth/v1/beacon/blobs` with too few columns is a `404`
+
+- **Beacon API:** after fulu "only supernodes (which custody all data columns)
+  are required to return blobs", and nodes "may implement blob reconstruction
+  logic". The specification names no status for a node that cannot.
+- **ethlambda:** blobs are rebuilt from the verified data columns held for the
+  block (`ethlambda_state_transition::beacon::blob_recovery`): straight from
+  columns `0..64` when all are held, by Reed-Solomon recovery from any 64
+  distinct columns otherwise, each blob checked against its commitment. With
+  fewer than `NUMBER_OF_COLUMNS / 2` distinct verified columns the answer is a
+  `404`. A deneb or electra block with blobs is a `404` too: blob sidecars from
+  before fulu are not retained. A block committing to no blobs, or to none of
+  the hashes asked for, is `200 []`.
+- **Why:** a committed blob this node cannot produce is not available here,
+  and an empty list would claim the block has none. Nothing is fetched from
+  peers to answer, and no blob is stored beside the columns.
+
+## `/eth/v1/beacon/headers`: one flag pair for every entry, and a `503` while the index is built
+
+- **Beacon API:** the response carries one `execution_optimistic` and one
+  `finalized` for a list of headers, without saying how entries combine.
+- **ethlambda:** `execution_optimistic` is set when any entry is optimistic,
+  and `finalized` when every entry is finalized (so `false` for an empty list).
+  The list reads the all-branch `beacon_api/v1/` slot and parent index; over a
+  directory written before that index existed, or one an older build wrote
+  blocks into after it was indexed (detected at startup), it is a `503` until
+  the background backfill has visited every block, rather than an answer that
+  could leave blocks out.
+
+## The fork-choice debug routes read a published snapshot
+
+- **Beacon API:** `/eth/v2/debug/fork_choice` and `/eth/v2/debug/beacon/heads`
+  describe "all current fork choice context".
+- **ethlambda:** they describe the fork choice as the chain actor's last
+  successful head computation left it: a snapshot published after each one,
+  so votes counted since are not in it until the next (a tick or block
+  arrival away). Before the first head computation the routes are a `503`.
+  Each node's justified and finalized checkpoints are its block's post-state
+  checkpoints, recorded at import; for a block imported before a restart they
+  are read from its state the first time a request needs them, and recorded.
+  The deprecated `/eth/v1/debug/fork_choice` is one node per block, which for a
+  gloas block is its `pending` node (its whole subtree's weight, and the bid's
+  `parent_block_hash` and that payload's validity).
+- **Why:** reading the cached weights directly can rebuild them from every
+  latest message while holding the lock the head computation needs; a
+  snapshot copies them once per head computation and serves any number of
+  readers.
+
+## `GET /eth/v2/beacon/pool/attestations` is versioned by the slot asked for
+
+- **Beacon API:** one `version` for the whole list.
+- **ethlambda:** the version is the fork of the `slot` filter, or of the
+  current slot without one, and every attestation is served in that fork's
+  container. The pool takes votes from electra on only, so an earlier fork's
+  answer is empty. `committee_index` filters by the committee each vote was
+  pooled under, never `data.index`. Each entry is the best aggregate of its
+  data and committee (the pooled votes aggregated, or a better-covered
+  recorded aggregate), not the individual votes.
+
+## The light-client and reward routes are not served
+
+- **Beacon API:** four light-client routes
+  (`/eth/v1/beacon/light_client/bootstrap/{block_root}`, `.../updates`,
+  `.../finality_update`, `.../optimistic_update`) and three reward routes
+  (`/eth/v1/beacon/rewards/blocks/{block_id}`,
+  `/eth/v1/beacon/rewards/attestations/{epoch}`,
+  `/eth/v1/beacon/rewards/sync_committee/{block_id}`).
+- **ethlambda:** none of the seven is routed (a `404`).
+- **Why:** light-client products (bootstraps, best updates per period, the
+  latest finality and optimistic updates, with their Merkle branches) have to
+  be captured and persisted while the states they come from are held; handlers
+  built from whatever states happen to remain would misreport availability.
+  Rewards need per-component reporting from inside the state transition
+  (proposer rewards per operation, ideal and actual attestation rewards, sync
+  participant rewards apart from the proposer's), not before-and-after balance
+  differences. Both are separate pieces of work.

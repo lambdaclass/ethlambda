@@ -10,11 +10,13 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
-axum = "0.8.1"
+# `http2` serves HTTP/2 over cleartext (h2c) beside HTTP/1.1 on every port;
+# `h2` is already in the lockfile through `reqwest`.
+axum = { version = "0.8.1", features = ["http2"] }
 # Peer-id validation for /eth/v1/node/peers/{peer_id}; already in the tree
 # through libp2p, which this crate does not depend on.
 bs58 = "0.5.1"
-tokio = { workspace = true, features = ["macros", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
 tokio-util.workspace = true
 ethlambda-blockchain.workspace = true
 ethlambda-engine.workspace = true
@@ -32,8 +34,16 @@ serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true
 tracing.workspace = true
-jemalloc_pprof.workspace = true
+# `/debug/jemalloc/heap`: jemalloc's `prof.dump` writes to a file path.
+tikv-jemalloc-ctl.workspace = true
+tempfile = "3"
 reqwest.workspace = true
+# The builder preferences clients' shared TLS configuration
+# (`beacon::builder_preferences::BUILDER_TLS`), at the versions reqwest is
+# built with: all three are in the lockfile through it already.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
 thiserror.workspace = true
 futures-util = "0.3"
 
@@ -45,3 +55,5 @@ ethlambda-types.workspace = true
 libssz-types.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# `http2` for the h2c test of `serve`.
+reqwest = { workspace = true, features = ["http2"] }

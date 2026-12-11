@@ -4,8 +4,10 @@
 //! The Beacon API defines only the POST form, so a builder list is a request
 //! with a body rather than a query string.
 
+use std::collections::HashSet;
+
 use axum::{
-    Router,
+    Extension, Router,
     body::Bytes,
     extract::{Path, State},
     response::{IntoResponse, Response},
@@ -20,17 +22,22 @@ use ethlambda_types::beacon::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::beacon::{ApiError, blocks::is_finalized, states::load};
+use crate::beacon::{
+    ApiError, admission::RpcAdmission, body_response, states::null_as_empty, to_json_bytes,
+};
+use crate::shared::state_id::resolve;
 
 pub(crate) fn routes() -> Router<Store> {
-    Router::new().route(
-        "/eth/v1/beacon/states/{state_id}/builders",
-        post(post_builders),
-    )
+    Router::new()
+        .route(
+            "/eth/v1/beacon/states/{state_id}/builders",
+            post(post_builders),
+        )
+        .route_layer(axum::middleware::from_fn(super::json_only))
 }
 
 /// `api.yaml#BuilderStatus`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BuilderStatus {
     Pending,
     Active,
@@ -44,6 +51,10 @@ impl BuilderStatus {
             Self::Active => "active",
             Self::Exited => "exited",
         }
+    }
+
+    fn bit(self) -> u8 {
+        1 << self as u8
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -74,21 +85,44 @@ impl BuilderId {
         }
         text.parse().map(Self::Index).map_err(|_| invalid())
     }
+}
+
+/// The ids a request names, as two sets, so the registry is filtered in one
+/// pass with a constant-time test per builder, whatever the number of ids.
+#[derive(Default)]
+struct Selection {
+    indices: HashSet<u64>,
+    pubkeys: HashSet<BlsPubkey>,
+}
+
+impl Selection {
+    fn of(ids: Vec<BuilderId>) -> Self {
+        let mut selection = Self::default();
+        for id in ids {
+            match id {
+                BuilderId::Index(index) => selection.indices.insert(index),
+                BuilderId::Pubkey(pubkey) => selection.pubkeys.insert(pubkey),
+            };
+        }
+        selection
+    }
+
+    fn is_empty(&self) -> bool {
+        self.indices.is_empty() && self.pubkeys.is_empty()
+    }
 
     fn selects(&self, index: u64, builder: &Builder) -> bool {
-        match self {
-            Self::Index(wanted) => *wanted == index,
-            Self::Pubkey(wanted) => *wanted == builder.pubkey,
-        }
+        self.indices.contains(&index) || self.pubkeys.contains(&builder.pubkey)
     }
 }
 
-/// The optional request body. Empty or absent filters select everything.
+/// The optional request body. Empty, absent or `null` filters select
+/// everything, as the validators endpoint's do.
 #[derive(Debug, Default, Deserialize)]
 struct BuildersRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     statuses: Vec<String>,
 }
 
@@ -107,70 +141,98 @@ struct BuilderEntry<'a> {
 async fn post_builders(
     Path(state_id): Path<String>,
     State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(err) = super::require_json_content_type(&headers) {
+        return err.into_response();
+    }
+    match builders_response(&store, admission, &state_id, &body).await {
+        Ok(response) => response,
+        Err(err) => err.into_response(),
+    }
+}
+
+/// The filters are parsed, and an unknown status refused, before any state is
+/// loaded; the scan and the encoding run on the blocking pool under the API's
+/// job gate.
+async fn builders_response(
+    store: &Store,
+    admission: Option<Extension<RpcAdmission>>,
+    state_id: &str,
+    body: &[u8],
+) -> Result<Response, ApiError> {
     let request = if body.is_empty() {
         BuildersRequest::default()
     } else {
-        match serde_json::from_slice(&body) {
-            Ok(request) => request,
-            Err(_) => return ApiError::BadRequest("invalid request body").into_response(),
-        }
+        serde_json::from_slice(body).map_err(|_| ApiError::BadRequest("invalid request body"))?
     };
-    let ids = match request
+    let ids = request
         .ids
         .iter()
         .map(|id| BuilderId::parse(id))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(ids) => ids,
-        Err(err) => return err.into_response(),
-    };
-    let statuses = match request
-        .statuses
-        .iter()
-        .map(|status| BuilderStatus::parse(status).ok_or(ApiError::BadRequest("invalid status")))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(statuses) => statuses,
-        Err(err) => return err.into_response(),
-    };
-    let (root, state) = match load(&store, &state_id) {
-        Ok(found) => found,
-        Err(err) => return err.into_response(),
-    };
-    let BeaconState::Gloas(inner) = state.as_ref() else {
-        return ApiError::BadRequest("the requested state is prior to Gloas").into_response();
-    };
-
-    let mut entries = Vec::new();
-    for (index, builder) in inner.builders.iter().enumerate() {
-        let index = index as u64;
-        if !(ids.is_empty() || ids.iter().any(|id| id.selects(index, builder))) {
-            continue;
-        }
-        let status = if builder.withdrawable_epoch != FAR_FUTURE_EPOCH {
-            BuilderStatus::Exited
-        } else if is_active_builder(inner, index).unwrap_or(false) {
-            BuilderStatus::Active
-        } else {
-            BuilderStatus::Pending
-        };
-        if !(statuses.is_empty() || statuses.contains(&status)) {
-            continue;
-        }
-        entries.push(BuilderEntry {
-            index,
-            status: status.name(),
-            builder,
-        });
+        .collect::<Result<Vec<_>, _>>()?;
+    let selection = Selection::of(ids);
+    // One bit per status, folded before the registry is read, so the scan
+    // tests a mask per builder however many entries the filter repeats.
+    let statuses = request.statuses.iter().try_fold(0u8, |bits, status| {
+        BuilderStatus::parse(status)
+            .map(|status| bits | status.bit())
+            .ok_or(ApiError::BadRequest("invalid status"))
+    })?;
+    let admission = RpcAdmission::of(admission);
+    let resolved = resolve(store, &admission, state_id).await?;
+    if !matches!(resolved.state.as_ref(), BeaconState::Gloas(_)) {
+        return Err(ApiError::BadRequest(
+            "the requested state is prior to Gloas",
+        ));
     }
 
-    crate::json_response(serde_json::json!({
-        "execution_optimistic": crate::shared::optimistic::block_is_optimistic(&store, root),
-        "finalized": is_finalized(&store, state.slot()),
-        "data": entries,
-    }))
+    let body = admission
+        .jobs
+        .run_blocking(move || {
+            let BeaconState::Gloas(inner) = resolved.state.as_ref() else {
+                return Err(ApiError::BadRequest(
+                    "the requested state is prior to Gloas",
+                ));
+            };
+            let mut entries = Vec::new();
+            for (index, builder) in inner.builders.iter().enumerate() {
+                let index = index as u64;
+                if !(selection.is_empty() || selection.selects(index, builder)) {
+                    continue;
+                }
+                let status = if builder.withdrawable_epoch != FAR_FUTURE_EPOCH {
+                    BuilderStatus::Exited
+                } else if is_active_builder(inner, index).unwrap_or(false) {
+                    BuilderStatus::Active
+                } else {
+                    BuilderStatus::Pending
+                };
+                if statuses != 0 && statuses & status.bit() == 0 {
+                    continue;
+                }
+                entries.push(BuilderEntry {
+                    index,
+                    status: status.name(),
+                    builder,
+                });
+            }
+            to_json_bytes(&serde_json::json!({
+                "execution_optimistic": resolved.execution_optimistic,
+                "finalized": resolved.finalized,
+                "data": entries,
+            }))
+        })
+        .await??;
+    // The job permit is released here, once the body is encoded: a client
+    // that reads it slowly must not hold one of the gate's few permits, which
+    // the submission endpoints need too.
+    Ok(body_response(
+        axum::body::Body::from(body),
+        crate::JSON_CONTENT_TYPE,
+    ))
 }
 
 #[cfg(test)]
@@ -241,7 +303,14 @@ mod tests {
 
     #[tokio::test]
     async fn every_builder_is_listed_in_registry_order_with_its_status() {
-        for body in ["", "{}", r#"{"ids":[],"statuses":[]}"#] {
+        // `null` is the Beacon API's "no filtering on that attribute", as on
+        // the validators endpoint, not a malformed body.
+        for body in [
+            "",
+            "{}",
+            r#"{"ids":[],"statuses":[]}"#,
+            r#"{"ids":null,"statuses":null}"#,
+        ] {
             let (status, json) = post_to(gloas_store(), "head", body).await;
             assert_eq!(status, StatusCode::OK, "{body:?}");
             assert_eq!(indices(&json), ["0", "1", "2"]);

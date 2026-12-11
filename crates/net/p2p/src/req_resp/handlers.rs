@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use ethlambda_network_api::{BlockAnnouncement, BlockArrival, BlockSource};
+use ethlambda_storage::StoredDataColumns;
 use ethlambda_storage::{Chain, Store};
 use libp2p::{PeerId, request_response};
 use rand::seq::SliceRandom;
@@ -27,14 +28,16 @@ use ethlambda_types::beacon::constants;
 use ethlambda_types::beacon::containers::fulu::{ColumnIndices, DataColumnsByRootIdentifier};
 use ethlambda_types::beacon::containers::{DataColumnSidecar, SignedBeaconBlock};
 use ethlambda_types::beacon::fork::ForkName;
+use ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS;
 use ethlambda_types::checkpoint::Checkpoint;
 use ethlambda_types::primitives::HashTreeRoot as _;
 use ethlambda_types::{block::SignedBlock, primitives::H256};
 
 pub(crate) use super::envelope_client::release_envelope_gate;
 use super::envelope_client::{
-    handle_envelope_fetch_failure, handle_envelopes_by_range_response,
-    handle_envelopes_by_root_response, request_beacon_envelopes_by_range,
+    EnvelopeSpan, handle_envelope_fetch_failure, handle_envelopes_by_range_response,
+    handle_envelopes_by_root_response, release_envelope_requests_of,
+    request_beacon_envelopes_by_range,
 };
 use super::{
     Request, Response, ResponsePayload, envelopes,
@@ -49,6 +52,7 @@ use crate::beacon::messages::{
 };
 use crate::beacon::protocols::{
     MAX_REQUEST_BLOCKS as MAX_BEACON_REQUEST_BLOCKS, MAX_REQUEST_BLOCKS_DENEB,
+    max_request_data_column_sidecars,
 };
 use crate::beacon::transition;
 use crate::discovery::dial::record_peer_attnets;
@@ -326,8 +330,13 @@ pub async fn handle_req_resp_message(
                                     start_slot,
                                     end_slot,
                                     session,
+                                    follow_ups_until,
                                 }) => {
-                                    let span = (start_slot, end_slot);
+                                    let span = EnvelopeSpan {
+                                        start_slot,
+                                        end_slot,
+                                        follow_ups_until,
+                                    };
                                     handle_envelopes_by_range_response(
                                         server, peer, span, session, envelopes, ctx,
                                     )
@@ -358,6 +367,23 @@ pub async fn handle_req_resp_message(
                                         "Received envelopes response for unknown request_id"
                                     );
                                 }
+                            }
+                        }
+                        // Unreachable by construction: these are the shapes of
+                        // the answers this node writes, and the codec reads a
+                        // peer's envelopes as `ExecutionPayloadEnvelopes`. The
+                        // request is retired all the same, for the reason
+                        // `retire_unanswered` gives.
+                        ResponsePayload::ExecutionPayloadEnvelopesByRange(_)
+                        | ResponsePayload::ExecutionPayloadEnvelopesByRoot(_)
+                        | ResponsePayload::StoredDataColumnSidecars(_) => {
+                            error!(
+                                %peer,
+                                ?request_id,
+                                "A stored answer arrived as a response"
+                            );
+                            if let Some(kind) = server.outbound_requests.remove(&request_id) {
+                                retire_unanswered(server, kind, peer, ctx).await;
                             }
                         }
                         ResponsePayload::Blocks(blocks) => {
@@ -544,6 +570,7 @@ pub async fn handle_req_resp_message(
                     start_slot,
                     end_slot,
                     session,
+                    ..
                 }) => {
                     debug!(
                         %peer,
@@ -2899,8 +2926,15 @@ async fn handle_beacon_blocks_by_root_request(
 /// than answered with an error, since a peer asking for it has no way to know
 /// which of a custody set actually arrived here. The spec's own words for
 /// this are "Clients MUST respond with at least one sidecar, if they have
-/// it." An identifier naming a root this node holds no header for is skipped
+/// it." An identifier naming a root this node holds no block for is skipped
 /// whole, for the same reason a missing root is skipped on the block path.
+/// At most `max_request_data_column_sidecars()` sidecars go out.
+///
+/// No sidecar is read here: the answer handed to the codec is a plan, and the
+/// codec reads each stored row as it writes it, as stored
+/// ([`ethlambda_storage::StoredDataColumns`]). A supernode's full answer is
+/// hundreds of megabytes, which used to be read, decoded and held whole on
+/// this actor before the first byte went out.
 async fn handle_data_column_sidecars_by_root_request(
     server: &mut P2PServer,
     peer: PeerId,
@@ -2915,51 +2949,35 @@ async fn handle_data_column_sidecars_by_root_request(
         .iter()
         .map(|identifier| identifier.columns.len())
         .sum();
-    let mut sidecars = Vec::new();
-    for identifier in &identifiers {
-        // The store keys a sidecar by slot, root and column, but the wire
-        // names only the root: the slot has to be recovered from whatever
-        // this node holds under that root before the columns can be looked
-        // up at all. A root with no block is not this node's to answer for.
-        //
-        // Through `block_entry`, which decodes per chain, and not
-        // `Store::get_block_header`, which is lean-only: this handler only
-        // ever runs on a beacon store, and that table holds the whole signed
-        // block there, so the lean accessor reads a whole block as a fixed-size
-        // header and panics the P2P actor. A peer's request must not be able
-        // to do that.
-        let Some((slot, _)) = server.store.block_entry(&identifier.block_root) else {
-            continue;
-        };
-        for &column in identifier.columns.iter() {
-            match server
-                .store
-                .get_data_column(slot, &identifier.block_root, column)
-            {
-                Ok(Some(sidecar)) => sidecars.push(sidecar),
-                Ok(None) => {}
-                Err(err) => error!(
-                    %peer,
-                    slot,
-                    column,
-                    %err,
-                    "Stored data column sidecar failed to read"
-                ),
-            }
+    let named = identifiers
+        .into_iter()
+        .map(|identifier| (identifier.block_root, identifier.columns.to_vec()));
+    let limit = usize::try_from(max_request_data_column_sidecars()).unwrap_or(usize::MAX);
+    let answer = match server.store.data_column_sidecars_of(named, limit) {
+        Ok(answer) => answer,
+        Err(err) => {
+            error!(%peer, %err, "Failed to plan a DataColumnSidecarsByRoot answer");
+            refuse(
+                server,
+                channel,
+                ResponseCode::SERVER_ERROR,
+                "failed to read data column sidecars",
+            );
+            return;
         }
-    }
+    };
 
     trace!(
         %peer,
         requested,
-        found = sidecars.len(),
+        planned = answer.remaining(),
         "Responding to DataColumnSidecarsByRoot request"
     );
 
     respond(
         server,
         channel,
-        ResponsePayload::DataColumnSidecars(sidecars),
+        ResponsePayload::StoredDataColumnSidecars(answer),
     );
 }
 
@@ -2971,22 +2989,26 @@ async fn handle_data_column_sidecars_by_root_request(
 /// within `max_request_data_column_sidecars()` sidecars regardless of
 /// how many columns were asked for. What differs is the floor. A window this
 /// node's canonical chain simply skipped is an empty answer, business as
-/// usual; a `start_slot` before [`ethlambda_storage::Store::anchor_slot`]
-/// cannot be served from any point in the response onward, since this node's
-/// chain does not reach back that far at all. `RESOURCE_UNAVAILABLE` is the
-/// code the specification names for exactly that peer, and the honest answer
-/// for a node that started custodying at a checkpoint rather than at genesis.
+/// usual; a `start_slot` before the floor cannot be served from any point in
+/// the response onward. `RESOURCE_UNAVAILABLE` is the code the specification
+/// names for exactly that peer, and the honest answer for a node that started
+/// custodying at a checkpoint rather than at genesis, or that has pruned the
+/// slots asked for.
 ///
-/// The floor is where this directory's chain begins, or the later slot from
-/// which a custody set grown at startup is complete, rather than the lowest
-/// slot a sidecar was actually written at: the same
-/// `earliest_available_slot` this node advertises in `Status`
-/// ([`beacon_handler::earliest_available_slot`]). The two differ
-/// only in the window between the anchor and the first column this node
-/// custodied, where a request is answered with an empty list rather than
-/// refused; a node that range-synced has already backfilled columns alongside
-/// blocks across that window, so it is narrow in practice and never claims
-/// data the node does not hold.
+/// The floor is [`beacon_handler::column_availability_floor`]: where this
+/// directory's chain begins, raised to the slot from which a custody set grown
+/// at startup is complete, and to the slot below which the retention window
+/// has pruned every sidecar, rather than the lowest slot a sidecar was
+/// actually written at. The two differ only in the window between the anchor
+/// and the first column this node custodied, where a request is answered with
+/// an empty list rather than refused; a node that range-synced has already
+/// backfilled columns alongside blocks across that window, so it is narrow in
+/// practice and never claims data the node does not hold. `Status` v2's
+/// `earliest_available_slot` is this floor only while it is inside the column
+/// retention window ([`beacon_handler::earliest_available_slot`]).
+///
+/// As for a by-root answer, no sidecar is read here: the codec reads each row
+/// as it writes it ([`ethlambda_storage::StoredDataColumns`]).
 async fn handle_data_column_sidecars_by_range_request(
     server: &mut P2PServer,
     peer: PeerId,
@@ -2997,77 +3019,143 @@ async fn handle_data_column_sidecars_by_range_request(
         return;
     };
 
-    if request.count == 0 {
-        refuse(
-            server,
-            channel,
-            ResponseCode::INVALID_REQUEST,
-            "invalid DataColumnSidecarsByRange request",
-        );
-        return;
-    }
-
-    let earliest = match server.wire.beacon() {
-        Some(wire) => beacon_handler::earliest_available_slot(&server.store, wire),
-        None => server.store.anchor_slot(),
+    let floor = match server.wire.beacon() {
+        Some(wire) => beacon_handler::column_availability_floor(&server.store, wire),
+        None => server
+            .store
+            .data_columns_pruned_below()
+            .map(|pruned_below| server.store.anchor_slot().max(pruned_below)),
     };
-    if request.start_slot < earliest {
-        debug!(
-            %peer,
-            start_slot = request.start_slot,
-            earliest,
-            "DataColumnSidecarsByRange request starts before what this node has custodied"
-        );
-        refuse(
-            server,
-            channel,
-            ResponseCode::RESOURCE_UNAVAILABLE,
-            "requested range starts before this node's earliest custodied slot",
-        );
-        return;
-    }
-
-    let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
-    let end_slot = request.start_slot.saturating_add(count);
-    let columns = request.columns.to_vec();
-    let sidecars: Vec<_> = server
-        .store
-        .data_column_rows_in_range(request.start_slot, end_slot, &columns)
-        .inspect_err(|err| {
-            warn!(
+    let floor = match floor {
+        Ok(floor) => floor,
+        Err(err) => {
+            error!(
+                %peer,
                 start_slot = request.start_slot,
-                end_slot,
-                ?err,
-                "Failed to get data column sidecars by slot range"
-            )
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(slot, encoded)| {
-            server
-                .store
-                .decode_data_column_sidecar(slot, &encoded)
-                .inspect_err(
-                    |err| error!(%peer, %err, "Stored data column sidecar failed to decode"),
-                )
-                .ok()
-        })
-        .collect();
+                count = request.count,
+                %err,
+                "Failed to read the data column floor for a DataColumnSidecarsByRange request"
+            );
+            refuse(
+                server,
+                channel,
+                ResponseCode::SERVER_ERROR,
+                "failed to read the data column floor",
+            );
+            return;
+        }
+    };
+    let answer = match data_columns_by_range(&server.store, floor, &request) {
+        Ok(answer) => answer,
+        Err(refusal) => {
+            debug!(
+                %peer,
+                start_slot = request.start_slot,
+                count = request.count,
+                floor,
+                reason = refusal.reason(),
+                "Refusing a DataColumnSidecarsByRange request"
+            );
+            refuse(server, channel, refusal.code(), refusal.reason());
+            return;
+        }
+    };
 
     trace!(
         %peer,
         start_slot = request.start_slot,
         count = request.count,
-        served = count,
-        found = sidecars.len(),
+        planned = answer.remaining(),
         "Responding to DataColumnSidecarsByRange request"
     );
 
     respond(
         server,
         channel,
-        ResponsePayload::DataColumnSidecars(sidecars),
+        ResponsePayload::StoredDataColumnSidecars(answer),
     );
+}
+
+/// Why a `DataColumnSidecarsByRange` request gets an error rather than an
+/// answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColumnRangeRefusal {
+    /// A `count` of zero asks for nothing.
+    EmptyWindow,
+    /// The `start_slot` is below the column availability floor
+    /// ([`beacon_handler::column_availability_floor`]): the chain does not
+    /// reach back there, the custody set was not complete yet, or retention
+    /// pruning has dropped it.
+    BeforeEarliest,
+    /// The store failed to plan the answer.
+    Storage,
+}
+
+impl ColumnRangeRefusal {
+    fn code(self) -> ResponseCode {
+        match self {
+            Self::EmptyWindow => ResponseCode::INVALID_REQUEST,
+            Self::BeforeEarliest => ResponseCode::RESOURCE_UNAVAILABLE,
+            Self::Storage => ResponseCode::SERVER_ERROR,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::EmptyWindow => "invalid DataColumnSidecarsByRange request",
+            Self::BeforeEarliest => {
+                "requested range starts before this node's earliest custodied slot"
+            }
+            Self::Storage => "failed to read data column sidecars",
+        }
+    }
+}
+
+/// The answer to `DataColumnSidecarsByRange`, planned but not read: the
+/// canonical chain's sidecars in `[start_slot, start_slot + count)`, `count`
+/// clamped to [`MAX_REQUEST_BLOCKS_DENEB`], at most
+/// `max_request_data_column_sidecars()` of them, or why the request is
+/// refused. `floor` is [`beacon_handler::column_availability_floor`].
+///
+/// Every requested column inside the matrix is looked up, custodied today or
+/// not, as by root: a node restarted with fewer custody groups still holds
+/// the columns of the groups it dropped until retention prunes them, and
+/// serves what it holds (fulu `p2p-interface.md`,
+/// `DataColumnSidecarsByRange`). The lookups that miss are the codec's to
+/// absorb, a bounded batch at a time on the blocking pool. An index past the
+/// matrix names no column and is dropped; the planner takes the rest
+/// ascending and once each.
+fn data_columns_by_range(
+    store: &Store,
+    floor: u64,
+    request: &DataColumnsByRangeRequest,
+) -> Result<StoredDataColumns, ColumnRangeRefusal> {
+    if request.count == 0 {
+        return Err(ColumnRangeRefusal::EmptyWindow);
+    }
+    if request.start_slot < floor {
+        return Err(ColumnRangeRefusal::BeforeEarliest);
+    }
+    let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
+    let end_slot = request.start_slot.saturating_add(count);
+    let columns: Vec<u64> = request
+        .columns
+        .iter()
+        .copied()
+        .filter(|&column| column < NUMBER_OF_COLUMNS as u64)
+        .collect();
+    let limit = usize::try_from(max_request_data_column_sidecars()).unwrap_or(usize::MAX);
+    store
+        .canonical_data_column_sidecars(request.start_slot, end_slot, &columns, limit)
+        .map_err(|err| {
+            warn!(
+                start_slot = request.start_slot,
+                end_slot,
+                %err,
+                "Failed to plan data column sidecars by slot range"
+            );
+            ColumnRangeRefusal::Storage
+        })
 }
 
 /// Ask `peer` for the beacon blocks in `[start_slot, start_slot + count)`.
@@ -3556,13 +3644,16 @@ async fn handle_beacon_blocks_by_range_response(
     // envelopes of the same span only after that. On a gloas span the next
     // batch is then held back until the answer has been delivered (see
     // `RangeSyncState::envelopes_pending`).
-    let waiting_on_envelopes = request_beacon_envelopes_by_range(
-        server,
-        peer,
-        start_slot,
-        end_slot.saturating_sub(start_slot).saturating_add(1),
-    )
-    .await;
+    //
+    // The span ends at the highest block handed over, not at the end asked
+    // for: past it there is no block, so no envelope, and a span reaching
+    // into those slots would have every answer that stops at that block
+    // followed up with a request that can only come back empty (the batch at
+    // the peer's head, a batch ending in missed slots). The server still
+    // judges that block's payload by its successor past the span.
+    let envelope_slots = highest.saturating_sub(start_slot).saturating_add(1);
+    let waiting_on_envelopes =
+        request_beacon_envelopes_by_range(server, peer, start_slot, envelope_slots).await;
 
     // Highest slot *handed to* the actor, not the highest imported: see
     // [`range_sync_target`] for why range sync reads this beside the store's
@@ -3579,7 +3670,11 @@ async fn handle_beacon_blocks_by_range_response(
     if let Some(state) = &mut server.range_sync_state {
         state.complete_batch(end_slot);
         if range_session_exhausted(state) {
+            // The session is over, but its last batch's envelopes are still
+            // being asked for, and nothing waits on them any more.
+            let ended = state.id;
             server.range_sync_state = None;
+            release_envelope_requests_of(server, ended);
             return;
         }
     }
@@ -3718,6 +3813,7 @@ pub(crate) mod tests {
             store,
             blockchain: None,
             wire: built.wire,
+            subscription_allowlist: built.subscription_allowlist,
             connected_peers: HashMap::new(),
             peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),
@@ -4513,6 +4609,76 @@ pub(crate) mod tests {
     }
 
     /// An empty fulu block at `slot`.
+    /// The range decision on its own: an empty window is the asker's fault,
+    /// a start below the floor (here raised by retention pruning) is
+    /// `RESOURCE_UNAVAILABLE`, a start at it is served, and only the requested
+    /// columns this node custodies are looked up.
+    #[test]
+    fn a_column_range_below_the_floor_is_refused_and_one_at_it_is_served() {
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_storage::{StorageBackend, Table};
+        use ethlambda_types::checkpoint::Checkpoint;
+        use libssz::SszEncode as _;
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = Store::init_beacon(
+            Arc::clone(&backend),
+            0,
+            Config::mainnet(),
+            H256::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        let root = H256::repeat_byte(0x44);
+        let mut batch = backend.begin_write().expect("write batch");
+        batch
+            .put_batch(
+                Table::BlockRoots,
+                vec![(100u64.to_be_bytes().to_vec(), root.to_ssz())],
+            )
+            .expect("indexed");
+        batch.commit().expect("committed");
+        for column in [3, 9] {
+            store
+                .put_data_column_sidecar(100, &root, column, vec![column as u8; 4])
+                .expect("stored");
+        }
+        store.prune_data_columns_before(100).expect("prune");
+        let floor = store
+            .anchor_slot()
+            .max(store.data_columns_pruned_below().unwrap());
+        assert_eq!(floor, 100);
+        let request = |start_slot: u64, count: u64, columns: Vec<u64>| DataColumnsByRangeRequest {
+            start_slot,
+            count,
+            columns: columns.try_into().expect("a short column list"),
+        };
+
+        let empty = data_columns_by_range(&store, floor, &request(100, 0, vec![3]));
+        assert_eq!(empty.err(), Some(ColumnRangeRefusal::EmptyWindow));
+        assert_eq!(
+            ColumnRangeRefusal::EmptyWindow.code(),
+            ResponseCode::INVALID_REQUEST
+        );
+
+        let below = data_columns_by_range(&store, floor, &request(99, 5, vec![3]));
+        assert_eq!(below.err(), Some(ColumnRangeRefusal::BeforeEarliest));
+        assert_eq!(
+            ColumnRangeRefusal::BeforeEarliest.code(),
+            ResponseCode::RESOURCE_UNAVAILABLE
+        );
+
+        // Every stored column asked for, whatever the custody set is now
+        // (a node restarted with fewer groups keeps the dropped groups'
+        // columns), ascending and once each; an index past the matrix names
+        // nothing.
+        let planned = data_columns_by_range(&store, floor, &request(100, 1, vec![9, 3, 4, 3, 200]))
+            .expect("served");
+        assert_eq!(planned.remaining(), 3, "columns 3, 4 and 9 are looked up");
+        let served: Vec<Vec<u8>> = planned.map(|row| row.expect("read").ssz).collect();
+        assert_eq!(served, vec![vec![3u8; 4], vec![9u8; 4]]);
+    }
+
     fn fulu_block_at(slot: u64) -> SignedBeaconBlock {
         use ethlambda_types::beacon::containers::electra;
         SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
@@ -5924,6 +6090,7 @@ pub(crate) mod tests {
             start_slot: 1,
             end_slot: 10,
             session,
+            follow_ups_until: Instant::now(),
         };
         server
             .outbound_requests

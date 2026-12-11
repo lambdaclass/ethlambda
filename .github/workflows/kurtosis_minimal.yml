@@ -1,0 +1,116 @@
+name: Kurtosis Minimal Devnet
+
+# Fast minimal-preset Kurtosis + Assertoor devnet (ethrex + ethlambda +
+# lighthouse, 6 s slots / 8-slot epochs) to exercise finality, block proposals,
+# sync, blobs, and cross-client Validator API interop in ~10-15 minutes.
+
+on:
+  schedule:
+    # Daily at 08:00 UTC against ghcr.io/lambdaclass/ethlambda:unstable.
+    - cron: "0 8 * * *"
+  pull_request:
+    paths:
+      - "tooling/kurtosis-assertoor/minimal_params.yaml"
+      - ".github/workflows/kurtosis_minimal.yml"
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "ethlambda image to test (default: ghcr.io/lambdaclass/ethlambda:unstable)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_REPO: ghcr.io/lambdaclass/ethlambda
+  KURTOSIS_VERSION: "1.23.0"
+  ETHEREUM_PACKAGE_REPO: https://github.com/ethpandaops/ethereum-package.git
+  ETHEREUM_PACKAGE_REF: 90d0f4e795cd4c3298753b428bb588ed7999d4da
+  ENCLAVE: ethlambda-minimal-assertoor
+
+jobs:
+  minimal-devnet:
+    name: Minimal-preset Assertoor (ethrex + ethlambda)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Free up disk space
+        uses: $/.github/actions/free-disk
+
+      - name: Install kurtosis
+        run: |
+          set -euo pipefail
+          echo "deb [trusted=yes] https://sdk.kurtosis.com/kurtosis-cli-release-artifacts/ /" \
+            | sudo tee /etc/apt/sources.list.d/kurtosis.list
+          sudo apt-get update
+          sudo apt-get install -y "kurtosis-cli=$KURTOSIS_VERSION"
+          kurtosis analytics disable
+          kurtosis version
+
+      - name: Fetch ethereum-package at the pinned commit
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/ethereum-package"
+          cd "$RUNNER_TEMP/ethereum-package"
+          git fetch --depth 1 "$ETHEREUM_PACKAGE_REPO" "$ETHEREUM_PACKAGE_REF"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$ETHEREUM_PACKAGE_REF"
+
+      - name: Point the args at the image under test
+        env:
+          INPUT_IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          image="${INPUT_IMAGE:-$IMAGE_REPO:unstable}"
+          cp tooling/kurtosis-assertoor/minimal_params.yaml "$RUNNER_TEMP/args.yaml"
+          IMAGE="$image" yq -i '
+            (.participants[] | select(.cl_type == "ethlambda") | .cl_image) = strenv(IMAGE) |
+            (.participants[] | select(.vc_type == "ethlambda") | .vc_image) = strenv(IMAGE)
+          ' "$RUNNER_TEMP/args.yaml"
+          cat "$RUNNER_TEMP/args.yaml"
+
+      - name: Start the minimal devnet
+        run: |
+          set -euo pipefail
+          kurtosis run "$RUNNER_TEMP/ethereum-package" \
+            --enclave "$ENCLAVE" --args-file "$RUNNER_TEMP/args.yaml" \
+            | tee "$RUNNER_TEMP/kurtosis_output.txt"
+
+      - name: Wait for the assertoor tests
+        run: |
+          set -euo pipefail
+          url=$(kurtosis port print "$ENCLAVE" assertoor http)
+          expected=$(yq '.assertoor_params.tests | length' "$RUNNER_TEMP/args.yaml")
+          tooling/kurtosis-assertoor/scripts/wait-assertoor.sh \
+            "$url" "$expected" 30 "$RUNNER_TEMP/assertoor-results"
+
+      - name: Dump the enclave
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/dump"
+          cp "$RUNNER_TEMP/args.yaml" "$RUNNER_TEMP/dump/args.yaml" || true
+          cp "$RUNNER_TEMP/kurtosis_output.txt" "$RUNNER_TEMP/dump/" || true
+          cp -r "$RUNNER_TEMP/assertoor-results" "$RUNNER_TEMP/dump/" || true
+          cd "$RUNNER_TEMP/dump"
+          kurtosis enclave dump "$ENCLAVE" || true
+
+      - name: Upload the dump and results
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: minimal-enclave-dump-${{ github.run_id }}
+          path: ${{ runner.temp }}/dump
+          if-no-files-found: warn
+
+      - name: Remove the enclave
+        if: always()
+        run: kurtosis enclave rm -f "$ENCLAVE" || true

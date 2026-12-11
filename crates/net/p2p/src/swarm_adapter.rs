@@ -4,7 +4,9 @@ use std::time::Duration;
 use libp2p::{
     PeerId,
     futures::StreamExt,
-    gossipsub::{FailedMessages, IdentTopic, MessageId, PublishError, TopicScoreParams},
+    gossipsub::{
+        FailedMessages, IdentTopic, MessageId, PublishError, SubscriptionError, TopicScoreParams,
+    },
     request_response,
     swarm::{SwarmEvent, dial_opts::DialOpts},
 };
@@ -650,11 +652,20 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             }
         }
         SwarmCommand::Subscribe(topic) => {
-            let _ = swarm
-                .behaviour_mut()
-                .gossipsub
-                .subscribe(&topic)
-                .inspect_err(|err| warn!(%topic, %err, "Swarm adapter: subscribe failed"));
+            match swarm.behaviour_mut().gossipsub.subscribe(&topic) {
+                Ok(_) => {}
+                // The subscription filter gates this node's own joins too. A
+                // topic it refuses is one the node goes without, and nothing
+                // retries the join. The fork rollover lists a digest before
+                // joining it, so this is a topic kind missing from
+                // `beacon::topics::every_topic`.
+                Err(SubscriptionError::NotAllowed) => error!(
+                    %topic,
+                    "Swarm adapter: subscribe refused, the topic is not on the subscription \
+                     allowlist; this node hears nothing on it"
+                ),
+                Err(err) => warn!(%topic, %err, "Swarm adapter: subscribe failed"),
+            }
         }
         SwarmCommand::Unsubscribe(topic) => {
             swarm.behaviour_mut().gossipsub.unsubscribe(&topic);

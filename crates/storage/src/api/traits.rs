@@ -3,13 +3,35 @@ use super::Table;
 /// Storage error type.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// One table entry as a view hands it out: the key and the value, owned.
+pub type Entry = (Box<[u8]>, Box<[u8]>);
+
 /// Result type for prefix iterator operations.
-pub type PrefixResult = Result<(Box<[u8]>, Box<[u8]>), Error>;
+pub type PrefixResult = Result<Entry, Error>;
+
+/// Result type for key-only prefix iteration ([`StorageReadView::prefix_keys`]).
+pub type KeyResult = Result<Box<[u8]>, Error>;
 
 /// A storage backend that can read and write data through views and batches.
 pub trait StorageBackend: Send + Sync {
     /// Begin a read-only view.
     fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, Error>;
+
+    /// Begin a read-only view that sees the store as it was when the view
+    /// began: a batch committed while it is held is invisible to it, whole.
+    ///
+    /// For a reader that takes several rows from one view and needs them to
+    /// agree (a slot range planned row by row off an index a writer rewrites
+    /// in one batch). [`Self::begin_read`] does not promise this: a RocksDB
+    /// view reads each row at the moment it is asked for. Pins the data the
+    /// view can see for as long as it is held, so hold it briefly.
+    ///
+    /// The default is [`Self::begin_read`], right for a backend whose views
+    /// already exclude writers while they are held (the in-memory backend's
+    /// read lock does).
+    fn begin_snapshot_read(&self) -> Result<Box<dyn StorageReadView + '_>, Error> {
+        self.begin_read()
+    }
 
     /// Begin a write batch.
     fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, Error>;
@@ -63,6 +85,40 @@ pub trait StorageReadView {
         table: Table,
         prefix: &[u8],
     ) -> Result<Box<dyn Iterator<Item = PrefixResult> + '_>, Error>;
+
+    /// The keys with a given prefix, in the table's byte-wise key order,
+    /// without the values.
+    ///
+    /// Same keys as [`Self::prefix_iterator`], but no value is copied out of
+    /// the backend: a caller that only asks which keys exist (which columns
+    /// of a block are stored, say, where each value is a sidecar of tens of
+    /// kilobytes) does not allocate a value-sized buffer per entry. The
+    /// default goes through [`Self::prefix_iterator`] and drops the values,
+    /// which is right for a backend whose values are already in memory; a
+    /// backend that would copy them should override it.
+    ///
+    /// What the backend reads to find a key is its own business: RocksDB still
+    /// resolves a value kept in a blob file when its iterator lands on the
+    /// entry, since its C API offers no way to defer that. So this saves the
+    /// copies, not necessarily the reads.
+    fn prefix_keys(
+        &self,
+        table: Table,
+        prefix: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = KeyResult> + '_>, Error> {
+        let keys = self
+            .prefix_iterator(table, prefix)?
+            .map(|entry| entry.map(|(key, _)| key));
+        Ok(Box::new(keys))
+    }
+
+    /// The first entry of a table whose key is at or after `key`, in the
+    /// table's byte-wise key order, or `None` when every key is before it.
+    ///
+    /// One seek, whatever the distance to that entry: over a table keyed by
+    /// big-endian slot this finds the next slot that has a row without
+    /// probing the empty slots in between.
+    fn first_at_or_after(&self, table: Table, key: &[u8]) -> Result<Option<Entry>, Error>;
 }
 
 /// Generic conveniences over [`StorageReadView::read`].

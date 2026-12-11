@@ -65,6 +65,31 @@ where
     Ok(())
 }
 
+/// Write one error chunk: the result code, then the SSZ `ErrorMessage`, with
+/// no `<context-bytes>` (the spec carries them on success chunks only).
+///
+/// A whole error response is one such chunk. It may also end a multi-chunk
+/// answer after its success chunks, as the responder's "terminal error"
+/// (phase0 `p2p-interface.md`, "Responding side"): what a streamed answer
+/// that fails partway sends, so the peer is told the answer stopped short
+/// rather than seeing a stream that looks complete.
+pub(crate) async fn write_error_chunk<T>(
+    io: &mut T,
+    label: &'static str,
+    code: ResponseCode,
+    message: &ErrorMessage,
+) -> io::Result<()>
+where
+    T: AsyncWrite + Unpin + Send,
+{
+    io.write_all(&[code.into()]).await?;
+    // Error messages are SSZ-encoded as List[byte, 256]
+    let encoded = message.to_ssz();
+    let compressed_size = write_payload(io, &encoded).await?;
+    metrics::observe_reqresp_response_chunk_size(label, encoded.len(), compressed_size);
+    Ok(())
+}
+
 /// The request/response codec, for whichever chain the node is on.
 ///
 /// One codec for both, mirroring the single [`Request`] and the single
@@ -383,7 +408,9 @@ impl libp2p::request_response::Codec for Codec {
     {
         let label = protocol_label(protocol.as_ref());
         match resp {
-            Response::Success { payload } => match &payload {
+            // By `&mut`: this node's envelope and stored column answers are
+            // consumed as they are written. Every other payload is only read.
+            Response::Success { mut payload } => match &mut payload {
                 ResponsePayload::LeanStatus(status) => {
                     write_success_chunk(io, label, NO_CONTEXT, lean_encoding::encode_status(status))
                         .await
@@ -429,6 +456,17 @@ impl libp2p::request_response::Codec for Codec {
                     )
                     .await
                 }
+                ResponsePayload::StoredDataColumnSidecars(answer) => {
+                    let context = self.beacon_context(protocol.as_ref())?;
+                    beacon_encoding::write_stored_data_column_sidecars_response(
+                        io,
+                        label,
+                        &context.config,
+                        context.genesis_validators_root,
+                        answer,
+                    )
+                    .await
+                }
                 ResponsePayload::ExecutionPayloadEnvelopes(envelopes) => {
                     let context = self.beacon_context(protocol.as_ref())?;
                     beacon_encoding::write_execution_payload_envelopes_response(
@@ -440,18 +478,30 @@ impl libp2p::request_response::Codec for Codec {
                     )
                     .await
                 }
+                ResponsePayload::ExecutionPayloadEnvelopesByRange(answer) => {
+                    let context = self.beacon_context(protocol.as_ref())?;
+                    beacon_encoding::write_stored_envelopes_response(
+                        io,
+                        label,
+                        &context.config,
+                        context.genesis_validators_root,
+                        answer,
+                    )
+                    .await
+                }
+                ResponsePayload::ExecutionPayloadEnvelopesByRoot(answer) => {
+                    let context = self.beacon_context(protocol.as_ref())?;
+                    beacon_encoding::write_stored_envelopes_response(
+                        io,
+                        label,
+                        &context.config,
+                        context.genesis_validators_root,
+                        answer,
+                    )
+                    .await
+                }
             },
-            Response::Error { code, message } => {
-                // Send error code
-                io.write_all(&[code.into()]).await?;
-
-                // Error messages are SSZ-encoded as List[byte, 256]
-                let encoded = message.to_ssz();
-
-                let compressed_size = write_payload(io, &encoded).await?;
-                metrics::observe_reqresp_response_chunk_size(label, encoded.len(), compressed_size);
-                Ok(())
-            }
+            Response::Error { code, message } => write_error_chunk(io, label, code, &message).await,
         }
     }
 }
@@ -845,6 +895,370 @@ mod tests {
                 assert_eq!(sidecars, vec![sidecar_a, sidecar_b]);
             }
             other => panic!("decoded as {other:?}"),
+        }
+    }
+
+    /// This node's own stored answer writes the same chunks the in-hand one
+    /// does: each row's bytes as stored, under the context bytes of that
+    /// row's own slot, so an answer straddling the fulu and gloas boundary
+    /// decodes back to the sidecars that were stored, each as its own fork.
+    /// A column nobody stored (4, here) is simply absent.
+    #[tokio::test]
+    async fn a_stored_column_answer_round_trips_with_a_per_item_context() {
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_storage::{StorageBackend, Store, Table};
+        use ethlambda_types::checkpoint::Checkpoint;
+        use ethlambda_types::primitives::H256;
+        use std::sync::Arc;
+
+        let config = gloas_config();
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = Store::init_beacon(
+            Arc::clone(&backend),
+            0,
+            config.clone(),
+            H256::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        let fulu = DataColumnSidecar::Fulu(data_column_sidecar(fulu_slot(), 3));
+        let fulu_root = fulu.block_root();
+        let gloas_root = H256::repeat_byte(0x91);
+        let mut gloas_sidecar = gloas_data_column_sidecar(gloas_slot(), 3);
+        gloas_sidecar.beacon_block_root = gloas_root;
+        let gloas = DataColumnSidecar::Gloas(gloas_sidecar);
+        store.put_data_columns(&[&fulu, &gloas]).expect("stored");
+        // Both slots canonical (the `BlockRoots` row `update_checkpoints`
+        // writes: the slot big-endian, the root's SSZ), so the range answer
+        // serves them.
+        let mut batch = backend.begin_write().expect("write batch");
+        let canonical = vec![
+            (fulu_slot().to_be_bytes().to_vec(), fulu_root.to_ssz()),
+            (gloas_slot().to_be_bytes().to_vec(), gloas_root.to_ssz()),
+        ];
+        batch
+            .put_batch(Table::BlockRoots, canonical)
+            .expect("indexed");
+        batch.commit().expect("committed");
+
+        let range = store
+            .canonical_data_column_sidecars(fulu_slot(), gloas_slot() + 1, &[3, 4], usize::MAX)
+            .expect("plan");
+        let decoded = round_trip_stored(config.clone(), range).await;
+        assert_eq!(decoded, vec![fulu.clone(), gloas.clone()]);
+    }
+
+    /// A by-root answer names blocks, not slots: each root's slot comes from
+    /// its stored block row, and each chunk's context bytes from that slot,
+    /// so a fulu and a gloas block asked for in one request come back each as
+    /// its own fork, in the order asked, a column nobody stored left out, and
+    /// a root with no block skipped whole.
+    #[tokio::test]
+    async fn a_stored_by_root_answer_round_trips_with_a_per_item_context() {
+        use ethlambda_storage::Store;
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_types::beacon::containers::{SignedBeaconBlock, electra};
+        use ethlambda_types::checkpoint::Checkpoint;
+        use ethlambda_types::primitives::H256;
+        use std::sync::Arc;
+
+        let config = gloas_config();
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::new()),
+            0,
+            config.clone(),
+            H256::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        // The served rows are checked against the key they are stored under,
+        // so the fulu block's row is keyed by the root its sidecar's header
+        // hashes to.
+        let fulu_root = DataColumnSidecar::Fulu(data_column_sidecar(fulu_slot(), 5)).block_root();
+        let gloas_root = H256::repeat_byte(0x22);
+        let fulu_block = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot: fulu_slot(),
+                proposer_index: 0,
+                parent_root: H256::ZERO,
+                state_root: H256::ZERO,
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        });
+        let gloas_block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+            message: gloas::BeaconBlock {
+                slot: gloas_slot(),
+                proposer_index: 0,
+                parent_root: H256::ZERO,
+                state_root: H256::ZERO,
+                body: Default::default(),
+            },
+            signature: Default::default(),
+        });
+        store
+            .insert_pending_block(fulu_root, fulu_block)
+            .expect("block row");
+        store
+            .insert_pending_block(gloas_root, gloas_block)
+            .expect("block row");
+        let fulu = DataColumnSidecar::Fulu(data_column_sidecar(fulu_slot(), 5));
+        let mut gloas_sidecar = gloas_data_column_sidecar(gloas_slot(), 2);
+        gloas_sidecar.beacon_block_root = gloas_root;
+        let gloas = DataColumnSidecar::Gloas(gloas_sidecar);
+        store
+            .put_data_column_sidecar(fulu_slot(), &fulu_root, 5, fulu.to_ssz())
+            .expect("stored");
+        store
+            .put_data_column_sidecar(gloas_slot(), &gloas_root, 2, gloas.to_ssz())
+            .expect("stored");
+
+        let named = vec![
+            (gloas_root, vec![2, 3]),
+            (H256::repeat_byte(0x99), vec![1]),
+            (fulu_root, vec![5]),
+        ];
+        let answer = store
+            .data_column_sidecars_of(named, usize::MAX)
+            .expect("plan");
+        let decoded = round_trip_stored(config, answer).await;
+        assert_eq!(decoded, vec![gloas, fulu]);
+    }
+
+    /// Writes `answer` as a `DataColumnSidecarsByRange` response and reads it
+    /// back as a peer would.
+    async fn round_trip_stored(
+        config: Config,
+        answer: ethlambda_storage::StoredDataColumns,
+    ) -> Vec<DataColumnSidecar> {
+        let stream_protocol = StreamProtocol::new(protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1);
+        let mut buffer = Cursor::new(Vec::new());
+        codec_for(config.clone())
+            .write_response(
+                &stream_protocol,
+                &mut buffer,
+                Response::success(ResponsePayload::StoredDataColumnSidecars(answer)),
+            )
+            .await
+            .expect("writes");
+        let mut buffer = Cursor::new(buffer.into_inner());
+        match codec_for(config)
+            .read_response(&stream_protocol, &mut buffer)
+            .await
+            .expect("reads")
+        {
+            Response::Success {
+                payload: ResponsePayload::DataColumnSidecars(sidecars),
+            } => sidecars,
+            other => panic!("decoded as {other:?}"),
+        }
+    }
+
+    /// One response chunk as it went out: the result code, then the payload
+    /// (a sidecar's SSZ for a success chunk, the `ErrorMessage` text for an
+    /// error one).
+    #[derive(Debug, Clone, PartialEq)]
+    enum WrittenChunk {
+        Success(Vec<u8>),
+        Error(ResponseCode, String),
+    }
+
+    /// Every chunk of a written response, read off the raw bytes rather than
+    /// through `read_response`, which skips error chunks.
+    async fn written_chunks(bytes: Vec<u8>) -> Vec<WrittenChunk> {
+        use futures::AsyncReadExt;
+        let mut io = Cursor::new(bytes);
+        let mut chunks = Vec::new();
+        loop {
+            let mut code = 0_u8;
+            if io
+                .read_exact(std::slice::from_mut(&mut code))
+                .await
+                .is_err()
+            {
+                return chunks;
+            }
+            let code = ResponseCode::from(code);
+            if code == ResponseCode::SUCCESS {
+                let mut context = [0_u8; 4];
+                io.read_exact(&mut context).await.expect("context bytes");
+                let payload = decode_payload(&mut io).await.expect("payload");
+                chunks.push(WrittenChunk::Success(payload.uncompressed));
+            } else {
+                let payload = decode_payload(&mut io).await.expect("payload");
+                let message =
+                    ErrorMessage::from_ssz_bytes(&payload.uncompressed).expect("an error message");
+                let text = String::from_utf8_lossy(&message).into_owned();
+                chunks.push(WrittenChunk::Error(code, text));
+            }
+        }
+    }
+
+    /// The backend's error type, which the storage crate does not name.
+    type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+    /// An in-memory backend whose reads of one data column (any block's)
+    /// fail, as a RocksDB read of a damaged blob file would.
+    struct FailingColumnReads {
+        inner: ethlambda_storage::backend::InMemoryBackend,
+        failing_column: u64,
+    }
+
+    struct FailingColumnView<'a> {
+        inner: Box<dyn ethlambda_storage::StorageReadView + 'a>,
+        failing_column: u64,
+    }
+
+    impl ethlambda_storage::StorageBackend for FailingColumnReads {
+        fn begin_read(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageReadView + '_>, BackendError> {
+            Ok(Box::new(FailingColumnView {
+                inner: self.inner.begin_read()?,
+                failing_column: self.failing_column,
+            }))
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageWriteBatch + 'static>, BackendError> {
+            self.inner.begin_write()
+        }
+    }
+
+    impl ethlambda_storage::StorageReadView for FailingColumnView<'_> {
+        fn read(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+        ) -> Result<bool, BackendError> {
+            // A column key ends in its eight-byte big-endian index.
+            if table == ethlambda_storage::Table::DataColumns
+                && key.ends_with(&self.failing_column.to_be_bytes())
+            {
+                return Err("the blob file holding this sidecar is unreadable".into());
+            }
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: ethlambda_storage::Table,
+            prefix: &[u8],
+        ) -> Result<
+            Box<dyn Iterator<Item = Result<ethlambda_storage::StorageEntry, BackendError>> + '_>,
+            BackendError,
+        > {
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+        ) -> Result<Option<ethlambda_storage::StorageEntry>, BackendError> {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// A stored answer that meets a row it cannot serve ends with a
+    /// `SERVER_ERROR` chunk after the success chunks before it, rather than
+    /// sending the row as a `SUCCESS` chunk or ending as if complete: a row
+    /// whose bytes decode as no sidecar, a row holding another column's
+    /// sidecar, and a row that fails to read alike. Nothing after the failure
+    /// is sent.
+    #[tokio::test]
+    async fn a_stored_answer_ends_with_a_server_error_at_a_row_it_cannot_serve() {
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_storage::{StorageBackend, Store, StoredDataColumns, Table};
+        use ethlambda_types::checkpoint::Checkpoint;
+        use ethlambda_types::primitives::H256;
+        use std::sync::Arc;
+
+        let config = gloas_config();
+        let backend: Arc<dyn StorageBackend> = Arc::new(FailingColumnReads {
+            inner: InMemoryBackend::new(),
+            failing_column: 3,
+        });
+        let store = Store::init_beacon(
+            Arc::clone(&backend),
+            0,
+            config.clone(),
+            H256::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        let root = H256::repeat_byte(0x91);
+        let sidecar = |index| {
+            let mut sidecar = gloas_data_column_sidecar(gloas_slot(), index);
+            sidecar.beacon_block_root = root;
+            DataColumnSidecar::Gloas(sidecar)
+        };
+        store
+            .put_data_columns(&[&sidecar(0), &sidecar(3), &sidecar(5)])
+            .expect("stored");
+        // Column 1 holds bytes no sidecar decodes from; column 2 holds
+        // column 3's sidecar.
+        store
+            .put_data_column_sidecar(gloas_slot(), &root, 1, vec![0xff; 9])
+            .expect("stored");
+        store
+            .put_data_column_sidecar(gloas_slot(), &root, 2, sidecar(3).to_ssz())
+            .expect("stored");
+        let mut batch = backend.begin_write().expect("write batch");
+        let canonical = vec![(gloas_slot().to_be_bytes().to_vec(), root.to_ssz())];
+        batch
+            .put_batch(Table::BlockRoots, canonical)
+            .expect("indexed");
+        batch.commit().expect("committed");
+
+        let write = |answer: StoredDataColumns| {
+            let config = config.clone();
+            async move {
+                let stream_protocol =
+                    StreamProtocol::new(protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1);
+                let mut buffer = Cursor::new(Vec::new());
+                codec_for(config)
+                    .write_response(
+                        &stream_protocol,
+                        &mut buffer,
+                        Response::success(ResponsePayload::StoredDataColumnSidecars(answer)),
+                    )
+                    .await
+                    .expect("the stream closes cleanly");
+                written_chunks(buffer.into_inner()).await
+            }
+        };
+        let plan = |columns: &[u64]| {
+            store
+                .canonical_data_column_sidecars(gloas_slot(), gloas_slot() + 1, columns, usize::MAX)
+                .expect("plan")
+        };
+        let server_error = WrittenChunk::Error(
+            ResponseCode::SERVER_ERROR,
+            "failed to read data column sidecars".to_owned(),
+        );
+
+        // Every row sound: success chunks only, a miss (4) left out.
+        assert_eq!(
+            write(plan(&[0, 4, 5])).await,
+            vec![
+                WrittenChunk::Success(sidecar(0).to_ssz()),
+                WrittenChunk::Success(sidecar(5).to_ssz()),
+            ]
+        );
+        // An undecodable row, a misplaced one, and one whose read fails: the
+        // rows before go out, then the error, and column 5 never does.
+        for corrupt in [1, 2, 3] {
+            assert_eq!(
+                write(plan(&[0, corrupt, 5])).await,
+                vec![
+                    WrittenChunk::Success(sidecar(0).to_ssz()),
+                    server_error.clone(),
+                ],
+                "column {corrupt}"
+            );
         }
     }
 

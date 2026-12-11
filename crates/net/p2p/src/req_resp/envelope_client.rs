@@ -108,6 +108,182 @@ pub(crate) fn take_envelope_gate(server: &mut P2PServer, session: Option<u64>) -
     }
 }
 
+/// How long after a batch's envelopes were first asked for a short answer is
+/// still followed by a request for the rest of the span.
+///
+/// The follow-ups hold range sync's next batch back, and what counts as
+/// progress is an envelope in the span, before any check of it. Unbounded, a
+/// peer answering one envelope per request, each just inside the request
+/// timeout, would hold a 128-slot batch for as long as the chain takes to
+/// produce one, and range sync would never catch up. Bounded by this, the
+/// worst a peer can do is a batch a minute, many times the chain's pace.
+/// A server that answers promptly gets through a span of ordinary payloads in
+/// a fraction of it, and what is not fetched by then is asked for by root.
+/// The same patience a batch held for custody gets
+/// (`RANGE_BATCH_CUSTODY_WAIT`).
+pub(crate) const ENVELOPE_FOLLOW_UP_WINDOW: Duration = Duration::from_secs(30);
+
+/// The span one `ExecutionPayloadEnvelopesByRange` request asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnvelopeSpan {
+    pub(crate) start_slot: u64,
+    pub(crate) end_slot: u64,
+    /// Until when a short answer is followed up; see
+    /// [`ENVELOPE_FOLLOW_UP_WINDOW`]. Set by the batch's first request and
+    /// carried unchanged by every follow-up.
+    pub(crate) follow_ups_until: Instant,
+}
+
+/// The slots of a batch's envelope window that an answer stopped short of, and
+/// the peer that gave it.
+///
+/// A server may end its answer anywhere after the first envelope: the
+/// specification's "Clients MAY limit the number of payload envelopes in the
+/// response", which this node's own server uses to stop at a byte budget
+/// ([`super::envelopes::ENVELOPES_BY_RANGE_BYTE_BUDGET`]). A server following
+/// the specification sends a prefix of the window ("MUST be sent in
+/// consecutive order"), so what it left out starts right after its last
+/// envelope. That is the only part asked for again; see [`unanswered_tail`]
+/// for an answer that is not a prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnansweredEnvelopes {
+    pub(crate) peer: PeerId,
+    pub(crate) span: EnvelopeSpan,
+}
+
+/// The part of `[.., end_slot]` a range answer did not reach, given the
+/// envelopes it carried, in range and in slot order.
+///
+/// `None` when the answer reached the end of the window, and when it carried
+/// nothing: a peer with nothing for the window has nothing for its tail. The
+/// window ends at the batch's highest block (see the caller of
+/// [`request_beacon_envelopes_by_range`]), so slots past it are never asked
+/// about. Within it, whether the answer stopped at a limit or the remaining
+/// blocks simply have no payload on the chain (one never revealed, or not
+/// built on) cannot be told apart from here, so both are asked about; the
+/// second costs one request that comes back empty.
+///
+/// Only the tail, whatever the answer left out before its last envelope
+/// ([`unlinked_neighbours`] sees some of that; an answer missing the window's
+/// first envelopes looks like any other). The peer was asked for those slots
+/// and sent the envelopes on both sides of them, so it does not hold what is
+/// missing or will not send it, and asking it again would only keep range
+/// sync's next batch waiting. A peer set on withholding can answer empty just
+/// as well. What it left out comes from other peers, by root: the chain actor
+/// asks as soon as the child of a block missing its payload is held, and every
+/// slot after that.
+fn unanswered_tail(envelopes: &[SignedExecutionPayloadEnvelope], end_slot: u64) -> Option<u64> {
+    let last_slot = envelopes.last()?.message.payload.slot_number;
+    (last_slot < end_slot).then(|| last_slot + 1)
+}
+
+/// The first two neighbouring envelopes of a range answer, in slot order, of
+/// which the later does not build on the earlier: the slots of both.
+///
+/// What a server answers with is the canonical chain's payloads, and each of
+/// those builds on the one before it however many slots without a payload lie
+/// between: its `parent_hash` is the earlier one's `block_hash`. Two
+/// neighbours that do not link therefore have a payload missing between them,
+/// or one of them is not the canonical chain's, which the envelope checks
+/// decide. Either way the answer is not the prefix of the window the
+/// specification asks for.
+///
+/// Nothing is asked for again on the strength of this ([`unanswered_tail`]
+/// says why); it is what tells a batch that fell back to by-root lookups from
+/// one whose slots simply held no payload.
+fn unlinked_neighbours(envelopes: &[SignedExecutionPayloadEnvelope]) -> Option<(u64, u64)> {
+    envelopes.windows(2).find_map(|pair| {
+        let (earlier, later) = (&pair[0].message.payload, &pair[1].message.payload);
+        (later.parent_hash != earlier.block_hash)
+            .then_some((earlier.slot_number, later.slot_number))
+    })
+}
+
+/// Whether the rest of a span may be asked for on behalf of `session`, the
+/// range session waiting on the span (`None` when none is).
+///
+/// A session still waiting on these envelopes: yes. A span nothing waits on,
+/// while no range session runs: yes. That is the ordinary end of a sync,
+/// where the session's last batch exhausts it and its envelope request is
+/// handed on ([`release_envelope_requests_of`]); those envelopes are the ones
+/// nearest the head. Anything else is a span whose session is gone (ended
+/// for cause, by `end_range_session`, or replaced) or one meeting a session
+/// that is not its own, and neither is asked for again: the blocks of the
+/// first were given up on, and the second has its own gate and pacing.
+fn may_follow_up(server: &P2PServer, session: Option<u64>) -> bool {
+    match (&server.range_sync_state, session) {
+        (Some(state), Some(session)) => state.id == session && state.envelopes_pending,
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
+/// A range session ran out of range with its last batch's envelopes still
+/// being asked for: nothing waits on that answer any more, so the request
+/// stops naming the session. Its short answers are then followed up as
+/// [`may_follow_up`] allows, where a request still naming a session that no
+/// longer runs is one whose session was ended for cause.
+pub(crate) fn release_envelope_requests_of(server: &mut P2PServer, ended: u64) {
+    for kind in server.outbound_requests.values_mut() {
+        if let PendingRequestKind::EnvelopeRange { session, .. } = kind
+            && *session == Some(ended)
+        {
+            *session = None;
+        }
+    }
+}
+
+/// Ask for the envelopes a short range answer left out. Returns whether a
+/// request went out; when a range session is waiting on the span, its
+/// envelope gate then stays shut until that answer has been forwarded too.
+///
+/// Only once the first answer has been checked and handed to the chain actor,
+/// so that the actor sees a batch's envelopes in slot order across the
+/// requests as well as within each. Every such request starts past the last
+/// envelope received, so a batch takes at most one request per slot it spans,
+/// however little each answer carries, and none goes out once the span's
+/// [`ENVELOPE_FOLLOW_UP_WINDOW`] has passed.
+async fn follow_up_envelope_range(
+    server: &mut P2PServer,
+    session: Option<u64>,
+    rest: UnansweredEnvelopes,
+) -> bool {
+    let UnansweredEnvelopes { peer, span } = rest;
+    let EnvelopeSpan {
+        start_slot,
+        end_slot,
+        follow_ups_until,
+    } = span;
+    if Instant::now() >= follow_ups_until {
+        debug!(%peer, start_slot, end_slot, "Envelope range answers took too long, leaving the rest to the by-root path");
+        return false;
+    }
+    if !may_follow_up(server, session) {
+        return false;
+    }
+    let count = end_slot.saturating_sub(start_slot).saturating_add(1);
+    debug!(%peer, start_slot, end_slot, "Envelope range answer stopped short, asking for the rest");
+    send_envelopes_by_range_request(server, peer, start_slot, count, follow_ups_until).await
+}
+
+/// A range answer's envelopes have been forwarded: ask for the slots it
+/// stopped short of (`rest`), or let range sync go on when there are none or
+/// they cannot be asked for. What is still missing after that is asked for by
+/// root, once its block is a parent missing its payload.
+pub(crate) async fn resume_range_after_envelopes(
+    server: &mut P2PServer,
+    ctx: &Context<P2PServer>,
+    session: Option<u64>,
+    rest: Option<UnansweredEnvelopes>,
+) {
+    if let Some(rest) = rest
+        && follow_up_envelope_range(server, session, rest).await
+    {
+        return;
+    }
+    release_envelope_gate(server, ctx, session).await;
+}
+
 /// How many block roots [`PayloadVoteFetches`] remembers. A vote for a
 /// payload names a recent block, so a handful of slots' worth is plenty; a
 /// root evicted early is only asked for again.
@@ -317,7 +493,8 @@ fn range_reaches_gloas(config: &Config, span: &std::ops::RangeInclusive<u64>) ->
 }
 
 /// Ask `peer` for the envelopes in `[start_slot, start_slot + count)`, the span
-/// of a `BeaconBlocksByRange` answer that was just handed to the chain actor.
+/// of a `BeaconBlocksByRange` answer that was just handed to the chain actor,
+/// up to its highest block: no envelope lies past that.
 ///
 /// Sent after that answer rather than beside the blocks request, so the
 /// ordering the chain actor needs does not depend on which of two streams
@@ -332,7 +509,9 @@ fn range_reaches_gloas(config: &Config, span: &std::ops::RangeInclusive<u64>) ->
 /// next batch's blocks do, and the next request is held back until the answer
 /// has been checked and forwarded: this sets
 /// `RangeSyncState::envelopes_pending`, and [`release_envelope_gate`] clears
-/// it. An envelope the answer lacks is asked for by root once its block is a
+/// it. An answer that stops short of the span is followed by a request for
+/// the rest, with the gate still shut ([`resume_range_after_envelopes`]); an
+/// envelope still missing after that is asked for by root once its block is a
 /// parent missing one.
 ///
 /// Returns whether a request went out, which is also whether range sync is now
@@ -342,6 +521,20 @@ pub(crate) async fn request_beacon_envelopes_by_range(
     peer: PeerId,
     start_slot: u64,
     count: u64,
+) -> bool {
+    let follow_ups_until = Instant::now() + ENVELOPE_FOLLOW_UP_WINDOW;
+    send_envelopes_by_range_request(server, peer, start_slot, count, follow_ups_until).await
+}
+
+/// [`request_beacon_envelopes_by_range`] for a span whose follow-up deadline
+/// is already running: the batch's first request starts it, and a follow-up
+/// keeps the one it was given.
+async fn send_envelopes_by_range_request(
+    server: &mut P2PServer,
+    peer: PeerId,
+    start_slot: u64,
+    count: u64,
+    follow_ups_until: Instant,
 ) -> bool {
     let Some(wire) = server.wire.beacon() else {
         return false;
@@ -378,6 +571,7 @@ pub(crate) async fn request_beacon_envelopes_by_range(
             start_slot,
             end_slot,
             session,
+            follow_ups_until,
         },
     );
     if let Some(state) = &mut server.range_sync_state {
@@ -408,19 +602,30 @@ fn retain_envelopes_in_range(
 
 /// Take delivery of an `ExecutionPayloadEnvelopesByRange` answer.
 ///
-/// No retry, unlike the by-root path: a short or empty answer is not an
-/// attempt spent, and the envelopes it lacks are asked for by root, since the
-/// chain actor re-asks every slot for each parent still missing one. Range
-/// sync is released once the answer has been forwarded, or at once when there
-/// is nothing to forward.
+/// No retry ladder, unlike the by-root path: a short or empty answer is not
+/// an attempt spent. An answer that stops before the end of the span is a
+/// server limiting its response, which this node's own does at a byte budget,
+/// so once it has been forwarded the same peer is asked for the slots after
+/// its last envelope ([`resume_range_after_envelopes`]), and range sync stays
+/// held meanwhile. An empty answer, or one that reaches the end, releases
+/// range sync; the envelopes still missing then are asked for by root, since
+/// the chain actor re-asks every slot for each parent still missing one. That
+/// includes whatever the answer left out before its last envelope, which is
+/// noticed where it shows ([`unlinked_neighbours`]) and not asked of this peer
+/// again.
 pub(super) async fn handle_envelopes_by_range_response(
     server: &mut P2PServer,
     peer: PeerId,
-    (start_slot, end_slot): (u64, u64),
+    span: EnvelopeSpan,
     session: Option<u64>,
     envelopes: Vec<SignedExecutionPayloadEnvelope>,
     ctx: &Context<P2PServer>,
 ) {
+    let EnvelopeSpan {
+        start_slot,
+        end_slot,
+        ..
+    } = span;
     let received = envelopes.len();
     trace!(%peer, start_slot, end_slot, received, "Received ExecutionPayloadEnvelopesByRange response");
 
@@ -434,15 +639,31 @@ pub(super) async fn handle_envelopes_by_range_response(
     if dropped > 0 {
         debug!(%peer, start_slot, end_slot, dropped, "Dropping out-of-range envelopes");
     }
+    if let Some((earlier_slot, later_slot)) = unlinked_neighbours(&envelopes) {
+        debug!(
+            %peer,
+            start_slot,
+            end_slot,
+            earlier_slot,
+            later_slot,
+            "ExecutionPayloadEnvelopesByRange answer is not a run of payloads built on one \
+             another; what it left out is asked for by root"
+        );
+    }
+    let rest = unanswered_tail(&envelopes, end_slot).map(|start_slot| UnansweredEnvelopes {
+        peer,
+        span: EnvelopeSpan { start_slot, ..span },
+    });
     // The release names the session that asked: the check runs on its own
-    // task, and that session may have ended by the time it finishes.
+    // task, and that session may have ended by the time it finishes. With no
+    // session and nothing left to ask for there is nothing to resume.
     let resume = ctx.clone();
     let done: envelope_checks::Done = Box::new(move || {
-        if let Some(session) = session {
+        if session.is_some() || rest.is_some() {
             send_after(
                 Duration::ZERO,
                 resume,
-                p2p_protocol::ResumeRangeAfterEnvelopes { session },
+                p2p_protocol::ResumeRangeAfterEnvelopes { session, rest },
             );
         }
     });
@@ -511,6 +732,227 @@ mod tests {
             .collect();
         assert_eq!(slots, vec![10, 11]);
         assert_eq!(dropped, 2);
+    }
+
+    /// What a range answer left out starts after its last envelope; an answer
+    /// that reached the end of the span, or carried nothing, left nothing to
+    /// ask this peer for.
+    #[test]
+    fn a_range_answer_that_stops_short_leaves_the_slots_after_its_last_envelope() {
+        let root = H256::repeat_byte(1);
+        let answer = |slots: &[u64]| -> Vec<_> {
+            slots.iter().map(|slot| envelope_for(*slot, root)).collect()
+        };
+
+        assert_eq!(unanswered_tail(&answer(&[10, 11, 12]), 20), Some(13));
+        // Only the tail is asked about. The slots between two envelopes held
+        // no payload, or held one this peer did not send, and it is not asked
+        // for those again either way.
+        assert_eq!(unanswered_tail(&answer(&[10, 15]), 20), Some(16));
+        assert_eq!(unanswered_tail(&answer(&[19]), 20), Some(20));
+        assert_eq!(unanswered_tail(&answer(&[10, 20]), 20), None);
+        assert_eq!(unanswered_tail(&[], 20), None);
+    }
+
+    /// A range answer that leaves a payload out between two it carries is told
+    /// apart from one whose slots in between held none: every payload builds
+    /// on the one before it, so the envelopes on either side do not link.
+    #[test]
+    fn a_range_answer_missing_a_payload_between_two_it_carries_is_noticed() {
+        let root = H256::repeat_byte(1);
+        let hash = |slot: u64| H256::repeat_byte(slot as u8);
+        // The canonical payloads of slots 10, 15 and 20, each built on the one
+        // before; the slots between hold none.
+        let payload = |slot: u64, built_on: u64| {
+            let mut envelope =
+                crate::beacon::encoding::test_support::envelope(root, slot, hash(slot));
+            envelope.message.payload.parent_hash = hash(built_on);
+            envelope
+        };
+        let (first, second, third) = (payload(10, 9), payload(15, 10), payload(20, 15));
+
+        let whole = [first.clone(), second.clone(), third.clone()];
+        assert_eq!(unlinked_neighbours(&whole), None);
+        assert_eq!(unlinked_neighbours(&whole[..1]), None);
+        assert_eq!(unlinked_neighbours(&[]), None);
+
+        // Slot 15's payload left out: slot 20's does not build on slot 10's.
+        let holed = [first, third];
+        assert_eq!(unlinked_neighbours(&holed), Some((10, 20)));
+        // The answer reached the end of the span, so the peer that left the
+        // payload out is not asked again: it comes by root.
+        assert_eq!(unanswered_tail(&holed, 20), None);
+    }
+
+    /// A beacon server on a chain that is gloas from genesis, with one
+    /// connected peer.
+    async fn gloas_server_with_a_peer() -> (P2PServer, PeerId) {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        let peer = PeerId::random();
+        server
+            .connected_peers
+            .insert(peer, ConnectionDirection::Outbound);
+        (server, peer)
+    }
+
+    /// The slots `start_slot..=63` of a span, still inside its follow-up
+    /// window.
+    fn rest_from(peer: PeerId, start_slot: u64) -> UnansweredEnvelopes {
+        UnansweredEnvelopes {
+            peer,
+            span: EnvelopeSpan {
+                start_slot,
+                end_slot: 63,
+                follow_ups_until: Instant::now() + ENVELOPE_FOLLOW_UP_WINDOW,
+            },
+        }
+    }
+
+    fn start_session(server: &mut P2PServer, peer: PeerId, range: std::ops::Range<u64>) -> u64 {
+        let peer_head = range.end - 1;
+        server.range_sync_state = Some(crate::RangeSyncState::new(range, peer, peer_head));
+        server.range_sync_state.as_ref().unwrap().id
+    }
+
+    /// The one envelope range request outstanding.
+    fn the_envelope_range_request(server: &P2PServer) -> (u64, u64, Option<u64>, Instant) {
+        let mut asked = server.outbound_requests.iter();
+        let (id, kind) = asked.next().expect("a request went out");
+        assert!(asked.next().is_none(), "one request, not several");
+        assert_eq!(
+            id.protocol,
+            ReqRespProtocol::ExecutionPayloadEnvelopesByRange
+        );
+        match kind {
+            PendingRequestKind::EnvelopeRange {
+                start_slot,
+                end_slot,
+                session,
+                follow_ups_until,
+            } => (*start_slot, *end_slot, *session, *follow_ups_until),
+            _ => panic!("not an envelope range request"),
+        }
+    }
+
+    /// A short answer is followed by a request to the same peer for the rest
+    /// of the span, under the deadline the span already had, and the next
+    /// batch stays held back until that one is answered too.
+    #[tokio::test]
+    async fn a_short_range_answer_is_followed_by_a_request_for_the_rest() {
+        let (mut server, peer) = gloas_server_with_a_peer().await;
+        let session = start_session(&mut server, peer, 0..100_000);
+
+        // The batch's own request, answered up to slot 40 of 0..=63.
+        assert!(request_beacon_envelopes_by_range(&mut server, peer, 0, 64).await);
+        let (_, _, _, deadline) = the_envelope_range_request(&server);
+        server.outbound_requests.clear();
+        let rest = UnansweredEnvelopes {
+            peer,
+            span: EnvelopeSpan {
+                start_slot: 41,
+                end_slot: 63,
+                follow_ups_until: deadline,
+            },
+        };
+
+        assert!(follow_up_envelope_range(&mut server, Some(session), rest).await);
+
+        assert_eq!(
+            the_envelope_range_request(&server),
+            (41, 63, Some(session), deadline),
+            "the follow-up asks for the rest and does not restart the window"
+        );
+        let state = server.range_sync_state.as_ref().unwrap();
+        assert!(state.envelopes_pending);
+        assert!(state.next_batch().is_none());
+    }
+
+    /// Follow-ups hold the next batch back, so they stop when the span's
+    /// window is over, however much of the span is still unanswered.
+    #[tokio::test]
+    async fn a_span_is_not_followed_up_past_its_window() {
+        let (mut server, peer) = gloas_server_with_a_peer().await;
+        let session = start_session(&mut server, peer, 0..100_000);
+        assert!(request_beacon_envelopes_by_range(&mut server, peer, 0, 64).await);
+        server.outbound_requests.clear();
+        let mut rest = rest_from(peer, 41);
+        rest.span.follow_ups_until = Instant::now();
+
+        assert!(!follow_up_envelope_range(&mut server, Some(session), rest).await);
+
+        assert!(server.outbound_requests.is_empty());
+    }
+
+    /// A session's last batch exhausts it, so the session is gone before that
+    /// batch's envelope answer arrives. Its request is handed on, and the
+    /// rest of the span is still asked for, for as long as answers keep
+    /// stopping short.
+    #[tokio::test]
+    async fn the_last_batch_of_a_session_is_followed_up_after_the_session_ran_out() {
+        let (mut server, peer) = gloas_server_with_a_peer().await;
+        let session = start_session(&mut server, peer, 0..64);
+        assert!(request_beacon_envelopes_by_range(&mut server, peer, 0, 64).await);
+        assert_eq!(the_envelope_range_request(&server).2, Some(session));
+
+        // What `handle_beacon_blocks_by_range_response` does once the batch
+        // that exhausts the session is delivered.
+        server.range_sync_state = None;
+        release_envelope_requests_of(&mut server, session);
+
+        // The request no longer names the session, so that is what its
+        // answer is handled under.
+        assert_eq!(the_envelope_range_request(&server).2, None);
+        server.outbound_requests.clear();
+        assert!(follow_up_envelope_range(&mut server, None, rest_from(peer, 41)).await);
+        // That follow-up names no session either, and its own short answer
+        // is followed up the same way.
+        let (start_slot, end_slot, asked_by, _) = the_envelope_range_request(&server);
+        assert_eq!((start_slot, end_slot, asked_by), (41, 63, None));
+        server.outbound_requests.clear();
+        assert!(follow_up_envelope_range(&mut server, None, rest_from(peer, 50)).await);
+        assert_eq!(the_envelope_range_request(&server).0, 50);
+    }
+
+    /// A session ended for cause (`end_range_session`: its peers gone, its
+    /// watermark expired) gave its blocks up, and an answer of its that was
+    /// already being checked asks for nothing more.
+    #[tokio::test]
+    async fn a_session_ended_for_cause_is_not_followed_up() {
+        let (mut server, peer) = gloas_server_with_a_peer().await;
+        let session = start_session(&mut server, peer, 0..100_000);
+        assert!(request_beacon_envelopes_by_range(&mut server, peer, 0, 64).await);
+
+        server.end_range_session();
+
+        assert!(server.outbound_requests.is_empty());
+        assert!(!follow_up_envelope_range(&mut server, Some(session), rest_from(peer, 41)).await);
+        assert!(server.outbound_requests.is_empty());
+    }
+
+    /// The rest of a span is never asked for across another session: not for
+    /// a session that ended once a later one runs, not for a span nothing
+    /// waits on, and not once the asking session's own gate is open.
+    #[tokio::test]
+    async fn the_rest_of_a_span_is_not_asked_for_across_another_session() {
+        let (mut server, peer) = gloas_server_with_a_peer().await;
+        let rest = rest_from(peer, 41);
+
+        // A session that ended, with a later one waiting on its own envelopes.
+        let ended = start_session(&mut server, peer, 0..100_000);
+        let running = start_session(&mut server, peer, 0..100_000);
+        assert_ne!(ended, running);
+        server.range_sync_state.as_mut().unwrap().envelopes_pending = true;
+        assert!(!follow_up_envelope_range(&mut server, Some(ended), rest).await);
+        // Nor for a span nothing waits on.
+        assert!(!follow_up_envelope_range(&mut server, None, rest).await);
+
+        // The running session, once its gate is open.
+        server.range_sync_state.as_mut().unwrap().envelopes_pending = false;
+        assert!(!follow_up_envelope_range(&mut server, Some(running), rest).await);
+        assert!(server.outbound_requests.is_empty());
+        // The later session's gate was never touched.
+        assert!(!server.range_sync_state.as_ref().unwrap().envelopes_pending);
     }
 
     #[test]

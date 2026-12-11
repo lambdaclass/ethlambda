@@ -183,8 +183,13 @@ type RebuildCell = OnceLock<Result<Option<Found>, Arc<Error>>>;
 /// Where the caller leading a rebuild found the state.
 #[derive(Clone)]
 enum Found {
-    /// Read and decoded from storage: the work [`StateRebuilds`] shares.
+    /// Read and decoded from storage, and put in the state cache: the work
+    /// [`StateRebuilds`] shares.
     Read(Arc<BeaconState>),
+    /// Read and decoded from storage by a caller that keeps what it reads
+    /// out of the state cache ([`Caching::Skip`]): the same shared work, left
+    /// uncached, so a waiter that does cache what it reads caches it itself.
+    ReadUncached(Arc<BeaconState>),
     /// Already cached or in the write buffer by the time the caller took the
     /// lead, so nothing was read.
     Settled(Arc<BeaconState>),
@@ -193,7 +198,32 @@ enum Found {
 impl Found {
     fn into_state(self) -> Arc<BeaconState> {
         match self {
-            Self::Read(state) | Self::Settled(state) => state,
+            Self::Read(state) | Self::ReadUncached(state) | Self::Settled(state) => state,
+        }
+    }
+}
+
+/// Whether a state read puts a state it rebuilt from storage in the state
+/// cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caching {
+    /// Cache it, so the next read of the root is a hit: every consensus read
+    /// ([`Store::get_state`](crate::store::Store::get_state), the writer's
+    /// parent lookup).
+    Cache,
+    /// Leave the cache as it is: a read of a state nothing in consensus is
+    /// about to need (a historical state the Beacon API serves), which would
+    /// otherwise evict one that something is
+    /// ([`Store::get_state_without_caching`](crate::store::Store::get_state_without_caching)).
+    Skip,
+}
+
+impl Caching {
+    /// The method a cache lookup made for this read is counted under.
+    fn method(self) -> StateCacheMethod {
+        match self {
+            Self::Cache => StateCacheMethod::Get,
+            Self::Skip => StateCacheMethod::GetWithoutCaching,
         }
     }
 }
@@ -210,7 +240,7 @@ impl StateRebuilds {
         &self,
         root: H256,
         rebuild: impl Fn() -> Result<Option<Found>, Error>,
-    ) -> Result<Option<Arc<BeaconState>>, Error> {
+    ) -> Result<Option<Found>, Error> {
         loop {
             let cell = self.0.lock().unwrap().entry(root).or_default().clone();
             let mut led = false;
@@ -227,7 +257,7 @@ impl StateRebuilds {
                 Ok(found) => {
                     // Both roles count a state read from storage only, so
                     // every `joined` has the `led` it waited on beside it.
-                    if let Some(Found::Read(_)) = found {
+                    if let Some(Found::Read(_) | Found::ReadUncached(_)) = found {
                         let role = if led {
                             RebuildRole::Led
                         } else {
@@ -235,7 +265,7 @@ impl StateRebuilds {
                         };
                         crate::metrics::inc_state_rebuilds(role);
                     }
-                    return Ok(found.map(Found::into_state));
+                    return Ok(found);
                 }
             }
         }
@@ -312,6 +342,12 @@ pub(crate) fn cache_get(
 ///
 /// A miss on both goes to the backend through `rebuilds`, so concurrent
 /// misses on one root read and decode it once; see [`StateRebuilds`].
+///
+/// `caching` decides whether a state read from storage is put in the cache.
+/// Every read shares one rebuild of a root whatever it asks: a caller that
+/// caches and waited on a rebuild led by one that does not caches the state
+/// itself, so a [`Caching::Cache`] read leaves its state cached however the
+/// rebuild it shared was led.
 pub(crate) fn read_state(
     backend: &dyn StorageBackend,
     chain: Chain,
@@ -319,11 +355,22 @@ pub(crate) fn read_state(
     pending: &PendingStates,
     rebuilds: &StateRebuilds,
     root: &H256,
+    caching: Caching,
 ) -> Result<Option<Arc<BeaconState>>, Error> {
-    if let Some(state) = resident_state(cache, pending, root, Some(StateCacheMethod::Get)) {
+    if let Some(state) = resident_state(cache, pending, root, Some(caching.method())) {
         return Ok(Some(state));
     }
-    rebuilds.share(*root, || lead_rebuild(backend, chain, cache, pending, root))
+    let found = rebuilds.share(*root, || {
+        lead_rebuild(backend, chain, cache, pending, root, caching)
+    })?;
+    Ok(found.map(|found| match found {
+        Found::ReadUncached(state) if caching == Caching::Cache => {
+            let key = CacheKey::BlockState(*root);
+            cache.lock().unwrap().put(key, state.clone());
+            state
+        }
+        found => found.into_state(),
+    }))
 }
 
 /// `root`'s state if it is in the cache or the write buffer, in the order
@@ -360,20 +407,29 @@ fn lead_rebuild(
     cache: &StateCache,
     pending: &PendingStates,
     root: &H256,
+    caching: Caching,
 ) -> Result<Option<Found>, Error> {
     if let Some(state) = resident_state(cache, pending, root, None) {
         return Ok(Some(Found::Settled(state)));
     }
-    rebuild_state(backend, chain, cache, root)
-        .map(|state| state.map(Found::Read))
+    let found = match caching {
+        Caching::Cache => Found::Read,
+        Caching::Skip => Found::ReadUncached,
+    };
+    rebuild_state(backend, chain, cache, root, caching)
+        .map(|state| state.map(found))
         .inspect_err(|err| {
             error!(block_root = %ShortRoot(&root.0), %err, "State rebuild failed");
         })
 }
 
-/// Reads `root`'s state from the backend and caches it: [`read_state`]'s
-/// path past the cache and the write buffer, which [`StateRebuilds`] runs for
-/// one caller per root at a time.
+/// Reads `root`'s state from the backend, and caches it unless `caching` is
+/// [`Caching::Skip`]: [`read_state`]'s path past the cache and the write
+/// buffer, which [`StateRebuilds`] runs for one caller per root at a time.
+///
+/// An uncached state is still rebased onto a resident one and flushed, so it
+/// shares the registry with the cached states and its roots stay cheap; only
+/// the cache insert is skipped.
 ///
 /// `Err` when a read fails ([`Error::Storage`]) or a state, delta or diff it
 /// read does not decode ([`Error::CorruptState`]), rather than a panic, so
@@ -385,6 +441,7 @@ fn rebuild_state(
     chain: Chain,
     cache: &StateCache,
     root: &H256,
+    caching: Caching,
 ) -> Result<Option<Arc<BeaconState>>, Error> {
     let state = match chain {
         Chain::Lean => {
@@ -435,8 +492,10 @@ fn rebuild_state(
     let state = Arc::new(state);
     // Cached before the lead is released, which is what lets a miss arriving
     // after the release find it on `read_state`'s re-check.
-    let key = CacheKey::BlockState(*root);
-    cache.lock().unwrap().put(key, state.clone());
+    if caching == Caching::Cache {
+        let key = CacheKey::BlockState(*root);
+        cache.lock().unwrap().put(key, state.clone());
+    }
     Ok(Some(state))
 }
 
@@ -801,6 +860,11 @@ pub(crate) const STATE_WRITE_QUEUE_CAPACITY: usize = 2;
 pub(crate) struct StateWriteRequest {
     pub root: H256,
     pub state: Arc<BeaconState>,
+    /// The Beacon API's `beacon_api/v1/state/` row for this state: its
+    /// canonical root and location. Committed in the batch that writes the
+    /// state, so the row never names a state that was not written. `None` on
+    /// lean.
+    pub api_state: Option<(H256, crate::beacon_api_index::StateLocation)>,
 }
 
 /// What travels down the writer's channel, served strictly in order.
@@ -879,6 +943,7 @@ impl StateWriter {
                     &self.pending,
                     &self.rebuilds,
                     &parent_root,
+                    Caching::Cache,
                 )
                 .expect("read parent state")
                 .expect("parent state must exist to diff against");
@@ -942,6 +1007,12 @@ impl StateWriter {
             }
             None => None,
         };
+        if let Some((state_root, location)) = &request.api_state {
+            let entry = crate::beacon_api_index::state_entry(state_root, location);
+            batch
+                .put_batch(Table::Metadata, vec![entry])
+                .expect("put beacon api state location");
+        }
         batch.commit().expect("commit");
 
         if matches!(&*request.state, BeaconState::Lean(_)) {
@@ -1408,6 +1479,18 @@ mod tests {
         ))
     }
 
+    /// [`StateRebuilds::share`], with the state taken out of where it was
+    /// found.
+    fn shared_state(
+        rebuilds: &StateRebuilds,
+        root: H256,
+        rebuild: impl Fn() -> Result<Option<Found>, Error>,
+    ) -> Result<Option<Arc<BeaconState>>, Error> {
+        rebuilds
+            .share(root, rebuild)
+            .map(|found| found.map(Found::into_state))
+    }
+
     #[test]
     fn concurrent_get_state_misses_on_one_root_read_storage_once() {
         const WAITERS: usize = 7;
@@ -1422,7 +1505,15 @@ mod tests {
             let handles: Vec<_> = (0..=WAITERS)
                 .map(|_| {
                     scope.spawn(|| {
-                        read_state(&backend, Chain::Lean, &cache, &pending, &rebuilds, &root)
+                        read_state(
+                            &backend,
+                            Chain::Lean,
+                            &cache,
+                            &pending,
+                            &rebuilds,
+                            &root,
+                            Caching::Cache,
+                        )
                     })
                 })
                 .collect();
@@ -1445,6 +1536,79 @@ mod tests {
         assert!(rebuilds.0.lock().unwrap().is_empty());
     }
 
+    /// A read that skips the cache, leading a rebuild, leaves the state out
+    /// of it; a caching read that waited on that rebuild takes the same
+    /// state and caches it itself, so its own caching does not depend on who
+    /// led.
+    #[test]
+    fn a_caching_read_caches_a_rebuild_led_by_one_that_skips_the_cache() {
+        let backend = GatedBackend::new(false);
+        let root = H256([12u8; 32]);
+        backend.store_lean_state(root, &base_state());
+        let cache = state_cache();
+        let pending = PendingStates::default();
+        let rebuilds = StateRebuilds::default();
+        let read = |caching| {
+            read_state(
+                &backend,
+                Chain::Lean,
+                &cache,
+                &pending,
+                &rebuilds,
+                &root,
+                caching,
+            )
+        };
+
+        let (skipped, cached) = std::thread::scope(|scope| {
+            let gate = OpenOnDrop(&backend);
+            let leader = scope.spawn(|| read(Caching::Skip));
+            wait_for_waiters(&rebuilds, &root, 0);
+            let waiter = scope.spawn(|| read(Caching::Cache));
+            wait_for_waiters(&rebuilds, &root, 1);
+            drop(gate);
+            let skipped = leader.join().unwrap().expect("no error").expect("a state");
+            let cached = waiter.join().unwrap().expect("no error").expect("a state");
+            (skipped, cached)
+        });
+
+        assert_eq!(backend.reads(), 1, "one read for both");
+        assert!(Arc::ptr_eq(&skipped, &cached));
+        let resident = cache
+            .lock()
+            .unwrap()
+            .peek(&CacheKey::BlockState(root))
+            .cloned();
+        assert!(resident.is_some_and(|state| Arc::ptr_eq(&state, &cached)));
+    }
+
+    /// Alone, a read that skips the cache reads storage and caches nothing,
+    /// so the next one reads storage again.
+    #[test]
+    fn a_read_that_skips_the_cache_leaves_it_empty() {
+        let backend = GatedBackend::new(true);
+        let root = H256([13u8; 32]);
+        backend.store_lean_state(root, &base_state());
+        let cache = state_cache();
+        let pending = PendingStates::default();
+        let rebuilds = StateRebuilds::default();
+        for reads in 1..=2 {
+            let state = read_state(
+                &backend,
+                Chain::Lean,
+                &cache,
+                &pending,
+                &rebuilds,
+                &root,
+                Caching::Skip,
+            )
+            .expect("no error");
+            assert!(state.is_some());
+            assert_eq!(backend.reads(), reads);
+            assert_eq!(cache.lock().unwrap().len(), 0);
+        }
+    }
+
     #[test]
     fn a_lead_takes_a_state_settled_since_its_miss_without_reading() {
         let backend = GatedBackend::new(true);
@@ -1459,17 +1623,31 @@ mod tests {
             .lock()
             .unwrap()
             .put(CacheKey::BlockState(root), state.clone());
-        let found = lead_rebuild(&backend, Chain::Lean, &cache, &pending, &root)
-            .expect("no error")
-            .expect("the cached state");
+        let found = lead_rebuild(
+            &backend,
+            Chain::Lean,
+            &cache,
+            &pending,
+            &root,
+            Caching::Cache,
+        )
+        .expect("no error")
+        .expect("the cached state");
         assert!(matches!(&found, Found::Settled(found) if Arc::ptr_eq(found, &state)));
 
         // Handed to the write buffer in that window, and already evicted.
         cache.lock().unwrap().clear();
         pending.insert(root, state.clone());
-        let found = lead_rebuild(&backend, Chain::Lean, &cache, &pending, &root)
-            .expect("no error")
-            .expect("the pending state");
+        let found = lead_rebuild(
+            &backend,
+            Chain::Lean,
+            &cache,
+            &pending,
+            &root,
+            Caching::Cache,
+        )
+        .expect("no error")
+        .expect("the pending state");
         assert!(matches!(&found, Found::Settled(found) if Arc::ptr_eq(found, &state)));
 
         assert_eq!(backend.reads(), 0, "neither lead went to storage");
@@ -1488,12 +1666,12 @@ mod tests {
         };
 
         std::thread::scope(|scope| {
-            let leader = scope.spawn(|| rebuilds.share(root, rebuild));
+            let leader = scope.spawn(|| shared_state(&rebuilds, root, rebuild));
             wait_for_waiters(&rebuilds, &root, 0);
             // The last caller out of an earlier, settled rebuild of `root`
             // leaves only now, after the leader above registered a new one.
             rebuilds.release(root, &Arc::new(RebuildCell::new()));
-            let waiter = scope.spawn(|| rebuilds.share(root, rebuild));
+            let waiter = scope.spawn(|| shared_state(&rebuilds, root, rebuild));
             for caller in [leader, waiter] {
                 let state = caller.join().unwrap().expect("no error").expect("a state");
                 assert!(Arc::ptr_eq(&state, &built));
@@ -1524,7 +1702,7 @@ mod tests {
 
         let results: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..=WAITERS)
-                .map(|_| scope.spawn(|| rebuilds.share(root, rebuild)))
+                .map(|_| scope.spawn(|| shared_state(&rebuilds, root, rebuild)))
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
@@ -1559,7 +1737,7 @@ mod tests {
 
         let results: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..2)
-                .map(|_| scope.spawn(|| rebuilds.share(root, rebuild)))
+                .map(|_| scope.spawn(|| shared_state(&rebuilds, root, rebuild)))
                 .collect();
             handles.into_iter().map(|h| h.join()).collect()
         });
@@ -1604,7 +1782,7 @@ mod tests {
 
         let results: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..=WAITERS)
-                .map(|_| scope.spawn(|| rebuilds.share(root, rebuild)))
+                .map(|_| scope.spawn(|| shared_state(&rebuilds, root, rebuild)))
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
@@ -1626,8 +1804,7 @@ mod tests {
             "a failed rebuild deregisters its root"
         );
 
-        let state = rebuilds
-            .share(root, rebuild)
+        let state = shared_state(&rebuilds, root, rebuild)
             .expect("a later miss reads storage again rather than the old error")
             .expect("a state");
         assert!(Arc::ptr_eq(&state, &built));
@@ -1657,7 +1834,7 @@ mod tests {
 
         let results: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..=WAITERS)
-                .map(|_| scope.spawn(|| rebuilds.share(root, rebuild)))
+                .map(|_| scope.spawn(|| shared_state(&rebuilds, root, rebuild)))
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });

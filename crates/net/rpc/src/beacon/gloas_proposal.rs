@@ -20,7 +20,9 @@
 //! request's `BuilderConfig`). A bid-won block comes back bare: the builder
 //! reveals the payload, so nothing is cached here and this node never signs or
 //! publishes an envelope for it. The `builders` entries of the config (bid
-//! requests to a builder's URL) are decoded and not consulted.
+//! requests to a builder's URL, each with the proposer's signed
+//! `BuilderRequestAuth`) are decoded and left alone: this node does not yet ask
+//! builders for bids over HTTP (`docs/spec_deviations.md`).
 //!
 //! A self-built payload's fee recipient and gas target come from the signed
 //! proposer preferences for the slot when this node holds them.
@@ -28,7 +30,23 @@
 //! What `produceBlockV4` builds is kept in a small cache, keyed by slot and
 //! block root and holding the current and the previous slot only, so the
 //! envelope and the blobs can be served and published without the caller
-//! sending them back (`Eth-Blob-Data-Included: false`).
+//! sending them back (`Eth-Blob-Data-Included: false`). The cache is bounded
+//! by entries and by bytes as well ([`MAX_CACHED_PAYLOADS`],
+//! [`MAX_CACHED_PAYLOAD_BYTES`]), since a caller can ask for any number of
+//! productions within one slot. Cache pressure never fails a production: one
+//! the cache cannot hold is still answered `200`, only not cached (a warning
+//! is logged), and its envelope must then come back with its blobs
+//! (`include_payload=true`, `Eth-Blob-Data-Included: true`).
+//!
+//! Productions made with `skip_randao_verification`, which anyone may ask for,
+//! evict each other oldest first and never evict or downgrade one whose
+//! RANDAO reveal was verified against the proposer's key; they are
+//! evicted first to make room for a verified one. A verified production that
+//! still finds no room evicts the oldest verified ones, earlier slot first.
+//! A reveal is only per proposer and epoch, and public once the proposer's
+//! first block of the epoch is gossiped, so replaying it can still rotate a
+//! held verified production out; it can never make `produceBlockV4` fail.
+//! Entries are shared rather than copied when read.
 
 use std::{
     collections::BTreeMap,
@@ -40,12 +58,12 @@ use axum::{
     Extension, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State, rejection::QueryRejection},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use ethlambda_blockchain::{
-    BuildAttributes, EventBus, FeeRecipients, PreparedPayloads, SyncStatusController,
+    BuildAttributes, EventBus, FeeRecipients, PreparedPayloads, SyncStatusController, Topic,
     metrics::SyncStatus,
     payload_attributes::{
         FeeRecipientSource, GloasProposal, ProposalError, building_forkchoice_state,
@@ -55,17 +73,14 @@ use ethlambda_blockchain::{
 use ethlambda_engine::{
     CustodyColumns, EngineClient, building::BuiltGloasPayload, types::ClientVersionV1,
 };
-use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
+use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     block_production::{
         Operations, empty_sync_aggregate, pack_operations, verified_sync_aggregate,
     },
     bls,
     builder_market::SharedBuilderMarket,
-    fork_choice::{
-        gloas_verify_data_column_sidecar, gloas_verify_data_column_sidecar_kzg_proofs,
-        is_proposer_equivocation,
-    },
+    fork_choice::{gloas_verify_data_column_sidecar, gloas_verify_data_column_sidecar_kzg_proofs},
     gloas_block_production::{
         GloasBidBlockInputs, GloasBlockInputs, GloasPayloadInputs, GloasProduced,
         assemble_gloas_block, assemble_gloas_block_on_bid, bid_is_includable,
@@ -110,19 +125,22 @@ use libssz_derive::{SszDecode, SszEncode};
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
+use crate::beacon::publication::{import_status, proposer_equivocates};
 use crate::beacon::{
     ApiError, BodyEncoding,
+    admission::RpcAdmission,
     bid_selection::{LocalCandidate, PayloadChoice, bid_total_gwei, choose_payload, wei_u128},
-    builder_config::{BuilderConfig, decode_builder_config},
+    builder_config::{BuilderConfig, decode_builder_config, usable_entries},
     emit_accepted,
     graffiti::{self, OwnVersion},
     proposal::{
         Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, prepared_build, randao_verification,
         refuse_future_slot, require_gloas_slot,
     },
+    ptc::require_gloas_or_absent,
     validator::head,
 };
-use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
+use crate::shared::content::{Encoding, with_consensus_version};
 // The node's custody set as the Beacon API's handles carry it, renamed so it
 // cannot be confused with the engine's bitfield of the same name.
 use crate::CustodyColumns as NodeCustodyColumns;
@@ -136,6 +154,22 @@ use crate::CustodyColumns as NodeCustodyColumns;
 /// first.
 const BLOCK_WAIT: Duration = Duration::from_secs(4);
 const BLOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long loading a block the wait found (its decode and its post-state)
+/// may queue and run for, at least, however close to [`BLOCK_WAIT`]'s end the
+/// block was found: a block found by the wait's last look still gets this long
+/// to load rather than being refused because the wait's own deadline has
+/// passed. The whole wait is bounded by `BLOCK_WAIT + BLOCK_LOAD_GRACE`.
+const BLOCK_LOAD_GRACE: Duration = Duration::from_secs(2);
+
+/// The most productions [`PayloadCache`] holds at once. A validator client
+/// asks once per proposal, so the current and previous slot need two; the
+/// rest is room for retries and for several validator clients on one node.
+const MAX_CACHED_PAYLOADS: usize = 16;
+
+/// The most bytes [`PayloadCache`] holds at once, counting each entry's
+/// envelope (its SSZ size), blobs and cell proofs. One production is at most
+/// tens of MiB (see `MAX_PUBLISH_BODY_BYTES`), so this keeps several.
+const MAX_CACHED_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 /// What `produceBlockV4` built for one block, kept for the envelope endpoints.
 #[derive(Debug, Clone)]
@@ -145,24 +179,193 @@ struct CachedPayload {
     cell_proofs: Vec<KzgProof>,
 }
 
-/// The current and previous slots' productions, by `(slot, block root)`.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PayloadCache(Arc<Mutex<BTreeMap<(Slot, H256), CachedPayload>>>);
+impl CachedPayload {
+    /// The bytes this entry holds, as the cache counts them against
+    /// [`MAX_CACHED_PAYLOAD_BYTES`].
+    fn size(&self) -> usize {
+        let blobs: usize = self.blobs.iter().map(Vec::len).sum();
+        let proofs = self.cell_proofs.len() * std::mem::size_of::<KzgProof>();
+        self.envelope.encoded_len() + blobs + proofs
+    }
+}
 
-impl PayloadCache {
-    fn insert(&self, slot: Slot, block_root: H256, payload: CachedPayload) {
-        let mut entries = self.0.lock().expect("payload cache lock poisoned");
-        entries.insert((slot, block_root), payload);
-        let keep_from = slot.saturating_sub(1);
-        entries.retain(|(held, _), _| *held >= keep_from);
+/// One held production, with the bytes it is counted for.
+#[derive(Debug)]
+struct CacheEntry {
+    size: usize,
+    /// Whether the production's RANDAO reveal was verified against the
+    /// proposer's key, rather than skipped (`skip_randao_verification`). A
+    /// verified entry is evicted only to make room for another verified one.
+    verified: bool,
+    /// When the entry was held, among every entry the cache ever held: the
+    /// order evictions take the oldest first in, which the `(slot, root)` key
+    /// does not give.
+    seq: u64,
+    payload: Arc<CachedPayload>,
+}
+
+#[derive(Debug, Default)]
+struct CacheEntries {
+    by_key: BTreeMap<(Slot, H256), CacheEntry>,
+    bytes: usize,
+    /// The `seq` the next held entry gets.
+    next_seq: u64,
+    /// The highest slot a production was held for. Only it and the slot
+    /// before it are live, so at most two slots share the cache.
+    highest_slot: Slot,
+}
+
+impl CacheEntries {
+    fn remove(&mut self, key: &(Slot, H256)) {
+        if let Some(entry) = self.by_key.remove(key) {
+            self.bytes -= entry.size;
+        }
     }
 
-    fn get(&self, slot: Slot, block_root: H256) -> Option<CachedPayload> {
+    /// The keys of the entries other than `key` whose verification is
+    /// `verified`, oldest first: earlier slots before later ones, and within a
+    /// slot in the order they were held.
+    fn eviction_order(&self, key: &(Slot, H256), verified: bool) -> Vec<(Slot, H256)> {
+        let mut candidates: Vec<(Slot, u64, (Slot, H256))> = self
+            .by_key
+            .iter()
+            .filter(|(held, entry)| *held != key && entry.verified == verified)
+            .map(|(held, entry)| (held.0, entry.seq, *held))
+            .collect();
+        candidates.sort_unstable();
+        candidates.into_iter().map(|(_, _, held)| held).collect()
+    }
+}
+
+/// The current and previous slots' productions, by `(slot, block root)`,
+/// bounded by [`MAX_CACHED_PAYLOADS`] entries and [`MAX_CACHED_PAYLOAD_BYTES`]
+/// bytes. `skip_randao_verification` productions rotate oldest first among
+/// themselves and never evict or downgrade a verified one; a verified one
+/// evicts unverified ones first, then the oldest verified ones. A production
+/// the cache cannot hold is simply not held: block production never fails
+/// for want of room. Entries are shared: reading one copies no blob.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PayloadCache(Arc<Mutex<CacheEntries>>);
+
+impl PayloadCache {
+    /// Hold `payload` for `(slot, block_root)`, replacing what was held for
+    /// that pair, and say whether it is held. `verified` says whether the
+    /// production's RANDAO reveal was verified against the proposer's key.
+    ///
+    /// Only the highest slot held and the one before it are live: a slot
+    /// older than both is not held and leaves the cache as it was, and a newer
+    /// one drops every slot before the one preceding it. A production larger
+    /// than [`MAX_CACHED_PAYLOAD_BYTES`] on its own is not held either, and
+    /// evicts nothing.
+    ///
+    /// When holding it would pass [`MAX_CACHED_PAYLOADS`] or
+    /// [`MAX_CACHED_PAYLOAD_BYTES`], the oldest unverified productions are
+    /// evicted first, earlier slot first and then in the order they were held.
+    /// An unverified production evicts nothing else: unverified requests cost
+    /// nothing to make, so they may only displace each other, and when that
+    /// does not make room it is not held and nothing is evicted. A verified
+    /// one goes on to evict the oldest verified productions, in the same
+    /// order, so it is always held. The evictions are planned in full before
+    /// any is made.
+    ///
+    /// Replacing a pair never downgrades it: a verified entry stays verified
+    /// whatever the replacement was. The room it makes is still the request's
+    /// own: an unverified replacement evicts no verified production either,
+    /// and when it would have to, it is not held and the entry stays as it
+    /// was.
+    fn insert(
+        &self,
+        slot: Slot,
+        block_root: H256,
+        payload: Arc<CachedPayload>,
+        verified: bool,
+    ) -> bool {
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let highest_slot = cache.highest_slot.max(slot);
+        let keep_from = highest_slot.saturating_sub(1);
+        // Holding it would make a third live slot.
+        if slot < keep_from {
+            return false;
+        }
+        cache.highest_slot = highest_slot;
+        let stale: Vec<(Slot, H256)> = cache
+            .by_key
+            .keys()
+            .filter(|(held_slot, _)| *held_slot < keep_from)
+            .copied()
+            .collect();
+        for stale in &stale {
+            cache.remove(stale);
+        }
+
+        let size = payload.size();
+        if size > MAX_CACHED_PAYLOAD_BYTES {
+            // No eviction could make room for it, so none is made.
+            return false;
+        }
+        let key = (slot, block_root);
+        let replaced = cache.by_key.get(&key);
+        let stays_verified = verified || replaced.is_some_and(|entry| entry.verified);
+        // A replacement takes the room of the entry it replaces.
+        let (replaced_entries, replaced_bytes) = replaced.map_or((0, 0), |entry| (1, entry.size));
+        let mut entries = cache.by_key.len() - replaced_entries + 1;
+        let mut bytes = cache.bytes - replaced_bytes + size;
+
+        // The evictions are planned in full before any is made, so a
+        // production left without room leaves the cache as it was.
+        let fits = |entries: usize, bytes: usize| {
+            entries <= MAX_CACHED_PAYLOADS && bytes <= MAX_CACHED_PAYLOAD_BYTES
+        };
+        let mut evictions = Vec::new();
+        if !fits(entries, bytes) {
+            let mut candidates = cache.eviction_order(&key, false);
+            if verified {
+                candidates.extend(cache.eviction_order(&key, true));
+            }
+            for candidate in candidates {
+                if fits(entries, bytes) {
+                    break;
+                }
+                let Some(entry) = cache.by_key.get(&candidate) else {
+                    continue;
+                };
+                entries -= 1;
+                bytes -= entry.size;
+                evictions.push(candidate);
+            }
+            if !fits(entries, bytes) {
+                return false;
+            }
+        }
+        for evicted in &evictions {
+            cache.remove(evicted);
+        }
+        cache.remove(&key);
+        let seq = cache.next_seq;
+        cache.next_seq = seq.wrapping_add(1);
+        cache.bytes += size;
+        cache.by_key.insert(
+            key,
+            CacheEntry {
+                size,
+                verified: stays_verified,
+                seq,
+                payload,
+            },
+        );
+        true
+    }
+
+    fn get(&self, slot: Slot, block_root: H256) -> Option<Arc<CachedPayload>> {
         self.0
             .lock()
-            .expect("payload cache lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_key
             .get(&(slot, block_root))
-            .cloned()
+            .map(|entry| entry.payload.clone())
     }
 }
 
@@ -239,9 +442,16 @@ async fn post_produce_block(
     Extension(OwnVersion(own_version)): Extension<OwnVersion>,
     Extension(sync_status): Extension<SyncStatusController>,
     ahead: Option<Extension<PreparedPayloads>>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // Before anything is produced: an `Accept` refusing both encodings can be
+    // answered no other way, and producing first would waste a build.
+    let encoding = match crate::beacon::accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
     let Ok(slot) = slot.parse::<Slot>() else {
         return ApiError::BadRequest("invalid slot").into_response();
     };
@@ -251,8 +461,10 @@ async fn post_produce_block(
         )
         .into_response();
     };
-    if consensus_version(&headers).is_some_and(|fork| fork != ForkName::Gloas) {
-        return ApiError::BadRequest("Eth-Consensus-Version must be gloas").into_response();
+    // Optional, since a caller may leave it out; given, it must name gloas, and
+    // a value that names no fork at all is refused too.
+    if let Err(err) = require_gloas_or_absent(&headers) {
+        return err.into_response();
     }
     // Ahead of the engine check, like the slot check below: a bad flag is the
     // caller's mistake, a 400 on any node.
@@ -278,7 +490,7 @@ async fn post_produce_block(
         Ok(config) => config,
         Err(err) => return err.into_response(),
     };
-    let builders = builder_config.usable_entries(slot);
+    let builders = usable_entries(&builder_config, slot);
     if builders > 0 {
         debug!(%slot, builders, "Not consulting the builder entries of the block production request");
     }
@@ -296,8 +508,16 @@ async fn post_produce_block(
     }
 
     let graffiti = query.graffiti.unwrap_or(Bytes32::ZERO);
+    let answer = AnswerPlan {
+        encoding,
+        include_payload: query.include_payload,
+        verified: matches!(randao, RandaoVerification::Verify),
+        cache,
+        slot,
+    };
     let produced = produce(
         &store,
+        &RpcAdmission::of(admission),
         engine.as_ref(),
         &market,
         &builder_config,
@@ -311,67 +531,22 @@ async fn post_produce_block(
         query.randao_reveal,
         randao,
         graffiti,
+        answer,
     )
     .await;
-    let produced = match produced {
-        Ok(produced) => produced,
+    let Answer {
+        body,
+        included,
+        payload_value,
+    } = match produced {
+        Ok(answer) => answer,
         Err(err) => return err.into_response(),
     };
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let encoding = Encoding::from_accept(accept);
-    let (mut response, included, payload_value) = match produced {
-        Production::Bid { block, bid } => {
-            let payload_value = bid_payload_value(&bid);
-            let response = match encoding {
-                Encoding::Ssz => ssz_response(block.to_ssz()),
-                Encoding::Json => block_json(&payload_value, false, &block),
-            };
-            (response, false, payload_value)
-        }
-        Production::Local(Produced {
-            built,
-            block,
-            envelope,
-            payload_value,
-        }) => {
-            let block_root = block.hash_tree_root();
-            cache.insert(
-                slot,
-                block_root,
-                CachedPayload {
-                    envelope: envelope.clone(),
-                    blobs: built.blobs_bundle.blobs.clone(),
-                    cell_proofs: built.blobs_bundle.proofs.clone(),
-                },
-            );
-            let included = query.include_payload;
-            let response = if included {
-                let (Ok(kzg_proofs), Ok(blobs)) = (
-                    CellKzgProofs::try_from(built.blobs_bundle.proofs),
-                    blobs_list(built.blobs_bundle.blobs),
-                ) else {
-                    return ApiError::Internal("the blobs bundle exceeds the block's bounds")
-                        .into_response();
-                };
-                let contents = GloasBlockContents {
-                    block,
-                    execution_payload_envelope: envelope,
-                    kzg_proofs,
-                    blobs,
-                };
-                match encoding {
-                    Encoding::Ssz => ssz_response(contents.to_ssz()),
-                    Encoding::Json => block_json(&payload_value, true, &contents),
-                }
-            } else {
-                match encoding {
-                    Encoding::Ssz => ssz_response(block.to_ssz()),
-                    Encoding::Json => block_json(&payload_value, false, &block),
-                }
-            };
-            (response, included, payload_value)
-        }
+    let content_type = match encoding {
+        Encoding::Ssz => crate::SSZ_CONTENT_TYPE,
+        Encoding::Json => crate::JSON_CONTENT_TYPE,
     };
+    let mut response = crate::beacon::body_response(body.into(), content_type);
     let response_headers = response.headers_mut();
     response_headers.insert(
         "eth-execution-payload-included",
@@ -386,19 +561,138 @@ async fn post_produce_block(
     with_consensus_version(response, ForkName::Gloas)
 }
 
+/// How `produceBlockV4` answers once the block is built: what it is encoded
+/// as, whether the payload goes with it, and where a self-built payload is
+/// kept for the envelope routes.
+struct AnswerPlan {
+    encoding: Encoding,
+    include_payload: bool,
+    /// Whether the reveal was verified, which decides what a cached
+    /// production may displace (see `PayloadCache::insert`).
+    verified: bool,
+    cache: PayloadCache,
+    slot: Slot,
+}
+
+/// `produceBlockV4`'s body and the headers it sets.
+struct Answer {
+    body: Vec<u8>,
+    included: bool,
+    payload_value: String,
+}
+
+/// The answer for `production`, encoded as `plan` says. A self-built
+/// production is kept in the payload cache first. Blocking: the body can run
+/// to megabytes of blobs.
+fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> {
+    match production {
+        Production::Bid { block, bid } => {
+            let payload_value = bid_payload_value(&bid);
+            let body = match plan.encoding {
+                Encoding::Ssz => block.to_ssz(),
+                Encoding::Json => block_json(&payload_value, false, &block)?,
+            };
+            Ok(Answer {
+                body,
+                included: false,
+                payload_value,
+            })
+        }
+        Production::Local(Produced {
+            built,
+            block,
+            envelope,
+            payload_value,
+        }) => {
+            let block_root = block.hash_tree_root();
+            let cached = Arc::new(CachedPayload {
+                envelope,
+                blobs: built.blobs_bundle.blobs,
+                cell_proofs: built.blobs_bundle.proofs,
+            });
+            // An unverified production only displaces other unverified ones
+            // (see `PayloadCache::insert`). One the cache cannot hold is still
+            // served: the caller then has the envelope and blobs only if it
+            // asked for them, and must send them back with the envelope.
+            let slot = plan.slot;
+            let verified = plan.verified;
+            if !plan
+                .cache
+                .insert(slot, block_root, cached.clone(), verified)
+            {
+                warn!(
+                    %slot,
+                    verified,
+                    include_payload = plan.include_payload,
+                    "Payload cache has no room for this production; serving it uncached"
+                );
+            }
+            let included = plan.include_payload;
+            let body = if included {
+                let (Ok(kzg_proofs), Ok(blobs)) = (
+                    CellKzgProofs::try_from(cached.cell_proofs.clone()),
+                    blobs_list(cached.blobs.clone()),
+                ) else {
+                    return Err(ApiError::Internal(
+                        "the blobs bundle exceeds the block's bounds",
+                    ));
+                };
+                let contents = GloasBlockContents {
+                    block,
+                    execution_payload_envelope: cached.envelope.clone(),
+                    kzg_proofs,
+                    blobs,
+                };
+                match plan.encoding {
+                    Encoding::Ssz => contents.to_ssz(),
+                    Encoding::Json => block_json(&payload_value, true, &contents)?,
+                }
+            } else {
+                match plan.encoding {
+                    Encoding::Ssz => block.to_ssz(),
+                    Encoding::Json => block_json(&payload_value, false, &block)?,
+                }
+            };
+            Ok(Answer {
+                body,
+                included,
+                payload_value,
+            })
+        }
+    }
+}
+
 /// A bid's total payment in Wei, the unit `Eth-Execution-Payload-Value` is in.
 fn bid_payload_value(bid: &SignedExecutionPayloadBid) -> String {
     (u128::from(bid_total_gwei(&bid.message)) * 1_000_000_000).to_string()
 }
 
-fn block_json<T: serde::Serialize>(payload_value: &str, included: bool, data: &T) -> Response {
-    crate::json_response(serde_json::json!({
-        "version": ForkName::Gloas.as_str(),
-        "consensus_block_value": "0",
-        "execution_payload_value": payload_value,
-        "execution_payload_included": included,
-        "data": data,
-    }))
+/// `produceBlockV4`'s JSON body, its fields in the order the `json!` value it
+/// replaced wrote them (sorted by name).
+#[derive(serde::Serialize)]
+struct ProducedBlockJson<'a, T> {
+    consensus_block_value: &'static str,
+    data: &'a T,
+    execution_payload_included: bool,
+    execution_payload_value: &'a str,
+    version: &'static str,
+}
+
+/// `produceBlockV4`'s JSON body, written straight from the typed block,
+/// without an intermediate `serde_json::Value` of the whole block and its
+/// blobs.
+fn block_json<T: serde::Serialize>(
+    payload_value: &str,
+    included: bool,
+    data: &T,
+) -> Result<Vec<u8>, ApiError> {
+    crate::beacon::to_json_bytes(&ProducedBlockJson {
+        consensus_block_value: "0",
+        data,
+        execution_payload_included: included,
+        execution_payload_value: payload_value,
+        version: ForkName::Gloas.as_str(),
+    })
 }
 
 fn blobs_list(blobs: Vec<Vec<u8>>) -> Result<Blobs, ()> {
@@ -457,11 +751,29 @@ struct Prepared {
     /// proposal resolves execution requests and the sync committee through
     /// (a fresh one would ingest the whole registry each time).
     pubkey_indices: Arc<PubkeyIndexCache>,
+    /// The store's shared total-active-balance cache, which applying the
+    /// parent payload's requests reads its churn limits through (a fresh one
+    /// would walk the whole registry for a total block import already knows).
+    active_balances: Arc<ActiveBalanceCache>,
 }
 
+/// The block for `slot`, encoded as `plan` says.
+///
+/// The CPU-heavy halves run on the blocking pool under the proposal gate
+/// (`RpcAdmission::proposal_jobs`), so block production never queues behind
+/// the registry reads and large bodies the other gates admit, nor behind a
+/// flood of duty or `liveness` requests filling the duty gate: preparing the
+/// proposal (the head state advanced to the slot), and then, once the
+/// execution client's payload and the market's bids are in, everything else
+/// in one task: the pools' candidates copied out under their locks and
+/// aggregated after, the block assembled (packing checks every operation's
+/// signature, and the state transition computes the state root), and the
+/// answer encoded. No permit is held across the engine's build or the bids'
+/// wait.
 #[allow(clippy::too_many_arguments)]
 async fn produce(
     store: &Store,
+    admission: &RpcAdmission,
     engine: Option<&EngineClient>,
     market: &SharedBuilderMarket,
     builder_config: &BuilderConfig,
@@ -475,14 +787,14 @@ async fn produce(
     randao_reveal: BlsSignature,
     randao: RandaoVerification,
     graffiti: Bytes32,
-) -> Result<Production, ApiError> {
+    plan: AnswerPlan,
+) -> Result<Answer, ApiError> {
     let prepare_store = store.clone();
     let prepare_market = market.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
-        prepare(&prepare_store, &prepare_market, slot, randao_reveal, randao)
-    })
-    .await
-    .map_err(|_| ApiError::Internal("preparing the block failed"))??;
+    let prepared = admission
+        .proposal_jobs
+        .run_blocking(move || prepare(&prepare_store, &prepare_market, slot, randao_reveal, randao))
+        .await??;
 
     // The local build first: bids keep arriving while the engine works, and
     // are read once it is done. The execution client's version is asked
@@ -532,8 +844,46 @@ async fn produce(
         builder_config.builder_boost_factor,
     );
 
-    let candidates = store.attestation_pool().block_candidates();
-    let operation_candidates = {
+    let store = store.clone();
+    let (ptc_pool, sync_pool) = (ptc_pool.clone(), sync_pool.clone());
+    admission
+        .proposal_jobs
+        .run_blocking(move || {
+            let candidates =
+                gather_candidates(&store, &ptc_pool, &sync_pool, slot, prepared.head_root);
+            let production = assemble_production(
+                &store.config(),
+                &prepared,
+                choice,
+                local,
+                local_error,
+                candidates,
+                randao_reveal,
+                graffiti,
+                slot,
+            )?;
+            answer(production, plan)
+        })
+        .await?
+}
+
+/// Every pool's candidates for a block at `slot` on `head_root`: each copied
+/// out under its pool's lock, the attestation buckets' BLS aggregation and
+/// the sync aggregate's run after the attestation pool's lock is released.
+/// Blocking.
+fn gather_candidates(
+    store: &Store,
+    ptc_pool: &SharedPayloadAttestationPool,
+    sync_pool: &SharedSyncCommitteePool,
+    slot: Slot,
+    head_root: H256,
+) -> Candidates {
+    // The pool's lock is held only for the copy: every bucket's BLS
+    // aggregation runs after the guard is dropped, so gossip inserts and API
+    // reads never wait on it.
+    let snapshot = store.attestation_pool().snapshot_block_candidates();
+    let attestations = snapshot.aggregate();
+    let operations = {
         let pool = store.operation_pool();
         Operations {
             proposer_slashings: pool.proposer_slashings(),
@@ -542,46 +892,68 @@ async fn produce(
             bls_to_execution_changes: pool.bls_to_execution_changes(),
         }
     };
-    let messages = ptc_pool
+    let payload_attestations = ptc_pool
         .lock()
         .expect("payload attestation pool lock poisoned")
-        .messages_for(slot.saturating_sub(1), prepared.head_root);
+        .messages_for(slot.saturating_sub(1), head_root);
     // What the committee signed at the previous slot over this block's parent;
     // `assemble` verifies it against the block's own pre-state.
-    let sync_candidate = sync_pool
+    let sync_aggregate = sync_pool
         .lock()
         .expect("sync committee pool lock poisoned")
-        .sync_aggregate(slot.saturating_sub(1), prepared.head_root);
-    let config = store.config();
-    let prepared = Arc::new(prepared);
+        .sync_aggregate(slot.saturating_sub(1), head_root);
+    Candidates {
+        attestations,
+        operations,
+        payload_attestations,
+        sync_aggregate,
+    }
+}
 
+/// The block `choice` names, built from `candidates`: on the winning bid,
+/// falling back to the local payload when that block fails to build, or on
+/// the local payload. Blocking: packing and the block's state transition.
+#[allow(clippy::too_many_arguments)]
+fn assemble_production(
+    config: &Config,
+    prepared: &Prepared,
+    choice: Option<PayloadChoice>,
+    local: Option<LocalBuild>,
+    local_error: Option<ApiError>,
+    candidates: Candidates,
+    randao_reveal: BlsSignature,
+    graffiti: Bytes32,
+    slot: Slot,
+) -> Result<Production, ApiError> {
+    // Moved into the local block's assembly when no bid wins, cloned only
+    // for a bid block that a failed bid may yet hand back to the local one.
+    let mut candidates = Some(candidates);
     if let Some(PayloadChoice::Bid(bid)) = choice {
         let builder_index = bid.message.builder_index;
         let value_gwei = bid_total_gwei(&bid.message);
-        let assembled = {
-            let (config, prepared, bid) = (config.clone(), prepared.clone(), bid.clone());
-            let (candidates, messages) = (candidates.clone(), messages.clone());
-            let (operation_candidates, sync_candidate) =
-                (operation_candidates.clone(), sync_candidate.clone());
-            tokio::task::spawn_blocking(move || {
+        let for_bid = if local.is_some() {
+            candidates.clone()
+        } else {
+            candidates.take()
+        };
+        // Isolated, as its own task used to be: a bid block that panics in
+        // its assembly falls back to the local payload rather than taking
+        // the local block down with it.
+        let assembled = for_bid.and_then(|for_bid| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 assemble_on_bid(
-                    &config,
-                    &prepared,
-                    bid,
-                    Candidates {
-                        attestations: candidates,
-                        operations: operation_candidates,
-                        payload_attestations: messages,
-                        sync_aggregate: sync_candidate,
-                    },
+                    config,
+                    prepared,
+                    bid.clone(),
+                    for_bid,
                     randao_reveal,
                     graffiti,
                 )
-            })
-            .await
-        };
+            }))
+            .ok()
+        });
         match assembled {
-            Ok(Ok(block)) => {
+            Some(Ok(block)) => {
                 info!(
                     %slot,
                     builder_index,
@@ -590,10 +962,10 @@ async fn produce(
                 );
                 return Ok(Production::Bid { block, bid });
             }
-            Ok(Err(_)) | Err(_) if local.is_some() => {
+            _ if local.is_some() => {
                 warn!(%slot, builder_index, "The winning bid failed to build; using the local payload");
             }
-            Ok(Err(_)) | Err(_) => {
+            _ => {
                 return Err(ApiError::ServiceUnavailable(
                     "the winning bid failed to build",
                 ));
@@ -611,28 +983,16 @@ async fn produce(
         execution_requests,
     } = local;
     let payload_value = decimal(&built.block_value);
-    let assembled = {
-        let built = built.clone();
-        tokio::task::spawn_blocking(move || {
-            assemble(
-                &config,
-                &prepared,
-                built,
-                execution_requests,
-                Candidates {
-                    attestations: candidates,
-                    operations: operation_candidates,
-                    payload_attestations: messages,
-                    sync_aggregate: sync_candidate,
-                },
-                randao_reveal,
-                graffiti,
-            )
-        })
-        .await
-        .map_err(|_| ApiError::Internal("assembling the block failed"))??
-    };
-    let GloasProduced { block, envelope } = assembled;
+    let candidates = candidates.ok_or(ApiError::Internal("the block's candidates were lost"))?;
+    let GloasProduced { block, envelope } = assemble(
+        config,
+        prepared,
+        &built,
+        execution_requests,
+        candidates,
+        randao_reveal,
+        graffiti,
+    )?;
     info!(
         %slot,
         proposer = block.proposer_index,
@@ -724,6 +1084,7 @@ fn prepare(
             ..Default::default()
         },
         pubkey_indices,
+        active_balances: store.active_balance_cache(),
     })
 }
 
@@ -874,6 +1235,7 @@ async fn build_payload(
 
 /// What the pools offer a block, before it is checked against the block's
 /// pre-state.
+#[derive(Clone)]
 struct Candidates {
     attestations: Vec<containers::electra::Attestation>,
     /// Slashings, exits and credential changes, in the pool's electra shapes.
@@ -964,11 +1326,14 @@ fn parent_payload_applied(config: &Config, prepared: &Prepared) -> Option<Beacon
         return None;
     }
     let mut applied = prepared.state.clone();
+    // The shared cache is sound here: `prepared.state` is advanced to the
+    // block's slot, as block processing's states are (see
+    // `active_balance_key`).
     apply_parent_execution_payload(
         &mut applied,
         &prepared.parent_requests,
         config,
-        &ActiveBalanceCache::default(),
+        &prepared.active_balances,
         &prepared.pubkey_indices,
     )
     .inspect_err(|err| warn!(%err, "Applying the parent payload's requests failed"))
@@ -978,10 +1343,14 @@ fn parent_payload_applied(config: &Config, prepared: &Prepared) -> Option<Beacon
 
 /// The pure half: the pooled operations and the built payload into a block and
 /// its envelope.
+///
+/// Takes the built payload by reference: its blobs bundle stays with the
+/// caller, which keeps it for the envelope routes, and only the payload and
+/// the commitments the block carries are copied into it.
 fn assemble(
     config: &Config,
     prepared: &Prepared,
-    built: BuiltGloasPayload,
+    built: &BuiltGloasPayload,
     execution_requests: ExecutionRequests,
     candidates: Candidates,
     randao_reveal: BlsSignature,
@@ -994,7 +1363,7 @@ fn assemble(
         pubkey_indices,
         ..
     } = prepared;
-    let commitments = built.blobs_bundle.commitments;
+    let commitments = &built.blobs_bundle.commitments;
     let inputs = |packed: Packed| GloasBlockInputs {
         sync_aggregate: packed.sync_aggregate,
         randao_reveal,
@@ -1079,9 +1448,16 @@ fn assemble_on_bid(
 }
 
 /// `GET /eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}`.
+///
+/// The envelope carries a whole execution payload, so it is encoded on the
+/// blocking pool under the proposal gate (`RpcAdmission::proposal_jobs`), a
+/// `503` when that gate and its queue are full: the proposer's next step,
+/// never queued behind registry reads or a flood of duty requests. A malformed path, a production the cache
+/// does not hold and an unacceptable `Accept` are answered before it.
 async fn get_envelope(
     Path((slot, block_root)): Path<(String, String)>,
     Extension(cache): Extension<PayloadCache>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
     let Ok(slot) = slot.parse::<Slot>() else {
@@ -1094,15 +1470,64 @@ async fn get_envelope(
         return ApiError::NotFound("execution payload envelope not available for the slot")
             .into_response();
     };
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let response = match Encoding::from_accept(accept) {
-        Encoding::Ssz => ssz_response(cached.envelope.to_ssz()),
-        Encoding::Json => crate::json_response(serde_json::json!({
-            "version": ForkName::Gloas.as_str(),
-            "data": cached.envelope,
-        })),
+    let encoding = match crate::beacon::accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
     };
-    with_consensus_version(response, ForkName::Gloas)
+    let encoded = RpcAdmission::of(admission)
+        .proposal_jobs
+        .run_blocking(move || match encoding {
+            Encoding::Ssz => Ok(cached.envelope.to_ssz()),
+            Encoding::Json => crate::beacon::to_json_bytes(&EnvelopeJson {
+                data: &cached.envelope,
+                version: ForkName::Gloas.as_str(),
+            }),
+        })
+        .await;
+    let body = match encoded {
+        Ok(Ok(body)) => body,
+        Ok(Err(err)) | Err(err) => return err.into_response(),
+    };
+    let content_type = match encoding {
+        Encoding::Ssz => crate::SSZ_CONTENT_TYPE,
+        Encoding::Json => crate::JSON_CONTENT_TYPE,
+    };
+    with_consensus_version(
+        crate::beacon::body_response(body.into(), content_type),
+        ForkName::Gloas,
+    )
+}
+
+/// The envelope route's JSON body, its fields in the order the `json!` value
+/// it replaced wrote them (sorted by name).
+#[derive(serde::Serialize)]
+struct EnvelopeJson<'a> {
+    data: &'a ExecutionPayloadEnvelope,
+    version: &'static str,
+}
+
+/// The blobs and cell proofs an envelope's data columns are built from: the
+/// ones the request carried, or the cached production's, shared rather than
+/// copied.
+enum BlobSource {
+    Supplied(Vec<Vec<u8>>, Vec<KzgProof>),
+    Cached(Arc<CachedPayload>),
+}
+
+impl BlobSource {
+    fn blobs(&self) -> &[Vec<u8>] {
+        match self {
+            Self::Supplied(blobs, _) => blobs,
+            Self::Cached(cached) => &cached.blobs,
+        }
+    }
+
+    fn cell_proofs(&self) -> &[KzgProof] {
+        match self {
+            Self::Supplied(_, proofs) => proofs,
+            Self::Cached(cached) => &cached.cell_proofs,
+        }
+    }
 }
 
 pub(crate) fn parse_root(text: &str) -> Option<H256> {
@@ -1115,53 +1540,183 @@ pub(crate) fn parse_root(text: &str) -> Option<H256> {
 
 /// The block and its post-state for `root`, waiting up to `timeout` for the
 /// chain actor to import them.
+///
+/// Each look is the cheap one: whether the block's row and its post-state are
+/// stored (point reads, no decode). Only once both are does one task on the
+/// blocking pool, under `admission`'s publish gate, decode the block and load
+/// the state, so a publish waiting for its block takes no permit while it
+/// waits and is never refused by a busy gate for a look that found nothing. A
+/// gate that refuses the load is the caller's `503`; a failed read is a look
+/// that found nothing.
+///
+/// `timeout` bounds the wait for the block to appear. The load of a block
+/// found is bounded by its own deadline, the wait's or [`BLOCK_LOAD_GRACE`]
+/// after the look that found it, whichever is later: it queues for its permit
+/// no later than that ([`Gate::run_blocking_by`](crate::beacon::admission::Gate::run_blocking_by)),
+/// so a busy gate refuses then (the same `503`, the block being stored)
+/// rather than holding the request for the gate's own, longer, bound, and a
+/// load still running then is the same `503`, its task running on to the end
+/// and holding the permit until it returns. So a block found by the wait's
+/// last look still loads, and the whole wait ends within `timeout +
+/// BLOCK_LOAD_GRACE`.
+///
+/// With an event bus, the wait also wakes on every `block` event, which the
+/// chain actor publishes once an import has stored the block and its
+/// post-state, so the envelope is checked the moment its block lands rather
+/// than at the next poll. The subscription is taken before the first look,
+/// so an import between a look and the wait still wakes it. The poll stays as
+/// a fallback, for an import the bus says nothing of (a block already stored
+/// whose post-state arrives later) or one whose event the subscription
+/// missed, and the deadline is the same either way.
 async fn wait_for_block(
     store: &Store,
+    admission: &RpcAdmission,
+    events: Option<&EventBus>,
     root: H256,
     timeout: Duration,
+) -> Result<Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>, ApiError> {
+    wait_for_block_polling(store, admission, events, root, timeout, BLOCK_POLL_INTERVAL).await
+}
+
+/// [`wait_for_block`], looking again every `poll` at most, and never past the
+/// deadline.
+async fn wait_for_block_polling(
+    store: &Store,
+    admission: &RpcAdmission,
+    events: Option<&EventBus>,
+    root: H256,
+    timeout: Duration,
+    poll: Duration,
+) -> Result<Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>, ApiError> {
+    let bounds = WaitBounds {
+        timeout,
+        poll,
+        load_grace: BLOCK_LOAD_GRACE,
+    };
+    wait_for_block_loading(store, admission, events, root, bounds, load_block_and_state).await
+}
+
+/// The bounds of [`wait_for_block_loading`]: how long the block may take to
+/// appear, how often to look, and how long a found block's load may take at
+/// least.
+#[derive(Clone, Copy)]
+struct WaitBounds {
+    timeout: Duration,
+    poll: Duration,
+    load_grace: Duration,
+}
+
+/// The block and its post-state for `root`, as stored.
+fn load_block_and_state(
+    store: &Store,
+    root: H256,
 ) -> Option<(containers::SignedBeaconBlock, Arc<BeaconState>)> {
-    let deadline = Instant::now() + timeout;
+    match (store.get_signed_block(&root), store.get_state(&root)) {
+        (Ok(Some(block)), Ok(Some(state))) => Some((block, state)),
+        _ => None,
+    }
+}
+
+/// [`wait_for_block_polling`] within `bounds`, a found block loaded by
+/// `load` on the blocking pool.
+async fn wait_for_block_loading<L>(
+    store: &Store,
+    admission: &RpcAdmission,
+    events: Option<&EventBus>,
+    root: H256,
+    bounds: WaitBounds,
+    load: L,
+) -> Result<Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>, ApiError>
+where
+    L: Fn(&Store, H256) -> Option<(containers::SignedBeaconBlock, Arc<BeaconState>)>
+        + Clone
+        + Send
+        + 'static,
+{
+    let deadline = Instant::now() + bounds.timeout;
+    let mut imports = events.map(|events| events.subscribe_topics(&[Topic::Block]));
     loop {
-        if let (Ok(Some(block)), Ok(Some(state))) =
-            (store.get_signed_block(&root), store.get_state(&root))
-        {
-            return Some((block, state));
+        if store.try_has_block(&root).unwrap_or(false) && store.has_state(&root).unwrap_or(false) {
+            let load_deadline = deadline.max(Instant::now() + bounds.load_grace);
+            let (reader, load) = (store.clone(), load.clone());
+            let found = admission
+                .publish_jobs
+                .run_blocking_by(tokio::time::Instant::from_std(load_deadline), move || {
+                    load(&reader, root)
+                })
+                .await?;
+            if found.is_some() {
+                return Ok(found);
+            }
         }
         if Instant::now() >= deadline {
-            return None;
+            return Ok(None);
         }
-        tokio::time::sleep(BLOCK_POLL_INTERVAL).await;
-    }
-}
-
-/// `broadcast_validation` on the envelope POST: how much is checked before
-/// anything is broadcast. A failure at the requested level is a `400`, and
-/// nothing goes out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum EnvelopeValidation {
-    /// The default: the checks below, which are the topic's gossip rules for
-    /// an envelope this node's own block names, plus its data columns.
-    Gossip,
-    /// Also `verify_execution_payload_envelope` against the block's
-    /// post-state, every field and the execution requests included. The
-    /// execution client's verdict is left to the import, which runs anyway.
-    Consensus,
-    /// Also refuse an envelope whose block's proposer published another block
-    /// for the slot that this node holds, the builders' guard against a
-    /// proposer that equivocates to unbundle a revealed payload.
-    ConsensusAndEquivocation,
-}
-
-impl EnvelopeValidation {
-    fn parse(value: Option<&str>) -> Result<Self, ApiError> {
-        match value {
-            None | Some("gossip") => Ok(Self::Gossip),
-            Some("consensus") => Ok(Self::Consensus),
-            Some("consensus_and_equivocation") => Ok(Self::ConsensusAndEquivocation),
-            Some(_) => Err(ApiError::BadRequest("invalid broadcast_validation")),
+        let next_look = (Instant::now() + bounds.poll).min(deadline);
+        let poll = tokio::time::sleep_until(tokio::time::Instant::from_std(next_look));
+        match imports.as_mut() {
+            Some(subscription) => {
+                tokio::select! {
+                    received = subscription.recv() => {
+                        // A closed bus wakes nothing again: back to polling.
+                        if received.is_none() {
+                            imports = None;
+                        }
+                    }
+                    () = poll => {}
+                }
+            }
+            None => poll.await,
         }
     }
 }
+
+/// The blobs and cell proofs an envelope POST carries in its body, when it
+/// carries any.
+type SuppliedBlobs = Option<(Vec<Vec<u8>>, Vec<KzgProof>)>;
+
+/// An envelope POST's body: `SignedExecutionPayloadEnvelopeContents` (the
+/// envelope with its blobs and cell proofs) when `blob_data_included`, a bare
+/// `SignedExecutionPayloadEnvelope` otherwise. Run on the blocking pool.
+fn decode_envelope_body(
+    encoding: BodyEncoding,
+    blob_data_included: bool,
+    body: &[u8],
+) -> Result<(SignedExecutionPayloadEnvelope, SuppliedBlobs), ApiError> {
+    if blob_data_included {
+        let contents =
+            encoding
+                .decode::<GloasSignedEnvelopeContents>(body)
+                .ok_or(ApiError::BadRequest(
+                    "the body is not a gloas SignedExecutionPayloadEnvelopeContents",
+                ))?;
+        let blobs = contents
+            .blobs
+            .iter()
+            .map(|blob| blob.to_vec())
+            .collect::<Vec<_>>();
+        Ok((
+            contents.signed_execution_payload_envelope,
+            Some((blobs, contents.kzg_proofs.to_vec())),
+        ))
+    } else {
+        let signed = encoding
+            .decode::<SignedExecutionPayloadEnvelope>(body)
+            .ok_or(ApiError::BadRequest(
+                "the body is not a gloas SignedExecutionPayloadEnvelope",
+            ))?;
+        Ok((signed, None))
+    }
+}
+
+/// `broadcast_validation` on the envelope POST: the levels every publication
+/// endpoint shares (`beacon::publication`). At `consensus` the envelope also
+/// goes through `verify_execution_payload_envelope` against its block's
+/// post-state; at `consensus_and_equivocation` an envelope whose block's
+/// proposer has another block for the slot that this node holds is refused,
+/// checked once its data columns have verified, immediately before the
+/// broadcast.
+use crate::beacon::publication::BroadcastValidation as EnvelopeValidation;
 
 #[derive(Debug, Deserialize)]
 struct EnvelopeQuery {
@@ -1181,11 +1736,14 @@ struct EnvelopeQuery {
 /// body: cached ones are this node's own execution client's (see the check).
 /// `broadcast_validation` adds the consensus checks, and the equivocation
 /// check after them (see [`EnvelopeValidation`]).
+// An axum handler takes each extractor as an argument.
+#[allow(clippy::too_many_arguments)]
 async fn post_envelope(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(cache): Extension<PayloadCache>,
     events: Option<Extension<EventBus>>,
+    admission: Option<Extension<RpcAdmission>>,
     Query(query): Query<EnvelopeQuery>,
     headers: HeaderMap,
     body: Bytes,
@@ -1199,8 +1757,9 @@ async fn post_envelope(
         &p2p,
         &cache,
         events.as_deref(),
+        &RpcAdmission::of(admission),
         &headers,
-        &body,
+        body,
         BLOCK_WAIT,
         validation,
     )
@@ -1222,8 +1781,9 @@ async fn post_envelope_waiting(
         p2p,
         cache,
         None,
+        &RpcAdmission::default(),
         headers,
-        body,
+        Bytes::copy_from_slice(body),
         block_wait,
         EnvelopeValidation::Gossip,
     )
@@ -1236,8 +1796,9 @@ async fn post_envelope_emitting(
     p2p: &RpcToP2PRef,
     cache: &PayloadCache,
     events: Option<&EventBus>,
+    admission: &RpcAdmission,
     headers: &HeaderMap,
-    body: &[u8],
+    body: Bytes,
     block_wait: Duration,
     validation: EnvelopeValidation,
 ) -> Response {
@@ -1259,40 +1820,23 @@ async fn post_envelope_emitting(
                 .into_response();
         }
     };
-    let (signed, supplied) = if blob_data_included {
-        match encoding.decode::<GloasSignedEnvelopeContents>(body) {
-            Some(contents) => (
-                contents.signed_execution_payload_envelope,
-                Some((
-                    contents
-                        .blobs
-                        .iter()
-                        .map(|blob| blob.to_vec())
-                        .collect::<Vec<_>>(),
-                    contents.kzg_proofs.to_vec(),
-                )),
-            ),
-            None => {
-                return ApiError::BadRequest(
-                    "the body is not a gloas SignedExecutionPayloadEnvelopeContents",
-                )
-                .into_response();
-            }
-        }
-    } else {
-        match encoding.decode::<SignedExecutionPayloadEnvelope>(body) {
-            Some(signed) => (signed, None),
-            None => {
-                return ApiError::BadRequest(
-                    "the body is not a gloas SignedExecutionPayloadEnvelope",
-                )
-                .into_response();
-            }
-        }
+    // Admitted before the decode: a body with blobs runs to megabytes.
+    let decoded = admission
+        .publish_jobs
+        .run_blocking(move || decode_envelope_body(encoding, blob_data_included, &body))
+        .await;
+    let (signed, supplied) = match decoded {
+        Ok(Ok(decoded)) => decoded,
+        Ok(Err(err)) | Err(err) => return err.into_response(),
     };
 
     let block_root = signed.message.beacon_block_root;
-    let Some((block, post_state)) = wait_for_block(store, block_root, block_wait).await else {
+    let Some((block, post_state)) =
+        (match wait_for_block(store, admission, events, block_root, block_wait).await {
+            Ok(found) => found,
+            Err(err) => return err.into_response(),
+        })
+    else {
         return ApiError::BadRequest("unknown block: the envelope's block is not held")
             .into_response();
     };
@@ -1300,6 +1844,7 @@ async fn post_envelope_emitting(
         return ApiError::BadRequest("the envelope's block is not a gloas block").into_response();
     };
     let block_slot = block.message.slot;
+    let proposer_index = block.message.proposer_index;
     let bid = block.message.body.signed_execution_payload_bid.message;
     if signed.message.builder_index != bid.builder_index
         || signed.message.payload.block_hash != bid.block_hash
@@ -1309,11 +1854,13 @@ async fn post_envelope_emitting(
     }
 
     let supplied_in_body = supplied.is_some();
-    let (blobs, cell_proofs) = match supplied {
-        Some(supplied) => supplied,
+    let blob_source = match supplied {
+        Some((blobs, cell_proofs)) => BlobSource::Supplied(blobs, cell_proofs),
         None => match cache.get(block_slot, block_root) {
-            Some(cached) => (cached.blobs, cached.cell_proofs),
-            None if bid.blob_kzg_commitments.is_empty() => (Vec::new(), Vec::new()),
+            Some(cached) => BlobSource::Cached(cached),
+            None if bid.blob_kzg_commitments.is_empty() => {
+                BlobSource::Supplied(Vec::new(), Vec::new())
+            }
             None => {
                 return ApiError::BadRequest(
                     "no cached blobs for the block: send them with Eth-Blob-Data-Included: true",
@@ -1322,7 +1869,7 @@ async fn post_envelope_emitting(
             }
         },
     };
-    if blobs.len() != bid.blob_kzg_commitments.len() {
+    if blob_source.blobs().len() != bid.blob_kzg_commitments.len() {
         return ApiError::BadRequest("the blobs do not match the bid's commitments")
             .into_response();
     }
@@ -1330,74 +1877,79 @@ async fn post_envelope_emitting(
     // Signature and the columns' proofs are CPU-bound; off the runtime.
     let commitments: Vec<_> = bid.blob_kzg_commitments.iter().copied().collect();
     let envelope_for_check = signed.clone();
-    let (store_for_check, config) = (store.clone(), store.config());
-    let checked = tokio::task::spawn_blocking(move || {
-        if !verify_execution_payload_envelope_signature(&post_state, &envelope_for_check)
-            .map_err(|_| ApiError::BadRequest("the envelope's signer is unknown"))?
-        {
-            return Err(ApiError::BadRequest("invalid envelope signature"));
-        }
-        if validation >= EnvelopeValidation::Consensus {
-            verify_execution_payload_envelope(
-                &post_state,
-                &envelope_for_check,
-                &config,
-                &ExecutionEngine::valid(),
-            )
-            .map_err(|_| ApiError::BadRequest("the envelope fails the consensus checks"))?;
-        }
-        if validation >= EnvelopeValidation::ConsensusAndEquivocation {
-            let index = store_for_check.block_index();
-            let equivocation = is_proposer_equivocation(&store_for_check, &index, block_root)
-                .map_err(|_| ApiError::Internal("the equivocation check failed"))?;
-            if equivocation {
-                return Err(ApiError::BadRequest(
-                    "the envelope's block is an equivocation",
-                ));
+    let config = store.config();
+    let checked = admission
+        .publish_jobs
+        .run_blocking(move || {
+            if !verify_execution_payload_envelope_signature(&post_state, &envelope_for_check)
+                .map_err(|_| ApiError::BadRequest("the envelope's signer is unknown"))?
+            {
+                return Err(ApiError::BadRequest("invalid envelope signature"));
             }
-        }
-        let sidecars = if blobs.is_empty() {
-            Vec::new()
-        } else {
-            let sidecars = gloas_data_column_sidecars(block_root, block_slot, &blobs, &cell_proofs)
-                .map_err(|_| {
-                    ApiError::BadRequest("the blobs and proofs do not form valid columns")
-                })?;
-            // The cell proofs of cached blobs are not verified here: they came
-            // from this node's own execution client (`engine_getPayload`'s
-            // blobs bundle), which checked them when it admitted their blob
-            // transactions (EIP-7594 has the sender compute them and the node
-            // verify them), and Lighthouse and Prysm trust their own when
-            // they publish. Verifying them, one batch per column, is nearly
-            // all of what publishing costs: 0.5 s for one blob and 1.3 s for
-            // eight on a laptop, against milliseconds to build the columns,
-            // and it held pq-devnet-0's envelopes back 1.3 to 3.4 s. They are
-            // still verified once, after they are gossiped: p2p puts this
-            // node's own copy of each column through the chain checks, KZG
-            // proofs included, before it is stored. Blobs sent in the body
-            // come from the caller, and their proofs are verified here.
-            let verified = sidecars.iter().all(|sidecar| {
-                gloas_verify_data_column_sidecar(sidecar, &commitments)
-                    && (!supplied_in_body
-                        || gloas_verify_data_column_sidecar_kzg_proofs(sidecar, &commitments)
-                            .unwrap_or(false))
-            });
-            if !verified {
-                return Err(ApiError::BadRequest(
-                    "the data columns do not verify against the bid's commitments",
-                ));
+            if validation >= EnvelopeValidation::Consensus {
+                verify_execution_payload_envelope(
+                    &post_state,
+                    &envelope_for_check,
+                    &config,
+                    &ExecutionEngine::valid(),
+                )
+                .map_err(|_| ApiError::BadRequest("the envelope fails the consensus checks"))?;
             }
-            sidecars
-        };
-        Ok(sidecars)
-    })
-    .await;
+            let (blobs, cell_proofs) = (blob_source.blobs(), blob_source.cell_proofs());
+            let sidecars = if blobs.is_empty() {
+                Vec::new()
+            } else {
+                let sidecars =
+                    gloas_data_column_sidecars(block_root, block_slot, blobs, cell_proofs)
+                        .map_err(|_| {
+                            ApiError::BadRequest("the blobs and proofs do not form valid columns")
+                        })?;
+                // The cell proofs of cached blobs are not verified here: they came
+                // from this node's own execution client (`engine_getPayload`'s
+                // blobs bundle), which checked them when it admitted their blob
+                // transactions (EIP-7594 has the sender compute them and the node
+                // verify them). Verifying them, one batch per column, is nearly
+                // all of what publishing costs: 0.5 s for one blob and 1.3 s for
+                // eight on a laptop, against milliseconds to build the columns,
+                // and it held pq-devnet-0's envelopes back 1.3 to 3.4 s. They are
+                // still verified once, after they are gossiped: p2p puts this
+                // node's own copy of each column through the chain checks, KZG
+                // proofs included, before it is stored. Blobs sent in the body
+                // come from the caller, and their proofs are verified here.
+                let verified = sidecars.iter().all(|sidecar| {
+                    gloas_verify_data_column_sidecar(sidecar, &commitments)
+                        && (!supplied_in_body
+                            || gloas_verify_data_column_sidecar_kzg_proofs(sidecar, &commitments)
+                                .unwrap_or(false))
+                });
+                if !verified {
+                    return Err(ApiError::BadRequest(
+                        "the data columns do not verify against the bid's commitments",
+                    ));
+                }
+                sidecars
+            };
+            Ok(sidecars)
+        })
+        .await;
     let sidecars = match checked {
         Ok(Ok(sidecars)) => sidecars,
-        Ok(Err(err)) => return err.into_response(),
-        Err(_) => return ApiError::Internal("verifying the envelope failed").into_response(),
+        Ok(Err(err)) | Err(err) => return err.into_response(),
     };
 
+    // The equivocation decision at the publication boundary: after every
+    // other check, the columns' included, so nothing between it and the
+    // broadcast can let a second block for the slot slip in unseen.
+    if validation >= EnvelopeValidation::ConsensusAndEquivocation {
+        match proposer_equivocates(store, block_slot, proposer_index, block_root) {
+            Ok(false) => {}
+            Ok(true) => {
+                return ApiError::BadRequest("the envelope's block is an equivocation")
+                    .into_response();
+            }
+            Err(err) => return err.into_response(),
+        }
+    }
     let sidecars: Vec<DataColumnSidecar> =
         sidecars.into_iter().map(DataColumnSidecar::Gloas).collect();
     let accepted = GossipEvent::ExecutionPayloadGossip {
@@ -1412,14 +1964,19 @@ async fn post_envelope_emitting(
     {
         return ApiError::Internal("the network actor is not running").into_response();
     }
-    emit_accepted(events, || accepted);
-    StatusCode::OK.into_response()
+    emit_accepted(events, GossipEventKind::ExecutionPayloadGossip, || accepted);
+    // `200` once this node has verified the envelope too, `202` when it went
+    // out but was not integrated in time.
+    import_status(|| store.has_verified_payload(&block_root))
+        .await
+        .into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_utils::{RecordingNetwork, beacon_store_with_config};
+    use axum::http::{StatusCode, header};
     use axum::{body::Body, http::Request};
     use ethlambda_state_transition::beacon::gloas_block_production::gloas_payload_inputs;
     use ethlambda_state_transition::beacon::gloas_block_production::test_support::{
@@ -1455,9 +2012,13 @@ mod tests {
         engine: Option<EngineClient>,
         sync: SyncStatus,
     ) -> Router {
-        routes()
-            .with_state(store)
-            .layer(Extension(engine))
+        with_node_extensions(routes().with_state(store), engine, sync)
+    }
+
+    /// `app` with every extension `produceBlockV4` reads but the payload
+    /// cache, which `routes()` layers itself.
+    fn with_node_extensions(app: Router, engine: Option<EngineClient>, sync: SyncStatus) -> Router {
+        app.layer(Extension(engine))
             .layer(Extension(SyncStatusController::new(sync)))
             .layer(Extension(SharedSyncCommitteePool::default()))
             .layer(Extension(SharedPayloadAttestationPool::default()))
@@ -1619,6 +2180,85 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// `Eth-Consensus-Version` may be left out, but a value that names no
+    /// fork, or one other than gloas, is a 400; a `Content-Type` other than
+    /// the two the endpoint takes is a 415, a near miss included, while either
+    /// of the two in another case is the same media type. Past those checks a
+    /// node without an execution client answers 503, which is how the
+    /// accepted cases show they got through.
+    #[tokio::test]
+    async fn the_headers_are_checked_strictly() {
+        let (store, head_slot) = gloas_scheduled_store();
+        let path = format!(
+            "/eth/v4/validator/blocks/{}?randao_reveal=0x{}&include_payload=true",
+            head_slot + 1,
+            "00".repeat(96)
+        );
+        let cases: [(Option<&str>, Option<&str>, StatusCode); 11] = [
+            (
+                None,
+                Some("application/json"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Some("gloas"),
+                Some("Application/JSON"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Some("gloas"),
+                Some("APPLICATION/JSON; charset=utf-8"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            // Read as SSZ, which the JSON body is not: a 400, not a 415.
+            (
+                Some("gloas"),
+                Some("Application/Octet-Stream"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (Some("gloas"), None, StatusCode::SERVICE_UNAVAILABLE),
+            (
+                Some("garbage"),
+                Some("application/json"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (Some(""), Some("application/json"), StatusCode::BAD_REQUEST),
+            (
+                Some("GLOAS"),
+                Some("application/json"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Some("fulu"),
+                Some("application/json"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Some("gloas"),
+                Some("text/plain"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                Some("gloas"),
+                Some("application/octet-streamjunk"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+        ];
+        for (version, content_type, expected) in cases {
+            let mut request = Request::post(&path);
+            if let Some(version) = version {
+                request = request.header("eth-consensus-version", version);
+            }
+            if let Some(content_type) = content_type {
+                request = request.header(header::CONTENT_TYPE, content_type);
+            }
+            let request = request.body(Body::from(EMPTY_CONFIG)).unwrap();
+            let (status, json) = respond(produce_app(store.clone(), None), request).await;
+            assert_eq!(status, expected, "{version:?} {content_type:?}: {json}");
+            assert_eq!(json["code"], expected.as_u16());
+        }
+    }
+
     #[test]
     fn a_builder_config_decodes_as_json_or_ssz() {
         let mut headers = HeaderMap::new();
@@ -1653,19 +2293,1030 @@ mod tests {
         let cache = PayloadCache::default();
         let state = state_to_build_on();
         let produced = produce_block(&state, true, Vec::new()).unwrap();
-        let entry = CachedPayload {
+        let entry = Arc::new(CachedPayload {
             envelope: produced.envelope,
             blobs: Vec::new(),
             cell_proofs: Vec::new(),
-        };
+        });
         for slot in [10, 11, 12] {
-            cache.insert(slot, H256::repeat_byte(slot as u8), entry.clone());
+            let held = cache.insert(slot, H256::repeat_byte(slot as u8), entry.clone(), true);
+            assert!(held, "room in the cache");
         }
         assert!(cache.get(10, H256::repeat_byte(10)).is_none());
         assert!(cache.get(11, H256::repeat_byte(11)).is_some());
         assert!(cache.get(12, H256::repeat_byte(12)).is_some());
         // The root is part of the key: a re-orged block gets no envelope.
         assert!(cache.get(12, H256::repeat_byte(99)).is_none());
+    }
+
+    /// The slots the cache holds productions for.
+    fn held_slots(cache: &PayloadCache) -> Vec<Slot> {
+        let entries = cache.0.lock().unwrap();
+        let mut slots: Vec<Slot> = entries.by_key.keys().map(|(slot, _)| *slot).collect();
+        slots.dedup();
+        slots
+    }
+
+    /// Once a slot is held, a production for a slot before the one preceding
+    /// it is not held, verified or not, and leaves the cache as it was: it
+    /// cannot make a third live slot, nor drop the two live ones' productions.
+    #[test]
+    fn a_slot_older_than_the_two_live_ones_is_not_held() {
+        let cache = PayloadCache::default();
+        let entry = cached_payload(0);
+        assert!(cache.insert(12, honest_root(1), entry.clone(), true));
+        assert!(cache.insert(11, honest_root(2), entry.clone(), true));
+        let before = held(&cache);
+        for slot in [0, 9, 10] {
+            for verified in [true, false] {
+                assert!(
+                    !cache.insert(slot, honest_root(3), entry.clone(), verified),
+                    "{slot} {verified}"
+                );
+            }
+        }
+        assert_eq!(held(&cache), before);
+        assert_eq!(held_slots(&cache), vec![11, 12]);
+        assert!(cache.get(11, honest_root(2)).is_some());
+        assert!(cache.get(12, honest_root(1)).is_some());
+
+        // The previous slot is still live, for verified and unverified ones.
+        assert!(cache.insert(11, nth_root(0), entry.clone(), false));
+        assert!(cache.insert(11, honest_root(4), entry.clone(), true));
+        assert_eq!(held_slots(&cache), vec![11, 12]);
+
+        // A later slot moves the window: slot 11 drops, 12 stays, and 11 is
+        // then the stale one.
+        assert!(cache.insert(13, honest_root(5), entry.clone(), true));
+        assert_eq!(held_slots(&cache), vec![12, 13]);
+        assert!(!cache.insert(11, honest_root(6), entry.clone(), true));
+        assert_eq!(held_slots(&cache), vec![12, 13]);
+    }
+
+    /// A production holding `blob_bytes` of blobs, for the cache's bounds.
+    /// The blob is zeroed memory, which the allocator maps lazily, so even a
+    /// cap-sized one costs the test next to nothing.
+    fn cached_payload(blob_bytes: usize) -> Arc<CachedPayload> {
+        let state = state_to_build_on();
+        let produced = produce_block(&state, true, Vec::new()).unwrap();
+        Arc::new(CachedPayload {
+            envelope: produced.envelope,
+            blobs: vec![vec![0u8; blob_bytes]],
+            cell_proofs: Vec::new(),
+        })
+    }
+
+    /// `base` again with `blob_bytes` of blobs, without building another
+    /// block for it.
+    fn resized(base: &CachedPayload, blob_bytes: usize) -> Arc<CachedPayload> {
+        Arc::new(CachedPayload {
+            envelope: base.envelope.clone(),
+            blobs: vec![vec![0u8; blob_bytes]],
+            cell_proofs: Vec::new(),
+        })
+    }
+
+    /// The entries held and the bytes counted for them, after checking that
+    /// the count is the held entries' own sizes added up.
+    fn held(cache: &PayloadCache) -> (usize, usize) {
+        let entries = cache.0.lock().unwrap();
+        let sizes: usize = entries.by_key.values().map(|entry| entry.size).sum();
+        assert_eq!(entries.bytes, sizes, "the byte count is the held entries'");
+        (entries.by_key.len(), entries.bytes)
+    }
+
+    /// Whether the entry held for `(slot, root)` is verified, or `None` when
+    /// none is held.
+    fn held_verified(cache: &PayloadCache, slot: Slot, root: H256) -> Option<bool> {
+        let entries = cache.0.lock().unwrap();
+        entries
+            .by_key
+            .get(&(slot, root))
+            .map(|entry| entry.verified)
+    }
+
+    /// The `i`th production's root. The roots descend as `i` grows, so the
+    /// cache's map, ordered by `(slot, root)`, holds them in the reverse of
+    /// the order they arrived in: an eviction that went by the map's order
+    /// instead of the arrival order would take the newest.
+    fn nth_root(i: usize) -> H256 {
+        H256::repeat_byte(u8::MAX - u8::try_from(i).unwrap())
+    }
+
+    /// The root of a production whose reveal was verified, distinct from
+    /// every [`nth_root`] the tests use.
+    fn honest_root(i: u8) -> H256 {
+        H256::repeat_byte(i)
+    }
+
+    /// Past [`MAX_CACHED_PAYLOADS`], an unverified production evicts the
+    /// oldest unverified one, in the order they arrived, so they stay within
+    /// the bound however many arrive. Past [`MAX_CACHED_PAYLOAD_BYTES`] too.
+    #[test]
+    fn unverified_productions_rotate_within_both_bounds() {
+        let cache = PayloadCache::default();
+        let entry = cached_payload(0);
+        for i in 0..MAX_CACHED_PAYLOADS {
+            assert!(cache.insert(10, nth_root(i), entry.clone(), false));
+        }
+        for i in MAX_CACHED_PAYLOADS..3 * MAX_CACHED_PAYLOADS {
+            assert!(cache.insert(10, nth_root(i), entry.clone(), false));
+            assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
+            let oldest_kept = i + 1 - MAX_CACHED_PAYLOADS;
+            assert!(cache.get(10, nth_root(oldest_kept - 1)).is_none(), "{i}");
+            for kept in oldest_kept..=i {
+                assert!(cache.get(10, nth_root(kept)).is_some(), "{i}: {kept}");
+            }
+        }
+
+        let third = MAX_CACHED_PAYLOAD_BYTES / 3 + 1;
+        let bytes = PayloadCache::default();
+        for i in 0..2 {
+            assert!(bytes.insert(10, nth_root(i), resized(&entry, third), false));
+        }
+        for i in 2..5 {
+            assert!(bytes.insert(10, nth_root(i), resized(&entry, third), false));
+            let (count, held_bytes) = held(&bytes);
+            assert_eq!(count, 2, "{i}");
+            assert!(held_bytes <= MAX_CACHED_PAYLOAD_BYTES);
+            assert!(bytes.get(10, nth_root(i - 2)).is_none(), "{i}");
+            assert!(bytes.get(10, nth_root(i - 1)).is_some(), "{i}");
+            assert!(bytes.get(10, nth_root(i)).is_some(), "{i}");
+        }
+    }
+
+    /// A cache full of unverified productions makes room for a verified one,
+    /// in the slot they were made for and in the next one, by evicting the
+    /// oldest unverified ones; the verified one already held is kept.
+    #[test]
+    fn a_verified_production_evicts_unverified_ones_to_make_room() {
+        let cache = PayloadCache::default();
+        let entry = cached_payload(0);
+        for i in 0..MAX_CACHED_PAYLOADS {
+            assert!(cache.insert(10, nth_root(i), entry.clone(), false));
+        }
+
+        assert!(cache.insert(10, honest_root(1), entry.clone(), true));
+        assert_eq!(held_verified(&cache, 10, honest_root(1)), Some(true));
+        assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
+        assert!(cache.get(10, nth_root(0)).is_none(), "the oldest made room");
+        assert!(cache.get(10, nth_root(1)).is_some());
+
+        // Slot 10 is the previous slot now, so its productions are still live.
+        assert!(cache.insert(11, honest_root(2), entry.clone(), true));
+        assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
+        assert!(cache.get(11, honest_root(2)).is_some());
+        assert!(cache.get(10, honest_root(1)).is_some(), "verified, so kept");
+        assert!(cache.get(10, nth_root(1)).is_none(), "the oldest made room");
+        for i in 2..MAX_CACHED_PAYLOADS {
+            assert!(cache.get(10, nth_root(i)).is_some(), "{i}");
+        }
+
+        // The same under the byte bound.
+        let third = MAX_CACHED_PAYLOAD_BYTES / 3 + 1;
+        let bytes = PayloadCache::default();
+        for i in 0..2 {
+            assert!(bytes.insert(10, nth_root(i), resized(&entry, third), false));
+        }
+        let honest = resized(&entry, third);
+        assert!(bytes.insert(10, honest_root(1), honest, true));
+        assert!(bytes.get(10, nth_root(0)).is_none());
+        assert!(bytes.get(10, nth_root(1)).is_some());
+        assert!(bytes.get(10, honest_root(1)).is_some());
+        assert_eq!(held(&bytes).0, 2);
+    }
+
+    /// However many unverified productions follow a verified one, entry by
+    /// entry or byte by byte, none evicts it, and an unverified replacement
+    /// of its pair leaves it verified. When evicting every unverified
+    /// production would still leave no room, an unverified one is not held
+    /// and evicts nothing, verified productions alone at the bound included.
+    #[test]
+    fn unverified_productions_never_evict_or_downgrade_a_verified_one() {
+        let cache = PayloadCache::default();
+        let entry = cached_payload(0);
+        assert!(cache.insert(10, honest_root(1), entry.clone(), true));
+        for i in 0..2 * MAX_CACHED_PAYLOADS {
+            assert!(cache.insert(10, nth_root(i), entry.clone(), false));
+            assert!(cache.get(10, honest_root(1)).is_some(), "{i}");
+        }
+        assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
+
+        // The same pair again replaces and takes no new room, and what is
+        // read back is the entry held, shared rather than copied.
+        let replacement = cached_payload(0);
+        assert!(cache.insert(10, honest_root(1), replacement.clone(), false));
+        assert_eq!(held_verified(&cache, 10, honest_root(1)), Some(true));
+        let read = cache.get(10, honest_root(1)).expect("held");
+        assert!(Arc::ptr_eq(&read, &replacement), "shared, not copied");
+        assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
+        for i in 2 * MAX_CACHED_PAYLOADS..3 * MAX_CACHED_PAYLOADS {
+            assert!(cache.insert(10, nth_root(i), entry.clone(), false));
+            assert_eq!(held_verified(&cache, 10, honest_root(1)), Some(true), "{i}");
+        }
+
+        // An unverified replacement of a verified pair evicts no other
+        // verified production to make room: one that would have to is not
+        // held, and the pair keeps what it held.
+        let half_bytes = MAX_CACHED_PAYLOAD_BYTES / 2 - entry.size();
+        let pair = PayloadCache::default();
+        let first = resized(&entry, half_bytes);
+        assert!(pair.insert(10, honest_root(1), first.clone(), true));
+        assert!(pair.insert(10, honest_root(2), resized(&entry, half_bytes), true));
+        let before = held(&pair);
+        let larger = resized(&entry, half_bytes + 1);
+        assert!(!pair.insert(10, honest_root(1), larger, false));
+        assert_eq!(held(&pair), before);
+        let read = pair.get(10, honest_root(1)).expect("held");
+        assert!(Arc::ptr_eq(&read, &first), "the pair keeps what it held");
+        assert!(pair.get(10, honest_root(2)).is_some());
+
+        // Near the byte bound: the unverified productions rotate past the
+        // verified one.
+        let third = MAX_CACHED_PAYLOAD_BYTES / 3 + 1;
+        let bytes = PayloadCache::default();
+        let honest = resized(&entry, third);
+        assert!(bytes.insert(10, honest_root(1), honest, true));
+        for i in 0..4 {
+            assert!(bytes.insert(10, nth_root(i), resized(&entry, third), false));
+            assert!(bytes.get(10, honest_root(1)).is_some(), "{i}");
+            assert!(bytes.get(10, nth_root(i)).is_some(), "{i}");
+            assert_eq!(held(&bytes).0, 2, "{i}");
+        }
+
+        // Evicting every unverified production would still not make room, so
+        // none is evicted and the new one is not held.
+        let planned = PayloadCache::default();
+        for (slot, i) in [(10, 1), (11, 2)] {
+            let verified = resized(&entry, third);
+            assert!(planned.insert(slot, honest_root(i), verified, true));
+        }
+        assert!(planned.insert(11, nth_root(0), entry.clone(), false));
+        let before = held(&planned);
+        assert!(!planned.insert(11, nth_root(1), resized(&entry, third), false));
+        assert_eq!(held(&planned), before);
+        assert!(planned.get(11, nth_root(0)).is_some());
+
+        // Verified productions alone at the entry bound, across both live
+        // slots, leave an unverified one no room at all.
+        let full = PayloadCache::default();
+        let slot_of = |i: usize| if i < MAX_CACHED_PAYLOADS / 2 { 10 } else { 11 };
+        for i in 0..MAX_CACHED_PAYLOADS {
+            assert!(full.insert(slot_of(i), nth_root(i), entry.clone(), true));
+        }
+        let extra = nth_root(MAX_CACHED_PAYLOADS);
+        let before = held(&full);
+        assert!(!full.insert(10, extra, entry.clone(), false));
+        assert!(!full.insert(11, extra, entry.clone(), false));
+        assert_eq!(held(&full), before);
+        for i in 0..MAX_CACHED_PAYLOADS {
+            let verified = held_verified(&full, slot_of(i), nth_root(i));
+            assert_eq!(verified, Some(true), "{i}");
+        }
+    }
+
+    /// A verified production that finds no room once every unverified one is
+    /// gone evicts the oldest verified ones, earlier slot first and then in
+    /// the order they were held, so it is always held: a cache filled with
+    /// productions made with a replayed reveal (public once the proposer's
+    /// first block of the epoch is gossiped) cannot keep the proposer out.
+    /// Unverified ones still go first, however new; the bounds hold
+    /// throughout; and replacing a held pair takes no new room.
+    #[test]
+    fn a_verified_production_past_the_bounds_evicts_the_oldest_verified_one() {
+        let entry = cached_payload(0);
+
+        // Entry bound: verified productions rotate oldest first.
+        let cache = PayloadCache::default();
+        for i in 0..MAX_CACHED_PAYLOADS {
+            assert!(cache.insert(10, nth_root(i), entry.clone(), true));
+        }
+        for i in MAX_CACHED_PAYLOADS..2 * MAX_CACHED_PAYLOADS {
+            assert!(cache.insert(10, nth_root(i), entry.clone(), true), "{i}");
+            assert_eq!(held(&cache).0, MAX_CACHED_PAYLOADS);
+            let oldest_kept = i + 1 - MAX_CACHED_PAYLOADS;
+            assert!(cache.get(10, nth_root(oldest_kept - 1)).is_none(), "{i}");
+            for kept in oldest_kept..=i {
+                assert!(cache.get(10, nth_root(kept)).is_some(), "{i}: {kept}");
+            }
+        }
+        // Replacing a held pair at the bound evicts nothing.
+        let before = held(&cache);
+        let oldest = nth_root(MAX_CACHED_PAYLOADS);
+        assert!(cache.insert(10, oldest, entry.clone(), true));
+        assert_eq!(held(&cache), before);
+        for kept in MAX_CACHED_PAYLOADS..2 * MAX_CACHED_PAYLOADS {
+            assert!(cache.get(10, nth_root(kept)).is_some(), "{kept}");
+        }
+
+        // Unverified productions go first, even ones newer than every
+        // verified one; only then the oldest verified one, from the earlier
+        // slot.
+        let half = MAX_CACHED_PAYLOADS / 2;
+        let honest = |i: usize| honest_root(u8::try_from(i + 1).unwrap());
+        let mixed = PayloadCache::default();
+        for i in 0..half {
+            assert!(mixed.insert(10, honest(i), entry.clone(), true));
+        }
+        for i in 0..half {
+            assert!(mixed.insert(10, nth_root(i), entry.clone(), false));
+        }
+        for i in 0..half {
+            assert!(mixed.insert(11, honest(half + i), entry.clone(), true));
+            assert!(mixed.get(10, nth_root(i)).is_none(), "{i}");
+            for j in 0..half {
+                assert_eq!(held_verified(&mixed, 10, honest(j)), Some(true), "{i}: {j}");
+            }
+        }
+        assert!(mixed.insert(11, honest(2 * half), entry.clone(), true));
+        assert!(
+            mixed.get(10, honest(0)).is_none(),
+            "the oldest verified one"
+        );
+        assert!(mixed.get(10, honest(1)).is_some());
+        assert_eq!(held(&mixed).0, MAX_CACHED_PAYLOADS);
+
+        // The earlier slot's go first, even when held after the later slot's.
+        let slots = PayloadCache::default();
+        for i in 0..half {
+            assert!(slots.insert(11, nth_root(i), entry.clone(), true));
+        }
+        for i in half..MAX_CACHED_PAYLOADS {
+            assert!(slots.insert(10, nth_root(i), entry.clone(), true));
+        }
+        assert!(slots.insert(11, honest_root(1), entry.clone(), true));
+        assert!(
+            slots.get(10, nth_root(half)).is_none(),
+            "the earlier slot's oldest"
+        );
+        for i in 0..half {
+            assert!(slots.get(11, nth_root(i)).is_some(), "{i}");
+        }
+
+        // Byte bound: two productions of half the cache fill it, and a third,
+        // however small, evicts the older. A replacement counts its bytes
+        // once.
+        let envelope_size = entry.size();
+        let half_bytes = MAX_CACHED_PAYLOAD_BYTES / 2 - envelope_size;
+        assert_eq!(
+            resized(&entry, half_bytes).size(),
+            MAX_CACHED_PAYLOAD_BYTES / 2
+        );
+        let bytes = PayloadCache::default();
+        for i in 0..2 {
+            assert!(bytes.insert(10, nth_root(i), resized(&entry, half_bytes), true));
+        }
+        assert_eq!(held(&bytes), (2, MAX_CACHED_PAYLOAD_BYTES));
+        assert!(bytes.insert(10, nth_root(2), entry.clone(), true));
+        assert!(bytes.get(10, nth_root(0)).is_none());
+        assert!(bytes.get(10, nth_root(1)).is_some());
+        assert!(bytes.get(10, nth_root(2)).is_some());
+        let before = held(&bytes);
+        assert!(before.1 <= MAX_CACHED_PAYLOAD_BYTES);
+        assert!(bytes.insert(10, nth_root(1), resized(&entry, half_bytes), true));
+        assert_eq!(held(&bytes), before, "counted once");
+    }
+
+    /// A production larger than the cache on its own is not held, verified or
+    /// not, and evicts nothing. One exactly the cache's size fits: an
+    /// unverified one only where unverified ones are all that is held, a
+    /// verified one by evicting everything else.
+    #[test]
+    fn an_oversized_production_is_not_held_and_evicts_nothing() {
+        let entry = cached_payload(0);
+        let envelope_size = entry.size();
+        let cache = PayloadCache::default();
+        assert!(cache.insert(10, honest_root(1), entry.clone(), true));
+        assert!(cache.insert(10, nth_root(0), entry.clone(), false));
+        let before = held(&cache);
+        let over = resized(&entry, MAX_CACHED_PAYLOAD_BYTES + 1 - envelope_size);
+        assert_eq!(over.size(), MAX_CACHED_PAYLOAD_BYTES + 1);
+        for slot in [10, 11] {
+            for verified in [true, false] {
+                let held_now = cache.insert(slot, honest_root(2), over.clone(), verified);
+                assert!(!held_now, "{slot} {verified}");
+                assert_eq!(held(&cache), before);
+            }
+        }
+        assert!(cache.get(10, honest_root(1)).is_some());
+        assert!(cache.get(10, nth_root(0)).is_some());
+
+        let exact = resized(&entry, MAX_CACHED_PAYLOAD_BYTES - envelope_size);
+        assert_eq!(exact.size(), MAX_CACHED_PAYLOAD_BYTES);
+        assert!(!cache.insert(10, nth_root(1), exact.clone(), false));
+        assert_eq!(held(&cache), before);
+        assert!(cache.insert(10, honest_root(3), exact.clone(), true));
+        assert_eq!(held(&cache), (1, MAX_CACHED_PAYLOAD_BYTES));
+
+        let unverified = PayloadCache::default();
+        assert!(unverified.insert(10, nth_root(0), entry.clone(), false));
+        assert!(unverified.insert(10, nth_root(1), exact, false));
+        assert_eq!(held(&unverified), (1, MAX_CACHED_PAYLOAD_BYTES));
+    }
+
+    /// Any sequence of productions, verified or not, of any size, for live
+    /// and stale slots as the slot advances, keeps the cache within both
+    /// bounds with an exact byte count and only live slots held. A verified
+    /// production for a live slot that is not larger than the cache is always
+    /// held, and an unverified one never evicts or downgrades a verified one.
+    #[test]
+    fn the_cache_stays_within_its_bounds_whatever_arrives() {
+        let entry = cached_payload(0);
+        let envelope_size = entry.size();
+        let payloads: Vec<Arc<CachedPayload>> = [
+            0,
+            MAX_CACHED_PAYLOAD_BYTES / 7,
+            MAX_CACHED_PAYLOAD_BYTES / 3,
+            MAX_CACHED_PAYLOAD_BYTES / 2 - envelope_size,
+            MAX_CACHED_PAYLOAD_BYTES - envelope_size,
+            MAX_CACHED_PAYLOAD_BYTES,
+        ]
+        .into_iter()
+        .map(|blob_bytes| resized(&entry, blob_bytes))
+        .collect();
+        let cache = PayloadCache::default();
+        // xorshift64: a fixed, reproducible sequence.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut slot: Slot = 10;
+        for step in 0..3000 {
+            let draw = next();
+            if draw % 16 == 0 {
+                slot += 1;
+            }
+            let target = slot - (draw >> 8) % 3;
+            let verified = (draw >> 16) % 2 == 0;
+            let payload = payloads[((draw >> 24) % payloads.len() as u64) as usize].clone();
+            let root = H256::repeat_byte(((draw >> 32) % 24) as u8);
+
+            let (highest_before, verified_before) = {
+                let entries = cache.0.lock().unwrap();
+                let verified: Vec<(Slot, H256)> = entries
+                    .by_key
+                    .iter()
+                    .filter(|(_, entry)| entry.verified)
+                    .map(|(key, _)| *key)
+                    .collect();
+                (entries.highest_slot, verified)
+            };
+            let held_now = cache.insert(target, root, payload.clone(), verified);
+
+            let highest = highest_before.max(target);
+            let live = target + 1 >= highest;
+            let (entries, bytes) = held(&cache);
+            assert!(entries <= MAX_CACHED_PAYLOADS, "{step}");
+            assert!(bytes <= MAX_CACHED_PAYLOAD_BYTES, "{step}");
+            for held_slot in held_slots(&cache) {
+                assert!(held_slot + 1 >= highest, "{step}: {held_slot} is stale");
+            }
+            if verified && live && payload.size() <= MAX_CACHED_PAYLOAD_BYTES {
+                assert!(held_now, "{step}: a verified production is held");
+            }
+            if !live || payload.size() > MAX_CACHED_PAYLOAD_BYTES {
+                assert!(!held_now, "{step}");
+            }
+            if held_now {
+                let read = cache.get(target, root).expect("held");
+                assert!(Arc::ptr_eq(&read, &payload), "{step}");
+            }
+            if !verified {
+                for (held_slot, held_root) in verified_before {
+                    if held_slot + 1 >= highest {
+                        let kept = held_verified(&cache, held_slot, held_root);
+                        assert_eq!(kept, Some(true), "{step}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A node with a gloas head at slot 32 and an execution client, its clock
+    /// at slot 34, serving `produceBlockV4` and the envelope `GET` from one
+    /// payload cache the test can read.
+    struct ProducingNode {
+        app: Router,
+        cache: PayloadCache,
+        head: BeaconState,
+    }
+
+    async fn producing_node() -> ProducingNode {
+        use crate::test_utils::{beacon_store_with_head_block, gloas_beacon_block};
+        use ethlambda_state_transition::beacon::gloas_block_production::test_support::parent_state;
+
+        let head = parent_state();
+        let block = gloas_beacon_block(
+            head.slot(),
+            Default::default(),
+            Default::default(),
+            Bytes32::repeat_byte(1),
+        );
+        // The root a block built on the head names as its parent: the head's
+        // latest header, with the state root the slot transition fills in.
+        let mut header = head.latest_block_header().clone();
+        header.state_root = head.hash_tree_root();
+        let head_root = header.hash_tree_root();
+        let clock_slot = head.slot() + 2;
+        let store =
+            beacon_store_with_head_block(head.clone(), config(), block, head_root, clock_slot);
+        let engine = crate::beacon::validator_client_tests::fake_execution_client(0).await;
+        // `routes()` layers a cache of its own, which a test cannot read.
+        let cache = PayloadCache::default();
+        let app = Router::new()
+            .route("/eth/v4/validator/blocks/{slot}", post(post_produce_block))
+            .route(
+                "/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}",
+                get(get_envelope),
+            )
+            .layer(Extension(cache.clone()))
+            .with_state(store);
+        let app = with_node_extensions(app, Some(engine), SyncStatus::Synced);
+        ProducingNode { app, cache, head }
+    }
+
+    impl ProducingNode {
+        /// The verified RANDAO reveal of `slot`'s proposer.
+        fn reveal(&self, slot: Slot) -> BlsSignature {
+            use ethlambda_state_transition::beacon::{
+                block_production::advance_to_slot,
+                gloas_block_production::test_support::randao_reveal,
+            };
+            randao_reveal(&advance_to_slot(&self.head, slot, &config()).unwrap())
+        }
+
+        /// `produceBlockV4` for `slot` with `reveal`, or with the point at
+        /// infinity and `skip_randao_verification` for `None`, `graffiti`,
+        /// which gives each production a block root of its own, and
+        /// `include_payload`. The served block's root on a `200`, the status
+        /// and body otherwise.
+        async fn produce(
+            &self,
+            slot: Slot,
+            reveal: Option<BlsSignature>,
+            graffiti: usize,
+            include_payload: bool,
+        ) -> Result<H256, (StatusCode, serde_json::Value)> {
+            let (reveal, flag) = match reveal {
+                Some(reveal) => (hex::encode(reveal.0), ""),
+                None => (
+                    hex::encode(bls::G2_POINT_AT_INFINITY),
+                    "&skip_randao_verification",
+                ),
+            };
+            let request = Request::post(format!(
+                "/eth/v4/validator/blocks/{slot}?randao_reveal=0x{reveal}&include_payload={include_payload}&graffiti=0x{graffiti:064x}{flag}"
+            ))
+            .header("eth-consensus-version", "gloas")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(EMPTY_CONFIG))
+            .unwrap();
+            let (status, json) = respond(self.app.clone(), request).await;
+            if status != StatusCode::OK {
+                return Err((status, json));
+            }
+            assert_eq!(json["execution_payload_included"], include_payload);
+            let block: BeaconBlock = if include_payload {
+                let contents: GloasBlockContents =
+                    serde_json::from_value(json["data"].clone()).expect("the block contents");
+                contents.block
+            } else {
+                serde_json::from_value(json["data"].clone()).expect("the block")
+            };
+            Ok(block.hash_tree_root())
+        }
+
+        /// [`MAX_CACHED_PAYLOADS`] `skip_randao_verification` productions
+        /// for `slot`, with graffiti from `graffiti` on, each answered `200`.
+        async fn flood(&self, slot: Slot, graffiti: usize) {
+            for graffiti in graffiti..graffiti + MAX_CACHED_PAYLOADS {
+                let produced = self.produce(slot, None, graffiti, true).await;
+                produced.expect("unverified productions rotate");
+                assert!(held(&self.cache).0 <= MAX_CACHED_PAYLOADS);
+            }
+        }
+
+        /// Whether the envelope `GET` serves `(slot, root)`'s envelope.
+        async fn serves_envelope(&self, slot: Slot, root: H256) -> bool {
+            let uri = format!(
+                "/eth/v1/validator/execution_payload_envelopes/{slot}/0x{}",
+                hex::encode(root.0)
+            );
+            let request = Request::get(uri).body(Body::empty()).unwrap();
+            respond(self.app.clone(), request).await.0 == StatusCode::OK
+        }
+    }
+
+    /// The envelope's wait for its block wakes on the `block` event the
+    /// import publishes, not on its next poll. With a poll an hour apart and
+    /// a minute's deadline, a block and post-state stored with their event
+    /// are found long before either; stored without it, they are found by
+    /// the next poll and not before; and with a short poll they are found
+    /// without the event.
+    #[tokio::test]
+    async fn the_wait_for_a_block_wakes_on_its_import_event() {
+        use crate::test_utils::{beacon_store_at, phase0_beacon_block};
+        use ethlambda_blockchain::ChainEvent;
+        const RARELY: Duration = Duration::from_secs(3_600);
+        const LONG: Duration = Duration::from_secs(60);
+        const SHORT: Duration = Duration::from_millis(300);
+        let state = with_signing_validators_at(ForkName::Fulu, 8);
+        let slot = state.slot();
+        let admission = RpcAdmission::default();
+        // `(emit the event, poll interval, deadline)`.
+        let cases = [
+            (true, RARELY, LONG),
+            (false, SHORT, LONG),
+            (false, Duration::from_millis(5), LONG),
+        ];
+        for (emit, poll, timeout) in cases {
+            let (mut store, anchor) = beacon_store_at(state.clone());
+            let block = phase0_beacon_block(slot + 1, anchor);
+            let root = block.message_hash_tree_root();
+            let bus = EventBus::new(8);
+            let (ready, wait_started) = tokio::sync::oneshot::channel();
+            let started = Instant::now();
+            let waiting = {
+                let (store, admission, bus) = (store.clone(), admission.clone(), bus.clone());
+                tokio::spawn(async move {
+                    let looking =
+                        wait_for_block_polling(&store, &admission, Some(&bus), root, timeout, poll);
+                    tokio::pin!(looking);
+                    // The first look finds nothing; the wait has subscribed.
+                    let first = futures_util::poll!(looking.as_mut());
+                    assert!(first.is_pending(), "nothing is stored yet");
+                    ready.send(()).unwrap();
+                    looking.await
+                })
+            };
+            wait_started.await.unwrap();
+            store.insert_signed_block(root, block).unwrap();
+            store.insert_state(root, state.clone()).unwrap();
+            if emit {
+                bus.emit(ChainEvent::Block {
+                    slot: slot + 1,
+                    block: root,
+                });
+            }
+            let answer = waiting.await.unwrap().unwrap();
+            let waited = started.elapsed();
+            assert!(answer.is_some(), "emit {emit}, poll {poll:?}");
+            if poll == RARELY && emit {
+                assert!(waited < LONG / 2, "woken by the event: {waited:?}");
+            } else if poll == SHORT {
+                assert!(waited >= SHORT, "found only by the next poll: {waited:?}");
+            }
+        }
+    }
+
+    /// A store, and a block on its anchor with the post-state it is stored
+    /// with, both put in the store only when `stored`.
+    fn stored_block(stored: bool) -> (Store, H256, containers::SignedBeaconBlock, BeaconState) {
+        use crate::test_utils::{beacon_store_at, phase0_beacon_block};
+        let state = with_signing_validators_at(ForkName::Fulu, 8);
+        let slot = state.slot();
+        let (mut store, anchor) = beacon_store_at(state.clone());
+        let block = phase0_beacon_block(slot + 1, anchor);
+        let root = block.message_hash_tree_root();
+        if stored {
+            store.insert_signed_block(root, block.clone()).unwrap();
+            store.insert_state(root, state.clone()).unwrap();
+        }
+        (store, root, block, state)
+    }
+
+    /// The load's deadline bounds its admission too: with the publish gate's
+    /// one permit held elsewhere and the gate's own queue bound a minute off,
+    /// a block already stored is answered with the gate's `503` at the load's
+    /// deadline, the later of the wait's own deadline and the grace after the
+    /// look that found it, rather than held for that minute: the grace when
+    /// the block is found near the wait's end, the wait's deadline when it is
+    /// found early in a longer wait. With the permit free again, the block is
+    /// found.
+    #[tokio::test]
+    async fn the_wait_for_a_block_queues_for_its_load_no_later_than_the_load_deadline() {
+        use crate::beacon::admission::Gate;
+        // `(the wait's timeout, the load's grace)`.
+        let cases = [
+            (Duration::from_millis(100), Duration::from_millis(300)),
+            (Duration::from_millis(300), Duration::from_millis(50)),
+        ];
+        for (timeout, grace) in cases {
+            let (store, root, _, _) = stored_block(true);
+            let admission = RpcAdmission {
+                publish_jobs: Gate::new("publish_jobs", 1, 4, Duration::from_secs(60)),
+                ..RpcAdmission::default()
+            };
+            let bounds = WaitBounds {
+                timeout,
+                poll: BLOCK_POLL_INTERVAL,
+                load_grace: grace,
+            };
+
+            let held_elsewhere = admission.publish_jobs.try_enter().unwrap();
+            let started = Instant::now();
+            let answer = wait_for_block_loading(
+                &store,
+                &admission,
+                None,
+                root,
+                bounds,
+                load_block_and_state,
+            )
+            .await;
+            let waited = started.elapsed();
+            match answer {
+                Err(ApiError::ServiceUnavailable(_)) => {}
+                Err(other) => panic!("expected the gate's 503, got {other:?}"),
+                Ok(found) => panic!("expected the gate's 503, got a load: {}", found.is_some()),
+            }
+            let load_deadline = timeout.max(grace);
+            assert!(
+                waited >= load_deadline / 2 && waited < Duration::from_secs(10),
+                "refused at the load's deadline ({load_deadline:?}), not the gate's: {waited:?}"
+            );
+            assert_eq!(admission.publish_jobs.waiting(), 0, "left the queue");
+
+            drop(held_elsewhere);
+            let found = wait_for_block(&store, &admission, None, root, Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert!(found.is_some(), "a freed gate admits the load");
+        }
+    }
+
+    /// A block stored while the wait sleeps toward its deadline is found only
+    /// by the look at that deadline, past which the wait itself would have
+    /// no time left: the load still gets `BLOCK_LOAD_GRACE`, so the block is
+    /// answered rather than refused with a `503`, within the grace.
+    #[tokio::test]
+    async fn a_block_found_by_the_last_look_still_loads_within_the_grace() {
+        const DEADLINE: Duration = Duration::from_millis(200);
+        let (mut store, root, block, state) = stored_block(false);
+        let admission = RpcAdmission::default();
+        let (ready, wait_started) = tokio::sync::oneshot::channel();
+        let started = Instant::now();
+        let waiting = {
+            let (store, admission) = (store.clone(), admission.clone());
+            tokio::spawn(async move {
+                // No bus and a poll an hour apart: after the first look, the
+                // next is the one at the deadline.
+                let looking = wait_for_block_polling(
+                    &store,
+                    &admission,
+                    None,
+                    root,
+                    DEADLINE,
+                    Duration::from_secs(3_600),
+                );
+                tokio::pin!(looking);
+                let first = futures_util::poll!(looking.as_mut());
+                assert!(first.is_pending(), "nothing is stored yet");
+                ready.send(()).unwrap();
+                looking.await
+            })
+        };
+        wait_started.await.unwrap();
+        store.insert_signed_block(root, block).unwrap();
+        store.insert_state(root, state).unwrap();
+
+        let answer = waiting.await.unwrap();
+        let waited = started.elapsed();
+        let found = answer.expect("loaded within the grace, not refused at the deadline");
+        assert!(found.is_some(), "the block is answered");
+        assert!(
+            waited >= DEADLINE && waited < DEADLINE + BLOCK_LOAD_GRACE,
+            "found by the last look and loaded within the grace: {waited:?}"
+        );
+        assert_eq!(admission.publish_jobs.available(), 2, "the permit returned");
+    }
+
+    /// A load that outlasts its grace is the gate's `503` at the load's
+    /// deadline, and its task runs on to the end holding its permit, which
+    /// is released only once the load returns.
+    #[tokio::test]
+    async fn a_load_past_its_grace_is_a_503_and_keeps_its_permit_until_it_ends() {
+        use crate::beacon::admission::Gate;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const GRACE: Duration = Duration::from_millis(100);
+        const SLOW_LOAD: Duration = Duration::from_millis(800);
+        let (store, root, _, _) = stored_block(true);
+        let admission = RpcAdmission {
+            publish_jobs: Gate::new("publish_jobs", 1, 4, Duration::from_secs(60)),
+            ..RpcAdmission::default()
+        };
+        let bounds = WaitBounds {
+            timeout: Duration::from_millis(10),
+            poll: BLOCK_POLL_INTERVAL,
+            load_grace: GRACE,
+        };
+        let finished = Arc::new(AtomicBool::new(false));
+        let slow_load = {
+            let finished = Arc::clone(&finished);
+            move |store: &Store, root: H256| {
+                std::thread::sleep(SLOW_LOAD);
+                let found = load_block_and_state(store, root);
+                finished.store(true, Ordering::SeqCst);
+                found
+            }
+        };
+
+        let started = Instant::now();
+        let answer =
+            wait_for_block_loading(&store, &admission, None, root, bounds, slow_load).await;
+        let waited = started.elapsed();
+        match answer {
+            Err(ApiError::ServiceUnavailable(_)) => {}
+            Err(other) => panic!("expected the gate's 503, got {other:?}"),
+            Ok(found) => panic!("expected the gate's 503, got a load: {}", found.is_some()),
+        }
+        assert!(
+            waited >= GRACE && waited < SLOW_LOAD,
+            "refused at the load's deadline, not the load's end: {waited:?}"
+        );
+        assert!(!finished.load(Ordering::SeqCst), "the load still runs");
+        assert_eq!(
+            admission.publish_jobs.available(),
+            0,
+            "and keeps its permit"
+        );
+
+        let ended = Instant::now() + Duration::from_secs(10);
+        while admission.publish_jobs.available() == 0 {
+            assert!(Instant::now() < ended, "the permit was never released");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "released once the load ended"
+        );
+    }
+
+    /// `produceBlockV4` and the envelope read run under the proposal gate and
+    /// no other: with it full each is a `503`, while with the duty gate full
+    /// (a flood of duty or `liveness` requests) or `jobs` full each answers.
+    /// Both bodies are the values the `json!` bodies they replaced wrote: the
+    /// production's five fields and its contents, the envelope's version and
+    /// the envelope.
+    #[tokio::test]
+    async fn production_and_the_envelope_read_are_admitted_through_the_proposal_gate() {
+        use crate::beacon::admission::Gate;
+        let node = producing_node().await;
+        let slot = node.head.slot() + 1;
+        let full = || Gate::new("full", 1, 0, Duration::ZERO);
+        let proposals_full = RpcAdmission {
+            proposal_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let duties_full = RpcAdmission {
+            duty_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let jobs_full = RpcAdmission {
+            jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let _proposal = proposals_full.proposal_jobs.try_enter().unwrap();
+        let _duty = duties_full.duty_jobs.try_enter().unwrap();
+        let _job = jobs_full.jobs.try_enter().unwrap();
+        let produce = || {
+            Request::post(format!(
+                "/eth/v4/validator/blocks/{slot}?randao_reveal=0x{}&include_payload=true&skip_randao_verification",
+                hex::encode(bls::G2_POINT_AT_INFINITY)
+            ))
+            .header("eth-consensus-version", "gloas")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(EMPTY_CONFIG))
+            .unwrap()
+        };
+        let with = |admission: &RpcAdmission| node.app.clone().layer(Extension(admission.clone()));
+
+        let (status, _) = respond(with(&proposals_full), produce()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, json) = respond(with(&duties_full), produce()).await;
+        assert_eq!(status, StatusCode::OK, "a full duty gate: {json}");
+        let (status, json) = respond(with(&jobs_full), produce()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let contents: GloasBlockContents =
+            serde_json::from_value(json["data"].clone()).expect("the block contents");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "version": "gloas",
+                "consensus_block_value": "0",
+                "execution_payload_value": json["execution_payload_value"],
+                "execution_payload_included": true,
+                "data": contents,
+            })
+        );
+
+        let envelope = || {
+            Request::get(format!(
+                "/eth/v1/validator/execution_payload_envelopes/{slot}/0x{}",
+                hex::encode(contents.block.hash_tree_root().0)
+            ))
+            .body(Body::empty())
+            .unwrap()
+        };
+        let (status, _) = respond(with(&proposals_full), envelope()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, json) = respond(with(&duties_full), envelope()).await;
+        assert_eq!(status, StatusCode::OK, "a full duty gate: {json}");
+        let (status, json) = respond(with(&jobs_full), envelope()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "version": "gloas",
+                "data": contents.execution_payload_envelope,
+            })
+        );
+    }
+
+    /// Over HTTP: [`MAX_CACHED_PAYLOADS`] productions made with a slot's
+    /// verified reveal before its proposer asks (anyone can replay it once
+    /// the proposer's first block of the epoch is gossiped) keep the proposer
+    /// out neither with `include_payload=true` nor with `false`: each of its
+    /// productions is a `200` and is cached, evicting the oldest replay, and
+    /// the cache stays within its bounds. In the next slot too, whose replays
+    /// evict the earlier slot's productions first. A `skip_randao_verification`
+    /// production finds no room among the replays and is still a `200`, only
+    /// not cached.
+    #[tokio::test]
+    async fn replayed_reveals_filling_the_cache_cannot_keep_a_proposer_out() {
+        let node = producing_node().await;
+        for slot in [node.head.slot() + 1, node.head.slot() + 2] {
+            let reveal = node.reveal(slot);
+            let mut replays = Vec::new();
+            for graffiti in 0..MAX_CACHED_PAYLOADS {
+                let root = node.produce(slot, Some(reveal), graffiti, true).await;
+                replays.push(root.expect("a replay is served too"));
+                assert!(held(&node.cache).0 <= MAX_CACHED_PAYLOADS);
+            }
+            assert_eq!(held_slots(&node.cache), vec![slot]);
+            // An unverified production finds no room among them: still a
+            // `200`, with its payload or without, only not cached, and it
+            // evicts nothing.
+            let before = held(&node.cache);
+            for (i, include_payload) in [true, false].into_iter().enumerate() {
+                let skipped = node.produce(slot, None, 500 + i, include_payload).await;
+                let skipped = skipped.expect("served though not cached");
+                assert!(!node.serves_envelope(slot, skipped).await, "not cached");
+                assert_eq!(held(&node.cache), before);
+            }
+            for replay in &replays {
+                assert!(node.serves_envelope(slot, *replay).await);
+            }
+            for (oldest, include_payload) in [true, false].into_iter().enumerate() {
+                let graffiti = 1000 + oldest;
+                let proposal = node
+                    .produce(slot, Some(reveal), graffiti, include_payload)
+                    .await
+                    .expect("the proposer is served");
+                assert!(
+                    node.serves_envelope(slot, proposal).await,
+                    "its payload is cached, include_payload={include_payload}"
+                );
+                assert_eq!(held_verified(&node.cache, slot, proposal), Some(true));
+                assert!(
+                    !node.serves_envelope(slot, replays[oldest]).await,
+                    "the oldest replay made room"
+                );
+                assert!(node.serves_envelope(slot, replays[oldest + 1]).await);
+                let (entries, bytes) = held(&node.cache);
+                assert_eq!(entries, MAX_CACHED_PAYLOADS);
+                assert!(bytes <= MAX_CACHED_PAYLOAD_BYTES);
+            }
+        }
+    }
+
+    /// Over HTTP: [`MAX_CACHED_PAYLOADS`] `skip_randao_verification`
+    /// productions, which anyone can ask for, keep a verified proposal out
+    /// neither in their slot nor in the next, and evict or downgrade neither,
+    /// whether they come before or after it.
+    #[tokio::test]
+    async fn skipped_reveals_cannot_block_evict_or_downgrade_a_verified_proposal() {
+        let node = producing_node().await;
+        let slot = node.head.slot() + 1;
+        let next = slot + 1;
+        node.flood(slot, 0).await;
+        let proposal = node.produce(slot, Some(node.reveal(slot)), 0, true).await;
+        let proposal = proposal.expect("room is made for a verified proposal");
+        node.flood(slot, MAX_CACHED_PAYLOADS).await;
+        assert!(node.serves_envelope(slot, proposal).await);
+
+        node.flood(next, 2 * MAX_CACHED_PAYLOADS).await;
+        let next_proposal = node.produce(next, Some(node.reveal(next)), 0, false).await;
+        let next_proposal = next_proposal.expect("room is made in the next slot too");
+        node.flood(next, 3 * MAX_CACHED_PAYLOADS).await;
+        assert!(node.serves_envelope(slot, proposal).await);
+        assert!(node.serves_envelope(next, next_proposal).await);
+        assert_eq!(held_verified(&node.cache, slot, proposal), Some(true));
+        assert_eq!(held_verified(&node.cache, next, next_proposal), Some(true));
+        assert_eq!(held(&node.cache).0, MAX_CACHED_PAYLOADS);
     }
 
     /// A store holding the built block and its post-state (the way the chain
@@ -1707,8 +3358,8 @@ mod tests {
         (headers, body)
     }
 
-    /// The same as [`envelope_request`] with a JSON body, which is what teku's
-    /// validator client posts.
+    /// The same as [`envelope_request`] with a JSON body, the Beacon API's
+    /// default encoding for a submission.
     fn json_envelope_request(included: Option<&str>, body: Vec<u8>) -> (HeaderMap, Vec<u8>) {
         let (mut headers, body) = envelope_request(included, body);
         headers.insert(
@@ -1745,7 +3396,7 @@ mod tests {
                 wait,
             )
             .await;
-            assert_eq!(response.status(), StatusCode::OK, "json: {json}");
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "json: {json}");
             published.push(network.envelopes.lock().unwrap().clone());
         }
         assert_eq!(published[0].len(), 1);
@@ -1891,11 +3542,12 @@ mod tests {
             preferences: None,
             options: BlockProcessingOptions::default(),
             pubkey_indices: Default::default(),
+            active_balances: Default::default(),
         };
         assemble(
             &config(),
             &prepared,
-            built,
+            &built,
             requests,
             candidates,
             randao_reveal(state),
@@ -2051,6 +3703,7 @@ mod tests {
                 preferences: None,
                 options: BlockProcessingOptions::default(),
                 pubkey_indices: Default::default(),
+                active_balances: Default::default(),
             };
             let candidates = Candidates {
                 attestations: Vec::new(),
@@ -2123,7 +3776,7 @@ mod tests {
             Duration::from_millis(100),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         let published = network.envelopes.lock().unwrap();
         assert_eq!(published.len(), 1);
         assert_eq!(published[0].0, signed);
@@ -2178,8 +3831,9 @@ mod tests {
                     &p2p,
                     &PayloadCache::default(),
                     None,
+                    &RpcAdmission::default(),
                     &headers,
-                    &body,
+                    Bytes::from(body),
                     Duration::from_millis(100),
                     level,
                 )
@@ -2196,13 +3850,13 @@ mod tests {
         ] {
             assert_eq!(
                 post_at(&valid, level).await,
-                (StatusCode::OK, 1),
+                (StatusCode::ACCEPTED, 1),
                 "{level:?}"
             );
         }
         assert_eq!(
             post_at(&tampered, EnvelopeValidation::Gossip).await,
-            (StatusCode::OK, 1)
+            (StatusCode::ACCEPTED, 1)
         );
         for level in [
             EnvelopeValidation::Consensus,
@@ -2247,7 +3901,7 @@ mod tests {
         )
         .await;
         importer.await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(network.envelopes.lock().unwrap().len(), 1);
     }
 
@@ -2337,14 +3991,18 @@ mod tests {
         // The route layer's own cache cannot be reached from here, so the
         // handler is exercised directly through a router with a seeded one.
         let cache = PayloadCache::default();
-        cache.insert(
-            slot,
-            root,
-            CachedPayload {
-                envelope: produced.envelope.clone(),
-                blobs: Vec::new(),
-                cell_proofs: Vec::new(),
-            },
+        assert!(
+            cache.insert(
+                slot,
+                root,
+                Arc::new(CachedPayload {
+                    envelope: produced.envelope.clone(),
+                    blobs: Vec::new(),
+                    cell_proofs: Vec::new(),
+                }),
+                true,
+            ),
+            "room in the cache"
         );
         let seeded = Router::new()
             .route(
@@ -2482,7 +4140,7 @@ mod tests {
 
         let network = Arc::new(RecordingNetwork::default());
         let response = send(network.clone(), contents(&blob)).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(
             network.envelopes.lock().unwrap()[0].1.len(),
             ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS
@@ -2558,7 +4216,7 @@ mod tests {
             wait,
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         {
             let published = network.envelopes.lock().unwrap();
             assert_eq!(published.len(), 1);
@@ -2598,17 +4256,21 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let cache = PayloadCache::default();
-        cache.insert(
-            produced.block.slot,
-            root,
-            CachedPayload {
-                envelope: produced.envelope.clone(),
-                blobs: vec![blob],
-                cell_proofs: proofs.clone(),
-            },
+        assert!(
+            cache.insert(
+                produced.block.slot,
+                root,
+                Arc::new(CachedPayload {
+                    envelope: produced.envelope.clone(),
+                    blobs: vec![blob],
+                    cell_proofs: proofs.clone(),
+                }),
+                true,
+            ),
+            "room in the cache"
         );
         let response = post_envelope_waiting(&store, &p2p, &cache, &headers, &body, wait).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(rejected.envelopes.lock().unwrap().len(), 1);
 
         // A cached blob is this node's execution client's: its proofs are not
@@ -2616,17 +4278,21 @@ mod tests {
         let trusted = Arc::new(RecordingNetwork::default());
         let p2p: RpcToP2PRef = trusted.clone();
         let cache = PayloadCache::default();
-        cache.insert(
-            produced.block.slot,
-            root,
-            CachedPayload {
-                envelope: produced.envelope.clone(),
-                blobs: vec![tampered],
-                cell_proofs: proofs,
-            },
+        assert!(
+            cache.insert(
+                produced.block.slot,
+                root,
+                Arc::new(CachedPayload {
+                    envelope: produced.envelope.clone(),
+                    blobs: vec![tampered],
+                    cell_proofs: proofs,
+                }),
+                true,
+            ),
+            "room in the cache"
         );
         let response = post_envelope_waiting(&store, &p2p, &cache, &headers, &body, wait).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         let published = trusted.envelopes.lock().unwrap();
         assert_eq!(
             published[0].1.len(),

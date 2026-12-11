@@ -374,40 +374,70 @@ Gossipsub records every topic a peer subscribes to until the peer disconnects,
 and a topic is stored under its name. Accepting every subscription would let
 one connected peer grow that record without limit, with ever more topics or
 with names megabytes long, so the node runs a subscription filter
-(`p2p/src/subscription_filter.rs`) with two bounds:
+(`p2p/src/subscription_filter.rs`): an allowlist.
 
-- **An allowlist.** A subscription is kept only for a topic this node could
-  subscribe or publish to: the global kinds, and every data column,
-  attestation and sync committee subnet, under every fork digest the chain's
-  schedule produces (fork and blob-parameter boundaries alike; gloas's four
-  kinds under gloas digests only). It is built once at startup from the whole
-  schedule, so the next digest's topics are listed before peers join them.
-  Every subnet is listed, not only the ones this node joins, because fanout
-  and flood publishing pick their peers from this record: publishing a column
-  or an attestation on a subnet this node has not joined needs to know who is
-  on it. A subscription to anything else (light client updates, another
-  chain's digest, a made-up name) is dropped and costs the peer nothing.
-- **A count limit.** One RPC may carry twice as many entries as the allowlist
-  holds, counted before the allowlist drops any, and never fewer than 500, the
-  largest per-RPC cap the other clients enforce.
+A subscription is kept only for a topic this node could subscribe or publish
+to: the global kinds, and every data column, attestation and sync committee
+subnet, under every digest still held at the first epoch of the digest the
+node starts on, and every later digest of the chain's schedule (fork and
+blob-parameter boundaries alike; gloas's four kinds under gloas digests only).
+Those are every digest the node can hold for the rest of the process: an
+earlier digest is still held for a couple of epochs after its successor's
+boundary (always the previous one, and older ones too on a devnet forking at
+consecutive epochs), and the schedule only moves forward. That holds while the
+clock does. A clock stepped back to before those digests has the rollover join
+one that is not listed, and the same filter gates this node's own joins, so the
+rollover lists the digest first (`Allowlist::list`, on a handle the `P2PServer`
+keeps to the list gossipsub filters by) and logs a warning. Unlisted, gossipsub
+would refuse those joins while the rollover recorded them as held and left the
+topics the node was on, and the node would hear and publish nothing until a
+restart. A digest listed that late starts with no peer recorded on it: the
+subscriptions peers sent while it was unlisted were dropped and are not sent
+again, so its meshes fill as peers connect or subscribe again. The range is
+taken from the start digest's first epoch, not the epoch the node starts at, so
+the previous digest stays listed however long ago the chain left it.
+The list is built at startup, so the next digest's topics are listed
+before peers join them, and grows only by a digest the node itself joins. Every subnet is listed, not only the ones this node
+joins, because fanout and flood publishing pick their peers from this record:
+publishing a column or an attestation on a subnet this node has not joined
+needs to know who is on it. A subscription to anything else (light client
+updates, a digest the chain left before the node started, another chain's
+digest, a made-up name) is dropped and costs the peer nothing.
 
 The allowlist is also the bound on what one peer holds: at most every listed
-topic, about ten digests' worth on mainnet's schedule. No lower per-peer limit
-is set, because none is safe. A subscription refused for a count is never sent
-again, and how many digests a peer holds at once depends on its own client's
-join and leave timing, with each join counted before the leaves that follow it
-in later RPCs. A limit sized from this node's own window (four digests, on a
-schedule with a boundary at every epoch) would leave a peer that joins a fifth
-out of that digest's meshes and fanout until it reconnected.
+topic, two digests' worth on mainnet today. No count limit is set beside it,
+per peer or per RPC, because neither is worth its cost:
 
-A hello over the per-RPC limit is ignored whole, listed topics included, and a
-hello is never sent again, so that limit is sized from the most an honest peer
-can send rather than from what is typical. The same filter gates this node's
-own `subscribe`, which is why the allowlist is built from what the topic code
-produces (`topics::every_topic`) rather than listed beside it. Lean runs the
-same filter over its three kinds and every attestation subnet a validator can
-publish on: below the committee count and below `VALIDATOR_REGISTRY_LIMIT`,
-since no validator id reaches it, plus the subnets the node was told to join.
+- **Per peer**, none is safe. A subscription refused for a count is never sent
+  again, and how many digests a peer holds at once depends on its own client's
+  join and leave timing, with each join counted before the leaves that follow
+  it in later RPCs. A limit sized from this node's own window would leave a
+  peer that holds one digest more out of that digest's meshes and fanout until
+  it reconnected.
+- **Per RPC**, gossipsub's `MaxCountSubscriptionFilter` refuses an RPC over
+  the limit whole, with an error it logs at `ERROR`, naming the peer, and no
+  score penalty or disconnect, so any connected peer could write error lines
+  at will. What it saves is the length of one stall, not the work. Before the
+  allowlist sees an RPC's subscriptions, gossipsub copies every topic name in
+  it into a map, on the swarm task: about 0.15 µs an entry, so some 0.2 s for
+  an RPC filled to `max_control_message_size` (12 MB here) with a million
+  short names (measured on a copy of that pass, not in a running node). A
+  limit would refuse that RPC after one length check, but the same names split
+  over RPCs under the limit cost the same in total, so what a peer can make
+  the swarm task spend is bounded by the bytes it sends either way. A lower
+  `max_control_message_size` is what would shorten the stall; it is set to the
+  frame bound, since an honest hello around a boundary and a large IHAVE both
+  pass gossipsub's 16 KiB default (`gossipsub_config`). A filter of our own
+  that drops an over-limit RPC quietly is not possible, since the method it
+  would override takes gossipsub's `Subscription`, which the crate does not
+  export.
+
+The same filter gates this node's own `subscribe`, which is why the allowlist
+is built from what the topic code produces (`topics::every_topic`) rather than
+listed beside it. Lean runs the same filter over its three kinds and every
+attestation subnet a validator can publish on: below the committee count and
+below `VALIDATOR_REGISTRY_LIMIT`, since no validator id reaches it, plus the
+subnets the node was told to join.
 
 ### Peer scoring
 
@@ -810,12 +840,13 @@ the client (`req_resp/envelope_client.rs`) asks. A chunk carries one
 `SignedExecutionPayloadEnvelope` under the fork digest of its block's epoch.
 The envelope has no slot of its own, so the epoch comes from
 `payload.slot_number`, which `verify_execution_payload_envelope` pins to the
-block's slot. A chunk whose digest names no gloas-or-later scheduled fork, or
+block's slot (a by-range answer takes it from the row's key, which is that
+block's slot). A chunk whose digest names no gloas-or-later scheduled fork, or
 not the digest its slot implies, ends the stream.
 
 | Protocol | Served from |
 | --- | --- |
-| `execution_payload_envelopes_by_root/1` | a point lookup per root in `Table::ExecutionPayloadEnvelopes`; unknown roots are left out, answers follow the order asked |
+| `execution_payload_envelopes_by_root/1` | a point lookup per root in `Table::ExecutionPayloadEnvelopes`; unknown roots are left out, a repeated root is answered once, answers follow the order asked |
 | `execution_payload_envelopes_by_range/1` | the canonical blocks of the window (`BlockRoots`), each envelope kept only when the next canonical block builds on its payload; the head's own envelope only when the head node is FULL (`Store::head_payload_status`, which pairs the status with the head root it describes, so a stale status reads as unknown and the envelope is withheld) |
 
 Both are bounded by `MAX_REQUEST_PAYLOADS`: a by-root list over it fails to
@@ -823,6 +854,71 @@ decode, and a by-range `count` over it is truncated, which the specification's
 "Clients MAY limit the number of payload envelopes in the response" allows.
 A by-range request starting below `Store::anchor_slot` gets
 `RESOURCE_UNAVAILABLE`, and a window before gloas is simply empty.
+
+A by-range answer is also bounded by bytes, under the same sentence of the
+specification. An execution block may be 8 MiB of RLP (EIP-7934), so 128
+envelopes can be over a gigabyte, and the requester has the request-response
+layer's ten seconds for the whole exchange. The answer stops once
+`ENVELOPES_BY_RANGE_BYTE_BUDGET` (16 MiB of SSZ, before compression) has gone
+out. It always carries the first envelope the window has, as the specification
+requires, and overshoots the budget by less than one envelope, so one answer
+sends under 26 MiB. What it sends is in slot order, and a prefix of the window
+except where a row was deleted after the answer was planned (a payload the
+execution client found invalid, `Store::remove_verified_payload`) or is too
+large for one chunk: such a row is passed over and the answer goes on past it,
+leaving a gap.
+
+Nor is the answer ever in memory whole. The handler only plans it
+(`Store::canonical_execution_payload_envelopes`: the canonical blocks of the
+window and the `parent_block_hash` each successor builds on, from one view;
+the block after the window's last is found with one seek of `BlockRoots`, not a
+read per empty slot, since the gap to it is the chain's and has no bound),
+and the codec reads each envelope row as it writes that chunk
+(`EnvelopesByRange`, `ResponsePayload::ExecutionPayloadEnvelopesByRange`).
+Planning does not touch `Table::ExecutionPayloadEnvelopes` at all, not even to
+ask whether a block has a row: on RocksDB an existence check loads the value it
+finds. A block without an envelope is passed over when its turn comes, for one
+point read that misses. The P2P actor reads no envelope, one envelope is held
+per stream, and a peer that stops reading stops the reads. The reads run on
+the connection's task, as every response's encoding and compression do: each
+waits on the peer taking the chunk before it, so the work is paced by this
+node's uplink rather than by how much peers ask for. A row that fails to
+read or to decode, the head's included, ends the answer where it is rather than
+failing the stream, so the peer keeps what it was sent: every row is decoded
+before it goes out, since a requester that cannot decode one chunk drops the
+whole answer.
+
+The plan starts at the gloas fork's first slot, whatever the request names.
+Planning a block decodes the block after it for its bid, and before gloas that
+block carries a whole execution payload, so a window down there would have the
+P2P actor decode megabytes a slot to answer nothing, outside the byte budget.
+A window that ends before gloas, and any window on a chain that does not
+schedule gloas, reads nothing.
+
+The by-root answer is read the same way (`EnvelopesByRoot`,
+`Store::execution_payload_envelopes_of`): the handler resolves each root to its
+block's slot and the codec reads each row as it writes it, under
+`ENVELOPES_BY_ROOT_BYTE_BUDGET`, which is the range's 16 MiB. A request may
+name `MAX_REQUEST_PAYLOADS` roots, so by count alone its answer is as large as
+a range's. The specification's "Clients MUST respond with at least one payload
+envelope, if they have it" is kept by stopping only once the budget is spent.
+A root named more than once is answered once, at its first place: one stored
+envelope must not be able to fill a whole answer. This node's own by-root
+requests name a single root, so they are never cut short. A by-root row is
+decoded before it goes out, as a by-range row is, and one that does not decode
+ends the answer where it is.
+
+Reading an answer is bounded the same way. A peer may send
+`MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE` to either protocol,
+whatever was asked, and the reader holds every decoded envelope until the
+stream ends. So it stops reading once `ENVELOPE_RESPONSE_BYTE_BUDGET` (the same
+16 MiB) of envelopes has come in, keeping the one that crosses the budget, and
+returns what it read: under 26 MiB of SSZ an answer. That bounds bytes, not
+memory: decoded, an empty transaction is a 24-byte `Vec` where its SSZ is a
+4-byte offset, so envelopes packed with them hold about six times what was
+counted. An answer cut there reads as a
+short one, and a by-range requester asks again for the slots after its last
+envelope, as it does when the server stopped at its own budget.
 
 The client asks in two situations. By root: the chain actor's
 `FetchRequest.needs_envelope` (a block whose child waits on its payload) starts
@@ -833,7 +929,46 @@ to the actor, the same peer is asked for that span's envelopes, and range sync
 holds the next block request until that answer is checked and forwarded (or has
 failed). The pause exists because the actor keeps an envelope whose block has
 not imported only briefly and in small numbers, so a batch's envelopes must
-arrive before the next batch's blocks do. Everything fetched goes through the
+arrive before the next batch's blocks do. An answer that stops before the end
+of the span is a server limiting its response (ours does, at the byte budget
+above), so once it is forwarded the same peer is asked for the slots after its
+last envelope, with range sync still held; that repeats until an answer
+reaches the end of the span or comes back empty. Each request starts past the
+last envelope received, so a span takes at most one request per slot. The span
+runs from the batch's first slot to its highest block handed to the actor, not
+to the end the batch asked for: past that block there is no envelope, and a
+span reaching into those slots (the batch at the peer's head, one ending in
+missed slots) would have an answer that stops at that block followed up for
+nothing. Within the span, a last block whose payload is not on the chain (never
+revealed, or not built on) looks the same from the requester's side as an
+answer stopped at a limit, and costs one request that comes back empty.
+
+Only the tail is asked for again. An answer can also leave an envelope out
+before its last one, which a server following the specification does not do
+("MUST be sent in consecutive order"). Some of that shows: every canonical
+payload builds on the one before it, so two neighbouring envelopes whose
+`parent_hash` and `block_hash` do not link have one missing between them
+(`unlinked_neighbours`, logged at `debug`). An answer that skips the window's
+first envelopes looks like any other. Neither is asked of the same peer again:
+it was asked for those slots and sent what lies on both sides of them, so it
+does not hold the envelope or will not send it, and another request would only
+keep the next batch waiting. A peer set on withholding can answer empty just as
+well. What is left out comes by root from other peers, as soon as the chain
+actor holds the child of a block missing its payload.
+
+The follow-ups stop `ENVELOPE_FOLLOW_UP_WINDOW` (30 s) after the batch's
+envelopes were first asked for. They hold the next batch back, and what counts
+as progress is an envelope in the span before any check of it, so without the
+bound a peer answering one envelope per request, each just inside the request
+timeout, would hold a 128-slot batch for as long as the chain takes to produce
+one. With it the worst a peer can do is about a batch a minute.
+
+A session's last batch is followed up too. That batch exhausts the session, so
+no session is running when its envelopes arrive, and they are the ones nearest
+the head: the request is handed on (`release_envelope_requests_of`) and names
+no session from then. A session ended for cause (`end_range_session`) is not
+followed up, and neither is any span once another session is running. What is
+still missing after all that is asked for by root. Everything fetched goes through the
 same rules as an `execution_payload` gossip message
 (`beacon/envelope_checks.rs`) before the actor sees it; a `Queue` verdict is
 forwarded too.
@@ -846,10 +981,10 @@ can serve every slot it has custodied:
 | Protocol | Served from |
 | --- | --- |
 | `data_column_sidecars_by_root/1` | a point lookup per identifier: the slot is recovered from `BlockHeaders` off the named root, then each requested column is read straight out of `Table::DataColumns` |
-| `data_column_sidecars_by_range/1` | a prefix scan over the slot range, restricted to each slot's canonical root (`BlockRoots`) and filtered to the requested columns |
+| `data_column_sidecars_by_range/1` | a point lookup per requested column of each slot's canonical root (`BlockRoots`, read through one RocksDB snapshot so a reorg mid-plan cannot mix branches), every requested column inside the matrix, custodied today or not |
 
 Restricting the range answer to the canonical root matters because
-`Table::DataColumns` is never pruned and gossip only asks that a sidecar's
+`Table::DataColumns` keeps every branch's columns until retention prunes them, and gossip only asks that a sidecar's
 block name a known, finalized-descendant parent, not a canonical one: a live
 fork can leave both siblings' columns stored at the same slot, and an
 unscoped scan would leak the losing side into every future range answer
@@ -865,9 +1000,15 @@ or before the later slot from which a custody set grown at startup is complete
 merely-empty answer, the same
 distinction the block-range handler draws and for the same reason: an empty
 window this node's canonical chain skipped is normal, but a window below where
-this node's chain begins cannot be served from any point onward. That floor is
-the same value `Status` advertises as `earliest_available_slot`, so the refusal
-and the advertisement cannot disagree.
+this node's chain begins cannot be served from any point onward. That floor
+(`beacon::handler::column_availability_floor`, also raised by retention
+pruning) is what `Status` advertises as `earliest_available_slot` while it
+falls inside the column retention window; once every column of the window is
+held, `Status` names the earliest block instead (see the `Status` paragraph
+below). A request arriving while the retention prune's floor cannot be read
+(a failed read, a corrupt row) gets `SERVER_ERROR`; `Status` leaves that
+floor out, which changes nothing there, since the prune never passes the
+window's first slot.
 `max_request_data_column_sidecars()` (`MAX_REQUEST_BLOCKS_DENEB *
 NUMBER_OF_COLUMNS`) bounds what one request may ask for; an answer over that
 is truncated, not refused, matching how the block protocols treat a peer
@@ -1003,17 +1144,81 @@ custodies. At mainnet's
 `CUSTODY_REQUIREMENT` a peer holds 8 of 128 columns, so this is the difference
 between a request that can be answered and one that usually cannot.
 
-What this node deliberately does not do with its own slice of the matrix: it
-does not run `compute_matrix` or `recover_matrix` to reconstruct the rest of a
-block's data from it, since reconstruction needs half of
-`NUMBER_OF_CUSTODY_GROUPS` and this node never holds more than its own
-sampling size; and, over req/resp, it does not cross-seed a verified column to
-a peer that never asked for it: every sidecar this node sends over
+What a node does with its own slice of the matrix depends on its size. A node
+custodying fewer than half the columns cannot rebuild the rest (that needs half
+of `NUMBER_OF_COLUMNS`), so it does not try. A supernode, which custodies every
+column (`--supernode`, `--custody-group-count 128`, or validators that raised
+it there), does: fulu `das-core.md`'s "Reconstruction and cross-seeding" has a
+node holding half of a block's columns rebuild the rest and expose them as if
+they had arrived over the network. A node custodying 64 to 127 columns could
+rebuild too, but is not subscribed to every column subnet, so it does not (see
+[spec_deviations.md](./spec_deviations.md)). The chain actor schedules it the
+first time a block's stored columns reach 64, and again from the per-slot
+redrive of a held block or envelope, which is what picks up a block whose
+columns were stored before a restart. A block gets one job at a time; a job
+that ends for good (rebuilt, complete by then, refused, unrecoverable) ends
+its tries, and one that fails for a reason that may pass (a store read, the
+blocking task, the hand-over) gives it another, up to three in all. At most
+64 jobs are queued or running at once; a block turned away for a full queue
+keeps its tries. Finality cancels the jobs of every block it passed, except
+the finalized block's own:
+
+- It waits until a sixth of the slot has gone by (2 s on mainnet), and at
+  least a twelfth of a slot (1 s) after half the columns were in, so healthy
+  gossip can deliver the rest first, including columns published late in the
+  slot by design (gloas's travel with the payload envelope, due half a slot
+  in); a block more than `MAX_ASK_AGE_SLOTS` behind the clock (range sync) is
+  rebuilt at once. After the wait, and after taking one of two permits, a
+  block finality has passed meanwhile, or whose 128 columns have all arrived,
+  is skipped with no work done.
+- On the blocking pool it reads the stored columns, recovers every blob's
+  cells and proofs with `recover_cells_and_kzg_proofs` (one blob per rayon
+  task, `state_transition::beacon::column_reconstruction`), and builds the
+  missing sidecars in the block's own shape (fulu: its header, commitments and
+  inclusion proof; gloas: its root and slot).
+- The rebuilt sidecars go through the chain checks a fetched column gets, KZG
+  proofs included (in parallel 16-column sub-batches), before anything else
+  sees them; a column that arrived meanwhile is dropped there.
+- A block above the finalized checkpoint's epoch start, the bound below
+  which the column gossip rule ignores a sidecar, hands them to p2p as
+  `SidecarOrigin::Reconstruction`, which records them in the seen cache,
+  publishes them on their subnets and forwards them to the chain actor, as for
+  the execution client's columns. That holds however far behind the clock the
+  block is: gossip has no other age bound. The finalized block's own columns
+  (a checkpoint anchor's, whose envelope waits on them) go straight to the
+  chain actor's own mailbox: stored and the held envelope released, with
+  nothing gossiped.
+
+Counted in `lean_data_column_reconstructions_total{outcome}`,
+`lean_data_columns_reconstructed_total`, `lean_data_column_reconstruction_seconds`,
+`lean_reconstructed_columns_refused_total{reason}` and, for what p2p did with
+them, `lean_data_columns_from_reconstruction_total{result}`.
+
+Over req/resp this node does not cross-seed a verified column to a peer that
+never asked for it: every sidecar it sends over
 `data_column_sidecars_by_{root,range}` leaves in direct answer to that peer's
 own request. Gossip is the one path where the same column *is* an
 unsolicited push by design: an Accept verdict (see [Gossip](#gossip) above)
 both hands the sidecar to the chain actor and re-propagates it to every mesh
 peer, whether or not any of them asked for it.
+
+Answers to both protocols are streamed from the store: the handler plans which
+stored rows answer the request (canonical root per slot for a range, the named
+roots for by-root, at most `MAX_REQUEST_DATA_COLUMN_SIDECARS` sidecars) without
+reading one, and the codec reads the rows by key, as stored, under the context
+bytes of each row's own slot. It reads them in batches of at most 16 rows (and
+128 lookups, for a request that mostly misses) on the blocking pool, at most
+eight batches at once across every peer, each permit given back before the
+batch's chunks are written; the next batch is read once the peer has taken
+this one. Every row is decoded there as its slot's fork and checked to name
+the slot, block root and column it is keyed under. A row that fails to read,
+fails that check, or is too large for one chunk ends the answer: the chunks
+before it go out, then one `SERVER_ERROR` chunk (a terminal error after
+success chunks, which the phase0 responder rules allow), and the stream
+closes, so a corrupt row never goes out as `SUCCESS`. A column this node does
+not hold is left out. The range floor is the anchor, raised by the custody
+record and by retention pruning (see
+[data_storage.md](./data_storage.md#datacolumns)).
 
 ### What is not wired yet
 
@@ -1093,7 +1298,16 @@ checkpoint from `Store::beacon_finalized_checkpoint`, and
 window above its anchor and the epoch's first slot is not necessarily one it
 holds. A start that custodies more groups than the data directory held moves it
 later, to the slot after that start's head: the new groups' columns are held
-only from there (see [Validator custody](#validator-custody)). Naming that slot tells a peer not to ask for anything older; naming zero
+only from there (see [Validator custody](#validator-custody)), and so does
+retention pruning. Both apply only while that column floor is inside the
+column retention window (`max(current_epoch -
+MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS, FULU_FORK_EPOCH)` on): fulu's
+`Status` v2 names the earliest available block, unless the node cannot serve
+every sidecar of the window, in which case it names the slot it can serve them
+from. So once every column of the window is held, `Status` names the anchor
+again, and pruning columns that have left the window does not move it, while
+`data_column_sidecars_by_range` still refuses below the column floor. Naming
+that slot tells a peer not to ask for anything older; naming zero
 would claim genesis is in reach. There is one window where `beacon_head` answers
 `None`, between `init_beacon` seeding `KEY_HEAD` and fork choice inserting the
 block that root names, and every field but the fork digest falls back to zero
@@ -1172,7 +1386,9 @@ Known gaps:
   which understates nothing a peer relies on: a peer reading only the record
   asks this node for fewer columns than it holds.
 - **No backfill.** After a start that grew the set, `earliest_available_slot`
-  stays at that start's slot rather than moving back as a backfill would let it.
+  stays at that start's slot (until the retention window has moved past it)
+  rather than moving back as a backfill would let it. A later start that grows
+  the set again never moves the recorded slot back either.
 
 ## Metrics
 
@@ -1217,7 +1433,7 @@ the disk-growth gauge for
 in full in [metrics.md](./metrics.md) rather than repeated here.
 
 `ethlambda beacon` serves these on `--metrics-port`, alongside `/health` and
-the `/debug/pprof` heap-profiling routes, through the same `start_rpc_server`
+the `/debug/jemalloc/heap` heap-profiling route, through the same `start_rpc_server`
 entry point `ethlambda node` uses: one HTTP call site in `run_node` serves both
 chains. It also binds `--api-port` and mounts the `/lean/v0` API, off the empty
 in-memory `Store` and the default `AggregatorController`, `SyncStatusController`

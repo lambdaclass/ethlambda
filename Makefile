@@ -1,4 +1,4 @@
-.PHONY: help fmt lint inert-paths-check bench update cooldown-check docker-build shadow-build shadow-docker-build run-devnet test test-consensus test-node test-ethrex test-beacon test-beacon-mainnet test-beacon-minimal consensus-spec-tests cryptography-specs docs docs-deps docs-serve slashing-protection-interchange-tests
+.PHONY: help fmt lint inert-paths-check prost-limit-check bench update cooldown-check docker-build shadow-build shadow-docker-build run-devnet test test-consensus test-node test-ethrex test-beacon test-beacon-mainnet test-beacon-minimal consensus-spec-tests cryptography-specs docs docs-deps docs-serve slashing-protection-interchange-tests
 
 help: ## 📚 Show help for each of the Makefile recipes
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -6,7 +6,7 @@ help: ## 📚 Show help for each of the Makefile recipes
 fmt: ## 🎨 Format all code using rustfmt
 	cargo fmt --all
 
-lint: inert-paths-check ## 🔍 Run clippy on all workspace crates
+lint: inert-paths-check prost-limit-check ## 🔍 Run clippy on all workspace crates
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	# The spectests are `test = false` (stale leanSpec fixtures), which
 	# `--all-targets` skips: lint them by name so they keep compiling
@@ -53,6 +53,27 @@ inert-paths-check: ## 🔎 Fail if a crate compiles in a path the docs-only CI s
 		echo "ERROR: these compile in a path .github/actions/detect-changes treats as docs-only."; \
 		echo "Take the path off that action's inert list, or stop reading it:"; \
 		scan -Hn | grep -E "$$pattern"; \
+		exit 1; \
+	fi
+
+# Cargo unifies features, so a dependency that changes a decoder's defaults
+# changes them for every crate decoding with it. The node keeps these decoders'
+# default nesting limits:
+# - prost's `no-recursion-limit`: libp2p decodes its handshake and protocol
+#   messages with prost. jemalloc_pprof's pprof_util enables it, which is why
+#   heap profiles are converted offline by tooling/heap-profile, a workspace of
+#   its own.
+# - serde_json's `unbounded_depth`: the Beacon API and the checkpoint-sync and
+#   engine clients parse JSON from the network.
+# `--all-features` resolves the widest graph, which every shipped one is a
+# subset of. bin/ethlambda/tests/protobuf_nesting.rs is the behavioral half.
+prost-limit-check: ## 🔎 Fail if a dependency lifts a network decoder's nesting limit
+	@pattern='prost feature "no-recursion-limit"|serde_json feature "unbounded_depth"'; \
+	tree=$$(cargo tree --locked --workspace --all-features --target all -e features) || { echo "ERROR: cargo tree failed."; exit 1; }; \
+	if echo "$$tree" | grep -E "$$pattern" > /dev/null; then \
+		echo "ERROR: a dependency lifts a network decoder's nesting limit:"; \
+		echo "$$tree" | grep -E -o "$$pattern" | sort -u; \
+		echo "See who enables it with: cargo tree -e features -i <crate>@<version>"; \
 		exit 1; \
 	fi
 
@@ -161,7 +182,7 @@ update: ## 📦 Update dependencies under the publish-age cooldown (UPDATE_ARGS=
 cooldown-check: ## 🔎 Fail if a lockfile pins crates younger than the publish-age cooldown
 	@rustup toolchain install $(RESOLVER_TOOLCHAIN) --profile minimal > /dev/null && \
 	status=0; \
-	for manifest in Cargo.toml tooling/event-monitor/Cargo.toml; do \
+	for manifest in Cargo.toml tooling/event-monitor/Cargo.toml tooling/heap-profile/Cargo.toml fuzz/Cargo.toml; do \
 		if ! out=$$(cargo +$(RESOLVER_TOOLCHAIN) update --dry-run -Z min-publish-age --manifest-path $$manifest 2>&1); then \
 			echo "WARNING: publish-age cooldown probe failed for $$manifest:"; echo "$$out" | grep -v "^ *Updating " | head -20; continue; \
 		fi; \

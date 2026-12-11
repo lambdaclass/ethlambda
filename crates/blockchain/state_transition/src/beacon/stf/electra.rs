@@ -1140,6 +1140,7 @@ pub fn get_expected_withdrawals(state: &BeaconState) -> Result<(Vec<capella::Wit
     Ok((withdrawals, processed_partial_withdrawals_count as usize))
 }
 
+// spec-ref: electra/beacon-chain.md#process_withdrawals
 /// Applies this block's withdrawal sweep: checks the block's declared
 /// `payload.withdrawals` against what the sweep actually owes, pays each one
 /// out, drops however much of `pending_partial_withdrawals`
@@ -1263,6 +1264,7 @@ pub fn process_execution_requests(
 // Deposit requests
 // ---------------------------------------------------------------------------
 
+// spec-ref: electra/beacon-chain.md#process_deposit_request
 /// Records an execution-layer-triggered deposit (EIP-6110) as a
 /// [`electra::PendingDeposit`], the same queue-then-drain destination every
 /// other deposit source ([`apply_deposit`]) feeds.
@@ -1320,6 +1322,7 @@ pub fn process_deposit_request(
 // Execution-layer withdrawal requests
 // ---------------------------------------------------------------------------
 
+// spec-ref: electra/beacon-chain.md#process_withdrawal_request
 /// Honors (or quietly drops) an execution-layer-triggered exit or partial
 /// withdrawal (EIP-7002, EIP-7251).
 ///
@@ -1512,6 +1515,7 @@ pub fn switch_to_compounding_source(
     Ok(Some(source_index))
 }
 
+// spec-ref: electra/beacon-chain.md#process_consolidation_request
 /// Honors (or quietly drops) an execution-layer-triggered consolidation
 /// (EIP-7251): either a switch-to-compounding request in disguise (see
 /// [`switch_to_compounding_source`]), or a real merge of one
