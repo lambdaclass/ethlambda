@@ -1262,6 +1262,39 @@ mod tests {
         }
     }
 
+    /// A fulu sidecar with more cells than any block may carry blobs is
+    /// refused before it is decoded: its type allows thousands, megabytes a
+    /// chunk, and no valid sidecar comes near that.
+    #[tokio::test]
+    async fn a_fulu_sidecar_heavier_than_the_blob_schedule_allows_aborts_the_stream() {
+        use ethlambda_types::beacon::containers::fulu::Cell;
+        let config = gloas_config();
+        let root = mainnet_gvr();
+        let fulu_digest = compute_fork_digest(&config, root, config.fulu_fork_epoch);
+        let max_blobs = config
+            .blob_schedule
+            .iter()
+            .map(|entry| entry.max_blobs_per_block)
+            .fold(config.max_blobs_per_block_electra, u64::max) as usize;
+        let cell = Cell::try_from(vec![0u8; preset::BYTES_PER_CELL]).expect("one cell's bytes");
+        let mut sidecar = data_column_sidecar(fulu_slot(), 1);
+        sidecar.column = vec![cell; max_blobs + 1]
+            .try_into()
+            .expect("within the type's limit");
+        let stream_protocol = StreamProtocol::new(protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1);
+
+        let mut buffer = Cursor::new(Vec::new());
+        write_success_chunk(&mut buffer, "test", &fulu_digest, sidecar.to_ssz())
+            .await
+            .expect("writes");
+        let mut buffer = Cursor::new(buffer.into_inner());
+        let result = codec_for(config)
+            .read_response(&stream_protocol, &mut buffer)
+            .await;
+
+        assert!(result.is_err());
+    }
+
     /// A gloas sidecar under a fulu chunk's context bytes is a shape the
     /// context does not name, so the stream aborts rather than handing back a
     /// sidecar decoded as the wrong fork.

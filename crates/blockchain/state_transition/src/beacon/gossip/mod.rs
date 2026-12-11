@@ -159,7 +159,8 @@ pub enum IgnoreReason {
     /// signature no cached state could check. Dropped rather than queued: a
     /// queued block goes on to the chain actor, which would keep it, unjudged,
     /// until its parent and then its columns arrive, and a forged one has no
-    /// columns to wait for.
+    /// columns to wait for. Also a fulu data column sidecar in the same place,
+    /// which would otherwise take one of its slot's parking places.
     SignatureUnverified,
     /// A gloas bid or proposer preferences names a slot before the fork.
     PreGloasSlot,

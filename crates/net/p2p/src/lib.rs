@@ -70,6 +70,7 @@ use ethlambda_state_transition::beacon::{
     sync_committee_pool::SharedSyncCommitteePool,
 };
 use ethlambda_storage::{Chain, Store};
+use ethlambda_types::beacon::containers::SignedBeaconBlock;
 use ethlambda_types::beacon::preset::{MAX_VALIDATORS_PER_COMMITTEE, slots_per_epoch};
 use ethlambda_types::primitives::H256;
 use ethlambda_types::time::unix_now_ms;
@@ -502,6 +503,12 @@ pub(crate) enum PendingRequestKind {
     Range {
         start_slot: u64,
         end_slot: u64,
+        /// The range session that sent it; see [`RangeSyncState::id`].
+        /// `None` for a request sent outside any session
+        /// ([`request_beacon_blocks_by_range`]), whose answer is forwarded
+        /// and nothing more: it completes, fails or paces no session, and
+        /// ending a session leaves it out.
+        session: Option<u64>,
     },
     /// A `DataColumnsByRoot` request of one lookup for this block's missing
     /// columns. The lookup's bookkeeping lives in `pending_column_requests`,
@@ -527,6 +534,9 @@ pub(crate) enum PendingRequestKind {
     ColumnRange {
         start_slot: u64,
         end_slot: u64,
+        /// The column indices asked for; an answer's other sidecars are
+        /// dropped.
+        columns: Vec<u64>,
     },
     /// An `ExecutionPayloadEnvelopesByRoot` lookup for this block root's
     /// envelope. Its attempts and failed peers live in
@@ -2211,6 +2221,20 @@ pub(crate) trait P2PProtocol: Send + Sync {
     ) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_envelope_fetch(&self, block_root: H256) -> Result<(), ActorError>;
+    /// A `BeaconBlocksByRange` answer's chain check ran off the actor; see
+    /// [`req_resp::finish_beacon_blocks_by_range_response`].
+    #[allow(dead_code)] // sent by the check's blocking task
+    #[allow(clippy::too_many_arguments)]
+    fn beacon_range_chain_checked(
+        &self,
+        peer: PeerId,
+        session: Option<u64>,
+        blocks: Vec<SignedBeaconBlock>,
+        start_slot: u64,
+        end_slot: u64,
+        received: usize,
+        checked: Result<(), String>,
+    ) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn resume_range_after_envelopes(
         &self,
@@ -2275,6 +2299,30 @@ impl P2PServer {
             tracing::error!(%root, "Failed to retry block fetch, giving up");
             self.pending_root_requests.remove(&root);
         }
+    }
+
+    /// A range answer's chain check, run off the actor, is back: forward the
+    /// blocks it passed, or fail the request. Dropped if the range session
+    /// that asked has ended since; one no session asked for is only
+    /// forwarded.
+    #[send_handler]
+    async fn handle_beacon_range_chain_checked(
+        &mut self,
+        msg: p2p_protocol::BeaconRangeChainChecked,
+        ctx: &Context<Self>,
+    ) {
+        req_resp::finish_beacon_blocks_by_range_response(
+            self,
+            msg.peer,
+            msg.session,
+            msg.blocks,
+            msg.start_slot,
+            msg.end_slot,
+            msg.received,
+            msg.checked,
+            ctx,
+        )
+        .await;
     }
 
     /// A range answer's envelopes are checked and forwarded: ask for the
@@ -2955,13 +3003,17 @@ impl P2PServer {
     /// envelope request names its session, and so does every release it
     /// leads to (its answer, its failure, and the check after the answer),
     /// and a custody deadline only re-checks a wait that runs from the later
-    /// session's own start.
+    /// session's own start. A block request sent outside any session is not
+    /// the session's, so it stays.
     pub(crate) fn end_range_session(&mut self) {
         self.range_sync_state = None;
         self.outbound_requests.retain(|_, kind| {
             !matches!(
                 kind,
-                PendingRequestKind::Range { .. } | PendingRequestKind::EnvelopeRange { .. }
+                PendingRequestKind::Range {
+                    session: Some(_),
+                    ..
+                } | PendingRequestKind::EnvelopeRange { .. }
             )
         });
     }

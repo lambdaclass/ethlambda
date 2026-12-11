@@ -110,8 +110,10 @@ pub enum Error {
     /// The slot's proposal ran past its deadline, the point attesters stop
     /// waiting for a block, before its block was published, and was
     /// abandoned. Also what a self-built gloas block's envelope fails with
-    /// when the deadline cuts its publish, after the block is out: that fails
-    /// the envelope alone, not the proposal (see `ProposalService::propose_by`).
+    /// when that deadline passes before its signing key is looked up, after
+    /// the block is out: that fails the envelope alone, not the proposal (see
+    /// `ProposalService::propose_by`). Signing and publishing the envelope are
+    /// bounded by [`Self::RevealDeadline`] instead.
     ///
     /// The proposal counterpart of [`Self::AttestationDeadline`], and
     /// retryable in the same sense only. Never raised once a blinded block is
@@ -119,6 +121,19 @@ pub enum Error {
     /// `ProposalService::propose_by`).
     #[error("proposal for slot {slot} ran past the point attesters stop waiting for its block")]
     ProposalDeadline { slot: u64 },
+    /// A self-built gloas block's signed envelope was still being published
+    /// when the payload timeliness committee's vote for the slot fell due,
+    /// and its publish was abandoned: past that point the committee has voted
+    /// and revealing the payload can no longer keep it.
+    #[error(
+        "the envelope for slot {slot} was not published before the payload timeliness committee's deadline"
+    )]
+    RevealDeadline { slot: u64 },
+    /// A self-built gloas block's envelope task panicked while signing or
+    /// publishing it. Caught and reported like any other envelope failure,
+    /// since the task outlives the proposal and nobody else would see it.
+    #[error("revealing the envelope for slot {slot} panicked: {reason}")]
+    RevealPanicked { slot: u64, reason: String },
     /// An epoch's duty refresh, run after the slot's block with a schedule
     /// already held, ran past the end of the slot it started in and was
     /// abandoned, so that a slow beacon node holds the duty loop for one slot
@@ -301,6 +316,8 @@ impl Error {
             | Self::InconsistentResponse(_)
             | Self::AttestationDeadline { .. }
             | Self::ProposalDeadline { .. }
+            | Self::RevealDeadline { .. }
+            | Self::RevealPanicked { .. }
             | Self::DutyRefreshDeadline { .. }
             | Self::Decode(_) => true,
             // A refusal repeats itself, and a record that could not be written

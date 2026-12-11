@@ -421,7 +421,7 @@ impl Validated {
                 ethlambda_telemetry::emit(|| {
                     column_checks::passed_rows(
                         &sidecar,
-                        column_checks::ColumnArrival::received("gossip", received_at),
+                        column_checks::ColumnArrival::gossip(received_at),
                         Instant::now(),
                     )
                 });
@@ -432,7 +432,7 @@ impl Validated {
             Self::Column(sidecar) => column_checks::check_and_forward(
                 server,
                 vec![*sidecar],
-                column_checks::ColumnArrival::received("gossip", received_at),
+                column_checks::ColumnArrival::gossip(received_at),
             ),
             Self::Aggregate {
                 aggregate,
@@ -1130,6 +1130,36 @@ pub(crate) fn spawn_stateful_checks(
                 return outcome;
             }
             check = Check::Repeated;
+            // An aggregate's votes go to fork choice, so for one the evicted
+            // state is read back from storage, under the gates
+            // `recheck_with_evicted_state` documents. A subnet attestation is
+            // only relayed, and is not worth a load.
+            if let Validated::Aggregate {
+                aggregate,
+                attesting_indices,
+            } = &mut object
+            {
+                let pace = gossip::aggregate::evicted_state_pace(&store.config());
+                return match gossip::aggregate::recheck_with_evicted_state(&store, aggregate, pace)
+                {
+                    Ok(indices) => {
+                        crate::metrics::inc_evicted_state_rechecks("accepted");
+                        *attesting_indices = indices;
+                        Outcome::Accept
+                    }
+                    Err(outcome) => {
+                        let unavailable =
+                            outcome == Outcome::Ignore(IgnoreReason::StateUnavailable);
+                        let result = if unavailable {
+                            "unavailable"
+                        } else {
+                            "refused"
+                        };
+                        crate::metrics::inc_evicted_state_rechecks(result);
+                        outcome
+                    }
+                };
+            }
             object.stateful_checks(&store)
         });
         let _ = actor

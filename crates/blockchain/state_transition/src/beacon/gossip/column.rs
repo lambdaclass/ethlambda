@@ -101,16 +101,22 @@ pub fn stateful_checks(store: &Store, sidecar: &DataColumnSidecar) -> Outcome {
         None
     };
     // [IGNORE] The parent has been seen and passed validation (MAY queue).
-    // Every queued column still reaches the chain actor's
-    // `PendingDataColumns`, so it gets the same signature-against-the-head-
-    // state treatment a queued block does; see [`queue_unless_forged`].
+    // Queued only once a recent state verified the header's signature, as a
+    // queued block is (`super::block::queue_if_signed`): a queued column goes
+    // on to the chain actor's `PendingDataColumns`, where each block root it
+    // names takes one of its slot's few parking places, and a header nothing
+    // can check would let anyone take them.
     let Some(parent_state) = parent_state else {
         let reason = if parent_known {
             QueueReason::ParentNotReady
         } else {
             QueueReason::ParentUnknown
         };
-        return queue_unless_forged(store, signed_header, reason);
+        return match recent_signature(store, signed_header) {
+            RecentSignature::Verified => Outcome::Queue(reason),
+            RecentSignature::Forged => Outcome::Reject(RejectReason::BadSignature),
+            RecentSignature::Unjudged => Outcome::Ignore(IgnoreReason::SignatureUnverified),
+        };
     };
     if let Err(outcome) =
         judge_header_against_parent(store, signed_header, &parent_state, PastLookahead::Queue)
@@ -217,10 +223,10 @@ pub fn chain_checks_gloas(
 /// The rules that read nothing of a sidecar but what every sidecar of its
 /// block carries run once per block rather than once per sidecar. For fulu
 /// that is everything judged against the signed header ([`judge_header`]):
-/// finding the parent's post-state, or the head-state signature check before
-/// parking, then `NotAfterParent`, the signature, the expected proposer (a
-/// `process_slots` on a state clone past the lookahead) and finalized
-/// ancestry. For gloas it is finding and decoding the block the sidecar names
+/// finding the parent's post-state, or the recent-state signature check before
+/// parking ([`recent_signature`]), then `NotAfterParent`, the signature, the
+/// expected proposer (a `process_slots` on a state clone past the lookahead)
+/// and finalized ancestry. For gloas it is finding and decoding the block the sidecar names
 /// ([`gloas_block`]). An answer is worked out the first time a sidecar gets as
 /// far as needing it, so a group whose sidecars all stop earlier (all already
 /// stored, say) pays for none of it, and is remembered under everything it
@@ -249,6 +255,10 @@ pub fn chain_checks_gloas(
 pub struct ChainPrechecks<'a> {
     store: &'a Store,
     now_ms: u64,
+    /// Whether a fulu sidecar whose parent has no post-state is parked when
+    /// no cached state can check its header's signature; see
+    /// [`Self::dropping_unverified_headers`].
+    parks_unverified_headers: bool,
     /// [`judge_header`]'s answers, by the signed header's root and signature.
     headers: HashMap<(Root, BlsSignature), Result<(), ChainVerdict>>,
     /// [`gloas_block`]'s answers, by block root.
@@ -261,9 +271,28 @@ impl<'a> ChainPrechecks<'a> {
         Self {
             store,
             now_ms,
+            parks_unverified_headers: true,
             headers: HashMap::new(),
             blocks: HashMap::new(),
         }
+    }
+
+    /// These checks, dropping (`Ignore(SignatureUnverified)`) rather than
+    /// parking a fulu sidecar whose parent has no post-state when no cached
+    /// state can check its header's signature: its proposer is newer than the
+    /// head state, or no state is cached at all. Gossip's own rules do the
+    /// same ([`stateful_checks`]).
+    ///
+    /// For a gossiped sidecar gossip did not finish judging (no permit was
+    /// free), which anyone can send. Each block root parked takes one of its
+    /// slot's few places in the chain actor's parking lot, so made-up headers
+    /// nothing can check would shut an honest block's columns out of it. A
+    /// sidecar this node asked a peer for is still parked: range sync can run
+    /// far enough ahead of the head that a block's proposer joined after the
+    /// head state, and its columns would otherwise wait for the by-root fetch.
+    pub fn dropping_unverified_headers(mut self) -> Self {
+        self.parks_unverified_headers = false;
+        self
     }
 
     /// The verdict, when a rule before the KZG proofs settles it, or what the
@@ -317,7 +346,7 @@ impl<'a> ChainPrechecks<'a> {
         let key = (header_root, signed_header.signature);
         let shared = match self.headers.get(&key) {
             Some(shared) => *shared,
-            None => match judge_header(store, signed_header) {
+            None => match judge_header(store, signed_header, self.parks_unverified_headers) {
                 Ok(shared) => {
                     self.headers.insert(key, shared);
                     shared
@@ -419,27 +448,32 @@ impl<'a> ChainPrechecks<'a> {
 /// header.
 ///
 /// `Ok` carries the header's answer: `Err(AwaitParent)` when the parent has no
-/// post-state and the head state does not show the signature forged, any other
-/// `Err` dropping the sidecar. The outer `Err` is a failed read of the
-/// parent's post-state (`Store::get_state`: a backend error or a corrupt row),
-/// which is no answer about the header, so [`ChainPrechecks`] does not
-/// remember it.
+/// post-state and a recent state verifies the signature, or cannot check it
+/// and `parks_unverified` says such a header is parked; any other `Err`
+/// dropping the sidecar. The outer `Err` is a failed read of the parent's
+/// post-state (`Store::get_state`: a backend error or a corrupt row), which is
+/// no answer about the header, so [`ChainPrechecks`] does not remember it.
 fn judge_header(
     store: &Store,
     signed_header: &SignedBeaconBlockHeader,
+    parks_unverified: bool,
 ) -> Result<Result<(), ChainVerdict>, ethlambda_storage::Error> {
     let header = &signed_header.message;
     let Some(parent_state) = store.get_state(&header.parent_root)? else {
         // Parked rather than dropped: the specification's "MAY be queued"
-        // for a sidecar whose parent has not been seen. The head-state
+        // for a sidecar whose parent has not been seen. The recent-state
         // signature check keeps a forged header from taking a
         // `PendingDataColumns` row while it waits.
-        return Ok(Err(
-            match queue_unless_forged(store, signed_header, QueueReason::ParentUnknown) {
-                Outcome::Queue(_) => ChainVerdict::AwaitParent,
-                outcome => ChainVerdict::Drop(outcome),
-            },
-        ));
+        return Ok(Err(match recent_signature(store, signed_header) {
+            RecentSignature::Verified => ChainVerdict::AwaitParent,
+            RecentSignature::Forged => {
+                ChainVerdict::Drop(Outcome::Reject(RejectReason::BadSignature))
+            }
+            RecentSignature::Unjudged if parks_unverified => ChainVerdict::AwaitParent,
+            RecentSignature::Unjudged => {
+                ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::SignatureUnverified))
+            }
+        }));
     };
     Ok(
         judge_header_against_parent(store, signed_header, &parent_state, PastLookahead::Advance)
@@ -667,33 +701,53 @@ fn advanced_proposer(
     get_beacon_proposer_index(&state).ok()
 }
 
-/// `Queue(reason)`, unless the head state already shows the header's
-/// signature is forged.
+/// What a recent state says of a fulu header's signature, for a sidecar whose
+/// parent has no post-state to judge it against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecentSignature {
+    /// Signed with the key of the validator the header names.
+    Verified,
+    /// Not signed with it: forged.
+    Forged,
+    /// No cached state holds the validator the header names, or no state is
+    /// cached to look it up in.
+    Unjudged,
+}
+
+/// Judge `signed_header`'s signature against a recent state: the head's,
+/// else the finalized checkpoint's, as cached.
 ///
 /// Mirrors the signature check in [`super::block::queue_if_signed`]:
-/// validator indices never move, so the head state's key for the header's
-/// proposer is the one it was signed with, even when that state cannot yet say
-/// whether this proposer is the *expected* one for the slot. A column queued
-/// here is written to the chain actor's `PendingDataColumns`, so without this
-/// check a forged one would sit there rather than being refused up front.
-/// Unlike a block, a sidecar no cached state can judge is still queued.
-fn queue_unless_forged(
-    store: &Store,
-    signed_header: &SignedBeaconBlockHeader,
-    reason: QueueReason,
-) -> Outcome {
-    let head_state = store
-        .head()
-        .ok()
-        .and_then(|head| store.cached_state(CacheKey::BlockState(head)));
-    let Some(head_state) = head_state else {
-        return Outcome::Queue(reason);
+/// validator indices never move, so a recent state's key for the header's
+/// proposer is the one it was signed with, even when that state cannot say
+/// whether this proposer is the *expected* one for the slot. So a validator's
+/// signature over any header of its own passes; signing two for one slot is
+/// a proposer slashing. A proposer newer than the state is
+/// [`RecentSignature::Unjudged`], not forged: the state cannot answer for it.
+///
+/// Read only through [`Store::cached_state`], as the gossip rules read states
+/// (see [`stateful_checks`]). The finalized checkpoint's state stands in when
+/// the head's is not cached, since every validator that can propose above
+/// finality is in its registry: activation waits for finality.
+fn recent_signature(store: &Store, signed_header: &SignedBeaconBlockHeader) -> RecentSignature {
+    let head = store.head().ok().map(CacheKey::BlockState);
+    let finalized = store.beacon_finalized_checkpoint();
+    let finalized = CacheKey::CheckpointState {
+        epoch: finalized.epoch,
+        root: finalized.root,
     };
-    match header_signature_is_valid(signed_header, &head_state, &store.config()) {
-        Err(Outcome::Reject(RejectReason::BadSignature)) => {
-            Outcome::Reject(RejectReason::BadSignature)
-        }
-        _ => Outcome::Queue(reason),
+    let Some(state) = head
+        .into_iter()
+        .chain([finalized])
+        .find_map(|key| store.cached_state(key))
+    else {
+        return RecentSignature::Unjudged;
+    };
+    match header_signature_is_valid(signed_header, &state, &store.config()) {
+        Ok(()) => RecentSignature::Verified,
+        Err(Outcome::Reject(RejectReason::BadSignature)) => RecentSignature::Forged,
+        // `UnknownProposer`, the only other error it reports.
+        Err(_) => RecentSignature::Unjudged,
     }
 }
 
@@ -924,9 +978,9 @@ fn lookahead_covers(parent_state: &BeaconState, slot: Slot) -> Result<(), Outcom
 ///
 /// Checked in [`judge_header_against_parent`] before the proposer-identity
 /// check and every later rule, so a forged header is caught before the
-/// finalized-ancestry walk or the KZG proof. Also what [`queue_unless_forged`]
+/// finalized-ancestry walk or the KZG proof. Also what [`recent_signature`]
 /// judges a column on before its parent's own state is even available, against
-/// the head state instead of the parent's. Neither caller can answer the
+/// a recent state instead of the parent's. Neither caller can answer the
 /// *expected*-proposer question the state `state` is judged against here (the
 /// head state may predate the proposer's own deposit; the parent's state
 /// knows the proposer but not always the slot's shuffling), so this checks
@@ -1133,29 +1187,41 @@ mod tests {
         );
     }
 
+    /// With no state cached to check the header's signature against, a
+    /// sidecar whose parent was never seen is ignored rather than queued: a
+    /// queued one would take a parking place its header cannot vouch for.
     #[test]
-    fn a_sidecar_whose_parent_was_never_seen_is_queued() {
+    fn a_sidecar_whose_parent_was_never_seen_is_ignored_with_no_state_to_check_it() {
         let store = store(0);
         assert_eq!(
             stateful_checks(&store, &sidecar(5, 1, 0)),
-            Outcome::Queue(QueueReason::ParentUnknown)
+            Outcome::Ignore(IgnoreReason::SignatureUnverified)
         );
     }
 
     #[test]
-    fn a_known_parent_with_no_cached_state_is_queued() {
+    fn a_known_parent_with_no_cached_state_is_queued_only_once_signed() {
         let mut store = store(0);
+        let config = store.config();
         let parent_root = Root::repeat_byte(0x11);
         store
             .insert_pending_block(parent_root, parent_block(4))
             .expect("insert pending parent");
-
-        let mut card = sidecar(5, 1, 0);
+        let proposer: ValidatorIndex = 3;
+        let head_state = fulu_parent(proposer);
+        let mut card = sidecar(head_state.slot() + 1, proposer, 0);
         card.signed_block_header.message.parent_root = parent_root;
+        let card = signed(card, &head_state, &config, proposer);
 
         // The parent is known but uncached, and no head state is cached
-        // either, so no signature check applies: `queue_unless_forged`
-        // returns the plain queue reason.
+        // either: nothing can check the signature.
+        assert_eq!(
+            stateful_checks(&store, &card),
+            Outcome::Ignore(IgnoreReason::SignatureUnverified)
+        );
+
+        // `store()` sets the head to `Root::ZERO`.
+        store.cache_state(CacheKey::BlockState(Root::ZERO), Arc::new(head_state));
         assert_eq!(
             stateful_checks(&store, &card),
             Outcome::Queue(QueueReason::ParentNotReady)
@@ -1168,7 +1234,7 @@ mod tests {
         let config = store.config();
         let proposer: ValidatorIndex = 3;
         // `store()` sets the head to `Root::ZERO`, the same root
-        // `queue_unless_forged` reads through `Store::head`.
+        // `recent_signature` reads through `Store::head`.
         let head_state = fulu_parent(proposer);
         store.cache_state(
             CacheKey::BlockState(Root::ZERO),
@@ -1184,11 +1250,52 @@ mod tests {
             Outcome::Reject(RejectReason::BadSignature)
         );
 
+        // A proposer index the head state does not hold: nothing can check
+        // the signature, so the header vouches for nothing.
+        let mut unknown = card.clone();
+        unknown.signed_block_header.message.proposer_index = ValidatorIndex::MAX;
+        assert_eq!(
+            stateful_checks(&store, &unknown),
+            Outcome::Ignore(IgnoreReason::SignatureUnverified)
+        );
+
         // The same header, properly signed by the head state's proposer.
         let good = signed(card, &head_state, &config, proposer);
         assert_eq!(
             stateful_checks(&store, &good),
             Outcome::Queue(QueueReason::ParentUnknown)
+        );
+    }
+
+    /// With the head's state out of the cache, the finalized checkpoint's
+    /// still checks the signature, rather than every header going unchecked.
+    #[test]
+    fn a_cached_finalized_checkpoint_state_judges_the_signature_when_the_head_state_is_not() {
+        let store = store(0);
+        let config = store.config();
+        let proposer: ValidatorIndex = 3;
+        let state = fulu_parent(proposer);
+        let mut card = sidecar(state.slot() + 1, proposer, 0);
+        card.signed_block_header.message.parent_root = Root::repeat_byte(0x22);
+        let good = signed(card.clone(), &state, &config, proposer);
+        assert_eq!(
+            stateful_checks(&store, &good),
+            Outcome::Ignore(IgnoreReason::SignatureUnverified)
+        );
+
+        let finalized = store.beacon_finalized_checkpoint();
+        let key = CacheKey::CheckpointState {
+            epoch: finalized.epoch,
+            root: finalized.root,
+        };
+        store.cache_state(key, Arc::new(state));
+        assert_eq!(
+            stateful_checks(&store, &good),
+            Outcome::Queue(QueueReason::ParentUnknown)
+        );
+        assert_eq!(
+            stateful_checks(&store, &card),
+            Outcome::Reject(RejectReason::BadSignature)
         );
     }
 
@@ -1445,6 +1552,51 @@ mod tests {
         );
     }
 
+    /// The checks a gossiped sidecar gets when gossip never judged it park its
+    /// header only once a recent state verified the signature; the ones a
+    /// fetched sidecar gets park it whenever no state can tell it forged.
+    #[test]
+    fn only_checks_that_park_unverified_headers_park_one_no_state_can_check() {
+        let store = store(0);
+        let config = store.config();
+        let proposer: ValidatorIndex = 3;
+        let head_state = fulu_parent(proposer);
+        let slot = head_state.slot() + 1;
+        let now_ms = slot_start_ms(&store, slot);
+        let mut card = sidecar(slot, proposer, 0);
+        card.signed_block_header.message.parent_root = Root::repeat_byte(0x22);
+        let good = signed(card, &head_state, &config, proposer);
+        let gossiped = |sidecar: &DataColumnSidecar| {
+            ChainPrechecks::new(&store, now_ms)
+                .dropping_unverified_headers()
+                .check_fulu(sidecar)
+                .expect_err("no parent state to judge against")
+        };
+        let fetched = |sidecar: &DataColumnSidecar| {
+            ChainPrechecks::new(&store, now_ms)
+                .check_fulu(sidecar)
+                .expect_err("no parent state to judge against")
+        };
+        let unverified = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::SignatureUnverified));
+
+        // No state cached at all.
+        assert_eq!(gossiped(&good), unverified);
+        assert_eq!(fetched(&good), ChainVerdict::AwaitParent);
+
+        store.cache_state(
+            CacheKey::BlockState(Root::ZERO),
+            Arc::new(head_state.clone()),
+        );
+        assert_eq!(gossiped(&good), ChainVerdict::AwaitParent);
+        assert_eq!(fetched(&good), ChainVerdict::AwaitParent);
+
+        // A proposer index the head state does not hold.
+        let mut unknown = good.clone();
+        unknown.signed_block_header.message.proposer_index = ValidatorIndex::MAX;
+        assert_eq!(gossiped(&unknown), unverified);
+        assert_eq!(fetched(&unknown), ChainVerdict::AwaitParent);
+    }
+
     /// A parent whose state is stored but does not read back is not waiting
     /// on an import, so the sidecar is dropped rather than parked, and the
     /// failed read is an error rather than a panic.
@@ -1482,7 +1634,7 @@ mod tests {
         );
     }
 
-    /// The head-state signature check gossip runs before queuing runs before
+    /// The recent-state signature check gossip runs before queuing runs before
     /// parking here too, so a forged header takes no `PendingDataColumns` row.
     #[test]
     fn chain_checks_drop_a_forged_header_rather_than_park_it() {

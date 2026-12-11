@@ -254,7 +254,12 @@ validly signed copy can still follow. Data column sidecars are, either way,
 handed to the chain actor, which parks what it cannot import yet and imports
 the rest
 immediately, such as a sidecar whose slot merely falls outside its parent
-state's proposer lookahead. An aggregate reaches the chain actor only on `Accept`, carrying the
+state's proposer lookahead. The exception is a fulu sidecar whose parent has
+no post-state yet and whose header signature no cached state can check (no
+head or finalized checkpoint state cached, or a proposer newer than that
+state): gossip ignores it, as it does such a block, and the chain checks drop
+it rather than park it when it came over gossip, since each block root parked
+takes one of its slot's four parking places. An aggregate reaches the chain actor only on `Accept`, carrying the
 attesting indices gossip validation resolved. A subnet attestation never
 reaches it at all, on any outcome: verifying and relaying it is the whole of
 what this node owes the topic (see above), so there is nothing further for the
@@ -1039,8 +1044,9 @@ First, every rule before the KZG proofs, sidecar by sidecar on one thread, in
 the order `chain_checks` has always run them (`ChainPrechecks`). The rules that
 read only what the block's sidecars share run once for the group, when the
 first sidecar gets that far: for fulu, everything judged against the signed
-header (the parent's post-state, or the head-state signature check before
-parking, then `NotAfterParent`, the signature, the proposer and the finalized
+header (the parent's post-state, or the recent-state signature check before
+parking, which drops a gossiped sidecar's header no cached state can check,
+then `NotAfterParent`, the signature, the proposer and the finalized
 ancestry), remembered under the header's root and signature, so a forged
 signature is judged on its own; for gloas, the lookup and decode of the block
 the sidecar names. The sidecars this settles, parked or dropped, are forwarded
@@ -1242,7 +1248,9 @@ requests", where `INVALID_REQUEST` would blame the asker for a request that was
 fine. That guard is for a lean directory, not for the ordinary case.
 
 *Asking* is now driven from two places. A peer's `Status` starts a range
-session, which sends through `request_beacon_blocks_by_range`; and
+session, which sends through `send_beacon_blocks_by_range` and records the
+session with each request (the public `request_beacon_blocks_by_range` sends
+one outside any session, whose answer is only forwarded); and
 `Handler<FetchBlock>` reaches `request_beacon_block_by_root` through
 `fetch_block_from_peer`, which picks its protocol from the wire so a beacon
 node cannot put a lean-framed `BlocksByRoot` on its beacon streams.

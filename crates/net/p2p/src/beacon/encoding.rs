@@ -448,6 +448,7 @@ where
     };
     let schedule = ForkSchedule::new(config, genesis_validators_root);
     let gloas_bound = size_bounds::max_data_column_sidecar_size(config);
+    let fulu_bound = size_bounds::max_fulu_data_column_sidecar_size(config);
     read_chunked_response(io, protocol_label, limits, |context, payload| {
         let Some(fork) = <[u8; 4]>::try_from(context)
             .ok()
@@ -465,6 +466,17 @@ where
         if fork >= ForkName::Gloas && fork != ForkName::Lean && payload.len() > gloas_bound {
             return Err(invalid(format!(
                 "data column sidecar chunk of {} bytes exceeds gloas's bound of {gloas_bound}",
+                payload.len(),
+            )));
+        }
+        // A fulu sidecar's lists are bounded by type, but at thousands of
+        // blobs: one carrying more than the blob schedule allows cannot be
+        // valid, and refusing it here keeps an answer of many chunks to what
+        // a valid one can weigh. See `max_fulu_data_column_sidecar_size`.
+        if fork == ForkName::Fulu && payload.len() > fulu_bound {
+            return Err(invalid(format!(
+                "data column sidecar chunk of {} bytes exceeds the {fulu_bound} bytes of the \
+                 largest blob count the schedule allows",
                 payload.len(),
             )));
         }

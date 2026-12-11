@@ -11,6 +11,7 @@ use ethlambda_state_transition::beacon::fork_choice;
 use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt;
 use ethlambda_state_transition::beacon::precheck::{PrecheckError, Reference, precheck_block};
 use ethlambda_state_transition::is_proposer;
+use ethlambda_storage::beacon_api_index::ExecutionVerdict;
 use ethlambda_storage::{ALL_TABLES, CacheKey, Chain, Store};
 use ethlambda_types::{
     ShortRoot,
@@ -3178,7 +3179,10 @@ impl BlockChainServer {
     ///
     /// `VALID` clears the head and every optimistic ancestor; `INVALID` cuts the
     /// condemned branch out of fork choice. `SYNCING` and `ACCEPTED` say the
-    /// execution client is still working and change nothing.
+    /// execution client is still working: a head already optimistic stays so,
+    /// and a pre-gloas head with no `VALID` verdict on record is marked
+    /// optimistic again ([`Self::remark_unvalidated_head`]), which puts the
+    /// validator duty endpoints back to refusing it.
     ///
     /// For a gloas head the verdict is about `head_hash`, which names a payload
     /// rather than a block: the head's own (FULL) or an ancestor's (EMPTY). It
@@ -3240,9 +3244,48 @@ impl BlockChainServer {
                     self.update_head_from_fork_choice();
                 }
             }
-            fork_choice::PayloadValidity::Optimistic
-            | fork_choice::PayloadValidity::NotRequired => {}
+            fork_choice::PayloadValidity::Optimistic => self.remark_unvalidated_head(head_root),
+            fork_choice::PayloadValidity::NotRequired => {}
         }
+    }
+
+    /// Mark the head optimistic again on a `SYNCING`/`ACCEPTED` answer when
+    /// nothing says its payload was validated.
+    ///
+    /// The marker is normally already there: import put it there, and a
+    /// resume rebuilds it from the persisted verdicts. A head can still lack
+    /// both, as in a data directory written before verdicts were persisted
+    /// and resumed while its head was optimistic, and without the marker it
+    /// reads as validated: validator duties would be served for a payload the
+    /// execution client has not validated (`optimistic-sync.md`, "Validator
+    /// assignments"). A `VALID` verdict is never taken back, so a head the
+    /// execution client vouched for before stays validated whatever it
+    /// answers while it resyncs.
+    fn remark_unvalidated_head(&mut self, head_root: H256) {
+        if self.store.is_beacon_optimistic(head_root) {
+            return;
+        }
+        if matches!(
+            self.store.api_execution_verdict(&head_root),
+            Ok(Some(ExecutionVerdict::Valid))
+        ) {
+            return;
+        }
+        // Read off the block's row, not `block_index`, which scans every
+        // `LiveChain` row to answer for one block.
+        let slot = self
+            .store
+            .stored_block_slot(&head_root)
+            .inspect_err(|err| warn!(%err, "Failed to read the head block's slot"));
+        let Ok(Some(slot)) = slot else {
+            return;
+        };
+        warn!(
+            %slot,
+            head_root = %ShortRoot(&head_root.0),
+            "Execution client has not validated the head's payload; marking it optimistic"
+        );
+        self.store.insert_beacon_optimistic_root(head_root, slot);
     }
 
     /// Try to process a single block. If its parent state is missing, store it
@@ -4025,6 +4068,10 @@ impl BlockChainServer {
         // that follows the import cascade runs.
         self.store
             .prune_beacon_optimistic_roots(finalized_slot, finalized.root);
+        // A vote state read back for an aggregate: no vote for it is checked
+        // once finality has passed it.
+        self.store
+            .prune_gossip_loaded_state(finalized_slot, finalized.root);
         // The gloas verdicts share the horizon and keep two entries: the
         // finalized block's own, and the one of the payload it builds on,
         // which every finalized block's flag is read from.

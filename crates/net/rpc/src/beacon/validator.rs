@@ -2029,6 +2029,58 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
+    /// An optimistic root is safety-critical restart state: losing it makes
+    /// the validator API hand out a vote for a payload the execution client
+    /// has not validated.
+    #[tokio::test]
+    async fn an_optimistic_head_must_remain_a_503_after_a_restart() {
+        let mut state = fulu_state_at(0);
+        let slot = state.slot();
+        let parent_root = H256::repeat_byte(0xcc);
+        state.latest_block_header_mut().parent_root = parent_root;
+        state.latest_block_header_mut().slot = slot;
+        let block = crate::test_utils::phase0_beacon_block(slot, parent_root);
+        let head_root = block.message_hash_tree_root();
+        let backend: std::sync::Arc<dyn ethlambda_storage::StorageBackend> =
+            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
+        let mut store = ethlambda_storage::Store::init_beacon(
+            std::sync::Arc::clone(&backend),
+            1_606_824_023,
+            Config::mainnet(),
+            head_root,
+            ethlambda_types::checkpoint::Checkpoint {
+                root: head_root,
+                slot,
+            },
+            slot,
+        );
+        store
+            .insert_signed_block(head_root, block)
+            .expect("insert head block");
+        store
+            .insert_state(head_root, state)
+            .expect("insert head state");
+        store
+            .update_checkpoints(ethlambda_storage::ForkCheckpoints::head_only(head_root))
+            .expect("make the anchor the head");
+        store.insert_beacon_optimistic_root(head_root, slot);
+
+        let (status, json) = fetch_attestation_data(store.clone(), slot, idle_engine()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        drop(store);
+
+        let resumed = ethlambda_storage::Store::from_db_state(backend)
+            .expect("load store")
+            .expect("initialized store");
+        let optimistic_after_restart = resumed.is_beacon_optimistic(head_root);
+        let (status, json) = fetch_attestation_data(resumed, slot, idle_engine()).await;
+        assert!(
+            optimistic_after_restart,
+            "the NOT_VALIDATED verdict must survive the restart"
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+    }
+
     /// Without an execution client no head is ever optimistic, since nothing
     /// was asked, so the optimistic check alone would answer. The node refuses
     /// outright instead.

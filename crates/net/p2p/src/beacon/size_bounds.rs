@@ -10,10 +10,10 @@
 //! length snappy declares, before anything is decompressed or decoded.
 
 use ethlambda_types::beacon::config::Config;
-use ethlambda_types::beacon::containers::gloas;
+use ethlambda_types::beacon::containers::{fulu, gloas};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
-use ethlambda_types::beacon::primitives::KZG_POINT_SIZE;
+use ethlambda_types::beacon::primitives::{KZG_POINT_SIZE, Root};
 use libssz::SszEncode as _;
 
 use crate::beacon::topics;
@@ -49,16 +49,54 @@ pub fn gossip_payload_bound(fork: ForkName, kind: &str, config: &Config) -> Opti
 /// since a gossip column asks for it: cells and proofs are fixed-size, so each
 /// blob adds one of each to the empty encoding.
 pub(crate) fn max_data_column_sidecar_size(config: &Config) -> usize {
+    let empty = gloas::DataColumnSidecar::default().to_ssz().len();
+    max_blobs_ever(config)
+        .saturating_mul(preset::BYTES_PER_CELL + KZG_POINT_SIZE)
+        .saturating_add(empty)
+}
+
+/// The fulu counterpart of [`max_data_column_sidecar_size`]: the encoding of
+/// a fulu sidecar holding a cell, a commitment and a proof for each of the
+/// most blobs any block may carry.
+///
+/// Not a specification bound, unlike gloas's: fulu's lists carry type limits,
+/// which the decoder enforces, but those allow `MAX_BLOB_COMMITMENTS_PER_BLOCK`
+/// blobs, megabytes a sidecar. A sidecar over this bound cannot be valid
+/// (`verify_data_column_sidecar` refuses more commitments than the blob
+/// schedule allows at its epoch), so refusing it unread only refuses
+/// something that would fail its checks, and keeps a response of many chunks
+/// to what a valid one can weigh.
+pub(crate) fn max_fulu_data_column_sidecar_size(config: &Config) -> usize {
+    let empty = fulu::DataColumnSidecar {
+        index: 0,
+        column: Default::default(),
+        kzg_commitments: Default::default(),
+        kzg_proofs: Default::default(),
+        signed_block_header: Default::default(),
+        kzg_commitments_inclusion_proof: vec![
+            Root::ZERO;
+            preset::KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH
+        ]
+        .try_into()
+        .expect("exactly the inclusion proof's depth"),
+    }
+    .to_ssz()
+    .len();
+    max_blobs_ever(config)
+        .saturating_mul(preset::BYTES_PER_CELL + 2 * KZG_POINT_SIZE)
+        .saturating_add(empty)
+}
+
+/// The most blobs any block may carry under `config`:
+/// `MAX_BLOBS_PER_BLOCK_ELECTRA` or any blob schedule entry, whichever is
+/// largest, whether or not that entry is in force yet.
+fn max_blobs_ever(config: &Config) -> usize {
     let max_blobs = config
         .blob_schedule
         .iter()
         .map(|entry| entry.max_blobs_per_block)
         .fold(config.max_blobs_per_block_electra, u64::max);
-    let max_blobs = usize::try_from(max_blobs).unwrap_or(usize::MAX);
-    let empty = gloas::DataColumnSidecar::default().to_ssz().len();
-    max_blobs
-        .saturating_mul(preset::BYTES_PER_CELL + KZG_POINT_SIZE)
-        .saturating_add(empty)
+    usize::try_from(max_blobs).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]
@@ -91,6 +129,39 @@ mod tests {
         };
         assert_eq!(
             max_data_column_sidecar_size(&config),
+            largest.to_ssz().len()
+        );
+    }
+
+    #[test]
+    fn the_fulu_column_bound_is_the_largest_fulu_sidecars_encoding() {
+        use ethlambda_types::beacon::primitives::KzgCommitment;
+        let mut config = Config::mainnet();
+        let schedule = vec![BlobScheduleEntry {
+            epoch: 1,
+            max_blobs_per_block: 21,
+        }];
+        config.blob_schedule = schedule.try_into().expect("one entry fits");
+        let cell = Cell::try_from(vec![0u8; preset::BYTES_PER_CELL]).expect("one cell's bytes");
+        let largest = fulu::DataColumnSidecar {
+            index: 0,
+            column: vec![cell; 21].try_into().expect("21 cells fit"),
+            kzg_commitments: vec![KzgCommitment([0; KZG_POINT_SIZE]); 21]
+                .try_into()
+                .expect("21 commitments fit"),
+            kzg_proofs: vec![KzgProof([0; KZG_POINT_SIZE]); 21]
+                .try_into()
+                .expect("21 proofs fit"),
+            signed_block_header: Default::default(),
+            kzg_commitments_inclusion_proof: vec![
+                Root::ZERO;
+                preset::KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH
+            ]
+            .try_into()
+            .expect("exactly the inclusion proof's depth"),
+        };
+        assert_eq!(
+            max_fulu_data_column_sidecar_size(&config),
             largest.to_ssz().len()
         );
     }

@@ -424,6 +424,7 @@ own section. These are ethlambda-specific, not part of the leanMetrics spec.
 | `lean_beacon_gossip_validation_seconds` | Histogram | Time from a message's arrival to its verdict | On every verdict reported to gossipsub | kind | 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8 |
 | `lean_beacon_gossip_verdict_expired_total` | Counter | Verdicts that arrived after gossipsub evicted the message, so an Accept propagated nothing | When `report_message_validation_result` returns `false` | kind | |
 | `lean_beacon_gossip_parked_votes_total` | Counter | Subnet attestations and aggregates whose verdict waited for their block's post-state, by what happened to them | When a vote is parked, refused by the full queue (or by the half of it votes for a block not stored yet may take), checked again, or past its deadline. `rechecked` and `expired` also count a vote checked again at once because its block was announced before its first verdict arrived, which is never `parked` | kind, result=parked,full,rechecked,expired | |
+| `lean_beacon_gossip_evicted_state_rechecks_total` | Counter | Aggregates for an imported block whose post-state had left the cache, checked again against that state read back from storage | Once per such aggregate. `unavailable` means no read was allowed (another root being read, the waiting room full, or the one-slot pace not passed) or none found it, and the aggregate's votes are lost: it is neither parked nor retried | result=accepted,unavailable,refused | |
 | `lean_beacon_gossip_parked_votes` | Gauge | Votes parked right now | On every park, release and sweep | | |
 
 `kind` is the topic kind, with every `data_column_sidecar_{subnet}` sharing the
@@ -500,7 +501,9 @@ are validated, so they carry their own verdict reasons instead.
 block whose parent has no post-state yet, and whose proposer signature no
 cached state could check (no head state cached, or a proposer newer than the
 head state). It is dropped rather than queued, so it never reaches the chain
-actor. A resumed node caches its head state at startup, so a restart alone
+actor. `data_column_sidecar` answers it too, for a fulu sidecar in the same
+place (no head or finalized checkpoint state cached, or a proposer newer than
+that state), which is ignored rather than parked. A resumed node caches its head state at startup, so a restart alone
 does not produce it.
 
 Three permit pools bound the blocking-thread half of validation:
@@ -844,10 +847,11 @@ precisely a block with no post-state, so the two gauges rise together while the
 gate waits: held blocks on one, their children's columns on the other. Both
 returning to zero is a recovered hold. `lean_sidecars_awaiting_parent` climbing
 without coming back down while `lean_blocks_held_for_columns` stays above zero
-is the signature of a gate that is not recovering. The parked queue is
-uncapped, so that gauge is also the only warning that a peer is parking
-sidecars under parents it never means to supply: each one holds a
-`Table::PendingDataColumns` row until finality passes its slot.
+is the signature of a gate that is not recovering. The parked queue has no
+count cap (a slot keeps sidecars for at most four block roots), so that gauge is
+also the warning that a peer is parking sidecars under parents it never means
+to supply: each one holds a `Table::PendingDataColumns` row until finality
+passes its slot.
 
 ### Beacon Aggregate Attestations
 

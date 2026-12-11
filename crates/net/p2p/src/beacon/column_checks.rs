@@ -98,9 +98,18 @@ pub(crate) enum ColumnArrival {
     Recheck,
 }
 
+/// The rows' `source` for a gossiped sidecar, and what [`ColumnArrival::is_gossip`]
+/// knows one by.
+const GOSSIP_SOURCE: &str = "gossip";
+
 impl ColumnArrival {
     pub(crate) fn received(source: &'static str, at: Instant) -> Self {
         Self::Received { source, at }
+    }
+
+    /// Sidecars that arrived over gossip at `at`.
+    pub(crate) fn gossip(at: Instant) -> Self {
+        Self::received(GOSSIP_SOURCE, at)
     }
 
     fn source(self) -> &'static str {
@@ -108,6 +117,18 @@ impl ColumnArrival {
             Self::Received { source, .. } => source,
             Self::Recheck => "recheck",
         }
+    }
+
+    /// Whether these sidecars came over gossip, which anyone can send to this
+    /// node, rather than in an answer to a request of its own.
+    fn is_gossip(self) -> bool {
+        matches!(
+            self,
+            Self::Received {
+                source: GOSSIP_SOURCE,
+                ..
+            }
+        )
     }
 }
 
@@ -461,7 +482,13 @@ fn precheck_group(
 ) -> (GroupVerdicts, Vec<Pending>) {
     let mut settled = GroupVerdicts::default();
     let mut pending = Vec::new();
+    // A gossiped fulu header no cached state can check is not parked, as
+    // gossip's own rules would not queue it: anyone can send one, and each
+    // block root parked takes one of its slot's few parking places.
     let mut prechecks = ChainPrechecks::new(store, now_ms);
+    if arrival.is_gossip() {
+        prechecks = prechecks.dropping_unverified_headers();
+    }
     for sidecar in sidecars {
         // A panic inside the checks (one of the `Store` reads that still
         // `.expect()` on a DB error, say) costs that one sidecar, dropped and
@@ -1206,6 +1233,44 @@ pub(crate) mod tests {
         assert_eq!(
             verdicts_of(&mut reported).await,
             Some(vec![(3, ColumnVerdict::Unjudged)])
+        );
+    }
+
+    /// Finding: a gossiped fulu sidecar gossip never judged (no permit was
+    /// free) was parked on a header no cached state could check (here, none
+    /// is cached), so made-up headers could take every parking place of a
+    /// slot. A fetched one, which this node asked for, is still parked.
+    #[tokio::test]
+    async fn a_gossiped_header_no_state_can_check_is_not_parked() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (sender, mut received) = mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        // Nothing in the store is its parent.
+        let orphan = DataColumnSidecar::Fulu(valid_shaped_sidecar(5, 4));
+
+        let (done, mut reported) = reporting();
+        let gossip = ColumnArrival::gossip(Instant::now());
+        check_and_forward_then(&server, vec![orphan.clone()], gossip, Some(done));
+        let unverified = Outcome::Ignore(IgnoreReason::SignatureUnverified);
+        assert_eq!(
+            verdicts_of(&mut reported).await,
+            Some(vec![(4, ColumnVerdict::Dropped(unverified))])
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "nothing reaches the chain actor"
+        );
+
+        let (done, mut reported) = reporting();
+        let fetched = ColumnArrival::received("by_range", Instant::now());
+        check_and_forward_then(&server, vec![orphan.clone()], fetched, Some(done));
+        assert_eq!(
+            verdicts_of(&mut reported).await,
+            Some(vec![(4, ColumnVerdict::Parked)])
+        );
+        assert_eq!(
+            received.recv().await,
+            Some(Forwarded::AwaitingParent(vec![orphan]))
         );
     }
 

@@ -14,6 +14,7 @@ pub(crate) use envelope_client::{
     PayloadVoteFetches, UnansweredEnvelopes, fetch_envelope_for_payload_vote,
     resume_range_after_envelopes,
 };
+pub(crate) use handlers::finish_beacon_blocks_by_range_response;
 pub use handlers::{
     build_status, fetch_block_from_peer, fetch_data_columns_from_peer, handle_req_resp_message,
     request_beacon_block_by_root, request_beacon_blocks_by_range,

@@ -193,6 +193,14 @@ pub struct MockBeaconNode {
     /// Notified when `publish_execution_payload_envelope` is called, before
     /// the gate.
     pub envelope_publish_entered: Arc<Notify>,
+    /// When set, `execution_payload_envelope` takes a permit before it
+    /// answers, as a node slow to return the envelope does.
+    pub envelope_fetch_gate: Option<Arc<Semaphore>>,
+    /// Notified when `execution_payload_envelope` is called, before the gate.
+    pub envelope_fetch_entered: Arc<Notify>,
+    /// When set, `execution_payload_envelope` panics, as a bug on that path
+    /// would.
+    pub envelope_fetch_panics: bool,
 
     /// What the test asserts against.
     pub submitted: Mutex<Vec<SingleAttestationDto>>,
@@ -851,6 +859,13 @@ impl MockBeaconNode {
         self
     }
 
+    /// Make `execution_payload_envelope` wait for a permit from `gate` before
+    /// it answers.
+    pub fn with_envelope_fetch_gate(mut self, gate: Arc<Semaphore>) -> Self {
+        self.envelope_fetch_gate = Some(gate);
+        self
+    }
+
     /// Make `publish_blinded_block` wait for a permit from `gate` before it
     /// records the block and answers.
     pub fn with_blinded_publish_gate(mut self, gate: Arc<Semaphore>) -> Self {
@@ -1486,6 +1501,14 @@ impl BeaconNodeApi for MockBeaconNode {
             .lock()
             .expect("lock")
             .push((slot, block_root));
+        self.envelope_fetch_entered.notify_one();
+        assert!(!self.envelope_fetch_panics, "the envelope fetch panicked");
+        if let Some(gate) = &self.envelope_fetch_gate {
+            gate.acquire()
+                .await
+                .expect("the gate is never closed")
+                .forget();
+        }
         let spec = self
             .produces_gloas_block
             .ok_or_else(|| Error::BeaconNodeStatus {
