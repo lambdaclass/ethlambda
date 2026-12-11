@@ -68,7 +68,7 @@ use super::{
 };
 use crate::{
     CustodyColumns,
-    beacon::{ApiError, bids, proposer_preferences, validator::FeeRecipients},
+    beacon::{bids, proposer_preferences, validator::FeeRecipients},
     test_utils::{RecordingNetwork, beacon_store_with_head_block_on, gloas_beacon_block},
 };
 
@@ -95,15 +95,28 @@ struct FakeEngine {
 /// a payload extending the requested head with exactly the requested
 /// attributes, worth `block_value_wei`.
 async fn fake_engine(block_value_wei: u64, should_override_builder: bool) -> FakeEngine {
+    fake_engine_on_build(block_value_wei, should_override_builder, || {}).await
+}
+
+/// [`fake_engine`], running `on_build` when asked to start a build, before it
+/// answers: what happens on the node while its execution client builds.
+async fn fake_engine_on_build(
+    block_value_wei: u64,
+    should_override_builder: bool,
+    on_build: impl Fn() + Send + Sync + 'static,
+) -> FakeEngine {
     use axum::{Json, routing::post};
 
     let attributes: Arc<Mutex<Option<serde_json::Value>>> = Arc::default();
     let recorded = attributes.clone();
+    let on_build = Arc::new(on_build);
     let handler = move |Json(request): Json<serde_json::Value>| {
         let recorded = recorded.clone();
+        let on_build = on_build.clone();
         async move {
             let result = match request["method"].as_str() {
                 Some("engine_forkchoiceUpdatedV4") => {
+                    on_build();
                     let mut attributes = request["params"][1].clone();
                     attributes["parentHash"] = request["params"][0]["headBlockHash"].clone();
                     *recorded.lock().unwrap() = Some(attributes);
@@ -1170,6 +1183,45 @@ async fn without_preferences_a_bid_must_pay_the_prepared_fee_recipient() {
     }
 }
 
+/// The fee recipient is read once per production: a `prepare_beacon_proposer`
+/// call landing while the execution client builds (here, as it is asked to
+/// start) moves neither the recipient the local payload pays nor the one bids
+/// are held to. A bid paying the recipient the build was asked for is taken,
+/// and one paying the newly named recipient is not.
+#[tokio::test]
+async fn bids_are_held_to_the_fee_recipient_the_local_build_was_asked_to_pay() {
+    for (fee_recipient, taken) in [(address(0xaa), true), (address(0xbb), false)] {
+        let world = World::proposing();
+        world.prepare_proposer(address(0xaa));
+        let proposer = world.prepared().proposer;
+        let fee_recipients = world.fee_recipients.clone();
+        let engine = fake_engine_on_build(1, false, move || {
+            fee_recipients.insert(proposer, address(0xbb));
+        })
+        .await;
+        let bid = world.bid(5, fee_recipient);
+        world.prime_bid(&bid);
+
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+
+        assert_eq!(reply.status, StatusCode::OK, "{fee_recipient:?}");
+        assert_eq!(
+            world.fee_recipients.prepared(proposer),
+            Some(address(0xbb)),
+            "{fee_recipient:?}"
+        );
+        assert_eq!(
+            engine.requested()["suggestedFeeRecipient"],
+            format!("0x{}", "aa".repeat(20)),
+            "{fee_recipient:?}"
+        );
+        assert_eq!(!self_built(&reply), taken, "{fee_recipient:?}");
+        if taken {
+            assert_eq!(produced_block_bid(&reply), bid.message);
+        }
+    }
+}
+
 /// The gas limit a bid steps from is the parent payload's: with that payload
 /// unknown to this node, no bid can be checked against the proposer's target,
 /// so none is taken.
@@ -1400,8 +1452,7 @@ fn the_chain_names_the_parent_payload_below_a_run_of_empty_blocks() {
 /// chain still names it, and with one more the walk stops short. The gas limit
 /// bids step from is then unknown, so no bid is taken: the builder market's
 /// entry under the parent hash does not stand in for a payload the chain may
-/// still hold. The walk's answer is still an `Ok`, which `prepare` does not
-/// fail on, so the local build goes ahead.
+/// still hold. The local build goes ahead.
 #[test]
 fn the_walk_for_the_parent_payload_stops_at_its_bound_and_no_market_entry_stands_in() {
     let backend = Arc::new(InMemoryBackend::default());
@@ -1515,18 +1566,29 @@ impl StorageReadView for FailingView<'_> {
 
 /// A block or envelope on the head's chain that the store fails to read is an
 /// error, not a payload the chain does not hold: the walk reports it, and
-/// production fails with a `500` rather than take the builder market's entry
-/// under the parent hash for the parent payload's gas limit. Here the block
-/// that revealed the parent payload, and then its verified envelope, cannot
-/// be read.
+/// `prepare` records it as [`ParentPayloadGasLimit::ReadError`] rather than
+/// fail production. The parent payload's gas limit is then unknown, the
+/// builder market's entry under the parent hash included, since the payload
+/// may still be on the chain. Here the block that revealed the parent payload,
+/// and then its verified envelope, cannot be read.
 #[test]
-fn a_failed_read_on_the_heads_chain_fails_production_and_never_falls_back_to_the_market() {
+fn a_failed_read_on_the_heads_chain_leaves_the_gas_limit_unknown_and_never_falls_back_to_the_market()
+ {
     for table in [Table::BlockHeaders, Table::ExecutionPayloadEnvelopes] {
         let backend = Arc::new(FailingReads::default());
         let (world, revealer_root) =
             World::with_verified_parent_payload_on(backend.clone(), false, 1);
         let prepared = world.prepared();
+        let parent_hash = prepared.inputs.head_block_hash;
         world.record_parent_payload(31_000_000);
+        assert_eq!(
+            world
+                .market
+                .known_payload(parent_hash)
+                .map(|known| known.gas_limit),
+            Some(31_000_000),
+            "{table:?}"
+        );
         assert_eq!(
             super::parent_payload_gas_limit(&world.market, &prepared),
             Some(PARENT_PAYLOAD_GAS_LIMIT),
@@ -1539,24 +1601,49 @@ fn a_failed_read_on_the_heads_chain_fails_production_and_never_falls_back_to_the
             &world.store,
             &prepared.state,
             prepared.head_root,
-            prepared.inputs.head_block_hash,
+            parent_hash,
         );
         assert!(walked.is_err(), "{table:?}: {walked:?}");
-        let prepared = prepare(
-            &world.store,
-            &world.market,
-            SLOT,
-            randao_reveal(&world.advanced()),
-            RandaoVerification::Verify,
-        );
-        assert!(
-            matches!(
-                prepared,
-                Err(ApiError::Internal(message))
-                    if message == "reading the head's chain for the parent payload failed"
-            ),
+        // `World::prepared` unwraps: `prepare` does not fail on the error.
+        let prepared = world.prepared();
+        assert_eq!(
+            prepared.parent_payload_gas_limit,
+            ParentPayloadGasLimit::ReadError,
             "{table:?}"
         );
+        assert_eq!(
+            super::parent_payload_gas_limit(&world.market, &prepared),
+            None,
+            "{table:?}"
+        );
+    }
+}
+
+/// A failed read on the head's chain costs the slot its external bids, not
+/// its block: a bid that wins while the chain reads is not taken once the
+/// block that revealed the parent payload, or its verified envelope, cannot be
+/// read, though the builder market holds the parent payload at a gas limit the
+/// bid steps from, and the local payload is built and returned instead.
+#[tokio::test]
+async fn a_failed_read_on_the_heads_chain_takes_no_bid_and_still_builds_locally() {
+    for table in [Table::BlockHeaders, Table::ExecutionPayloadEnvelopes] {
+        let backend = Arc::new(FailingReads::default());
+        let (world, revealer_root) =
+            World::with_verified_parent_payload_on(backend.clone(), false, 1);
+        let engine = fake_engine(1, false).await;
+        world.prepare_proposer(address(0xaa));
+        world.reveal_parent_payload();
+        assert!(world.market.record_bid(world.bid(5, address(0xaa))));
+
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{table:?}");
+        assert!(!self_built(&reply), "{table:?}");
+
+        *backend.failing.lock().unwrap() = Some((table, revealer_root));
+
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{table:?}");
+        assert!(self_built(&reply), "{table:?}");
     }
 }
 

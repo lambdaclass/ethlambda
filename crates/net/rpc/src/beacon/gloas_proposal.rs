@@ -803,6 +803,14 @@ async fn produce(
         .proposal_jobs
         .run_blocking(move || prepare(&prepare_store, &prepare_market, slot, randao_reveal, randao))
         .await??;
+    // Read once for the slot: the local payload pays this recipient and every
+    // bid is held to it, so a `prepare_beacon_proposer` call landing while the
+    // engine builds cannot leave the two on different recipients.
+    let fee_recipient = gloas_fee_recipient(
+        fee_recipients,
+        prepared.proposer,
+        prepared.preferences.as_ref(),
+    );
 
     // The local build first: bids keep arriving while the engine works, and
     // are read once it is done. The execution client's version is asked
@@ -816,7 +824,7 @@ async fn produce(
                     build_local(
                         store,
                         engine,
-                        fee_recipients,
+                        fee_recipient,
                         custody,
                         &prepared,
                         ahead,
@@ -840,7 +848,7 @@ async fn produce(
         Some(Err(err)) => (None, Some(err)),
         None => (None, None),
     };
-    let bids = candidate_bids(market, fee_recipients, &prepared);
+    let bids = candidate_bids(market, fee_recipient, &prepared);
     let candidate = local.as_ref().map(|local| LocalCandidate {
         value_wei: wei_u128(&local.built.block_value),
         should_override_builder: local.built.should_override_builder,
@@ -1028,16 +1036,18 @@ fn assemble_production(
 /// #5916). Both are the proposer's signed preferences' when this node holds
 /// them, else the ones the self-build uses: `prepare_beacon_proposer`'s or
 /// `--fallback-fee-recipient`'s recipient, and the parent bid's gas limit as
-/// the target. With none of those recipients known there is no recipient to
-/// hold a bid to (the zero address the self-build falls back to is not the
-/// proposer's), so no bid is taken. Nor is one while this node does not know
-/// the gas limit of the payload the bids extend, which theirs steps from
-/// ([`parent_payload_gas_limit`]).
+/// the target. The recipient is `fee_recipient`, [`gloas_fee_recipient`]'s
+/// answer read once for the whole production, so it is the one the local
+/// build was asked to pay. With none of those recipients known there is no
+/// recipient to hold a bid to (the zero address the self-build falls back to
+/// is not the proposer's), so no bid is taken. Nor is one while this node does
+/// not know the gas limit of the payload the bids extend, which theirs steps
+/// from ([`parent_payload_gas_limit`]).
 ///
 /// Bids on the head's parent (a proposer reorg) are not considered.
 fn candidate_bids(
     market: &SharedBuilderMarket,
-    fee_recipients: &FeeRecipients,
+    (fee_recipient, source): (ExecutionAddress, FeeRecipientSource),
     prepared: &Prepared,
 ) -> Vec<SignedExecutionPayloadBid> {
     let slot = prepared.state.slot();
@@ -1045,11 +1055,6 @@ fn candidate_bids(
         debug!(%slot, "The parent payload's gas limit is unknown; taking no bid");
         return Vec::new();
     };
-    let (fee_recipient, source) = gloas_fee_recipient(
-        fee_recipients,
-        prepared.proposer,
-        prepared.preferences.as_ref(),
-    );
     if source == FeeRecipientSource::Unknown {
         debug!(%slot, "The proposer's fee recipient is unknown; taking no bid");
         return Vec::new();
@@ -1073,8 +1078,9 @@ fn candidate_bids(
 /// ([`verified_parent_payload_gas_limit`], read while preparing), else, only
 /// when the chain does not hold that payload, the one the builder market
 /// recorded from its envelope. Unknown when the walk for it reached
-/// [`MAX_PARENT_PAYLOAD_WALK`]: the payload may still be on the chain, so a
-/// market entry does not stand in for it.
+/// [`MAX_PARENT_PAYLOAD_WALK`] or failed to read a block or envelope: the
+/// payload may still be on the chain, so a market entry does not stand in for
+/// it.
 ///
 /// The chain comes first because it is what this node verified: a builder
 /// market entry is whatever envelope was last recorded under that hash.
@@ -1085,6 +1091,7 @@ fn parent_payload_gas_limit(market: &SharedBuilderMarket, prepared: &Prepared) -
             .known_payload(prepared.inputs.head_block_hash)
             .map(|known| known.gas_limit),
         ParentPayloadGasLimit::WalkLimitReached => None,
+        ParentPayloadGasLimit::ReadError => None,
     }
 }
 
@@ -1106,6 +1113,8 @@ enum ParentPayloadGasLimit {
     /// The walk passed [`MAX_PARENT_PAYLOAD_WALK`] blocks without finding the
     /// payload or the end of the blocks built on it.
     WalkLimitReached,
+    /// The store failed to read or decode a block or envelope on the walk.
+    ReadError,
 }
 
 /// The gas limit of the execution payload whose block hash is `parent_hash`,
@@ -1137,7 +1146,8 @@ enum ParentPayloadGasLimit {
 /// not stored, or once the execution client found the payload invalid
 /// (`Store::remove_verified_payload`). A block or envelope the store fails to
 /// read or decode is an error, never an absence: the builder market's entry
-/// stands in for an absent payload only.
+/// stands in for an absent payload only, so `prepare` records the error as
+/// [`ParentPayloadGasLimit::ReadError`], which takes no bid.
 fn verified_parent_payload_gas_limit(
     store: &Store,
     state: &BeaconState,
@@ -1247,12 +1257,18 @@ fn prepare(
         preferences,
         pubkey_indices,
     } = proposal;
+    // A failed read costs the slot its external bids, not its block: the local
+    // build needs nothing the walk reads.
     let parent_payload_gas_limit =
         verified_parent_payload_gas_limit(store, &state, head_root, inputs.head_block_hash)
-            .map_err(|err| {
-                warn!(%slot, %err, "Reading the head's chain for the parent payload failed");
-                ApiError::Internal("reading the head's chain for the parent payload failed")
-            })?;
+            .unwrap_or_else(|err| {
+                warn!(
+                    %slot,
+                    %err,
+                    "Reading the head's chain for the parent payload failed; taking no external bid"
+                );
+                ParentPayloadGasLimit::ReadError
+            });
     Ok(Prepared {
         state,
         inputs,
@@ -1300,13 +1316,13 @@ fn verify_randao_reveal(
 async fn build_local(
     store: &Store,
     engine: &EngineClient,
-    fee_recipients: &FeeRecipients,
+    fee_recipient: (ExecutionAddress, FeeRecipientSource),
     custody: &NodeCustodyColumns,
     prepared: &Prepared,
     ahead: Option<&PreparedPayloads>,
     slot: Slot,
 ) -> Result<LocalBuild, ApiError> {
-    let built = build_payload(store, engine, fee_recipients, custody, prepared, ahead).await?;
+    let built = build_payload(store, engine, fee_recipient, custody, prepared, ahead).await?;
     let bundle = &built.blobs_bundle;
     if bundle.commitments.len() != bundle.blobs.len()
         || bundle.proofs.len()
@@ -1325,13 +1341,14 @@ async fn build_local(
     })
 }
 
-/// Where a self-built payload's fee recipient comes from: the proposer's signed
-/// preferences, else `prepare_beacon_proposer`'s, else
-/// `--fallback-fee-recipient`, else the zero address.
-fn fee_recipient_for(fee_recipients: &FeeRecipients, prepared: &Prepared) -> ExecutionAddress {
-    let proposer = prepared.proposer;
-    let (recipient, source) =
-        gloas_fee_recipient(fee_recipients, proposer, prepared.preferences.as_ref());
+/// The self-built payload's fee recipient, as [`gloas_fee_recipient`] resolved
+/// it, logged with where it came from: the proposer's signed preferences, else
+/// `prepare_beacon_proposer`'s, else `--fallback-fee-recipient`, else the zero
+/// address.
+fn fee_recipient_for(
+    proposer: u64,
+    (recipient, source): (ExecutionAddress, FeeRecipientSource),
+) -> ExecutionAddress {
     match source {
         FeeRecipientSource::Preferences => {
             debug!(
@@ -1373,12 +1390,12 @@ fn fee_recipient_for(fee_recipients: &FeeRecipients, prepared: &Prepared) -> Exe
 async fn build_payload(
     store: &Store,
     engine: &EngineClient,
-    fee_recipients: &FeeRecipients,
+    fee_recipient: (ExecutionAddress, FeeRecipientSource),
     custody: &NodeCustodyColumns,
     prepared: &Prepared,
     ahead: Option<&PreparedPayloads>,
 ) -> Result<BuiltGloasPayload, ApiError> {
-    let fee_recipient = fee_recipient_for(fee_recipients, prepared);
+    let fee_recipient = fee_recipient_for(prepared.proposer, fee_recipient);
     let forkchoice =
         building_forkchoice_state(store, prepared.head_root, prepared.inputs.head_block_hash);
     let attributes = payload_attributes_v4(&prepared.inputs, fee_recipient);
@@ -2064,7 +2081,7 @@ async fn post_envelope_emitting(
             .into_response();
     }
 
-    // The block hash, the signature and the columns' proofs are CPU-bound;
+    // The signature, the block hash and the columns' proofs are CPU-bound;
     // off the runtime.
     let commitments: Vec<_> = bid.blob_kzg_commitments.iter().copied().collect();
     let envelope_for_check = signed.clone();
@@ -2072,6 +2089,14 @@ async fn post_envelope_emitting(
     let checked = admission
         .publish_jobs
         .run_blocking(move || {
+            // The signature first: an envelope nobody authorized is refused
+            // before the block hash builds its tries over every transaction
+            // and withdrawal of the payload.
+            if !verify_execution_payload_envelope_signature(&post_state, &envelope_for_check)
+                .map_err(|_| ApiError::BadRequest("the envelope's signer is unknown"))?
+            {
+                return Err(ApiError::BadRequest("invalid envelope signature"));
+            }
             // Gossip's `[REJECT]` rule that the block hash is the hash of the
             // header the payload describes (consensus-specs #5770), at every
             // level. The bid commits to the block hash only, so without it a
@@ -2088,11 +2113,6 @@ async fn post_envelope_emitting(
                 return Err(ApiError::BadRequest(
                     "the envelope's payload does not hash to its block_hash",
                 ));
-            }
-            if !verify_execution_payload_envelope_signature(&post_state, &envelope_for_check)
-                .map_err(|_| ApiError::BadRequest("the envelope's signer is unknown"))?
-            {
-                return Err(ApiError::BadRequest("invalid envelope signature"));
             }
             if validation >= EnvelopeValidation::Consensus {
                 verify_execution_payload_envelope(
@@ -4200,6 +4220,53 @@ mod tests {
                     assert_eq!(published, 0, "{level:?}");
                 }
             }
+        }
+    }
+
+    /// The signature is checked before the payload's block hash is computed:
+    /// an envelope whose payload does not hash to its block hash and whose
+    /// signature is not over it (the valid envelope's, its payload's
+    /// `state_root` changed after signing) is refused for its signature at
+    /// every level, so an envelope nobody authorized never gets to the block
+    /// hash's work. It is never handed to the network.
+    #[tokio::test]
+    async fn an_unsigned_envelope_is_refused_on_its_signature_before_its_payload_is_hashed() {
+        let state = state_to_build_on();
+        let produced = produced_without_blobs(&state);
+        let signature = sign_block(&state, &produced.block);
+        let (store, _root, post) = store_with_block(&state, &produced, signature);
+        let mut unsigned = signed_envelope(&post, &produced);
+        unsigned.message.payload.state_root = Bytes32::repeat_byte(0x5e);
+
+        for level in [
+            EnvelopeValidation::Gossip,
+            EnvelopeValidation::Consensus,
+            EnvelopeValidation::ConsensusAndEquivocation,
+        ] {
+            let network = Arc::new(RecordingNetwork::default());
+            let p2p: RpcToP2PRef = network.clone();
+            let (headers, body) = envelope_request(Some("false"), unsigned.to_ssz());
+            let response = post_envelope_emitting(
+                &store,
+                &p2p,
+                &PayloadCache::default(),
+                None,
+                &RpcAdmission::default(),
+                &headers,
+                Bytes::from(body),
+                Duration::from_millis(100),
+                level,
+            )
+            .await;
+            assert_eq!(
+                refusal(response).await,
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid envelope signature".to_string()
+                ),
+                "{level:?}"
+            );
+            assert!(network.envelopes.lock().unwrap().is_empty(), "{level:?}");
         }
     }
 
