@@ -147,15 +147,15 @@ Every workspace crate inherits it, so this is the only place to change. Then
 refresh the lockfiles and check them:
 
 ```bash
-make update-cargo-lock   # Cargo.lock, fuzz/Cargo.lock, tooling/event-monitor/Cargo.lock and tooling/rpc_bench/Cargo.lock
+make update-cargo-lock   # Cargo.lock, fuzz/Cargo.lock, tooling/event-monitor/Cargo.lock, tooling/heap-profile/Cargo.lock and tooling/rpc_bench/Cargo.lock
 make check-cargo-lock    # must pass; CI's Lint job runs the same check
 ```
 
-`make update-cargo-lock` updates the four lockfiles in place and upgrades no
+`make update-cargo-lock` updates the five lockfiles in place and upgrades no
 dependency. The diff should only touch `ethlambda-*` entries, in `Cargo.lock`
-and `fuzz/Cargo.lock`. `tooling/event-monitor` and `tooling/rpc_bench` depend
-on no workspace crate and set their own versions, so their lockfiles do not
-change. Revert anything else, and leave dependency
+and `fuzz/Cargo.lock`. `tooling/event-monitor`, `tooling/heap-profile` and
+`tooling/rpc_bench` depend on no workspace crate and set their own versions, so
+their lockfiles do not change. Revert anything else, and leave dependency
 updates to `make update`, which keeps to the publish-age cooldown.
 
 Then confirm nothing still carries the version you are bumping from. That is
