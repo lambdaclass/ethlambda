@@ -840,8 +840,14 @@ block root)`, for the current and previous slot only.
 
 **Choosing between the local payload and a bid.** The bids considered are the
 market's for `(slot, head root, parent payload hash)` with this build's
-`prev_randao`, packable into a block on the advanced state, and paying the
-preferences' fee recipient when those are held. The best bid is the highest
+`prev_randao`, packable into a block on the advanced state, paying the
+proposer's fee recipient, and at a gas limit compatible with the proposer's
+target (`is_gas_limit_target_compatible` from the parent payload's gas limit;
+consensus-specs #5916). Both values are the ones the local build uses: the
+preferences' when held, else the `prepare_beacon_proposer` (or
+`--fallback-fee-recipient`) recipient and the parent bid's gas limit. No bid is
+considered when no recipient is known for the proposer, or when the node does
+not know the parent payload's gas limit. The best bid is the highest
 whose `value + execution_payment` is at least the config's `min_bid`. It wins iff
 `builder_boost_factor * bid_gwei > floor(local_value_wei / 10^7)` (the
 specification's weighting of the local value by 100, in integers), and the local

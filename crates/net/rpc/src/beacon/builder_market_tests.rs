@@ -1055,31 +1055,92 @@ async fn no_bid_is_taken_on_a_parent_payload_this_node_does_not_know() {
     assert!(!self_built(&reply));
 }
 
+/// The parent payload's gas limit, by block hash: the market's record of the
+/// payload when gossip saw its envelope, else the advanced state's latest bid
+/// when that bid is for this payload, else unknown.
+#[test]
+fn the_parent_gas_limit_comes_from_the_known_payload_or_the_states_own_bid() {
+    let world = World::proposing();
+    let mut prepared = world.prepared();
+    let BeaconState::Gloas(state) = &prepared.state else {
+        unreachable!("built as gloas")
+    };
+    let state_bid = state.latest_execution_payload_bid.clone();
+    // `chain_state` builds on the empty branch: the payload the build extends
+    // is not the one the state's latest bid is for.
+    assert_ne!(prepared.inputs.head_block_hash, state_bid.block_hash);
+    assert_eq!(
+        super::parent_payload_gas_limit(&world.market, &prepared),
+        None
+    );
+
+    world.reveal_parent_payload();
+    assert_eq!(
+        super::parent_payload_gas_limit(&world.market, &prepared),
+        Some(30_000_000)
+    );
+
+    let market = SharedBuilderMarket::default();
+    prepared.inputs.head_block_hash = state_bid.block_hash;
+    assert_eq!(
+        super::parent_payload_gas_limit(&market, &prepared),
+        Some(state_bid.gas_limit)
+    );
+}
+
 /// A bid's gas limit must be what the EIP-1559 step from the parent payload's
-/// allows towards the proposer's target (consensus-specs #5916): the
-/// preferences' target when held, else the self-build's, the parent bid's.
+/// allows towards the proposer's target (consensus-specs #5916).
 /// `chain_state`'s parent payload is at 30M, so a 30M target leaves exactly
-/// 30M, and 31M is out.
-#[tokio::test]
-async fn a_bid_whose_gas_limit_misses_the_proposers_target_is_skipped() {
-    for preferences in [true, false] {
-        for (gas_limit, taken) in [(31_000_000, false), (30_000_000, true)] {
-            let world = World::proposing();
-            let engine = fake_engine(1, false).await;
-            if preferences {
-                world.prime_preferences(address(0xaa), 30_000_000);
-            } else {
-                world.prepare_proposer(address(0xaa));
-            }
-            assert_eq!(world.prepared().inputs.target_gas_limit, 30_000_000);
-            let bid = world.bid_with_gas_limit(5, address(0xaa), gas_limit);
-            world.prime_bid(&bid);
-
-            let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
-
-            assert_eq!(reply.status, StatusCode::OK, "{preferences} {gas_limit}");
-            assert_eq!(!self_built(&reply), taken, "{preferences} {gas_limit}");
+/// 30M, and 31M is out. `preferences` names where the target comes from: the
+/// preferences when held, else the self-build's, the parent bid's.
+async fn assert_the_gas_limit_must_meet_the_target(preferences: bool) {
+    for (gas_limit, taken) in [(31_000_000, false), (30_000_000, true)] {
+        let world = World::proposing();
+        let engine = fake_engine(1, false).await;
+        if preferences {
+            world.prime_preferences(address(0xaa), 30_000_000);
+        } else {
+            world.prepare_proposer(address(0xaa));
         }
+        assert_eq!(world.prepared().inputs.target_gas_limit, 30_000_000);
+        let bid = world.bid_with_gas_limit(5, address(0xaa), gas_limit);
+        world.prime_bid(&bid);
+
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+
+        assert_eq!(reply.status, StatusCode::OK, "{gas_limit}");
+        assert_eq!(!self_built(&reply), taken, "{gas_limit}");
+    }
+}
+
+#[tokio::test]
+async fn a_bid_whose_gas_limit_misses_the_preferences_target_is_skipped() {
+    assert_the_gas_limit_must_meet_the_target(true).await;
+}
+
+#[tokio::test]
+async fn without_preferences_a_bid_whose_gas_limit_misses_the_parent_gas_limit_is_skipped() {
+    assert_the_gas_limit_must_meet_the_target(false).await;
+}
+
+/// A proposer whose fee recipient this node does not know (no preferences, no
+/// `prepare_beacon_proposer`, no `--fallback-fee-recipient`) takes no bid: the
+/// zero address the self-build falls back to is not the proposer's recipient,
+/// so no bid can be shown to pay it. Prepared explicitly, the zero address is.
+#[tokio::test]
+async fn a_proposer_whose_fee_recipient_is_unknown_takes_no_bid() {
+    for prepared in [false, true] {
+        let world = World::proposing();
+        let engine = fake_engine(1, false).await;
+        if prepared {
+            world.prepare_proposer(ExecutionAddress::ZERO);
+        }
+        world.prime_bid(&world.bid(5, ExecutionAddress::ZERO));
+
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+
+        assert_eq!(reply.status, StatusCode::OK, "{prepared}");
+        assert_eq!(self_built(&reply), !prepared, "{prepared}");
     }
 }
 

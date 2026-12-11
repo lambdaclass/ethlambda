@@ -1021,8 +1021,10 @@ fn assemble_production(
 /// #5916). Both are the proposer's signed preferences' when this node holds
 /// them, else the ones the self-build uses: `prepare_beacon_proposer`'s or
 /// `--fallback-fee-recipient`'s recipient, and the parent bid's gas limit as
-/// the target. The gas limit steps from the payload the bids extend; while
-/// this node does not know that payload's, no bid is taken.
+/// the target. With none of those recipients known there is no recipient to
+/// hold a bid to (the zero address the self-build falls back to is not the
+/// proposer's), so no bid is taken. Nor is one while this node does not know
+/// the gas limit of the payload the bids extend, which theirs steps from.
 ///
 /// Bids on the head's parent (a proposer reorg) are not considered.
 fn candidate_bids(
@@ -1035,11 +1037,15 @@ fn candidate_bids(
         debug!(%slot, "The parent payload's gas limit is unknown; taking no bid");
         return Vec::new();
     };
-    let (fee_recipient, _) = gloas_fee_recipient(
+    let (fee_recipient, source) = gloas_fee_recipient(
         fee_recipients,
         prepared.proposer,
         prepared.preferences.as_ref(),
     );
+    if source == FeeRecipientSource::Unknown {
+        debug!(%slot, "The proposer's fee recipient is unknown; taking no bid");
+        return Vec::new();
+    }
     let target_gas_limit = prepared.inputs.target_gas_limit;
     market
         .bids_for(slot, prepared.head_root, prepared.inputs.head_block_hash)
