@@ -32,6 +32,7 @@
 //! IGNORE or a queue, while the cheap rules judge what arrives on a PQ digest
 //! that a network schedules.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ethlambda_storage::CacheKey;
@@ -61,10 +62,10 @@ use crate::beacon::helpers::misc::{
     compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
 };
 use crate::beacon::helpers::pq::{
-    AggregateStatement, attestation_message, compute_xmss_attestation_leaf_index,
-    compute_xmss_leaf_index, get_aggregation_committee, get_attestation_statements,
-    get_attesting_indices, get_committee_indices, is_valid_indexed_attestation, pubkeys_of,
-    verify_aggregates, xmss_verify,
+    AggregateStatement, aggregators_window, attestation_message,
+    compute_xmss_attestation_leaf_index, compute_xmss_leaf_index, get_aggregation_committee,
+    get_attestation_statements, get_attesting_indices, get_committee_indices,
+    is_valid_indexed_attestation, pubkeys_of, verify_aggregates, xmss_verify,
 };
 use crate::beacon::helpers::predicates::{is_slashable_attestation_data, is_slashable_validator};
 use crate::beacon::lean_boundary::lean_block_unreachable;
@@ -619,21 +620,18 @@ pub fn aggregate_completion_checks(
     verify_aggregate_proof(&header.statements, proof)
 }
 
-/// The validators in the aggregation committee of some committee of `slot`,
-/// by the head state: the only ones whose aggregate of `slot` can be valid.
-/// `None` when the head is not a PQ state or its window does not reach `slot`.
-pub fn aggregators_at_slot(store: &Store, slot: Slot) -> Option<Vec<ValidatorIndex>> {
-    let state = pq_head_state(store).ok()?;
-    let committees = store.committee_cache();
-    let epoch_committees = committees.committees(&state, compute_epoch_at_slot(slot));
-    let mut aggregators = Vec::new();
-    for committee_index in 0..epoch_committees.committees_per_slot() {
-        let committee = get_aggregation_committee(&state, slot, committee_index).ok()?;
-        aggregators.extend(committee.iter().copied());
-    }
-    aggregators.sort_unstable();
-    aggregators.dedup();
-    Some(aggregators)
+/// The head's root, with the aggregators of every slot its state's window
+/// covers ([`aggregators_window`]), empty when the head is not a PQ state.
+/// `None` when the head's state can't be read.
+///
+/// Reads the head's state, which may be a rebuild from storage: a caller on an
+/// async task runs this on a blocking one.
+pub fn aggregators_in_head_window(
+    store: &Store,
+) -> Option<(Root, HashMap<Slot, Vec<ValidatorIndex>>)> {
+    let head_root = store.head().ok()?;
+    let state = store.get_state(&head_root).ok()??;
+    Some((head_root, aggregators_window(&state).unwrap_or_default()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2290,5 +2288,29 @@ mod tests {
             .aggregate;
         body.attestations = vec![attestation; preset::MAX_ATTESTATIONS_PQ as usize + 1].into();
         assert!(!body_operations_within_limits(&body));
+    }
+
+    /// The head's window, read through the store: empty for a head before PQ,
+    /// and nothing at all while the head's state can't be read.
+    #[test]
+    fn the_head_window_is_read_off_the_head_state() {
+        let config = config();
+        let state = pq_state(&config);
+        let (head_root, window) =
+            aggregators_in_head_window(&store_with(&config, &state)).expect("the head's state");
+        assert_eq!(head_root, BLOCK);
+        assert_eq!(window, aggregators_window(&state).unwrap());
+        assert!(window.contains_key(&state.slot()));
+
+        let gloas = with_validators_at(ForkName::Gloas, 64);
+        let (head_root, window) =
+            aggregators_in_head_window(&store_with(&config, &gloas)).expect("the head's state");
+        assert_eq!(head_root, BLOCK);
+        assert!(window.is_empty());
+
+        assert_eq!(
+            aggregators_in_head_window(&store_with_config(0, config)),
+            None
+        );
     }
 }
