@@ -632,8 +632,13 @@ impl SigningContext {
     /// Sign `message_root` under `domain_type`, the domain at `epoch`, on
     /// behalf of `pubkey`.
     ///
-    /// Every public signing method but two funnels through here, so there is
-    /// one place a signature is actually produced. Deliberately private: a
+    /// Most public signing methods funnel through here. The exceptions: a
+    /// voluntary exit, a validator registration and a builder request
+    /// authorization go through [`Self::sign_under`] with a fork of their own,
+    /// and an execution payload envelope builds its domain and fork as this
+    /// does, then signs through [`Self::sign_by`] with a key looked up
+    /// beforehand. All of them end in [`Self::sign_by`], the one place a
+    /// signature is produced. Deliberately private: a
     /// caller that can hand in an arbitrary root can make this client sign
     /// anything at all, and the domain separation that keeps an attestation
     /// from being read as a block lives in the callers above.

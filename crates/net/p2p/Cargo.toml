@@ -25,6 +25,8 @@ spawned-concurrency.workspace = true
 
 futures = "0.3"
 tokio-stream = "0.1"
+# Merkleizes a range answer's blocks in parallel for its chain check.
+rayon.workspace = true
 
 # Only the transports, muxers and behaviours the swarm is built from: `full`
 # would also pull dns, mdns, websocket, relay, kad and the rest, each with

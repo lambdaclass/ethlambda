@@ -988,10 +988,8 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   (`awaiting_import`, which range catch-up needs), and `beacon_columns.rs` bounds
   the parking of column sidecars to four block roots a slot (gloas sidecars
   carry no signature, and a fulu header goes unchecked when no cached state
-  names its proposer; roots of held blocks, and fulu headers a cached head or
-  checkpoint state vouches for (the slot's proposer inside its lookahead, else the named
-  validator's signature past the lookahead, one root past the bound per
-  validator and slot), exempt). Fork-choice
+  names its proposer; roots of held blocks exempt, and an honest root over
+  the bound gets its columns by root once its block is held). Fork-choice
   events are timed at arrival, not at the slot tick, and the head's payload
   status is kept with its root (`Store::head_payload_status`, recomputed after
   a restart). The node also serves gloas validator duties and the builder market:

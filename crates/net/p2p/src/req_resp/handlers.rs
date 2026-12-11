@@ -3605,14 +3605,20 @@ fn take_column_answer(
 /// Ascending slots within the range requested also make the blocks unique and
 /// at most `count` of them. The parent link is what keeps a peer from handing
 /// over blocks that each build on some older block this node holds, every one
-/// of which would cost a transition from that block's state. Every block's
-/// root but the last is computed, once each.
-fn check_range_chain<B>(
+/// of which would cost a transition from that block's state.
+///
+/// The slot order is checked first, as it costs nothing. Every block's root
+/// but the last is then computed once, in parallel on rayon's pool: each is a
+/// whole-block merkleization, and range sync asks for its next batch only
+/// once this answer is through.
+fn check_range_chain<B: Sync>(
     blocks: &[B],
     slot: impl Fn(&B) -> u64,
     parent_root: impl Fn(&B) -> H256,
-    root: impl Fn(&B) -> H256,
+    root: impl Fn(&B) -> H256 + Sync,
 ) -> Result<(), String> {
+    use rayon::prelude::*;
+
     for pair in blocks.windows(2) {
         let [previous, next] = pair else {
             unreachable!("windows(2) yields pairs")
@@ -3621,9 +3627,18 @@ fn check_range_chain<B>(
         if next_slot <= previous_slot {
             return Err(format!("slot {next_slot} follows slot {previous_slot}"));
         }
-        if parent_root(next) != root(previous) {
+    }
+    let linked = blocks.len().saturating_sub(1);
+    let roots: Vec<H256> = blocks[..linked].par_iter().map(&root).collect();
+    for (pair, previous_root) in blocks.windows(2).zip(roots) {
+        let [previous, next] = pair else {
+            unreachable!("windows(2) yields pairs")
+        };
+        if parent_root(next) != previous_root {
             return Err(format!(
-                "the block at slot {next_slot} does not build on the one at slot {previous_slot}"
+                "the block at slot {} does not build on the one at slot {}",
+                slot(next),
+                slot(previous)
             ));
         }
     }
@@ -3678,7 +3693,8 @@ async fn handle_beacon_blocks_by_range_response(
     // it, is a transition the peer gets this node to pay for nothing.
     //
     // The check merkleizes every block but the last, execution payload
-    // included, so it runs on a blocking task rather than on this actor,
+    // included (in parallel, see `check_range_chain`), so it runs on a
+    // blocking task rather than on this actor,
     // and the batch comes back as `BeaconRangeChainChecked`
     // ([`finish_beacon_blocks_by_range_response`]).
     let session = server.range_sync_state.as_ref().map(|state| state.id);

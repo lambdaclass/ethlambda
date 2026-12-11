@@ -734,16 +734,11 @@ No count caps that queue. The finality sweep that evicts held blocks also
 deletes the rows of parked sidecars at or below the finalized slot, and that is
 the only thing reclaiming them, so it bounds how *long* a row lives. How fast
 rows arrive is bounded per slot instead: a slot keeps sidecars for at most
-`MAX_PARKED_ROOTS_PER_SLOT` (4) distinct block roots. Roots of blocks the chain
-actor already holds are exempt, and so are fulu headers a cached state (the
-head's, else the justified or finalized checkpoint's) vouches for: signed by
-the slot's proposer where its lookahead names one, else, past the lookahead's
-end, by the validator the header names, one root past the bound per validator
-and slot (a slot before that state's epoch gets no exemption). Made-up headers
-filling a slot therefore cannot shut an honest block's columns out while such
-a state is cached, and a validator's key adds at most one root past a slot's
-bound. With none cached (right after a start, say), an honest root over the
-bound is dropped and its columns fetched by root once its block is held. The chain checks do not require a sidecar's
+`MAX_PARKED_ROOTS_PER_SLOT` (4) distinct block roots, roots of blocks the chain
+actor already holds exempt. Made-up roots can fill a slot ahead of an honest
+block this node does not hold yet; that block's sidecars are then dropped
+rather than parked, and its columns fetched by root once the block is held.
+The chain checks do not require a sidecar's
 `parent_root` to name a block this node knows. Every parked fulu sidecar,
 gossiped or fetched, has had its header's signature checked against the head
 state before it gets this far, but only when a head state is already cached

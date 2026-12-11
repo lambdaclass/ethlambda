@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use ethlambda_network_api::SidecarOrigin;
 use ethlambda_state_transition::beacon::gossip::column::{
-    cached_state_vouches_for, is_parkable_gloas, judgeable_block_gloas,
+    is_parkable_gloas, judgeable_block_gloas,
 };
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::DataColumnSidecar;
@@ -69,12 +69,6 @@ pub(crate) struct ColumnParking {
     /// parent is a gloas root shares it, and its slot says nothing about the
     /// gloas root's.
     pub(crate) root_slots: HashMap<H256, u64>,
-    /// The roots parked past their slot's bound on a header a cached state
-    /// vouched for ([`BlockChainServer::header_vouched_for`]), by slot and
-    /// the proposer index the header names: one per validator and slot, so a
-    /// validator's key adds at most one root past a slot's bound (a root it
-    /// parked while the slot had room is not recorded here).
-    pub(crate) vouched: HashMap<(u64, u64), H256>,
 }
 
 /// The root whose post-state `sidecar` cannot be checked without.
@@ -193,18 +187,15 @@ impl BlockChainServer {
     ///
     /// So both are bounded by their own block root instead: every sidecar
     /// parked for a root must share that root's slot, and a slot keeps at most
-    /// [`MAX_PARKED_ROOTS_PER_SLOT`] roots. Exempt are roots of blocks this
-    /// actor holds, and fulu headers a cached state (the head's, else a
-    /// checkpoint's) vouches for, one root past the bound per validator and
-    /// slot ([`Self::header_vouched_for`]), so made-up headers filling a slot
-    /// cannot shut an honest block's columns out while any such state is
-    /// cached. With none (right after a start, say), nothing can vouch, and
-    /// an honest root over the bound is dropped like any other, its columns
-    /// fetched by root once its block is held. A fulu sidecar's root
-    /// is its header's, so inventing parents does not get past the bound.
-    /// Unlike the old count cap, this does not starve a follower behind the
-    /// tip: an honest slot has one root, or a few on a fork, however many
-    /// slots ahead of the head it is.
+    /// [`MAX_PARKED_ROOTS_PER_SLOT`] roots, roots of blocks this actor holds
+    /// exempt. A fulu sidecar's root is its header's, so inventing parents
+    /// does not get past the bound. Made-up roots can still fill a slot ahead
+    /// of an honest block this actor does not hold yet: that block's sidecars
+    /// are then dropped, not parked, and its columns fetched by root once the
+    /// block is held. No header is judged here, which would cost a signature
+    /// check on this actor for every sidecar naming a forged one. Unlike the old count cap, this does not
+    /// starve a follower behind the tip: an honest slot has one root, or a
+    /// few on a fork, however many slots ahead of the head it is.
     pub(crate) fn queue_sidecar_awaiting_parent(
         &mut self,
         awaited: H256,
@@ -232,17 +223,13 @@ impl BlockChainServer {
             return;
         }
 
-        let mut vouched_by = None;
         if !self.root_fits(parked.block_root, parked.slot) {
-            let Some(proposer) = self.header_vouched_for(&sidecar, parked.block_root) else {
-                trace!(
-                    slot = parked.slot,
-                    block_root = %ShortRoot(&parked.block_root.0),
-                    "Dropping a data column sidecar: its root does not fit the slot's bound"
-                );
-                return;
-            };
-            vouched_by = Some(proposer);
+            trace!(
+                slot = parked.slot,
+                block_root = %ShortRoot(&parked.block_root.0),
+                "Dropping a data column sidecar: its root does not fit the slot's bound"
+            );
+            return;
         }
 
         // The bytes go to disk before the key goes in the map, so a failed
@@ -266,11 +253,6 @@ impl BlockChainServer {
         self.column_parking
             .root_slots
             .insert(parked.block_root, parked.slot);
-        if let Some(proposer) = vouched_by {
-            self.column_parking
-                .vouched
-                .insert((parked.slot, proposer), parked.block_root);
-        }
         let inserted = self
             .sidecars_awaiting_parent
             .entry(awaited)
@@ -307,40 +289,6 @@ impl BlockChainServer {
                     || roots.len() < MAX_PARKED_ROOTS_PER_SLOT
                     || self.holds_block(&root)
             })
-    }
-
-    /// The proposer index of `sidecar`'s header, if it is a fulu sidecar whose
-    /// header a cached state vouches for
-    /// ([`cached_state_vouches_for`](ethlambda_state_transition::beacon::gossip::column::cached_state_vouches_for))
-    /// and that validator has no other root, at the slot, parked on such an
-    /// exemption ([`ColumnParking::vouched`]).
-    ///
-    /// Asked only when [`Self::root_fits`] has said no, so the per-slot bound
-    /// cannot be filled with made-up headers to shut an honest block's
-    /// columns out while a state is cached to judge by. Inside that state's
-    /// lookahead only the slot's proposer earns the exemption; past its end,
-    /// any validator's signature does, once per slot, so a key adds at most
-    /// one root past the bound and cannot take the proposer's; before the
-    /// state's epoch, none does. The one-per-validator check comes first, and a header
-    /// naming another validator inside the lookahead is answered without a
-    /// BLS check; one that passes costs one on this actor, once per root,
-    /// since the root is then parked and its other columns fit without one.
-    fn header_vouched_for(&self, sidecar: &DataColumnSidecar, root: H256) -> Option<u64> {
-        let DataColumnSidecar::Fulu(fulu) = sidecar else {
-            return None;
-        };
-        let header = &fulu.signed_block_header.message;
-        let key = (header.slot, header.proposer_index);
-        if self
-            .column_parking
-            .vouched
-            .get(&key)
-            .is_some_and(|&vouched| vouched != root)
-        {
-            return None;
-        }
-        cached_state_vouches_for(&self.store, &fulu.signed_block_header)
-            .then_some(header.proposer_index)
     }
 
     /// Whether this actor holds the block `root` names as pending (missing a
@@ -384,7 +332,7 @@ impl BlockChainServer {
             .iter()
             .map(|parked| parked.block_root)
             .collect();
-        for &root in &drained_roots {
+        for root in drained_roots {
             if let Some(slot) = self.column_parking.root_slots.remove(&root)
                 && let Some(roots) = self.column_parking.roots_by_slot.get_mut(&slot)
             {
@@ -394,9 +342,6 @@ impl BlockChainServer {
                 }
             }
         }
-        self.column_parking
-            .vouched
-            .retain(|_, root| !drained_roots.contains(root));
         self.publish_sidecars_awaiting_parent();
 
         let mut sidecars = Vec::with_capacity(parked_columns.len());
@@ -453,9 +398,6 @@ impl BlockChainServer {
         self.column_parking
             .root_slots
             .retain(|_, slot| *slot > finalized_slot);
-        self.column_parking
-            .vouched
-            .retain(|(slot, _), _| *slot > finalized_slot);
 
         if self.sidecars_awaiting_parent.is_empty() {
             return;
@@ -838,144 +780,6 @@ mod tests {
         server.drain_sidecars_awaiting_parent(first_parent);
         assert!(!server.column_parking.root_slots.contains_key(&first_root));
         assert!(!server.column_parking.roots_by_slot[&10].contains(&first_root));
-    }
-
-    /// A fulu head state cached as the store's head, its validators keyed for
-    /// `test_state::sign_for`, at `slot`.
-    fn cache_fulu_head_state(
-        server: &BlockChainServer,
-        slot: u64,
-    ) -> ethlambda_types::beacon::containers::BeaconState {
-        use ethlambda_state_transition::beacon::helpers::test_state;
-        use ethlambda_types::beacon::fork::ForkName;
-
-        let mut head_state = test_state::with_signing_validators_at(ForkName::Fulu, 4);
-        if let ethlambda_types::beacon::containers::BeaconState::Fulu(fulu) = &mut head_state {
-            fulu.slot = slot;
-        }
-        head_state.apply_pending_mutations();
-        let head = server.store.head().expect("head");
-        server.store.cache_state(
-            ethlambda_storage::CacheKey::BlockState(head),
-            std::sync::Arc::new(head_state.clone()),
-        );
-        head_state
-    }
-
-    /// `sidecar_at(slot, parent)`, its header naming `proposer` and signed
-    /// with that validator's test key.
-    fn signed_sidecar(
-        server: &BlockChainServer,
-        head_state: &ethlambda_types::beacon::containers::BeaconState,
-        slot: u64,
-        parent: H256,
-        proposer: u64,
-    ) -> DataColumnSidecar {
-        use ethlambda_state_transition::beacon::helpers::misc::{
-            compute_domain, compute_epoch_at_slot, compute_signing_root,
-        };
-        use ethlambda_state_transition::beacon::helpers::test_state;
-        use ethlambda_types::beacon::constants::DOMAIN_BEACON_PROPOSER;
-
-        let mut sidecar = sidecar_at(slot, parent);
-        sidecar.signed_block_header.message.proposer_index = proposer;
-        let header = &sidecar.signed_block_header.message;
-        let config = server.store.config();
-        let fork_version =
-            config.fork_version(config.fork_at_epoch(compute_epoch_at_slot(header.slot)));
-        let domain = compute_domain(
-            DOMAIN_BEACON_PROPOSER,
-            fork_version,
-            head_state.genesis_validators_root(),
-        );
-        let signing_root = compute_signing_root(header.hash_tree_root(), domain);
-        sidecar.signed_block_header.signature =
-            test_state::sign_for(proposer as usize, signing_root);
-        DataColumnSidecar::Fulu(sidecar)
-    }
-
-    /// Fill `slot`'s bound with made-up fulu headers (a proposer index the
-    /// head state does not name, so no signature check stopped them).
-    fn fill_slot_with_forged_roots(server: &mut BlockChainServer, slot: u64) {
-        for byte in 1..=MAX_PARKED_ROOTS_PER_SLOT as u8 {
-            let mut forged = sidecar_at(slot, H256::repeat_byte(byte));
-            forged.signed_block_header.message.proposer_index = u64::MAX;
-            server.park_data_columns(vec![DataColumnSidecar::Fulu(forged)]);
-        }
-        assert_eq!(
-            server.column_parking.roots_by_slot[&slot].len(),
-            MAX_PARKED_ROOTS_PER_SLOT
-        );
-    }
-
-    fn parked_for(server: &BlockChainServer, parent: u8) -> bool {
-        server
-            .sidecars_awaiting_parent
-            .contains_key(&H256::repeat_byte(parent))
-    }
-
-    /// Made-up fulu headers fill a slot's bound; inside the head state's
-    /// lookahead, a header signed by the slot's proposer is still parked,
-    /// one signed by another validator is not, and the proposer earns one
-    /// root only.
-    #[test]
-    fn forged_fulu_roots_cannot_shut_out_a_header_the_head_state_verifies() {
-        let (mut server, _p2p) = gloas_server();
-        // At slot 0, so its lookahead covers slot 10, where validator 0 (the
-        // builder's lookahead entry) proposes.
-        let head_state = cache_fulu_head_state(&server, 0);
-        fill_slot_with_forged_roots(&mut server, 10);
-
-        // Unsigned, the proposer's header is held to the bound.
-        server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar_at(
-            10,
-            H256::repeat_byte(0xaa),
-        ))]);
-        assert!(!parked_for(&server, 0xaa));
-        // Signed by a validator the lookahead does not name for the slot.
-        let by_other = signed_sidecar(&server, &head_state, 10, H256::repeat_byte(0xbb), 1);
-        server.park_data_columns(vec![by_other]);
-        assert!(!parked_for(&server, 0xbb));
-
-        let honest = signed_sidecar(&server, &head_state, 10, H256::repeat_byte(0xaa), 0);
-        server.park_data_columns(vec![honest]);
-        assert!(parked_for(&server, 0xaa));
-        // A second root signed by the proposer for the same slot.
-        let second = signed_sidecar(&server, &head_state, 10, H256::repeat_byte(0xcc), 0);
-        server.park_data_columns(vec![second]);
-        assert!(!parked_for(&server, 0xcc));
-        assert_count_matches(&server);
-    }
-
-    /// On a follower behind the tip, whose head state's lookahead ends before
-    /// the slot, any validator's signature earns its root the exemption, one
-    /// root past the bound per validator and slot, so made-up headers still
-    /// cannot shut the honest proposer out.
-    #[test]
-    fn past_the_lookahead_each_signing_validator_earns_one_root_per_slot() {
-        let (mut server, _p2p) = gloas_server();
-        // At slot 0, its lookahead ends before slot 100.
-        let slot = 100;
-        assert!(slot >= ethlambda_types::beacon::preset::proposer_lookahead_length() as u64);
-        let head_state = cache_fulu_head_state(&server, 0);
-        fill_slot_with_forged_roots(&mut server, slot);
-
-        let first = signed_sidecar(&server, &head_state, slot, H256::repeat_byte(0xaa), 1);
-        server.park_data_columns(vec![first]);
-        assert!(parked_for(&server, 0xaa));
-        let again = signed_sidecar(&server, &head_state, slot, H256::repeat_byte(0xbb), 1);
-        server.park_data_columns(vec![again]);
-        assert!(!parked_for(&server, 0xbb));
-        let another = signed_sidecar(&server, &head_state, slot, H256::repeat_byte(0xcc), 2);
-        server.park_data_columns(vec![another]);
-        assert!(parked_for(&server, 0xcc));
-
-        // Once the first root's columns are replayed, its validator may vouch
-        // for another.
-        server.drain_sidecars_awaiting_parent(H256::repeat_byte(0xaa));
-        assert!(!server.column_parking.vouched.contains_key(&(slot, 1)));
-        assert!(server.column_parking.vouched.contains_key(&(slot, 2)));
-        assert_count_matches(&server);
     }
 
     #[test]
