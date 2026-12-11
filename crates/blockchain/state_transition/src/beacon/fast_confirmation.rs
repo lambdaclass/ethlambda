@@ -3705,7 +3705,10 @@ mod tests {
             .unwrap();
         let confirmed = |store: &Store| one_confirmed(store, &config, anchor, b2, b2);
 
-        assert!(!store.is_beacon_optimistic(b2), "never in the optimistic set");
+        assert!(
+            !store.is_beacon_optimistic(b2),
+            "never in the optimistic set"
+        );
         // No verdict on b1's payload yet.
         assert!(!confirmed(&store));
         for status in [PayloadStatusEnum::Syncing, PayloadStatusEnum::Accepted] {
@@ -3748,7 +3751,9 @@ mod tests {
             ],
         );
         assert_eq!(
-            store.payload_link(&b3).and_then(|link| link.parent_status()),
+            store
+                .payload_link(&b3)
+                .and_then(|link| link.parent_status()),
             Some(PayloadStatus::Empty)
         );
         whole_committee_votes(&mut store, &config, anchor, b2, b2_slot);
@@ -3758,7 +3763,10 @@ mod tests {
             .unwrap();
         let confirmed = |store: &Store| one_confirmed(store, &config, anchor, b3, b3);
 
-        assert!(!store.is_beacon_optimistic(b3), "never in the optimistic set");
+        assert!(
+            !store.is_beacon_optimistic(b3),
+            "never in the optimistic set"
+        );
         store.insert_beacon_block_payload_status(b1, b1_slot, PayloadStatusEnum::Syncing);
         assert!(!confirmed(&store));
 
