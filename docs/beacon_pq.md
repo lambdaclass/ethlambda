@@ -224,6 +224,28 @@ peers ask for them. With zero, only the aggregator's own node pushes.
 `REQUEST_DELAY` is how long a node waits, after it first hears of an
 aggregate, before it asks for the chunks it lacks.
 
+A chunk a node lacks is asked of one peer that announced it, and of another
+once the request times out (500 ms plus 16 µs per byte of chunk). As
+Lighthouse and Grandine rank them, the peer that just timed out on the chunk
+is asked last, then the one that left the fewest requests unanswered, then
+the one with the fewest outstanding for the aggregate, ties broken randomly.
+Unanswered requests are counted per peer across aggregates
+(`unanswered_requests`): a request that times out adds one, once, a chunk the
+peer sends in answer before its request times out takes one off, and the
+count halves every slot. A peer that stalls on one aggregate is so asked last
+for the others too, and asked as before a few slots after it stopped
+stalling.
+
+A node stops asking for an aggregate's chunks once it would ignore the
+aggregate complete, still serving the chunks it holds: when a valid
+aggregate it disseminates has the same vote and committee and all of its
+attesters, and, as Lighthouse and Grandine ask their node first, when the
+seen cache would ignore it (a seen aggregate covers its bits, or its
+aggregator's aggregate for the epoch was seen) or the aggregate pool holds
+one of its vote and committee with all of its attesters, as one this node's
+aggregators proved ahead of their broadcast. The node is asked once the
+header is held, and again before each request for the aggregate's chunks.
+
 A node announces what it holds of an aggregate to every peer whenever that
 changed, except to a peer that told it it holds all 64 chunks (EIP-8529, "Why
 an announcement may be omitted only for a peer that holds every chunk"). An
