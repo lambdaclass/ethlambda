@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-0c83ffc7.js";
+            window.path_to_searchindex_js = "searchindex-63db3be4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -4167,7 +4167,7 @@ the disk-growth gauge for
 <code>Table::DataColumns</code> (<code>lean_table_bytes{table="data_columns"}</code>) are documented
 in full in <a href="#metrics-2">metrics.md</a> rather than repeated here.</p>
 <p><code>ethlambda beacon</code> serves these on <code>--metrics-port</code>, alongside <code>/health</code> and
-the <code>/debug/pprof</code> heap-profiling routes, through the same <code>start_rpc_server</code>
+the <code>/debug/jemalloc/heap</code> heap-profiling route, through the same <code>start_rpc_server</code>
 entry point <code>ethlambda node</code> uses: one HTTP call site in <code>run_node</code> serves both
 chains. It also binds <code>--api-port</code> and mounts the <code>/lean/v0</code> API, off the empty
 in-memory <code>Store</code> and the default <code>AggregatorController</code>, <code>SyncStatusController</code>
@@ -6773,9 +6773,10 @@ past their last mention, however many a caller names.</li>
 build a payload.</li>
 <li><strong>On a lean node, who aggregates.</strong> <code>POST /lean/v0/admin/aggregator</code> switches
 the aggregator role on or off.</li>
-<li><strong>On the metrics server, heap profiles.</strong> <code>/debug/pprof/allocs</code> and its
-flamegraph take a jemalloc heap profile on request. A default Linux build
-has profiling on from startup; other platforms answer <code>501</code>.</li>
+<li><strong>On the metrics server, heap profiles.</strong> <code>/debug/jemalloc/heap</code> writes a
+jemalloc heap dump on request, one at a time: a request while one is being
+written is a <code>503</code>. A default Linux build has profiling on from startup;
+other platforms answer <code>501</code>.</li>
 </ul>
 <h2 id="api-server-5052"><a class="header" href="#api-server-5052">API Server (<code>:5052</code>)</a></h2>
 <div class="table-wrapper">
@@ -8507,13 +8508,21 @@ is sent once.</p>
 <tbody>
 <tr><td><code>GET</code></td><td><code>/metrics</code></td><td>text</td><td>Prometheus-format metrics</td></tr>
 <tr><td><code>GET</code></td><td><code>/health</code></td><td>JSON</td><td>Liveness check (same payload as the API health endpoint)</td></tr>
-<tr><td><code>GET</code></td><td><code>/debug/pprof/allocs</code></td><td>pprof</td><td>jemalloc heap profile</td></tr>
-<tr><td><code>GET</code></td><td><code>/debug/pprof/allocs/flamegraph</code></td><td>SVG</td><td>jemalloc heap flamegraph</td></tr>
+<tr><td><code>GET</code></td><td><code>/debug/jemalloc/heap</code></td><td>bytes</td><td>Raw jemalloc heap dump (<code>heap_v2</code>)</td></tr>
 </tbody>
 </table>
 </div>
 <p>The metrics endpoint reads from the global Prometheus registry and needs no store access. See <a href="#metrics-2">Metrics</a> for the full list of exposed series.</p>
-<p>Heap-profiling endpoints are backed by jemalloc’s built-in profiler and are <strong>only functional on Linux</strong>; other platforms return <code>501 Not Implemented</code>. On Linux they return <code>500</code> if profiling was not enabled at startup.</p>
+<p>The heap-profiling endpoint is backed by jemalloc’s built-in profiler and is <strong>only functional on Linux</strong>; other platforms return <code>501 Not Implemented</code>. On Linux it returns <code>500</code> if profiling was not enabled at startup, and <code>503</code> at once while another dump is being written. One dump runs at a time, and it keeps that slot until it finishes, even if its client disconnects.</p>
+<p>The dump is jemalloc’s own format: sampled stacks of raw return addresses followed by the process’s memory map. It is served as <code>application/octet-stream</code>, not text, since the map’s file paths need not be UTF-8. It names no build, so the response carries the running binary’s GNU build ID, in hex, as an <code>X-Ethlambda-Build-Id</code> header when the binary has one. The node does not symbolize or convert the dump. <code>tooling/heap-profile</code> turns it into a pprof profile or a flamegraph offline, given the same <code>ethlambda</code> binary (<code>jeprof</code> reads it too):</p>
+<pre><code class="language-bash">curl -D headers.txt -o heap.txt http://&lt;node&gt;:5054/debug/jemalloc/heap
+grep -i '^x-ethlambda-build-id' headers.txt    # the build that wrote the dump
+cargo run --manifest-path tooling/heap-profile/Cargo.toml --release -- flamegraph heap.txt --binary ./ethlambda --build-id &lt;id&gt; -o heap.svg
+cargo run --manifest-path tooling/heap-profile/Cargo.toml --release -- pprof heap.txt --binary ./ethlambda --build-id &lt;id&gt; -o heap.pb.gz
+</code></pre>
+<p>Run these from the repository root, with the node’s <code>ethlambda</code> binary copied there: <code>--manifest-path</code> builds the tool without changing directory, so <code>heap.txt</code> and <code>./ethlambda</code> resolve where the dump was saved.</p>
+<p>With <code>--build-id</code>, the binary’s own build ID must match the node’s, and the pprof profile records it. Without it, the tool only checks that the binary’s segments fit the pages the dump’s memory map lists, which catches a build laid out differently (another version, profile or feature set) but not a rebuild whose segments land on the same pages, as after a small change.</p>
+<p>These replace <code>/debug/pprof/allocs</code> and <code>/debug/pprof/allocs/flamegraph</code>, which converted in the node. Doing that pulled in a pprof encoder whose prost feature flags Cargo would have applied to the node’s own protobuf decoding; the tool’s README has the details.</p>
 <h2 id="test-driver-endpoints-hive"><a class="header" href="#test-driver-endpoints-hive">Test-Driver Endpoints (Hive)</a></h2>
 <p>When the binary boots with <code>HIVE_LEAN_TEST_DRIVER=1</code> (any of <code>1</code>/<code>true</code>/<code>yes</code>), it runs in <strong>test-driver mode</strong> instead of the normal API server. The <a href="https://github.com/ethereum/hive">ethereum/hive</a> lean simulator drives these endpoints to replay leanSpec fixtures over HTTP. The driver swaps its in-process <code>Store</code> on every <code>fork_choice/init</code>, so one container can replay many fixtures without restart.</p>
 <div class="table-wrapper">
@@ -8540,6 +8549,7 @@ is sent once.</p>
 <tr><td>JSON</td><td><code>application/json; charset=utf-8</code></td></tr>
 <tr><td>SSE</td><td><code>text/event-stream</code></td></tr>
 <tr><td>SSZ</td><td><code>application/octet-stream</code></td></tr>
+<tr><td>Heap dump</td><td><code>application/octet-stream</code></td></tr>
 <tr><td>Prometheus metrics</td><td><code>text/plain; version=0.0.4; charset=utf-8</code></td></tr>
 <tr><td>HTML</td><td><code>text/html; charset=utf-8</code></td></tr>
 </tbody>

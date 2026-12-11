@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-0c83ffc7.js";
+            window.path_to_searchindex_js = "searchindex-63db3be4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1565,7 +1565,7 @@ the disk-growth gauge for
 <code>Table::DataColumns</code> (<code>lean_table_bytes{table="data_columns"}</code>) are documented
 in full in <a href="./metrics.html">metrics.md</a> rather than repeated here.</p>
 <p><code>ethlambda beacon</code> serves these on <code>--metrics-port</code>, alongside <code>/health</code> and
-the <code>/debug/pprof</code> heap-profiling routes, through the same <code>start_rpc_server</code>
+the <code>/debug/jemalloc/heap</code> heap-profiling route, through the same <code>start_rpc_server</code>
 entry point <code>ethlambda node</code> uses: one HTTP call site in <code>run_node</code> serves both
 chains. It also binds <code>--api-port</code> and mounts the <code>/lean/v0</code> API, off the empty
 in-memory <code>Store</code> and the default <code>AggregatorController</code>, <code>SyncStatusController</code>
