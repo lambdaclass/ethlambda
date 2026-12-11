@@ -427,30 +427,82 @@ impl Symbolizer {
     }
 
     /// Debug info first, for inlined frames and lines; the symbol table when
-    /// the binary has none (a release build keeps symbols, not debug info).
+    /// debug info names no function there (a release build keeps symbols, not
+    /// debug info), at the line table's place when it has one.
     fn binary_frames(&self, vaddr: u64) -> Vec<Frame> {
-        let mut frames = Vec::new();
+        let mut debug = Vec::new();
         if let Ok(mut iter) = self.loader.find_frames(vaddr) {
             while let Ok(Some(frame)) = iter.next() {
-                let Some(function) = frame.function.as_ref().and_then(|f| f.demangle().ok()) else {
-                    continue;
-                };
-                let location = frame.location.as_ref();
-                frames.push(Frame {
-                    function: function.into_owned(),
-                    file: location.and_then(|l| l.file).map(str::to_owned),
-                    line: location.and_then(|l| l.line),
-                });
+                let function = frame.function.as_ref().and_then(|f| f.demangle().ok());
+                let function = function.map(|name| name.into_owned());
+                debug.push((function, place(frame.location.as_ref())));
             }
         }
-        if frames.is_empty()
-            && let Some(symbol) = self.loader.find_symbol(vaddr)
-        {
-            let name = addr2line::demangle_auto(symbol.into(), None);
-            frames.push(Frame::named(name.into_owned()));
-        }
-        frames
+        name_frames(
+            debug,
+            || {
+                let symbol = self.loader.find_symbol(vaddr)?;
+                Some(addr2line::demangle_auto(symbol.into(), None).into_owned())
+            },
+            || place(self.loader.find_location(vaddr).ok().flatten().as_ref()),
+        )
     }
+}
+
+/// A frame's source file and line, either of which may be unknown.
+type Place = (Option<String>, Option<u32>);
+
+/// `None` when debug info gives neither a file nor a line.
+fn place(location: Option<&addr2line::Location>) -> Option<Place> {
+    let location = location?;
+    (location.file.is_some() || location.line.is_some())
+        .then(|| (location.file.map(str::to_owned), location.line))
+}
+
+/// An address's frames, innermost first, from what debug info gives for each
+/// of them: a function name when it has one, and a place.
+///
+/// A frame debug info leaves unnamed is dropped while another is named: the
+/// symbol table names only the outermost function, not an inlined one. When
+/// it names none, as when addr2line finds a line-table row and no function
+/// entry over the address, `symbol` names the function, at the first place
+/// debug info gave, else at `line_table`'s (the same row, asked for again in
+/// case reading the frames failed). So a binary whose debug info has lines but
+/// no function names keeps its lines; the line can be an inlined callee's,
+/// under the outer function's name. With no symbol there is no frame, and the
+/// caller names the address by its object.
+fn name_frames(
+    debug: Vec<(Option<String>, Option<Place>)>,
+    symbol: impl FnOnce() -> Option<String>,
+    line_table: impl FnOnce() -> Option<Place>,
+) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    let mut unnamed_place = None;
+    for (function, place) in debug {
+        match function {
+            Some(function) => {
+                let (file, line) = place.unwrap_or_default();
+                frames.push(Frame {
+                    function,
+                    file,
+                    line,
+                });
+            }
+            None => unnamed_place = unnamed_place.or(place),
+        }
+    }
+    if !frames.is_empty() {
+        return frames;
+    }
+    let Some(function) = symbol() else {
+        return frames;
+    };
+    let (file, line) = unnamed_place.or_else(line_table).unwrap_or_default();
+    vec![Frame {
+        function,
+        file,
+        line,
+    }]
 }
 
 #[cfg(test)]
@@ -628,6 +680,108 @@ mod tests {
         }
     }
 
+    fn at(file: &str, line: u32) -> Option<Place> {
+        Some((Some(file.to_owned()), Some(line)))
+    }
+
+    fn frame(function: &str, file: &str, line: u32) -> Frame {
+        Frame {
+            function: function.to_owned(),
+            file: Some(file.to_owned()),
+            line: Some(line),
+        }
+    }
+
+    #[test]
+    fn a_location_without_file_or_line_is_no_place() {
+        let location = |file, line, column| addr2line::Location { file, line, column };
+        assert_eq!(place(None), None);
+        assert_eq!(place(Some(&location(None, None, Some(3)))), None);
+        let file_only = location(Some("src/lib.rs"), None, None);
+        assert_eq!(
+            place(Some(&file_only)),
+            Some((Some("src/lib.rs".into()), None))
+        );
+        assert_eq!(
+            place(Some(&location(None, Some(9), None))),
+            Some((None, Some(9)))
+        );
+    }
+
+    #[test]
+    fn an_unnamed_frame_keeps_its_place_under_the_symbol() {
+        let symbol = || Some("ethlambda::f".to_owned());
+        let line_table = || -> Option<Place> { panic!("debug info gave a place") };
+
+        // A line-table row with no function entry over it.
+        let frames = name_frames(vec![(None, at("src/lib.rs", 42))], symbol, line_table);
+        assert_eq!(frames, [frame("ethlambda::f", "src/lib.rs", 42)]);
+
+        // Unnamed frames, innermost first: the place is the first one given.
+        let debug = vec![
+            (None, None),
+            (None, at("src/inner.rs", 1)),
+            (None, at("src/outer.rs", 2)),
+        ];
+        let frames = name_frames(debug, symbol, line_table);
+        assert_eq!(frames, [frame("ethlambda::f", "src/inner.rs", 1)]);
+    }
+
+    #[test]
+    fn without_a_place_from_debug_info_the_symbol_takes_the_line_tables() {
+        let symbol = || Some("ethlambda::f".to_owned());
+        // Reading the frames failed, or gave no place.
+        for debug in [vec![], vec![(None, None)]] {
+            let frames = name_frames(debug, symbol, || at("src/lib.rs", 7));
+            assert_eq!(frames, [frame("ethlambda::f", "src/lib.rs", 7)]);
+        }
+        // Neither knows one: the name alone.
+        let frames = name_frames(vec![(None, None)], symbol, || None);
+        assert_eq!(frames, [Frame::named("ethlambda::f".to_owned())]);
+    }
+
+    #[test]
+    fn named_frames_are_kept_as_debug_info_gives_them() {
+        let symbol = || -> Option<String> { panic!("a frame is named") };
+        let line_table = || -> Option<Place> { panic!("a frame is named") };
+
+        let debug = vec![
+            (Some("inner".to_owned()), at("src/inner.rs", 1)),
+            (Some("outer".to_owned()), at("src/outer.rs", 2)),
+        ];
+        let frames = name_frames(debug, symbol, line_table);
+        assert_eq!(
+            frames,
+            [
+                frame("inner", "src/inner.rs", 1),
+                frame("outer", "src/outer.rs", 2)
+            ]
+        );
+
+        // An unnamed frame beside a named one is dropped, and its place does
+        // not move onto another frame.
+        let debug = vec![
+            (None, at("src/inner.rs", 1)),
+            (Some("outer".to_owned()), at("src/outer.rs", 2)),
+        ];
+        let frames = name_frames(debug, symbol, line_table);
+        assert_eq!(frames, [frame("outer", "src/outer.rs", 2)]);
+        let debug = vec![
+            (Some("inner".to_owned()), None),
+            (None, at("src/outer.rs", 2)),
+        ];
+        let frames = name_frames(debug, symbol, line_table);
+        assert_eq!(frames, [Frame::named("inner".to_owned())]);
+    }
+
+    #[test]
+    fn without_a_symbol_there_is_no_frame() {
+        // The caller then names the address by its object.
+        let frames = name_frames(vec![(None, at("src/lib.rs", 7))], || None, || None);
+        assert!(frames.is_empty());
+        assert!(name_frames(vec![], || None, || at("src/lib.rs", 7)).is_empty());
+    }
+
     /// The real thing: this test binary's own memory map and file, resolving
     /// a function's address to its name.
     #[cfg(target_os = "linux")]
@@ -676,6 +830,25 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("heap_profile_marker_function")),
             "{names:?}"
+        );
+        // Whatever debug info this test build carries, the line table's place
+        // for the address reaches a frame, whether debug info names the
+        // function or the symbol table does.
+        let row = place(
+            symbolizer
+                .loader
+                .find_location(resolved.address)
+                .unwrap()
+                .as_ref(),
+        );
+        let (file, line) = row.unwrap_or_default();
+        assert!(
+            resolved
+                .frames
+                .iter()
+                .any(|frame| frame.file == file && frame.line == line),
+            "{file:?}:{line:?} in {:?}",
+            resolved.frames
         );
         // The copy's addresses are not the binary's.
         assert_ne!(symbolizer.resolve(copy + 0x1001).object, Some(0));
