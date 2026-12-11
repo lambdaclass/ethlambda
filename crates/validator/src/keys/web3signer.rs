@@ -78,6 +78,8 @@ impl Web3Signer {
     pub(crate) fn with_cap(url: &str, cap: usize) -> Result<Self> {
         let base_url = Self::normalize_url(url)?;
         let client = reqwest::Client::builder()
+            // rustls, not whatever backend reqwest's unified features pick (#944).
+            .use_rustls_tls()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|err| Error::Keystore {

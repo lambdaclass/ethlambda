@@ -39,6 +39,9 @@ workflows:
     '.github/workflows/kurtosis_minimal.yml':
         - 'actions/checkout@v6.1.0'
         - 'actions/upload-artifact@v7.0.2'
+    '.github/workflows/multi_el_interop.yml':
+        - 'actions/checkout@v6.1.0'
+        - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/nightly_perf.yml':
         - 'actions/checkout@v6.1.0'
         - 'actions/upload-artifact@v7.0.2'

@@ -119,6 +119,8 @@ const CONNECTIVITY_OFFLINE: u8 = 2;
 impl EngineClient {
     pub fn new(endpoint: String, secret: JwtSecret) -> Result<Self, EngineError> {
         let http = reqwest::Client::builder()
+            // rustls, not whatever backend reqwest's unified features pick (#944).
+            .use_rustls_tls()
             .timeout(ENGINE_TIMEOUT)
             .build()
             .map_err(|err| EngineError::Transport(err.to_string()))?;
