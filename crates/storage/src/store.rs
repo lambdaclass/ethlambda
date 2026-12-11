@@ -3435,6 +3435,13 @@ impl Store {
         self.payload_status_of_head_node(head)
     }
 
+    /// The payload status fork choice recorded with its head, if the head it
+    /// was recorded for is `head`: for a caller that captured the head root
+    /// earlier and must not pair it with a status recorded for a later head.
+    pub fn payload_status_of_head(&self, head: H256) -> Option<PayloadStatus> {
+        self.payload_status_of_head_node(head)
+    }
+
     /// The recorded status, if it was recorded for `head`.
     fn payload_status_of_head_node(&self, head: H256) -> Option<PayloadStatus> {
         self.beacon
