@@ -315,10 +315,7 @@ pub(crate) fn finish(wire: &mut BeaconWire, epoch: Epoch, run: CustodyRun) {
         }
         CustodyRun::NoneAttached => {
             custody.last_run = Some(epoch);
-            debug!(
-                epoch,
-                "No attached validator is in the finalized state's registry"
-            );
+            debug!(epoch, "No validator is attached");
         }
         CustodyRun::Unavailable => {}
     }
