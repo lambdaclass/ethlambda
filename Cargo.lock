@@ -4116,6 +4116,7 @@ dependencies = [
 name = "ethlambda-ssz-tree"
 version = "1.0.0"
 dependencies = [
+ "hashtree-rs",
  "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
  "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
  "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
@@ -5561,6 +5562,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b4a22553d4242c49fddb9ba998a99962b5cc6f22cb5a3482bec22522403ce4"
 dependencies = [
  "http 1.4.0",
+]
+
+[[package]]
+name = "hashtree-rs"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "961ec71c1266cb0ee170a5b26c1446073adbf8066734a392a94d6e88ea6eedf2"
+dependencies = [
+ "cc",
+ "libc",
 ]
 
 [[package]]
