@@ -446,7 +446,11 @@ pub fn update_payload_expected_withdrawals(
     withdrawals: &[capella::Withdrawal],
 ) -> Result<()> {
     *gloas_state(state, "update_payload_expected_withdrawals")?.payload_expected_withdrawals =
-        gloas::Withdrawals::from(withdrawals.to_vec());
+        gloas::Withdrawals::try_from(withdrawals.to_vec()).map_err(|_| {
+            Error::SpecAssert(
+                "update_payload_expected_withdrawals: len(withdrawals) <= MAX_WITHDRAWALS_PER_PAYLOAD",
+            )
+        })?;
     Ok(())
 }
 
@@ -1103,8 +1107,10 @@ pub(crate) fn parent_payload_context(
     ))
 }
 
-/// The bounds `apply_parent_execution_payload` asserts on the request lists
-/// gloas carries. The lists are progressive, so no container enforces them.
+/// The bounds `apply_parent_execution_payload` asserted on the request lists
+/// gloas carries until consensus-specs #5642 made them the list types' own
+/// limits, which decoding enforces. Kept for a list built in memory, which the
+/// types do not bound.
 pub(crate) fn verify_gloas_execution_request_limits(requests: &GloasRequests<'_>) -> Result<()> {
     verify(
         requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD,
@@ -1412,8 +1418,8 @@ pub fn process_builder_exit_request(
 /// `process_attester_slashing` (unmodified since electra). Transcribed here,
 /// not called through [`crate::beacon::stf::electra::process_attester_slashing`],
 /// only because [`gloas::AttesterSlashing`] is its own Rust type: EIP-7688
-/// makes [`gloas::IndexedAttestation::attesting_indices`] the unbounded
-/// [`gloas::AttestingIndices`] rather than electra's bounded one, the same
+/// makes [`gloas::IndexedAttestation::attesting_indices`] the progressive
+/// [`gloas::AttestingIndices`] rather than electra's bounded list, the same
 /// reason [`crate::beacon::helpers::gloas::get_attesting_indices`] cannot reuse
 /// electra's copy either. See that function's own doc. The prologue below is
 /// the one part that genuinely cannot be shared (it is checked against
@@ -1826,10 +1832,10 @@ impl<'a> From<&'a heze::BeaconBlockBody> for Operations<'a> {
 /// `process_consolidation_request` (see this module's own doc for where the
 /// five execution-layer-triggered requests go instead), adds the new
 /// `parent_slot` argument [`process_attestation`] needs and the payload
-/// timeliness committee's own operation list, and, since every list here is
-/// now an EIP-7688 progressive one with no SSZ-enforced bound of its own,
-/// checks each list's length against its preset maximum explicitly (bounds
-/// every earlier fork's container shape enforced by construction).
+/// timeliness committee's own operation list, and checks each list's length
+/// against its preset maximum explicitly. Since consensus-specs #5642 those
+/// maximums are the progressive lists' own limits, which decoding enforces;
+/// the checks stay for a body built in memory, which the types do not bound.
 ///
 /// `assert len(body.deposits) == 0` unconditionally, with no `process_deposit`
 /// call at all: like fulu, gloas has no eth1-bridge deposit path left to
@@ -2068,24 +2074,26 @@ mod tests {
                 signature: Default::default(),
                 index: 0,
             }]),
-            withdrawals: gloas::WithdrawalRequests::from(vec![electra::WithdrawalRequest {
-                source_address: ExecutionAddress::ZERO,
-                validator_pubkey: Default::default(),
-                amount: 0,
-            }]),
-            consolidations: gloas::ConsolidationRequests::from(vec![
-                electra::ConsolidationRequest {
+            withdrawals: gloas::WithdrawalRequests::from(libssz_types::ProgressiveList::from(
+                vec![electra::WithdrawalRequest {
+                    source_address: ExecutionAddress::ZERO,
+                    validator_pubkey: Default::default(),
+                    amount: 0,
+                }],
+            )),
+            consolidations: gloas::ConsolidationRequests::from(
+                libssz_types::ProgressiveList::from(vec![electra::ConsolidationRequest {
                     source_address: ExecutionAddress::ZERO,
                     source_pubkey: Default::default(),
                     target_pubkey: Default::default(),
-                },
-            ]),
-            builder_deposits: gloas::BuilderDepositRequests::from(vec![
-                gloas::BuilderDepositRequest::default(),
-            ]),
-            builder_exits: gloas::BuilderExitRequests::from(vec![
-                gloas::BuilderExitRequest::default(),
-            ]),
+                }]),
+            ),
+            builder_deposits: gloas::BuilderDepositRequests::from(
+                libssz_types::ProgressiveList::from(vec![gloas::BuilderDepositRequest::default()]),
+            ),
+            builder_exits: gloas::BuilderExitRequests::from(libssz_types::ProgressiveList::from(
+                vec![gloas::BuilderExitRequest::default()],
+            )),
         };
 
         let list = get_execution_requests_list(&requests);
@@ -2114,9 +2122,9 @@ mod tests {
     #[test]
     fn get_execution_requests_list_skips_empty_lists() {
         let requests = gloas::ExecutionRequests {
-            builder_exits: gloas::BuilderExitRequests::from(vec![
-                gloas::BuilderExitRequest::default(),
-            ]),
+            builder_exits: gloas::BuilderExitRequests::from(libssz_types::ProgressiveList::from(
+                vec![gloas::BuilderExitRequest::default()],
+            )),
             ..Default::default()
         };
 
@@ -2154,56 +2162,66 @@ mod tests {
             (
                 "process_operations: len(body.proposer_slashings) <= MAX_PROPOSER_SLASHINGS",
                 gloas::BeaconBlockBody {
-                    proposer_slashings: gloas::ProposerSlashings::from(vec![
-                        shared::ProposerSlashing::default();
-                        preset::MAX_PROPOSER_SLASHINGS + 1
-                    ]),
+                    proposer_slashings: gloas::ProposerSlashings::from(
+                        libssz_types::ProgressiveList::from(vec![
+                            shared::ProposerSlashing::default(
+                            );
+                            preset::MAX_PROPOSER_SLASHINGS + 1
+                        ]),
+                    ),
                     ..gloas::BeaconBlockBody::empty()
                 },
             ),
             (
                 "process_operations: len(body.attester_slashings) <= MAX_ATTESTER_SLASHINGS_ELECTRA",
                 gloas::BeaconBlockBody {
-                    attester_slashings: gloas::AttesterSlashings::from(vec![
-                        gloas::AttesterSlashing {
-                            attestation_1: empty_indexed_attestation(),
-                            attestation_2: empty_indexed_attestation(),
-                        };
-                        preset::MAX_ATTESTER_SLASHINGS_ELECTRA + 1
-                    ]),
+                    attester_slashings: gloas::AttesterSlashings::from(
+                        libssz_types::ProgressiveList::from(vec![
+                            gloas::AttesterSlashing {
+                                attestation_1: empty_indexed_attestation(),
+                                attestation_2: empty_indexed_attestation(),
+                            };
+                            preset::MAX_ATTESTER_SLASHINGS_ELECTRA
+                                + 1
+                        ]),
+                    ),
                     ..gloas::BeaconBlockBody::empty()
                 },
             ),
             (
                 "process_operations: len(body.attestations) <= MAX_ATTESTATIONS_ELECTRA",
                 gloas::BeaconBlockBody {
-                    attestations: gloas::Attestations::from(vec![
-                        gloas::Attestation {
-                            aggregation_bits: Default::default(),
-                            data: Default::default(),
-                            signature: Default::default(),
-                            committee_bits: Default::default(),
-                        };
-                        preset::MAX_ATTESTATIONS_ELECTRA
-                            + 1
-                    ]),
+                    attestations: gloas::Attestations::from(libssz_types::ProgressiveList::from(
+                        vec![
+                            gloas::Attestation {
+                                aggregation_bits: Default::default(),
+                                data: Default::default(),
+                                signature: Default::default(),
+                                committee_bits: Default::default(),
+                            };
+                            preset::MAX_ATTESTATIONS_ELECTRA + 1
+                        ],
+                    )),
                     ..gloas::BeaconBlockBody::empty()
                 },
             ),
             (
                 "process_operations: len(body.voluntary_exits) <= MAX_VOLUNTARY_EXITS",
                 gloas::BeaconBlockBody {
-                    voluntary_exits: gloas::VoluntaryExits::from(vec![
+                    voluntary_exits: gloas::VoluntaryExits::from(
+                        libssz_types::ProgressiveList::from(vec![
                         shared::SignedVoluntaryExit::default();
                         preset::MAX_VOLUNTARY_EXITS + 1
                     ]),
+                    ),
                     ..gloas::BeaconBlockBody::empty()
                 },
             ),
             (
                 "process_operations: len(body.bls_to_execution_changes) <= MAX_BLS_TO_EXECUTION_CHANGES",
                 gloas::BeaconBlockBody {
-                    bls_to_execution_changes: gloas::BlsToExecutionChanges::from(vec![
+                    bls_to_execution_changes: gloas::BlsToExecutionChanges::from(
+                        libssz_types::ProgressiveList::from(vec![
                         capella::SignedBLSToExecutionChange {
                             message: capella::BLSToExecutionChange {
                                 validator_index: 0,
@@ -2214,20 +2232,24 @@ mod tests {
                         };
                         preset::MAX_BLS_TO_EXECUTION_CHANGES + 1
                     ]),
+                    ),
                     ..gloas::BeaconBlockBody::empty()
                 },
             ),
             (
                 "process_operations: len(body.payload_attestations) <= MAX_PAYLOAD_ATTESTATIONS",
                 gloas::BeaconBlockBody {
-                    payload_attestations: gloas::PayloadAttestations::from(vec![
-                        gloas::PayloadAttestation {
-                            aggregation_bits: Default::default(),
-                            data: Default::default(),
-                            signature: Default::default(),
-                        };
-                        (preset::MAX_PAYLOAD_ATTESTATIONS + 1) as usize
-                    ]),
+                    payload_attestations: gloas::PayloadAttestations::from(
+                        libssz_types::ProgressiveList::from(vec![
+                            gloas::PayloadAttestation {
+                                aggregation_bits: Default::default(),
+                                data: Default::default(),
+                                signature: Default::default(),
+                            };
+                            (preset::MAX_PAYLOAD_ATTESTATIONS + 1)
+                                as usize
+                        ]),
+                    ),
                     ..gloas::BeaconBlockBody::empty()
                 },
             ),

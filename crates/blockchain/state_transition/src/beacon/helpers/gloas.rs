@@ -114,10 +114,12 @@ use super::shuffling::compute_shuffled_index;
 /// their aggregate signature.
 ///
 /// Modified from [`super::electra::is_valid_indexed_attestation`] (EIP-7688):
-/// [`gloas::IndexedAttestation::attesting_indices`] is now the unbounded
-/// [`gloas::AttestingIndices`], so the length that used to be enforced by the
-/// container's own SSZ bound (`MAX_VALIDATORS_PER_SLOT`) is checked
-/// explicitly instead, in [`super::attestation::attesters_signature_set`].
+/// [`gloas::IndexedAttestation::attesting_indices`] is now the progressive
+/// [`gloas::AttestingIndices`]. Its limit (`MAX_VALIDATORS_PER_SLOT`) is the
+/// type's own again since consensus-specs #5642, which decoding enforces; the
+/// length is still checked explicitly, in
+/// [`super::attestation::attesters_signature_set`], for an attestation built in
+/// memory.
 pub fn is_valid_indexed_attestation(
     state: &BeaconState,
     indexed_attestation: &gloas::IndexedAttestation,
@@ -203,10 +205,9 @@ pub fn get_attesting_indices(
 ///
 /// See [`get_attesting_indices`] for why this is gloas's own copy rather than
 /// a call into electra's: [`gloas::IndexedAttestation::attesting_indices`] is
-/// the unbounded [`gloas::AttestingIndices`] (`ProgressiveList`), which is
-/// built with `From<Vec<_>>` rather than electra's bounds-checked
-/// `TryFrom<Vec<_>>`, since a progressive list has no maximum length to
-/// exceed.
+/// the progressive [`gloas::AttestingIndices`], a different Rust type from
+/// electra's bounded list, though both are bounded by `MAX_VALIDATORS_PER_SLOT`
+/// and both conversions from a `Vec` check it.
 pub fn get_indexed_attestation(
     state: &BeaconState,
     attestation: &gloas::Attestation,
@@ -214,7 +215,11 @@ pub fn get_indexed_attestation(
 ) -> Result<gloas::IndexedAttestation> {
     let indices = get_attesting_indices(state, attestation, committees)?;
     Ok(gloas::IndexedAttestation {
-        attesting_indices: gloas::AttestingIndices::from(indices),
+        attesting_indices: gloas::AttestingIndices::try_from(indices).map_err(|_| {
+            Error::SpecAssert(
+                "get_indexed_attestation: len(attesting_indices) <= MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT",
+            )
+        })?,
         data: attestation.data,
         signature: attestation.signature,
     })

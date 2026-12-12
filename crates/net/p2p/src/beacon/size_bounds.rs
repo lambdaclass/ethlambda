@@ -83,8 +83,8 @@ mod tests {
         config.blob_schedule = schedule.try_into().expect("two entries fit");
         let cell = Cell::try_from(vec![0u8; preset::BYTES_PER_CELL]).expect("one cell's bytes");
         let largest = gloas::DataColumnSidecar {
-            column: vec![cell; 21].into(),
-            kzg_proofs: vec![KzgProof([0; KZG_POINT_SIZE]); 21].into(),
+            column: vec![cell; 21].try_into().unwrap(),
+            kzg_proofs: vec![KzgProof([0; KZG_POINT_SIZE]); 21].try_into().unwrap(),
             ..Default::default()
         };
         assert_eq!(

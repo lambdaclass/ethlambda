@@ -153,11 +153,15 @@ impl SyncCommitteePool {
             return None;
         }
         if signatures.len() > held_signatures {
-            match bls::aggregate(&signatures) {
-                Ok(signature) => contribution.signature = signature,
+            match bls::bls_aggregate_signatures(&signatures) {
+                Ok(Some(signature)) => contribution.signature = signature,
                 // A pooled signature that fails to combine is not expected, since
-                // everything pooled was verified. Fall back to what was held.
-                Err(_) => return held.cloned(),
+                // everything pooled was verified; signatures adding up to the
+                // point at infinity are, as valid ones of members with keys `P`
+                // and `-P` do, and make no contribution a validator may
+                // broadcast (consensus-specs #5906). Either way, fall back to
+                // what was held.
+                Ok(None) | Err(_) => return held.cloned(),
             }
         }
         Some(contribution)
@@ -166,7 +170,10 @@ impl SyncCommitteePool {
     /// The aggregate for a block at `slot + 1` whose parent is
     /// `beacon_block_root`: per subcommittee, [`Self::contribution`]'s bits at
     /// `subcommittee * SYNC_SUBCOMMITTEE_SIZE + i`, the signatures combined.
-    /// `None` when no bit is set, or when the signatures cannot be combined.
+    /// `None` when no bit is set, when the signatures cannot be combined, or
+    /// when they add up to the point at infinity: altair's
+    /// `process_sync_committee_contributions` then packs the empty aggregate
+    /// (consensus-specs #5906), which is what the caller makes of `None`.
     pub fn sync_aggregate(&self, slot: Slot, beacon_block_root: Root) -> Option<SyncAggregate> {
         let mut bits = <SyncAggregate as Default>::default().sync_committee_bits;
         let mut signatures = Vec::new();
@@ -193,7 +200,7 @@ impl SyncCommitteePool {
         if signatures.is_empty() {
             return None;
         }
-        let sync_committee_signature = bls::aggregate(&signatures).ok()?;
+        let sync_committee_signature = bls::bls_aggregate_signatures(&signatures).ok().flatten()?;
         Some(SyncAggregate {
             sync_committee_bits: bits,
             sync_committee_signature,
@@ -449,5 +456,81 @@ mod tests {
         pool.insert_message(&newer, &seats);
         assert!(pool.sync_aggregate(SLOT, root()).is_none());
         assert!(pool.sync_aggregate(newer.slot, root()).is_some());
+    }
+
+    /// `signature` negated: the same compressed point with its sign flag
+    /// flipped. A member with key `-P` signing what `P` signs produces it.
+    fn negated(signature: BlsSignature) -> BlsSignature {
+        let mut bytes = signature.0;
+        bytes[0] ^= 0x20;
+        BlsSignature(bytes)
+    }
+
+    /// Two valid signatures over one root that add up to the point at
+    /// infinity, as members with keys `P` and `-P` sign it
+    /// (consensus-specs #5906).
+    fn cancelling_signatures() -> (BlsSignature, BlsSignature) {
+        let signature = sign_for(1, root());
+        let negated = negated(signature);
+        assert_eq!(
+            bls::aggregate(&[signature, negated]).unwrap().0,
+            bls::G2_POINT_AT_INFINITY,
+            "the two signatures cancel"
+        );
+        (signature, negated)
+    }
+
+    /// A message for `SLOT` over `root()` carrying `signature`.
+    fn message_with(validator_index: u64, signature: BlsSignature) -> SyncCommitteeMessage {
+        SyncCommitteeMessage {
+            slot: SLOT,
+            beacon_block_root: root(),
+            validator_index,
+            signature,
+        }
+    }
+
+    #[test]
+    fn messages_whose_signatures_cancel_make_no_contribution() {
+        let (signature, negated) = cancelling_signatures();
+        let mut pool = SyncCommitteePool::default();
+        pool.insert_message(&message_with(1, signature), &[(0, 0)]);
+        pool.insert_message(&message_with(2, negated), &[(0, 1)]);
+
+        assert_eq!(pool.contribution(SLOT, root(), 0), None);
+        assert_eq!(pool.sync_aggregate(SLOT, root()), None);
+    }
+
+    #[test]
+    fn messages_cancelling_the_held_contribution_leave_it_as_it_is() {
+        let (signature, negated) = cancelling_signatures();
+        let mut aggregation_bits =
+            ethlambda_types::beacon::containers::altair::SyncSubcommitteeBits::default();
+        aggregation_bits.set(0, true).unwrap();
+        let held = SyncCommitteeContribution {
+            slot: SLOT,
+            beacon_block_root: root(),
+            subcommittee_index: 0,
+            aggregation_bits,
+            signature,
+        };
+        let mut pool = SyncCommitteePool::default();
+        assert!(pool.insert_contribution(held.clone()));
+        pool.insert_message(&message_with(2, negated), &[(0, 1)]);
+
+        assert_eq!(pool.contribution(SLOT, root(), 0), Some(held));
+    }
+
+    #[test]
+    fn contributions_whose_signatures_cancel_make_no_sync_aggregate() {
+        let (signature, negated) = cancelling_signatures();
+        let mut pool = SyncCommitteePool::default();
+        pool.insert_message(&message_with(1, signature), &[(0, 0)]);
+        pool.insert_message(&message_with(2, negated), &[(1, 0)]);
+        // Each subcommittee's contribution is a valid one on its own.
+        assert!(pool.contribution(SLOT, root(), 0).is_some());
+        assert!(pool.contribution(SLOT, root(), 1).is_some());
+
+        assert_eq!(pool.sync_aggregate(SLOT, root()), None);
     }
 }

@@ -476,7 +476,7 @@ pub fn get_pending_balance_to_withdraw(state: &BeaconState, index: ValidatorInde
 /// `is_set` is this function's own share of what [`get_attesting_indices`]
 /// otherwise is verbatim: electra's `aggregation_bits` is a bounded
 /// `SszBitlist`, and [`crate::beacon::helpers::gloas::get_attesting_indices`]'s
-/// is EIP-7688's unbounded `ProgressiveBitlist`, two different Rust types
+/// is EIP-7688's progressive bitlist, two different Rust types
 /// whose only shared operation this walk needs is "is bit `n` set", which is
 /// exactly what a closure abstracts over without either caller allocating or
 /// duplicating the walk itself.

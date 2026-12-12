@@ -551,13 +551,16 @@ impl SeenBlockColumns {
     }
 }
 
-/// `verify_execution_requests_limits` (`specs/gloas/p2p-interface.md`).
+/// `verify_execution_requests_limits` (`specs/gloas/p2p-interface.md` before
+/// v1.7.0-beta.6). consensus-specs #5642 (v1.7.0-beta.6) dropped this rule: the limits are
+/// now the list types' own, which decoding enforces, so a message off the
+/// wire always passes it. Kept for a value built in memory, which the types
+/// do not bound.
 ///
-/// The four lists the specification names: withdrawals, consolidations,
+/// The four lists the specification named: withdrawals, consolidations,
 /// builder deposits and builder exits. Deposit requests are deliberately not
-/// checked: gloas's `DepositRequests` is progressive and neither the
-/// specification nor the state transition bounds it, so a limit here would
-/// reject a block that import accepts.
+/// checked: gloas's `DepositRequests` has no limit (`LIMIT = None`), so a
+/// limit here would reject a block that import accepts.
 ///
 /// Shared by [`block`] (a block's parent execution requests) and [`envelope`].
 ///
@@ -572,9 +575,11 @@ pub(crate) fn execution_requests_within_limits(requests: &GloasRequests<'_>) -> 
         && requests.builder_exits.len() as u64 <= preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
 }
 
-/// Heze's `verify_execution_requests_limits` (`specs/heze/p2p-interface.md`),
-/// the part it adds to gloas's: the two post-quantum registration request
-/// lists are within their per-payload limits (EIP-8483).
+/// Heze's `verify_execution_requests_limits` (`specs/heze/p2p-interface.md`
+/// before v1.7.0-beta.6), the part it added to gloas's: the two post-quantum
+/// registration request lists are within their per-payload limits
+/// (EIP-8483). Redundant with decoding since #5642, like
+/// [`execution_requests_within_limits`].
 pub(crate) fn pq_registration_requests_within_limits(requests: &heze::ExecutionRequests) -> bool {
     requests.validator_pq_registrations.len() as u64
         <= preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
@@ -590,10 +595,46 @@ pub(crate) fn slot_start_ms(config: &Config, slot: Slot) -> u64 {
         .saturating_add(slot.saturating_mul(config.slot_duration_ms))
 }
 
+/// The slot the clock reads once the gossip clock disparity allowance is
+/// added: `compute_slot_at_time_ms(genesis_time_ms, current_time_ms +
+/// MAXIMUM_GOSSIP_CLOCK_DISPARITY)`, what `is_future_slot` and
+/// `is_future_epoch` compare against (consensus-specs #5895). `None` while
+/// that reading is still before genesis, which puts every slot and epoch in
+/// the future.
+///
+/// The comparison runs on the clock's slot rather than on a slot's start
+/// time, which `slot * slot_duration_ms` would overflow for a far-future
+/// slot. The sum is taken in `u128`, so no clock reading overflows it either,
+/// and a reading past slot `u64::MAX` answers `u64::MAX`, which no slot is
+/// after.
+fn slot_with_disparity(config: &Config, now_ms: u64) -> Option<Slot> {
+    let now_ms = u128::from(now_ms) + u128::from(MAXIMUM_GOSSIP_CLOCK_DISPARITY);
+    let since_genesis_ms = now_ms.checked_sub(u128::from(config.genesis_time_ms()))?;
+    let slot = since_genesis_ms / u128::from(config.slot_duration_ms);
+    Some(Slot::try_from(slot).unwrap_or(Slot::MAX))
+}
+
 /// The specification's `is_future_slot`: `slot` starts later than `now_ms`
-/// plus the gossip clock disparity allowance.
+/// plus the gossip clock disparity allowance. Every slot is in the future
+/// before genesis.
 pub fn is_future_slot(config: &Config, slot: Slot, now_ms: u64) -> bool {
-    slot_start_ms(config, slot) > now_ms.saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY)
+    slot_with_disparity(config, now_ms).is_none_or(|current| current < slot)
+}
+
+/// The specification's `is_within_slot_range` (`phase0/p2p-interface.md`):
+/// the clock, with the gossip clock disparity allowance on both ends, falls
+/// within the inclusive slot range `[slot, slot + slot_range]`, whose far
+/// edge is the start of the slot after it.
+///
+/// [`is_future_slot`] decides the near edge (consensus-specs #5895), so the
+/// far edge is only computed for a slot the clock has reached, whose start
+/// time a `u64` holds.
+fn is_within_slot_range(config: &Config, slot: Slot, slot_range: u64, now_ms: u64) -> bool {
+    if is_future_slot(config, slot, now_ms) {
+        return false;
+    }
+    let end_slot = slot.saturating_add(slot_range).saturating_add(1);
+    slot_start_ms(config, end_slot).saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY) >= now_ms
 }
 
 /// The specification's `is_current_slot` (`altair/p2p-interface.md`): the
@@ -601,42 +642,32 @@ pub fn is_future_slot(config: &Config, slot: Slot, now_ms: u64) -> bool {
 /// `slot`'s own span. That is `is_within_slot_range` with a range of zero, so
 /// the far edge is the *next* slot's start.
 pub(crate) fn is_current_slot(config: &Config, slot: Slot, now_ms: u64) -> bool {
-    if now_ms.saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY) < slot_start_ms(config, slot) {
-        return false;
-    }
-    slot_start_ms(config, slot.saturating_add(1)).saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY)
-        >= now_ms
+    is_within_slot_range(config, slot, 0, now_ms)
 }
 
 /// The specification's `is_future_epoch`: the wall clock, with the gossip
-/// clock disparity allowance, has not yet reached `epoch`.
+/// clock disparity allowance, has not yet reached `epoch`. Every epoch is in
+/// the future before genesis (consensus-specs #5895).
 pub(crate) fn is_future_epoch(config: &Config, epoch: Epoch, now_ms: u64) -> bool {
-    let since_genesis_ms = now_ms
-        .saturating_sub(config.genesis_time_ms())
-        .saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY);
-    let current_slot = since_genesis_ms / config.slot_duration_ms;
-    compute_epoch_at_slot(current_slot) < epoch
+    slot_with_disparity(config, now_ms).is_none_or(|current| compute_epoch_at_slot(current) < epoch)
 }
 
-/// The specification's `is_within_epoch`: the clock, with the gossip clock
-/// disparity allowance on both ends, falls somewhere in `epoch`'s own span of
-/// slots.
+/// The specification's `is_within_epoch` (`deneb/p2p-interface.md`): the
+/// clock, with the gossip clock disparity allowance on both ends, falls
+/// somewhere in `epoch`'s own span of slots. That is `is_within_slot_range`
+/// from the epoch's first slot over `SLOTS_PER_EPOCH - 1` more, so the far
+/// edge is the *next* epoch's first slot.
 ///
-/// Built from the same two-sided bound `is_within_slot_range` states
-/// generally (`phase0/p2p-interface.md`), specialised to a whole epoch's
-/// worth of slots: the window's far edge is the *next* epoch's first slot,
-/// since `is_within_slot_range`'s own `slot_range` argument is inclusive of
-/// its start and the epoch has `SLOTS_PER_EPOCH` slots.
+/// An epoch whose first slot a `u64` cannot hold starts after any clock
+/// reading, so it is not the current one; its first slot is never computed,
+/// which would wrap round to an early slot instead.
 pub(crate) fn is_within_epoch(config: &Config, epoch: Epoch, now_ms: u64) -> bool {
-    let start_ms = slot_start_ms(config, compute_start_slot_at_epoch(epoch));
-    if now_ms.saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY) < start_ms {
-        return false;
-    }
-    let next_epoch_start_ms = slot_start_ms(config, compute_start_slot_at_epoch(epoch + 1));
-    if next_epoch_start_ms.saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY) < now_ms {
-        return false;
-    }
-    true
+    let slots_per_epoch = preset::slots_per_epoch();
+    epoch
+        .checked_mul(slots_per_epoch)
+        .is_some_and(|start_slot| {
+            is_within_slot_range(config, start_slot, slots_per_epoch - 1, now_ms)
+        })
 }
 
 /// The specification's `is_current_or_previous_epoch` (`deneb/p2p-interface.md`):
@@ -646,7 +677,10 @@ pub(crate) fn is_within_epoch(config: &Config, epoch: Epoch, now_ms: u64) -> boo
 /// [`is_future_slot`]'s own per-slot check: a slot can be non-future yet still
 /// name an epoch more than one boundary stale, which this catches instead.
 pub(crate) fn is_current_or_previous_epoch(config: &Config, epoch: Epoch, now_ms: u64) -> bool {
-    is_within_epoch(config, epoch, now_ms) || is_within_epoch(config, epoch + 1, now_ms)
+    is_within_epoch(config, epoch, now_ms)
+        || epoch
+            .checked_add(1)
+            .is_some_and(|next| is_within_epoch(config, next, now_ms))
 }
 
 /// Whether `slot` falls in gloas or a later fork, which keep gloas's
@@ -932,6 +966,75 @@ mod tests {
             1,
             slot_start - MAXIMUM_GOSSIP_CLOCK_DISPARITY - 1
         ));
+    }
+
+    /// A config whose genesis is a second past the zero clock, so a reading
+    /// can sit before it, and the latest reading that is still before
+    /// genesis once the clock disparity allowance is added.
+    fn before_genesis() -> (Config, u64) {
+        let config = Config {
+            genesis_time: 1,
+            ..Config::mainnet()
+        };
+        let latest_ms = config.genesis_time_ms() - MAXIMUM_GOSSIP_CLOCK_DISPARITY - 1;
+        (config, latest_ms)
+    }
+
+    /// consensus-specs #5895: before genesis every epoch is in the future,
+    /// rather than the clock reading as epoch 0.
+    #[test]
+    fn every_epoch_is_in_the_future_before_genesis() {
+        let (config, latest_ms) = before_genesis();
+        assert!(is_future_epoch(&config, 0, 0));
+        assert!(is_future_epoch(&config, 0, latest_ms));
+        assert!(!is_future_epoch(&config, 0, latest_ms + 1));
+        assert!(is_future_epoch(&config, 1, latest_ms + 1));
+    }
+
+    #[test]
+    fn every_slot_is_in_the_future_before_genesis() {
+        let (config, latest_ms) = before_genesis();
+        assert!(is_future_slot(&config, 0, latest_ms));
+        assert!(!is_future_slot(&config, 0, latest_ms + 1));
+    }
+
+    /// Slots whose start time a `u64` cannot hold are in the future, and never
+    /// the current slot, at any clock reading.
+    #[test]
+    fn a_slot_whose_start_overflows_is_in_the_future() {
+        let config = Config {
+            genesis_time: 100,
+            ..Config::mainnet()
+        };
+        for slot in [1 << 63, u64::MAX] {
+            for now_ms in [0, config.genesis_time_ms(), u64::MAX] {
+                assert!(is_future_slot(&config, slot, now_ms), "{slot} {now_ms}");
+                assert!(!is_current_slot(&config, slot, now_ms), "{slot} {now_ms}");
+            }
+        }
+    }
+
+    /// An epoch whose first slot overflows a `u64` is not the current or the
+    /// previous one: its first slot must not wrap round to an early slot, nor
+    /// the epoch after `u64::MAX` to epoch 0.
+    #[test]
+    fn an_epoch_whose_start_overflows_is_never_current_or_previous() {
+        let config = Config {
+            genesis_time: 0,
+            ..Config::mainnet()
+        };
+        // In epoch 0.
+        let now_ms = slot_start_ms(&config, 1);
+        // The first epoch whose first slot is past `u64::MAX`.
+        let wrapping = u64::MAX / preset::slots_per_epoch() + 1;
+        for epoch in [wrapping, u64::MAX] {
+            assert!(!is_within_epoch(&config, epoch, now_ms), "{epoch}");
+            assert!(
+                !is_current_or_previous_epoch(&config, epoch, now_ms),
+                "{epoch}"
+            );
+        }
+        assert!(is_current_or_previous_epoch(&config, 0, now_ms));
     }
 
     #[test]

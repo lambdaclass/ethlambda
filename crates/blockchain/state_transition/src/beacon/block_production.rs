@@ -330,7 +330,9 @@ pub fn pack_attestations(state: &BeaconState, candidates: Vec<Attestation>) -> V
 
 /// One attestation over every committee in `group`, which shares one
 /// `AttestationData`: their aggregation bits concatenated in committee order,
-/// and their signatures aggregated.
+/// and their signatures aggregated. electra's `compute_on_chain_aggregate`,
+/// so `None` when the signatures add up to the point at infinity, which the
+/// block must not carry (consensus-specs #5906).
 fn merge_committees(group: Vec<(u64, Attestation)>) -> Option<Attestation> {
     let data = group.first()?.1.data;
     let total: usize = group.iter().map(|(_, a)| a.aggregation_bits.len()).sum();
@@ -351,7 +353,7 @@ fn merge_committees(group: Vec<(u64, Attestation)>) -> Option<Attestation> {
     Some(Attestation {
         aggregation_bits,
         data,
-        signature: bls::aggregate(&signatures).ok()?,
+        signature: bls::bls_aggregate_signatures(&signatures).ok().flatten()?,
         committee_bits,
     })
 }
@@ -1074,6 +1076,43 @@ mod tests {
             signature: bls::aggregate(&signatures).unwrap(),
             committee_bits,
         }
+    }
+
+    /// One committee's single-member aggregate over the default data, with
+    /// `signature` as given.
+    fn single_member(committee: u64, signature: BlsSignature) -> Attestation {
+        let mut aggregation_bits = AggregationBits::with_length(2).unwrap();
+        aggregation_bits.set(0, true).unwrap();
+        let mut committee_bits = CommitteeBits::default();
+        committee_bits.set(committee as usize, true).unwrap();
+        Attestation {
+            aggregation_bits,
+            data: AttestationData::default(),
+            signature,
+            committee_bits,
+        }
+    }
+
+    #[test]
+    fn committees_whose_signatures_cancel_are_not_merged() {
+        let signature = sign_for(1, Root::repeat_byte(3));
+        // The sign flag flipped: the signature a key `-P` makes where `P`
+        // made `signature` (consensus-specs #5906).
+        let mut negated = signature;
+        negated.0[0] ^= 0x20;
+        assert_eq!(
+            bls::aggregate(&[signature, negated]).unwrap().0,
+            bls::G2_POINT_AT_INFINITY,
+            "the two signatures cancel"
+        );
+
+        let cancelling = vec![
+            (0, single_member(0, signature)),
+            (1, single_member(1, negated)),
+        ];
+        assert!(merge_committees(cancelling).is_none());
+        let merged = merge_committees(vec![(0, single_member(0, signature))]).unwrap();
+        assert_eq!(merged.signature, signature);
     }
 
     #[test]

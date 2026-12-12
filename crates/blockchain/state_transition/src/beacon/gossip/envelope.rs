@@ -1,17 +1,17 @@
 //! Gossip validation for the gloas `execution_payload` topic: a builder's
 //! `SignedExecutionPayloadEnvelope`, revealing the payload its bid committed to.
 //!
-//! A heze envelope goes through the same rules. Heze modifies only
-//! `verify_execution_requests_limits`, which bounds the two request lists its
-//! wider `ExecutionRequests` adds (EIP-8483); every other rule reads the
-//! envelope through the fork-tagged
+//! A heze envelope goes through the same rules: heze modifies none. The limits
+//! of the two request lists its wider `ExecutionRequests` adds (EIP-8483) are
+//! checked with gloas's request limits; every rule reads the envelope through
+//! the fork-tagged
 //! [`SignedExecutionPayloadEnvelope`](crate::beacon::containers::SignedExecutionPayloadEnvelope)
 //! and its block through accessors both forks' blocks answer.
 //!
 //! The rules are the specification's `validate_execution_payload_envelope_gossip`
-//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.0-beta.5, whose
-//! #5821, #5770 and #5802 hold the payload to its bid, its block's post-state
-//! and its own block hash), split the way [`super::column`]'s are:
+//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.0-beta.6; #5821,
+//! #5770 and #5802 hold the payload to its bid, its block's post-state and its
+//! own block hash), split the way [`super::column`]'s are:
 //! [`cheap_checks`] reads only the message, the seen cache and the store's
 //! finalized checkpoint, so the p2p actor runs it inline; [`stateful_checks`]
 //! reads the envelope's block and its post-state and verifies the signature, so
@@ -27,7 +27,9 @@
 //!   itself.
 //! - The block-independent limits (withdrawal and request counts, and no
 //!   empty transaction) run in [`cheap_checks`], so a message that no block
-//!   could make valid is never queued.
+//!   could make valid is never queued. v1.7.0-beta.6 dropped the two count
+//!   rules, whose limits decoding now enforces (consensus-specs #5642); they
+//!   stay for an envelope built in memory.
 //! - The finalized-slot `IGNORE` runs in [`cheap_checks`], ahead of the block
 //!   lookups the specification places before it. Both outcomes are `IGNORE`, so
 //!   only the metric label can differ, and an envelope too old to matter is
@@ -129,7 +131,7 @@ pub fn cheap_checks(
 
 /// `verify_execution_requests_limits` over the envelope's own requests:
 /// gloas's four bounds at either fork, and at heze the two registration
-/// lists' as well.
+/// lists' as well. Redundant with decoding since consensus-specs #5642.
 fn requests_within_limits(envelope: &SignedExecutionPayloadEnvelope) -> bool {
     match envelope {
         SignedExecutionPayloadEnvelope::Gloas(envelope) => {
@@ -429,9 +431,9 @@ mod tests {
             base_fee_per_gas: Default::default(),
             block_hash: Default::default(),
             transactions: Default::default(),
-            withdrawals: vec![withdrawal(); withdrawals]
-                .try_into()
-                .expect("progressive lists are unbounded"),
+            // Unchecked, so a test can build one past the limit.
+            withdrawals: libssz_types::ProgressiveList::from(vec![withdrawal(); withdrawals])
+                .into(),
             blob_gas_used: 0,
             excess_blob_gas: 0,
             block_access_list: Default::default(),
@@ -469,9 +471,13 @@ mod tests {
         let store = store(0);
         let mut envelope = gloas_envelope(5, 0);
         envelope.message.execution_requests.builder_exits =
-            vec![Default::default(); preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD as usize + 1]
-                .try_into()
-                .expect("progressive lists are unbounded");
+            libssz_types::ProgressiveList::from(vec![
+                Default::default();
+                preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
+                    as usize
+                    + 1
+            ])
+            .into();
         assert_eq!(
             validate(&seen_envelopes(), &store, &envelope.into()),
             Outcome::Reject(RejectReason::OperationLimit)

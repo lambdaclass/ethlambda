@@ -124,7 +124,7 @@ use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
     BeaconState, Checkpoint, SignedBeaconBlock, SignedExecutionPayloadEnvelope, altair, bellatrix,
-    capella, deneb, electra, fulu, gloas, phase0,
+    capella, deneb, electra, fulu, gloas, heze, phase0,
 };
 use ethlambda_state_transition::beacon::fast_confirmation::{
     self, FastConfirmationStore, FastConfirmationVariables,
@@ -140,7 +140,7 @@ use libssz::SszDecode;
 use libssz_types::SszList;
 use libtest_mimic::Trial;
 
-use super::{Case, collect_all_handlers, heze_is_out_of_scope, lean_is_not_a_fixture_fork, preset};
+use super::{Case, collect_all_handlers, lean_is_not_a_fixture_fork, preset};
 
 // ---------------------------------------------------------------------------
 // `steps.yaml` deserialization
@@ -369,7 +369,10 @@ pub(super) fn decode_anchor_block(case: &Case) -> Result<SignedBeaconBlock, Stri
             message: decode(case, "anchor_block")?,
             signature: Default::default(),
         })),
-        ForkName::Heze => heze_is_out_of_scope("fork_choice"),
+        ForkName::Heze => Ok(SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+            message: decode(case, "anchor_block")?,
+            signature: Default::default(),
+        })),
         ForkName::Lean => lean_is_not_a_fixture_fork("fork_choice"),
     }
 }
@@ -397,8 +400,10 @@ fn decode_attestation(case: &Case, name: &str) -> Result<fork_choice::Attestatio
         | ForkName::Bellatrix
         | ForkName::Capella
         | ForkName::Deneb => Ok(fork_choice::Attestation::Phase0(decode(case, name)?)),
-        ForkName::Gloas => Ok(fork_choice::Attestation::Gloas(decode(case, name)?)),
-        ForkName::Heze => heze_is_out_of_scope("fork_choice"),
+        // Heze keeps gloas's attestation container.
+        ForkName::Gloas | ForkName::Heze => {
+            Ok(fork_choice::Attestation::Gloas(decode(case, name)?))
+        }
         ForkName::Lean => lean_is_not_a_fixture_fork("fork_choice"),
     }
 }
@@ -418,8 +423,10 @@ fn decode_attester_slashing(
         | ForkName::Bellatrix
         | ForkName::Capella
         | ForkName::Deneb => Ok(fork_choice::AttesterSlashing::Phase0(decode(case, name)?)),
-        ForkName::Gloas => Ok(fork_choice::AttesterSlashing::Gloas(decode(case, name)?)),
-        ForkName::Heze => heze_is_out_of_scope("fork_choice"),
+        // Heze keeps gloas's attester slashing container.
+        ForkName::Gloas | ForkName::Heze => {
+            Ok(fork_choice::AttesterSlashing::Gloas(decode(case, name)?))
+        }
         ForkName::Lean => lean_is_not_a_fixture_fork("fork_choice"),
     }
 }
@@ -1289,9 +1296,9 @@ fn check_fast_confirmation(
 }
 
 /// `get_safe_execution_block_hash` (bellatrix `fast-confirmation.md`, modified
-/// by gloas), read off the confirmed block: its own payload's hash, or under
-/// gloas its bid's `parent_block_hash`, since only a confirmed block's parent
-/// payload is safe. The node's own version (`ethlambda-blockchain`'s
+/// by gloas), read off the confirmed block: its own payload's hash, or from
+/// gloas on its bid's `parent_block_hash`, since only a confirmed block's
+/// parent payload is safe. The node's own version (`ethlambda-blockchain`'s
 /// `beacon_payloads`) also clamps the block to the head's chain, which the
 /// specification's does not.
 fn safe_execution_block_hash(store: &Store, confirmed_root: Root) -> Result<Root, String> {
@@ -1299,14 +1306,9 @@ fn safe_execution_block_hash(store: &Store, confirmed_root: Root) -> Result<Root
         .get_signed_block(&confirmed_root)
         .map_err(|err| format!("reading the confirmed block: {err}"))?
         .ok_or("the confirmed block is not in the store")?;
-    match &block {
-        SignedBeaconBlock::Gloas(inner) => Ok(inner
-            .message
-            .body
-            .signed_execution_payload_bid
-            .message
-            .parent_block_hash),
-        _ => block
+    match block.execution_payload_bid() {
+        Some(bid) => Ok(bid.parent_block_hash),
+        None => block
             .execution_block_hash()
             .ok_or_else(|| "a pre-bellatrix block has no safe execution block hash".to_string()),
     }

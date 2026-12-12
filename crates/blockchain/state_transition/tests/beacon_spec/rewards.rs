@@ -53,7 +53,7 @@ use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::SszList;
 use libtest_mimic::Trial;
 
-use super::{collect_all_handlers, heze_is_out_of_scope, lean_is_not_a_fixture_fork, preset};
+use super::{collect_all_handlers, lean_is_not_a_fixture_fork, preset};
 
 /// One component's reward and penalty per validator, as the fixtures encode it.
 ///
@@ -136,14 +136,15 @@ fn components(
         // alike (EIP-7688). That read access is all
         // `altair_helpers::get_flag_index_deltas`/
         // `get_inactivity_penalty_deltas` ever need; see that accessor's own
-        // doc.
+        // doc. Heze keeps gloas's lists, so it reuses the list as well.
         ForkName::Altair
         | ForkName::Bellatrix
         | ForkName::Capella
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Fulu
-        | ForkName::Gloas => vec![
+        | ForkName::Gloas
+        | ForkName::Heze => vec![
             (
                 "source_deltas",
                 altair_helpers::get_flag_index_deltas(state, TIMELY_SOURCE_FLAG_INDEX),
@@ -161,7 +162,6 @@ fn components(
                 altair_helpers::get_inactivity_penalty_deltas(state, config),
             ),
         ],
-        ForkName::Heze => heze_is_out_of_scope("rewards"),
         ForkName::Lean => lean_is_not_a_fixture_fork("rewards"),
     };
 

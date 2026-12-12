@@ -1,9 +1,11 @@
 //! A hand-built heze chain, for the tests that follow one: an anchor, and
 //! signed blocks with their payload envelopes on top of it.
 //!
-//! The specification's vectors for today's heze do not exist yet (the `heze`
-//! tree at the pinned release is an older heze), so the gossip rules, fork
-//! choice and the chain actor are tested against blocks built here instead.
+//! These chains came first, while the specification shipped no vectors for
+//! today's heze (they arrived with v1.7.0-beta.6, and run in
+//! `tests/beacon_spec`), and they still test what no vector does: the gossip
+//! rules, fork choice and the chain actor against blocks built here, carrying
+//! PQ registration requests.
 //! Every signature is real, every block's state root is its post-state's,
 //! and every envelope is the one its block's bid commits to, block hash
 //! included, so what is built here passes the same checks a peer's would.
@@ -631,9 +633,8 @@ mod tests {
             .message
             .body
             .parent_execution_requests
-            .builder_pq_registrations = vec![Default::default(); too_many]
-            .try_into()
-            .expect("progressive lists are unbounded");
+            .builder_pq_registrations =
+            libssz_types::ProgressiveList::from(vec![Default::default(); too_many]).into();
         assert_eq!(
             gossip::block::cheap_checks(
                 &seen_blocks(),
@@ -646,9 +647,7 @@ mod tests {
 
         let mut envelope = first.envelope.as_heze().unwrap().clone();
         envelope.message.execution_requests.builder_pq_registrations =
-            vec![Default::default(); too_many]
-                .try_into()
-                .expect("progressive lists are unbounded");
+            libssz_types::ProgressiveList::from(vec![Default::default(); too_many]).into();
         assert_eq!(
             gossip::envelope::cheap_checks(&seen_envelopes(), &store, &envelope.into()),
             Err(Outcome::Reject(RejectReason::OperationLimit))

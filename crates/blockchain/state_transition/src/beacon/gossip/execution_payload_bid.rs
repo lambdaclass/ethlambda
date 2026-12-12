@@ -3,7 +3,7 @@
 //! of building its own payload.
 //!
 //! The rules are the specification's `validate_execution_payload_bid_gossip`
-//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.0-beta.5),
+//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.0-beta.6),
 //! split like [`super::envelope`]:
 //! [`cheap_checks`] reads only the message, the market's seen state and the
 //! clock, so the p2p actor runs it inline; [`stateful_checks`] reads cached
@@ -851,11 +851,11 @@ mod tests {
         let scene = scene();
         let limit = scene.store.config().max_blobs_per_block(1) as usize;
         let at_limit = scene.signed(|bid| {
-            bid.blob_kzg_commitments = vec![KzgCommitment([0; 48]); limit].into();
+            bid.blob_kzg_commitments = vec![KzgCommitment([0; 48]); limit].try_into().unwrap();
         });
         assert_eq!(cheap(&scene, &at_limit), Ok(()));
         let over = scene.signed(|bid| {
-            bid.blob_kzg_commitments = vec![KzgCommitment([0; 48]); limit + 1].into();
+            bid.blob_kzg_commitments = vec![KzgCommitment([0; 48]); limit + 1].try_into().unwrap();
         });
         assert_eq!(
             cheap(&scene, &over),

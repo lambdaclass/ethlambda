@@ -387,6 +387,17 @@ pub const BUILDER_INDEX_FLAG: u64 = 1 << 40;
 /// builder.
 pub const BUILDER_INDEX_SELF_BUILD: u64 = u64::MAX;
 
+/// Fork choice's `payload_timeliness` trusts the PTC's view of a payload's
+/// timeliness, either way, once more than `PTC_SIZE //
+/// PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR` of its votes agree (gloas
+/// `fork-choice.md`; a denominator since consensus-specs #5974, which replaced
+/// the preset-sized `PAYLOAD_TIMELY_THRESHOLD`).
+pub const PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR: u64 = 2;
+/// The `payload_data_availability` counterpart of
+/// [`PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR`]: equal to it, and kept apart since
+/// the two answer different questions.
+pub const DATA_AVAILABILITY_THRESHOLD_DENOMINATOR: u64 = 2;
+
 /// Numerator of the fraction of a bid's value a builder's payment must clear
 /// before `settle_builder_payment` pays it out in full rather than partially.
 pub const BUILDER_PAYMENT_THRESHOLD_NUMERATOR: u64 = 6;

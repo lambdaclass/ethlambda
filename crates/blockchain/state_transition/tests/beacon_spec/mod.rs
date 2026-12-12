@@ -160,15 +160,11 @@ pub fn case_config(case: &Case) -> Config {
 /// right function, since that mapping is specific to each runner; only the gate
 /// is one line.
 ///
-/// Heze is past it although its state transition is written
-/// (`stf::heze`): [`ForkName`] models the fork, so its directory parses and
-/// its cases are reported as ignored. What keeps the gate at gloas is the
-/// fixtures. The `heze` tree of the pinned release (`v1.7.0-beta.5`) is not
-/// the heze this crate follows: at that release heze still carried EIP-7805's
-/// inclusion lists and had no EIP-8483, so its states and blocks do not even
-/// decode as today's containers. Moving this constant needs a release that
-/// ships today's heze, and each runner's heze mapping with it.
-pub const HIGHEST_IMPLEMENTED_FORK: ForkName = ForkName::Gloas;
+/// Heze is the last fork [`ForkName`] models, so every fork directory the
+/// pinned release ships is in scope. Its `heze` tree is the heze this crate
+/// follows from `v1.7.0-beta.6` on: EIP-7805's inclusion lists moved back to a
+/// feature fork (consensus-specs #5927) and EIP-8483 moved in (#5933).
+pub const HIGHEST_IMPLEMENTED_FORK: ForkName = ForkName::Heze;
 
 /// The root of the extracted fixture tree.
 ///
@@ -430,12 +426,12 @@ fn read_dir_sorted(path: &Path) -> Vec<fs::DirEntry> {
 ///
 /// Empty today. `gloas` and then `heze` moved out of this list once
 /// [`ForkName`] gained their variants, since their directories now parse and
-/// their cases fall under [`HIGHEST_IMPLEMENTED_FORK`]'s ordinary out-of-scope
-/// handling ([`Case::in_scope`]) instead of this one. At `v1.7.0-beta.5` the
-/// release ships no directory under either preset tree that `ForkName::parse`
-/// does not know: no in-flight-EIP directory (`eipNNNN`) remains, unlike at
-/// `v1.6.1`, where `eip7805` was one. A release after consensus-specs #5927
-/// ships `eip7805` again, and that directory belongs here.
+/// their cases fall under [`HIGHEST_IMPLEMENTED_FORK`]'s gate
+/// ([`Case::in_scope`]) instead of this one. At `v1.7.0-beta.6` the release
+/// ships no directory under either preset tree that `ForkName::parse` does not
+/// know: no in-flight-EIP directory (`eipNNNN`) remains, `eip7805` included,
+/// although consensus-specs #5927 made EIP-7805 a feature fork again. A release
+/// that ships that directory needs it named here.
 ///
 /// Naming it is not bookkeeping for its own sake. A directory [`ForkName::parse`]
 /// does not recognize is how [`collect`] skips a fork, and that skip is *silent*
@@ -466,23 +462,6 @@ pub fn lean_is_not_a_fixture_fork(handler: &str) -> ! {
     unreachable!(
         "ForkName::Lean reached the {handler} fixture handler; \
          a case's fork is parsed from a directory name, and lean is not one"
-    )
-}
-
-/// Panics: a heze case reached a runner.
-///
-/// [`ForkName::Heze`] is past [`HIGHEST_IMPLEMENTED_FORK`], so [`case_trial`]
-/// reports every heze case as ignored and no runner is called for one. Each
-/// runner's match on a case's fork still needs an arm for it; this is that
-/// arm, named rather than a catch-all for the reason
-/// [`lean_is_not_a_fixture_fork`] gives. When the gate moves to heze, each of
-/// these arms becomes that runner's own heze mapping, and the compiler lists
-/// them once this function is removed.
-#[cold]
-#[track_caller]
-pub fn heze_is_out_of_scope(handler: &str) -> ! {
-    unreachable!(
-        "ForkName::Heze reached the {handler} fixture handler;          heze is past HIGHEST_IMPLEMENTED_FORK, so its cases are ignored before any runner runs"
     )
 }
 

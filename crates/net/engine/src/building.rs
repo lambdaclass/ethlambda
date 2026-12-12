@@ -305,8 +305,12 @@ impl TryFrom<GetPayloadV6Response> for BuiltGloasPayload {
                 .map_err(|_| decode("extraData exceeds MAX_EXTRA_DATA_BYTES"))?,
             base_fee_per_gas: parse_uint256(&payload.base_fee_per_gas)?,
             block_hash: H256(parse_fixed(&payload.block_hash)?),
-            transactions: transactions.into(),
-            withdrawals: withdrawals.into(),
+            transactions: transactions
+                .try_into()
+                .map_err(|_| decode("transactions exceed MAX_TRANSACTIONS_PER_PAYLOAD"))?,
+            withdrawals: withdrawals
+                .try_into()
+                .map_err(|_| decode("withdrawals exceed MAX_WITHDRAWALS_PER_PAYLOAD"))?,
             blob_gas_used: parse_quantity(&payload.blob_gas_used)?,
             excess_blob_gas: parse_quantity(&payload.excess_blob_gas)?,
             block_access_list: parse_data(block_access_list)?.into(),

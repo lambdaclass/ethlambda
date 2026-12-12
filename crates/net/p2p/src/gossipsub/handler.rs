@@ -1543,9 +1543,9 @@ mod tests {
     #[tokio::test]
     async fn a_far_future_sidecar_is_ignored() {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
-        // `saturating_mul` in `is_future_slot` turns this into `u64::MAX`
-        // regardless of `slot_duration_ms`, putting the slot's start
-        // unreachably far beyond any real clock.
+        // `is_future_slot` compares it with the clock's own slot, which no
+        // real clock brings anywhere near `u64::MAX`, so its start time is
+        // never computed.
         let sidecar = valid_shaped_sidecar(u64::MAX, 0);
         let payload = sidecar.to_ssz();
 

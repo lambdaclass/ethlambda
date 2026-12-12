@@ -2140,7 +2140,7 @@ mod tests {
             amount: constants::FULL_EXIT_REQUEST_AMOUNT,
         };
         let requests = ExecutionRequests {
-            withdrawals: vec![full_exit].into(),
+            withdrawals: vec![full_exit].try_into().unwrap(),
             ..Default::default()
         };
 

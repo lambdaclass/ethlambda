@@ -96,8 +96,8 @@
 //! column sampling. The container is unchanged in shape. What changed is
 //! `kzg_proofs`: it carries one proof per *cell* rather than one per blob, so
 //! its element count is `CELLS_PER_EXT_BLOB` times larger and its SSZ list
-//! limit is `FIELD_ELEMENTS_PER_EXT_BLOB * MAX_BLOB_COMMITMENTS_PER_BLOCK`
-//! rather than `MAX_BLOB_COMMITMENTS_PER_BLOCK`.
+//! limit is `CELLS_PER_EXT_BLOB * MAX_BLOB_COMMITMENTS_PER_BLOCK` rather than
+//! `MAX_BLOB_COMMITMENTS_PER_BLOCK`.
 //!
 //! The limit is where reusing one type for both forks goes wrong, and it is
 //! worth being precise about when. An SSZ list's limit bounds how many
@@ -137,15 +137,14 @@ pub type BlobKzgProofs = SszList<KzgProof, { preset::MAX_BLOB_COMMITMENTS_PER_BL
 
 /// One proof per *cell*, as fulu produces them under EIP-7594.
 ///
-/// The limit is `FIELD_ELEMENTS_PER_EXT_BLOB * MAX_BLOB_COMMITMENTS_PER_BLOCK`,
-/// which is the bound `CellKZGProofs` carries in the fulu validator guide. It
-/// is far larger than the count any real block holds (`CELLS_PER_EXT_BLOB` per
-/// blob, so 768 for six blobs) because an SSZ limit bounds the type, not the
-/// value.
-pub type CellKzgProofs = SszList<
-    KzgProof,
-    { preset::FIELD_ELEMENTS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK },
->;
+/// The limit is `CELLS_PER_EXT_BLOB * MAX_BLOB_COMMITMENTS_PER_BLOCK`, which
+/// is the bound `CellKZGProofs` carries in the fulu validator guide
+/// (consensus-specs #5911): a proof per cell of as many blobs as a block can
+/// commit to. It is far larger than the count any real block holds
+/// (`CELLS_PER_EXT_BLOB` per blob, so 768 for six blobs) because an SSZ limit
+/// bounds the type, not the value.
+pub type CellKzgProofs =
+    SszList<KzgProof, { preset::CELLS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;
 
 pub type Blobs = SszList<Blob, { preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;
 
@@ -927,6 +926,22 @@ pub fn empty_blob() -> Blob {
 
 #[cfg(test)]
 mod tests {
+    /// `CellKZGProofs` holds one proof per cell of at most
+    /// `MAX_BLOB_COMMITMENTS_PER_BLOCK` blobs (consensus-specs #5911), and a
+    /// list one longer does not decode.
+    #[test]
+    fn cell_kzg_proofs_are_bounded_by_cells_not_field_elements() {
+        let limit = preset::CELLS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK;
+        assert_eq!(CellKzgProofs::new().max_capacity(), limit);
+        let proof = [0xc0u8; 48];
+        let over = proof.repeat(limit + 1);
+        assert!(CellKzgProofs::from_ssz_bytes(&over).is_err());
+        assert_eq!(
+            CellKzgProofs::from_ssz_bytes(&over[48..]).unwrap().len(),
+            limit
+        );
+    }
+
     use super::*;
     use ethlambda_types::beacon::primitives::HashTreeRoot as _;
 

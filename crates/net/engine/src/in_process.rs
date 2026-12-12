@@ -762,8 +762,15 @@ mod tests {
                 gloas::Transaction::from(transaction_bytes(1)),
                 gloas::Transaction::from(transaction_bytes(2)),
             ]
-            .into(),
-            withdrawals: deneb.withdrawals.iter().cloned().collect::<Vec<_>>().into(),
+            .try_into()
+            .unwrap(),
+            withdrawals: deneb
+                .withdrawals
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap(),
             blob_gas_used: deneb.blob_gas_used,
             excess_blob_gas: deneb.excess_blob_gas,
             block_access_list: block_access_list.into(),

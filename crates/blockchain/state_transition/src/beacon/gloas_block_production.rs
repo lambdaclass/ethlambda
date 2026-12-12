@@ -76,6 +76,16 @@ use ethlambda_types::beacon::{
 pub type ProposalRequests = heze::ExecutionRequests;
 
 /// `requests` as gloas's container, for a gloas block or envelope.
+/// `items` as the bounded list a container field holds. Past the list's
+/// limit the value would not decode anywhere else, so building one is the
+/// specification's failed assertion, as constructing it would be there.
+fn bounded<C, T>(items: Vec<T>, limit: &'static str) -> Result<C>
+where
+    C: TryFrom<Vec<T>>,
+{
+    C::try_from(items).map_err(|_| Error::SpecAssert(limit))
+}
+
 fn gloas_requests(requests: &ProposalRequests) -> Result<ExecutionRequests> {
     requests.to_gloas().ok_or(Error::SpecAssert(
         "a gloas payload carries no post-quantum registration request",
@@ -308,7 +318,8 @@ pub fn pack_payload_attestations(
 /// The committee is `get_ptc(state, slot)`, so `state` must be within the
 /// window that function reads (the slot's epoch, the one after it, or one
 /// past `state`'s). Votes for another slot are skipped, and an aggregate that
-/// does not verify against `state` is dropped. The order is the data roots',
+/// does not verify against `state` is dropped, one at the point at infinity
+/// before it is verified (`bls_aggregate_signatures`, consensus-specs #5906). The order is the data roots',
 /// not a ranking: callers that must cap the count sort by seats themselves.
 pub fn aggregate_payload_attestations(
     state: &BeaconState,
@@ -355,7 +366,7 @@ pub fn aggregate_payload_attestations(
             let attestation = PayloadAttestation {
                 aggregation_bits,
                 data,
-                signature: bls::aggregate(&signatures).ok()?,
+                signature: bls::bls_aggregate_signatures(&signatures).ok().flatten()?,
             };
             let indexed = get_indexed_payload_attestation(state, &attestation, config).ok()?;
             is_valid_indexed_payload_attestation(state, &indexed).then_some((seats, attestation))
@@ -405,8 +416,11 @@ pub fn gloas_data_column_sidecars(
             }
             Ok(gloas::DataColumnSidecar {
                 index: column_index as u64,
-                column: column.into(),
-                kzg_proofs: kzg_proofs.into(),
+                column: bounded(column, "len(column) <= MAX_BLOB_COMMITMENTS_PER_BLOCK")?,
+                kzg_proofs: bounded(
+                    kzg_proofs,
+                    "len(kzg_proofs) <= MAX_BLOB_COMMITMENTS_PER_BLOCK",
+                )?,
                 slot,
                 beacon_block_root,
             })
@@ -462,23 +476,35 @@ impl Operations {
     /// slashings converted to gloas's `AttesterSlashing`.
     fn into_gloas_lists(
         self,
-    ) -> (
+    ) -> Result<(
         gloas::ProposerSlashings,
         gloas::AttesterSlashings,
         gloas::VoluntaryExits,
         gloas::BlsToExecutionChanges,
-    ) {
+    )> {
         let attester_slashings: Vec<gloas::AttesterSlashing> = self
             .attester_slashings
             .iter()
             .map(gloas::AttesterSlashing::from)
             .collect();
-        (
-            self.proposer_slashings.into(),
-            attester_slashings.into(),
-            self.voluntary_exits.into(),
-            self.bls_to_execution_changes.into(),
-        )
+        Ok((
+            bounded(
+                self.proposer_slashings,
+                "len(proposer_slashings) <= MAX_PROPOSER_SLASHINGS",
+            )?,
+            bounded(
+                attester_slashings,
+                "len(attester_slashings) <= MAX_ATTESTER_SLASHINGS_ELECTRA",
+            )?,
+            bounded(
+                self.voluntary_exits,
+                "len(voluntary_exits) <= MAX_VOLUNTARY_EXITS",
+            )?,
+            bounded(
+                self.bls_to_execution_changes,
+                "len(bls_to_execution_changes) <= MAX_BLS_TO_EXECUTION_CHANGES",
+            )?,
+        ))
     }
 }
 
@@ -511,7 +537,7 @@ fn assemble_block(
     options: stf::block::BlockProcessingOptions,
 ) -> Result<(ProposedBlock, BeaconState)> {
     let (proposer_slashings, attester_slashings, voluntary_exits, bls_to_execution_changes) =
-        parts.operations.into_gloas_lists();
+        parts.operations.into_gloas_lists()?;
     let slot = state.slot();
     let proposer_index = get_beacon_proposer_index(state)?;
     // `process_slots` filled the header's state root on the way out of the
@@ -531,12 +557,18 @@ fn assemble_block(
                 graffiti: parts.graffiti,
                 proposer_slashings,
                 attester_slashings,
-                attestations: parts.attestations.into(),
+                attestations: bounded(
+                    parts.attestations,
+                    "len(attestations) <= MAX_ATTESTATIONS_ELECTRA",
+                )?,
                 voluntary_exits,
                 sync_aggregate: parts.sync_aggregate,
                 bls_to_execution_changes,
                 signed_execution_payload_bid: parts.signed_bid,
-                payload_attestations: parts.payload_attestations.into(),
+                payload_attestations: bounded(
+                    parts.payload_attestations,
+                    "len(payload_attestations) <= MAX_PAYLOAD_ATTESTATIONS",
+                )?,
                 parent_execution_requests: gloas_requests(&parts.parent_execution_requests)?,
                 ..BeaconBlockBody::empty()
             };
@@ -557,12 +589,18 @@ fn assemble_block(
                 graffiti: parts.graffiti,
                 proposer_slashings,
                 attester_slashings,
-                attestations: parts.attestations.into(),
+                attestations: bounded(
+                    parts.attestations,
+                    "len(attestations) <= MAX_ATTESTATIONS_ELECTRA",
+                )?,
                 voluntary_exits,
                 sync_aggregate: parts.sync_aggregate,
                 bls_to_execution_changes,
                 signed_execution_payload_bid: parts.signed_bid,
-                payload_attestations: parts.payload_attestations.into(),
+                payload_attestations: bounded(
+                    parts.payload_attestations,
+                    "len(payload_attestations) <= MAX_PAYLOAD_ATTESTATIONS",
+                )?,
                 parent_execution_requests: parts.parent_execution_requests,
             };
             let mut block = heze::BeaconBlock {
@@ -726,7 +764,10 @@ pub fn assemble_gloas_block(
         slot: state.slot(),
         value: 0,
         execution_payment: 0,
-        blob_kzg_commitments: inputs.blob_kzg_commitments.into(),
+        blob_kzg_commitments: bounded(
+            inputs.blob_kzg_commitments,
+            "len(blob_kzg_commitments) <= MAX_BLOB_COMMITMENTS_PER_BLOCK",
+        )?,
         execution_requests_root,
     };
     let parts = BodyParts {
@@ -920,7 +961,7 @@ pub mod test_support {
             base_fee_per_gas: Uint256::from_u128(7),
             block_hash: ExecutionBlockHash::repeat_byte(0x22),
             transactions: Default::default(),
-            withdrawals: inputs.withdrawals.clone().into(),
+            withdrawals: inputs.withdrawals.clone().try_into().unwrap(),
             blob_gas_used: 0,
             excess_blob_gas: 0,
             block_access_list: Default::default(),
@@ -1385,7 +1426,8 @@ mod gloas_block_production_tests {
             address: Default::default(),
             amount: 1,
         }]
-        .into();
+        .try_into()
+        .unwrap();
         let produced = assemble_gloas_block(
             &state,
             GloasBlockInputs {
@@ -1618,7 +1660,9 @@ mod gloas_block_production_tests {
     #[test]
     fn a_gloas_request_list_round_trips_and_a_malformed_one_is_refused() {
         let requests = ExecutionRequests {
-            builder_exits: vec![gloas::BuilderExitRequest::default()].into(),
+            builder_exits: vec![gloas::BuilderExitRequest::default()]
+                .try_into()
+                .unwrap(),
             ..Default::default()
         };
         let list = stf::gloas::get_execution_requests_list(&requests);
@@ -1637,14 +1681,19 @@ mod gloas_block_production_tests {
     #[test]
     fn a_heze_request_list_round_trips_and_gloas_refuses_its_kinds() {
         let requests = ProposalRequests {
-            builder_exits: vec![gloas::BuilderExitRequest::default()].into(),
+            builder_exits: vec![gloas::BuilderExitRequest::default()]
+                .try_into()
+                .unwrap(),
             validator_pq_registrations: vec![heze::ValidatorPqRegistrationRequest {
                 source_address: Default::default(),
                 validator_pubkey: Default::default(),
                 pq_data: [7; 72],
             }]
-            .into(),
-            builder_pq_registrations: vec![heze::BuilderPqRegistrationRequest::default()].into(),
+            .try_into()
+            .unwrap(),
+            builder_pq_registrations: vec![heze::BuilderPqRegistrationRequest::default()]
+                .try_into()
+                .unwrap(),
             ..Default::default()
         };
         let list = stf::heze::get_execution_requests_list(&requests);
@@ -1864,7 +1913,8 @@ mod bid_assembly_tests {
                 source_address,
                 pubkey,
             }]
-            .into(),
+            .try_into()
+            .unwrap(),
             ..Default::default()
         };
         // The builder's execution address is `index + 1` repeated.

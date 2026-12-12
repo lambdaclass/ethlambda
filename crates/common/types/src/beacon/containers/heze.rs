@@ -40,6 +40,7 @@ use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::ProgressiveList;
 
 use super::altair::{SyncAggregate, SyncCommittee};
+use super::deneb::VersionedHashes;
 use super::fulu::ProposerLookahead;
 use super::gloas::{
     Attestations, AttesterSlashings, BlsToExecutionChanges, BuilderDepositRequests,
@@ -55,6 +56,8 @@ use super::shared::{
     JustificationBits, ProgressiveBalances, ProgressiveValidators, RandaoMixes, Slashings,
     StateRoots,
 };
+use crate::beacon::bounded_progressive::BoundedProgressiveList;
+use crate::beacon::preset::{self, Const};
 use crate::beacon::primitives::{
     BlsPubkey, BlsSignature, Bytes32, Epoch, ExecutionAddress, ExecutionBlockHash, Gwei, Root,
     Slot, ValidatorIndex, WithdrawalIndex,
@@ -79,17 +82,20 @@ pub type PqData = [u8; 72];
 /// builders do not contribute to RANDAO.
 pub type BuilderPqData = [u8; 36];
 
-/// The validator PQ registration requests of one execution payload. At most
-/// `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`, which the list does
-/// not enforce: it is progressive, so the bound is checked where the requests
-/// are read.
-pub type ValidatorPqRegistrationRequests = ProgressiveList<ValidatorPqRegistrationRequest>;
+/// The validator PQ registration requests of one execution payload, at most
+/// `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`.
+pub type ValidatorPqRegistrationRequests = BoundedProgressiveList<
+    ValidatorPqRegistrationRequest,
+    Const<{ preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD as usize }>,
+>;
 /// The registered validator PQ material, at most one entry per validator.
 pub type ValidatorPqRegistrations = ProgressiveList<ValidatorPqRegistration>;
-/// The builder PQ registration requests of one execution payload. At most
-/// `MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`, checked like the
-/// validator list's bound.
-pub type BuilderPqRegistrationRequests = ProgressiveList<BuilderPqRegistrationRequest>;
+/// The builder PQ registration requests of one execution payload, at most
+/// `MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`.
+pub type BuilderPqRegistrationRequests = BoundedProgressiveList<
+    BuilderPqRegistrationRequest,
+    Const<{ preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD as usize }>,
+>;
 /// The registered builder PQ material, at most one entry per builder.
 pub type BuilderPqRegistrations = ProgressiveList<BuilderPqRegistration>;
 
@@ -271,6 +277,18 @@ impl From<super::gloas::ExecutionRequests> for ExecutionRequests {
             builder_pq_registrations: Default::default(),
         }
     }
+}
+
+/// What a node hands its execution engine to validate a revealed payload:
+/// gloas's request, carrying heze's wider [`ExecutionRequests`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, SszEncode, SszDecode, HashTreeRoot)]
+#[ssz(progressive_container)]
+pub struct NewPayloadRequest {
+    pub execution_payload: ExecutionPayload,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub versioned_hashes: VersionedHashes,
+    pub parent_beacon_block_root: Root,
+    pub execution_requests: ExecutionRequests,
 }
 
 /// Gloas's envelope, carrying heze's wider [`ExecutionRequests`].

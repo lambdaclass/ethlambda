@@ -150,11 +150,14 @@ fn cheap_checks_gloas(
     Ok(())
 }
 
-/// `verify_block_body_operation_limits` (`specs/gloas/p2p-interface.md`, and
-/// heze's, which only drops the `deposits` rule with the field).
+/// `verify_block_body_operation_limits` (`specs/gloas/p2p-interface.md`
+/// before v1.7.0-beta.6, and heze's, which only drops the `deposits` rule
+/// with the field).
 ///
-/// Gloas's operation lists are progressive, so unlike every earlier fork's
-/// they carry no bound of their own and decoding does not enforce it.
+/// consensus-specs #5642 (v1.7.0-beta.6) dropped this rule: the limits are
+/// now the list types' own, which decoding enforces, so a message off the
+/// wire always passes it. Kept for a value built in memory, which the types
+/// do not bound.
 fn body_operations_within_limits(body: &Operations<'_>) -> bool {
     body.proposer_slashings.len() <= preset::MAX_PROPOSER_SLASHINGS
         && body.attester_slashings.len() <= preset::MAX_ATTESTER_SLASHINGS_ELECTRA
@@ -473,15 +476,18 @@ mod tests {
                 .expect("a deposit proof has the contract tree's depth plus one roots"),
             data: Default::default(),
         };
-        with_deposit.deposits = vec![deposit]
-            .try_into()
-            .expect("progressive lists are unbounded");
+        // Past `Deposits`' limit of zero, so built unchecked: decoding
+        // refuses it.
+        with_deposit.deposits = libssz_types::ProgressiveList::from(vec![deposit]).into();
         assert!(!body_operations_within_limits(&(&with_deposit).into()));
 
         let mut too_many_exits = body.clone();
-        too_many_exits.voluntary_exits = vec![Default::default(); preset::MAX_VOLUNTARY_EXITS + 1]
-            .try_into()
-            .expect("progressive lists are unbounded");
+        too_many_exits.voluntary_exits =
+            libssz_types::ProgressiveList::from(vec![
+                Default::default();
+                preset::MAX_VOLUNTARY_EXITS + 1
+            ])
+            .into();
         assert!(!body_operations_within_limits(&(&too_many_exits).into()));
     }
 
@@ -509,10 +515,13 @@ mod tests {
         assert!(execution_requests_within_limits(&(&requests).into()));
 
         let mut too_many = requests;
-        too_many.builder_exits =
-            vec![Default::default(); preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD as usize + 1]
-                .try_into()
-                .expect("progressive lists are unbounded");
+        too_many.builder_exits = libssz_types::ProgressiveList::from(vec![
+            Default::default();
+            preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
+                as usize
+                + 1
+        ])
+        .into();
         assert!(!execution_requests_within_limits(&(&too_many).into()));
     }
 

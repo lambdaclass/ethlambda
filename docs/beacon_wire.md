@@ -277,16 +277,16 @@ a committee casts one, and an envelope that arrived may still wait on its
 columns or the execution client. The vote itself is not queued (a MAY). Gloas is a followed fork, so a block at
 a gloas slot that fails to decode is REJECTed like one at any other followed
 fork; `unsupported_fork` is kept for a fork the node does not follow
-(`ForkName::is_followed`), none today. A gloas aggregate's aggregation bits are
-an unbounded progressive bitlist, so one longer than electra's type bound is
-REJECTed first, reading its length without expanding it, since expanding is
-what the seen-set check does before any other.
+(`ForkName::is_followed`), none today. A gloas aggregate's aggregation bits
+are progressive, with `MAX_VALIDATORS_PER_SLOT` enforced at decode
+(consensus-specs #5642). The explicit length check before expanding them
+also covers values built in memory.
 
-EIP-7688 makes the lists of four gloas messages progressive, which have no SSZ
-limit, so `gloas/p2p-interface.md` gives their byte bounds as numbers instead:
+Gloas's progressive collections have SSZ limits, and `gloas/p2p-interface.md`
+also gives four messages byte bounds:
 `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE`, `MAX_ATTESTER_SLASHING_SIZE` and
 `MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE` (preset values, each the largest
-encoding of the bounded type it replaces) and
+encoding of the corresponding bounded message) and
 `compute_max_data_column_sidecar_size` (the largest blob count in the schedule).
 On a gloas digest's topic, a payload whose snappy header declares more bytes
 than its bound is REJECTed (`oversized`) before it is decompressed
@@ -332,7 +332,7 @@ the fulu specification asks for neither.
 `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
 `bls_to_execution_change` are validated in p2p like aggregates, by
 `gossip::operations`: the specification's `validate_*_gossip` functions
-(consensus-specs v1.7.0-beta.5), run against the fork-choice head's post-state
+(consensus-specs v1.7.0-beta.6), run against the fork-choice head's post-state
 as it is, with no state advance and no `process_*`. The seen records (the
 first valid exit or credential change per validator, proposer slashing per
 proposer, and the validators an attester slashing slashes) live in
@@ -341,18 +341,16 @@ operation a block already included and a peer re-gossips is IGNOREd rather than
 REJECTed. An attester slashing's range and slashability checks run before its
 BLS checks. What Accepts goes into `Store::operation_pool`, which block
 production packs from, fulu and gloas blocks alike (see
-[rpc.md](./rpc.md#validator-endpoints)). The rules run against an electra, fulu
-or gloas head; an older head IGNOREs (`state_unavailable`). Gloas changes none
-of the four rules, only the attester slashing's container: EIP-7688 makes
-`IndexedAttestation` progressive, which changes its merkle root and drops the
-indices' SSZ bound, but no field and no byte of the encoding. An
-`attester_slashing` payload is decoded in the container of its topic digest's
-fork, not the fork of its votes' slot (evidence about an old vote is still the
-current fork's payload type), then held in electra's shape by the rules, the
-pool and block production. Every valid gloas slashing fits that shape, since
-gloas's `is_valid_indexed_attestation` bounds the indices by
-`MAX_VALIDATORS_PER_SLOT` as electra's container does; one that does not is
-REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
+[rpc.md](./rpc.md#validator-endpoints)). The rules run against an electra, fulu,
+gloas or heze head; an older head IGNOREs (`state_unavailable`). Gloas changes
+none of the four rules, only the attester slashing's container: EIP-7688 makes
+`IndexedAttestation` progressive, which changes its merkle root, but no field
+and no byte of the encoding. Its indices retain the `MAX_VALIDATORS_PER_SLOT`
+bound, enforced at decode (consensus-specs #5642). An `attester_slashing`
+payload is decoded in the container of its topic digest's fork, not the fork
+of its votes' slot (evidence about an old vote is still the current fork's
+payload type), then held in electra's shape by the rules, the pool and block
+production. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
 (`no_consumer`). Publishing sends the same bytes under any digest from electra
 on.
 
@@ -1332,7 +1330,7 @@ yet:
 | Piece | Where | What it does |
 | --- | --- | --- |
 | Attached validators | `ethlambda_network_api::AttachedValidators`, filled by the Beacon API | Every index named to `beacon_committee_subscriptions` (aggregator or not) and `prepare_beacon_proposer`, with the epoch it was last named in. One not named again for `EXPIRY_EPOCHS` (2) epochs stops counting, so a detached validator client stops raising custody |
-| Requirement | `das::get_validators_custody_requirement` | Off the latest finalized state's effective balances, as the specification says, once an epoch. Not the head's: the record never falls, so a raise read off a branch that is later reorged out would stay for good. The p2p actor (`beacon::validator_custody::refresh`) starts the run; the computation goes to a `spawn_blocking` task (`compute`), which takes the effective balances from the fork choice's `JustifiedBalances` snapshot for the finalized checkpoint when it is cached (it keeps the last 8 epoch boundaries) and otherwise reads the state that snapshot is built from, whose rebuild would stall the actor: `fork_choice::checkpoint_state`, the checkpoint block's post-state advanced to its epoch's first slot, not the post-state itself, which is an epoch behind when that slot was empty and may hold other effective balances, so the count recorded for a checkpoint does not depend on what was cached; a panic there reports the run unavailable. The outcome comes back as `ValidatorCustodyComputed` (`finish`). An unreadable state retries the run at the next slot. With no attached validator in the registry there is no requirement at all, not the floor of 8: a plain follower is never raised. Indices the state does not know are skipped |
+| Requirement | `das::get_validators_custody_requirement` | Off the latest finalized state's effective balances, as the specification says, once an epoch. Not the head's: the record never falls, so a raise read off a branch that is later reorged out would stay for good. The p2p actor (`beacon::validator_custody::refresh`) starts the run; the computation goes to a `spawn_blocking` task (`compute`), which takes the effective balances from the fork choice's `JustifiedBalances` snapshot for the finalized checkpoint when it is cached (it keeps the last 8 epoch boundaries) and otherwise reads the state that snapshot is built from, whose rebuild would stall the actor: `fork_choice::checkpoint_state`, the checkpoint block's post-state advanced to its epoch's first slot, not the post-state itself, which is an epoch behind when that slot was empty and may hold other effective balances, so the count recorded for a checkpoint does not depend on what was cached; a panic there reports the run unavailable. The outcome comes back as `ValidatorCustodyComputed` (`finish`). An unreadable state retries the run at the next slot. With no attached validators there is no requirement at all, not the floor of 8: a plain follower is never raised. Indices the state does not know add no balance but still count as attached, so a nonempty attached set requires at least the floor (consensus-specs #5918) |
 | Highest count | `Store::raise_validator_custody_count`, metadata key `validator_custody_count` | Only ever raised. Absent in an older directory, which reads as nothing recorded; `DB_VERSION` did not change |
 | Startup | `beacon::startup_custody` in the binary | Custodies and advertises the larger of `--custody-group-count` and the recorded count. The record is the validators' requirement alone, so the flag stays the operator's floor above it |
 | Runtime | `beacon::validator_custody::apply` | Raises `MetaData` v3's `custody_group_count` (and `/eth/v1/node/identity`'s copy), under a new sequence number, up to the startup count's `sampling_size`: groups the node already subscribes to, stores, requires for availability and serves. At the default count that is 8, all one attached validator requires. A requirement past it is recorded and warned about; the next start applies it |

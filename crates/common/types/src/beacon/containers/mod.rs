@@ -1942,7 +1942,8 @@ impl SignedAggregateAndProof {
     /// The length of the aggregation bitfield, read without expanding it.
     ///
     /// For callers that must bound the bitfield before anything iterates it:
-    /// gloas's is unbounded by its type.
+    /// gloas's type bounded it only when decoded (consensus-specs #5642), not
+    /// when built in memory.
     pub fn aggregation_bits_len(&self) -> usize {
         match self {
             Self::Phase0(signed) => signed.message.aggregate.aggregation_bits.len(),

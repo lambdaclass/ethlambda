@@ -41,7 +41,7 @@ use ethlambda_types::{
     beacon::{
         containers::{
             BeaconState, SignedBeaconBlock,
-            gloas::{self, PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage},
+            gloas::{PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage},
         },
         fork::ForkName,
         primitives::{BlsPubkey, Epoch, Slot, ValidatorIndex},
@@ -554,7 +554,9 @@ async fn get_pool_payload_attestations(
     };
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let response = match Encoding::from_accept(accept) {
-        Encoding::Ssz => ssz_response(gloas::PayloadAttestations::from(data).to_ssz()),
+        // The whole pool, not a block's `PayloadAttestations`, so not bounded
+        // by `MAX_PAYLOAD_ATTESTATIONS`.
+        Encoding::Ssz => ssz_response(libssz_types::ProgressiveList::from(data).to_ssz()),
         Encoding::Json => crate::json_response(serde_json::json!({
             "version": fork.as_str(),
             "data": data,
@@ -1487,7 +1489,10 @@ mod tests {
         assert_eq!(ssz.status, StatusCode::OK);
         assert_eq!(ssz.headers["eth-consensus-version"], "gloas");
         let decoded =
-            <gloas::PayloadAttestations as libssz::SszDecode>::from_ssz_bytes(&ssz.body).unwrap();
+            <libssz_types::ProgressiveList<PayloadAttestation> as libssz::SszDecode>::from_ssz_bytes(
+                &ssz.body,
+            )
+            .unwrap();
         assert_eq!(decoded.len(), 2);
         assert_eq!(serde_json::to_value(&decoded[1]).unwrap(), data[1]);
 

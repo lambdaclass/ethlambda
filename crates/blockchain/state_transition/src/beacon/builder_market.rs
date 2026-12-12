@@ -524,7 +524,7 @@ pub mod test_support {
             })
             .collect();
         let execution_requests = gloas::ExecutionRequests {
-            builder_exits: builder_exits.into(),
+            builder_exits: builder_exits.try_into().unwrap(),
             ..Default::default()
         };
         gloas::ExecutionPayloadEnvelope {

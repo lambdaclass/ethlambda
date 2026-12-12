@@ -1267,8 +1267,8 @@ pub(crate) mod tests {
     /// The mainnet preset with every fork through gloas active from genesis,
     /// as the gloas fork choice fixtures that carry no `config.yaml` of their
     /// own are run. Never a later fork: with heze pulled back to genesis too,
-    /// every slot of these cases would be a heze slot, which the node does not
-    /// follow and the fixtures do not claim to be.
+    /// every slot of these gloas cases would be a heze slot, which the
+    /// fixtures do not claim to be.
     fn fixture_config() -> Config {
         ForkName::ALL
             .into_iter()
@@ -1347,8 +1347,9 @@ pub(crate) mod tests {
         (node.root, node.payload_status)
     }
 
-    /// A heze chain through the actor, on blocks built by hand (the
-    /// specification has no vectors for today's heze): a block, a child on its
+    /// A heze chain through the actor, on blocks built by hand (the heze fixture
+    /// vectors run in the state transition crate, not through the actor): a
+    /// block, a child on its
     /// payload that is held until the envelope arrives, and the envelope,
     /// which is heze's container and carries a registration request. The
     /// child's state is where the request takes effect.

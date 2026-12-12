@@ -24,14 +24,14 @@
 //!
 //! # Which specification text
 //!
-//! The containers follow consensus-specs `5b3e787519`, the commit
-//! hegota-devnet-0 names. The rules here follow `master` two commits later
-//! (`bfc0d92d6f`), which is what the next pre-release is cut from:
-//! consensus-specs #5975 lets a validator with `0x01` credentials register
-//! (`5b3e787519` required `0x02`), and #5642 moved the request lists' bounds
-//! from assertions in `apply_parent_execution_payload` into the list types.
-//! The lists here are progressive lists that enforce no bound, so the
-//! assertions stay, which rejects exactly the blocks the bounded types would.
+//! The containers and the rules follow consensus-specs `v1.7.0-beta.6`, whose
+//! heze fixtures this crate passes: #5980's 72- and 36-byte PQ material,
+//! #5975's registration for a validator with `0x01` credentials, #5956's
+//! replacement of the rest of a validator's material under its own key, and
+//! #5978's swap-and-pop removal. #5642 moved the request lists' bounds from
+//! assertions in `apply_parent_execution_payload` into the list types, which
+//! decoding enforces (`bounded_progressive`). The assertions stay, as a check
+//! on lists built in memory, which the types do not bound.
 
 use libssz::SszEncode as _;
 
@@ -908,7 +908,8 @@ mod tests {
             validator_pubkey: BlsPubkey([9; 48]),
             pq_data: pq_data(1, 1),
         }]
-        .into();
+        .try_into()
+        .unwrap();
         assert!(run(pre_fork, gloas_root, &with_registration).is_err());
         let mut with_registration = requests.clone();
         with_registration.builder_pq_registrations = vec![heze::BuilderPqRegistrationRequest {
@@ -916,7 +917,8 @@ mod tests {
             builder_pubkey: BlsPubkey([9; 48]),
             pq_data: [1; 36],
         }]
-        .into();
+        .try_into()
+        .unwrap();
         assert!(run(pre_fork, gloas_root, &with_registration).is_err());
     }
 
@@ -960,7 +962,7 @@ mod tests {
 
         let limit = preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD as usize;
         let mut requests = heze::ExecutionRequests {
-            validator_pq_registrations: vec![validator_request.clone(); limit].into(),
+            validator_pq_registrations: vec![validator_request.clone(); limit].try_into().unwrap(),
             ..Default::default()
         };
         apply(&requests).unwrap();
@@ -969,7 +971,7 @@ mod tests {
 
         let limit = preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD as usize;
         let mut requests = heze::ExecutionRequests {
-            builder_pq_registrations: vec![builder_request(1); limit].into(),
+            builder_pq_registrations: vec![builder_request(1); limit].try_into().unwrap(),
             ..Default::default()
         };
         apply(&requests).unwrap();

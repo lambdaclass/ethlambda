@@ -419,9 +419,10 @@ actual_slot = finalized_slot + 1 + relative_index
     the balances come from the fork choice's `JustifiedBalances` snapshot for the
     finalized checkpoint when cached, else the state it is built from (`checkpoint_state`,
     advanced to the epoch's first slot, so both agree), which may need a rebuild, hence off
-    the actor; the outcome returns as `ValidatorCustodyComputed`). None with no attached validator in the registry, so a
-    plain follower is never raised to 8. It records the highest count in `Metadata`
-    (`Store::raise_validator_custody_count`, never lowered).
+    the actor; the outcome returns as `ValidatorCustodyComputed`). None with no attached
+    validators, so a plain follower is never raised to 8. Unknown indices add no balance
+    but still require the validator custody floor (consensus-specs #5918). It records the
+    highest count in `Metadata` (`Store::raise_validator_custody_count`, never lowered).
     `beacon::startup_custody` starts the node at the larger of `--custody-group-count` and
     that record. **The custody set is fixed per process** (`BeaconWire::custody_columns`, the
     chain actor's, rpc's `CustodyColumns`): at runtime only `MetaData` v3's
@@ -433,13 +434,13 @@ actual_slot = finalized_slot + 1 + relative_index
     record is written just before the chain actor spawns, so a failed start leaves it alone
   - `voluntary_exit`, `proposer_slashing`, `attester_slashing` and `bls_to_execution_change`
     validate in p2p like aggregates (`gossip::operations`, against the unadvanced head state,
-    which must be electra, fulu or gloas) and feed `Store::operation_pool`; the attestation
-    pool is in `Store` too. Both are in memory, and block production (fulu and gloas, bid
+    which must be electra, fulu, gloas or heze) and feed `Store::operation_pool`; the attestation
+    pool is in `Store` too. Both are in memory, and block production (fulu and later, bid
     blocks included) packs the operation pool through `pack_operations`. A gloas attester
-    slashing has electra's fields and SSZ bytes; its progressive `IndexedAttestation` changes
-    only the merkle root and the index bound. So it is decoded by the topic digest's fork,
+    slashing has electra's fields, SSZ bytes and index bound; its progressive
+    `IndexedAttestation` changes the merkle root. So it is decoded by the topic digest's fork,
     held in electra's shape everywhere (`BeaconOperation`), published in those same bytes
-    and converted to gloas's container only for the gloas body
+    and converted to gloas's container for a gloas or heze body
 - **Req/Resp**: Status, BlocksByRoot, BlocksByRange (snappy frame compression + varint length)
   - Beacon adds `beacon_blocks_by_{range,root}/2` alongside its Status/Ping/MetaData/Goodbye set.
     Both serve from the checkpoint-anchored store, and `build_status` advertises it
@@ -597,7 +598,7 @@ bumped no `DB_VERSION`. The ignored-keys warning names what no modelled fork
 carries: `INCLUSION_LIST_DUE_BPS` and EIP-7805's other keys. `GAS_LIMIT_SCHEDULE` (EIP-8261) is a `Config` field
 served on `/eth/v1/config/spec` and stored in a `Metadata` row of its own
 (`config_gas_limit_schedule`), not in `Metadata["config"]`'s encoding, where it
-takes zero bytes. `MIN_TRANSACTION_GAS` (consensus-specs v1.7.0-beta.5) is
+takes zero bytes. `MIN_TRANSACTION_GAS` (consensus-specs v1.7.0-beta.6) is
 stored the same way (`config_min_transaction_gas`). That is the pattern for every `Config` key added after
 `DB_VERSION` 7 (`CONFIG_ROWS` in `store.rs`): no version bump, and a directory
 that predates the key resumes, with a beacon resume adding the config file's
@@ -743,7 +744,7 @@ existing once per chain.
   fork timeline. `Lean` is declared *last* so the derived `Ord` puts it after
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
 - **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
-  `containers/heze.rs` has its containers at consensus-specs `5b3e787519`,
+  `containers/heze.rs` has its containers at consensus-specs `v1.7.0-beta.6`,
   with #5980's post-quantum material sizes (72 bytes for a validator, 36 for a
   builder, the first 36 unique)
   (EIP-8015, EIP-8365, EIP-8483): the state and block body without the eth1
@@ -789,8 +790,8 @@ existing once per chain.
     has no schedule to ask).
   - `beacon::heze_test_chain` (`test-utils` feature) builds a signed heze
     chain by hand: an anchor, blocks and their envelopes, real signatures
-    and block hashes. It is what the gossip, fork choice and chain actor
-    tests use while the specification has no vectors for today's heze.
+    and block hashes. The gossip, fork choice and chain actor tests use it
+    alongside the pinned release's heze fixtures.
 - **The preset is a runtime choice, one per process** (`beacon::preset`), like
   Lighthouse's or Teku's: one binary and one image run mainnet and a
   minimal-preset devnet alike. `ethlambda beacon` selects its network's
@@ -801,7 +802,7 @@ existing once per chain.
   later select of the other preset fails rather than mixing container shapes,
   so a startup path that reads a preset value before selecting fails loudly.
   - Values both presets share stay constants (`preset::MAX_ATTESTATIONS`),
-    each compile-asserted equal in both (`shared!`). The 29 they disagree on
+    each compile-asserted equal in both (`shared!`). Values they disagree on
     are functions (`preset::slots_per_epoch()`, `per_preset!`); `mainnet::`
     and `minimal::` keep every literal. A value that starts to differ in a
     spec release breaks the build at its `shared!` assertion and has to move.
@@ -827,6 +828,17 @@ existing once per chain.
   Gloas's big containers and most lists are progressive (EIP-7688), in
   `containers/gloas.rs`, with their own `SignedBeaconBlock::Gloas` body; a
   progressive container has no fixed depth.
+  `crates/common/types/src/beacon/bounded_progressive.rs` supplies
+  `BoundedProgressiveList` and `BoundedProgressiveBitlist`: consensus-specs
+  #5642's limits are enforced on SSZ and JSON input without changing the
+  progressive roots, and #5979's `ssz_limit` cases check them. Lists with
+  `LIMIT = None` stay unbounded. Appending or wrapping a libssz value is
+  unchecked, so values built in memory still need their callers' limits.
+- PTC vote thresholds use `constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR`
+  and `constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR`, both 2
+  (consensus-specs #5974). Fork choice requires more than
+  `preset::ptc_size()` divided by the corresponding denominator in matching
+  votes; the old preset-sized threshold values are gone.
 - **`beacon::primitives::Root` *is* `primitives::H256`**, not a second 32-byte
   hash converted at the boundary, and `beacon::primitives::HashTreeRoot`
   re-exports lean's convenience trait rather than declaring its own. The
@@ -884,7 +896,7 @@ existing once per chain.
 
 ## Beacon Chain STF (`crates/blockchain/state_transition/src/beacon/`)
 
-The **Ethereum Beacon Chain** consensus specs (phase0 through gloas), a different
+The **Ethereum Beacon Chain** consensus specs (phase0 through heze), a different
 protocol from the Lean consensus the rest of this repo implements, live in the
 `beacon` module of `ethlambda-state-transition` beside lean's own state
 transition. The module holds the *behavior* (state transition, fork choice,
@@ -940,7 +952,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   choice's `verified_attesting_indices`/`attesting_indices` already work this
   way; block processing does not yet). Until then, a fixture generated with
   BLS ignored (`bls_setting: 2`, whose blocks carry stub signatures) is
-  reported as ignored by name instead of run; at v1.7.0-beta.5 that is every
+  reported as ignored by name instead of run; at v1.7.0-beta.6 that is every
   `fast_confirmation` case.
 - Every fixture case is its own test, named `<runner>/<fork>/<handler>/<suite>/<case>`,
   so a failure names the case and not the suite around it. The spec binary
@@ -948,7 +960,8 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   known once the fixture tree is walked. A substring filter selects a whole
   suite or one case: `cargo test -p ethlambda-state-transition --test
   beacon_spec_tests --features beacon-spec-tests -- electra/attester_slashing`.
-- Fixtures: `make consensus-spec-tests`, pinned to a `consensus-specs` release.
+- Fixtures: `make consensus-spec-tests`, pinned to consensus-specs
+  `v1.7.0-beta.6` (`Makefile`: `CONSENSUS_SPEC_TESTS_VERSION ?= v1.7.0-beta.6`).
   The tree is stamped with the version *and* the configs it holds, so changing
   either wipes and re-downloads rather than leaving the old cases in place and
   silently green, or marking a partial tree complete.
@@ -995,21 +1008,24 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   `IndexMut` for `ProgressiveList` (#37, an unmerged PR branch head for now).
   This module needs the `SszList` commit (#33) for the same reason, and gloas's
   progressive lists need #37.
-- **Status:** all eight forks phase0 through gloas have containers, fork
+- **Status:** all nine forks phase0 through heze have containers, fork
   upgrades, state transitions, and epoch processing, and every fixture case
-  that is not ignored passes on both presets at the pinned consensus-specs
-  release. The counts live in the Status section of
-  [`docs/beacon_stf.md`](docs/beacon_stf.md), so they are kept in one place.
+  that is not ignored passes on both presets at consensus-specs
+  `v1.7.0-beta.6`. `make test-beacon-minimal` passes 60,062 tests (10,245
+  heze); `make test-beacon-mainnet` passes 10,656 (1,629 heze), including
+  both `--lib` suites. Both have 0 failures. The breakdown lives in the
+  Status section of [`docs/beacon_stf.md`](docs/beacon_stf.md).
   Fork choice is fixture-verified too, including bellatrix's terminal-PoW
-  validation, deneb's and fulu's data availability, and gloas's payload-aware
-  suites.
+  validation, deneb's and fulu's data availability, and gloas's and heze's
+  payload-aware suites.
 - **Heze** is gloas with three EIPs, and its state transition is the gloas
-  code plus what they change, in `stf/heze.rs` and `upgrade_to_heze`. It is
-  covered by unit tests only: the pinned release's `heze` fixtures are an
-  older heze, so `HIGHEST_IMPLEMENTED_FORK` stays at gloas. Gossip runs gloas's
-  rules on a heze block and envelope (heze modifies none), plus the two
-  registration request lists' limits; the engine is asked about a heze payload
-  with `engine_newPayloadV5` and request types `0x05`/`0x06` in the list.
+  code plus what they change, in `stf/heze.rs` and `upgrade_to_heze`. Its
+  fixtures run across the consensus spec runners:
+  `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`. Gossip runs gloas's rules
+  on a heze block and envelope, with the two registration request lists'
+  limits enforced at decode and checked for values built in memory; the
+  engine is asked about a heze payload with `engine_newPayloadV5` and
+  request types `0x05`/`0x06` in the list.
   - The gloas block and epoch code runs on both forks' states through
     `helpers::gloas::gloas_state`/`gloas_state_ref`, which hand out the
     gloas-family view (`containers::GloasFamily`), not a `gloas::BeaconState`.
@@ -1030,8 +1046,8 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     in `process_consolidation_request`, and in `process_builder_exit_request`
     (`helpers::mutators::remove_{validator,builder}_pq_registration`, which do
     nothing before heze).
-  - The rules follow consensus-specs `master` at `bfc0d92d6f`: a validator
-    with `0x01` credentials may register (#5975), and may replace the rest of
+  - The rules follow consensus-specs `v1.7.0-beta.6`: a validator with
+    `0x01` credentials may register (#5975), and may replace the rest of
     its material under its own key (#5956).
 - **Gloas** lives in `stf/gloas.rs`, `stf/epoch/gloas.rs`, `helpers/gloas.rs`,
   the gloas section of `fork_choice.rs`, and `containers/gloas.rs` in
@@ -1252,13 +1268,11 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   out of scope), `networking/gossip_*` cases outside what the node validates
   (every fork's cases for topics it has no validator for, cases from forks a
   validated topic's rules do not cover per `validated_forks`, and the vectors
-  in `SKIPPED`, which assume a bad-block cache), cases generated with BLS
+  in `SKIPPED`, which assume a bad-block cache), and cases generated with BLS
   ignored (`bls_setting: 2`, every `fast_confirmation` case at
-  v1.7.0-beta.5; see the signature-checks bullet above), and the `heze`
-  fixture tree. `heze` parses as a `ForkName` and is past
-  `HIGHEST_IMPLEMENTED_FORK`, so each of its cases is reported as ignored;
-  the tree at v1.7.0-beta.5 is also an older heze than `containers/heze.rs`
-  follows. `UNMODELED_FORKS` is empty, and
+  v1.7.0-beta.6; see the signature-checks bullet above).
+  `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`, so heze's cases run under
+  the same exclusions. `UNMODELED_FORKS` is empty, and
   `fixture_forks/every_directory_is_accounted_for` fails on any fork directory
   that is neither parseable nor listed, so a new fork forces a decision.
 - A fixture case with no `post` state asserts the input must be **rejected**. That

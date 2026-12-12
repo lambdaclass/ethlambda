@@ -787,7 +787,8 @@ mod tests {
         let root_2 = extend_chain(&mut store, gloas_block(2, root_1, hash(1)));
         let root_3 = extend_chain(&mut store, gloas_block(3, root_2, hash(2)));
         let mut oversized = test_support::gloas_envelope(root_1, 1, hash(1));
-        oversized.message.payload.transactions = vec![vec![0u8; MAX_PAYLOAD_SIZE].into()].into();
+        oversized.message.payload.transactions =
+            vec![vec![0u8; MAX_PAYLOAD_SIZE].into()].try_into().unwrap();
         assert!(!fits_one_chunk(oversized.to_ssz().len()));
         store.insert_verified_payload(1, &oversized.into());
         let sendable = vec![
