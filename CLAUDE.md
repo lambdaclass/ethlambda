@@ -115,7 +115,7 @@ it. `test-node` also runs the benchmark smoke test
 
 `ci.yml`'s `detect-changes` job skips every CI job for a pull request or merge
 group whose changed files are all documentation or repository metadata
-(`docs/**`, `theme/**`, `book.toml`, `**/*.md`, `LICENSE`, `**/.gitignore`,
+(`docs/**`, `theme/**`, `book.toml`, `**/*.md`, `LICENSE-*`, `**/.gitignore`,
 `.claude/**`; the list lives in `.github/actions/detect-changes`). That rests on
 nothing in a build or a test reading those paths. A crate that starts to (a
 `#![doc = include_str!("../README.md")]`, a test that loads a `.md` fixture, a
