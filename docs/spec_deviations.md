@@ -652,7 +652,12 @@ the root of the state's latest block header.
   the one the header committed to, and every stored state's envelope would fail.
   `compute_state_root` returns the cached value only while the state is still
   at that block's slot and the field is set, and hashes otherwise, so both
-  shapes give the same root.
+  shapes give the same root. The cache stays internal: the state-serving HTTP
+  endpoints use `BeaconState::to_canonical_ssz` for SSZ and
+  `BeaconState::canonical_json` for beacon JSON to clear
+  `latest_block_header.state_root` in the encoding only while
+  `state.slot == latest_block_header.slot`, so external consumers see the
+  canonical specification state.
 - **Equivalence:** the same check, on both kinds of state.
 
 ## The attestation deadline takes the epoch that picks the fork's rule

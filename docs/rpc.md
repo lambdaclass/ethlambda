@@ -143,7 +143,7 @@ file rather than a compile-time constant, so a node on an 8-second network repor
 
 ### `GET /lean/v0/states/finalized`
 
-SSZ-encoded `State` at the latest finalized checkpoint (`Content-Type: application/octet-stream`). The served state has its `latest_block_header.state_root` zeroed to match the canonical post-state representation the state transition produces, so checkpoint-sync peers reconstruct an identical state root. See [Checkpoint Sync](./checkpoint_sync.md).
+SSZ-encoded `State` at the latest finalized checkpoint (`Content-Type: application/octet-stream`), served in its canonical post-state representation through `BeaconState::to_canonical_ssz` without cloning the state. The encoding zeros `latest_block_header.state_root` only while `state.slot == latest_block_header.slot`, so checkpoint-sync peers reconstruct the state root committed to by the block. When `state.slot > latest_block_header.slot`, the root filled by `process_slot` is part of the canonical state and is preserved. See [Checkpoint Sync](./checkpoint_sync.md).
 
 ### `GET /lean/v0/blocks/finalized`
 
@@ -961,6 +961,16 @@ JSON here follows the Beacon API's own encoding, which is **not** the lean
 surface's: every integer is a quoted decimal string, byte strings are
 `0x`-prefixed hex, and `Uint256` is quoted decimal rather than hex. Errors are
 `{"code": ..., "message": ...}`, where the lean surface uses `{"error": ...}`.
+
+`GET /eth/v2/debug/beacon/states/{state_id}` serves the canonical post-state
+representation through `BeaconState::to_canonical_ssz` for SSZ and
+`BeaconState::canonical_json` for JSON, without cloning the state. Both
+encodings zero `latest_block_header.state_root` only while
+`state.slot == latest_block_header.slot`, so the served state's root matches
+the block's `state_root` at that slot. When
+`state.slot > latest_block_header.slot`, as at an empty epoch-boundary slot
+advanced by `process_slot`, the header's `state_root` is part of the canonical
+state and is preserved.
 
 Serving `/eth/v2/debug/beacon/states/finalized` as SSZ is what makes this client
 checkpoint-syncable from itself: it is the exact path

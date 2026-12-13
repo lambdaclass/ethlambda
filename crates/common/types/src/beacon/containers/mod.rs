@@ -41,6 +41,7 @@
 
 pub mod altair;
 pub mod bellatrix;
+mod canonical_json;
 pub mod capella;
 pub mod deneb;
 pub mod electra;
@@ -52,6 +53,7 @@ pub mod phase0;
 pub mod proposal;
 pub mod shared;
 
+pub use canonical_json::CanonicalBeaconState;
 pub use gloas_family::{GloasFamily, GloasFamilyMut};
 pub use proposal::{ExecutionPayloadEnvelope, ProposedBlock};
 pub use shared::*;
@@ -198,11 +200,14 @@ macro_rules! dispatch_block_including_lean {
 /// [`BeaconState::Lean`] is not a Beacon Chain shape. It is here so that one
 /// `BlockChainServer` can dispatch on a single state type. Every accessor that
 /// reads a *beacon* field treats it as unreachable, and the enforced boundary is
-/// the single `match` at the top of each handler. The four operations that are
-/// not beacon-specific answer it for real: [`BeaconState::fork_name`],
+/// the single `match` at the top of each handler. The operations that are not
+/// beacon-specific answer it for real: [`BeaconState::fork_name`],
 /// [`BeaconState::from_ssz`], [`BeaconState::to_ssz`] and
 /// [`BeaconState::hash_tree_root`], the last three because every variant is an
-/// SSZ container whatever chain it came from.
+/// SSZ container whatever chain it came from, plus
+/// [`BeaconState::has_cached_header_state_root`] and
+/// [`BeaconState::to_canonical_ssz`], since lean's header caches its state
+/// root under the same rule.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BeaconState {
     Phase0(phase0::BeaconState),
@@ -489,6 +494,82 @@ impl BeaconState {
         } else {
             self.hash_tree_root()
         }
+    }
+
+    /// Where `latest_block_header.state_root` sits in an encoded beacon state.
+    ///
+    /// Everything ahead of it is fixed-size and in the same place at every
+    /// fork: `slot` (8) and `fork` (16) after [`Self::SLOT_OFFSET`], then the
+    /// header's `slot` (8), `proposer_index` (8) and `parent_root` (32).
+    const HEADER_STATE_ROOT_BYTES: std::ops::Range<usize> = {
+        let start = Self::SLOT_OFFSET + 8 + 16 + 8 + 8 + 32;
+        start..start + 32
+    };
+
+    /// The same field in an encoded lean state, which opens with
+    /// `config.genesis_time` (8) and `slot` (8) before a header laid out the
+    /// same way.
+    const LEAN_HEADER_STATE_ROOT_BYTES: std::ops::Range<usize> = {
+        let start = 8 + 8 + 8 + 8 + 32;
+        start..start + 32
+    };
+
+    /// Whether `latest_block_header.state_root` holds a root this node cached
+    /// there, which the specification's own state never carries.
+    ///
+    /// `process_block_header` leaves the field zero and `process_slot` fills
+    /// it on the way out of the block's slot, so a non-zero value while the
+    /// state is still inside that slot is always a cache: the block's state
+    /// root, written at import (`beacon::fork_choice::on_block`,
+    /// `get_forkchoice_store`, and lean's `Store::init_store`) for
+    /// [`BeaconState::compute_state_root`] to read back. Past the slot the
+    /// field is the specification's own and never a cache.
+    ///
+    /// Answers for [`BeaconState::Lean`] too, whose header follows the same
+    /// rule.
+    pub fn has_cached_header_state_root(&self) -> bool {
+        let (slot, header_slot, header_state_root) = match self {
+            BeaconState::Lean(state) => {
+                let header = &state.latest_block_header;
+                (state.slot, header.slot, header.state_root)
+            }
+            beacon => {
+                let header = beacon.latest_block_header();
+                (beacon.slot(), header.slot, header.state_root)
+            }
+        };
+        slot == header_slot && !header_state_root.is_zero()
+    }
+
+    /// [`BeaconState::to_ssz`] with a cached header state root cleared (see
+    /// [`BeaconState::has_cached_header_state_root`]): the state the
+    /// specification has, whose `hash_tree_root` is the root its block
+    /// commits to. What a state handed to another client is encoded as, since
+    /// checkpoint sync checks exactly that root.
+    ///
+    /// Clears the field in the encoded bytes rather than in a copy of the
+    /// state, which on mainnet runs to hundreds of megabytes: every field
+    /// ahead of it is fixed-size, so its position is a constant. Answers for
+    /// [`BeaconState::Lean`] too, for the reason [`BeaconState::to_ssz`]
+    /// gives.
+    pub fn to_canonical_ssz(&self) -> Vec<u8> {
+        let mut bytes = self.to_ssz();
+        if self.has_cached_header_state_root() {
+            let state_root = match self {
+                BeaconState::Lean(_) => Self::LEAN_HEADER_STATE_ROOT_BYTES,
+                _ => Self::HEADER_STATE_ROOT_BYTES,
+            };
+            bytes[state_root].fill(0);
+        }
+        bytes
+    }
+
+    /// The state for a JSON response: serializes as the state itself, with a
+    /// cached header state root cleared, for the reason
+    /// [`BeaconState::to_canonical_ssz`] gives. Borrows the state rather than
+    /// copying it; see [`CanonicalBeaconState`].
+    pub fn canonical_json(&self) -> CanonicalBeaconState<'_> {
+        CanonicalBeaconState(self)
     }
 }
 
@@ -3027,6 +3108,122 @@ mod tests {
         let via_lean = crate::primitives::HashTreeRoot::hash_tree_root(&lean);
 
         assert_eq!(via_beacon.0, via_lean.0);
+    }
+
+    // --- canonical encodings ---
+
+    /// `state` inside its block's slot with that block's state root cached in
+    /// its header, the way `fork_choice::on_block` leaves a post-state, beside
+    /// the state the specification has there: the same with the root zero.
+    /// The header's other fields are distinct and non-zero, so clearing the
+    /// wrong bytes shows. `ethlambda-state-transition`'s `test_state` runs the
+    /// same checks on every fork.
+    fn cached_and_canonical(mut canonical: BeaconState) -> (BeaconState, BeaconState) {
+        let slot = canonical.slot();
+        *canonical.latest_block_header_mut() = BeaconBlockHeader {
+            slot,
+            proposer_index: 7,
+            parent_root: Root::repeat_byte(0x11),
+            state_root: Root::ZERO,
+            body_root: Root::repeat_byte(0x22),
+        };
+        let mut cached = canonical.clone();
+        cached.latest_block_header_mut().state_root = canonical.hash_tree_root();
+        (cached, canonical)
+    }
+
+    #[test]
+    fn canonical_encodings_clear_a_cached_header_root() {
+        for state in [small_fulu_state(3), small_gloas_state(3)] {
+            let (cached, canonical) = cached_and_canonical(state);
+            let fork = cached.fork_name();
+            assert!(cached.has_cached_header_state_root(), "{fork}");
+            assert!(!canonical.has_cached_header_state_root(), "{fork}");
+
+            let ssz = cached.to_canonical_ssz();
+            assert_eq!(ssz, canonical.to_ssz(), "{fork}");
+            let decoded = BeaconState::from_ssz(fork, &ssz).expect("the encoding decodes");
+            assert_eq!(
+                decoded.latest_block_header().state_root,
+                Root::ZERO,
+                "{fork}"
+            );
+            assert_eq!(
+                decoded.hash_tree_root(),
+                cached.latest_block_header().state_root,
+                "{fork}"
+            );
+
+            let json = serde_json::to_vec(&cached.canonical_json()).unwrap();
+            assert_eq!(json, serde_json::to_vec(&canonical).unwrap(), "{fork}");
+        }
+    }
+
+    /// Past its block's slot the header's root is the state's own content
+    /// (`process_slot` wrote it), so both encodings keep it.
+    #[test]
+    fn canonical_encodings_keep_a_header_root_past_its_slot() {
+        for mut state in [small_fulu_state(3), small_gloas_state(3)] {
+            let fork = state.fork_name();
+            let slot = state.slot();
+            let header = state.latest_block_header_mut();
+            header.slot = slot - 1;
+            header.state_root = Root::repeat_byte(0x33);
+            assert!(!state.has_cached_header_state_root(), "{fork}");
+
+            assert_eq!(state.to_canonical_ssz(), state.to_ssz(), "{fork}");
+            let json = serde_json::to_vec(&state.canonical_json()).unwrap();
+            assert_eq!(json, serde_json::to_vec(&state).unwrap(), "{fork}");
+        }
+    }
+
+    /// Lean's header follows the same rule at its own offset: `init_store`
+    /// caches the root, and `/lean/v0/states/finalized` serves this encoding.
+    #[test]
+    fn a_lean_states_canonical_ssz_clears_only_a_cached_header_root() {
+        let mut inner = lean_state(1_770_407_233, 1);
+        inner.slot = 5;
+        inner.latest_block_header = crate::block::BlockHeader {
+            slot: 5,
+            proposer_index: 7,
+            parent_root: Root::repeat_byte(0x11),
+            state_root: Root::ZERO,
+            body_root: Root::repeat_byte(0x22),
+        };
+        let canonical = BeaconState::Lean(inner.clone());
+        let root = canonical.hash_tree_root();
+        inner.latest_block_header.state_root = root;
+        let cached = BeaconState::Lean(inner.clone());
+        assert!(cached.has_cached_header_state_root());
+
+        let ssz = cached.to_canonical_ssz();
+        assert_eq!(ssz, canonical.to_ssz());
+        let decoded = BeaconState::from_ssz(ForkName::Lean, &ssz).expect("a lean state");
+        assert_eq!(
+            decoded.expect_lean().latest_block_header.state_root,
+            Root::ZERO
+        );
+        assert_eq!(decoded.hash_tree_root(), root);
+
+        inner.slot = 6;
+        let advanced = BeaconState::Lean(inner);
+        assert!(!advanced.has_cached_header_state_root());
+        assert_eq!(advanced.to_canonical_ssz(), advanced.to_ssz());
+    }
+
+    /// A lean state has no JSON, and the canonical wrapper refuses it with the
+    /// state's own error rather than reaching a beacon accessor, which would
+    /// panic.
+    #[test]
+    fn a_lean_states_canonical_json_is_the_states_own_error() {
+        let mut inner = lean_state(0, 1);
+        inner.latest_block_header.state_root = Root::repeat_byte(0x44);
+        let state = BeaconState::Lean(inner);
+        assert!(state.has_cached_header_state_root());
+
+        let canonical = serde_json::to_vec(&state.canonical_json()).unwrap_err();
+        let own = serde_json::to_vec(&state).unwrap_err();
+        assert_eq!(canonical.to_string(), own.to_string());
     }
 
     #[test]
