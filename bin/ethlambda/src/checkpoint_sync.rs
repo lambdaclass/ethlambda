@@ -651,13 +651,22 @@ fn verify_beacon_checkpoint_state(state: &BeaconState) -> Result<(), CheckpointS
 /// the state has advanced one slot past its own `latest_block_header` (the
 /// header still names the last block that actually existed, not the empty
 /// boundary slot), so the state's own root no longer matches what the header
-/// committed to. The header is unaffected by that advance, since
-/// `latest_block_header.state_root` is left zero only for the duration of
-/// the block's own slot and is filled in with the real root the moment the
-/// slot moves past it (`process_slot`). So the zero is substituted with the
-/// state's current root only when the header still carries the placeholder;
-/// once the slot has advanced, the header already carries the real value and
-/// that value is trusted as-is.
+/// committed to. Which `state_root` the header is checked with depends on
+/// where the state's slot sits against the header's:
+///
+/// - Same slot: the state is the block's own post-state, and the
+///   specification leaves `latest_block_header.state_root` zero for the
+///   whole slot. The root is always recomputed from the state with that
+///   field cleared, never read from it, so a provider-supplied non-zero
+///   value cannot vouch for a state whose other fields differ.
+/// - State past the header: `process_slot` filled the field in with the
+///   block's real post-state root when the slot moved on, so that
+///   historical root is the one the header carries and the block commits
+///   to. A zero there is a shape the state transition never produces, and
+///   is refused as a mismatch.
+/// - Header past the state: refused with
+///   [`CheckpointSyncError::BlockHeaderSlotExceedsState`], as
+///   [`verify_beacon_checkpoint_state`] refuses it.
 fn verify_beacon_anchor_pairing(
     state: &BeaconState,
     block: &SignedBeaconBlock,
@@ -670,8 +679,17 @@ fn verify_beacon_anchor_pairing(
     }
 
     let mut header = state.latest_block_header().clone();
-    if header.state_root == H256::ZERO {
-        header.state_root = state.hash_tree_root();
+    match state.slot().cmp(&header.slot) {
+        std::cmp::Ordering::Less => return Err(CheckpointSyncError::BlockHeaderSlotExceedsState),
+        std::cmp::Ordering::Equal => {
+            let canonical = state.to_canonical();
+            header.state_root = canonical.as_ref().unwrap_or(state).hash_tree_root();
+        }
+        std::cmp::Ordering::Greater => {
+            if header.state_root == H256::ZERO {
+                return Err(CheckpointSyncError::AnchorPairingMismatch);
+            }
+        }
     }
     if header.hash_tree_root() != block.message_hash_tree_root() {
         return Err(CheckpointSyncError::AnchorPairingMismatch);
@@ -1317,6 +1335,72 @@ mod tests {
         advance_one_empty_slot(&mut state);
 
         assert!(verify_beacon_anchor_pairing(&state, &block).is_ok());
+    }
+
+    /// Point `block` at `state_root`, the way a peer serving a forged pair
+    /// would make the block commit to whatever state it sends alongside.
+    fn commit_block_to(block: &mut SignedBeaconBlock, state_root: H256) {
+        let SignedBeaconBlock::Phase0(inner) = block else {
+            unreachable!("beacon_anchor_pair builds a phase0 signed block");
+        };
+        inner.message.state_root = state_root;
+    }
+
+    /// A state inside its block's slot may arrive with the header's
+    /// `state_root` already filled in with its real root (a node that cached
+    /// it). Recomputing the root with that field cleared gives the same
+    /// value, so the pair still passes.
+    #[test]
+    fn a_same_slot_state_with_its_real_root_cached_still_passes_pairing() {
+        let (mut state, block) = beacon_anchor_pair();
+        state.latest_block_header_mut().state_root = block.state_root();
+
+        assert!(verify_beacon_anchor_pairing(&state, &block).is_ok());
+    }
+
+    /// Inside the block's slot the header's `state_root` must be this
+    /// state's own root, so it is recomputed rather than read: a non-zero
+    /// value there cannot vouch for a state whose fields were changed.
+    #[test]
+    fn a_same_slot_state_carrying_the_authentic_root_but_altered_is_rejected() {
+        let (mut state, block) = beacon_anchor_pair();
+        state.finalized_checkpoint_mut().root = H256::repeat_byte(0xBB);
+        state.latest_block_header_mut().state_root = block.state_root();
+
+        assert!(matches!(
+            verify_beacon_anchor_pairing(&state, &block),
+            Err(CheckpointSyncError::AnchorPairingMismatch)
+        ));
+    }
+
+    /// Advancing past the block's slot fills in the header's `state_root`
+    /// (`process_slot`), so a state past its block whose header still holds
+    /// zero was never produced by the state transition, even when the block
+    /// commits to that state's own root.
+    #[test]
+    fn a_state_past_its_block_with_an_unfilled_header_root_is_rejected() {
+        let (mut state, mut block) = beacon_anchor_pair();
+        *state.slot_mut() += 1;
+        commit_block_to(&mut block, state.hash_tree_root());
+
+        assert!(matches!(
+            verify_beacon_anchor_pairing(&state, &block),
+            Err(CheckpointSyncError::AnchorPairingMismatch)
+        ));
+    }
+
+    /// A header can never lead its state, even when the block commits to
+    /// that state's root.
+    #[test]
+    fn a_header_ahead_of_its_state_is_rejected_in_pairing() {
+        let (mut state, mut block) = beacon_anchor_pair();
+        *state.slot_mut() -= 1;
+        commit_block_to(&mut block, state.hash_tree_root());
+
+        assert!(matches!(
+            verify_beacon_anchor_pairing(&state, &block),
+            Err(CheckpointSyncError::BlockHeaderSlotExceedsState)
+        ));
     }
 
     #[test]

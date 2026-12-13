@@ -1546,6 +1546,49 @@ mod tests {
         assert_eq!(body.as_ref(), expected_ssz.as_slice());
     }
 
+    /// Once a state has advanced past its block's slot, the header's
+    /// `state_root` holds the block's real post-state root, part of the
+    /// canonical state, so it is served as stored rather than cleared.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_past_its_block_keeps_the_header_root() {
+        use ethlambda_types::primitives::H256;
+        use libssz::SszEncode;
+        // Header left at slot 0 with a zero root: `init_store` fills the
+        // root in, which is what puts a non-zero value in the stored state.
+        let mut state = create_test_state();
+        state.slot = 1;
+        let backend = Arc::new(InMemoryBackend::new());
+        let store = Store::from_anchor_state(backend, state, DEFAULT_MILLISECONDS_PER_SLOT);
+
+        let finalized = store
+            .latest_finalized()
+            .expect("latest finalized checkpoint exists");
+        let stored_state = store
+            .get_state(&finalized.root)
+            .expect("expected state")
+            .unwrap();
+        let stored_state = stored_state.expect_lean();
+        assert!(stored_state.slot > stored_state.latest_block_header.slot);
+        assert_ne!(stored_state.latest_block_header.state_root, H256::ZERO);
+        let expected_ssz = stored_state.to_ssz();
+
+        let app = test_utils::test_api_router(store);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/lean/v0/states/finalized")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), expected_ssz.as_slice());
+    }
+
     mod blocks {
         use super::*;
         use ethlambda_types::{
