@@ -276,19 +276,31 @@ pub(crate) fn accepted_encoding(
 /// refusing JSON (`application/octet-stream` alone, or
 /// `application/json;q=0`) is a `406`, as RFC 9110 has it, never a JSON body
 /// the client said it cannot take.
+///
+/// Every `Accept` field line counts, joined into the one comma-separated list
+/// RFC 9110 (section 5.3) makes of repeated lines, so `octet-stream` on one
+/// line and `json` on the next allows JSON, whichever comes first.
 pub(crate) fn require_json_accept(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
-    let accept = headers
-        .get(axum::http::header::ACCEPT)
-        .map(|value| value.to_str().ok());
+    let mut lines = headers
+        .get_all(axum::http::header::ACCEPT)
+        .iter()
+        .peekable();
+    if lines.peek().is_none() {
+        return Ok(());
+    }
+    let accept = lines
+        .map(|value| value.to_str())
+        .collect::<Result<Vec<_>, _>>()
+        .map(|values| values.join(", "));
     match accept {
-        // A header that is not visible ASCII names no type JSON could match.
-        Some(None) => Err(ApiError::NotAcceptable(
+        // A line that is not visible ASCII names no type JSON could match.
+        Err(_) => Err(ApiError::NotAcceptable(
             "Accept must allow application/json",
         )),
-        Some(Some(accept)) if !crate::shared::content::accepts_json(Some(accept)) => Err(
+        Ok(accept) if !crate::shared::content::accepts_json(Some(&accept)) => Err(
             ApiError::NotAcceptable("Accept must allow application/json"),
         ),
-        Some(Some(_)) | None => Ok(()),
+        Ok(_) => Ok(()),
     }
 }
 
