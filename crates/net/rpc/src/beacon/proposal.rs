@@ -2936,7 +2936,8 @@ mod tests {
 
     /// A blinded block for `world`'s slot on its head, signed by the slot's
     /// proposer (or by `signer`, to forge it), with `graffiti` to make
-    /// distinct blocks.
+    /// distinct blocks. Its payload carries the slot's timestamp, which
+    /// gossip's rules check.
     fn signed_blinded(
         world: &BuilderWorld,
         graffiti: u8,
@@ -2946,6 +2947,12 @@ mod tests {
         let proposer = get_beacon_proposer_index(&world.state).unwrap();
         let mut body = electra::BeaconBlockBody::empty();
         body.graffiti = Bytes32::repeat_byte(graffiti);
+        body.execution_payload.timestamp =
+            ethlambda_state_transition::beacon::stf::bellatrix::compute_timestamp_at_slot(
+                &world.state,
+                world.slot,
+                &world.store.config(),
+            );
         let block = electra::BeaconBlock {
             slot: world.slot,
             proposer_index: proposer,
