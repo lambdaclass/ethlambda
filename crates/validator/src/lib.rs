@@ -645,15 +645,21 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     }
     let context = Arc::new(context);
 
+    // Wherever PQ is scheduled, keys loaded or not: a key the keymanager API
+    // imports is prepared on the same thread, after the ones loaded here.
+    let vrf_trees = (pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH).then(|| {
+        VrfTrees::start(
+            config.validators_dir.clone(),
+            config.vrf_state_url.clone(),
+            beacon_node.clone(),
+        )
+    });
     if let Some(validator_pubkeys) = vrf_startup {
         prepare_bottom_trees(clock.clone(), current_slot);
-        if !validator_pubkeys.is_empty() {
-            prepare_vrf_trees(
-                validator_pubkeys,
-                config.validators_dir.clone(),
-                config.vrf_state_url.clone(),
-                beacon_node.clone(),
-            );
+        if !validator_pubkeys.is_empty()
+            && let Some(vrf_trees) = &vrf_trees
+        {
+            vrf_trees.prepare(validator_pubkeys);
         }
     }
 
@@ -734,6 +740,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             clock: clock.clone(),
             definitions_unflushed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             protection: protection.clone(),
+            vrf_trees: vrf_trees.clone(),
         };
         let router = http_api::router(context, token);
         let listener = tokio::net::TcpListener::bind(address)
@@ -912,8 +919,10 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             // Read from the schedule held now, which the previous epoch's
             // lookahead filled for an epoch's first slot, so they need nothing
             // from the refresh below, and taken out of `duties` so the refresh
-            // can hold it while the duties run.
-            let slot_duties = withhold_uncleared(&context, slot, duties.at_slot(slot, epoch));
+            // can hold it while the duties run. A withheld duty still counts
+            // against its committee's length (see `cleared_slot_duties`).
+            let (slot_duties, conflicting) =
+                cleared_slot_duties(&context, slot, duties.at_slot(slot, epoch));
             let committee = duties.ptc_at_slot(slot, epoch);
             let sync_duties = duties.sync_at_slot(slot);
 
@@ -958,6 +967,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                     &clock,
                     slot,
                     &slot_duties,
+                    &conflicting,
                     &committee,
                     &sync_duties,
                     &store,
@@ -1118,6 +1128,28 @@ fn withhold_uncleared(
         );
     }
     cleared
+}
+
+/// The attester duties of `slot` doppelganger protection lets act
+/// ([`withhold_uncleared`]), and the committees that `duties`, the withheld
+/// ones too, give more than one length
+/// ([`crate::aggregation::conflicting_committees`]), which are not aggregated
+/// for.
+///
+/// Compared before any duty is withheld: a withheld duty can be the one with
+/// the right length, and the cleared aggregator's the wrong one, whose
+/// aggregate no node accepts and whose signature at PQ spends the one leaf
+/// its aggregator has for the slot.
+fn cleared_slot_duties(
+    context: &SigningContext,
+    slot: ethlambda_types::beacon::primitives::Slot,
+    duties: Vec<crate::beacon_node::dto::AttesterDutyDto>,
+) -> (
+    Vec<crate::beacon_node::dto::AttesterDutyDto>,
+    std::collections::BTreeSet<u64>,
+) {
+    let conflicting = crate::aggregation::conflicting_committees(slot, &duties);
+    (withhold_uncleared(context, slot, duties), conflicting)
 }
 
 /// How long the keymanager gets to finish its requests in flight once the
@@ -1283,6 +1315,7 @@ async fn serve_slot_duties<B: BeaconNodeApi>(
     clock: &SlotClock,
     slot: u64,
     slot_duties: &[crate::beacon_node::dto::AttesterDutyDto],
+    conflicting: &std::collections::BTreeSet<u64>,
     committee: &[crate::beacon_node::dto::PtcDutyDto],
     sync_duties: &[crate::beacon_node::dto::SyncDutyDto],
     store: &RwLock<ValidatorStore>,
@@ -1299,6 +1332,7 @@ async fn serve_slot_duties<B: BeaconNodeApi>(
                 clock,
                 slot,
                 slot_duties,
+                conflicting,
                 store,
                 attested,
             )
@@ -1402,6 +1436,7 @@ async fn attest_and_aggregate<B: BeaconNodeApi>(
     clock: &SlotClock,
     slot: u64,
     slot_duties: &[crate::beacon_node::dto::AttesterDutyDto],
+    conflicting: &std::collections::BTreeSet<u64>,
     store: &RwLock<ValidatorStore>,
     attested: tokio::sync::oneshot::Sender<()>,
 ) {
@@ -1464,7 +1499,16 @@ async fn attest_and_aggregate<B: BeaconNodeApi>(
             if let Some(data) = attested.data {
                 let delay = clock.until_aggregation(slot, SystemTime::now());
                 tokio::time::sleep(delay).await;
-                aggregate(aggregation, clock, slot, &data, slot_duties, store).await;
+                aggregate(
+                    aggregation,
+                    clock,
+                    slot,
+                    &data,
+                    slot_duties,
+                    conflicting,
+                    store,
+                )
+                .await;
             }
         }
         Err(err) => {
@@ -1550,8 +1594,17 @@ async fn aggregate<B: BeaconNodeApi>(
     slot: u64,
     data: &ethlambda_types::beacon::containers::shared::AttestationData,
     duties: &[crate::beacon_node::dto::AttesterDutyDto],
+    conflicting: &std::collections::BTreeSet<u64>,
     store: &RwLock<ValidatorStore>,
 ) {
+    // None for a committee the slot's duties, withheld ones included, give
+    // more than one length (see `cleared_slot_duties`).
+    let duties: Vec<_> = duties
+        .iter()
+        .filter(|duty| !conflicting.contains(&duty.committee_index))
+        .cloned()
+        .collect();
+    let duties = duties.as_slice();
     let budget = clock.remaining_in(slot, SystemTime::now());
     // PQ aggregators are the aggregation committee and publish what the node
     // proved; see `AggregationService::aggregate_pq`.
@@ -2182,137 +2235,347 @@ impl<B: BeaconNodeApi + 'static> Preparations<B> {
     }
 }
 
-/// Give every key its VRF tree, one key after another, on a thread of its
-/// own: the tree it stored at an earlier start, else its record from
-/// `vrf_state_url` when one is configured, else the tree hashed in full.
+/// The thread that gives keys their VRF trees ([`prepare_vrf_batch`]), one
+/// request after another: the keys loaded at startup, then each key the
+/// keymanager API imports. A key imported into a running client would
+/// otherwise have no tree until a restart, and every proposal of it would be
+/// missed. One thread for both, so two trees are never hashed at once: each
+/// already takes every core but one.
 ///
-/// Off the duty path because hashing a tree takes minutes of every core
-/// (`ethlambda_crypto::vrf`), and only a proposal reads one: the keys attest
-/// meanwhile, and a proposal that falls before its key's tree is ready is
-/// missed and logged as such. One key at a time since each already uses every
-/// core. A plain thread, not the runtime's blocking pool, so a shutdown does
-/// not wait minutes for a tree nobody will use; each finished tree is already
-/// on disk for the next start.
+/// A request for a key whose tree is ready, or under way, prepares nothing a
+/// second time: it is handled after the one under way, and by then the key
+/// holds its tree, or reads back the one just stored. A key deleted before
+/// its request is handled is skipped. One deleted while its tree is prepared
+/// stays deleted: preparing looks keys up and never registers one, so the
+/// tree goes at most to the key the registry no longer holds, and to disk
+/// for a later import of it. Once every key a state lookup is for is deleted,
+/// the lookup ends at once ([`look_up_vrf_states`]), since it may otherwise
+/// ask the beacon node for their indices for ever, ahead of every request
+/// made after it.
+#[derive(Clone)]
+pub struct VrfTrees {
+    requests: std::sync::mpsc::Sender<VrfTreeRequest>,
+    /// Stops the thread once the last handle is dropped.
+    _stop: Arc<tokio_util::sync::DropGuard>,
+}
+
+/// One request to [`VrfTrees`]: the keys, and who is told once they are done.
+struct VrfTreeRequest {
+    pubkeys: Vec<BlsPubkey>,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl VrfTrees {
+    /// Starts the thread, which reads records from `vrf_state_url` and asks
+    /// `beacon_node` for their indices. Once every handle is dropped, a state
+    /// lookup under way is cancelled, no tree is hashed any more but the one
+    /// under way, and the thread ends. A lookup also ends with the runtime
+    /// this is called in, whose timers and sockets it uses.
+    ///
+    /// A plain thread, not the runtime's blocking pool, so a shutdown does not
+    /// wait minutes for a tree nobody will use; each finished tree is already
+    /// on disk for the next start.
+    fn start<B: BeaconNodeApi + 'static>(
+        validators_dir: PathBuf,
+        vrf_state_url: Option<String>,
+        beacon_node: Arc<B>,
+    ) -> Self {
+        let (vrf_trees, thread) = Self::spawn(validators_dir, vrf_state_url, beacon_node);
+        if let Err(err) = thread {
+            warn!(%err, "Could not start preparing the VRF trees; PQ proposals will be missed");
+        }
+        vrf_trees
+    }
+
+    /// [`Self::start`], with the thread it started.
+    fn spawn<B: BeaconNodeApi + 'static>(
+        validators_dir: PathBuf,
+        vrf_state_url: Option<String>,
+        beacon_node: Arc<B>,
+    ) -> (Self, std::io::Result<std::thread::JoinHandle<()>>) {
+        let (requests, received) = std::sync::mpsc::channel::<VrfTreeRequest>();
+        let runtime = tokio::runtime::Handle::current();
+        let stop = CancellationToken::new();
+        let stopped = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("pq-vrf-trees".into())
+            .spawn(move || {
+                while let Ok(first) = received.recv() {
+                    if stopped.is_cancelled() {
+                        break;
+                    }
+                    // The requests waiting are handled together, so a key
+                    // asked for twice meanwhile is prepared once.
+                    let mut batch = vec![first];
+                    batch.extend(received.try_iter());
+                    let mut seen = std::collections::HashSet::new();
+                    let pubkeys = batch
+                        .iter()
+                        .flat_map(|request| &request.pubkeys)
+                        .copied()
+                        .filter(|pubkey| seen.insert(*pubkey))
+                        .collect();
+                    prepare_vrf_batch(
+                        pubkeys,
+                        &validators_dir,
+                        vrf_state_url.as_ref(),
+                        &beacon_node,
+                        &runtime,
+                        &stopped,
+                    );
+                    for done in batch.into_iter().filter_map(|request| request.done) {
+                        let _ = done.send(());
+                    }
+                }
+            });
+        let vrf_trees = Self {
+            requests,
+            _stop: Arc::new(stop.drop_guard()),
+        };
+        (vrf_trees, thread)
+    }
+
+    /// Asks for `pubkeys`' VRF trees, after every request made before, and
+    /// returns at once.
+    pub fn prepare(&self, pubkeys: Vec<BlsPubkey>) {
+        let request = VrfTreeRequest {
+            pubkeys,
+            done: None,
+        };
+        if let Err(err) = self.requests.send(request) {
+            warn!(
+                keys = err.0.pubkeys.len(),
+                "VRF trees are not being prepared; these keys' PQ proposals will be missed until a restart"
+            );
+        }
+    }
+
+    /// Waits until every request made before this call is done.
+    #[cfg(test)]
+    pub(crate) async fn settled(&self) {
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let request = VrfTreeRequest {
+            pubkeys: Vec::new(),
+            done: Some(done),
+        };
+        if self.requests.send(request).is_ok() {
+            let _ = finished.await;
+        }
+    }
+}
+
+/// Give every key of `pubkeys` that still awaits its VRF tree
+/// ([`pq::awaits_vrf_tree`]) that tree, one key after another: the tree it
+/// stored at an earlier start, else its record from `vrf_state_url` when one
+/// is configured, else the tree hashed in full.
+///
+/// Off the duty path, on [`VrfTrees`]' thread, because hashing a tree takes
+/// minutes of every core (`ethlambda_crypto::vrf`), and only a proposal reads
+/// one: the keys attest meanwhile, and a proposal that falls before its key's
+/// tree is ready is missed and logged as such. One key at a time since each
+/// already uses every core.
 ///
 /// A state record is looked up by validator index, which the beacon node
 /// resolves, and checked against the key's own seed: a genesis whose
 /// validators are not in the file's order only costs those keys the hashing.
-fn prepare_vrf_trees<B: BeaconNodeApi + 'static>(
+///
+/// Once `stopped`, the keys left are given none. Each key is the registration
+/// it was when the batch began ([`pq::AwaitingVrfTree`]): one deleted and
+/// imported again meanwhile is left to the request its import queued.
+fn prepare_vrf_batch<B: BeaconNodeApi + 'static>(
     pubkeys: Vec<BlsPubkey>,
-    validators_dir: PathBuf,
-    vrf_state_url: Option<String>,
-    beacon_node: Arc<B>,
+    validators_dir: &std::path::Path,
+    vrf_state_url: Option<&String>,
+    beacon_node: &Arc<B>,
+    runtime: &tokio::runtime::Handle,
+    stopped: &CancellationToken,
 ) {
-    let runtime = tokio::runtime::Handle::current();
-    let spawned = std::thread::Builder::new()
-        .name("pq-vrf-trees".into())
-        .spawn(move || {
-            let count = pubkeys.len();
-            let started = std::time::Instant::now();
-            let mut pending: Vec<BlsPubkey> = pubkeys
-                .into_iter()
-                .filter(|pubkey| pq::restore_vrf_tree(pubkey, &validators_dir).is_none())
-                .collect();
-            let stored = count - pending.len();
-            let mut loaded = 0usize;
-            if let Some(source) = vrf_state_url.filter(|_| !pending.is_empty()) {
-                let states = pq::RecordFile::new(
-                    reqwest::Client::new(),
-                    source,
-                    ethlambda_crypto::vrf::STATE_RECORD_SIZE,
-                );
-                let mut adopted = std::collections::HashSet::new();
-                let mut refused = 0usize;
-                let mut first_refusal = None;
-                let mut misses = runtime.block_on(load_vrf_states(
-                    beacon_node.as_ref(),
-                    &states,
-                    &pending,
-                    |pubkey, index, record| {
-                        if adopt_vrf_record(
-                            &pubkey,
-                            index,
-                            &record,
-                            &validators_dir,
-                            &mut refused,
-                            &mut first_refusal,
-                        ) {
-                            adopted.insert(pubkey);
-                        }
-                    },
-                ));
-                misses.refused = refused;
-                loaded = adopted.len();
-                pending.retain(|pubkey| !adopted.contains(pubkey));
-                if !pending.is_empty() {
-                    warn!(
-                        source = states.source(),
-                        loaded,
-                        no_index = misses.no_index,
-                        no_record = misses.no_record,
-                        unreadable = misses.unreadable,
-                        refused = misses.refused,
-                        first_refusal = first_refusal.as_deref().unwrap_or("-"),
-                        "Some keys' VRF states were not in the state file; hashing their trees instead"
-                    );
+    let awaiting: Vec<pq::AwaitingVrfTree> =
+        pubkeys.iter().filter_map(pq::AwaitingVrfTree::of).collect();
+    if awaiting.is_empty() {
+        return;
+    }
+    let count = awaiting.len();
+    let started = std::time::Instant::now();
+    let mut pending = Vec::new();
+    for key in awaiting {
+        // Checking each stored tree hashes a subtree, so a large batch is not
+        // read to its end once the client stops.
+        if stopped.is_cancelled() {
+            return;
+        }
+        if pq::restore_vrf_tree(&key.pubkey, validators_dir).is_none() {
+            pending.push(key);
+        }
+    }
+    let stored = count - pending.len();
+    let mut loaded = 0usize;
+    if let Some(source) = vrf_state_url.filter(|_| !pending.is_empty()) {
+        let states = pq::RecordFile::new(
+            reqwest::Client::new(),
+            source.clone(),
+            ethlambda_crypto::vrf::STATE_RECORD_SIZE,
+        );
+        let mut refused = 0usize;
+        let mut first_refusal = None;
+        let misses = look_up_vrf_states(
+            beacon_node,
+            states,
+            &pending,
+            runtime,
+            stopped,
+            |awaited, index, record| {
+                if adopt_vrf_record(
+                    &awaited,
+                    index,
+                    &record,
+                    validators_dir,
+                    &mut refused,
+                    &mut first_refusal,
+                ) {
+                    loaded += 1;
                 }
+            },
+        );
+        let Some(mut misses) = misses else {
+            return;
+        };
+        misses.refused = refused;
+        // Neither the keys that got their tree nor the ones deleted since,
+        // even if imported again.
+        pending.retain(pq::AwaitingVrfTree::is_current);
+        if stored + loaded + pending.len() == 0 {
+            // Every key was deleted meanwhile, so none is ready.
+            return;
+        }
+        if !pending.is_empty() {
+            warn!(
+                source,
+                loaded,
+                no_index = misses.no_index,
+                no_record = misses.no_record,
+                unreadable = misses.unreadable,
+                refused = misses.refused,
+                first_refusal = first_refusal.as_deref().unwrap_or("-"),
+                "Some keys' VRF states were not in the state file; hashing their trees instead"
+            );
+        }
+    }
+    if !pending.is_empty() {
+        info!(
+            count = pending.len(),
+            "Hashing the VRF trees no state was found for; each takes minutes"
+        );
+    }
+    let to_hash = pending.len();
+    let hash_all = || {
+        for (done, key) in pending.iter().enumerate() {
+            if stopped.is_cancelled() {
+                return;
             }
-            if !pending.is_empty() {
+            if !key.is_current() {
+                continue;
+            }
+            let pubkey = &key.pubkey;
+            let key_started = std::time::Instant::now();
+            if pq::prepare_vrf_tree(pubkey, validators_dir) == Some(pq::VrfTreeSource::Hashed) {
                 info!(
-                    count = pending.len(),
-                    "Hashing the VRF trees no state was found for; each takes minutes"
+                    pubkey = %crate::beacon_node::dto::encode_hex(&pubkey.0),
+                    hashed = done + 1,
+                    count = to_hash,
+                    elapsed_ms = key_started.elapsed().as_millis() as u64,
+                    "Hashed a validator's VRF tree"
                 );
             }
-            let to_hash = pending.len();
-            let hash_all = || {
-                for (done, pubkey) in pending.iter().enumerate() {
-                    let key_started = std::time::Instant::now();
-                    if pq::prepare_vrf_tree(pubkey, &validators_dir)
-                        == Some(pq::VrfTreeSource::Hashed)
-                    {
-                        info!(
-                            pubkey = %crate::beacon_node::dto::encode_hex(&pubkey.0),
-                            hashed = done + 1,
-                            count = to_hash,
-                            elapsed_ms = key_started.elapsed().as_millis() as u64,
-                            "Hashed a validator's VRF tree"
-                        );
-                    }
+        }
+    };
+    if to_hash > 0 {
+        // In a pool of its own, never rayon's global one. leanXMSS
+        // signing parallelizes on the global pool, and rayon runs a
+        // job injected from outside a pool only once a worker's own
+        // queue is empty: a tree hashed there keeps every queue full
+        // for minutes, and every attestation, aggregate and PTC vote
+        // signature waits behind it. One core is left to the rest.
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |cores| cores.get().saturating_sub(1).max(1));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("pq-vrf-hash-{index}"))
+            .build();
+        match pool {
+            Ok(pool) => pool.install(hash_all),
+            Err(err) => {
+                warn!(%err, "Could not start the VRF hashing pool; hashing on the shared one, which delays every PQ signature until it is done");
+                hash_all();
+            }
+        }
+        if stopped.is_cancelled() {
+            return;
+        }
+    }
+    info!(
+        count,
+        stored,
+        loaded,
+        hashed = to_hash,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "Every validator's VRF tree is ready; PQ proposals can be made"
+    );
+}
+
+/// Runs [`load_vrf_states`] for `awaiting` on `runtime` and hands each record
+/// to `on_record` on this thread as it arrives, with the registration of
+/// `awaiting` it was looked up for: a key deleted and imported again while
+/// its record waits here is another registration, which the record is not
+/// for ([`pq::adopt_vrf_state`]). Returns once the lookup is
+/// done, or as soon as no registration of `awaiting` still awaits its tree
+/// (each got it, or was deleted, even if its pubkey was imported again since):
+/// nothing is missed then. `None` when the client stops first.
+///
+/// The lookup is a task of `runtime` rather than blocked on here, because it
+/// waits on timers and sockets of that runtime: a timer polled once its
+/// runtime is shut down panics, while a task is dropped with it, which ends
+/// the wait for its records here.
+fn look_up_vrf_states<B: BeaconNodeApi + 'static>(
+    beacon_node: &Arc<B>,
+    states: pq::RecordFile,
+    awaiting: &[pq::AwaitingVrfTree],
+    runtime: &tokio::runtime::Handle,
+    stopped: &CancellationToken,
+    mut on_record: impl FnMut(pq::AwaitingVrfTree, u64, Vec<u8>),
+) -> Option<VrfStateMisses> {
+    let (records, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let (done, misses) = tokio::sync::oneshot::channel();
+    let lookup = {
+        let beacon_node = beacon_node.clone();
+        let awaiting = awaiting.to_vec();
+        let pubkeys: Vec<BlsPubkey> = awaiting.iter().map(|key| key.pubkey).collect();
+        let registrations: HashMap<BlsPubkey, pq::AwaitingVrfTree> =
+            awaiting.iter().map(|key| (key.pubkey, *key)).collect();
+        let stopped = stopped.clone();
+        async move {
+            let forward = |pubkey, index, record| {
+                if let Some(awaited) = registrations.get(&pubkey) {
+                    let _ = records.send((*awaited, index, record));
                 }
             };
-            if to_hash > 0 {
-                // In a pool of its own, never rayon's global one. leanXMSS
-                // signing parallelizes on the global pool, and rayon runs a
-                // job injected from outside a pool only once a worker's own
-                // queue is empty: a tree hashed there keeps every queue full
-                // for minutes, and every attestation, aggregate and PTC vote
-                // signature waits behind it. One core is left to the rest.
-                let threads = std::thread::available_parallelism()
-                    .map_or(1, |cores| cores.get().saturating_sub(1).max(1));
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .thread_name(|index| format!("pq-vrf-hash-{index}"))
-                    .build();
-                match pool {
-                    Ok(pool) => pool.install(hash_all),
-                    Err(err) => {
-                        warn!(%err, "Could not start the VRF hashing pool; hashing on the shared one, which delays every PQ signature until it is done");
-                        hash_all();
-                    }
-                }
-            }
-            info!(
-                count,
-                stored,
-                loaded,
-                hashed = to_hash,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "Every validator's VRF tree is ready; PQ proposals can be made"
-            );
-        });
-    if let Err(err) = spawned {
-        warn!(%err, "Could not start preparing the VRF trees; PQ proposals will be missed");
+            let misses = tokio::select! {
+                biased;
+                () = stopped.cancelled() => return,
+                () = pq::no_vrf_tree_awaited(&awaiting) => VrfStateMisses::default(),
+                misses = load_vrf_states(beacon_node.as_ref(), &states, &pubkeys, forward) => misses,
+            };
+            let _ = done.send(misses);
+        }
+    };
+    runtime.spawn(lookup);
+    while let Some((awaited, index, record)) = arrived.blocking_recv() {
+        if stopped.is_cancelled() {
+            return None;
+        }
+        on_record(awaited, index, record);
     }
+    misses.blocking_recv().ok()
 }
 
 /// How far ahead [`prepare_bottom_trees`] looks: long enough to build a tree
@@ -2768,12 +3031,13 @@ async fn load_xmss_cache<B: BeaconNodeApi, K: Copy + Eq + std::hash::Hash + Send
 /// bounded wait: giving up there costs seconds of building per key, whereas
 /// giving up here costs minutes of hashing per key (hours for a few hundred),
 /// and a validator client whose node cannot serve duties has no proposal to
-/// make meanwhile.
+/// make meanwhile. The caller gives up on it instead, once it has no key left
+/// to look up or stops ([`look_up_vrf_states`]).
 ///
 /// Once a healthy, synced node answers `Ok([])` [`REGISTRY_ATTEMPTS`] times in
 /// a row (~2 minutes), the keys are treated as not yet registered on-chain
 /// (for instance, keys loaded ahead of deposit inclusion), and an empty map is
-/// returned so [`prepare_vrf_trees`] can precompute their VRF trees before
+/// returned so [`prepare_vrf_batch`] can precompute their VRF trees before
 /// activation instead of waiting forever.
 async fn resolve_indices<B: BeaconNodeApi>(
     beacon_node: &B,
@@ -2844,21 +3108,22 @@ async fn resolve_indices<B: BeaconNodeApi>(
     }
 }
 
-/// Checks `record` (fetched at validator `index`) against `pubkey`'s VRF seed,
-/// storing and adopting the tree when accepted, or counting the refusal in
-/// `refused` and recording the first error in `first_refusal`.
+/// Checks `record` (fetched at validator `index` for the registration
+/// `awaited`) against that registration's VRF seed, storing and adopting the
+/// tree when accepted, or counting the refusal in `refused` and recording the
+/// first error in `first_refusal`.
 fn adopt_vrf_record(
-    pubkey: &BlsPubkey,
+    awaited: &pq::AwaitingVrfTree,
     index: u64,
     record: &[u8],
     validators_dir: &std::path::Path,
     refused: &mut usize,
     first_refusal: &mut Option<String>,
 ) -> bool {
-    match pq::adopt_vrf_state(pubkey, record, validators_dir) {
+    match pq::adopt_vrf_state(awaited, record, validators_dir) {
         Ok(()) => true,
         Err(err) => {
-            let encoded = crate::beacon_node::dto::encode_hex(&pubkey.0);
+            let encoded = crate::beacon_node::dto::encode_hex(&awaited.pubkey.0);
             debug!(pubkey = %encoded, index, %err, "Refused this validator's VRF state");
             *refused += 1;
             first_refusal.get_or_insert_with(|| err.to_string());
@@ -3409,6 +3674,306 @@ mod tests {
         assert_eq!(found.misses, VrfStateMisses::default());
     }
 
+    /// How a client stops while a VRF state lookup is under way.
+    #[derive(Debug, Clone, Copy)]
+    enum Stop {
+        /// The last handle is dropped, and the runtime runs on.
+        Handle,
+        /// The runtime is shut down under a handle still held.
+        Runtime,
+        /// The last handle is dropped and the runtime shut down right after,
+        /// as when [`run`] returns.
+        Both,
+    }
+
+    /// A client that stops while the node does not know its key yet ends the
+    /// key's VRF state lookup, whether the lookup waits to ask again or for
+    /// an answer that never comes: its thread ends, without hashing the
+    /// key's tree instead and without a panic as the runtime goes.
+    #[test]
+    fn a_stopped_client_ends_the_vrf_state_lookup_under_way() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let key = pubkey(0xd7);
+        pq::derive_and_register(key, &[0xd7; 32], 0, None);
+        for stop in [Stop::Handle, Stop::Runtime, Stop::Both] {
+            for answers in [true, false] {
+                let mut node = MockBeaconNode::new();
+                node.syncing = true;
+                if !answers {
+                    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+                    node = node.with_validator_indices_gate(gate);
+                }
+                let node = Arc::new(node);
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                let directory = tempfile::tempdir().expect("temp dir");
+                let (vrf_trees, thread) = runtime.block_on(async {
+                    let validators_dir = directory.path().to_path_buf();
+                    let states = Some("/nonexistent".to_string());
+                    VrfTrees::spawn(validators_dir, states, node.clone())
+                });
+                let thread = thread.expect("the thread starts");
+                vrf_trees.prepare(vec![key]);
+                let asked = node.validator_indices_entered.notified();
+                runtime
+                    .block_on(async { tokio::time::timeout(BOUND, asked).await })
+                    .expect("the node is asked for the key's index");
+
+                let held = matches!(stop, Stop::Runtime).then(|| vrf_trees.clone());
+                drop(vrf_trees);
+                if !matches!(stop, Stop::Handle) {
+                    runtime.shutdown_background();
+                }
+                if let Some(held) = held {
+                    // The thread is free for a request made after the lookup.
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .expect("a runtime")
+                        .block_on(async { tokio::time::timeout(BOUND, held.settled()).await })
+                        .unwrap_or_else(|_| panic!("{stop:?}, {answers}: the lookup goes on"));
+                }
+                ended_within(BOUND, thread, (stop, answers));
+            }
+        }
+        assert!(pq::awaits_vrf_tree(&key), "no tree was hashed for it");
+        pq::unregister(&key);
+    }
+
+    /// A client that stops while the stored trees of a batch are read reads no
+    /// further one: the key whose tree is being read is given it, and the next
+    /// key is left without. The first tree's file is a named pipe, so its read
+    /// lasts until the client was told to stop.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_client_reads_no_further_stored_vrf_tree() {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let secrets = [[0xdbu8; 32], [0xdcu8; 32]];
+        let keys = [pubkey(0xdb), pubkey(0xdc)];
+        let directory = tempfile::tempdir().expect("temp dir");
+        let trees = directory.path().join(pq::VRF_TREE_DIRECTORY);
+        std::fs::create_dir(&trees).unwrap();
+        let path = |key: &BlsPubkey| trees.join(format!("0x{}.bin", hex::encode(key.0)));
+        let stored = secrets.map(|secret| {
+            let seed = ethlambda_crypto::pq_keys::vrf_seed(&secret);
+            let record = pq::tests::stand_in_state_record(seed);
+            ethlambda_crypto::vrf::VrfTree::from_state_record(seed, &record)
+                .unwrap()
+                .to_bytes()
+        });
+        let made = std::process::Command::new("mkfifo")
+            .arg(path(&keys[0]))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        std::fs::write(path(&keys[1]), &stored[1]).unwrap();
+        for (key, secret) in keys.iter().zip(&secrets) {
+            pq::derive_and_register(*key, secret, 0, None);
+        }
+
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let stopped = CancellationToken::new();
+        let batch = std::thread::spawn({
+            let validators_dir = directory.path().to_path_buf();
+            let (handle, stopped) = (runtime.handle().clone(), stopped.clone());
+            let node = Arc::new(MockBeaconNode::new());
+            move || {
+                prepare_vrf_batch(
+                    keys.to_vec(),
+                    &validators_dir,
+                    None,
+                    &node,
+                    &handle,
+                    &stopped,
+                )
+            }
+        });
+        // Opens once the batch reads the other end, and fails until then.
+        let started = std::time::Instant::now();
+        let mut pipe = loop {
+            let opened = std::fs::File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path(&keys[0]));
+            match opened {
+                Ok(pipe) => break pipe,
+                Err(err) => assert!(started.elapsed() < BOUND, "never read: {err}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        stopped.cancel();
+        pipe.write_all(&stored[0]).unwrap();
+        drop(pipe);
+        ended_within(BOUND, batch, "stopped during the first read");
+
+        assert!(!pq::awaits_vrf_tree(&keys[0]), "its read was under way");
+        assert!(pq::awaits_vrf_tree(&keys[1]), "its tree was not read");
+        // The tree left unread is one a running client restores.
+        assert_eq!(
+            pq::restore_vrf_tree(&keys[1], directory.path()),
+            Some(pq::VrfTreeSource::Stored)
+        );
+        for key in &keys {
+            pq::unregister(key);
+        }
+    }
+
+    /// A key deleted and imported again while its VRF state is looked up ends
+    /// the lookup of the registration it replaced, though its pubkey awaits a
+    /// tree again: the lookup does not go on asking for the new registration
+    /// ahead of the request that registration's import queued, and hashes no
+    /// tree for it.
+    #[test]
+    fn a_key_imported_again_ends_the_lookup_of_its_deleted_registration() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let key = pubkey(0xd8);
+        pq::derive_and_register(key, &[0xd8; 32], 0, None);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut node = MockBeaconNode::new().with_validator_indices_gate(gate);
+        node.syncing = true;
+        let node = Arc::new(node);
+        // On one thread, so the lookup runs only while this test drives it.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (vrf_trees, thread) = runtime.block_on(async {
+            let validators_dir = directory.path().to_path_buf();
+            let states = Some("/nonexistent".to_string());
+            VrfTrees::spawn(validators_dir, states, node.clone())
+        });
+        let thread = thread.expect("the thread starts");
+        vrf_trees.prepare(vec![key]);
+        let asked = node.validator_indices_entered.notified();
+        runtime
+            .block_on(async { tokio::time::timeout(BOUND, asked).await })
+            .expect("the node is asked for the key's index");
+
+        // Deleted and imported again before the lookup runs once more.
+        pq::unregister(&key);
+        pq::derive_and_register(key, &[0xd8; 32], 0, None);
+        assert!(pq::awaits_vrf_tree(&key));
+
+        runtime
+            .block_on(async { tokio::time::timeout(BOUND, vrf_trees.settled()).await })
+            .expect("the replaced registration's lookup ends");
+        assert!(
+            pq::awaits_vrf_tree(&key),
+            "the new registration's tree is left to its own request"
+        );
+        drop(vrf_trees);
+        ended_within(BOUND, thread, "after the lookup ended");
+        pq::unregister(&key);
+    }
+
+    /// One key's record arrived and waits to be adopted while another's read
+    /// stalls. The stalled key is deleted, which leaves the lookup to the
+    /// first one, and the tree that one is then given ends it: the lookup does
+    /// not go on reading for a key nobody holds.
+    #[test]
+    fn a_tree_adopted_after_the_stalled_key_is_deleted_ends_the_lookup() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let (arrived, stalled) = (pubkey(0xd9), pubkey(0xda));
+        let secret = [0xd9u8; 32];
+        pq::derive_and_register(arrived, &secret, 0, None);
+        pq::derive_and_register(stalled, &[0xda; 32], 0, None);
+        let awaiting = [arrived, stalled].map(|key| pq::AwaitingVrfTree::of(&key).unwrap());
+        let mut node = MockBeaconNode::new();
+        node.validators = [arrived, stalled]
+            .into_iter()
+            .zip(0..)
+            .map(|(pubkey, index)| ValidatorEntry {
+                index,
+                pubkey,
+                status: "active_ongoing".to_string(),
+            })
+            .collect();
+        let node = Arc::new(node);
+
+        // One worker, so what is queued on it runs in order.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        // Serves the first key's record, and never answers for the second's.
+        let record = pq::tests::stand_in_state_record(ethlambda_crypto::pq_keys::vrf_seed(&secret));
+        let stalled_read = Arc::new(tokio::sync::Notify::new());
+        let app = {
+            let stalled_read = stalled_read.clone();
+            axum::Router::new().route(
+                "/states.vrf",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let (stalled_read, record) = (stalled_read.clone(), record.clone());
+                    async move {
+                        if requested_record_index(&headers) != 0 {
+                            stalled_read.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        (axum::http::StatusCode::PARTIAL_CONTENT, record)
+                    }
+                }),
+            )
+        };
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let source = format!("http://{}/states.vrf", listener.local_addr().unwrap());
+        runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let handle = runtime.handle().clone();
+        let lookup = std::thread::spawn(move || {
+            let mut adopted = 0;
+            let stopped = CancellationToken::new();
+            let on_record = |awaited, _, record: Vec<u8>| {
+                assert_eq!(awaited, awaiting[0], "the registration looked up for");
+                handle.block_on(stalled_read.notified());
+                pq::unregister(&stalled);
+                // Lets the lookup see that, and wait on for the first key.
+                let settled = handle.spawn(async {
+                    for _ in 0..10 {
+                        tokio::task::yield_now().await;
+                    }
+                });
+                handle.block_on(settled).expect("the worker runs");
+                pq::adopt_vrf_state(&awaited, &record, directory.path()).expect("its own record");
+                adopted += 1;
+            };
+            let source = states(source);
+            let misses = look_up_vrf_states(&node, source, &awaiting, &handle, &stopped, on_record);
+            assert_eq!(misses, Some(VrfStateMisses::default()));
+            assert_eq!(adopted, 1);
+        });
+        ended_within(BOUND, lookup, "the first key has its tree");
+        pq::unregister(&arrived);
+    }
+
+    /// Waits at most `bound` for `thread` to end, and checks it did not panic.
+    fn ended_within(
+        bound: std::time::Duration,
+        thread: std::thread::JoinHandle<()>,
+        case: impl std::fmt::Debug,
+    ) {
+        let started = std::time::Instant::now();
+        while !thread.is_finished() {
+            assert!(started.elapsed() < bound, "{case:?}: still running");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(thread.join().is_ok(), "{case:?}: the thread panicked");
+    }
+
     /// A synced node that answers with no known keys is asked again briefly,
     /// then given up after `REGISTRY_ATTEMPTS` so not-yet-deposited keys still
     /// get their VRF trees precomputed instead of waiting forever.
@@ -3473,7 +4038,7 @@ mod tests {
         let bad_a = vec![0xaa; ethlambda_crypto::vrf::STATE_RECORD_SIZE];
         let bad_b = vec![0xbb; ethlambda_crypto::vrf::STATE_RECORD_SIZE];
         assert!(!adopt_vrf_record(
-            &pubkey(91),
+            &pq::AwaitingVrfTree::never_registered(pubkey(91)),
             0,
             &bad_a,
             directory.path(),
@@ -3481,7 +4046,7 @@ mod tests {
             &mut first_refusal,
         ));
         assert!(!adopt_vrf_record(
-            &pubkey(92),
+            &pq::AwaitingVrfTree::never_registered(pubkey(92)),
             1,
             &bad_b,
             directory.path(),
@@ -4814,6 +5379,7 @@ mod tests {
             &clock,
             slot,
             &[],
+            &Default::default(),
             &committee,
             &[],
             &store,
@@ -4952,6 +5518,7 @@ mod tests {
             &clock,
             slot,
             &[],
+            &Default::default(),
             &[],
             &duties,
             &store,
@@ -4990,6 +5557,7 @@ mod tests {
             &clock,
             5,
             &[],
+            &Default::default(),
             &[ptc_duty(3, 5)],
             &[],
             &store,
@@ -5342,6 +5910,106 @@ mod tests {
         let duties = vec![attester_duty(&pubkey(1), 11), attester_duty(&pubkey(2), 22)];
         assert_eq!(withhold_uncleared(&context(), 3200, duties).len(), 2);
         assert!(doppelganger_cleared(&context(), "not a pubkey"));
+    }
+
+    /// A duty doppelganger protection withholds still counts against its
+    /// committee's length: it may be the right one, and the cleared
+    /// aggregator's the wrong one. The slot's duties are compared before any
+    /// is withheld, so no aggregate is asked for that committee, at PQ or
+    /// before it, while the committee the duties agree on is still
+    /// aggregated.
+    #[tokio::test(start_paused = true)]
+    async fn a_withheld_duty_still_contradicts_its_committees_length() {
+        use crate::beacon_node::dto::{AttesterDutyDto, encode_hex};
+        use crate::beacon_node::mock::MockBeaconNode;
+        use ethlambda_types::beacon::config::Config;
+        use ethlambda_types::beacon::containers::shared::{AttestationData, Checkpoint};
+        use ethlambda_types::beacon::fork::ForkName;
+
+        let mut store = ValidatorStore::new();
+        let secret: [u8; 32] =
+            hex::decode("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes");
+        let cleared = store.insert_secret("test", &secret).expect("inserts");
+        let store = RwLock::new(store);
+        let withheld = pubkey(2);
+        let doppelganger = Arc::new(doppelganger::Doppelganger::new());
+        doppelganger.register(cleared, 0);
+        doppelganger.register(withheld, 100);
+
+        // Slot 64 began within the last second. A committee of sixteen
+        // selects every member before PQ.
+        let slot = 64;
+        let duty = |pubkey: &BlsPubkey, validator_index, committee_index, committee_length| {
+            AttesterDutyDto {
+                pubkey: encode_hex(&pubkey.0),
+                validator_index,
+                committee_index,
+                committee_length,
+                committees_at_slot: 64,
+                validator_committee_index: 0,
+                slot,
+                is_aggregator: Some(true),
+                aggregator_position: Some(0),
+            }
+        };
+        let data = AttestationData {
+            slot,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(7),
+            source: Checkpoint {
+                epoch: 1,
+                root: Root::ZERO,
+            },
+            target: Checkpoint {
+                epoch: 2,
+                root: Root::ZERO,
+            },
+        };
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_secs();
+        for fork in [ForkName::Electra, ForkName::Pq] {
+            let config = Config::mainnet().with_fork_epoch(fork, 0);
+            let context = Arc::new(
+                SigningContext::new(config.clone(), Root::ZERO)
+                    .with_doppelganger(doppelganger.clone()),
+            );
+            let clock = SlotClock::from_config(now - slot * 12, &config);
+            let duties = vec![
+                duty(&cleared, 1, 2, 16),
+                duty(&withheld, 2, 2, 17),
+                duty(&cleared, 3, 5, 16),
+            ];
+            let (slot_duties, conflicting) = cleared_slot_duties(&context, slot, duties);
+            let kept: Vec<u64> = slot_duties
+                .iter()
+                .map(|duty| duty.validator_index)
+                .collect();
+            assert_eq!(kept, vec![1, 3], "{fork:?}");
+            assert_eq!(conflicting, [2].into(), "{fork:?}");
+
+            let node = Arc::new(MockBeaconNode::new().with_aggregate(data));
+            let aggregation = AggregationService::new(node.clone(), context);
+            aggregate(
+                &aggregation,
+                &clock,
+                slot,
+                &data,
+                &slot_duties,
+                &conflicting,
+                &store,
+            )
+            .await;
+            let asked: Vec<u64> = match fork {
+                ForkName::Pq => node.pq_aggregate_calls().iter().map(|c| c.1).collect(),
+                _ => node.aggregate_requests().iter().map(|r| r.2).collect(),
+            };
+            assert_eq!(asked, vec![5], "{fork:?}: the agreed committee's alone");
+        }
     }
 
     /// With no keymanager there is nothing to wait for.

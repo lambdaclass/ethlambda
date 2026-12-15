@@ -10,10 +10,13 @@ use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::shared::{AttestationData, SignedVoluntaryExit};
 use ethlambda_types::beacon::fork::ForkName;
+use ethlambda_types::beacon::preset::Length;
+use ethlambda_types::beacon::preset_sized::PresetBitvector;
 use ethlambda_types::beacon::primitives::{
     BlsPubkey, BlsSignature, Bytes32, Epoch, Root, Slot, ValidatorIndex,
 };
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
+use ethlambda_types::primitives::HashTreeRoot as _;
 
 use crate::beacon_node::block_contents::{ProducedBlock, Producer};
 use crate::beacon_node::dto::{
@@ -302,6 +305,20 @@ pub struct AggregateAttestation {
     pub attestation: AggregateKind,
 }
 
+/// Which aggregate a duty asks a node for, and what the duty says of it: what
+/// [`validate_aggregate`] holds the answer to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AggregateRequest {
+    pub slot: Slot,
+    /// The fork the schedule puts `slot` in.
+    pub fork: ForkName,
+    /// The root of the vote this client's validators cast.
+    pub attestation_data_root: Root,
+    pub committee_index: u64,
+    /// How many validators the committee has.
+    pub committee_length: u64,
+}
+
 /// The attestation container an aggregate is, by fork.
 ///
 /// Gloas's `Attestation` is not electra's: its `aggregation_bits` is the
@@ -322,6 +339,121 @@ impl AggregateKind {
             Self::Gloas(attestation) => &attestation.data,
         }
     }
+
+    /// The committees the aggregate is of, whichever layout carries it.
+    pub fn committee_bits(&self) -> &electra::CommitteeBits {
+        match self {
+            Self::Electra(attestation) => &attestation.committee_bits,
+            Self::Gloas(attestation) => &attestation.committee_bits,
+        }
+    }
+
+    /// The aggregate's bits, whichever layout carries them.
+    pub fn aggregation_bits(&self) -> PackedBits<'_> {
+        match self {
+            Self::Electra(attestation) => (&attestation.aggregation_bits).into(),
+            Self::Gloas(attestation) => (&attestation.aggregation_bits).into(),
+        }
+    }
+}
+
+/// An aggregate's bits as its bitlist holds them, eight to a byte.
+///
+/// Never expanded to a `bool` each: a gloas or PQ aggregate's bitlist has no
+/// bound of its own, so a node's answer decides how long it is until its
+/// length is checked against the committee's.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedBits<'a> {
+    len: usize,
+    /// Without the delimiter bit, so one that is not zero holds a set bit.
+    bytes: &'a [u8],
+}
+
+impl<'a> From<&'a electra::AggregationBits> for PackedBits<'a> {
+    fn from(bits: &'a electra::AggregationBits) -> Self {
+        Self {
+            len: bits.len(),
+            bytes: bits.as_bytes(),
+        }
+    }
+}
+
+/// A gloas or PQ aggregate's: both are the progressive bitlist.
+impl<'a> From<&'a gloas::AggregationBits> for PackedBits<'a> {
+    fn from(bits: &'a gloas::AggregationBits) -> Self {
+        Self {
+            len: bits.len(),
+            bytes: bits.as_bytes(),
+        }
+    }
+}
+
+/// Check that an aggregate of `fork` is the one `request` asks for, as the
+/// contract on [`BeaconNodeApi::aggregate_attestation`] and
+/// [`BeaconNodeApi::pq_aggregate`] requires: of the fork the duty's slot is
+/// in, over the vote asked about, of the duty's committee alone, with a bit
+/// for each of its members and at least one of them set.
+///
+/// The aggregator wraps what the node answers and signs the wrapper as its
+/// duty's aggregate. One over another vote or of another committee is not
+/// that. One of another fork is signed and published under a version the
+/// slot does not have, and gossip rejects one whose bits are not the
+/// committee's, or that has no participants. At PQ the signature also spends
+/// the aggregator's one leaf for the slot, so an aggregate nobody accepts
+/// costs it the slot. Enforced in the implementations, so a node that
+/// answers such an aggregate is failed over from.
+pub fn validate_aggregate<L: Length>(
+    request: &AggregateRequest,
+    fork: ForkName,
+    data: &AttestationData,
+    committee_bits: &PresetBitvector<L>,
+    aggregation_bits: PackedBits<'_>,
+) -> Result<()> {
+    let AggregateRequest {
+        slot,
+        committee_index,
+        committee_length,
+        ..
+    } = *request;
+    if fork != request.fork {
+        return Err(Error::InconsistentResponse(format!(
+            "slot {slot} is a {} slot, node answered a {} aggregate",
+            request.fork.as_str(),
+            fork.as_str()
+        )));
+    }
+    let data_root = data.hash_tree_root();
+    if data.slot != slot || data_root != request.attestation_data_root {
+        return Err(Error::InconsistentResponse(format!(
+            "requested an aggregate of the vote {:?} at slot {slot}, node answered one of \
+             {data_root:?} at slot {}",
+            request.attestation_data_root, data.slot
+        )));
+    }
+    let committees: Vec<u64> = (0..committee_bits.len() as u64)
+        .filter(|&index| committee_bits.get(index as usize) == Some(true))
+        .collect();
+    if committees != [committee_index] {
+        return Err(Error::InconsistentResponse(format!(
+            "requested committee {committee_index}'s aggregate at slot {slot}, node answered one \
+             of committees {committees:?}"
+        )));
+    }
+    // The length first: it bounds what the next rule reads.
+    if aggregation_bits.len as u64 != committee_length {
+        return Err(Error::InconsistentResponse(format!(
+            "committee {committee_index} at slot {slot} has {committee_length} validators, node \
+             answered an aggregate of {} bits",
+            aggregation_bits.len
+        )));
+    }
+    if aggregation_bits.bytes.iter().all(|&byte| byte == 0) {
+        return Err(Error::InconsistentResponse(format!(
+            "node answered an aggregate without participants for committee {committee_index} at \
+             slot {slot}"
+        )));
+    }
+    Ok(())
 }
 
 /// A batch of signed aggregates, all of one fork.
@@ -738,8 +870,8 @@ pub trait BeaconNodeApi: Send + Sync {
         fork_name: &str,
     ) -> Result<usize>;
 
-    /// The best aggregate the node has for one committee's votes on
-    /// `attestation_data_root` at `slot`.
+    /// The best aggregate the node has for one committee's votes on the
+    /// request's `attestation_data_root` at its `slot`.
     ///
     /// `committee_index` is separate from the root and not derivable from it.
     /// From electra on, `AttestationData.index` no longer names a committee (it
@@ -753,11 +885,15 @@ pub trait BeaconNodeApi: Send + Sync {
     /// normative rather than exceptional. That surfaces here as an ordinary
     /// error so failover tries the next node, which may have seen the votes
     /// this one missed.
+    ///
+    /// # Contract: the aggregate is the one the duty asks for
+    ///
+    /// Of its slot's fork, that vote and that committee alone, as
+    /// [`validate_aggregate`] checks in the implementation, for the reason
+    /// [`Self::attestation_data`] states.
     async fn aggregate_attestation(
         &self,
-        slot: Slot,
-        attestation_data_root: Root,
-        committee_index: u64,
+        request: &AggregateRequest,
     ) -> Result<AggregateAttestation>;
 
     /// Publish signed aggregates produced under `fork`.
@@ -772,14 +908,13 @@ pub trait BeaconNodeApi: Send + Sync {
     async fn publish_aggregates(&self, fork: ForkName, aggregates: &SignedAggregates)
     -> Result<()>;
 
-    /// The aggregate the node proved for `committee_index`'s vote on the data
-    /// whose root is `attestation_data_root` at a PQ slot, with its proof: what
-    /// a PQ aggregator wraps and signs. A 404 when it proved none.
+    /// The aggregate the node proved for the request's committee's vote on the
+    /// data it names at a PQ slot, with its proof: what
+    /// a PQ aggregator wraps and signs. A 404 when it proved none. Under the
+    /// same contract as [`Self::aggregate_attestation`].
     async fn pq_aggregate(
         &self,
-        slot: Slot,
-        attestation_data_root: Root,
-        committee_index: u64,
+        request: &AggregateRequest,
     ) -> Result<ethlambda_types::beacon::containers::pq::ProvenAggregate>;
 
     /// Publish signed PQ aggregates.
@@ -1005,6 +1140,58 @@ mod tests {
                 epoch: target,
                 root: Root::ZERO,
             },
+        }
+    }
+
+    /// An aggregate's length and participants are judged on its packed bits:
+    /// one bit for each of the committee's members, and at least one of them
+    /// set, wherever in the bytes it is. A bitlist longer than the committee
+    /// is refused for its length whatever it holds.
+    #[test]
+    fn an_aggregates_packed_bits_are_held_to_the_committee() {
+        let vote = data(100, 2, 3);
+        let request = |committee_length| AggregateRequest {
+            slot: 100,
+            fork: ForkName::Pq,
+            attestation_data_root: vote.hash_tree_root(),
+            committee_index: 1,
+            committee_length,
+        };
+        let mut committee_bits = electra::CommitteeBits::default();
+        committee_bits.set(1, true).expect("a committee index");
+        let judge = |committee_length, bits: PackedBits<'_>| {
+            let request = request(committee_length);
+            validate_aggregate(&request, ForkName::Pq, &vote, &committee_bits, bits)
+                .map_err(|err| err.to_string())
+        };
+
+        // Lengths on, before and past a byte's edge, each with its last
+        // member alone.
+        for length in [1usize, 7, 8, 9, 16, 17, 2_048] {
+            let mut progressive = gloas::AggregationBits::with_length(length);
+            let mut bounded = electra::AggregationBits::with_length(length).expect("fits");
+            for bits in [PackedBits::from(&progressive), (&bounded).into()] {
+                let err = judge(length as u64, bits).expect_err("no participant");
+                assert!(err.contains("without participants"), "{length}: {err}");
+            }
+            progressive.set(length - 1, true).expect("in range");
+            bounded.set(length - 1, true).expect("in range");
+            for bits in [PackedBits::from(&progressive), (&bounded).into()] {
+                assert_eq!(judge(length as u64, bits), Ok(()), "{length} bits");
+                for committee_length in [length as u64 - 1, length as u64 + 1] {
+                    let err = judge(committee_length, bits).expect_err("another length");
+                    assert!(err.contains(&format!("{length} bits")), "{err}");
+                }
+            }
+        }
+
+        // Far longer than any committee, with and without a participant: the
+        // length is what it is refused for.
+        let mut oversized = gloas::AggregationBits::with_length(1 << 23);
+        for _ in 0..2 {
+            let err = judge(128, (&oversized).into()).expect_err("too long");
+            assert!(err.contains("8388608 bits"), "{err}");
+            oversized.set(0, true).expect("in range");
         }
     }
 

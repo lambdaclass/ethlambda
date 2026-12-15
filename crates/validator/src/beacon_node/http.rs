@@ -47,9 +47,10 @@ use crate::beacon_node::dto::{
     config_from_spec_response, encode_hex, parse_pubkey, parse_registry_key, parse_root,
 };
 use crate::beacon_node::{
-    AggregateAttestation, AggregateKind, AttesterDuties, BeaconNodeApi, BlockRequest, Delivery,
-    Genesis, Liveness, ProposerDuties, PtcDuties, Published, SignedAggregates, ValidatorDetails,
-    ValidatorEntry, validate_attestation_data, validate_liveness, validate_produced_block,
+    AggregateAttestation, AggregateKind, AggregateRequest, AttesterDuties, BeaconNodeApi,
+    BlockRequest, Delivery, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
+    SignedAggregates, ValidatorDetails, ValidatorEntry, validate_aggregate,
+    validate_attestation_data, validate_liveness, validate_produced_block,
     validate_sync_contribution,
 };
 use crate::error::{BeaconNodeFailure, Error, Result};
@@ -1245,11 +1246,13 @@ impl BeaconNodeApi for HttpBeaconNode {
     /// root alone is no longer enough to name a committee's votes.
     async fn aggregate_attestation(
         &self,
-        slot: Slot,
-        attestation_data_root: Root,
-        committee_index: u64,
+        request: &AggregateRequest,
     ) -> Result<AggregateAttestation> {
-        let path = Self::aggregate_path(slot, attestation_data_root, committee_index);
+        let path = Self::aggregate_path(
+            request.slot,
+            request.attestation_data_root,
+            request.committee_index,
+        );
         // JSON, not SSZ, and not by preference: Lighthouse answers this endpoint
         // in JSON whatever `Accept` says. See `AttestationDto` for why that is
         // safe here when it would not be for a block.
@@ -1303,18 +1306,16 @@ impl BeaconNodeApi for HttpBeaconNode {
                 )));
             }
         };
-        // The same contract the other two fetches carry, enforced here so a
-        // node answering about the wrong slot is failed over from rather than
-        // wrapped in a signature. `committee_index` is deliberately not checked
-        // against `committee_bits`: which committees an aggregate covers is the
-        // node's answer to the question, and electra's gossip rules already
-        // require exactly one.
-        if attestation.data().slot != slot {
-            return Err(Error::InconsistentResponse(format!(
-                "requested an aggregate for slot {slot}, node answered for slot {}",
-                attestation.data().slot
-            )));
-        }
+        // Checked here, where failover can still ask the next node: one
+        // answered under another fork than the slot's would be signed and
+        // published under a version the slot does not have.
+        validate_aggregate(
+            request,
+            fork,
+            attestation.data(),
+            attestation.committee_bits(),
+            attestation.aggregation_bits(),
+        )?;
         Ok(AggregateAttestation { fork, attestation })
     }
 
@@ -1322,11 +1323,13 @@ impl BeaconNodeApi for HttpBeaconNode {
     /// contract on [`BeaconNodeApi::publish_aggregates`].
     async fn pq_aggregate(
         &self,
-        slot: Slot,
-        attestation_data_root: Root,
-        committee_index: u64,
+        request: &AggregateRequest,
     ) -> Result<ethlambda_types::beacon::containers::pq::ProvenAggregate> {
-        let path = Self::aggregate_path(slot, attestation_data_root, committee_index);
+        let path = Self::aggregate_path(
+            request.slot,
+            request.attestation_data_root,
+            request.committee_index,
+        );
         let response: VersionedResponse<ethlambda_types::beacon::containers::pq::ProvenAggregate> =
             self.get(&path).await?;
         if !response.version.eq_ignore_ascii_case(ForkName::Pq.as_str()) {
@@ -1336,14 +1339,13 @@ impl BeaconNodeApi for HttpBeaconNode {
             )));
         }
         let aggregate = response.data;
-        if aggregate.aggregate.data.slot != slot
-            || ethlambda_types::primitives::HashTreeRoot::hash_tree_root(&aggregate.aggregate.data)
-                != attestation_data_root
-        {
-            return Err(Error::InconsistentResponse(
-                "the PQ aggregate is for another vote".into(),
-            ));
-        }
+        validate_aggregate(
+            request,
+            ForkName::Pq,
+            &aggregate.aggregate.data,
+            &aggregate.aggregate.committee_bits,
+            (&aggregate.aggregate.aggregation_bits).into(),
+        )?;
         Ok(aggregate)
     }
 
@@ -2467,5 +2469,345 @@ mod tests {
         assert_eq!(headers["eth-blob-data-included"], "false");
         assert_eq!(headers["eth-consensus-version"], "pq");
         assert_eq!(headers["content-type"], "application/octet-stream");
+    }
+
+    /// The slot and committee of the duty the aggregate tests ask for.
+    const AGGREGATE_DUTY: (u64, u64) = (64, 1);
+
+    /// How many validators [`AGGREGATE_DUTY`]'s committee has.
+    const AGGREGATE_DUTY_LENGTH: usize = 4;
+
+    /// The vote [`AGGREGATE_DUTY`]'s aggregate is asked for over.
+    fn aggregate_duty_vote() -> AttestationData {
+        use ethlambda_types::beacon::containers::shared::Checkpoint;
+
+        AttestationData {
+            slot: AGGREGATE_DUTY.0,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(1),
+            source: Checkpoint::default(),
+            target: Checkpoint {
+                epoch: 2,
+                root: Root::repeat_byte(2),
+            },
+        }
+    }
+
+    /// The request for [`AGGREGATE_DUTY`]'s aggregate at a `fork` slot.
+    fn aggregate_duty_request(fork: ForkName) -> AggregateRequest {
+        use ethlambda_types::primitives::HashTreeRoot as _;
+
+        let (slot, committee_index) = AGGREGATE_DUTY;
+        AggregateRequest {
+            slot,
+            fork,
+            attestation_data_root: aggregate_duty_vote().hash_tree_root(),
+            committee_index,
+            committee_length: AGGREGATE_DUTY_LENGTH as u64,
+        }
+    }
+
+    /// An aggregate a node answers for [`AGGREGATE_DUTY`]. [`Self::of`] is
+    /// the one a request at its fork's slot takes; each test changes one
+    /// field of it.
+    #[derive(Clone)]
+    struct AggregateAnswer {
+        fork: ForkName,
+        data: AttestationData,
+        committees: Vec<usize>,
+        bits_length: usize,
+        participants: Vec<usize>,
+    }
+
+    impl AggregateAnswer {
+        fn of(fork: ForkName) -> Self {
+            Self {
+                fork,
+                data: aggregate_duty_vote(),
+                committees: vec![AGGREGATE_DUTY.1 as usize],
+                bits_length: AGGREGATE_DUTY_LENGTH,
+                participants: vec![0],
+            }
+        }
+    }
+
+    /// The answer of a node whose aggregate at `fork` is over `data`, of
+    /// `committees`, to the request for [`AGGREGATE_DUTY`]'s at a `fork` slot.
+    async fn fetch_aggregate(
+        fork: ForkName,
+        data: AttestationData,
+        committees: &[usize],
+    ) -> Result<AggregateAttestation> {
+        let answer = AggregateAnswer {
+            data,
+            committees: committees.to_vec(),
+            ..AggregateAnswer::of(fork)
+        };
+        fetch_answer(fork, answer).await
+    }
+
+    /// The answer of a node serving `answer` to the request for
+    /// [`AGGREGATE_DUTY`]'s aggregate at a `requested` slot.
+    async fn fetch_answer(
+        requested: ForkName,
+        answer: AggregateAnswer,
+    ) -> Result<AggregateAttestation> {
+        use crate::beacon_node::dto::AttestationOutDto;
+        use ethlambda_types::beacon::containers::electra;
+
+        let mut committee_bits = electra::CommitteeBits::default();
+        for &committee in &answer.committees {
+            committee_bits
+                .set(committee, true)
+                .expect("a committee index of the preset");
+        }
+        let mut aggregation_bits =
+            electra::AggregationBits::with_length(answer.bits_length).expect("fits");
+        for &participant in &answer.participants {
+            aggregation_bits
+                .set(participant, true)
+                .expect("a bit of the committee");
+        }
+        let attestation = Attestation {
+            aggregation_bits,
+            data: answer.data,
+            signature: Default::default(),
+            committee_bits,
+        };
+        let body = match answer.fork {
+            ForkName::Gloas => serde_json::to_value(gloas::Attestation::from(&attestation)),
+            _ => serde_json::to_value(AttestationOutDto::from(&attestation)),
+        };
+        let body = serde_json::json!({
+            "version": answer.fork.as_str(),
+            "data": body.expect("serializes"),
+        });
+        let served = serve(200, vec![], body.to_string().into_bytes()).await;
+        served
+            .node
+            .aggregate_attestation(&aggregate_duty_request(requested))
+            .await
+    }
+
+    /// Whether `result` is the refusal of an inconsistent answer whose
+    /// message says `reason`.
+    fn refused_for<T>(result: &Result<T>, reason: &str) -> bool {
+        matches!(result, Err(Error::InconsistentResponse(message)) if message.contains(reason))
+    }
+
+    /// The forks whose aggregates `aggregate_attestation` fetches.
+    const AGGREGATE_FORKS: [ForkName; 3] = [ForkName::Electra, ForkName::Fulu, ForkName::Gloas];
+
+    #[tokio::test]
+    async fn an_aggregate_of_the_duty_vote_and_committee_is_taken() {
+        for fork in AGGREGATE_FORKS {
+            let aggregate = fetch_aggregate(fork, aggregate_duty_vote(), &[1])
+                .await
+                .unwrap_or_else(|err| panic!("{}: {err}", fork.as_str()));
+            assert_eq!(aggregate.fork, fork);
+            assert_eq!(*aggregate.attestation.data(), aggregate_duty_vote());
+        }
+    }
+
+    /// An aggregate of a committee other than the duty's, of more than one,
+    /// or of none, is refused before the aggregator signs it as its duty's.
+    #[tokio::test]
+    async fn an_aggregate_of_another_committee_is_refused() {
+        for fork in AGGREGATE_FORKS {
+            for committees in [&[0][..], &[1, 2], &[]] {
+                let err = fetch_aggregate(fork, aggregate_duty_vote(), committees)
+                    .await
+                    .expect_err("another committee's aggregate");
+                assert!(
+                    matches!(err, Error::InconsistentResponse(_)),
+                    "{}, committees {committees:?}: got {err:?}",
+                    fork.as_str()
+                );
+            }
+        }
+    }
+
+    /// An aggregate of the duty's slot and committee over a vote other than
+    /// the one asked for, whichever field tells them apart, is refused.
+    #[tokio::test]
+    async fn an_aggregate_of_another_vote_is_refused() {
+        let vote = aggregate_duty_vote();
+        let mut other_block = vote;
+        other_block.beacon_block_root = Root::repeat_byte(9);
+        let mut other_source = vote;
+        other_source.source.root = Root::repeat_byte(9);
+        let mut other_target = vote;
+        other_target.target.root = Root::repeat_byte(9);
+        let mut other_index = vote;
+        other_index.index = 1;
+        let mut other_slot = vote;
+        other_slot.slot += 1;
+        for fork in AGGREGATE_FORKS {
+            for data in [
+                other_block,
+                other_source,
+                other_target,
+                other_index,
+                other_slot,
+            ] {
+                let err = fetch_aggregate(fork, data, &[1])
+                    .await
+                    .expect_err("another vote's aggregate");
+                assert!(
+                    matches!(err, Error::InconsistentResponse(_)),
+                    "{}, {data:?}: got {err:?}",
+                    fork.as_str()
+                );
+            }
+        }
+    }
+
+    /// An aggregate of another fork than the one the schedule puts the duty's
+    /// slot in is refused, so failover can still ask another node: one
+    /// electra aggregate at a gloas slot, signed, would be published under a
+    /// version the slot does not have. Fulu shares electra's container and is
+    /// refused at an electra slot all the same.
+    #[tokio::test]
+    async fn an_aggregate_of_another_fork_than_the_slot_is_refused() {
+        for (requested, answered) in [
+            (ForkName::Gloas, ForkName::Electra),
+            (ForkName::Gloas, ForkName::Fulu),
+            (ForkName::Electra, ForkName::Fulu),
+            (ForkName::Fulu, ForkName::Gloas),
+        ] {
+            let fetched = fetch_answer(requested, AggregateAnswer::of(answered)).await;
+            let reason = format!("is a {} slot", requested.as_str());
+            assert!(
+                refused_for(&fetched, &reason),
+                "{} at a {} slot: got {fetched:?}",
+                answered.as_str(),
+                requested.as_str()
+            );
+        }
+    }
+
+    /// An aggregate whose bitfield is not one bit per member of the duty's
+    /// committee, or that has no participant, is refused before it is
+    /// signed: gossip rejects either.
+    #[tokio::test]
+    async fn an_aggregate_of_the_wrong_length_or_without_participants_is_refused() {
+        for fork in AGGREGATE_FORKS {
+            for bits_length in [AGGREGATE_DUTY_LENGTH - 1, AGGREGATE_DUTY_LENGTH + 1] {
+                let answer = AggregateAnswer {
+                    bits_length,
+                    ..AggregateAnswer::of(fork)
+                };
+                let fetched = fetch_answer(fork, answer).await;
+                assert!(
+                    refused_for(&fetched, "bits"),
+                    "{}, {bits_length} bits: got {fetched:?}",
+                    fork.as_str()
+                );
+            }
+            let answer = AggregateAnswer {
+                participants: vec![],
+                ..AggregateAnswer::of(fork)
+            };
+            let fetched = fetch_answer(fork, answer).await;
+            assert!(
+                refused_for(&fetched, "without participants"),
+                "{}: got {fetched:?}",
+                fork.as_str()
+            );
+        }
+    }
+
+    /// A PQ aggregate for the asked vote, but of a committee other than the
+    /// duty's, of more than one, or of none, is refused before the
+    /// aggregator signs it: the signature would vouch for another
+    /// committee's aggregate than the one the duty is for.
+    #[tokio::test]
+    async fn a_pq_aggregate_of_another_committee_is_refused() {
+        use ethlambda_types::beacon::containers::pq;
+        use ethlambda_types::beacon::containers::shared::Checkpoint;
+        use ethlambda_types::primitives::HashTreeRoot as _;
+
+        let slot = 64;
+        let duty_committee = 1;
+        let data = AttestationData {
+            slot,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(1),
+            source: Checkpoint::default(),
+            target: Checkpoint {
+                epoch: 2,
+                root: Root::repeat_byte(2),
+            },
+        };
+        let request = AggregateRequest {
+            slot,
+            fork: ForkName::Pq,
+            attestation_data_root: data.hash_tree_root(),
+            committee_index: duty_committee as u64,
+            committee_length: 4,
+        };
+        let served_with = |committees: &[usize], bits_length: usize, participants: &[usize]| {
+            let mut committee_bits = pq::CommitteeBits::default();
+            for &committee in committees {
+                committee_bits
+                    .set(committee, true)
+                    .expect("a committee index of the preset");
+            }
+            let mut aggregation_bits = pq::AggregationBits::with_length(bits_length);
+            for &participant in participants {
+                aggregation_bits
+                    .set(participant, true)
+                    .expect("a bit of the committee");
+            }
+            let proven = pq::ProvenAggregate {
+                aggregate: pq::Attestation {
+                    aggregation_bits,
+                    data,
+                    committee_bits,
+                },
+                proof: vec![7u8; 8].try_into().expect("a short proof"),
+            };
+            serde_json::to_vec(&serde_json::json!({ "version": "pq", "data": proven }))
+                .expect("serializes")
+        };
+        let served_for = |committees: &[usize]| served_with(committees, 4, &[0]);
+
+        let served = serve(200, vec![], served_for(&[duty_committee])).await;
+        let aggregate = served
+            .node
+            .pq_aggregate(&request)
+            .await
+            .expect("the duty's committee is accepted");
+        assert_eq!(aggregate.aggregate.data, data);
+
+        for committees in [&[0][..], &[duty_committee, 2], &[]] {
+            let served = serve(200, vec![], served_for(committees)).await;
+            let err = served
+                .node
+                .pq_aggregate(&request)
+                .await
+                .expect_err("another committee's aggregate");
+            assert!(
+                matches!(err, Error::InconsistentResponse(_)),
+                "committees {committees:?}: got {err:?}"
+            );
+        }
+
+        // Of the duty's committee, but a bit short or long of it, or with no
+        // participant: refused before the aggregator spends its one
+        // aggregate leaf of the slot on what gossip rejects.
+        for (bits_length, participants, reason) in [
+            (3, &[0][..], "bits"),
+            (5, &[0], "bits"),
+            (4, &[], "without participants"),
+        ] {
+            let body = served_with(&[duty_committee], bits_length, participants);
+            let served = serve(200, vec![], body).await;
+            let fetched = served.node.pq_aggregate(&request).await;
+            assert!(
+                refused_for(&fetched, reason),
+                "{bits_length} bits, participants {participants:?}: got {fetched:?}"
+            );
+        }
     }
 }

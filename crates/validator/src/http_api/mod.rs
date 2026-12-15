@@ -91,6 +91,9 @@ pub struct KeymanagerContext {
     /// The record every key must be registered in before it is loaded, so the
     /// duty path never meets a key it has no record for.
     pub protection: crate::slashing_protection::SharedProtection,
+    /// Where an imported PQ validator key's VRF tree is asked for, so the key
+    /// proposes without a restart. `None` on a network that schedules no PQ.
+    pub vrf_trees: Option<crate::VrfTrees>,
 }
 
 /// The file the generated token is written to, inside the validators directory.
