@@ -776,3 +776,291 @@ mod tests {
         assert_eq!(&read_back[..], &expected[..]);
     }
 }
+
+/// Timings for a gloas state at mainnet registry size: the state root a block
+/// pays (whole and per field) and each epoch-processing step.
+///
+/// Ignored: it builds a registry of millions and runs for tens of seconds.
+/// The default registry is Hoodi-sized, 1,751,469 validators of which
+/// 1,089,052 are active; `GLOAS_BENCH_VALIDATORS` and `GLOAS_BENCH_ACTIVE`
+/// override it.
+///
+/// ```text
+/// cargo test --release -p ethlambda-state-transition --lib \
+///     -- --ignored --nocapture --test-threads=1 gloas_bench
+/// ```
+///
+/// Every line it prints starts with `gloas_bench`, so the numbers can be
+/// grepped out of the harness's output.
+#[cfg(test)]
+mod bench {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::beacon::constants::FAR_FUTURE_EPOCH;
+    use crate::beacon::containers::shared::{Checkpoint, Validator};
+    use crate::beacon::fork::ForkName;
+    use crate::beacon::helpers::gloas::{get_next_sync_committee_indices, gloas_state_ref};
+    use crate::beacon::helpers::test_state::with_validators_at;
+    use crate::beacon::primitives::{Gwei, HashTreeRoot as _, Root};
+
+    /// The epoch the state sits at the end of: far enough from genesis that
+    /// justification runs, and not one before a sync committee period
+    /// boundary, so the sync committee step is the cheap no-op most epochs
+    /// see (its draw is timed on its own).
+    const EPOCH: u64 = 100;
+
+    fn env_or(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// The fastest of `runs` runs of `f`, printed under `label`.
+    fn best_of<T>(label: &str, runs: usize, mut f: impl FnMut() -> T) -> T {
+        let mut best = Duration::MAX;
+        let mut last = None;
+        for _ in 0..runs {
+            let start = Instant::now();
+            let value = f();
+            best = best.min(start.elapsed());
+            last = Some(value);
+        }
+        println!("gloas_bench {label}: {:.3} ms", best.as_secs_f64() * 1000.0);
+        last.expect("at least one run")
+    }
+
+    /// A gloas state at the last slot of [`EPOCH`], finalizing normally (no
+    /// inactivity leak), with `count` validators of which the first `active`
+    /// are active and the rest exited and withdrawn. One in twenty active
+    /// validators missed the epoch, one in fifty carries an inactivity score,
+    /// and half of the previous epoch's builder payments reach the quorum.
+    fn bench_state(count: usize, active: usize) -> BeaconState {
+        let slots_per_epoch = preset::slots_per_epoch();
+        let mut state = with_validators_at(ForkName::Gloas, count);
+        let inner = gloas_state(&mut state, "bench").unwrap();
+        inner.slot = EPOCH * slots_per_epoch + slots_per_epoch - 1;
+
+        let validators: Vec<Validator> = (0..count)
+            .map(|index| {
+                if index < active {
+                    Validator {
+                        effective_balance: preset::MAX_EFFECTIVE_BALANCE,
+                        activation_eligibility_epoch: 0,
+                        activation_epoch: 0,
+                        exit_epoch: FAR_FUTURE_EPOCH,
+                        withdrawable_epoch: FAR_FUTURE_EPOCH,
+                        ..Default::default()
+                    }
+                } else {
+                    Validator {
+                        effective_balance: 0,
+                        activation_eligibility_epoch: 0,
+                        activation_epoch: 0,
+                        exit_epoch: 10,
+                        withdrawable_epoch: 20,
+                        ..Default::default()
+                    }
+                }
+            })
+            .collect();
+        let balances: Vec<Gwei> = (0..count)
+            .map(|index| {
+                if index < active {
+                    preset::MAX_EFFECTIVE_BALANCE + (index as Gwei % 1000) * 1_000
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let flags: Vec<u8> = (0..count)
+            .map(|index| u8::from(index < active && index % 20 != 0) * 0b111)
+            .collect();
+        let scores: Vec<u64> = (0..count)
+            .map(|index| u64::from(index < active && index % 50 == 0) * 8)
+            .collect();
+
+        inner.validators = validators.into();
+        inner.balances = balances.into();
+        inner.previous_epoch_participation = flags.clone().into();
+        inner.current_epoch_participation = flags.into();
+        inner.inactivity_scores = scores.into();
+
+        let checkpoint = |epoch: u64| Checkpoint {
+            epoch,
+            root: Root::ZERO,
+        };
+        inner.finalized_checkpoint = checkpoint(EPOCH - 2);
+        inner.previous_justified_checkpoint = checkpoint(EPOCH - 2);
+        inner.current_justified_checkpoint = checkpoint(EPOCH - 1);
+
+        for (index, payment) in inner.builder_pending_payments.iter_mut().enumerate() {
+            payment.weight = if index % 2 == 0 { Gwei::MAX / 2 } else { 0 };
+            payment.withdrawal.amount = 1_000_000_000;
+            payment.withdrawal.builder_index = index as u64;
+        }
+        state
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn gloas_bench() {
+        let count = env_or("GLOAS_BENCH_VALIDATORS", 1_751_469);
+        let active = env_or("GLOAS_BENCH_ACTIVE", 1_089_052).min(count);
+        println!("gloas_bench registry: {count} validators, {active} active");
+
+        let start = Instant::now();
+        let mut state = bench_state(count, active);
+        state.apply_pending_mutations();
+        println!(
+            "gloas_bench build: {:.3} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+
+        // The state root.
+        best_of("state_root cold", 1, || state.hash_tree_root());
+        best_of("state_root warm, nothing written", 5, || {
+            state.hash_tree_root()
+        });
+        {
+            let inner = gloas_state_ref(&state, "bench").unwrap();
+            macro_rules! field {
+                ($($name:ident),+ $(,)?) => {
+                    $(best_of(
+                        concat!("field ", stringify!($name)),
+                        5,
+                        || inner.$name.hash_tree_root(),
+                    );)+
+                };
+            }
+            field!(
+                validators,
+                balances,
+                previous_epoch_participation,
+                current_epoch_participation,
+                inactivity_scores,
+                ptc_window,
+                current_sync_committee,
+                next_sync_committee,
+                builder_pending_payments,
+                builder_pending_withdrawals,
+                builders,
+                pending_deposits,
+                pending_partial_withdrawals,
+                pending_consolidations,
+                execution_payload_availability,
+                proposer_lookahead,
+                latest_execution_payload_bid,
+                payload_expected_withdrawals,
+                block_roots,
+                state_roots,
+                randao_mixes,
+                historical_summaries,
+            );
+        }
+
+        // One block's writes: a slot's attesters credited in the current
+        // epoch's flags, the sync committee's and proposer's balances, the
+        // slot's roots, then the flush and the root.
+        best_of("state_root after a block's writes", 5, || {
+            let mut block = state.clone();
+            let slot = block.slot() as usize;
+            {
+                let mut current = block.epoch_participation_mut(true).unwrap();
+                for index in (slot % 32..active).step_by(32) {
+                    assert!(current.set(index, 0b011));
+                }
+            }
+            for index in (0..active).step_by(active / 513 + 1).take(513) {
+                *block.balance_mut(index as u64).unwrap() += 1_000;
+            }
+            let inner = gloas_state(&mut block, "bench").unwrap();
+            inner.block_roots[slot % preset::slots_per_historical_root()] = Root::repeat_byte(1);
+            inner.state_roots[slot % preset::slots_per_historical_root()] = Root::repeat_byte(2);
+            block.apply_pending_mutations();
+            block.hash_tree_root()
+        });
+
+        // Epoch processing, whole.
+        let config = Config::mainnet();
+        let mut processed = best_of("process_epoch total", 2, || {
+            let mut epoch_state = state.clone();
+            process_epoch(&mut epoch_state, &config).unwrap();
+            epoch_state
+        });
+        best_of("state_root after process_epoch", 1, || {
+            processed.apply_pending_mutations();
+            processed.hash_tree_root()
+        });
+
+        // Epoch processing, step by step in the specification's order.
+        let mut stepped = state.clone();
+        macro_rules! step {
+            ($label:literal, $call:expr) => {
+                best_of(concat!("step ", $label), 1, || $call(&mut stepped).unwrap());
+            };
+        }
+        step!("justification_and_finalization", |s: &mut BeaconState| {
+            super::super::altair::process_justification_and_finalization(s)
+        });
+        step!("inactivity_updates", |s: &mut BeaconState| {
+            super::super::altair::process_inactivity_updates(s, &config)
+        });
+        step!("rewards_and_penalties", |s: &mut BeaconState| {
+            super::super::altair::process_rewards_and_penalties(s, &config)
+        });
+        step!("registry_updates", |s: &mut BeaconState| {
+            super::super::electra::process_registry_updates(s, &config)
+        });
+        step!("slashings", |s: &mut BeaconState| {
+            super::super::electra::process_slashings(s, &config)
+        });
+        step!("eth1_data_reset", |s: &mut BeaconState| {
+            super::super::process_eth1_data_reset(s)
+        });
+        step!("pending_deposits", |s: &mut BeaconState| {
+            process_pending_deposits(s, &config)
+        });
+        step!("pending_consolidations", |s: &mut BeaconState| {
+            super::super::electra::process_pending_consolidations(s, &config)
+        });
+        step!("builder_pending_payments", |s: &mut BeaconState| {
+            process_builder_pending_payments(s)
+        });
+        step!("effective_balance_updates", |s: &mut BeaconState| {
+            super::super::electra::process_effective_balance_updates(s)
+        });
+        step!("slashings_reset", |s: &mut BeaconState| {
+            super::super::process_slashings_reset(s)
+        });
+        step!("randao_mixes_reset", |s: &mut BeaconState| {
+            super::super::process_randao_mixes_reset(s)
+        });
+        step!("historical_summaries_update", |s: &mut BeaconState| {
+            super::super::capella::process_historical_summaries_update(s)
+        });
+        step!("participation_flag_updates", |s: &mut BeaconState| {
+            process_participation_flag_updates(s)
+        });
+        step!("sync_committee_updates", |s: &mut BeaconState| {
+            super::super::altair::process_sync_committee_updates(s)
+        });
+        step!("proposer_lookahead", |s: &mut BeaconState| {
+            super::super::fulu::process_proposer_lookahead(s)
+        });
+        step!("ptc_window", |s: &mut BeaconState| process_ptc_window(s));
+
+        // Run every 256 epochs, at a sync committee period boundary.
+        best_of("next sync committee indices", 1, || {
+            get_next_sync_committee_indices(&state).unwrap()
+        });
+
+        stepped.apply_pending_mutations();
+        assert_eq!(
+            stepped.hash_tree_root(),
+            processed.hash_tree_root(),
+            "the steps one by one must reach process_epoch's state"
+        );
+    }
+}
