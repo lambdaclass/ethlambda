@@ -517,18 +517,26 @@ impl EngineClient {
         }
         match self.client_version(ours).await {
             Ok(versions) => {
+                // Every one of these is the execution client's own text, so
+                // each goes under a field marked as from outside the node:
+                // never `code`, which names this node's own diagnostics and
+                // selects flight recorder dumps.
                 for version in versions {
                     debug!(
-                        code = %version.code,
-                        name = %version.name,
-                        version = %version.version,
-                        commit = %version.commit,
+                        el_client_code = %version.code,
+                        el_client_name = %version.name,
+                        el_client_version = %version.version,
+                        el_client_commit = %version.commit,
                         "Execution client"
                     );
                 }
             }
             // Optional by the specification's own word ("SHOULD support").
-            Err(err) => debug!(%err, "The execution client did not report its version"),
+            Err(err) => debug!(
+                err = %err.local_summary(),
+                el_error = err.remote_text(),
+                "The execution client did not report its version"
+            ),
         }
         Ok(())
     }
@@ -585,8 +593,28 @@ impl HttpTransport {
                 Ok(value) => return Ok(value),
                 // An answer, not a failure to get one. Do not retry.
                 Err(err @ EngineError::Rpc { .. }) => return Err(err),
+                // Each attempt at DEBUG; the WARN is for the last one, once the
+                // whole ladder has failed.
+                Err(err) if attempt < attempts => {
+                    debug!(
+                        method,
+                        attempt,
+                        err = %err.local_summary(),
+                        el_error = err.remote_text(),
+                        "Engine call failed; retrying"
+                    );
+                    last = err;
+                }
                 Err(err) => {
-                    warn!(method, attempt, %err, "Engine call failed");
+                    warn!(
+                        code = "W-EL-001",
+                        method,
+                        attempts,
+                        http_status = err.http_status(),
+                        err = %err.local_summary(),
+                        el_error = err.remote_text(),
+                        "Engine call failed after every attempt"
+                    );
                     last = err;
                 }
             }
@@ -604,7 +632,9 @@ impl HttpTransport {
     /// either way and leaves the record alone.
     fn record_connectivity<T>(&self, outcome: &Result<T, EngineError>) {
         let state = match outcome {
-            Err(EngineError::Transport(_) | EngineError::Timeout(_)) => CONNECTIVITY_OFFLINE,
+            Err(EngineError::Transport(_) | EngineError::Http { .. } | EngineError::Timeout(_)) => {
+                CONNECTIVITY_OFFLINE
+            }
             Ok(_) | Err(EngineError::Rpc { .. } | EngineError::Decode(_)) => CONNECTIVITY_ONLINE,
             Err(EngineError::Jwt(_) | EngineError::EnvelopeMismatch(_)) => return,
         };
@@ -636,7 +666,9 @@ impl HttpTransport {
                 if err.is_timeout() {
                     EngineError::Timeout(timeout)
                 } else {
-                    EngineError::Transport(err.to_string())
+                    // Without the URL: reqwest's `Display` names the full
+                    // endpoint, credentials included, and this text is logged.
+                    EngineError::Transport(err.without_url().to_string())
                 }
             })?;
 
@@ -644,19 +676,20 @@ impl HttpTransport {
         // body that is not a JSON-RPC envelope, and a reverse proxy in front of
         // the execution client can answer 5xx with HTML; parsing either first
         // turns a precise, actionable failure into an opaque decode error.
-        // Transport rather than a terminal error, so an execution client that
-        // is merely still starting up gets the rest of the ladder.
+        // Retried like a transport failure rather than a terminal error, so an
+        // execution client that is merely still starting up gets the rest of
+        // the ladder; the status stays a number for the logs.
         let status = response.status();
         if !status.is_success() {
-            return Err(EngineError::Transport(format!(
-                "the execution client answered HTTP {status}"
-            )));
+            return Err(EngineError::Http {
+                status: status.as_u16(),
+            });
         }
 
         let envelope: serde_json::Value = response
             .json()
             .await
-            .map_err(|err| EngineError::Decode(err.to_string()))?;
+            .map_err(|err| EngineError::Decode(err.without_url().to_string()))?;
 
         if let Some(error) = envelope.get("error") {
             return Err(EngineError::Rpc {

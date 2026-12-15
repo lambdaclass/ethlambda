@@ -1567,11 +1567,19 @@ fn build_swarm_with_filter(
             for &subnet_id in &lean.subscription_subnets {
                 let topic = attestation_subnet_topic(subnet_id);
                 swarm.behaviour_mut().gossipsub.subscribe(&topic)?;
-                info!(subnet_id, "Subscribed to attestation subnet");
+                debug!(subnet_id, "Subscribed to attestation subnet");
                 attestation_topics.insert(subnet_id, topic);
             }
 
-            info!(socket=%listening_socket, "P2P node started");
+            // One summary line; the per-subnet subscriptions are at DEBUG.
+            let mut attestation_subnets: Vec<u64> = attestation_topics.keys().copied().collect();
+            attestation_subnets.sort_unstable();
+            info!(
+                socket = %listening_socket,
+                topics = attestation_subnets.len() + 2,
+                attestation_subnets = ?attestation_subnets,
+                "P2P node started"
+            );
 
             Wire::Lean(LeanWire {
                 attestation_topics,
@@ -1594,9 +1602,10 @@ fn build_swarm_with_filter(
             );
             for topic in &topics.topics {
                 swarm.behaviour_mut().gossipsub.subscribe(topic)?;
-                info!(topic = %topic, "Subscribed to beacon topic");
+                debug!(topic = %topic, "Subscribed to beacon topic");
             }
 
+            // The summary below is the one INFO line for the subscriptions.
             info!(
                 socket = %listening_socket,
                 fork_digest = %hex::encode(beacon.fork_digest),
@@ -1820,6 +1829,10 @@ impl P2P {
         // write is logged, and dial ticks try again once the back-off after
         // a failed save has passed (see `save_served_enr_on_tick`).
         save_served_enr(&server);
+        // The vitals count peers from here, so a node that never connects
+        // still reports zero (and opens `W-P2P-001` after a minute) rather than
+        // nothing.
+        server.refresh_peer_metrics();
         let scores_peers = server.peer_scoring.is_some();
         let discovery_enabled = server.discovery.is_some();
         let runs_validator_custody = server.wire.beacon().is_some();
@@ -2124,6 +2137,7 @@ impl P2PServer {
             }
         }
         metrics::set_peers_by_direction(inbound, outbound);
+        ethlambda_logging::observe::peers(inbound + outbound, outbound);
         self.refresh_custody_column_metrics();
     }
 
@@ -2191,9 +2205,18 @@ impl P2PServer {
         let Some(wire) = self.wire.beacon() else {
             return;
         };
+        let mut uncovered = 0;
         for column in wire.custody_columns.iter().copied() {
-            metrics::set_custody_column_peers(column, columns_custodied_by(self, column).len());
+            let peers = columns_custodied_by(self, column).len();
+            metrics::set_custody_column_peers(column, peers);
+            uncovered += usize::from(peers == 0);
         }
+        ethlambda_logging::observe::subnets(
+            wire.attestation_subnets.len(),
+            wire.sync_committee_subnets.len(),
+            wire.custody_columns.len(),
+        );
+        ethlambda_logging::observe::uncovered_columns(uncovered);
     }
 }
 
@@ -3006,7 +3029,9 @@ impl P2PServer {
     /// session's own start. A block request sent outside any session is not
     /// the session's, so it stays.
     pub(crate) fn end_range_session(&mut self) {
-        self.range_sync_state = None;
+        if self.range_sync_state.take().is_some() {
+            ethlambda_logging::observe::sync_phase(None);
+        }
         self.outbound_requests.retain(|_, kind| {
             !matches!(
                 kind,

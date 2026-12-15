@@ -480,6 +480,7 @@ fn warn_skew(position: usize, reading: &Reading) {
         .map_or(reading.offset >= 0.0, |skew| skew.client_is_behind());
     if client_is_behind {
         warn!(
+            code = "W-CLOCK-001",
             position,
             %offset_seconds,
             ?node_slot,
@@ -490,6 +491,7 @@ fn warn_skew(position: usize, reading: &Reading) {
         );
     } else {
         warn!(
+            code = "W-CLOCK-001",
             position,
             %offset_seconds,
             ?node_slot,

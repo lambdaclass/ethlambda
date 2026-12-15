@@ -170,7 +170,7 @@ use ethlambda_storage::{
     CacheKey, ForkCheckpoints, ProtoArrayError, StorageBackend, TargetBalances, WeightRules,
 };
 use ethlambda_types::ShortRoot;
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
 use crate::beacon::config::Config;
 use crate::beacon::constants;
@@ -6036,7 +6036,8 @@ pub fn on_block_speculative(
         let condemned =
             resolve_invalid_block(store, &index, block_root, parent_root, *latest_valid_hash);
         let removed = invalidate_subtree(store, condemned);
-        warn!(
+        error!(
+            code = "E-EL-001",
             block_root = %ShortRoot(&block_root.0),
             condemned = %ShortRoot(&condemned.0),
             removed,

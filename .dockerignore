@@ -10,3 +10,8 @@
 !.git/
 !.cargo/
 !shadow/
+# The logging crate is a workspace member; the other tooling/ workspaces are not.
+!tooling/
+tooling/*
+!tooling/logging/
+!tooling/logging/**

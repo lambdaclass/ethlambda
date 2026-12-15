@@ -143,7 +143,9 @@ fn decompress(data: &[u8], kind: &str, bound: Option<usize>) -> Result<Vec<u8>, 
         None => decompress_message(data),
     };
     decompressed.inspect_err(|err| {
-        error!(%err, kind, "Failed to decompress gossipped message");
+        // A peer's malformed payload, not a fault of this node: gossipsub's
+        // scoring and the metric below handle it.
+        debug!(%err, kind, "Failed to decompress gossipped message");
         if let Some(metric_kind) = beacon_topics::metric_kind(kind) {
             metrics::inc_beacon_gossip(metric_kind, "decompress_failed");
         }
@@ -165,7 +167,7 @@ fn beacon_payload_bound(server: &P2PServer, topic: &str, kind: &str) -> Option<u
 /// SSZ-decode a lean gossip payload, or `None` after logging why.
 fn decode_lean<T: SszDecode>(payload: &[u8], what: &'static str) -> Option<T> {
     T::from_ssz_bytes(payload)
-        .inspect_err(|err| error!(?err, what, "Failed to decode gossipped message"))
+        .inspect_err(|err| debug!(?err, what, "Failed to decode gossipped message"))
         .ok()
 }
 
@@ -180,7 +182,8 @@ async fn handle_lean_block(
         return;
     };
     let block_root = signed_block.message.hash_tree_root();
-    info!(
+    // DEBUG: the import that follows logs the block once it is in.
+    debug!(
         slot = %signed_block.message.slot,
         proposer = signed_block.message.proposer_index,
         block_root = %ShortRoot(&block_root.0),
@@ -336,7 +339,8 @@ fn triage_block(server: &P2PServer, wire: &BeaconWire, payload: &[u8]) -> Dispat
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
     let block_root = block.message_hash_tree_root();
-    info!(
+    // DEBUG: the import that follows logs the block once it is in.
+    debug!(
         slot = block.slot(),
         proposer = block.proposer_index(),
         fork = block.fork_name().as_str(),

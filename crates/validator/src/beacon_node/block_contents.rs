@@ -342,11 +342,11 @@ impl Body<'_> {
                     fork.as_str()
                 ))
             }),
+            // serde's message can quote the node's own text: it goes to
+            // `beacon_error` only, this client's account to the message.
             Self::Json(data) => serde_json::from_value(data).map_err(|err| {
-                Error::Decode(format!(
-                    "produced {what} for fork {} did not decode from JSON: {err}",
-                    fork.as_str()
-                ))
+                let what = format!("produced {what} for fork {} (JSON)", fork.as_str());
+                super::http::malformed(&what, &err)
             }),
         }
     }
@@ -1038,6 +1038,24 @@ mod tests {
                 fork.as_str()
             );
         }
+    }
+
+    /// A JSON block that does not decode keeps serde's message, which quotes
+    /// the node's text, out of the error's message: it goes to
+    /// `beacon_error` only, written out and with its secrets masked.
+    #[test]
+    fn a_json_block_that_does_not_decode_keeps_the_node_text_in_beacon_error() {
+        let data = serde_json::json!("evil password=\"hunter2 two\" \u{1b}[2J");
+        let err = ProducedBlock::from_json(ForkName::Fulu, data).expect_err("not a block");
+        let Error::MalformedResponse { context, remote } = &err else {
+            panic!("got {err:?}");
+        };
+        assert!(context.contains("for fork fulu (JSON)"), "{context}");
+        assert!(!err.to_string().contains("evil"), "{err}");
+        assert_eq!(err.beacon_error(), Some(remote.as_str()));
+        assert!(remote.contains("evil"), "{remote}");
+        assert!(!remote.contains("hunter2"), "{remote}");
+        assert!(!remote.contains('\u{1b}'), "{remote}");
     }
 
     #[test]

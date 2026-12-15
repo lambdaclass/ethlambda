@@ -510,9 +510,11 @@ impl BlockChainServer {
                         }
                         PayloadValidity::Optimistic => PayloadStatusEnum::Syncing,
                         PayloadValidity::Invalidated { latest_valid_hash } => {
-                            warn!(
+                            error!(
+                                code = "E-EL-001",
                                 %slot,
                                 block_root = %ShortRoot(&root.0),
+                                corr_id = %ethlambda_logging::block_corr_id(&format!("{root:x}")),
                                 "Execution client found an envelope's payload invalid; \
                                  not applying it"
                             );
@@ -539,9 +541,12 @@ impl BlockChainServer {
                     // for every copy that arrives.
                     Err(err) => {
                         warn!(
+                            code = "W-EL-001",
                             %slot,
                             block_root = %ShortRoot(&root.0),
-                            %err,
+                            corr_id = %ethlambda_logging::block_corr_id(&format!("{root:x}")),
+                            err = %err.local_summary(),
+                            el_error = err.remote_text(),
                             "No verdict from the execution client; holding the envelope"
                         );
                         metrics::inc_engine_no_verdict();
@@ -555,11 +560,30 @@ impl BlockChainServer {
         // `VALID` and `SYNCING` both let the payload in: the consensus layer
         // has verified it, the execution layer may not have finished.
         fork_choice::accept_execution_payload_envelope(&mut self.store, &held.envelope);
+        // Both lines carry the whole root too (`full_block_root`), so a
+        // reader counting each block's transition once never takes two blocks
+        // whose short roots agree for one.
         info!(
             %slot,
             block_root = %ShortRoot(&root.0),
+            full_block_root = %root,
             ?status,
+            corr_id = %ethlambda_logging::block_corr_id(&format!("{root:x}")),
             "Execution payload envelope verified"
+        );
+        // The block's payload node is FULL from here on. FULL says the
+        // envelope passed its checks, not that the payload is VALID: that is
+        // `status`, the execution client's verdict.
+        debug!(
+            event_id = "beacon.envelope.transition",
+            from = "EMPTY",
+            to = "FULL",
+            %slot,
+            block_root = %ShortRoot(&root.0),
+            full_block_root = %root,
+            verdict = ?status,
+            corr_id = %ethlambda_logging::block_corr_id(&format!("{root:x}")),
+            "Payload envelope applied"
         );
         self.store
             .insert_beacon_block_payload_status(root, slot, status);

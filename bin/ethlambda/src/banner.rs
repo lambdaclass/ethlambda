@@ -20,6 +20,11 @@ pub fn for_locale() -> &'static str {
     }
 }
 
+/// The ASCII wordmark, for a console told to stay ASCII (`--log.ascii`).
+pub fn ascii() -> &'static str {
+    ASCII
+}
+
 /// Whether the locale's character encoding is UTF-8.
 ///
 /// Follows POSIX precedence: the first of `LC_ALL`, `LC_CTYPE` and `LANG` that

@@ -1,0 +1,32 @@
+[package]
+name = "ethlambda-logging"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Console and file logging for the ethlambda consensus client"
+
+# Kept dependency-minimal and below every other workspace crate: nothing here
+# may depend on the chain, validator, p2p, storage, rpc or ethrex crates, so
+# any of them can log through it without a cycle.
+[dependencies]
+# `rc`: a flight recorder dump serializes the ring's events, which it shares
+# with the ring through `Arc`.
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+tracing.workspace = true
+# Every feature used here is named, since a build of this crate alone unifies
+# nothing in from the rest of the workspace.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "registry", "env-filter", "ansi"] }
+unicode-width = "0.2.0"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+signal-hook-registry = "1.4.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+redundant_clone = "warn"

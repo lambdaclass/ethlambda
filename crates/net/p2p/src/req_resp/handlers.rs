@@ -776,22 +776,30 @@ fn sync_towards_peer(
     else {
         return false;
     };
+    let (start_slot, end_exclusive) = (target_range.start, target_range.end);
+    let session = match &mut server.range_sync_state {
+        Some(state) => {
+            state.merge_peer(peer, peer_head_slot, end_exclusive);
+            state.id
+        }
+        None => {
+            let state = RangeSyncState::new(target_range, peer, peer_head_slot);
+            let id = state.id;
+            server.range_sync_state = Some(state);
+            ethlambda_logging::observe::sync_phase(Some("range"));
+            id
+        }
+    };
     debug!(
         %peer,
         peer_head_slot,
         head_slot,
         fetched_through,
-        start_slot = target_range.start,
-        end_exclusive = target_range.end,
+        start_slot,
+        end_exclusive,
+        corr_id = %ethlambda_logging::sync_corr_id(session),
         "Peer status head is ahead of what has been fetched"
     );
-    let end_exclusive = target_range.end;
-    match &mut server.range_sync_state {
-        Some(state) => state.merge_peer(peer, peer_head_slot, end_exclusive),
-        None => {
-            server.range_sync_state = Some(RangeSyncState::new(target_range, peer, peer_head_slot));
-        }
-    }
     true
 }
 
@@ -1048,6 +1056,7 @@ async fn handle_lean_blocks_by_range_response(
             // `range_sync_target`.
             Ok(_) => {
                 server.range_fetched_through = server.range_fetched_through.max(slot);
+                ethlambda_logging::observe::fetched_through(server.range_fetched_through);
                 if handed_over_through.is_none_or(|last| last.slot < slot) {
                     handed_over_through = Some(BatchBlock {
                         slot,
@@ -1081,6 +1090,7 @@ async fn handle_lean_blocks_by_range_response(
         state.complete_batch(end_slot);
         if range_session_exhausted(state) {
             server.range_sync_state = None;
+            ethlambda_logging::observe::sync_phase(None);
             return;
         }
     }
@@ -1601,6 +1611,10 @@ async fn request_next_range_batch(server: &mut P2PServer) -> bool {
             .as_ref()
             .map_or(batch.end, |state| state.current_range.end)
             .saturating_sub(1),
+        corr_id = server
+            .range_sync_state
+            .as_ref()
+            .map(|state| ethlambda_logging::sync_corr_id(state.id)),
         "Sending BlocksByRange request (single batch)"
     );
 
@@ -1617,6 +1631,10 @@ async fn request_next_range_batch(server: &mut P2PServer) -> bool {
             %peer,
             start_slot = batch.start,
             count,
+            corr_id = server
+                .range_sync_state
+                .as_ref()
+                .map(|state| ethlambda_logging::sync_corr_id(state.id)),
             "Failed to send BlocksByRange request"
         );
         fail_range_request(server, &peer, batch.end.saturating_sub(1));
@@ -1689,6 +1707,7 @@ pub(super) async fn request_next_beacon_range_batch(
                 debug!(
                     start_slot = batch.start,
                     uncovered = uncovered.len(),
+                    corr_id = %ethlambda_logging::sync_corr_id(state.id),
                     "Holding a range batch until its custody columns have known custodians"
                 );
                 send_after(
@@ -1710,6 +1729,7 @@ pub(super) async fn request_next_beacon_range_batch(
             start_slot = batch.start,
             waited_ms = waited.as_millis() as u64,
             uncovered = uncovered.len(),
+            corr_id = %ethlambda_logging::sync_corr_id(state.id),
             "Sending a range batch held back for custody"
         );
     }
@@ -1722,6 +1742,7 @@ pub(super) async fn request_next_beacon_range_batch(
         %peer,
         start_slot = batch.start,
         planned,
+        corr_id = %ethlambda_logging::sync_corr_id(state.id),
         "Planning a BeaconBlocksByRange request (single batch)"
     );
 
@@ -1933,8 +1954,17 @@ async fn handle_fetch_failure(
 
     let attempts = pending.attempts;
     let Some(backoff) = retire_root_attempt(pending, peer) else {
-        error!(%root, %peer, attempts,
-               "Block fetch failed after max retries, giving up");
+        // WARN: one root this node could not get from its peers, not a fault
+        // of its own; a later ask (a child's parent lookup, range sync) can
+        // still bring it.
+        warn!(
+            code = "W-SYNC-001",
+            %root,
+            %peer,
+            attempts,
+            corr_id = %ethlambda_logging::block_corr_id(&format!("{root:x}")),
+            "Block fetch failed after max retries, giving up"
+        );
         server.pending_root_requests.remove(&root);
         return;
     };
@@ -2289,8 +2319,14 @@ fn retire_column_lookup(server: &mut P2PServer, block_root: H256, why: Retiremen
             trace!(%block_root, "Every column of this data column lookup has arrived");
         }
         Retirement::GaveUp { attempts, peer } => {
-            error!(%block_root, %peer, attempts,
-                   "Data column fetch failed after max retries, giving up");
+            warn!(
+                code = "W-DA-001",
+                %block_root,
+                %peer,
+                attempts,
+                corr_id = %ethlambda_logging::block_corr_id(&format!("{block_root:x}")),
+                "Data column fetch failed after max retries, giving up"
+            );
             metrics::inc_data_column_fetch_failure("max_retries");
         }
         // Not an error, unlike running out of retries: the columns are not
@@ -3337,7 +3373,13 @@ async fn send_beacon_blocks_by_range(
         return None;
     }
     let request = BlocksByRangeRequest::new(start_slot, count);
-    trace!(%peer, start_slot, count, "Sending BeaconBlocksByRange request");
+    trace!(
+        %peer,
+        start_slot,
+        count,
+        corr_id = session.map(ethlambda_logging::sync_corr_id),
+        "Sending BeaconBlocksByRange request"
+    );
     let request_id = server
         .swarm_handle
         .send_request(
@@ -4014,6 +4056,7 @@ async fn take_checked_beacon_range_answer(
     // head rather than the head alone.
     // As on lean: what was handed over is judged by the head.
     server.range_fetched_through = server.range_fetched_through.max(highest);
+    ethlambda_logging::observe::fetched_through(server.range_fetched_through);
     // As on lean: judged by the end it was asked for, unless the next batch
     // shows the slots after its last block empty. A last block that never
     // reached the actor links nothing.
@@ -4028,6 +4071,7 @@ async fn take_checked_beacon_range_answer(
             // being asked for, and nothing waits on them any more.
             let ended = state.id;
             server.range_sync_state = None;
+            ethlambda_logging::observe::sync_phase(None);
             release_envelope_requests_of(server, ended);
             return false;
         }

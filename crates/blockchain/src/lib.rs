@@ -58,8 +58,8 @@ use crate::beacon_reconstruction::{ColumnMasks, Reconstructions, column_bit, mis
 use crate::block_builder::ProposerConfig;
 use crate::events::ChainEvents;
 use crate::import_timing::{
-    BlockImportReport, CascadeTelemetry, CascadeTimings, EngineAnswer, HeadTimings, ImportTimings,
-    SpeculationOutcome,
+    BlockImportReport, CascadeTelemetry, CascadeTimings, EngineAnswer, HeadTimings, ImportSummary,
+    ImportTimings, SpeculationOutcome,
 };
 use crate::store::StoreError;
 
@@ -815,6 +815,11 @@ impl Wait {
         }
     }
 }
+
+/// The incident a failed beacon head computation opens (`E-FORK-001`), and
+/// the next successful one resolves.
+const HEAD_INCIDENT_CODE: &str = "E-FORK-001";
+const HEAD_INCIDENT_SCOPE: &str = "head";
 
 /// What [`BlockChainServer::process_block`] did with the block it was given.
 ///
@@ -1697,9 +1702,16 @@ impl BlockChainServer {
             .key_manager
             .sign_attestations(&validator_ids, &attestation_data);
         for (validator_id, signature) in validator_ids.into_iter().zip(signatures) {
-            let Ok(signature) = signature.inspect_err(
-                |err| error!(%slot, %validator_id, %err, "Failed to sign attestation"),
-            ) else {
+            let Ok(signature) = signature.inspect_err(|err| {
+                error!(
+                    code = "E-SIGN-001",
+                    %slot,
+                    %validator_id,
+                    corr_id = %ethlambda_logging::val_corr_id(slot, validator_id),
+                    %err,
+                    "Failed to sign attestation"
+                )
+            }) else {
                 continue;
             };
 
@@ -1721,13 +1733,18 @@ impl BlockChainServer {
                     });
             }
 
-            // Publish to gossip network
-            if let Some(ref p2p) = self.p2p {
-                let _ = p2p.publish_attestation(signed_attestation).inspect_err(
+            // Publish to gossip network. Only a handoff the P2P actor took is
+            // reported as published.
+            let Some(ref p2p) = self.p2p else {
+                warn!(%slot, %validator_id, "Attestation not published: no P2P actor");
+                continue;
+            };
+            let _ = p2p
+                .publish_attestation(signed_attestation)
+                .inspect(|()| info!(%slot, %validator_id, "Published attestation"))
+                .inspect_err(
                     |err| error!(%slot, %validator_id, %err, "Failed to publish attestation"),
                 );
-                info!(%slot, %validator_id, "Published attestation");
-            }
         }
     }
 
@@ -1777,7 +1794,16 @@ impl BlockChainServer {
             validator_id,
             proposer_config,
         )
-        .inspect_err(|err| error!(%slot, %validator_id, %err, "Failed to build block"));
+        .inspect_err(|err| {
+            error!(
+                duty = "proposal",
+                %slot,
+                %validator_id,
+                corr_id = %ethlambda_logging::val_corr_id(slot, validator_id),
+                %err,
+                "Failed to build block"
+            )
+        });
 
         // `get_proposal_head` advances the store (interval-0 catch-up) inside
         // `produce_block_with_signatures` *before* the build can fail, so emit
@@ -1845,27 +1871,43 @@ impl BlockChainServer {
         signed_block: SignedBlock,
     ) {
         let block_root = signed_block.message.hash_tree_root();
+        let parent_root = signed_block.message.parent_root;
         let attestations = signed_block.message.body.attestations.len();
         let timings = ImportTimings::starting_now();
         let (timings, outcome) = self
             .process_block(SignedBeaconBlock::Lean(signed_block.clone()), timings)
             .await;
-        self.log_import_report(slot, block_root, attestations, &outcome, timings);
+        let summary = self.log_import_report(slot, block_root, attestations, &outcome, timings);
+        let imported = matches!(outcome, Ok(ImportOutcome::Imported));
         if let Err(err) = outcome {
             error!(%slot, %validator_id, %err, "Failed to process built block");
             metrics::inc_block_building_failures();
             return;
         }
+        if imported {
+            self.log_block_imported(slot, validator_id, block_root, parent_root, &summary);
+        }
 
         metrics::inc_block_building_success();
 
-        if let Some(ref p2p) = self.p2p {
-            let _ = p2p
-                .publish_block(signed_block)
-                .inspect_err(|err| error!(%slot, %validator_id, %err, "Failed to publish block"));
-        }
-
-        info!(%slot, %validator_id, "Published block");
+        // Only a handoff the P2P actor took is reported as published.
+        let Some(ref p2p) = self.p2p else {
+            warn!(%slot, %validator_id, "Block not published: no P2P actor");
+            return;
+        };
+        let _ = p2p
+            .publish_block(signed_block)
+            .inspect(|()| info!(%slot, %validator_id, "Published block"))
+            .inspect_err(|err| {
+                error!(
+                    duty = "proposal",
+                    %slot,
+                    %validator_id,
+                    corr_id = %ethlambda_logging::val_corr_id(slot, validator_id),
+                    %err,
+                    "Failed to publish block"
+                )
+            });
     }
 
     /// Run block import, emit the resulting chain events, and refresh
@@ -2072,6 +2114,19 @@ impl BlockChainServer {
                                         answered: answered_at,
                                         verdict,
                                     });
+                                    // The Engine API leg of this block's
+                                    // `corr_id` chain: gossip, transition,
+                                    // `newPayload`, `forkchoiceUpdated`, head.
+                                    debug!(
+                                        %slot,
+                                        verdict,
+                                        new_payload_ms = answered_at
+                                            .saturating_duration_since(sent)
+                                            .as_secs_f64()
+                                            * 1_000.0,
+                                        corr_id = %ethlambda_logging::block_corr_id(&format!("{block_root:x}")),
+                                        "newPayload answered"
+                                    );
                                 }
                                 (answer.map_err(NoVerdict::Engine), answered_at)
                             }
@@ -2098,9 +2153,12 @@ impl BlockChainServer {
                             // the whole ladder, or a JSON-RPC error answer.
                             NoVerdict::Engine(err) => {
                                 warn!(
+                                    code = "W-EL-001",
                                     %slot,
                                     block_root = %ShortRoot(&block_root.0),
-                                    %err,
+                                    corr_id = %ethlambda_logging::block_corr_id(&format!("{block_root:x}")),
+                                    err = %err.local_summary(),
+                                    el_error = err.remote_text(),
                                     "No verdict from the execution client; not importing"
                                 );
                                 metrics::inc_engine_no_verdict();
@@ -2137,8 +2195,10 @@ impl BlockChainServer {
                         self.safe_slots_to_import_optimistically,
                     ) {
                         warn!(
+                            code = "W-EL-002",
                             %slot,
                             block_root = %ShortRoot(&block_root.0),
+                            corr_id = %ethlambda_logging::block_corr_id(&format!("{block_root:x}")),
                             "Not importing: the execution client has not validated this \
                              block and it is not an optimistic candidate"
                         );
@@ -2634,7 +2694,7 @@ impl BlockChainServer {
         attestations: usize,
         outcome: &Result<ImportOutcome, ImportError>,
         timings: ImportTimings,
-    ) {
+    ) -> ImportSummary {
         let report = BlockImportReport {
             slot,
             block_root,
@@ -2660,6 +2720,89 @@ impl BlockChainServer {
                 .push((report.slot, report.block_root, source));
         }
         report.log();
+        let summary = report.summary();
+        // Only this pass's own import: a re-delivery of a stored block is no
+        // second sample for the import-latency drift detector.
+        if report.imported_here() {
+            ethlambda_logging::observe::block_imported(
+                self.store.chain() == Chain::Beacon,
+                ethlambda_logging::observe::ImportObservation {
+                    e2e_ms: summary.e2e_ms,
+                    cl_ms: summary.cl_ms,
+                    el_wait_ms: summary.el_wait_ms,
+                    new_payload_ms: summary.new_payload_ms,
+                    verdict: report.timings.engine_answer.map(|answer| answer.verdict),
+                },
+            );
+        }
+        summary
+    }
+
+    /// The one INFO row per imported block: where the import finished in its
+    /// slot, what it cost on either side of the Engine API, and the
+    /// checkpoints after it. The per-section tree is at DEBUG
+    /// ([`BlockImportReport::log`]).
+    ///
+    /// Only for a block this pass imported: one the store already held (a
+    /// re-delivery, which lean's import also reports as imported) gets a
+    /// DEBUG line of its own instead, so the INFO rows, and the counts and
+    /// latencies read from them, hold each import once.
+    fn log_block_imported(
+        &self,
+        slot: u64,
+        proposer: u64,
+        block_root: H256,
+        parent_root: H256,
+        summary: &ImportSummary,
+    ) {
+        if !summary.imported_here {
+            debug!(
+                %slot,
+                proposer,
+                block_root = %ShortRoot(&block_root.0),
+                "Duplicate block skipped"
+            );
+            return;
+        }
+        let epoch = (self.store.chain() == Chain::Beacon)
+            .then(|| ethlambda_types::beacon::signing::compute_epoch_at_slot(slot));
+        // Gloas only: whether this block's payload envelope is verified yet.
+        // EMPTY is the ordinary state at import, since the envelope follows
+        // its block, and FULL says only that the envelope passed its checks,
+        // not that the execution client judged the payload valid.
+        let payload = epoch
+            .filter(|&epoch| {
+                self.store
+                    .config()
+                    .fork_at_epoch(epoch)
+                    .has_payload_envelopes()
+            })
+            .map(|_| {
+                if self.store.has_verified_payload(&block_root) {
+                    "FULL"
+                } else {
+                    "EMPTY"
+                }
+            });
+        let justified_slot = self.store.latest_justified().ok().map(|cp| cp.slot);
+        let finalized_slot = self.store.latest_finalized().ok().map(|cp| cp.slot);
+        info!(
+            %slot,
+            epoch,
+            proposer,
+            block_root = %ShortRoot(&block_root.0),
+            parent_root = %ShortRoot(&parent_root.0),
+            e2e_ms = summary.e2e_ms,
+            slot_offset_ms = summary.slot_offset_ms,
+            cl_ms = summary.cl_ms,
+            new_payload_ms = summary.new_payload_ms,
+            el_wait_ms = summary.el_wait_ms,
+            payload,
+            justified_slot,
+            finalized_slot,
+            corr_id = %ethlambda_logging::block_corr_id(&format!("{block_root:x}")),
+            "Block imported successfully"
+        );
     }
 
     /// Milliseconds since `slot` started on the wall clock, negative while it
@@ -2996,7 +3139,15 @@ impl BlockChainServer {
             // once the justified root's row is gone. `optimistic-sync.md`
             // sanctions alerting and refusing rather than degrading, which is
             // what this does: the head simply does not move.
-            warn!(%err, "Failed to compute beacon head");
+            // A persisting condition, so an incident: logged at ERROR when it
+            // opens and as a reminder while it lasts, not once a slot.
+            ethlambda_logging::IncidentTracker::global().open_or_update(
+                HEAD_INCIDENT_CODE,
+                HEAD_INCIDENT_SCOPE,
+                "failed",
+                &format!("fork choice could not compute a head: {err}"),
+                "keep the flight recorder dump in <log.dir>/incidents/ and report it; a fresh --data-dir with checkpoint sync recovers · run `ethlambda explain E-FORK-001`",
+            );
             timings.head_end = Some(Instant::now());
             timings.head_failed = true;
             // The head did not move, but the clock did. Judged on the head
@@ -3010,6 +3161,11 @@ impl BlockChainServer {
         }
         timings.head_end = Some(Instant::now());
         timings.head_ok = true;
+        ethlambda_logging::IncidentTracker::global().resolve(
+            HEAD_INCIDENT_CODE,
+            HEAD_INCIDENT_SCOPE,
+            "fork choice computed a head again",
+        );
         // The Beacon API's fork-choice debug routes read this picture rather
         // than the cached weights themselves, so no request ever takes the
         // scratch lock for a rebuild. One copy of the live window per head
@@ -3166,11 +3322,30 @@ impl BlockChainServer {
         } else {
             client.forkchoice_updated(&state).await
         };
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        ethlambda_logging::observe::engine_forkchoice(elapsed_ms, response.is_ok());
+        let corr_id = ethlambda_logging::block_corr_id(&format!("{head_root:x}"));
         match response {
             Ok(status) => {
-                self.apply_forkchoice_verdict(head_root, state.head_block_hash, gloas, &status)
+                debug!(
+                    corr_id = %corr_id,
+                    status = ?status.status,
+                    fcu_ms = elapsed_ms,
+                    "forkchoiceUpdated answered"
+                );
+                self.apply_forkchoice_verdict(head_root, state.head_block_hash, gloas, &status);
+                // A verdict can mark the head validated, or optimistic again,
+                // without moving it: no view diff would tell the vitals.
+                events::observe_head_optimism(&self.store);
             }
-            Err(err) => warn!(%err, "forkchoiceUpdated failed"),
+            Err(err) => warn!(
+                code = "W-EL-001",
+                corr_id = %corr_id,
+                http_status = err.http_status(),
+                err = %err.local_summary(),
+                el_error = err.remote_text(),
+                "forkchoiceUpdated failed"
+            ),
         }
         Some((start, Instant::now()))
     }
@@ -3222,9 +3397,11 @@ impl BlockChainServer {
                 // why an invalidation reached through `forkchoiceUpdated` can
                 // remove the head itself rather than only its descendants.
                 let removed = fork_choice::invalidate_subtree(&mut self.store, condemned);
-                warn!(
+                error!(
+                    code = "E-EL-001",
                     condemned = %ShortRoot(&condemned.0),
                     removed,
+                    corr_id = %ethlambda_logging::block_corr_id(&format!("{head_root:x}")),
                     "Execution client invalidated the head's branch"
                 );
 
@@ -3281,8 +3458,10 @@ impl BlockChainServer {
             return;
         };
         warn!(
+            code = "W-EL-002",
             %slot,
             head_root = %ShortRoot(&head_root.0),
+            corr_id = %ethlambda_logging::block_corr_id(&format!("{head_root:x}")),
             "Execution client has not validated the head's payload; marking it optimistic"
         );
         self.store.insert_beacon_optimistic_root(head_root, slot);
@@ -3555,16 +3734,10 @@ impl BlockChainServer {
             _ => 0,
         };
         let (timings, outcome) = self.process_block(signed_block, timings).await;
-        self.log_import_report(slot, block_root, attestations, &outcome, timings);
+        let summary = self.log_import_report(slot, block_root, attestations, &outcome, timings);
         match outcome {
             Ok(ImportOutcome::Imported) => {
-                info!(
-                    %slot,
-                    proposer,
-                    block_root = %ShortRoot(&block_root.0),
-                    parent_root = %ShortRoot(&parent_root.0),
-                    "Block imported successfully"
-                );
+                self.log_block_imported(slot, proposer, block_root, parent_root, &summary);
                 // After the block's own import log, so the banner follows the
                 // block it marks.
                 self.glamsterdam_banner.on_block_imported(
@@ -4186,7 +4359,10 @@ impl BlockChainServer {
         // should already use the new value.
         let is_aggregator = self.lean().aggregator.is_enabled();
         let accepted = store::on_gossip_attestation(&mut self.store, attestation, is_aggregator)
-            .inspect_err(|err| warn!(%err, "Failed to process gossiped attestation"))
+            .inspect_err(|err| {
+                ethlambda_logging::observe::gossip_rejected();
+                warn!(code = "W-GOSSIP-001", %err, "Failed to process gossiped attestation")
+            })
             .is_ok();
 
         // Surface only votes that passed data validation and signature
@@ -4330,7 +4506,12 @@ impl BlockChainServer {
 
         let batch: Vec<&DataColumnSidecar> = fresh.iter().collect();
         if let Err(err) = self.store.put_data_columns(&batch) {
-            error!(%err, columns = fresh.len(), "Failed to store data column sidecars");
+            error!(
+                code = "E-STORE-001",
+                %err,
+                columns = fresh.len(),
+                "Failed to store data column sidecars"
+            );
             return;
         }
         metrics::inc_data_columns_stored(fresh.len() as u64);
@@ -4522,16 +4703,60 @@ impl BlockChainServer {
         let head_slot = head_slot.unwrap_or(0);
         let past_followed_forks = self.store.chain() == Chain::Beacon
             && Self::clock_is_past_followed_forks(&self.store.config(), current_slot, head_slot);
-        let status = if past_followed_forks {
-            self.sync_status
-                .update_with_network_at_clock(current_slot, head_slot)
-        } else {
-            let network_head = self.store.network_head();
-            self.sync_status
-                .update(current_slot, head_slot, network_head)
+        let network_head = (!past_followed_forks).then(|| self.store.network_head());
+        let status = match network_head {
+            None => self
+                .sync_status
+                .update_with_network_at_clock(current_slot, head_slot),
+            Some(network_head) => self
+                .sync_status
+                .update(current_slot, head_slot, network_head),
         };
         metrics::set_node_sync_status(status);
+        let previous = self.sync_status_controller.get();
         self.sync_status_controller.set(status);
+        if previous != status {
+            debug!(
+                event_id = "sync.fsm.transition",
+                from = previous.as_str(),
+                to = status.as_str(),
+                %current_slot,
+                head_slot,
+                corr_id = %ethlambda_logging::slot_corr_id(current_slot),
+                "Sync state changed"
+            );
+        }
+        self.observe_clock(current_slot, status, network_head.flatten());
+    }
+
+    /// What the vitals report about the wall clock, the fork and the sync
+    /// gate, refreshed with every sync judgement. Takes no store read beyond
+    /// the configuration.
+    fn observe_clock(
+        &self,
+        current_slot: u64,
+        status: metrics::SyncStatus,
+        network_head: Option<u64>,
+    ) {
+        use ethlambda_logging::observe;
+
+        let config = self.store.config();
+        let beacon = self.store.chain() == Chain::Beacon;
+        let epoch =
+            beacon.then(|| ethlambda_types::beacon::signing::compute_epoch_at_slot(current_slot));
+        observe::clock(observe::ClockObservation {
+            slot: current_slot,
+            epoch,
+            slot_ms: config.time_grid().milliseconds_per_slot,
+        });
+        observe::fork(match epoch {
+            Some(epoch) => config.fork_at_epoch(epoch).as_str(),
+            None => "lean",
+        });
+        observe::sync_gate(status.as_str());
+        if let Some(network_head) = network_head {
+            observe::network_head(network_head);
+        }
     }
 
     /// Whether the clock is at a fork this node does not follow while the

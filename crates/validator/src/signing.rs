@@ -205,6 +205,7 @@ where
                     // `{:?}` so a sub-second budget reads as one ("250ms"),
                     // not as "0s".
                     reason: format!("no signature within the {budget:?} signing budget"),
+                    remote: None,
                 })
             })
     }))
@@ -738,6 +739,7 @@ impl SigningContext {
                         pubkey: *pubkey,
                         reason: "a remote signer is only asked for blocks from bellatrix on"
                             .to_string(),
+                        remote: None,
                     });
                 }
                 let request = SigningRequest::new(fork_info, root, body);
@@ -759,6 +761,7 @@ impl SigningContext {
                              for this key and message",
                             signer.url()
                         ),
+                        remote: None,
                     });
                 }
                 Ok(signature)
@@ -2500,6 +2503,14 @@ mod tests {
             /// 96 bytes that are not a signature at all.
             Garbage,
             Status(u16),
+            /// This status, with this body.
+            StatusSaying(u16, &'static str),
+            /// This status, with a body of a mebibyte.
+            Huge(u16),
+            /// The test key's signature in a body padded with 8 KiB of
+            /// whitespace and an extension field: valid JSON, past the bound
+            /// a failure's body is read under.
+            PaddedSignature,
         }
 
         /// `secret`'s signature over `root`, as hex.
@@ -2552,6 +2563,23 @@ mod tests {
                 Answer::Status(code) => (
                     StatusCode::from_u16(code).expect("status"),
                     "refused".to_string(),
+                ),
+                Answer::StatusSaying(code, body) => (
+                    StatusCode::from_u16(code).expect("status"),
+                    body.to_string(),
+                ),
+                Answer::Huge(code) => (
+                    StatusCode::from_u16(code).expect("status"),
+                    "x".repeat(1024 * 1024),
+                ),
+                Answer::PaddedSignature => (
+                    StatusCode::OK,
+                    format!(
+                        "{{\n{}\"signature\": \"0x{}\",\n  \"extension\": \"{}\"\n}}",
+                        " ".repeat(8 * 1024),
+                        signature_hex(&secret(), &root),
+                        "z".repeat(512)
+                    ),
                 ),
             }
         }
@@ -2988,9 +3016,82 @@ mod tests {
                 .sign_attestation(&store, &pubkey, &attestation_data(100))
                 .await
                 .expect_err("must fail");
-            assert!(matches!(err, Error::Signing { .. }), "got {err:?}");
+            assert!(
+                matches!(err, Error::RemoteSlashingRefusal { pubkey: refused, .. } if refused == pubkey),
+                "got {err:?}"
+            );
             assert!(err.to_string().contains("slashing protection"), "{err}");
             assert!(!err.is_retryable());
+            // Logged as the protection working (W-GUARD-001), not as a
+            // failed signature (E-SIGN-001).
+            assert!(err.is_remote_slashing_refusal());
+            assert_eq!(err.signer_error(), None);
+        }
+
+        /// Only the status says the protection refused: a failure whose body
+        /// claims it is still a failure (`E-SIGN-001`), and what the signer
+        /// wrote stays out of the message.
+        #[tokio::test]
+        async fn a_body_claiming_a_slashing_refusal_is_still_a_signing_failure() {
+            let claim =
+                "remote signer refused to sign: its slashing protection rejected the message";
+            let (_fake, url) = serve(Answer::StatusSaying(500, claim)).await;
+            let (store, pubkey) = remote_store(&url);
+
+            let err = context()
+                .sign_attestation(&store, &pubkey, &attestation_data(100))
+                .await
+                .expect_err("must fail");
+            assert!(matches!(err, Error::Signing { .. }), "got {err:?}");
+            assert!(!err.is_remote_slashing_refusal());
+            assert!(!err.to_string().contains("slashing"), "{err}");
+            assert!(err.to_string().contains("500"), "{err}");
+            assert_eq!(err.signer_error(), Some(claim));
+        }
+
+        /// A signer sending an endless body is read only so far: a failure's
+        /// body is cut, and a success too long to be a signature is refused.
+        #[tokio::test]
+        async fn a_huge_answer_is_read_only_so_far() {
+            for (status, failure) in [(500, true), (200, false)] {
+                let (_fake, url) = serve(Answer::Huge(status)).await;
+                let (store, pubkey) = remote_store(&url);
+                let err = context()
+                    .sign_randao(&store, &pubkey, 1)
+                    .await
+                    .expect_err("must fail");
+                assert!(
+                    matches!(err, Error::Signing { .. }),
+                    "{status}: got {err:?}"
+                );
+                if failure {
+                    let body = err.signer_error().expect("the body, cut");
+                    assert!(body.len() <= 4 * 1024, "{}", body.len());
+                } else {
+                    assert!(err.to_string().contains("longer than"), "{err}");
+                }
+                assert!(err.to_string().len() < 1_024, "{err}");
+            }
+        }
+
+        /// A successful answer longer than a failure's bound (whitespace and
+        /// fields of the signer's own around the signature) is still read
+        /// and used.
+        #[tokio::test]
+        async fn a_padded_signature_answer_is_accepted() {
+            let (_fake, url) = serve(Answer::PaddedSignature).await;
+            let (store, pubkey) = remote_store(&url);
+            let context = context();
+            let data = attestation_data(context.config().altair_fork_epoch + 1);
+            let signature = context
+                .sign_attestation(&store, &pubkey, &data)
+                .await
+                .expect("signs");
+            assert!(verify(
+                &pubkey,
+                &signature,
+                context.attestation_signing_root(&data)
+            ));
         }
 
         #[tokio::test]

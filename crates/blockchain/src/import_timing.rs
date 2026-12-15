@@ -71,7 +71,7 @@ use ethlambda_telemetry::BlockEvent;
 
 use crate::metrics;
 use ethlambda_types::{ShortRoot, primitives::H256};
-use tracing::info;
+use tracing::debug;
 
 /// Timings taken inside lean's `store::on_block`.
 ///
@@ -535,6 +535,31 @@ impl Row {
     }
 }
 
+/// The headline numbers of one import, for the single row the chain actor
+/// logs per imported block at INFO. The full per-section tree is
+/// [`BlockImportReport::log`]'s, at DEBUG.
+///
+/// Milliseconds, rounded to two decimals. `None` for a number the block's
+/// path never produced: `new_payload_ms` and `el_wait_ms` on lean or with no
+/// execution client, `cl_ms` for a block refused before its transition.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ImportSummary {
+    /// From the first mark to the last, the report's end to end.
+    pub e2e_ms: Option<f64>,
+    /// Milliseconds into its own slot at which the import finished.
+    pub slot_offset_ms: Option<i64>,
+    /// The consensus state transition: beacon's `cl` row, lean's `stf`.
+    pub cl_ms: Option<f64>,
+    /// The `engine_newPayload` round trip, retry ladder included.
+    pub new_payload_ms: Option<f64>,
+    /// What the execution client's verdict cost beyond the transition it
+    /// overlapped: the `el_wait` row.
+    pub el_wait_ms: Option<f64>,
+    /// Whether this pass imported the block itself
+    /// ([`BlockImportReport::imported_here`]), not just found it stored.
+    pub imported_here: bool,
+}
+
 /// One block's timings plus the context needed to make sense of them.
 ///
 /// This is where every subtraction happens. Built at the end of an import,
@@ -719,6 +744,28 @@ impl BlockImportReport {
             .collect()
     }
 
+    /// The numbers the per-block INFO row carries (see [`ImportSummary`]).
+    pub fn summary(&self) -> ImportSummary {
+        let rows = self.timings.rows();
+        let elapsed = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .and_then(|row| row.elapsed)
+                .map(rounded_ms)
+        };
+        ImportSummary {
+            e2e_ms: self.end_to_end().map(rounded_ms),
+            slot_offset_ms: self.slot_offset_ms,
+            cl_ms: elapsed("cl").or_else(|| elapsed("stf")),
+            new_payload_ms: self
+                .timings
+                .engine_answer
+                .map(|answer| rounded_ms(answer.answered.saturating_duration_since(answer.sent))),
+            el_wait_ms: elapsed("el_wait"),
+            imported_here: self.imported_here(),
+        }
+    }
+
     /// The section that took longest, which is the one worth reading first.
     fn bottleneck(&self) -> Option<&'static str> {
         self.timings
@@ -755,11 +802,12 @@ impl BlockImportReport {
         }
     }
 
-    /// Emit the tree.
+    /// Emit the tree, at DEBUG.
     ///
     /// The header carries the fields worth querying; the child lines are for
     /// reading. Rows that never ran are omitted, so a lean block prints no
-    /// beacon sections and vice versa.
+    /// beacon sections and vice versa. The INFO line for an imported block is
+    /// the chain actor's single row, built from [`Self::summary`].
     pub fn log(&self) {
         let Some(e2e) = self.end_to_end() else {
             return;
@@ -769,7 +817,7 @@ impl BlockImportReport {
             return;
         }
 
-        info!(
+        debug!(
             slot = self.slot,
             block_root = %ShortRoot(&self.block_root.0),
             source = self.timings.source_name(),
@@ -783,7 +831,7 @@ impl BlockImportReport {
             "Block import timing"
         );
         for line in lines {
-            info!("{line}");
+            debug!("{line}");
         }
     }
 }
@@ -900,7 +948,7 @@ impl CascadeTimings {
         }
     }
 
-    /// Emit the one-line arrival summary.
+    /// Emit the one-line arrival summary, at DEBUG beside the per-block tree.
     ///
     /// Skipped for the ordinary case of a single block with nothing after it:
     /// the per-block tree already said everything, and one line per block is
@@ -916,7 +964,7 @@ impl CascadeTimings {
         let Some(cascade) = cascade else {
             return;
         };
-        info!(
+        debug!(
             blocks,
             cascade_ms = format_args!("{:.2}", ms(cascade)),
             prune_ms = prune.map(|d| format!("{:.2}", ms(d))),
@@ -1025,6 +1073,12 @@ fn span(start: Option<Instant>, end: Option<Instant>) -> Option<Duration> {
         (Some(start), Some(end)) => Some(end.saturating_duration_since(start)),
         _ => None,
     }
+}
+
+/// [`ms`] rounded to two decimals, so a log field prints `12.35` rather than
+/// every digit of the float.
+fn rounded_ms(duration: Duration) -> f64 {
+    (ms(duration) * 100.0).round() / 100.0
 }
 
 fn ms(duration: Duration) -> f64 {

@@ -2071,6 +2071,20 @@ fn try_peek_beacon_block_slot(value: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(slot.try_into().ok()?))
 }
 
+/// The slot and parent root of a beacon block row, read where every fork's
+/// `BeaconBlock` keeps them (`slot`, `proposer_index`, `parent_root` lead the
+/// message, phase0 through gloas) without decoding the block, which on
+/// mainnet is some 140 KiB. `None` for a corrupt row, checked as
+/// [`try_peek_beacon_block_slot`] checks one: every bound before it is used.
+fn try_peek_beacon_block_link(value: &[u8]) -> Option<(u64, H256)> {
+    let slot = try_peek_beacon_block_slot(value)?;
+    let ssz = &value[1..];
+    let offset = u32::from_le_bytes(ssz.get(..4)?.try_into().ok()?) as usize;
+    let parent_start = offset.checked_add(16)?;
+    let parent = ssz.get(parent_start..parent_start.checked_add(32)?)?;
+    Some((slot, H256(parent.try_into().ok()?)))
+}
+
 /// `root`'s block slot, for the reads the Beacon API makes: a failed read is
 /// [`Error::Storage`] and a row that cannot name a slot is
 /// [`Error::CorruptBlock`], never a panic on a request path. `None` when no
@@ -7689,6 +7703,35 @@ impl Store {
     /// decode the whole block each time.
     pub fn stored_block_slot(&self, root: &H256) -> Result<Option<u64>, Error> {
         try_block_slot(self.backend.as_ref(), self.chain, root)
+    }
+
+    /// `root`'s slot and parent root from its own `Table::BlockHeaders` row,
+    /// on either chain, without decoding a beacon block (see
+    /// [`try_peek_beacon_block_link`]) and without panicking: a failed read
+    /// is [`Error::Storage`] and a row that names no slot or parent is
+    /// [`Error::CorruptBlock`]. `None` when no block is stored under `root`.
+    ///
+    /// For a walk that must not stall or panic the chain actor when a row is
+    /// unreadable (the reorg depth measurement of the chain events), where
+    /// [`Self::block_entry`] would decode the whole block and panic on a
+    /// failed read.
+    pub fn try_block_link(&self, root: &H256) -> Result<Option<(u64, H256)>, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        let link = view
+            .read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
+                match self.chain {
+                    Chain::Beacon => try_peek_beacon_block_link(bytes),
+                    Chain::Lean => BlockHeader::from_ssz_bytes(bytes)
+                        .ok()
+                        .map(|header| (header.slot, header.parent_root)),
+                }
+            })
+            .map_err(Error::Storage)?;
+        match link {
+            Some(Some(link)) => Ok(Some(link)),
+            Some(None) => Err(Error::CorruptBlock(*root)),
+            None => Ok(None),
+        }
     }
 
     /// `root`'s `LiveChain` row, its slot and parent root, by two point reads
@@ -14934,6 +14977,18 @@ mod tests {
                 "fork {:?}",
                 block.fork_name()
             );
+            // The parent root sits at the same place in every fork too.
+            let decoded = decode_beacon_block_value(&value);
+            assert_eq!(
+                try_peek_beacon_block_link(&value),
+                Some((decoded.slot(), decoded.parent_root())),
+                "fork {:?}",
+                block.fork_name()
+            );
+            // A row cut anywhere before the parent root's end is refused,
+            // never read past.
+            let offset = u32::from_le_bytes(value[1..5].try_into().unwrap()) as usize;
+            assert_eq!(try_peek_beacon_block_link(&value[..1 + offset + 47]), None);
         }
     }
 

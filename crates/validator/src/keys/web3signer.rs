@@ -15,6 +15,7 @@
 
 use std::time::Duration;
 
+use ethlambda_logging::sanitize::redact_endpoint_url;
 use ethlambda_types::beacon::builder::{BuilderRequestAuth, ValidatorRegistrationV1};
 use ethlambda_types::beacon::containers::altair::{
     ContributionAndProof, SyncAggregatorSelectionData,
@@ -40,6 +41,18 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Web3Signer's answer when its slashing protection refused the message.
 const SLASHING_PROTECTION_REFUSED: u16 = 412;
+
+/// The most of a failed answer's body read: enough to say why. A longer body
+/// is cut, never held whole, so a hostile or broken signer cannot make the
+/// client allocate what it sends.
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+
+/// The longest successful answer's body accepted. A signature's answer is a
+/// few hundred bytes, but a signer may pretty-print it or add fields of its
+/// own, so the bound is generous. One byte past it is read to tell a body of
+/// exactly this size, which is accepted, from a longer one, which is refused
+/// without reading the rest.
+const MAX_SUCCESS_BODY_BYTES: usize = 64 * 1024;
 
 /// The most requests one signer is sent at once; the rest of a batch waits
 /// its turn.
@@ -158,23 +171,30 @@ impl Web3Signer {
     ) -> Result<BlsSignature> {
         let pubkey_hex = encode_hex(&pubkey.0);
         let url = format!("{}/api/v1/eth2/sign/{pubkey_hex}", self.base_url);
-        let failed = |reason: String| Error::Signing {
+        let failed = |reason: String, remote: Option<String>| Error::Signing {
             pubkey: *pubkey,
             reason,
+            remote,
         };
+        // The signer as these errors name it: they are logged, and the base
+        // URL may still hold a token in its path (`normalize_url` refuses
+        // only credentials, queries and fragments). reqwest's own errors name
+        // the whole request URL, so they are written without it.
+        let signer = || redact_endpoint_url(&self.base_url);
 
         // Held until the answer is read. Waiting for one is part of what the
         // caller's deadline bounds, and a request dropped at that deadline
         // gives its permit back at once.
         let _permit = self.in_flight.acquire().await.map_err(|_| {
-            failed(format!(
-                "remote signer {} is no longer in use",
-                self.base_url
-            ))
+            failed(
+                format!("remote signer {} is no longer in use", signer()),
+                None,
+            )
         })?;
         // The round trip alone, from here to the answer or the failure: the
         // wait for a permit above is this client's own queue, not the signer.
         let _timing = crate::metrics::time_remote_signer_request();
+        let started = std::time::Instant::now();
 
         let response = self
             .client
@@ -183,37 +203,108 @@ impl Web3Signer {
             .json(request)
             .send()
             .await
-            .map_err(|err| failed(format!("remote signer {}: {err}", self.base_url)))?;
+            .map_err(|err| {
+                failed(
+                    format!("remote signer {}: {}", signer(), err.without_url()),
+                    None,
+                )
+            })?;
 
+        // The status decides first, before anything the signer wrote is read:
+        // the refusal and a missing key are told by it alone, so no body can
+        // make another failure look like one, and a failure's body and a
+        // success's are read under bounds of their own.
         let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|err| failed(format!("remote signer {}: {err}", self.base_url)))?;
-
         if status.as_u16() == SLASHING_PROTECTION_REFUSED {
-            return Err(failed(format!(
-                "remote signer {} refused to sign: its slashing protection rejected the message",
-                self.base_url
-            )));
+            return Err(Error::RemoteSlashingRefusal {
+                pubkey: *pubkey,
+                signer: signer(),
+            });
         }
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(failed(format!(
-                "remote signer {} does not hold this key",
-                self.base_url
-            )));
+            return Err(failed(
+                format!("remote signer {} does not hold this key", signer()),
+                None,
+            ));
         }
+        // A failure's body is cut at its bound, and the read stops there. A
+        // success's is read one byte past its bound: a body that ends at the
+        // bound is whole and accepted, and only one that goes past it fills
+        // the read and is refused.
+        let limit = if status.is_success() {
+            MAX_SUCCESS_BODY_BYTES + 1
+        } else {
+            MAX_ERROR_BODY_BYTES
+        };
+        let (body, filled) = read_bounded_body(response, limit).await.map_err(|err| {
+            failed(
+                format!("remote signer {}: {}", signer(), err.without_url()),
+                None,
+            )
+        })?;
+        let body = String::from_utf8_lossy(&body);
+
         if !status.is_success() {
-            return Err(failed(format!(
-                "remote signer {} answered {status}: {}",
-                self.base_url,
-                truncate(body.trim())
-            )));
+            // Credentials masked in the whole body before it is cut, so the
+            // cut can never strand part of one unmasked.
+            let body = ethlambda_logging::taint::redact_credentials(body.trim());
+            return Err(failed(
+                format!("remote signer {} answered {status}", signer()),
+                Some(truncate(&body)),
+            ));
+        }
+        if filled {
+            return Err(failed(
+                format!(
+                    "remote signer {}: the answer is longer than {MAX_SUCCESS_BODY_BYTES} bytes",
+                    signer()
+                ),
+                None,
+            ));
         }
 
-        parse_signature_body(&body)
-            .map_err(|err| failed(format!("remote signer {}: {err}", self.base_url)))
+        let signature = parse_signature_body(&body).map_err(|err| {
+            failed(
+                format!(
+                    "remote signer {}: the answer holds no readable signature",
+                    signer()
+                ),
+                Some(truncate(&err.to_string())),
+            )
+        })?;
+        // A signature's round trip feeds the remote signer's drift detector
+        // (`A-PERF-001`, scope `remote_signer`); failures are logged apart.
+        ethlambda_logging::observe::latency(
+            ethlambda_logging::LatencyScope::RemoteSigner,
+            started.elapsed().as_secs_f64() * 1_000.0,
+        );
+        Ok(signature)
     }
+}
+
+/// `response`'s body, read chunk by chunk up to `limit` bytes: only what fits
+/// is copied out of each chunk, and the read stops as soon as `limit` bytes
+/// are held, without waiting for another chunk or the end of the body (a
+/// signer that stalls after exactly `limit` bytes would otherwise hold the
+/// answer until the request's timeout). Returns the bytes and whether they
+/// filled `limit`, in which case the body may go on past it.
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> std::result::Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut bytes = Vec::new();
+    if limit == 0 {
+        return Ok((bytes, true));
+    }
+    while let Some(chunk) = response.chunk().await? {
+        let room = limit - bytes.len();
+        let take = chunk.len().min(room);
+        bytes.extend_from_slice(&chunk[..take]);
+        if bytes.len() >= limit {
+            return Ok((bytes, true));
+        }
+    }
+    Ok((bytes, false))
 }
 
 /// The most of a failed response's body that goes into an error, and so into
@@ -956,5 +1047,133 @@ mod tests {
             redact("https://admin:tok/en@signer:9000"),
             "https://signer:9000"
         );
+    }
+
+    /// A raw HTTP server answering every connection with `head` and then
+    /// `chunks`, each a chunk of a chunked body, and then, with `end`, the
+    /// final chunk; without it the connection stays open and silent. Plain
+    /// threads, so nothing depends on the runtime's I/O features.
+    fn raw_server(head: &'static str, chunks: Vec<Vec<u8>>, end: bool) -> String {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                let chunks = chunks.clone();
+                std::thread::spawn(move || {
+                    let mut request = [0u8; 4096];
+                    let _ = socket.read(&mut request);
+                    let _ = socket.write_all(head.as_bytes());
+                    for chunk in chunks {
+                        let _ = socket.write_all(format!("{:x}\r\n", chunk.len()).as_bytes());
+                        let _ = socket.write_all(&chunk);
+                        let _ = socket.write_all(b"\r\n");
+                    }
+                    let _ = socket.flush();
+                    if end {
+                        let _ = socket.write_all(b"0\r\n\r\n");
+                    } else {
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                });
+            }
+        });
+        format!("http://{address}/")
+    }
+
+    const ERROR_HEAD: &str = "HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n";
+
+    /// A failure whose body fills the bound in one chunk and then stalls is
+    /// read at once: no wait for a chunk that never comes.
+    #[tokio::test]
+    async fn an_error_body_that_fills_the_bound_is_read_without_waiting_for_more() {
+        let url = raw_server(ERROR_HEAD, vec![vec![b'e'; MAX_ERROR_BODY_BYTES]], false);
+        let response = reqwest::get(&url).await.expect("answers");
+        let (body, filled) = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bounded_body(response, MAX_ERROR_BODY_BYTES),
+        )
+        .await
+        .expect("returns without waiting for the stalled rest")
+        .expect("reads");
+        assert_eq!(body.len(), MAX_ERROR_BODY_BYTES);
+        assert!(filled);
+    }
+
+    /// A longer failure's body is cut at the bound, never held whole.
+    #[tokio::test]
+    async fn an_error_body_past_the_bound_is_cut_at_it() {
+        let chunks = vec![
+            vec![b'e'; 3 * 1024],
+            vec![b'f'; 3 * 1024],
+            vec![b'g'; 3 * 1024],
+        ];
+        let url = raw_server(ERROR_HEAD, chunks, true);
+        let response = reqwest::get(&url).await.expect("answers");
+        let (body, filled) = read_bounded_body(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .expect("reads");
+        assert_eq!(body.len(), MAX_ERROR_BODY_BYTES);
+        assert!(filled);
+        assert!(body[..3 * 1024].iter().all(|&b| b == b'e'));
+        assert!(body[3 * 1024..].iter().all(|&b| b == b'f'));
+        // A body under the bound is read whole, and says so.
+        let url = raw_server(ERROR_HEAD, vec![b"short".to_vec()], true);
+        let response = reqwest::get(&url).await.expect("answers");
+        let (body, filled) = read_bounded_body(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .expect("reads");
+        assert_eq!((body.as_slice(), filled), (&b"short"[..], false));
+    }
+
+    const SUCCESS_HEAD: &str =
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n";
+
+    /// A valid signature answer padded with trailing blanks to `len` bytes.
+    fn signature_body(len: usize) -> Vec<u8> {
+        let mut body =
+            format!(r#"{{"signature":"0x{}"}}"#, "ab".repeat(BLS_SIGNATURE_SIZE)).into_bytes();
+        assert!(body.len() <= len);
+        body.resize(len, b' ');
+        body
+    }
+
+    /// `sign` against a signer answering `body` as a whole 200 answer.
+    async fn sign_against(body: Vec<u8>) -> Result<BlsSignature> {
+        let chunks = body.chunks(16 * 1024).map(<[u8]>::to_vec).collect();
+        let url = raw_server(SUCCESS_HEAD, chunks, true);
+        let signer = Web3Signer::new(&url).expect("a signer URL");
+        let data = attestation_data();
+        let request = SigningRequest::new(
+            fork_info(),
+            Root::repeat_byte(9),
+            SigningBody::Attestation { attestation: &data },
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            signer.sign(&BlsPubkey([0x11; 48]), &request),
+        )
+        .await
+        .expect("answers in time")
+    }
+
+    /// A success's body of exactly the bound is whole, and its signature is
+    /// used; one byte more is refused as too long.
+    #[tokio::test]
+    async fn a_success_body_of_exactly_the_bound_is_accepted_and_one_more_byte_is_not() {
+        let signature = sign_against(signature_body(MAX_SUCCESS_BODY_BYTES))
+            .await
+            .expect("a body of exactly 65,536 bytes is accepted");
+        assert_eq!(signature.0, [0xab; BLS_SIGNATURE_SIZE]);
+
+        let err = sign_against(signature_body(MAX_SUCCESS_BODY_BYTES + 1))
+            .await
+            .expect_err("a body of 65,537 bytes is refused");
+        let Error::Signing { reason, .. } = &err else {
+            panic!("got {err:?}");
+        };
+        assert!(reason.contains("longer than 65536 bytes"), "{reason}");
     }
 }

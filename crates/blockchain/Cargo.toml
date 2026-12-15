@@ -21,6 +21,8 @@ ethlambda-metrics.workspace = true
 ethlambda-telemetry.workspace = true
 ethlambda-types.workspace = true
 ethlambda-test-fixtures.workspace = true
+# Only for the Glamsterdam banner, which a pretty console alone shows.
+ethlambda-logging.workspace = true
 
 libssz.workspace = true
 

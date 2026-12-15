@@ -571,7 +571,12 @@ impl Store {
             },
         };
         if let Err(err) = self.write_promotions(&promoted, update) {
-            tracing::warn!(%err, %root, "Persisting promoted execution verdicts failed");
+            tracing::error!(
+                %err,
+                %root,
+                code = "E-STORE-001",
+                "Persisting promoted execution verdicts failed"
+            );
         }
     }
 

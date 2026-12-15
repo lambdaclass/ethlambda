@@ -19,6 +19,10 @@
 //!   wraps these methods, so a check above them runs only after this node's
 //!   answer has already been accepted, and the next node is never tried. See
 //!   the contract on `BeaconNodeApi::attestation_data`.
+//! - Text the node wrote that would land in such an account (serde's message,
+//!   which quotes it; a `Content-Type` or a header value this client cannot
+//!   use) never enters an error's message: it is `Error::MalformedResponse`'s
+//!   `remote`, logged only under `beacon_error`.
 //!
 //! A successful answer's body is therefore read whole first, then
 //! deserialised (`answer_bytes`, then `serde_json` or SSZ): a body that stops
@@ -29,6 +33,7 @@
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use ethlambda_logging::sanitize::redact_endpoint_url;
 use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::altair;
@@ -143,7 +148,10 @@ async fn read_error_body(mut response: reqwest::Response) -> String {
 /// The same function the beacon node's builder client writes a relay's text
 /// through, [`ethlambda_types::text::one_line`].
 fn error_text(text: &str) -> String {
-    ethlambda_types::text::one_line(text, ERROR_TEXT_LIMIT)
+    // Credentials are masked in the whole text first: cut first, a credential
+    // split from the `@`, `=` or `:` that marks it would no longer read as one.
+    let redacted = ethlambda_logging::taint::redact_credentials(text);
+    ethlambda_types::text::one_line(&redacted, ERROR_TEXT_LIMIT)
 }
 
 /// A JSON answer's decode error as [`error_text`] writes it. serde's message
@@ -152,6 +160,29 @@ fn error_text(text: &str) -> String {
 /// it reaches an error and the log line that prints it.
 pub(crate) fn decode_text(err: &serde_json::Error) -> String {
     error_text(&err.to_string())
+}
+
+/// A JSON answer that did not decode as `what`: this client's own account of
+/// it (`what`, and serde's category, line and column) apart from serde's
+/// message, which can quote the node's text and goes, written out like a
+/// failed answer's body ([`decode_text`]), only to `beacon_error`.
+pub(crate) fn malformed(what: &str, err: &serde_json::Error) -> Error {
+    use serde_json::error::Category;
+
+    let category = match err.classify() {
+        Category::Io => "read",
+        Category::Syntax => "syntax",
+        Category::Data => "data",
+        Category::Eof => "end of input",
+    };
+    Error::MalformedResponse {
+        context: format!(
+            "{what}: {category} error at line {} column {}",
+            err.line(),
+            err.column()
+        ),
+        remote: decode_text(err),
+    }
 }
 
 /// [`read_error_body`] as [`error_text`] shows it.
@@ -280,7 +311,7 @@ impl HttpBeaconNode {
             .map_err(|err| Error::BeaconNode {
                 url: without_credentials(&base_url),
                 failure: BeaconNodeFailure::classify(&err),
-                detail: err.to_string(),
+                detail: err.without_url().to_string(),
             })?;
         Ok(Self { base_url, client })
     }
@@ -302,7 +333,7 @@ impl HttpBeaconNode {
         path: &str,
     ) -> Result<(T, Option<SystemTime>)> {
         let url = format!("{}{path}", self.base_url);
-        debug!(%url, "Beacon API GET");
+        debug!(url = %redact_endpoint_url(&url), "Beacon API GET");
         let response = self
             .client
             .get(&url)
@@ -311,7 +342,7 @@ impl HttpBeaconNode {
             .map_err(|err| Error::BeaconNode {
                 url: without_credentials(&url),
                 failure: BeaconNodeFailure::classify(&err),
-                detail: err.to_string(),
+                detail: err.without_url().to_string(),
             })?;
         let date = response
             .headers()
@@ -328,7 +359,7 @@ impl HttpBeaconNode {
         consensus_version: Option<&str>,
     ) -> Result<T> {
         let url = format!("{}{path}", self.base_url);
-        debug!(%url, "Beacon API POST");
+        debug!(url = %redact_endpoint_url(&url), "Beacon API POST");
         let mut request = self.client.post(&url).json(body);
         if let Some(version) = consensus_version {
             request = request.header("Eth-Consensus-Version", version);
@@ -336,7 +367,7 @@ impl HttpBeaconNode {
         let response = request.send().await.map_err(|err| Error::BeaconNode {
             url: without_credentials(&url),
             failure: BeaconNodeFailure::classify(&err),
-            detail: err.to_string(),
+            detail: err.without_url().to_string(),
         })?;
         Self::decode(response).await
     }
@@ -372,7 +403,7 @@ impl HttpBeaconNode {
         let response = request.send().await.map_err(|err| Error::BeaconNode {
             url: without_credentials(&url),
             failure: BeaconNodeFailure::classify(&err),
-            detail: err.to_string(),
+            detail: err.without_url().to_string(),
         })?;
         let status = response.status();
         if status.is_success() {
@@ -438,7 +469,7 @@ impl HttpBeaconNode {
     /// match it that way.
     async fn get_ssz(&self, path: &str) -> Result<SszResponse> {
         let url = format!("{}{path}", self.base_url);
-        debug!(%url, "Beacon API GET (ssz)");
+        debug!(url = %redact_endpoint_url(&url), "Beacon API GET (ssz)");
         let request = self
             .client
             .get(&url)
@@ -461,7 +492,7 @@ impl HttpBeaconNode {
         consensus_version: &str,
     ) -> Result<SszResponse> {
         let url = format!("{}{path}", self.base_url);
-        debug!(%url, "Beacon API POST (json in, ssz out)");
+        debug!(url = %redact_endpoint_url(&url), "Beacon API POST (json in, ssz out)");
         let request = self
             .client
             .post(&url)
@@ -487,7 +518,7 @@ impl HttpBeaconNode {
         let response = request.send().await.map_err(|err| Error::BeaconNode {
             url: without_credentials(url),
             failure: BeaconNodeFailure::classify(&err),
-            detail: err.to_string(),
+            detail: err.without_url().to_string(),
         })?;
 
         let status = response.status();
@@ -512,16 +543,20 @@ impl HttpBeaconNode {
         // A node that ignored the Accept header and sent JSON would otherwise
         // reach the SSZ decoder as bytes that happen not to parse, and be
         // reported as a malformed block rather than as the content-type
-        // mismatch it is.
-        if let Some(content_type) = header(reqwest::header::CONTENT_TYPE.as_str())
+        // mismatch it is. The type it named is the node's text, so it goes
+        // to `beacon_error` only.
+        if let Some(content_type) = header("Content-Type")?
             && !is_media_type(&content_type, "application/octet-stream")
         {
-            return Err(Error::InconsistentResponse(format!(
-                "asked for SSZ, node answered with {content_type}"
-            )));
+            return Err(Error::MalformedResponse {
+                context: "asked for SSZ, node answered with a Content-Type other than \
+                          application/octet-stream"
+                    .to_string(),
+                remote: error_text(&content_type),
+            });
         }
 
-        let version = header("eth-consensus-version").ok_or_else(|| {
+        let version = header("Eth-Consensus-Version")?.ok_or_else(|| {
             Error::InconsistentResponse(
                 "response carries no Eth-Consensus-Version, so the fork it encodes is unknown"
                     .to_string(),
@@ -532,9 +567,9 @@ impl HttpBeaconNode {
         // Reported, not judged. Each is sent by one endpoint only, so requiring
         // it here would break every other caller of this helper; whether its
         // absence matters is the caller's question.
-        let blinded = Self::bool_header(header("eth-execution-payload-blinded"), "Blinded")?;
+        let blinded = Self::bool_header(header("Eth-Execution-Payload-Blinded")?, "Blinded")?;
         let payload_included =
-            Self::bool_header(header("eth-execution-payload-included"), "Included")?;
+            Self::bool_header(header("Eth-Execution-Payload-Included")?, "Included")?;
 
         let body = Self::answer_bytes(url, response).await?;
         Ok(SszResponse {
@@ -565,21 +600,24 @@ impl HttpBeaconNode {
     /// guessed at.
     async fn get_block_v3(&self, path: &str) -> Result<BlockAnswer> {
         let url = format!("{}{path}", self.base_url);
-        debug!(%url, "Beacon API GET (ssz or json)");
+        debug!(url = %redact_endpoint_url(&url), "Beacon API GET (ssz or json)");
         let request = self
             .client
             .get(&url)
             .header(reqwest::header::ACCEPT, SSZ_OR_JSON);
         let response = Self::send_for_answer(&url, request).await?;
 
-        match Self::header(&response, reqwest::header::CONTENT_TYPE.as_str()) {
+        match Self::header(&response, "Content-Type")? {
             Some(content_type) if is_media_type(&content_type, "application/json") => {
                 Self::json_block_answer(url, response).await
             }
             Some(content_type) if !is_media_type(&content_type, "application/octet-stream") => {
-                Err(Error::InconsistentResponse(format!(
-                    "asked for SSZ or JSON, node answered with {content_type}"
-                )))
+                Err(Error::MalformedResponse {
+                    context: "asked for SSZ or JSON, node answered with a Content-Type other \
+                              than application/octet-stream or application/json"
+                        .to_string(),
+                    remote: error_text(&content_type),
+                })
             }
             _ => {
                 let SszResponse {
@@ -630,16 +668,15 @@ impl HttpBeaconNode {
     /// A body that is not a block answer but the specification's error
     /// message is the error it reports (see [`Self::relayed_error`]).
     async fn json_block_answer(url: String, response: reqwest::Response) -> Result<BlockAnswer> {
-        let header_version = Self::header(&response, "eth-consensus-version");
+        let header_version = Self::header(&response, "Eth-Consensus-Version")?;
         let header_blinded = Self::bool_header(
-            Self::header(&response, "eth-execution-payload-blinded"),
+            Self::header(&response, "Eth-Execution-Payload-Blinded")?,
             "Blinded",
         )?;
         let bytes = Self::answer_bytes(url, response).await?;
         let answer: ProduceBlockV3Response = serde_json::from_slice(&bytes).map_err(|err| {
-            Self::relayed_error(&bytes).unwrap_or_else(|| {
-                Error::Decode(format!("produceBlockV3 JSON answer: {}", decode_text(&err)))
-            })
+            Self::relayed_error(&bytes)
+                .unwrap_or_else(|| malformed("produceBlockV3 JSON answer", &err))
         })?;
 
         let fork = match (answer.version, header_version) {
@@ -717,29 +754,42 @@ impl HttpBeaconNode {
         })
     }
 
-    /// The header `name`, when present and readable as text.
-    fn header(response: &reqwest::Response, name: &str) -> Option<String> {
-        response
-            .headers()
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string)
+    /// The header `name`: `None` when absent, its text when readable, and an
+    /// error when present but not readable as text (a byte outside visible
+    /// ASCII). Unreadable is not absent: taken as absent, an unreadable
+    /// `Content-Type` would take the SSZ default, and an unreadable
+    /// `Eth-Execution-Payload-Blinded` would leave a JSON body's own flag
+    /// unchecked. The bytes are the node's, so they go, read lossily as
+    /// UTF-8 and written out by [`error_text`], to `beacon_error` only.
+    fn header(response: &reqwest::Response, name: &str) -> Result<Option<String>> {
+        let Some(value) = response.headers().get(name) else {
+            return Ok(None);
+        };
+        match value.to_str() {
+            Ok(text) => Ok(Some(text.to_string())),
+            Err(_) => Err(Error::MalformedResponse {
+                context: format!(
+                    "the {name} header is not readable as text (it carries a byte outside \
+                     visible ASCII)"
+                ),
+                remote: error_text(&String::from_utf8_lossy(value.as_bytes())),
+            }),
+        }
     }
 
     /// The fork `version` names, `named_by` saying where it was read for the
     /// error when this client does not know it.
     ///
     /// `version` is the node's text, a JSON body's `version` being any string
-    /// at all, so the error carries it as [`error_text`] writes it: one line,
-    /// no terminal escapes, capped. The duty loop logs that error, and a
-    /// `version` holding a line break or an ESC would otherwise forge a log
-    /// line or restyle the operator's terminal.
+    /// at all, so it stays out of the error's message: the message is this
+    /// client's own account (`named_by`), and the text goes, as
+    /// [`error_text`] writes it (one line, no terminal escapes, capped,
+    /// credentials masked), only to `beacon_error`
+    /// ([`Error::beacon_error`]), which every sink treats as outside text.
     fn known_fork(version: &str, named_by: &str) -> Result<ForkName> {
-        ForkName::parse(&version.to_ascii_lowercase()).ok_or_else(|| {
-            Error::InconsistentResponse(format!(
-                "{named_by} names fork {}, which this client does not know",
-                error_text(version)
-            ))
+        ForkName::parse(&version.to_ascii_lowercase()).ok_or_else(|| Error::MalformedResponse {
+            context: format!("{named_by} names a fork this client does not know"),
+            remote: error_text(version),
         })
     }
 
@@ -784,7 +834,7 @@ impl HttpBeaconNode {
         while let Some(chunk) = response.chunk().await.map_err(|err| Error::BeaconNode {
             url: without_credentials(&url),
             failure: BeaconNodeFailure::classify(&err),
-            detail: err.to_string(),
+            detail: err.without_url().to_string(),
         })? {
             if chunk.len() > limit - body.len() {
                 return Err(too_large(&url));
@@ -803,14 +853,16 @@ impl HttpBeaconNode {
     }
 
     /// A `true`/`false` header, `None` when absent, an error when it is
-    /// anything else.
+    /// anything else, whose value, the node's text, goes to `beacon_error`
+    /// only.
     fn bool_header(value: Option<String>, name: &str) -> Result<Option<bool>> {
         match value {
             Some(value) if value.eq_ignore_ascii_case("true") => Ok(Some(true)),
             Some(value) if value.eq_ignore_ascii_case("false") => Ok(Some(false)),
-            Some(value) => Err(Error::InconsistentResponse(format!(
-                "Eth-Execution-Payload-{name} is {value}, expected true or false"
-            ))),
+            Some(value) => Err(Error::MalformedResponse {
+                context: format!("Eth-Execution-Payload-{name} is neither true nor false"),
+                remote: error_text(&value),
+            }),
             None => Ok(None),
         }
     }
@@ -824,7 +876,7 @@ impl HttpBeaconNode {
         absent: StatusCode,
     ) -> Result<Option<T>> {
         let url = format!("{}{path}", self.base_url);
-        debug!(%url, "Beacon API GET");
+        debug!(url = %redact_endpoint_url(&url), "Beacon API GET");
         let response = self
             .client
             .get(&url)
@@ -833,7 +885,7 @@ impl HttpBeaconNode {
             .map_err(|err| Error::BeaconNode {
                 url: without_credentials(&url),
                 failure: BeaconNodeFailure::classify(&err),
-                detail: err.to_string(),
+                detail: err.without_url().to_string(),
             })?;
         if response.status() == absent {
             return Ok(None);
@@ -949,10 +1001,11 @@ impl HttpBeaconNode {
             if failed > 0 && failed < submitted {
                 for failure in &error.failures {
                     // The node's text, so written out and capped like a whole
-                    // error body: one line per failure, whatever it sent.
+                    // error body, one line per failure whatever it sent, and
+                    // under `beacon_error`, which every sink quarantines.
                     warn!(
                         submission_index = failure.index,
-                        reason = %error_text(&failure.message),
+                        beacon_error = %error_text(&failure.message),
                         "One attestation in this slot's batch was rejected"
                     );
                 }
@@ -994,25 +1047,18 @@ impl HttpBeaconNode {
         // whole body with no limit (see `ANSWER_READ_LIMIT`).
         let url = response.url().to_string();
         let bytes = Self::answer_bytes(url, response).await?;
-        serde_json::from_slice(&bytes).map_err(|err| Error::Decode(decode_text(&err)))
+        serde_json::from_slice(&bytes).map_err(|err| malformed("JSON answer", &err))
     }
 }
 
-/// `url` with its user name and password removed, for a log line or an error
-/// (every `Error::BeaconNode` built here carries its URL through this, since
-/// those errors are logged, and the chain check logs them at `warn`). Anything
-/// that does not parse as a URL is returned as it is: it cannot be a URL that
-/// carries credentials a request would send.
+/// `url` as it may be logged: no user name or password, query, fragment or
+/// secret path segment (an API key in the path, as hosted beacon endpoints
+/// take it), and no trailing `/`. Every `Error::BeaconNode` built here carries
+/// its URL through this, since those errors are logged, and the chain check
+/// logs them at `warn`; the reqwest error beside it is written without its
+/// URL for the same reason.
 pub(crate) fn without_credentials(url: &str) -> String {
-    match reqwest::Url::parse(url) {
-        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
-            // Neither fails on a URL that already has a user name or password.
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.as_str().trim_end_matches('/').to_string()
-        }
-        _ => url.to_string(),
-    }
+    redact_endpoint_url(url).trim_end_matches('/').to_string()
 }
 
 #[async_trait]
@@ -1234,7 +1280,7 @@ impl BeaconNodeApi for HttpBeaconNode {
         let response = sent.map_err(|err| Error::BeaconNode {
             url: without_credentials(&url),
             failure: BeaconNodeFailure::classify(&err),
-            detail: err.to_string(),
+            detail: err.without_url().to_string(),
         })?;
 
         let status = response.status();
@@ -1286,12 +1332,13 @@ impl BeaconNodeApi for HttpBeaconNode {
                 Error::BeaconNode {
                     url: without_credentials(&url),
                     failure: BeaconNodeFailure::classify(&err),
-                    detail: err.to_string(),
+                    detail: err.without_url().to_string(),
                 }
             } else {
                 Error::BlindedUnconfirmed {
                     status: None,
-                    detail: format!("{}: {err}", without_credentials(&url)),
+                    detail: format!("{}: {}", without_credentials(&url), err.without_url()),
+                    body: None,
                 }
             }
         })?;
@@ -1307,7 +1354,8 @@ impl BeaconNodeApi for HttpBeaconNode {
         if status.is_server_error() && status != StatusCode::SERVICE_UNAVAILABLE {
             return Err(Error::BlindedUnconfirmed {
                 status: Some(status.as_u16()),
-                detail: format!("{} answered {status}: {body}", without_credentials(&url)),
+                detail: format!("{} answered {status}", without_credentials(&url)),
+                body: Some(body),
             });
         }
         Err(Error::BeaconNodeStatus {
@@ -1406,7 +1454,7 @@ impl BeaconNodeApi for HttpBeaconNode {
             .map_err(|err| Error::BeaconNode {
                 url: without_credentials(&url),
                 failure: BeaconNodeFailure::classify(&err),
-                detail: err.to_string(),
+                detail: err.without_url().to_string(),
             })?;
         let status = response.status();
         if status.is_success() {
@@ -1473,7 +1521,7 @@ impl BeaconNodeApi for HttpBeaconNode {
             .map_err(|err| Error::BeaconNode {
                 url: without_credentials(&url),
                 failure: BeaconNodeFailure::classify(&err),
-                detail: err.to_string(),
+                detail: err.without_url().to_string(),
             })?;
         let status = response.status();
         if status.is_success() {
@@ -1502,7 +1550,7 @@ impl BeaconNodeApi for HttpBeaconNode {
             .map_err(|err| Error::BeaconNode {
                 url: without_credentials(&url),
                 failure: BeaconNodeFailure::classify(&err),
-                detail: err.to_string(),
+                detail: err.without_url().to_string(),
             })?;
 
         let status = response.status();
@@ -1552,18 +1600,15 @@ impl BeaconNodeApi for HttpBeaconNode {
                 )));
             }
             ForkName::Electra | ForkName::Fulu => {
-                let dto: AttestationDto = serde_json::from_value(response.data).map_err(|err| {
-                    Error::Decode(format!("electra aggregate: {}", decode_text(&err)))
-                })?;
+                let dto: AttestationDto = serde_json::from_value(response.data)
+                    .map_err(|err| malformed("electra aggregate", &err))?;
                 AggregateKind::Electra(Attestation::try_from(&dto)?)
             }
             // Gloas's attestation is its own container, with its own hash tree
             // root, so it is decoded as one and signed over as one.
             ForkName::Gloas => {
                 let attestation: gloas::Attestation = serde_json::from_value(response.data)
-                    .map_err(|err| {
-                        Error::Decode(format!("gloas aggregate: {}", decode_text(&err)))
-                    })?;
+                    .map_err(|err| malformed("gloas aggregate", &err))?;
                 AggregateKind::Gloas(attestation)
             }
         };
@@ -1690,7 +1735,7 @@ impl BeaconNodeApi for HttpBeaconNode {
             .map_err(|err| Error::BeaconNode {
                 url: without_credentials(&url),
                 failure: BeaconNodeFailure::classify(&err),
-                detail: err.to_string(),
+                detail: err.without_url().to_string(),
             })?;
         let status = response.status();
         if status.is_success() {
@@ -2160,9 +2205,10 @@ mod tests {
             )
                 .into_response();
             for (name, value) in headers {
-                response
-                    .headers_mut()
-                    .insert(name, axum::http::HeaderValue::from_static(value));
+                // From its bytes, so a test can send one outside visible ASCII.
+                let value =
+                    axum::http::HeaderValue::from_bytes(value.as_bytes()).expect("a header value");
+                response.headers_mut().insert(name, value);
             }
             response
         };
@@ -2504,11 +2550,11 @@ mod tests {
     }
 
     /// A JSON answer's `version` is whatever string the node sent. One this
-    /// client does not know reaches the error, and the duty loop's log line,
-    /// written out: no line break to forge a log line with, no ESC to restyle
-    /// the operator's terminal.
+    /// client does not know stays out of the error's message and reaches
+    /// `beacon_error` only, written out: no line break to forge a log line
+    /// with, no ESC to restyle the operator's terminal.
     #[tokio::test]
-    async fn an_unknown_fork_in_a_json_answer_reaches_the_error_written_out() {
+    async fn an_unknown_fork_in_a_json_answer_reaches_beacon_error_written_out() {
         let (data, _) = block_contents_at(ForkName::Fulu);
         let reply = json_answer(Some("fulu\nINFO forged \u{1b}[2J"), Some(false), data);
         let headers = vec![("content-type", "application/json")];
@@ -2518,16 +2564,20 @@ mod tests {
             .produce_block(&block_request(None))
             .await
             .expect_err("the fork is unknown");
-        assert!(matches!(err, Error::InconsistentResponse(_)), "got {err:?}");
-        let text = err.to_string();
-        assert!(!text.contains('\n') && !text.contains('\u{1b}'), "{text}");
-        assert!(text.contains("fulu\\nINFO forged \\u{1b}[2J"), "{text}");
+        let Error::MalformedResponse { context, remote } = &err else {
+            panic!("got {err:?}");
+        };
+        assert!(context.contains("does not know"), "{context}");
+        assert!(!err.to_string().contains("forged"), "{err}");
+        assert_eq!(err.beacon_error(), Some(remote.as_str()));
+        assert!(!remote.contains(['\n', '\u{1b}']), "{remote}");
+        assert!(remote.contains("fulu\\nINFO forged \\u{1b}[2J"), "{remote}");
     }
 
     /// The same for an aggregate's `version`, the other JSON body naming a
     /// fork.
     #[tokio::test]
-    async fn an_unknown_fork_in_an_aggregate_reaches_the_error_written_out() {
+    async fn an_unknown_fork_in_an_aggregate_reaches_beacon_error_written_out() {
         let reply = serde_json::json!({ "version": "electra\r\n\u{1b}[31m", "data": {} });
         let reply = serde_json::to_vec(&reply).expect("serialises");
         let headers = vec![("content-type", "application/json")];
@@ -2537,10 +2587,12 @@ mod tests {
             .aggregate_attestation(5, Root::ZERO, 0)
             .await
             .expect_err("the fork is unknown");
-        assert!(matches!(err, Error::InconsistentResponse(_)), "got {err:?}");
-        let text = err.to_string();
-        assert!(!text.contains(['\r', '\n', '\u{1b}']), "{text}");
-        assert!(text.contains("electra\\r\\n\\u{1b}[31m"), "{text}");
+        let Error::MalformedResponse { remote, .. } = &err else {
+            panic!("got {err:?}");
+        };
+        assert!(!err.to_string().contains("electra"), "{err}");
+        assert!(!remote.contains(['\r', '\n', '\u{1b}']), "{remote}");
+        assert!(remote.contains("electra\\r\\n\\u{1b}[31m"), "{remote}");
     }
 
     /// serde's message for a JSON answer that does not decode quotes the
@@ -2558,18 +2610,239 @@ mod tests {
             .is_optimistic_or_syncing()
             .await
             .expect_err("a string is not a bool");
-        let Error::Decode(text) = err else {
+        let Error::MalformedResponse { context, remote } = &err else {
             panic!("got {err:?}");
         };
-        assert!(text.len() <= ERROR_TEXT_LIMIT, "{} bytes", text.len());
-        assert!(text.ends_with("..."), "{text}");
-        assert!(!text.contains(['\n', '\u{1b}']), "{text}");
+        // This client's own account carries none of the node's text.
+        assert!(!context.contains("xxx"), "{context}");
+        assert!(context.contains("line 1 column"), "{context}");
+        assert!(!err.to_string().contains("xxx"), "{err}");
+        // The node's text goes to `beacon_error` only, bounded and written out.
+        assert_eq!(err.beacon_error(), Some(remote.as_str()));
+        assert!(remote.len() <= ERROR_TEXT_LIMIT, "{} bytes", remote.len());
+        assert!(remote.ends_with("..."), "{remote}");
+        assert!(!remote.contains(['\n', '\u{1b}']), "{remote}");
     }
 
+    /// serde quotes the node's string with its own quotes escaped
+    /// (`password=\"super secret\"`): the secret inside is still masked
+    /// whole, not only up to the backslash.
+    #[test]
+    fn decode_text_masks_a_secret_inside_serde_s_escaped_quotes() {
+        let err = serde_json::from_str::<u64>(r#""password=\"super secret\" and more""#)
+            .expect_err("a string is not a number");
+        assert!(
+            err.to_string().contains(r#"password=\"super secret\""#),
+            "{err}"
+        );
+        let text = decode_text(&err);
+        assert!(!text.contains("super"), "{text}");
+        assert!(
+            text.contains(r#"password=\"[REDACTED]\" and more"#),
+            "{text}"
+        );
+    }
+
+    /// serde writes a tab in the node's string as `\t`, a line break as `\n`
+    /// or `\r`: a tab before the `=` or after it, or a tab or line break
+    /// right before the name, still leaves the secret masked, so two answers
+    /// differing only in the secret read alike, preview and digest. The
+    /// secrets are of one length, so serde's column agrees too.
+    #[test]
+    fn decode_text_masks_a_secret_behind_an_escaped_tab() {
+        for shape in [
+            r#""password\t=\"{}\" and more""#,
+            r#""password \t= \t\"{}\" and more""#,
+            r#""password\t=\t{} and more""#,
+            r#""\tpassword=\"{}\" and more""#,
+            r#""\tpassword={} and more""#,
+            r#""\npassword=\"{}\" and more""#,
+            r#""\rpassword={} and more""#,
+        ] {
+            let [first, second] = ["alpha", "omega"].map(|secret| {
+                let err = serde_json::from_str::<u64>(&shape.replace("{}", secret))
+                    .expect_err("a string is not a number");
+                assert!(err.to_string().contains(secret), "{err}");
+                decode_text(&err)
+            });
+            assert!(!first.contains("alpha"), "{first}");
+            assert!(first.contains("[REDACTED]"), "{first}");
+            let [first, second] = [&first, &second]
+                .map(|text| ethlambda_logging::taint::quarantine_untrusted(text, 200));
+            assert_eq!(
+                (&first.preview, &first.sha256, first.len),
+                (&second.preview, &second.sha256, second.len),
+                "{shape}"
+            );
+        }
+    }
+
+    /// An unquoted secret, empty or not, then a tab or line break serde
+    /// writes escaped, then a second secret: the first value ends at the
+    /// escape, so the second is masked too rather than left after a mask
+    /// that took its name. So does an empty one before blanks of any mix,
+    /// spaces and tabs serde writes escaped, or before none, the second name
+    /// quoted or not, and an empty credential after an authorization scheme
+    /// word. Two answers differing only in the second secret, of one length,
+    /// read alike, preview and digest.
+    #[test]
+    fn decode_text_masks_a_secret_after_an_unquoted_one() {
+        for (shape, masks) in [
+            (r#""password=first\tjwt_secret=\"{}\" and more""#, 2),
+            (r#""password=first\nsecret=\"{}\" and more""#, 2),
+            (r#""password=first\tsecret={} and more""#, 2),
+            (r#""password=\tjwt_secret=\"{}\" and more""#, 1),
+            (r#""password=\t jwt_secret=\"{}\" and more""#, 1),
+            (r#""password= jwt_secret=\"{}\" and more""#, 1),
+            (r#""password= \t jwt_secret=\"{}\" and more""#, 1),
+            (r#""password=\t \t jwt_secret=\"{}\" and more""#, 1),
+            (r#""password=\t \"jwt_secret\":\"{}\" and more""#, 1),
+            (r#""password=jwt_secret=\"{}\" and more""#, 1),
+            (r#""password=\t jwt_secret={} and more""#, 1),
+            (r#""Authorization: Basic jwt_secret=\"{}\" and more""#, 1),
+            (r#""Authorization: Bearer jwt_secret=\"{}\" and more""#, 1),
+            (
+                r#""Authorization: Bearer \t jwt_secret=\"{}\" and more""#,
+                1,
+            ),
+            // A bearer token before the assignment goes too, as `***`.
+            (
+                r#""Authorization: Bearer first\tjwt_secret=\"{}\" and more""#,
+                1,
+            ),
+            (r#""Bearer first|jwt_secret=\"{}\" and more""#, 1),
+        ] {
+            let [first, second] = ["alpha", "omega"].map(|secret| {
+                let err = serde_json::from_str::<u64>(&shape.replace("{}", secret))
+                    .expect_err("a string is not a number");
+                assert!(err.to_string().contains(secret), "{err}");
+                decode_text(&err)
+            });
+            assert!(!first.contains("alpha"), "{first}");
+            assert!(!first.contains("first"), "{first}");
+            assert_eq!(first.matches("[REDACTED]").count(), masks, "{first}");
+            let [first, second] = [&first, &second]
+                .map(|text| ethlambda_logging::taint::quarantine_untrusted(text, 200));
+            assert_eq!(
+                (&first.preview, &first.sha256, first.len),
+                (&second.preview, &second.sha256, second.len),
+                "{shape}"
+            );
+        }
+    }
+
+    /// A bearer or basic token, a character outside a name, then an
+    /// assignment to a secret field: both are masked. So is a padded token
+    /// whose name reads as a secret field's (`Bearer x-secret=`), at the end
+    /// of the text or not, and the field after the string it closes. As a
+    /// failed answer's body is written out, as
+    /// `{:?}` renders it, or as serde quotes it in a decode error, two
+    /// answers differing only in a secret, of one length, read alike,
+    /// preview and digest.
+    #[test]
+    fn decode_text_masks_both_sides_of_a_cut_and_a_padded_token() {
+        for shape in [
+            r#"Authorization: Bearer token1|jwt_secret="{}" and more"#,
+            r#"Authorization: Bearer token1/jwt_secret="{}" and more"#,
+            r#"Authorization: Basic token1|jwt_secret="{}" and more"#,
+            r#"password=first|secret="{}" and more"#,
+            r#"Authorization: Bearer {}|jwt_secret="x" and more"#,
+            "Authorization: Bearer {}-secret=",
+            "Authorization: Bearer {}-secret==",
+            "Authorization: Bearer {}-secret= and more",
+            "Bearer {}-secret=",
+            "Authorization: Basic {}-secret=",
+            r#"Some("Authorization: Bearer {}-secret=")"#,
+            r#"Authorization: Bearer {}-secret=|jwt_secret="x" and more"#,
+            "Bearer jwt_secret=\t\"{}\" and more",
+            r#"Bearer jwt_secret=",{},""#,
+            r#"Bearer jwt_secret=",{},"."#,
+            r#"Bearer jwt_secret=", {}""#,
+            r#"Bearer jwt_secret=",password=x,{},"."#,
+            r#"auth="Bearer x-secret=", 'password' : "two {}" ok"#,
+            r#"auth="Bearer x-secret=", password=x, secret : "two {}" ok"#,
+            r#"auth="Bearer x-secret=", 'password' : x, 'secret' : "two {}" ok"#,
+            r#"Call { auth: "Bearer x-secret=", password: 1234, api_key: "two {}" }"#,
+            r#"auth="Bearer x-secret=", foo=bar, secret : "two {}" ok"#,
+            "auth=\"Bearer x-secret=\", foo=bar,\nsecret:\"two {}\" ok",
+            "auth=\"Bearer x-secret=\", foo=bar,\tsecret:\"two {}\" ok",
+            r#"{"Authorization":"Bearer x-secret=","password":"{}"}"#,
+            r#"{"Authorization":"Bearer x-secret=", "password":"{}"}"#,
+            r#"{"Authorization":"Bearer {}-secret=","password":"x"}"#,
+            r#"{'Authorization':'Bearer x-secret=','password':'{}'}"#,
+            r#"{"Authorization":"Bearer x-secret=", "user":"bob", "password":"{}"}"#,
+            r#"{"note":"password=x-secret=","api_key":"{}"}"#,
+            r#"Call { auth: "Bearer x-secret=", password: "{}" }"#,
+            r#"auth="Bearer x-secret=" password="{} beta" and more"#,
+        ] {
+            for rendering in ["as written", "{:?}", "serde"] {
+                let [first, second] = ["alpha", "omega"].map(|secret| {
+                    let text = shape.replace("{}", secret);
+                    match rendering {
+                        "as written" => error_text(&text),
+                        "{:?}" => error_text(&format!("{text:?}")),
+                        _ => {
+                            let json = serde_json::to_string(&text).expect("serializes");
+                            let err = serde_json::from_str::<u64>(&json)
+                                .expect_err("a string is not a number");
+                            assert!(err.to_string().contains(secret), "{err}");
+                            decode_text(&err)
+                        }
+                    }
+                });
+                for secret in ["alpha", "token1", "first", "beta", "two"] {
+                    assert!(!first.contains(secret), "{shape:?} {rendering}: {first}");
+                }
+                let [first, second] = [&first, &second]
+                    .map(|text| ethlambda_logging::taint::quarantine_untrusted(text, 200));
+                assert_eq!(
+                    (&first.preview, &first.sha256, first.len),
+                    (&second.preview, &second.sha256, second.len),
+                    "{shape:?} {rendering}"
+                );
+            }
+        }
+        // The fields around the two secrets stay readable.
+        for (text, expected) in [
+            (
+                r#"{"Authorization":"Bearer x-secret=","password":"alpha"}"#,
+                r#"{"Authorization":"Bearer ***","password":"[REDACTED]"}"#,
+            ),
+            (
+                r#"{'Authorization':'Bearer x-secret=','password':'alpha'}"#,
+                r#"{'Authorization':'Bearer ***','password':'[REDACTED]'}"#,
+            ),
+        ] {
+            assert_eq!(error_text(text), expected);
+            assert_eq!(
+                error_text(&format!("{text:?}")),
+                format!("{expected:?}"),
+                "{text}"
+            );
+        }
+    }
+
+    /// A credential in the node's text is masked before the text is cut, so
+    /// the cut can never strand part of it unmasked.
+    #[test]
+    fn error_text_masks_credentials_before_it_cuts() {
+        let padding = "y".repeat(ERROR_TEXT_LIMIT - 40);
+        let text = error_text(&format!(
+            "{padding} at https://user:hunter2@node.example/ password=\"two words\" {padding}"
+        ));
+        assert!(text.len() <= ERROR_TEXT_LIMIT, "{} bytes", text.len());
+        for secret in ["hunter2", "two words", "two"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+
+    /// The `Content-Type` the node named is its own text: the error's message
+    /// names the header and what was asked for, and the value goes to
+    /// `beacon_error` only, credentials masked.
     #[tokio::test]
     async fn a_block_answer_neither_ssz_nor_json_is_refused() {
         let headers = vec![
-            ("content-type", "text/plain"),
+            ("content-type", "text/plain; password=hunter2"),
             ("eth-consensus-version", "fulu"),
             ("eth-execution-payload-blinded", "false"),
         ];
@@ -2579,7 +2852,199 @@ mod tests {
             .produce_block(&block_request(None))
             .await
             .expect_err("neither encoding asked for");
-        assert!(matches!(err, Error::InconsistentResponse(_)), "got {err:?}");
+        assert_received_value_isolated(&err, "Content-Type", "text/plain; password=[REDACTED]");
+    }
+
+    /// `err` names `header` in its message and carries none of the node's
+    /// value, which only `beacon_error` holds, as `remote`.
+    fn assert_received_value_isolated(err: &Error, header: &str, remote: &str) {
+        assert!(
+            matches!(err, Error::MalformedResponse { .. }),
+            "got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(message.contains(header), "{message}");
+        for text in ["text/plain", "maybe", "hunter2", "password"] {
+            assert!(!message.contains(text), "{text} in {message}");
+        }
+        assert_eq!(err.beacon_error(), Some(remote));
+    }
+
+    /// The SSZ answer's checks, shared by every SSZ endpoint, and the
+    /// blinded flag `produceBlockV3` reads on either encoding: a value the
+    /// node sent that this client cannot use reaches `beacon_error` only.
+    #[tokio::test]
+    async fn a_received_header_value_stays_out_of_the_error_message() {
+        let served = serve(
+            200,
+            vec![("content-type", "text/plain; password=hunter2")],
+            b"an envelope".to_vec(),
+        )
+        .await;
+        let err = served
+            .node
+            .execution_payload_envelope(5, Root::from([1; 32]))
+            .await
+            .expect_err("not SSZ");
+        assert_received_value_isolated(&err, "Content-Type", "text/plain; password=[REDACTED]");
+
+        for content_type in ["application/octet-stream", "application/json"] {
+            let headers = vec![
+                ("content-type", content_type),
+                ("eth-consensus-version", "fulu"),
+                ("eth-execution-payload-blinded", "maybe password=hunter2"),
+            ];
+            let served = serve(200, headers, b"{}".to_vec()).await;
+            let err = served
+                .node
+                .produce_block(&block_request(None))
+                .await
+                .expect_err("not a boolean");
+            assert_received_value_isolated(
+                &err,
+                "Eth-Execution-Payload-Blinded",
+                "maybe password=[REDACTED]",
+            );
+        }
+    }
+
+    /// A header present but not readable as text (a byte outside visible
+    /// ASCII) is not an absent one. Taken as absent, an unreadable
+    /// `Content-Type` took the SSZ default and an unreadable
+    /// `Eth-Execution-Payload-Blinded` left a JSON body's own flag
+    /// unchecked, so the `produceBlockV3` SSZ block and the JSON answer below
+    /// were accepted. Each answer is refused, the value reaching
+    /// `beacon_error` only, credentials masked.
+    #[tokio::test]
+    async fn an_unreadable_header_is_refused_rather_than_taken_as_absent() {
+        const UNREADABLE: &str = "maybe password=hunter2 caf\u{e9}";
+        const RECEIVED: &str = "maybe password=[REDACTED] caf\u{e9}";
+
+        // The SSZ answer every SSZ endpoint shares.
+        let served = serve(
+            200,
+            vec![("content-type", UNREADABLE)],
+            b"an envelope".to_vec(),
+        )
+        .await;
+        let err = served
+            .node
+            .execution_payload_envelope(5, Root::from([1; 32]))
+            .await
+            .expect_err("unreadable");
+        assert_received_value_isolated(&err, "Content-Type", RECEIVED);
+
+        // `produceBlockV3`: an SSZ block that decodes once the header is
+        // taken as absent.
+        let headers = vec![
+            ("content-type", UNREADABLE),
+            ("eth-consensus-version", "fulu"),
+            ("eth-execution-payload-blinded", "true"),
+        ];
+        let served = serve(200, headers, blinded_bytes()).await;
+        let err = served
+            .node
+            .produce_block(&block_request(Some(100)))
+            .await
+            .expect_err("unreadable");
+        assert_received_value_isolated(&err, "Content-Type", RECEIVED);
+
+        // The blinded flag, on SSZ and on a JSON answer whose body says it.
+        let (data, _) = block_contents_at(ForkName::Fulu);
+        let json = json_answer(Some("fulu"), Some(false), data);
+        for (content_type, reply) in [
+            ("application/octet-stream", blinded_bytes()),
+            ("application/json", json),
+        ] {
+            let headers = vec![
+                ("content-type", content_type),
+                ("eth-consensus-version", "fulu"),
+                ("eth-execution-payload-blinded", UNREADABLE),
+            ];
+            let served = serve(200, headers, reply).await;
+            let err = served
+                .node
+                .produce_block(&block_request(Some(100)))
+                .await
+                .expect_err("unreadable");
+            assert_received_value_isolated(&err, "Eth-Execution-Payload-Blinded", RECEIVED);
+        }
+    }
+
+    /// The other two headers read through the same reader: an unreadable
+    /// `Eth-Consensus-Version` is refused on the SSZ answer every SSZ
+    /// endpoint shares and beside a JSON body that names its own version, and
+    /// an unreadable `Eth-Execution-Payload-Included` on a `produceBlockV4`
+    /// answer whose version is readable. Each value reaches `beacon_error`
+    /// only, credentials masked.
+    #[tokio::test]
+    async fn an_unreadable_version_or_included_header_is_refused() {
+        const UNREADABLE: &str = "maybe password=hunter2 caf\u{e9}";
+        const RECEIVED: &str = "maybe password=[REDACTED] caf\u{e9}";
+
+        let headers = vec![
+            ("content-type", "application/octet-stream"),
+            ("eth-consensus-version", UNREADABLE),
+        ];
+        let served = serve(200, headers, b"an envelope".to_vec()).await;
+        let err = served
+            .node
+            .execution_payload_envelope(5, Root::from([1; 32]))
+            .await
+            .expect_err("unreadable");
+        assert_received_value_isolated(&err, "Eth-Consensus-Version", RECEIVED);
+
+        let (data, _) = block_contents_at(ForkName::Fulu);
+        let headers = vec![
+            ("content-type", "application/json"),
+            ("eth-consensus-version", UNREADABLE),
+            ("eth-execution-payload-blinded", "false"),
+        ];
+        let served = serve(200, headers, json_answer(Some("fulu"), Some(false), data)).await;
+        let err = served
+            .node
+            .produce_block(&block_request(Some(100)))
+            .await
+            .expect_err("unreadable");
+        assert_received_value_isolated(&err, "Eth-Consensus-Version", RECEIVED);
+
+        let headers = vec![
+            ("content-type", "application/octet-stream"),
+            ("eth-consensus-version", "gloas"),
+            ("eth-execution-payload-included", UNREADABLE),
+        ];
+        let served = serve(200, headers, b"a gloas block".to_vec()).await;
+        let request = BlockRequest {
+            fork: ForkName::Gloas,
+            ..block_request(None)
+        };
+        let err = served
+            .node
+            .produce_block(&request)
+            .await
+            .expect_err("unreadable");
+        assert_received_value_isolated(&err, "Eth-Execution-Payload-Included", RECEIVED);
+    }
+
+    /// Bytes that are not UTF-8 at all reach `beacon_error` read lossily,
+    /// credentials still masked.
+    #[test]
+    fn an_unreadable_header_s_bytes_are_read_lossily() {
+        let mut response = axum::http::Response::new(Vec::<u8>::new());
+        let value = axum::http::HeaderValue::from_bytes(b"password=hunter2 \xff\xfe")
+            .expect("a header value");
+        response.headers_mut().insert("content-type", value);
+        let response = reqwest::Response::from(response);
+        let err = HttpBeaconNode::header(&response, "Content-Type").expect_err("unreadable");
+        assert_received_value_isolated(
+            &err,
+            "Content-Type",
+            "password=[REDACTED] \u{fffd}\u{fffd}",
+        );
+        assert_eq!(
+            HttpBeaconNode::header(&response, "Eth-Consensus-Version").expect("absent"),
+            None
+        );
     }
 
     /// blobber relays a failed `produceBlockV3` under a 200: the error message
@@ -2619,7 +3084,10 @@ mod tests {
             .produce_block(&block_request(None))
             .await
             .expect_err("no block");
-        assert!(matches!(err, Error::Decode(_)), "got {err:?}");
+        assert!(
+            matches!(err, Error::MalformedResponse { .. }),
+            "got {err:?}"
+        );
     }
 
     /// A builder-specs example vendored in `ethlambda-types` (see that

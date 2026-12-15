@@ -1019,6 +1019,11 @@ pub(crate) fn disposition(outcome: Outcome) -> (MessageAcceptance, bool) {
 /// Report `outcome` for `id` to gossipsub and the metrics. Returns whether
 /// the object goes on towards the chain actor.
 pub(crate) fn report(server: &P2PServer, id: GossipId, outcome: Outcome) -> bool {
+    if matches!(outcome, Outcome::Reject(_)) {
+        // Counted for `W-GOSSIP-001`, which the vitals open on a stream of
+        // rejections rather than logging each one.
+        ethlambda_logging::observe::gossip_rejected();
+    }
     let (acceptance, forward) = disposition(outcome);
     let (outcome_label, reason) = outcome.labels();
     metrics::observe_beacon_gossip_verdict(

@@ -901,7 +901,7 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
                     // as it lasts. The event that actually means the client
                     // missed a duty is every node failing, below. A node that
                     // stopped answering is warned about once, by the record.
-                    debug!(%what, position, %err, "Beacon node request failed; trying the next");
+                    debug!(%what, position, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Beacon node request failed; trying the next");
                     if timeouts_rank || !is_timeout(&err) {
                         self.health.record_request_failure(position, what, &err);
                     }
@@ -917,7 +917,7 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
         }
         let detail = self.failure_detail(last);
         if warn_when_all_fail {
-            warn!(%what, %detail, "All configured beacon nodes failed; duty likely missed");
+            warn!(code = "W-VAL-002", %what, %detail, "All configured beacon nodes failed; duty likely missed");
         }
         Err(Error::AllBeaconNodesFailed(detail))
     }
@@ -1021,9 +1021,9 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
                 Ok(_) => accepted += 1,
                 Err(err) => {
                     if warn_per_node {
-                        warn!(%what, position, %err, node_effect, "Beacon node did not accept");
+                        warn!(%what, position, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), node_effect, "Beacon node did not accept");
                     } else {
-                        debug!(%what, position, %err, node_effect, "Beacon node did not accept");
+                        debug!(%what, position, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), node_effect, "Beacon node did not accept");
                     }
                     self.health.record_request_failure(position, what, &err);
                     last = Some(err);
@@ -1190,7 +1190,7 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
         }
         if let Some(best) = best {
             for (position, err) in refusals {
-                debug!(%what, position, %err, "Beacon node did not accept a broadcast another node accepted");
+                debug!(%what, position, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Beacon node did not accept a broadcast another node accepted");
             }
             return Ok(best);
         }
@@ -1200,7 +1200,7 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
             .pop()
             .map(|(_, err)| err.to_string())
             .unwrap_or_else(|| NO_USABLE_NODE.to_string());
-        warn!(%what, %detail, "All configured beacon nodes failed; duty likely missed");
+        warn!(code = "W-VAL-002", %what, %detail, "All configured beacon nodes failed; duty likely missed");
         Err(Error::AllBeaconNodesFailed(detail))
     }
 
@@ -1294,7 +1294,7 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
             match answer {
                 Ok(status) => standings.push(Standing::of(&status)),
                 Err(err) => {
-                    debug!(what = "syncing", position, %err, "Beacon node request failed");
+                    debug!(what = "syncing", position, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Beacon node request failed");
                     last = Some(err);
                 }
             }
@@ -1402,7 +1402,7 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
                 Err(err) if accepted => warn!(
                     %what,
                     position,
-                    %err,
+                    %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
                     "Beacon node did not take the block; another node did"
                 ),
                 Err(_) => {}
@@ -1689,10 +1689,10 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
             // body. With no other node to walk, its answer is the outcome.
             if self.usable_nodes().all(|(usable, _)| usable == position) {
                 let detail = self.failure_detail(Some(err));
-                warn!(%what, %detail, "All configured beacon nodes failed; duty likely missed");
+                warn!(code = "W-VAL-002", %what, %detail, "All configured beacon nodes failed; duty likely missed");
                 return Err(Error::AllBeaconNodesFailed(detail));
             }
-            debug!(%what, position, %err, "The producer did not take its envelope; trying the walk");
+            debug!(%what, position, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "The producer did not take its envelope; trying the walk");
             return self
                 .try_each_at_inner(what, true, Reach::EveryBut(position), |node| {
                     node.publish_execution_payload_envelope(body, false)
@@ -2039,7 +2039,7 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
         match futures_util::future::select_ok(queries).await {
             Ok((answers, _slower)) => Ok(answers),
             Err(err) => {
-                debug!(what = "liveness", %err, "Every beacon node failed the request");
+                debug!(what = "liveness", %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Every beacon node failed the request");
                 Err(Error::AllBeaconNodesFailed(err.to_string()))
             }
         }

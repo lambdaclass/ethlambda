@@ -724,10 +724,12 @@ impl BlockChainServer {
             return false;
         }
 
-        warn!(
+        error!(
+            code = "E-EL-001",
             %slot,
             block_root = %ShortRoot(&root.0),
             payload_hash = %ShortRoot(&hash.0),
+            corr_id = %ethlambda_logging::block_corr_id(&format!("{root:x}")),
             "Execution client found a payload invalid; dropping its FULL node"
         );
         self.store

@@ -105,7 +105,7 @@ pub fn seats_of(slot: Slot, duties: &[SyncDutyDto]) -> Vec<(ValidatorIndex, BlsP
         let pubkey = match parse_pubkey(&duty.pubkey) {
             Ok(pubkey) => pubkey,
             Err(err) => {
-                error!(%slot, validator = duty.validator_index, %err, "Duty carried an unreadable pubkey");
+                error!(%slot, validator = duty.validator_index, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Duty carried an unreadable pubkey");
                 continue;
             }
         };
@@ -237,7 +237,7 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
             let pubkey = match parse_pubkey(&duty.pubkey) {
                 Ok(pubkey) => pubkey,
                 Err(err) => {
-                    error!(%slot, validator = duty.validator_index, %err, "Duty carried an unreadable pubkey");
+                    error!(%slot, validator = duty.validator_index, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Duty carried an unreadable pubkey");
                     continue;
                 }
             };
@@ -266,7 +266,7 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
                     signature,
                 }),
                 Err(err) => {
-                    error!(%slot, validator = validator_index, %err, "Failed to sign sync committee message");
+                    error!(%slot, validator = validator_index, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Failed to sign sync committee message");
                     crate::metrics::inc_signing_failures();
                 }
             }
@@ -325,7 +325,7 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    error!(%slot, validator, %err, "Failed to sign sync selection proof");
+                    error!(%slot, validator, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Failed to sign sync selection proof");
                     crate::metrics::inc_signing_failures();
                 }
             }
@@ -355,13 +355,13 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
                     ) {
                         Ok(()) => Some(contribution),
                         Err(err) => {
-                            warn!(%slot, subnet, %err, "Discarding a mismatched sync contribution");
+                            warn!(%slot, subnet, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Discarding a mismatched sync contribution");
                             None
                         }
                     }
                 }
                 Err(err) => {
-                    warn!(%slot, subnet, %err, "No sync contribution for this subnet; skipping it");
+                    warn!(%slot, subnet, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "No sync contribution for this subnet; skipping it");
                     None
                 }
             };
@@ -393,7 +393,7 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
             match signature {
                 Ok(signature) => signed.push(SignedContributionAndProof { message, signature }),
                 Err(err) => {
-                    error!(%slot, validator = message.aggregator_index, %err, "Failed to sign contribution and proof");
+                    error!(%slot, validator = message.aggregator_index, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Failed to sign contribution and proof");
                     crate::metrics::inc_signing_failures();
                 }
             }
