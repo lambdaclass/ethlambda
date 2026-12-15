@@ -839,18 +839,24 @@ fn empty_ptc() -> gloas::PayloadTimelinessCommittee {
 /// previous epoch's slice starts all-zero (there is no earlier payload
 /// timeliness committee to have cached at the fork boundary), and the current
 /// epoch through [`preset::MIN_SEED_LOOKAHEAD`] epochs ahead are each computed
-/// fresh via [`crate::beacon::helpers::gloas::compute_ptc`]. `state` is the
-/// [`BeaconState`] enum, not the bare `gloas::BeaconState` `post` is still
-/// being assembled as when this runs: `compute_ptc` reads through
-/// fork-invariant accessors (`get_seed`, the epoch's committees), which need
-/// the enum to dispatch through.
+/// fresh, slot by slot, where the specification calls `compute_ptc` per slot.
+/// `state` is the [`BeaconState`] enum, not the bare `gloas::BeaconState`
+/// `post` is still being assembled as when this runs: the committee draw reads
+/// through fork-invariant accessors (`get_seed`, the epoch's committees), which
+/// need the enum to dispatch through.
 ///
-/// Shares one [`CommitteeCache`] across every one of the
-/// `(1 + MIN_SEED_LOOKAHEAD) * SLOTS_PER_EPOCH` [`compute_ptc`](crate::beacon::helpers::gloas::compute_ptc)
-/// calls this makes, the same reason that function's own doc gives for taking
-/// one in: an epoch's committees are the same shuffle no matter which slot of
-/// it is asked about, so computing that shuffle once and reusing it is what
-/// keeps filling the whole window affordable.
+/// Each slot's committee comes from
+/// [`compute_ptc_from_balances`](crate::beacon::helpers::gloas::compute_ptc_from_balances),
+/// which gives it the committee
+/// [`compute_ptc`](crate::beacon::helpers::gloas::compute_ptc) does. An
+/// epoch's committees are the same shuffle whichever of its slots is asked
+/// about, so each epoch's is looked up once, through one [`CommitteeCache`],
+/// and shared by all of its slots; and one table of every validator's
+/// effective balance
+/// ([`registry_effective_balances`](crate::beacon::helpers::gloas::registry_effective_balances),
+/// one in-order walk of the registry) serves every slot of the window, where
+/// reading each visited candidate from the registry would be a tree descent
+/// apiece.
 fn initialize_ptc_window(state: &BeaconState) -> Result<gloas::PayloadTimelinessCommitteeWindow> {
     let mut window = vec![empty_ptc(); preset::slots_per_epoch() as usize];
 

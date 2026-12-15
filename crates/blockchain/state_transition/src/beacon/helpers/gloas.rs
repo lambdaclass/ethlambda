@@ -569,12 +569,18 @@ pub fn compute_proposer_indices(
 ///
 /// Takes `committees` rather than deriving each committee itself
 /// (`get_beacon_committee`, one active-set scan and one per-member shuffle
-/// apiece): [`crate::beacon::stf::epoch::gloas::process_ptc_window`] calls this
-/// once per slot of an epoch, and at mainnet scale that is `SLOTS_PER_EPOCH`
-/// calls against a multi-million-validator registry, so sharing one
-/// epoch-wide shuffle across all of them (see [`CommitteeCache`]'s own doc) is
-/// what keeps that affordable; [`super::electra::get_attesting_indices`] takes
-/// the same parameter for the same reason.
+/// apiece), so callers asking about several slots of one epoch share that
+/// epoch's one shuffle (see [`CommitteeCache`]'s own doc);
+/// [`super::electra::get_attesting_indices`] takes the same parameter for the
+/// same reason. Each visited candidate's effective balance is read from the
+/// registry, which suits one slot's committee.
+///
+/// Filling a whole epoch of the window goes through
+/// `compute_ptc_from_balances` instead, which gives every slot the committee
+/// this does: [`crate::beacon::stf::epoch::gloas::process_ptc_window`] and
+/// [`crate::beacon::upgrade::upgrade_to_gloas`]'s `initialize_ptc_window` hand
+/// it each epoch's committees, built once for all of that epoch's slots, and
+/// one table of every validator's effective balance (see its own doc for why).
 pub fn compute_ptc(
     state: &BeaconState,
     slot: Slot,
@@ -1186,7 +1192,11 @@ mod tests {
             if shuffle_indices {
                 next_index = compute_shuffled_index(next_index, total, seed)?;
             }
-            let weight = effective_balances[next_index as usize] * MAX_RANDOM_VALUE;
+            let weight = effective_balances[next_index as usize]
+                .checked_mul(MAX_RANDOM_VALUE)
+                .ok_or(Error::ArithmeticOverflow(
+                    "compute_balance_weighted_selection: effective_balance * MAX_RANDOM_VALUE",
+                ))?;
             let random_value =
                 bytes_to_uint64(&random_bytes.0[offset as usize..offset as usize + 2]);
             if weight >= preset::MAX_EFFECTIVE_BALANCE_ELECTRA * random_value {
@@ -1278,6 +1288,63 @@ mod tests {
         // Without them, the same draw succeeds.
         indices.truncate(count);
         assert!(compute_balance_weighted_selection(&state, &indices, seed, 1, false).is_ok());
+    }
+
+    /// The weight overflow is checked when a candidate is drawn, so only a
+    /// visited candidate can raise it, while the indices are checked before
+    /// the first draw, so an unknown one fails even a selection of none. The
+    /// eager listing agrees on all three.
+    #[test]
+    fn weight_overflow_is_checked_at_draw_time_and_indices_up_front() {
+        let count = 4;
+        let mut state = gloas_state_with_validators(count);
+        // At the ceiling a candidate is accepted whatever the random value,
+        // so an in-order draw of one stops at validator 0.
+        state.validator_mut(0).unwrap().effective_balance = preset::MAX_EFFECTIVE_BALANCE_ELECTRA;
+        // Any weight above `u64::MAX / (2**16 - 1)` overflows the product.
+        state.validator_mut(1).unwrap().effective_balance = u64::MAX;
+        let seed = Bytes32::repeat_byte(5);
+
+        // The overflowing candidate is drawn first.
+        let overflow = |result: Result<Vec<ValidatorIndex>>| {
+            matches!(result, Err(Error::ArithmeticOverflow(_)))
+        };
+        let visited = [1, 0];
+        assert!(overflow(eager_selection(&state, &visited, seed, 1, false)));
+        assert!(overflow(compute_balance_weighted_selection(
+            &state, &visited, seed, 1, false
+        )));
+
+        // The draw stops before reaching it.
+        let unvisited = [0, 1];
+        assert_eq!(
+            eager_selection(&state, &unvisited, seed, 1, false).unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            compute_balance_weighted_selection(&state, &unvisited, seed, 1, false).unwrap(),
+            vec![0]
+        );
+
+        // Nothing is drawn, and the unknown index still fails the selection.
+        let with_unknown = [0, 1, 1_000];
+        let unknown = |result: Result<Vec<ValidatorIndex>>| {
+            matches!(result, Err(Error::UnknownValidator(1_000)))
+        };
+        assert!(unknown(eager_selection(
+            &state,
+            &with_unknown,
+            seed,
+            0,
+            false
+        )));
+        assert!(unknown(compute_balance_weighted_selection(
+            &state,
+            &with_unknown,
+            seed,
+            0,
+            false
+        )));
     }
 
     /// The proposer draw against the per-index filter and the eager listing
