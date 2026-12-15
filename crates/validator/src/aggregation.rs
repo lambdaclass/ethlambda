@@ -32,7 +32,7 @@
 //! different aggregates for one slot is wasteful, not punishable, which is why
 //! there is no guard in this module.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -41,12 +41,13 @@ use ethlambda_types::beacon::containers::gloas;
 use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature, HashTreeRoot as _, Slot};
+use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::aggregation_selection::selection_for;
 use crate::beacon_node::dto::{AttesterDutyDto, parse_pubkey};
-use crate::beacon_node::{AggregateKind, BeaconNodeApi, SignedAggregates};
+use crate::beacon_node::{AggregateKind, AggregateRequest, BeaconNodeApi, SignedAggregates};
 use crate::error::{Error, Result};
 use crate::keys::ValidatorStore;
 use crate::signing::{AggregateAndProofRef, SigningContext, sign_all};
@@ -57,6 +58,44 @@ use crate::slot_clock::SlotClock;
 enum Wrapper {
     Electra(electra::AggregateAndProof),
     Gloas(gloas::AggregateAndProof),
+}
+
+/// The aggregates fetched for a slot, by the committee they are of: its index
+/// and the length the duties it was fetched for give it. An aggregate is held
+/// to that length when it is fetched, so it stands for no duty that names
+/// another.
+type ByCommittee<T> = BTreeMap<(u64, u64), T>;
+
+/// A duty's key in [`ByCommittee`].
+fn committee_of(duty: &AttesterDutyDto) -> (u64, u64) {
+    (duty.committee_index, duty.committee_length)
+}
+
+/// The committees that `duties`, all this client has at `slot`, give more than
+/// one length.
+///
+/// A committee has one, so at least one of its duties is wrong, and nothing
+/// here tells which. The wrong one can be the only one whose validator
+/// aggregates, so the duties of the others count too. No node accepts an
+/// aggregate of the wrong length, and signing it at PQ spends the one leaf its
+/// aggregator has for the slot. So nothing is fetched or signed for such a
+/// committee.
+pub(crate) fn conflicting_committees(slot: Slot, duties: &[AttesterDutyDto]) -> BTreeSet<u64> {
+    let mut lengths: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for duty in duties {
+        let (committee, length) = committee_of(duty);
+        lengths.entry(committee).or_default().insert(length);
+    }
+    lengths.retain(|_, lengths| lengths.len() > 1);
+    for (committee, lengths) in &lengths {
+        warn!(
+            %slot,
+            committee,
+            ?lengths,
+            "Duties disagree on this committee's length; not aggregating for it"
+        );
+    }
+    lengths.into_keys().collect()
 }
 
 pub struct AggregationService<B> {
@@ -111,11 +150,13 @@ impl<B: BeaconNodeApi> AggregationService<B> {
         data: &AttestationData,
         duties: &[AttesterDutyDto],
     ) -> Result<usize> {
+        // Off every duty, before the aggregators' are told apart.
+        let conflicting = conflicting_committees(slot, duties);
+        let aggregators = duties.iter().filter(|duty| {
+            duty.is_aggregator == Some(true) && !conflicting.contains(&duty.committee_index)
+        });
         let mut by_seat: BTreeMap<u64, Vec<&AttesterDutyDto>> = BTreeMap::new();
-        for duty in duties
-            .iter()
-            .filter(|duty| duty.is_aggregator == Some(true))
-        {
+        for duty in aggregators {
             by_seat
                 .entry(duty.aggregator_position.unwrap_or(0))
                 .or_default()
@@ -151,18 +192,21 @@ impl<B: BeaconNodeApi> AggregationService<B> {
 
         // One fetch per committee, as for the other forks.
         let data_root = data.hash_tree_root();
-        let mut aggregates = BTreeMap::new();
+        let mut aggregates = ByCommittee::new();
         for duty in selected {
-            if aggregates.contains_key(&duty.committee_index) {
+            if aggregates.contains_key(&committee_of(duty)) {
                 continue;
             }
-            match self
-                .beacon_node
-                .pq_aggregate(slot, data_root, duty.committee_index)
-                .await
-            {
+            let request = AggregateRequest {
+                slot,
+                fork: ForkName::Pq,
+                attestation_data_root: data_root,
+                committee_index: duty.committee_index,
+                committee_length: duty.committee_length,
+            };
+            match self.beacon_node.pq_aggregate(&request).await {
                 Ok(aggregate) => {
-                    aggregates.insert(duty.committee_index, aggregate);
+                    aggregates.insert(committee_of(duty), aggregate);
                 }
                 // A 404 also when another aggregator's broadcast already
                 // covers every attester: nothing to publish, as the
@@ -184,7 +228,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
 
         let mut owed = Vec::new();
         for duty in selected {
-            let Some(proven) = aggregates.get(&duty.committee_index) else {
+            let Some(proven) = aggregates.get(&committee_of(duty)) else {
                 continue;
             };
             let pubkey = match parse_pubkey(&duty.pubkey) {
@@ -240,6 +284,9 @@ impl<B: BeaconNodeApi> AggregationService<B> {
             return Ok(0);
         }
 
+        // Off every duty, before the selected ones are told apart.
+        let conflicting = conflicting_committees(slot, duties);
+
         // Which of this client's validators aggregates, and with what proof.
         // Asked for all at once, each within the signing budget: with only
         // the last third of the slot left, a round trip per duty in series
@@ -247,7 +294,10 @@ impl<B: BeaconNodeApi> AggregationService<B> {
         // since the proof was already produced for this epoch's subscription
         // and `sign_selection_proof` remembers it.
         let mut keyed = Vec::with_capacity(duties.len());
-        for duty in duties {
+        for duty in duties
+            .iter()
+            .filter(|duty| !conflicting.contains(&duty.committee_index))
+        {
             match parse_pubkey(&duty.pubkey) {
                 Ok(pubkey) => keyed.push((duty, pubkey)),
                 Err(err) => {
@@ -295,19 +345,28 @@ impl<B: BeaconNodeApi> AggregationService<B> {
         // validators can be selected for the same committee, and they publish
         // one wrapper each around the identical aggregate; asking the node
         // twice for it would be the same answer at twice the cost.
+        // Each asked of the fork the schedule puts the slot in, so a node
+        // answering under another fork is failed over from.
         let data_root = data.hash_tree_root();
-        let mut aggregates = BTreeMap::new();
+        let slot_fork = self
+            .context
+            .config
+            .fork_at_epoch(compute_epoch_at_slot(slot));
+        let mut aggregates = ByCommittee::new();
         for (duty, _, _) in &selected {
-            if aggregates.contains_key(&duty.committee_index) {
+            if aggregates.contains_key(&committee_of(duty)) {
                 continue;
             }
-            match self
-                .beacon_node
-                .aggregate_attestation(slot, data_root, duty.committee_index)
-                .await
-            {
+            let request = AggregateRequest {
+                slot,
+                fork: slot_fork,
+                attestation_data_root: data_root,
+                committee_index: duty.committee_index,
+                committee_length: duty.committee_length,
+            };
+            match self.beacon_node.aggregate_attestation(&request).await {
                 Ok(aggregate) => {
-                    aggregates.insert(duty.committee_index, aggregate);
+                    aggregates.insert(committee_of(duty), aggregate);
                 }
                 // Not an error for the slot. A node with nothing to fold
                 // answers 404, which the specification treats as an ordinary
@@ -336,7 +395,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
         // each within the signing budget, for the reason the selections are.
         let mut wrappers = Vec::with_capacity(selected.len());
         for (duty, pubkey, selection_proof) in selected {
-            let Some(aggregate) = aggregates.get(&duty.committee_index) else {
+            let Some(aggregate) = aggregates.get(&committee_of(duty)) else {
                 continue;
             };
             // The wrapper is the fork's own container, and the signing path
@@ -436,7 +495,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
     /// that happens.
     fn batch_fork(
         &self,
-        aggregates: &BTreeMap<u64, crate::beacon_node::AggregateAttestation>,
+        aggregates: &ByCommittee<crate::beacon_node::AggregateAttestation>,
         slot: Slot,
     ) -> Result<ForkName> {
         let mut forks = aggregates.values().map(|aggregate| aggregate.fork);
@@ -470,8 +529,13 @@ mod tests {
             .expect("32 bytes")
     }
 
+    /// Electra from genesis, the fork the mock's aggregates are of unless it
+    /// is told gloas.
     fn context() -> Arc<SigningContext> {
-        Arc::new(SigningContext::new(Config::mainnet(), Root::ZERO))
+        Arc::new(SigningContext::new(
+            Config::mainnet().with_fork_epoch(ForkName::Electra, 0),
+            Root::ZERO,
+        ))
     }
 
     fn store() -> (RwLock<ValidatorStore>, BlsPubkey) {
@@ -609,6 +673,32 @@ mod tests {
         assert_eq!(node.published_aggregates().len(), 1);
     }
 
+    /// What is signed and published names the duty's committee, and no other.
+    #[tokio::test]
+    async fn a_published_aggregate_is_of_the_duty_committee() {
+        let (store, pubkey, slot, _) = fixture().await;
+        let node = Arc::new(MockBeaconNode::new().with_aggregate(data(slot)));
+        AggregationService::new(node.clone(), context())
+            .aggregate(slot, &data(slot), &[duty(&pubkey, 1, slot, 2)], &store)
+            .await
+            .expect("aggregates");
+        let (_, list) = node.published_aggregates().remove(0);
+        let committee_bits = &list[0].message.aggregate.committee_bits;
+        assert_eq!(committee_bits.count_ones(), 1);
+        assert_eq!(committee_bits.get(2), Some(true));
+
+        let slot = gloas_selected_slot(&pubkey, &store).await;
+        let node = Arc::new(MockBeaconNode::new().with_gloas_aggregate(data(slot)));
+        AggregationService::new(node.clone(), gloas_context())
+            .aggregate(slot, &data(slot), &[duty(&pubkey, 1, slot, 2)], &store)
+            .await
+            .expect("aggregates");
+        let (_, list) = node.published_gloas_aggregates().remove(0);
+        let committee_bits = &list[0].message.aggregate.committee_bits;
+        assert_eq!(committee_bits.count_ones(), 1);
+        assert_eq!(committee_bits.get(2), Some(true));
+    }
+
     /// Nothing is asked of the beacon node when this client was not selected.
     /// That is the ordinary case, and it must cost nothing.
     #[tokio::test]
@@ -666,6 +756,166 @@ mod tests {
             1,
             "but only one fetch, since it is the same aggregate"
         );
+    }
+
+    /// Duties that give one committee two lengths cannot both be right, so
+    /// nothing is fetched or signed for it, whichever of them comes first. The
+    /// slot's other committees are aggregated for all the same.
+    #[tokio::test]
+    async fn a_committee_whose_duties_disagree_on_its_length_is_not_aggregated_for() {
+        let (store, pubkey, slot, _) = fixture().await;
+        // Either length selects the key: it aggregates once in eight.
+        let of_length = |validator_index, committee_length| AttesterDutyDto {
+            committee_length,
+            ..duty(&pubkey, validator_index, slot, 2)
+        };
+        let other = duty(&pubkey, 3, slot, 5);
+        for lengths in [[128, 129], [129, 128]] {
+            let node = Arc::new(MockBeaconNode::new().with_aggregate(data(slot)));
+            let duties = [
+                of_length(1, lengths[0]),
+                of_length(2, lengths[1]),
+                other.clone(),
+            ];
+            let published = AggregationService::new(node.clone(), context())
+                .aggregate(slot, &data(slot), &duties, &store)
+                .await
+                .expect("aggregates");
+            assert_eq!(published, 1, "{lengths:?}");
+            let asked: Vec<u64> = node.aggregate_requests().iter().map(|r| r.2).collect();
+            assert_eq!(asked, vec![5], "{lengths:?}: the agreed committee's alone");
+            let (_, list) = node.published_aggregates().remove(0);
+            assert_eq!(list[0].message.aggregator_index, 3);
+
+            // With no committee left, nothing is asked or published at all.
+            let node = Arc::new(MockBeaconNode::new().with_aggregate(data(slot)));
+            let published = AggregationService::new(node.clone(), context())
+                .aggregate(slot, &data(slot), &duties[..2], &store)
+                .await
+                .expect("no-op");
+            assert_eq!(published, 0);
+            assert!(node.aggregate_requests().is_empty());
+            assert!(node.published_aggregates().is_empty());
+        }
+    }
+
+    /// The same at PQ, where a wrapper spends the aggregator's one leaf for
+    /// the slot: no aggregate is asked for, whether the two duties hold one
+    /// seat or two.
+    #[tokio::test(start_paused = true)]
+    async fn a_committee_whose_pq_duties_disagree_on_its_length_is_not_aggregated_for() {
+        use std::time::UNIX_EPOCH;
+
+        let (_, pubkey) = store();
+        let config = Config::mainnet().with_fork_epoch(ForkName::Pq, 0);
+        let slot = 64;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let clock = SlotClock::from_config(now.as_secs() - slot * 12, &config);
+        let seated =
+            |validator_index, committee_index, committee_length, position| AttesterDutyDto {
+                committee_length,
+                is_aggregator: Some(true),
+                aggregator_position: Some(position),
+                ..duty(&pubkey, validator_index, slot, committee_index)
+            };
+        for (lengths, second_position) in [
+            ([128, 129], 0),
+            ([129, 128], 0),
+            ([128, 129], 1),
+            ([129, 128], 1),
+        ] {
+            let node = Arc::new(MockBeaconNode::new());
+            let duties = [
+                seated(1, 2, lengths[0], 0),
+                seated(2, 2, lengths[1], second_position),
+                seated(3, 5, 128, 0),
+                seated(4, 5, 128, 1),
+            ];
+            AggregationService::new(node.clone(), context())
+                .aggregate_pq(&clock, slot, &data(slot), &duties)
+                .await
+                .expect("a 404 is no error");
+            let asked: Vec<u64> = node.pq_aggregate_calls().iter().map(|c| c.1).collect();
+            assert_eq!(
+                asked,
+                vec![5, 5],
+                "{lengths:?}, seats 0 and {second_position}: the agreed committee's alone, once a seat"
+            );
+        }
+    }
+
+    /// The duty that contradicts another on the committee's length need not be
+    /// an aggregator's: the one selected may still be the wrong one. The proof
+    /// of one key is the same for both duties, and a committee of sixteen
+    /// selects every member, so only the shorter one is selected here.
+    #[tokio::test]
+    async fn a_duty_not_selected_still_contradicts_its_committees_length() {
+        let (store, pubkey, _, slot) = fixture().await;
+        let of_length = |validator_index, committee_index, committee_length| AttesterDutyDto {
+            committee_length,
+            ..duty(&pubkey, validator_index, slot, committee_index)
+        };
+        let (selected, rejected) = (of_length(1, 2, 16), of_length(2, 2, 128));
+        for conflicting in [
+            [selected.clone(), rejected.clone()],
+            [rejected.clone(), selected.clone()],
+        ] {
+            let node = Arc::new(MockBeaconNode::new().with_aggregate(data(slot)));
+            let mut duties = conflicting.to_vec();
+            duties.push(of_length(3, 5, 16));
+            let published = AggregationService::new(node.clone(), context())
+                .aggregate(slot, &data(slot), &duties, &store)
+                .await
+                .expect("aggregates");
+            assert_eq!(published, 1);
+            let asked: Vec<u64> = node.aggregate_requests().iter().map(|r| r.2).collect();
+            assert_eq!(asked, vec![5], "the agreed committee's alone");
+            let (_, list) = node.published_aggregates().remove(0);
+            assert_eq!(list[0].message.aggregator_index, 3);
+        }
+    }
+
+    /// The same at PQ, where the node names the aggregators: one whose duty a
+    /// member without a seat contradicts asks for no aggregate.
+    #[tokio::test(start_paused = true)]
+    async fn a_pq_duty_without_a_seat_still_contradicts_its_committees_length() {
+        use std::time::UNIX_EPOCH;
+
+        let (_, pubkey) = store();
+        let config = Config::mainnet().with_fork_epoch(ForkName::Pq, 0);
+        let slot = 64;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let clock = SlotClock::from_config(now.as_secs() - slot * 12, &config);
+        let seated = |validator_index, committee_index| AttesterDutyDto {
+            is_aggregator: Some(true),
+            aggregator_position: Some(0),
+            ..duty(&pubkey, validator_index, slot, committee_index)
+        };
+        for is_aggregator in [Some(false), None] {
+            let unseated = AttesterDutyDto {
+                committee_length: 129,
+                is_aggregator,
+                ..duty(&pubkey, 2, slot, 2)
+            };
+            for conflicting in [
+                [seated(1, 2), unseated.clone()],
+                [unseated.clone(), seated(1, 2)],
+            ] {
+                let node = Arc::new(MockBeaconNode::new());
+                let mut duties = conflicting.to_vec();
+                duties.push(seated(3, 5));
+                AggregationService::new(node.clone(), context())
+                    .aggregate_pq(&clock, slot, &data(slot), &duties)
+                    .await
+                    .expect("a 404 is no error");
+                let asked: Vec<u64> = node.pq_aggregate_calls().iter().map(|c| c.1).collect();
+                assert_eq!(
+                    asked,
+                    vec![5],
+                    "{is_aggregator:?}: the agreed committee's alone"
+                );
+            }
+        }
     }
 
     /// The signature covers the whole wrapper, which is what binds the
@@ -780,6 +1030,25 @@ mod tests {
             }
         }
         panic!("some slot selects this key")
+    }
+
+    /// A node answering an electra aggregate at a gloas slot has its aggregate
+    /// refused: nothing is signed or published under a fork the slot is not
+    /// in.
+    #[tokio::test]
+    async fn an_aggregate_of_another_fork_than_the_slot_is_not_published() {
+        let (store, pubkey) = store();
+        let slot = gloas_selected_slot(&pubkey, &store).await;
+        let node = Arc::new(MockBeaconNode::new().with_aggregate(data(slot)));
+
+        let published = AggregationService::new(node.clone(), gloas_context())
+            .aggregate(slot, &data(slot), &[duty(&pubkey, 1, slot, 2)], &store)
+            .await
+            .expect("a refused aggregate is not an error for the slot");
+        assert_eq!(published, 0);
+        assert_eq!(node.aggregate_requests().len(), 1, "it was asked for");
+        assert!(node.published_aggregates().is_empty());
+        assert!(node.published_gloas_aggregates().is_empty());
     }
 
     /// At a gloas slot the aggregate is gloas's container, and the wrapper is

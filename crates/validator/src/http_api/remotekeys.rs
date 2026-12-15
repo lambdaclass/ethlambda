@@ -443,6 +443,7 @@ mod tests {
             definitions_lock: Arc::new(tokio::sync::Mutex::new(())),
             definitions_unflushed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             protection: crate::slashing_protection::SlashingProtection::in_memory(),
+            vrf_trees: None,
             default_remote_signer: default_remote_signer.map(str::to_string),
             beacon_node,
             signing,

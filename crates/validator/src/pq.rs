@@ -307,7 +307,14 @@ pub struct PqKey {
     /// The key the tree file's tag is made under ([`tree_mac_key`]), held
     /// while the key's trees are written ([`store_trees`]).
     storing: Mutex<[u8; 32]>,
+    /// Which registration this is, set when [`register_prepared`] puts the
+    /// key in the registry: a key deleted and imported again under the same
+    /// handle is another registration, with another number.
+    generation: u64,
 }
+
+/// The number the next registration gets ([`PqKey::generation`]).
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Default)]
 struct Registry {
@@ -539,6 +546,22 @@ fn signed_leaves() -> &'static Mutex<Option<LeafRecord>> {
 #[cfg(test)]
 pub(crate) fn open_test_leaf_record() {
     open_leaf_record(test_leaf_record_dir(), 0).expect("opens the test leaf record");
+}
+
+/// Drops this process's leaf record and opens it again from its file, as a
+/// restart does: only what reached the disk is spent afterwards. Returns how
+/// many leaves the reopened record holds.
+#[cfg(test)]
+pub(crate) fn reopen_leaf_record() -> usize {
+    let mut global = signed_leaves().lock().expect("PQ leaf record poisoned");
+    let path = global
+        .as_ref()
+        .expect("the leaf record is open")
+        .path
+        .clone();
+    let validators_dir = path.parent().expect("the record is in a directory");
+    *global = None;
+    open_in(&mut global, validators_dir, 0).expect("reopens the leaf record")
 }
 
 /// The directory [`open_test_leaf_record`] opens this process's leaf record
@@ -797,6 +820,7 @@ pub fn derive_account(
         vrf: OnceLock::new(),
         request_key,
         storing: Mutex::new(tree_mac_key(account_seed)),
+        generation: 0,
     };
     if source != KeySource::Stored || trees_built > 0 {
         store_trees(&pubkey, &key);
@@ -823,7 +847,7 @@ pub fn derive_account(
 pub fn register_prepared(prepared: PreparedPqKey) -> (BlsPubkey, Derived) {
     let PreparedPqKey {
         handle,
-        key,
+        mut key,
         derived,
     } = prepared;
     let mut registry = registry().write().expect("PQ key registry poisoned");
@@ -831,20 +855,27 @@ pub fn register_prepared(prepared: PreparedPqKey) -> (BlsPubkey, Derived) {
         .by_bls
         .get(&handle)
         .is_some_and(|held| held.request_key == key.request_key && held.vrf_seed == key.vrf_seed);
-    if !held {
-        let request_key = key.request_key;
-        let replaced = registry.by_bls.insert(handle, Arc::new(key));
-        // A key replaced under the handle takes its request key with it: one
-        // still mapped to the handle would resolve to the new key.
-        if let Some(replaced) = replaced
-            && replaced.request_key != request_key
-            && registry.by_request.get(&replaced.request_key) == Some(&handle)
-        {
-            registry.by_request.remove(&replaced.request_key);
-        }
-        registry.by_request.insert(request_key, handle);
-        #[cfg(test)]
-        count_registration(&handle);
+    if held {
+        return (handle, derived);
+    }
+    let request_key = key.request_key;
+    key.generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let replaced = registry.by_bls.insert(handle, Arc::new(key));
+    // A key replaced under the handle takes its request key with it: one
+    // still mapped to the handle would resolve to the new key.
+    if let Some(replaced) = &replaced
+        && replaced.request_key != request_key
+        && registry.by_request.get(&replaced.request_key) == Some(&handle)
+    {
+        registry.by_request.remove(&replaced.request_key);
+    }
+    registry.by_request.insert(request_key, handle);
+    #[cfg(test)]
+    count_registration(&handle);
+    drop(registry);
+    // The replaced registration is gone as if deleted.
+    if replaced.is_some() {
+        VRF_TREE_WAIT_ENDED.notify_waiters();
     }
     (handle, derived)
 }
@@ -926,6 +957,7 @@ pub fn indices_by_public_param<K: Copy + Eq + std::hash::Hash>(
 /// Neither its handle nor its request key finds it any more.
 /// The leaves it signed at stay in the leaf record.
 /// So the key signs none of them again if it is registered later in this process.
+/// What waits until no tree is awaited ([`no_vrf_tree_awaited`]) is woken.
 pub fn unregister(pubkey: &BlsPubkey) {
     let mut registry = registry().write().expect("PQ key registry poisoned");
     let Some(key) = registry.by_bls.remove(pubkey) else {
@@ -934,6 +966,20 @@ pub fn unregister(pubkey: &BlsPubkey) {
     if registry.by_request.get(&key.request_key) == Some(pubkey) {
         registry.by_request.remove(&key.request_key);
     }
+    drop(registry);
+    VRF_TREE_WAIT_ENDED.notify_waiters();
+}
+
+/// Notified whenever a registration may have stopped awaiting its VRF tree:
+/// it was given one ([`install_vrf_tree`]), or it left the registry, removed
+/// by [`unregister`] or replaced with another key by [`register_prepared`].
+static VRF_TREE_WAIT_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Gives `key` its VRF tree, unless it has one, and wakes what waits for it
+/// to no longer await one ([`no_vrf_tree_awaited`]).
+fn install_vrf_tree(key: &PqKey, tree: vrf::VrfTree) {
+    let _ = key.vrf.set(tree);
+    VRF_TREE_WAIT_ENDED.notify_waiters();
 }
 
 /// Whether any PQ key is registered in this process now.
@@ -1219,6 +1265,8 @@ pub enum VrfTreeSource {
 pub enum VrfStateError {
     #[error("no PQ key for this validator")]
     UnknownValidator,
+    #[error("the key was deleted and imported again since its state was looked up")]
+    Replaced,
     #[error("the state is not this key's: {0}")]
     Invalid(vrf::VrfTreeError),
 }
@@ -1264,6 +1312,72 @@ fn store_vrf_tree(path: &Path, tree: &vrf::VrfTree) {
     }
 }
 
+/// Whether `pubkey` is a registered validator key with no VRF tree yet: what
+/// is left for a preparation of its tree to do. A builder key has no tree to
+/// prepare, and a key that is not registered (never imported, or deleted
+/// since its preparation was asked for) has no key to give one to.
+pub fn awaits_vrf_tree(pubkey: &BlsPubkey) -> bool {
+    AwaitingVrfTree::of(pubkey).is_some()
+}
+
+fn awaits_tree(key: &PqKey) -> bool {
+    key.vrf_seed.is_some() && key.vrf.get().is_none()
+}
+
+/// One registration of a validator key that awaits its VRF tree
+/// ([`awaits_vrf_tree`]), as registered when a preparation of the tree
+/// began. The same pubkey deleted and imported again is a later
+/// registration, which this one does not stand for: that import asks for
+/// its own preparation, queued behind this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AwaitingVrfTree {
+    pub pubkey: BlsPubkey,
+    generation: u64,
+}
+
+impl AwaitingVrfTree {
+    /// `pubkey`'s registration now, if it awaits its VRF tree.
+    pub fn of(pubkey: &BlsPubkey) -> Option<Self> {
+        let key = key(pubkey)?;
+        awaits_tree(&key).then_some(Self {
+            pubkey: *pubkey,
+            generation: key.generation,
+        })
+    }
+
+    /// A registration of `pubkey` that no key has: never registered, as a
+    /// key that is not imported has none.
+    #[cfg(test)]
+    pub(crate) fn never_registered(pubkey: BlsPubkey) -> Self {
+        Self {
+            pubkey,
+            generation: 0,
+        }
+    }
+
+    /// Whether this registration is still `pubkey`'s and still awaits its
+    /// tree.
+    pub fn is_current(&self) -> bool {
+        key(&self.pubkey).is_some_and(|key| key.generation == self.generation && awaits_tree(&key))
+    }
+}
+
+/// Waits until none of `awaiting` is a registration that still awaits its VRF
+/// tree ([`AwaitingVrfTree::is_current`]), each having been given its tree,
+/// deleted or replaced: there is then nothing left to look a tree up for, even
+/// where a pubkey was imported again meanwhile.
+pub async fn no_vrf_tree_awaited(awaiting: &[AwaitingVrfTree]) {
+    loop {
+        // Created before the keys are read, so one that changes right after is
+        // not missed.
+        let changed = VRF_TREE_WAIT_ENDED.notified();
+        if !awaiting.iter().any(AwaitingVrfTree::is_current) {
+            return;
+        }
+        changed.await;
+    }
+}
+
 /// Gives `pubkey`'s registered key the VRF tree it already has in memory or
 /// under `validators_dir`. `None` when there is none to restore (or the key
 /// is not registered): the caller then loads a precomputed state for it
@@ -1277,26 +1391,31 @@ pub fn restore_vrf_tree(pubkey: &BlsPubkey, validators_dir: &Path) -> Option<Vrf
         return Some(VrfTreeSource::Held);
     }
     let tree = stored_vrf_tree(&vrf_tree_path(validators_dir, pubkey), vrf_seed)?;
-    let _ = key.vrf.set(tree);
+    install_vrf_tree(&key, tree);
     Some(VrfTreeSource::Stored)
 }
 
-/// Gives `pubkey`'s registered key the tree one precomputed state record
-/// restores (`vrf::VrfTree::from_state_record`, ethereum-package's
-/// `vrf_state_url` format), and stores it under `validators_dir` for the
-/// next start. The record must fold the key's own leaf 0 to its root, so a
-/// record of another validator's, or a damaged one, is refused rather than
-/// leaving the key with proofs no state accepts.
+/// Gives the registered key of `awaited`, the registration its record was
+/// looked up for, the tree one precomputed state record restores
+/// (`vrf::VrfTree::from_state_record`, ethereum-package's `vrf_state_url`
+/// format), and stores it under `validators_dir` for the next start. The
+/// record must fold the key's own leaf 0 to its root, so a record of another
+/// validator's, or a damaged one, is refused rather than leaving the key with
+/// proofs no state accepts. So is a record of a registration since deleted:
+/// the key imported again under its pubkey is left to its own preparation.
 pub fn adopt_vrf_state(
-    pubkey: &BlsPubkey,
+    awaited: &AwaitingVrfTree,
     record: &[u8],
     validators_dir: &Path,
 ) -> Result<(), VrfStateError> {
-    let key = key(pubkey).ok_or(VrfStateError::UnknownValidator)?;
+    let key = key(&awaited.pubkey).ok_or(VrfStateError::UnknownValidator)?;
+    if key.generation != awaited.generation {
+        return Err(VrfStateError::Replaced);
+    }
     let vrf_seed = key.vrf_seed.ok_or(VrfStateError::UnknownValidator)?;
     let tree = vrf::VrfTree::from_state_record(vrf_seed, record).map_err(VrfStateError::Invalid)?;
-    store_vrf_tree(&vrf_tree_path(validators_dir, pubkey), &tree);
-    let _ = key.vrf.set(tree);
+    store_vrf_tree(&vrf_tree_path(validators_dir, &awaited.pubkey), &tree);
+    install_vrf_tree(&key, tree);
     Ok(())
 }
 
@@ -1418,7 +1537,7 @@ pub fn prepare_vrf_tree(pubkey: &BlsPubkey, validators_dir: &Path) -> Option<Vrf
     store_vrf_tree(&vrf_tree_path(validators_dir, pubkey), &tree);
     // A concurrent call for the same key hashed the same tree: either copy
     // serves.
-    let _ = key.vrf.set(tree);
+    install_vrf_tree(&key, tree);
     Some(VrfTreeSource::Hashed)
 }
 
@@ -1976,7 +2095,8 @@ pub(crate) mod tests {
         derive_and_register(pubkey, &secret, 0, None);
         let directory = tempfile::tempdir().unwrap();
         let state = stand_in_state_record(pq_keys::vrf_seed(&secret));
-        adopt_vrf_state(&pubkey, &state, directory.path()).unwrap();
+        let awaited = AwaitingVrfTree::of(&pubkey).unwrap();
+        adopt_vrf_state(&awaited, &state, directory.path()).unwrap();
         assert!(vrf_proof(&pubkey, 9).is_ok());
         let registered = times_registered(&pubkey);
 
@@ -2175,6 +2295,7 @@ pub(crate) mod tests {
             vrf: OnceLock::new(),
             request_key: [0; 48],
             storing: Mutex::new(tree_mac_key(&secret)),
+            generation: 0,
         };
         let path = xmss_tree_path(directory.path(), &pubkey);
         store_trees_at(&path, &key);
@@ -2426,11 +2547,12 @@ pub(crate) mod tests {
         assert_eq!(states.fetch(2).await.unwrap(), None);
 
         // Another validator's record is refused, ours adopted and stored.
+        let awaited = AwaitingVrfTree::of(&pubkey).unwrap();
         assert!(matches!(
-            adopt_vrf_state(&pubkey, &theirs, directory.path()),
+            adopt_vrf_state(&awaited, &theirs, directory.path()),
             Err(VrfStateError::Invalid(_))
         ));
-        adopt_vrf_state(&pubkey, &ours, directory.path()).unwrap();
+        adopt_vrf_state(&awaited, &ours, directory.path()).unwrap();
         let root: [u8; 32] = ours[..32].try_into().unwrap();
         let proof = vrf_proof(&pubkey, 9).unwrap();
         let branch = proof[1..].iter().map(|node| &node.0);
@@ -2443,6 +2565,78 @@ pub(crate) mod tests {
             stored.proof(9).unwrap(),
             proof.iter().map(|node| node.0).collect::<Vec<_>>()
         );
+    }
+
+    /// The wait for a batch's keys to no longer await their VRF trees ends
+    /// with the last of them, whichever way it stops awaiting one. A key that
+    /// is deleted first wakes the wait while another still awaits its tree, so
+    /// the tree that one is then given has to wake it again: adopted from a
+    /// state record, or read back from disk.
+    #[tokio::test]
+    async fn a_tree_given_to_the_last_key_awaiting_one_ends_the_wait() {
+        let (kept, deleted) = (BlsPubkey([0xe1; 48]), BlsPubkey([0xe2; 48]));
+        let (kept_secret, deleted_secret) = ([0xe1u8; 32], [0xe2u8; 32]);
+        let directory = tempfile::tempdir().unwrap();
+        let record = stand_in_state_record(pq_keys::vrf_seed(&kept_secret));
+        let adopt = || {
+            let awaited = AwaitingVrfTree::of(&kept).unwrap();
+            adopt_vrf_state(&awaited, &record, directory.path()).unwrap();
+        };
+        // Finds the tree the adoption before it stored.
+        let restore = || {
+            let source = restore_vrf_tree(&kept, directory.path());
+            assert_eq!(source, Some(VrfTreeSource::Stored));
+        };
+        for (case, install) in [
+            ("adopted", &adopt as &dyn Fn()),
+            ("restored", &restore as &dyn Fn()),
+        ] {
+            derive_and_register(kept, &kept_secret, 0, None);
+            derive_and_register(deleted, &deleted_secret, 0, None);
+            let awaiting = [kept, deleted].map(|key| AwaitingVrfTree::of(&key).unwrap());
+            let mut wait = std::pin::pin!(no_vrf_tree_awaited(&awaiting));
+            assert!(futures_util::poll!(wait.as_mut()).is_pending(), "{case}");
+
+            unregister(&deleted);
+            assert!(futures_util::poll!(wait.as_mut()).is_pending(), "{case}");
+
+            install();
+            assert!(futures_util::poll!(wait.as_mut()).is_ready(), "{case}");
+            unregister(&kept);
+        }
+    }
+
+    /// A record looked up for a registration that was deleted, and its key
+    /// imported again before the record arrived, is not the new
+    /// registration's: it is refused, and the new one still awaits the tree
+    /// its own preparation gives it.
+    #[test]
+    fn a_record_of_a_deleted_registration_is_not_adopted_by_its_reimport() {
+        let pubkey = BlsPubkey([0xe3; 48]);
+        let secret = [0xe3u8; 32];
+        let directory = tempfile::tempdir().unwrap();
+        let record = stand_in_state_record(pq_keys::vrf_seed(&secret));
+        derive_and_register(pubkey, &secret, 0, None);
+        let deleted = AwaitingVrfTree::of(&pubkey).unwrap();
+
+        unregister(&pubkey);
+        derive_and_register(pubkey, &secret, 0, None);
+        let imported = AwaitingVrfTree::of(&pubkey).unwrap();
+        assert_ne!(deleted, imported);
+
+        assert!(matches!(
+            adopt_vrf_state(&deleted, &record, directory.path()),
+            Err(VrfStateError::Replaced)
+        ));
+        assert!(
+            awaits_vrf_tree(&pubkey),
+            "the new registration awaits its tree"
+        );
+        assert!(!vrf_tree_path(directory.path(), &pubkey).exists());
+
+        adopt_vrf_state(&imported, &record, directory.path()).unwrap();
+        assert!(!awaits_vrf_tree(&pubkey));
+        unregister(&pubkey);
     }
 
     /// An append that fails part-way leaves no fragment ahead of the records
