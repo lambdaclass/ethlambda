@@ -802,7 +802,9 @@ mod tests {
 /// Ignored: it builds a registry of millions and runs for tens of seconds.
 /// The default registry is Hoodi-sized, 1,751,469 validators of which
 /// 1,089,052 are active; `GLOAS_BENCH_VALIDATORS` and `GLOAS_BENCH_ACTIVE`
-/// override it.
+/// override it. The state's own queues are empty, so the fields whose length
+/// the chain's queues set are timed apart, at `GLOAS_BENCH_QUEUE_ENTRIES`
+/// entries each (100,000 by default).
 ///
 /// ```text
 /// cargo test --release -p ethlambda-state-transition --lib \
@@ -817,6 +819,7 @@ mod bench {
 
     use super::*;
     use crate::beacon::constants::FAR_FUTURE_EPOCH;
+    use crate::beacon::containers::electra::{PendingConsolidation, PendingPartialWithdrawal};
     use crate::beacon::containers::shared::{Checkpoint, Validator};
     use crate::beacon::fork::ForkName;
     use crate::beacon::helpers::gloas::{get_next_sync_committee_indices, gloas_state_ref};
@@ -977,6 +980,60 @@ mod bench {
                 randao_mixes,
                 historical_summaries,
             );
+        }
+
+        // The fields every root hashes whole and whose length follows the
+        // chain's queues rather than the registry, at a length of their own:
+        // the state above leaves them empty. The bounded ones (the expected
+        // withdrawals, the bid, the payments window) are timed above.
+        {
+            let entries = env_or("GLOAS_BENCH_QUEUE_ENTRIES", 100_000);
+            let ids = 0..entries as u64;
+            let partials: gloas::PendingPartialWithdrawals = ids
+                .clone()
+                .map(|id| PendingPartialWithdrawal {
+                    validator_index: id,
+                    amount: id,
+                    withdrawable_epoch: id,
+                })
+                .collect::<Vec<_>>()
+                .into();
+            let consolidations: gloas::PendingConsolidations = ids
+                .clone()
+                .map(|id| PendingConsolidation {
+                    source_index: id,
+                    target_index: id + 1,
+                })
+                .collect::<Vec<_>>()
+                .into();
+            let builders: gloas::Builders = ids
+                .clone()
+                .map(|id| gloas::Builder {
+                    balance: id,
+                    deposit_epoch: id,
+                    withdrawable_epoch: FAR_FUTURE_EPOCH,
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+                .into();
+            let builder_withdrawals: gloas::BuilderPendingWithdrawals = ids
+                .map(|id| gloas::BuilderPendingWithdrawal {
+                    amount: id,
+                    builder_index: id,
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+                .into();
+            macro_rules! queue {
+                ($($name:ident),+ $(,)?) => {
+                    $(best_of(
+                        &format!(concat!("queue ", stringify!($name), ", {} entries"), entries),
+                        5,
+                        || $name.hash_tree_root(),
+                    );)+
+                };
+            }
+            queue!(partials, consolidations, builders, builder_withdrawals);
         }
 
         // One block's writes: a slot's attesters credited in the current
