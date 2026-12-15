@@ -33,7 +33,9 @@
 //! service asks the node whether it would ignore an aggregate once complete
 //! before it asks peers for its chunks ([`Host::is_aggregate_covered`]), and
 //! ranks the peers it asks by how many of its requests each left unanswered,
-//! across aggregates (`Peer::unanswered_requests`).
+//! across aggregates (`Peer::unanswered_requests`). A message about an
+//! aggregate of a slot whose aggregators the node is still reading waits until
+//! it has ([`Eligibility::Pending`]).
 //!
 //! [`PUSH_PHASE`] and [`REQUEST_DELAY`] are what the two Waggle devnets
 //! differ in: `pq-devnet-2-waggle` pushes for 250 ms and waits 100 ms before
@@ -64,7 +66,7 @@ use libp2p::swarm::ConnectionId;
 use libssz::{SszDecode, SszEncode};
 use rand::seq::{IteratorRandom, SliceRandom};
 use tokio::select;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::coop::consume_budget;
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, error, warn};
@@ -76,11 +78,23 @@ pub(crate) trait Host: Send + 'static {
     /// The fork digest of the epoch of `slot`.
     fn fork_digest_at(&self, slot: Slot) -> ForkDigest;
 
-    /// Whether `aggregator_index` can aggregate at `slot`, by the head state:
-    /// `Some(true)` if it is in the aggregation committee of some committee
-    /// of the slot, `Some(false)` if not, and `None` when the head state does
-    /// not cover the slot yet, as while syncing or warming up.
-    fn is_eligible_aggregator(&self, slot: Slot, aggregator_index: ValidatorIndex) -> Option<bool>;
+    /// Whether `aggregator_index` can aggregate at `slot`, by the head state,
+    /// advanced to the start of the slot's epoch if that is past its lookahead.
+    ///
+    /// Asked for a message that just arrived, or that is `replayed`, as what
+    /// [`Eligibility::Pending`] told it to wait for ended. A read that failed
+    /// is tried again for the former only, which waits for the retry.
+    fn is_eligible_aggregator(
+        &self,
+        slot: Slot,
+        aggregator_index: ValidatorIndex,
+        replayed: bool,
+    ) -> Eligibility;
+
+    /// Notified whenever what [`Eligibility::Pending`] told to wait for ended,
+    /// also if it ended without an answer. A notification nobody waits for yet
+    /// is kept.
+    fn aggregators_read(&self) -> Arc<Notify>;
 
     /// The slots whose aggregates are in their tracking window, see
     /// [`tracked_slots`], if the clock is past genesis.
@@ -121,6 +135,21 @@ pub(crate) trait Host: Send + 'static {
 
     /// Reports `peer_id` for misbehaving on the topic.
     fn report_peer(&self, peer_id: PeerId, penalty: Penalty, reason: &'static str);
+}
+
+/// What the [`Host`] knows of a validator as an aggregator of a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Eligibility {
+    /// It is in the aggregation committee of some committee of the slot.
+    Eligible,
+    /// It is in none of them.
+    Ineligible,
+    /// The head state is being read for it. To be asked again once that ended, see
+    /// [`Host::aggregators_read`].
+    Pending,
+    /// The head state does not reach the slot, as while syncing, or the read that a replayed
+    /// message waited for failed.
+    Unknown,
 }
 
 /// Why the [`Host`] could not take a check.
@@ -536,6 +565,17 @@ const MAX_HANDLED_IN_A_ROW: usize = 128;
 /// we hold none.
 const MAX_PENDING_PIECES: usize = TOTAL_PROOF_CHUNKS;
 
+/// The maximum number of messages kept while the host reads who aggregates at their slots, see
+/// `AggregateDisseminationService::deferred`. Further ones are dropped.
+///
+/// A message is at most as long as the topic's limit, so they are 28 MiB at worst.
+const MAX_DEFERRED_MESSAGES: usize = 1024;
+
+/// The maximum number of those messages kept of one peer, so that a single one can't take the
+/// place of the others'. It is twice the chunks of a proof: an aggregator with few peers pushes
+/// each of them every chunk.
+const MAX_DEFERRED_PER_PEER: usize = 2 * TOTAL_PROOF_CHUNKS;
+
 /// How long we wait for the beacon processor to check a header before we give up on it, and
 /// have the next one checked that arrived with a chunk.
 ///
@@ -640,6 +680,21 @@ pub(crate) struct AggregateDisseminationService<H: Host> {
     /// than by connection, so that connecting again does not let a peer name another one, and
     /// for as long as the slot is tracked.
     received_ids: HashMap<(Slot, u64), HashMap<PeerId, Root>>,
+    /// The messages about aggregates that we can't tell yet whether to track, in the order they
+    /// arrived, see `Eligibility::Pending`: at most `MAX_DEFERRED_MESSAGES`, of which
+    /// `MAX_DEFERRED_PER_PEER` of each peer. They are handled once the host read who aggregates
+    /// at their slots, see `replay_deferred`.
+    deferred: Vec<DeferredMessage>,
+    /// Whether the message being handled is one that was deferred, see `replay_deferred`.
+    replaying: bool,
+}
+
+/// A message that waits for the host to tell who aggregates at its slot.
+struct DeferredMessage {
+    peer_id: PeerId,
+    /// The connection the message was sent on, which the peer may have left when it is handled.
+    connection_id: ConnectionId,
+    message: Message,
 }
 
 /// A peer on the topic, as of its newest connection.
@@ -658,9 +713,11 @@ struct Peer {
     /// Whether our subscription stream to the peer is open.
     subscribed: bool,
     /// How many of our chunk requests the peer left unanswered, across
-    /// aggregates: one more for each that timed out, one fewer for each it
-    /// answered in time, and halved whenever the tracking window moves on,
-    /// see `AggregateDisseminationService::clean_up`. Of the peers that have a
+    /// aggregates: one more for each that timed out, whether or not it was
+    /// answered late, one fewer for each it answered in time, unless the
+    /// answer may be to an earlier request of the same chunk, and halved
+    /// whenever the tracking window moves on, see
+    /// `AggregateDisseminationService::clean_up`. Of the peers that have a
     /// chunk we lack, the ones with the fewest are asked first, so a peer that
     /// keeps stalling is asked last, and one that stalled once is asked as
     /// before a few slots later.
@@ -779,9 +836,10 @@ struct Aggregate {
     announce_cursor: Option<PeerId>,
     /// When the first chunk a peer sent us became valid, see `PUSH_PHASE`.
     first_chunk_at: Option<Instant>,
-    /// When to try again to request chunks, if a request could not be queued for its peer, see
-    /// `REQUEST_RETRY_DELAY`.
-    request_retry_at: Option<Instant>,
+    /// When to request chunks though no request timed out: `REQUEST_DELAY` after we started to
+    /// track the aggregate, until we first do, and then when to try again, if a request could not
+    /// be queued for its peer, see `REQUEST_RETRY_DELAY`.
+    request_at: Option<Instant>,
     /// Telemetry's record of our tracking the aggregate to receive it, from the first message
     /// a peer sent about it. `None` for an aggregate we only ever published, and while
     /// telemetry's `pq` family is off.
@@ -818,6 +876,8 @@ struct PendingPiece {
     /// fails.
     signed_header: Option<Arc<SignedAggregateHeader>>,
     chunk: Arc<ProofChunk>,
+    /// When the piece arrived, which is when it answers our request of the chunk.
+    received_at: Instant,
 }
 
 struct HeldHeader {
@@ -855,8 +915,11 @@ enum Chunk {
 enum ChunkRequest {
     /// Not requested, or the request was forgotten as its peer was penalized.
     None,
-    /// Requested from `peer_id` at `sent_at`, and not found timed out yet.
-    Pending { peer_id: PeerId, sent_at: Instant },
+    /// Requested from `peer_id`, and not found timed out yet. It times out at `deadline`, which
+    /// is settled as the request is sent: what we learn of the chunks' length afterwards gives
+    /// the peer no more time, see `Aggregate::request_timeout`. An answer at the deadline is late
+    /// already, as that is when the chunk is requested again.
+    Pending { peer_id: PeerId, deadline: Instant },
     /// The request to `peer_id` timed out, which was counted against the peer
     /// once, see `Peer::unanswered_requests`. Kept so that the peer is asked
     /// last when the chunk is requested again. Nothing is due for it: the
@@ -902,6 +965,9 @@ struct AggregatePeer {
     has: Option<ChunkSet>,
     sent_to: ChunkSet,
     received_from: ChunkSet,
+    /// The chunks a request of which to the peer timed out. One of them that arrives while it is
+    /// requested from the peer again may answer the earlier request, late.
+    timed_out: ChunkSet,
     /// The chunks we last told the peer we have, if we told it anything yet.
     announced: Option<ChunkSet>,
     /// What we had when a round of announcements last omitted the peer, as it holds every chunk,
@@ -995,6 +1061,9 @@ enum IdCheck {
     /// The ID passed its checks, so its sender is held to it, see `note_received_id`, but we
     /// hold the header of another aggregate of its slot and aggregator. The message is dropped.
     OtherHeld,
+    /// Whether the aggregator is eligible is being read. The message is kept until that is
+    /// known, see `AggregateDisseminationService::deferred`.
+    Defer,
     /// The ID did not pass its checks. The message is dropped.
     Ignore,
 }
@@ -1049,12 +1118,15 @@ impl<H: Host> AggregateDisseminationService<H> {
             aggregates: HashMap::new(),
             held: HashMap::new(),
             received_ids: HashMap::new(),
+            deferred: Vec::new(),
+            replaying: false,
         }
     }
 
     async fn start(mut self) {
         let fork_digest = hex::encode(self.fork_digest);
         debug!(fork_digest, "Aggregate dissemination service starting");
+        let aggregators_read = self.host.aggregators_read();
 
         // The number of messages and events handled since there was last none to handle.
         let mut handled_in_a_row = 0usize;
@@ -1077,6 +1149,12 @@ impl<H: Host> AggregateDisseminationService<H> {
                 biased;
                 // Also resolves if the sender is dropped, which is how we are told to unsubscribe.
                 _ = &mut self.unsubscribe => break,
+                // Before further messages, which peers may not stop sending.
+                _ = aggregators_read.notified() => {
+                    handled_in_a_row = handled_in_a_row.saturating_add(1);
+                    self.replay_deferred();
+                    Ok(())
+                }
                 message = self.message_recv.recv() => {
                     let Some(message) = message else {
                         // Shutting down.
@@ -1353,22 +1431,11 @@ impl<H: Host> AggregateDisseminationService<H> {
                     &metrics::AGGREGATE_DISSEMINATION_BYTES_RECEIVED,
                     received_bytes as u64,
                 );
-                if self
-                    .peers
-                    .get(&peer_id)
-                    .is_some_and(|peer| peer.connection_id > connection_id)
-                {
-                    // Sent on a previous connection of the peer, and delivered late. The peer
-                    // starts over on its new connection, so this is no longer of use, except
-                    // for the aggregate it names, which the peer is held to on every connection.
-                    debug!(%peer_id, "Ignoring waggle message of a previous connection");
-                    if let Ok(message) = Message::try_from(pieces) {
-                        self.note_id_of_previous_connection(peer_id, &message.id);
-                    }
-                    return Ok(());
-                }
                 let message = match Message::try_from(pieces) {
                     Ok(message) => message,
+                    Err(_) if self.is_of_previous_connection(peer_id, connection_id) => {
+                        return Ok(());
+                    }
                     Err(err) => {
                         // The peer sent garbage, this is not an error on our side.
                         debug!(%err, %peer_id, "Malformed waggle message");
@@ -1381,10 +1448,7 @@ impl<H: Host> AggregateDisseminationService<H> {
                         return Ok(());
                     }
                 };
-                // Whatever the peer tells us may make chunks requestable: it has more chunks, or
-                // sent one we requested, so that it can be asked for another.
-                self.requests_pending = true;
-                self.handle_message(peer_id, message)?;
+                self.handle_message(peer_id, connection_id, message)?;
             }
             TopicEvent::Closed {
                 peer_id,
@@ -1418,10 +1482,11 @@ impl<H: Host> AggregateDisseminationService<H> {
         // The aggregator is in the aggregation committee of one of the committees of the slot.
         match self
             .host
-            .is_eligible_aggregator(id.slot, id.aggregator_index)
+            .is_eligible_aggregator(id.slot, id.aggregator_index, self.replaying)
         {
-            Some(true) => {}
-            Some(false) => {
+            Eligibility::Eligible => {}
+            Eligibility::Pending => return IdCheck::Defer,
+            Eligibility::Ineligible => {
                 debug!(
                     slot = %id.slot,
                     aggregator_index = id.aggregator_index,
@@ -1429,8 +1494,8 @@ impl<H: Host> AggregateDisseminationService<H> {
                 );
                 return IdCheck::Ignore;
             }
-            None => {
-                // The head state doesn't cover the slot, as when we are syncing.
+            Eligibility::Unknown => {
+                // The head state doesn't reach the slot, as when we are syncing, or can't be read.
                 debug!(slot = %id.slot, "Unable to tell the aggregators of slot");
                 return IdCheck::Ignore;
             }
@@ -1492,14 +1557,65 @@ impl<H: Host> AggregateDisseminationService<H> {
         false
     }
 
-    /// Holds `peer_id` to the aggregate `id`, which a message of a previous connection of it
-    /// names. The message is otherwise ignored, but its ID is received like any other if it
-    /// passes its checks: a peer whose message is delivered after it connected again could
-    /// else name another aggregate of the slot and aggregator on its new connection.
-    fn note_id_of_previous_connection(&mut self, peer_id: PeerId, id: &AggregateId) {
-        if self.aggregates.contains_key(id) || self.check_aggregate_id(id) != IdCheck::Ignore {
-            self.note_received_id(peer_id, id);
+    /// Whether `peer_id` has a newer connection than `connection_id`.
+    fn is_of_previous_connection(&self, peer_id: PeerId, connection_id: ConnectionId) -> bool {
+        self.peers
+            .get(&peer_id)
+            .is_some_and(|peer| peer.connection_id > connection_id)
+    }
+
+    /// Whether a message of `peer_id` about the slot and aggregator of `id` is deferred. A further
+    /// one waits behind it, though it could be handled by now: what a peer tells us of an
+    /// aggregate only makes sense in order. An older `have` would read as chunks it lost.
+    fn waits_behind_deferred(&self, peer_id: PeerId, id: &AggregateId) -> bool {
+        self.deferred.iter().any(|deferred| {
+            let other = &deferred.message.id;
+            deferred.peer_id == peer_id
+                && other.slot == id.slot
+                && other.aggregator_index == id.aggregator_index
+        })
+    }
+
+    /// Keeps `message` until the host told who aggregates at its slot, see `deferred`, or drops
+    /// it if too many are kept.
+    fn defer(&mut self, peer_id: PeerId, connection_id: ConnectionId, message: Message) {
+        let of_peer = self
+            .deferred
+            .iter()
+            .filter(|deferred| deferred.peer_id == peer_id)
+            .count();
+        if self.deferred.len() >= MAX_DEFERRED_MESSAGES || of_peer >= MAX_DEFERRED_PER_PEER {
+            debug!(%peer_id, "Too many messages wait for the aggregators of their slots");
+            if message.piece.is_some() {
+                count_received_chunk("untracked");
+            }
+            return;
         }
+        self.deferred.push(DeferredMessage {
+            peer_id,
+            connection_id,
+            message,
+        });
+    }
+
+    /// Handles the deferred messages, in the order they arrived, as the host read the aggregators
+    /// they waited for. One is deferred again if those of its slot are still being read, as when
+    /// the head moved meanwhile, and dropped if they could not be read: one that arrives later has
+    /// them read again.
+    fn replay_deferred(&mut self) {
+        self.replaying = true;
+        for deferred in std::mem::take(&mut self.deferred) {
+            let DeferredMessage {
+                peer_id,
+                connection_id,
+                message,
+            } = deferred;
+            // One that fails does not keep the ones after it from being handled.
+            let _ = self
+                .handle_message(peer_id, connection_id, message)
+                .inspect_err(|err| error!(%err, "Error in aggregate dissemination"));
+        }
+        self.replaying = false;
     }
 
     /// Starts telemetry's record of our tracking the aggregate `id`, which a peer sent the
@@ -1513,15 +1629,42 @@ impl<H: Host> AggregateDisseminationService<H> {
         telemetry::Tracker::open(message, telemetry_key(id))
     }
 
-    fn handle_message(&mut self, peer_id: PeerId, message: Message) -> Result<(), Error> {
-        let Message {
-            id,
-            metadata,
-            piece,
-        } = message;
-
+    /// Handles `message`, which `peer_id` sent on the connection `connection_id`, or defers it.
+    fn handle_message(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        message: Message,
+    ) -> Result<(), Error> {
+        let id = message.id;
+        if self.waits_behind_deferred(peer_id, &id) {
+            self.defer(peer_id, connection_id, message);
+            return Ok(());
+        }
         // The ID of an aggregate we track passed its checks when we started to.
         let check = (!self.aggregates.contains_key(&id)).then(|| self.check_aggregate_id(&id));
+        if check == Some(IdCheck::Defer) {
+            self.defer(peer_id, connection_id, message);
+            return Ok(());
+        }
+        if self.is_of_previous_connection(peer_id, connection_id) {
+            // Sent on a previous connection of the peer, and delivered late. The peer starts over
+            // on its new connection, so this is no longer of use, except for the aggregate it
+            // names, if its ID passed its checks: the peer is held to it on every connection, or
+            // it could name another aggregate of the slot and aggregator on the new one.
+            debug!(%peer_id, "Ignoring waggle message of a previous connection");
+            if check != Some(IdCheck::Ignore) {
+                self.note_received_id(peer_id, &id);
+            }
+            return Ok(());
+        }
+        // Whatever the peer tells us may make chunks requestable: it has more chunks, or sent
+        // one we requested, so that it can be asked for another.
+        self.requests_pending = true;
+
+        let Message {
+            metadata, piece, ..
+        } = message;
         if check == Some(IdCheck::Ignore) {
             if piece.is_some() {
                 count_received_chunk("untracked");
@@ -1544,7 +1687,7 @@ impl<H: Host> AggregateDisseminationService<H> {
                 aggregate.tracker = self.open_tracker(&id);
                 self.aggregates.insert(id, aggregate);
             }
-            Some(IdCheck::OtherHeld | IdCheck::Ignore) => {
+            Some(IdCheck::OtherHeld | IdCheck::Defer | IdCheck::Ignore) => {
                 if piece.is_some() {
                     count_received_chunk("untracked");
                 }
@@ -1603,7 +1746,7 @@ impl<H: Host> AggregateDisseminationService<H> {
         }
 
         match &mut aggregate.header {
-            HeaderState::Held(_) => self.handle_chunk(peer_id, id, chunk, false),
+            HeaderState::Held(_) => self.handle_chunk(peer_id, id, chunk, Instant::now(), false),
             HeaderState::Unknown => {
                 let Some(signed_header) = signed_header else {
                     // We can't verify the chunk without the header, and the peer isn't at fault:
@@ -1670,6 +1813,7 @@ impl<H: Host> AggregateDisseminationService<H> {
                         peer_id,
                         signed_header: Some(signed_header),
                         chunk,
+                        received_at: Instant::now(),
                     }],
                 };
                 true
@@ -1710,6 +1854,7 @@ impl<H: Host> AggregateDisseminationService<H> {
                     peer_id,
                     signed_header,
                     chunk,
+                    received_at: Instant::now(),
                 });
                 true
             }
@@ -1719,13 +1864,14 @@ impl<H: Host> AggregateDisseminationService<H> {
     /// Handles the chunk `peer_id` sent of the aggregate `id`, whose header we hold. Returns
     /// whether the chunk is valid.
     ///
-    /// `noted` is whether the chunk was noted as received from the peer already, as it waited
-    /// for the header to be checked.
+    /// The chunk arrived at `received_at`, which is before now if it waited for the header to be
+    /// checked. `noted` is whether it was noted as received from the peer already, as it then was.
     fn handle_chunk(
         &mut self,
         peer_id: PeerId,
         id: AggregateId,
         chunk: Arc<ProofChunk>,
+        received_at: Instant,
         noted: bool,
     ) -> bool {
         let index = chunk.index as usize;
@@ -1779,14 +1925,24 @@ impl<H: Host> AggregateDisseminationService<H> {
         aggregate_peer.knows_header = true;
 
         if let Chunk::Unknown { requested } = local_chunk {
-            // The peer answered our request before it timed out, which makes up for one it left
-            // unanswered. A late answer, or a chunk we did not ask the peer for, does not.
-            if matches!(
-                *requested,
-                ChunkRequest::Pending { peer_id: requested_from, .. } if requested_from == peer_id
-            ) && let Some(peer) = self.peers.get_mut(&peer_id)
+            // The chunk settles our request of it. The peer we asked answered it before it timed
+            // out, which makes up for one it left unanswered, or left it to time out, which
+            // counts against it here if no wake-up got to it before: once the chunk is held,
+            // nothing is left of the request. A chunk of a peer we did not ask for it makes up
+            // for nothing, nor does one we asked the peer for before, in vain: it may be the late
+            // answer to that.
+            let answers_the_first_request = !aggregate_peer.timed_out.get(index).unwrap_or(true);
+            if let ChunkRequest::Pending {
+                peer_id: asked,
+                deadline,
+            } = *requested
+                && let Some(peer) = self.peers.get_mut(&asked)
             {
-                peer.unanswered_requests = peer.unanswered_requests.saturating_sub(1);
+                if received_at >= deadline {
+                    peer.unanswered_requests = peer.unanswered_requests.saturating_add(1);
+                } else if asked == peer_id && answers_the_first_request {
+                    peer.unanswered_requests = peer.unanswered_requests.saturating_sub(1);
+                }
             }
             count_received_chunk("valid");
             *local_chunk = Chunk::valid(chunk);
@@ -1949,10 +2105,9 @@ impl<H: Host> AggregateDisseminationService<H> {
                 self.on_header_held(id);
                 // The chunks that waited for the header, which are verified against it now.
                 for piece in pending {
-                    self.handle_chunk(piece.peer_id, id, piece.chunk, true);
+                    self.handle_chunk(piece.peer_id, id, piece.chunk, piece.received_at, true);
                 }
                 self.mark_covered(id);
-                self.requests_pending = true;
             }
             Err(rejection) => {
                 let result = match rejection {
@@ -1977,6 +2132,10 @@ impl<H: Host> AggregateDisseminationService<H> {
                 self.verify_next_pending_header(id, pending);
             }
         }
+        // Nothing was requested while the header was checked. Now the chunks we lack may be, from
+        // the peers that announced them meanwhile, unless another header is checked next: they
+        // told us what they have already, and may not tell us again.
+        self.requests_pending = true;
     }
 
     /// Has the next header among `pending` checked, the pieces that waited for a header of the
@@ -2216,6 +2375,8 @@ impl<H: Host> AggregateDisseminationService<H> {
         });
         self.held.retain(|(slot, _), _| is_tracked(slot));
         self.received_ids.retain(|(slot, _), _| is_tracked(slot));
+        self.deferred
+            .retain(|deferred| is_tracked(&deferred.message.id.slot));
 
         self.peers.retain(|_, peer| {
             // The subscription of the peer to us ended. It may subscribe again.
@@ -2400,13 +2561,14 @@ fn slot_at(since_genesis: Duration, slot_duration: Duration) -> Slot {
 
 impl Aggregate {
     fn new(id: AggregateId) -> Self {
+        let now = Instant::now();
         Aggregate {
             id,
             object_id: Bytes::from(id.to_ssz()),
             announcement: None,
             header: HeaderState::Unknown,
             chunks: vec![Chunk::unknown(); TOTAL_PROOF_CHUNKS],
-            tracked_since: Instant::now(),
+            tracked_since: now,
             peers: HashMap::new(),
             complete: false,
             invalid: false,
@@ -2417,7 +2579,7 @@ impl Aggregate {
             last_announced: None,
             announce_cursor: None,
             first_chunk_at: None,
-            request_retry_at: None,
+            request_at: now.checked_add(REQUEST_DELAY),
             tracker: None,
             publication: None,
         }
@@ -2463,7 +2625,7 @@ impl Aggregate {
             HeaderState::Verifying { since, .. } => since.checked_add(HEADER_VERIFICATION_TIMEOUT),
             HeaderState::Unknown | HeaderState::Held(_) => None,
         };
-        [announce_at, header_timeout_at, self.next_request_at(now)]
+        [announce_at, header_timeout_at, self.next_request_at()]
             .into_iter()
             .flatten()
             .min()
@@ -2478,32 +2640,30 @@ impl Aggregate {
             && !matches!(self.header, HeaderState::Verifying { .. })
     }
 
-    /// Returns when `request_missing_chunks` is next to be called after `now`, if no peer tells
-    /// us anything until then: once `REQUEST_DELAY` passed, and from then on whenever a request
-    /// times out, or is to be tried again as it could not be queued.
+    /// Returns when `request_missing_chunks` is next to be called, if no peer tells us anything
+    /// until then: once `REQUEST_DELAY` passed, and from then on whenever a request times out,
+    /// or is to be tried again as it could not be queued.
+    ///
+    /// That may be in the past, if the service was busy as a timer ran out: it is due until the
+    /// call, which leaves nothing that is due already. Each request that timed out is then no
+    /// longer pending, and one that can't be queued is tried again only later.
     ///
     /// A chunk whose request timed out and that no peer can be asked for is requested once a
     /// peer tells us more, so there is nothing to wake up for: only a request that is pending
     /// is waited on.
-    fn next_request_at(&self, now: Instant) -> Option<Instant> {
+    fn next_request_at(&self) -> Option<Instant> {
         if !self.requests_chunks() {
             return None;
         }
-        let request_at = self.tracked_since.checked_add(REQUEST_DELAY)?;
-        if now < request_at {
-            return Some(request_at);
-        }
-        let request_timeout = self.request_timeout();
         self.chunks
             .iter()
             .filter_map(|chunk| match chunk {
                 Chunk::Unknown {
-                    requested: ChunkRequest::Pending { sent_at, .. },
-                } => sent_at.checked_add(request_timeout),
+                    requested: ChunkRequest::Pending { deadline, .. },
+                } => Some(*deadline),
                 _ => None,
             })
-            .chain(self.request_retry_at)
-            .filter(|at| *at > now)
+            .chain(self.request_at)
             .min()
     }
 
@@ -2635,9 +2795,9 @@ impl Aggregate {
         encoded.clone()
     }
 
-    /// Queues a message about the aggregate for `peer_id`, and returns whether it was queued: the
-    /// valid chunk at `chunk`, if any, and our metadata, i.e. that we have `have`, which is what
-    /// we have now, and that we request the chunks of `request`, if any.
+    /// Queues a message about the aggregate for `peer_id`, and returns when it was queued, `None`
+    /// if it was not: the valid chunk at `chunk`, if any, and our metadata, i.e. that we have
+    /// `have`, which is what we have now, and that we request the chunks of `request`, if any.
     ///
     /// The chunk carries the header unless the peer is known to hold it. The metadata is left
     /// out if it is no news to the peer: it knows that we have `have`, and we request nothing.
@@ -2650,17 +2810,14 @@ impl Aggregate {
         request: Option<&ChunkSet>,
         chunk: Option<usize>,
         kind: &'static str,
-    ) -> bool {
+    ) -> Option<Instant> {
         let with_header = chunk.is_some()
             && !self
                 .peers
                 .get(&peer_id)
                 .is_some_and(|aggregate_peer| aggregate_peer.knows_header);
         let encoded_chunk = match chunk {
-            Some(index) => match self.encoded_chunk(index, with_header) {
-                Some(encoded_chunk) => Some(encoded_chunk),
-                None => return false,
-            },
+            Some(index) => Some(self.encoded_chunk(index, with_header)?),
             None => None,
         };
         let aggregate_peer = self.peers.entry(peer_id).or_default();
@@ -2687,7 +2844,7 @@ impl Aggregate {
         });
         if metadata.is_none() && encoded_chunk.is_none() {
             // Nothing to tell the peer.
-            return false;
+            return None;
         }
         let sent_bytes = [&metadata, &encoded_chunk]
             .into_iter()
@@ -2701,8 +2858,10 @@ impl Aggregate {
         if let Err(err) = sender.try_send(message) {
             debug!(%err, %peer_id, kind, index = ?chunk, "Unable to send message");
             metrics::inc_counter_vec(&metrics::AGGREGATE_DISSEMINATION_SEND_ERRORS, &[kind]);
-            return false;
+            return None;
         }
+        // Before the bookkeeping below, which is not the peer's to make up for.
+        let queued_at = Instant::now();
         count_sent_bytes(kind, sent_bytes, self.object_id.len());
         // The first thing of an aggregate we publish that a peer's send queue takes is its
         // dispatch, which is all its publication record was kept for.
@@ -2723,7 +2882,7 @@ impl Aggregate {
         if announce {
             aggregate_peer.announced = Some(*have);
         }
-        true
+        Some(queued_at)
     }
 
     /// Sends the valid chunk at `index` to `peer_id`, and returns whether it was queued for
@@ -2740,6 +2899,7 @@ impl Aggregate {
         have: &ChunkSet,
     ) -> bool {
         self.send(peer_id, sender, have, None, Some(index), "chunk")
+            .is_some()
     }
 
     /// Pushes the valid chunk at `index` to peers that aren't known to have the chunk, until it
@@ -2975,7 +3135,10 @@ impl Aggregate {
                 break;
             }
             // On error: if closed, the peer is cleaned up. If full, it is told in a later round.
-            if self.send(*peer_id, sender, &have, None, None, "announcement") {
+            if self
+                .send(*peer_id, sender, &have, None, None, "announcement")
+                .is_some()
+            {
                 metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_ANNOUNCEMENTS_SENT);
                 told += 1;
                 self.announce_cursor = Some(*peer_id);
@@ -2999,7 +3162,7 @@ impl Aggregate {
             })
     }
 
-    /// How long to wait for a requested chunk before requesting it again, see
+    /// How long to wait for a chunk requested now before requesting it again, see
     /// `request_timeout`. The chunks of a proof are equally long, but for the last ones, which
     /// can be shorter. Until we have one of them, the chunks count as empty.
     fn request_timeout(&self) -> Duration {
@@ -3045,9 +3208,8 @@ impl Aggregate {
         {
             return;
         }
-        self.request_retry_at = None;
+        self.request_at = None;
 
-        let request_timeout = self.request_timeout();
         // The chunks to request, and the number of requests outstanding with each peer.
         let mut missing = vec![];
         let mut outstanding = HashMap::<PeerId, usize>::new();
@@ -3055,14 +3217,16 @@ impl Aggregate {
             let Chunk::Unknown { requested } = chunk else {
                 continue;
             };
-            if let ChunkRequest::Pending { peer_id, sent_at } = *requested {
-                if now.saturating_duration_since(sent_at) < request_timeout {
+            if let ChunkRequest::Pending { peer_id, deadline } = *requested {
+                if now < deadline {
                     let requests = outstanding.entry(peer_id).or_default();
                     *requests = requests.saturating_add(1);
                     continue;
                 }
                 // Timed out: counted against the peer now, and never again for this request.
                 *requested = ChunkRequest::TimedOut { peer_id };
+                let aggregate_peer = self.peers.entry(peer_id).or_default();
+                let _ = aggregate_peer.timed_out.set(index, true);
                 if let Some(peer) = peers.get_mut(&peer_id) {
                     peer.unanswered_requests = peer.unanswered_requests.saturating_add(1);
                 }
@@ -3158,23 +3322,28 @@ impl Aggregate {
         }
 
         let have = self.have();
+        let timeout = self.request_timeout();
         for candidate in &candidates {
             let (peer_id, request) = (candidate.peer_id, &candidate.request);
             if request.is_zero() {
                 continue;
             }
-            if !self.send(
+            let queued = self.send(
                 peer_id,
                 candidate.sender,
                 &have,
                 Some(request),
                 None,
                 "request",
-            ) {
+            );
+            let Some(queued_at) = queued else {
                 // No peer tells us once the queue has room again, so try again in a while.
-                self.request_retry_at = now.checked_add(REQUEST_RETRY_DELAY);
+                self.request_at = now.checked_add(REQUEST_RETRY_DELAY);
                 continue;
-            }
+            };
+            // From when the request was queued rather than from `now`: a sweep over many
+            // aggregates takes a while, which is not the peer's to make up for.
+            let deadline = queued_at.checked_add(timeout).unwrap_or(queued_at);
             for (requested, chunk) in request.iter().zip(&mut self.chunks) {
                 if requested
                     && let Chunk::Unknown {
@@ -3188,10 +3357,7 @@ impl Aggregate {
                             &metrics::AGGREGATE_DISSEMINATION_CHUNK_REQUESTS_RETRIED,
                         );
                     }
-                    *previous_request = ChunkRequest::Pending {
-                        peer_id,
-                        sent_at: now,
-                    };
+                    *previous_request = ChunkRequest::Pending { peer_id, deadline };
                 }
             }
         }
@@ -3414,6 +3580,7 @@ mod tests {
             header_root,
             committee_index: 0,
             attesting_indices: attesters.iter().map(|attester| *attester as u64).collect(),
+            signers: attesters.iter().map(|attester| *attester as u64).collect(),
             statements: vec![],
         });
         TestAggregate {
@@ -4071,7 +4238,11 @@ mod tests {
         let sender = peers[&complete].sender().unwrap();
         let have = aggregate.have();
         let request = bitmap(&[5]);
-        assert!(aggregate.send(complete, sender, &have, Some(&request), None, "request"));
+        assert!(
+            aggregate
+                .send(complete, sender, &have, Some(&request), None, "request")
+                .is_some()
+        );
         assert_eq!(
             sent(&to_complete)[0].metadata,
             Some(metadata(&[3, 4], &[5]))
@@ -4112,7 +4283,11 @@ mod tests {
 
         let before = sent_by_kind("request");
         let request = bitmap(&[5]);
-        assert!(aggregate.send(peer_id, sender, &have, Some(&request), None, "request"));
+        assert!(
+            aggregate
+                .send(peer_id, sender, &have, Some(&request), None, "request")
+                .is_some()
+        );
         let (_, bytes) = message_bytes(&receiver);
         assert!(sent_by_kind("request") >= before + bytes + id_bytes as u64);
 
@@ -4476,8 +4651,8 @@ mod tests {
 
         // A chunk that was not received in time is requested from another peer that announced
         // it.
-        let timed_out = now + aggregate.request_timeout();
         aggregate.chunks[2] = Chunk::valid(test.chunks[2].clone());
+        let timed_out = aggregate.next_request_at().expect("a pending request");
         aggregate.request_missing_chunks(&mut peers, timed_out, &host());
         assert_eq!(requested_chunks(&has_1_2_receiver), vec![1]);
         assert!(sent(&has_1_receiver).is_empty());
@@ -4551,7 +4726,7 @@ mod tests {
         let now = after_request_delay(&aggregate);
         aggregate.request_missing_chunks(&mut peers, now, &host());
         assert!(receivers.iter().all(|receiver| sent(receiver).is_empty()));
-        assert!(aggregate.next_request_at(now).is_none());
+        assert!(aggregate.next_request_at().is_none());
         // The service wakes up to give up on the header if it is not checked in time.
         assert!(aggregate.next_wake(now).is_some());
     }
@@ -4573,7 +4748,7 @@ mod tests {
             let now = after_request_delay(&aggregate);
             aggregate.request_missing_chunks(&mut peers, now, &host());
             assert!(sent(&receiver).is_empty());
-            assert!(aggregate.next_request_at(now).is_none());
+            assert!(aggregate.next_request_at().is_none());
         }
 
         // An invalid aggregate is not pushed nor announced either.
@@ -4599,7 +4774,7 @@ mod tests {
         let now = after_request_delay(&aggregate);
         aggregate.request_missing_chunks(&mut peers, now, &host());
         assert_eq!(requested_chunks(&slow_receiver), vec![1]);
-        let timed_out = now + aggregate.request_timeout();
+        let timed_out = aggregate.next_request_at().expect("a pending request");
         aggregate.request_missing_chunks(&mut peers, timed_out, &host());
         assert_eq!(peers[&slow].unanswered_requests, 1);
         assert_eq!(peers[&fresh].unanswered_requests, 0);
@@ -4649,15 +4824,14 @@ mod tests {
         let now = after_request_delay(&aggregate);
         aggregate.request_missing_chunks(&mut peers, now, &host());
         assert_eq!(receiver.len(), 1);
+        let timed_out = aggregate.next_request_at().expect("a pending request");
         assert_eq!(
             requested_from(&aggregate),
             ChunkRequest::Pending {
                 peer_id: slow,
-                sent_at: now
+                deadline: timed_out
             }
         );
-        let timed_out = now + aggregate.request_timeout();
-        assert_eq!(aggregate.next_request_at(now), Some(timed_out));
 
         // The request times out, and the peer's queue is still full: the chunk can't be
         // requested again, however often that is tried.
@@ -4669,7 +4843,7 @@ mod tests {
                 ChunkRequest::TimedOut { peer_id: slow }
             );
             assert_eq!(
-                aggregate.next_request_at(later),
+                aggregate.next_request_at(),
                 Some(later + REQUEST_RETRY_DELAY)
             );
         }
@@ -4678,7 +4852,7 @@ mod tests {
         peers.remove(&slow);
         let later = timed_out + 2 * REQUEST_RETRY_DELAY;
         aggregate.request_missing_chunks(&mut peers, later, &host());
-        assert_eq!(aggregate.next_request_at(later), None);
+        assert_eq!(aggregate.next_request_at(), None);
         assert_eq!(receiver.len(), 1, "nothing more was queued");
     }
 
@@ -4704,6 +4878,13 @@ mod tests {
         covered: Vec<AggregateId>,
         /// How many times the service asked whether an aggregate is covered.
         coverage_asks: usize,
+        /// How long the host takes to answer whether an aggregate is covered.
+        coverage_delay: Duration,
+        /// What the host answers about every aggregator, rather than by its list of them.
+        eligibility: Option<Eligibility>,
+        /// Whether the host can't read who aggregates: it answers `Pending` to a message that
+        /// just arrived, and `Unknown` to a replayed one.
+        unreadable: bool,
     }
 
     /// A [`Host`] whose clock the test sets and that only records what the
@@ -4712,6 +4893,7 @@ mod tests {
     struct MockHost {
         state: Arc<Mutex<MockState>>,
         aggregators: Vec<ValidatorIndex>,
+        aggregators_read: Arc<Notify>,
     }
 
     impl Host for MockHost {
@@ -4723,8 +4905,26 @@ mod tests {
             &self,
             _slot: Slot,
             aggregator_index: ValidatorIndex,
-        ) -> Option<bool> {
-            Some(self.aggregators.contains(&aggregator_index))
+            replayed: bool,
+        ) -> Eligibility {
+            let state = self.state.lock().unwrap();
+            if state.unreadable {
+                return if replayed {
+                    Eligibility::Unknown
+                } else {
+                    Eligibility::Pending
+                };
+            }
+            let listed = if self.aggregators.contains(&aggregator_index) {
+                Eligibility::Eligible
+            } else {
+                Eligibility::Ineligible
+            };
+            state.eligibility.unwrap_or(listed)
+        }
+
+        fn aggregators_read(&self) -> Arc<Notify> {
+            self.aggregators_read.clone()
         }
 
         fn tracked_slots(&self) -> Option<RangeInclusive<Slot>> {
@@ -4763,6 +4963,7 @@ mod tests {
         fn is_aggregate_covered(&self, header: &CheckedHeader) -> bool {
             let mut state = self.state.lock().unwrap();
             state.coverage_asks += 1;
+            std::thread::sleep(state.coverage_delay);
             state.covered.contains(&id_of(header))
         }
 
@@ -4776,6 +4977,7 @@ mod tests {
         MockHost {
             state: Arc::default(),
             aggregators: Vec::new(),
+            aggregators_read: Arc::default(),
         }
     }
 
@@ -4800,6 +5002,7 @@ mod tests {
         let host = MockHost {
             state: state.clone(),
             aggregators: vec![aggregator, 7, 8],
+            aggregators_read: Arc::default(),
         };
         let service = AggregateDisseminationService::new(
             FORK_DIGEST,
@@ -4861,7 +5064,14 @@ mod tests {
                 metadata,
                 piece,
             };
-            self.service.handle_message(peer_id, message).unwrap();
+            self.service
+                .handle_message(peer_id, connection(0), message)
+                .unwrap();
+        }
+
+        /// Sets what the host answers about every aggregator, or that it answers by its list.
+        fn set_eligibility(&mut self, eligibility: Option<Eligibility>) {
+            self.state.lock().unwrap().eligibility = eligibility;
         }
 
         /// Returns the peers the service reported since the last call, with the reasons.
@@ -4966,6 +5176,690 @@ mod tests {
         service.await.unwrap();
     }
 
+    /// Our request of a chunk is settled by the chunk, once. The peer asked answering a moment
+    /// before the request times out makes up for a request it left unanswered. An answer at the
+    /// timeout or after, which no wake-up found timed out yet, makes up for nothing: it is one
+    /// the peer left unanswered, and counts against it as the timeout would have. So does the
+    /// chunk arriving from another peer past the timeout of the one asked. Neither is counted
+    /// again later.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_answered_late_counts_against_its_peer_once() {
+        let millisecond = Duration::from_millis(1);
+        for (arrival, from_the_peer_asked, expected) in [
+            (Arrival::Before(millisecond), true, 0),
+            (Arrival::After(Duration::ZERO), true, 2),
+            (Arrival::After(millisecond), true, 2),
+            (Arrival::Before(millisecond), false, 1),
+            (Arrival::After(Duration::ZERO), false, 2),
+        ] {
+            let mut rig = rig();
+            let test = test_aggregate(7, &[0], 0);
+            rig.hold(&test, &[0]);
+            let (asked, asked_receiver) = rig.add_peer();
+            // A request the peer left unanswered before, which an answer in time makes up for.
+            rig.service
+                .peers
+                .get_mut(&asked)
+                .unwrap()
+                .unanswered_requests = 1;
+            rig.receive(&test, asked, Some(metadata(&[1], &[])), None);
+            let _ = sent(&asked_receiver);
+            request_after_the_delay(&mut rig, &test);
+            assert_eq!(requested_chunks(&asked_receiver), vec![1]);
+            let (other, _other_receiver) = rig.add_peer();
+
+            let timeout = rig.aggregate(&test).request_timeout();
+            let elapsed = match arrival {
+                Arrival::Before(early) => timeout - early,
+                Arrival::After(late) => timeout + late,
+            };
+            tokio::time::advance(elapsed).await;
+            let sender = if from_the_peer_asked { asked } else { other };
+            rig.receive(&test, sender, None, Some(test.piece(1, false)));
+            assert!(rig.holds_chunk(&test, 1));
+            let unanswered = |rig: &Rig| rig.service.peers[&asked].unanswered_requests;
+            assert_eq!(
+                unanswered(&rig),
+                expected,
+                "{arrival:?}, from the peer asked: {from_the_peer_asked}"
+            );
+            rig.service.request_missing_chunks();
+            assert_eq!(unanswered(&rig), expected, "counted once");
+            assert_eq!(rig.service.peers[&other].unanswered_requests, 0);
+            assert!(rig.reports().is_empty());
+        }
+    }
+
+    /// When a chunk arrives, relative to the timeout of our request of it.
+    #[derive(Debug, Clone, Copy)]
+    enum Arrival {
+        Before(Duration),
+        After(Duration),
+    }
+
+    /// A chunk that waited for the header it came with to be checked answers our request as of
+    /// when it arrived, however long the check took: in time, or late if it was late already.
+    #[tokio::test(start_paused = true)]
+    async fn a_chunk_that_waited_for_its_header_answers_as_of_its_arrival() {
+        let millisecond = Duration::from_millis(1);
+        for (early, expected) in [(millisecond, 0), (Duration::ZERO, 2)] {
+            let mut rig = rig();
+            let test = test_aggregate(7, &[0], 0);
+            rig.track(&test);
+            let (asked, receiver) = rig.add_peer();
+            // A request the peer left unanswered before, which an answer in time makes up for.
+            rig.service
+                .peers
+                .get_mut(&asked)
+                .unwrap()
+                .unanswered_requests = 1;
+            rig.receive(&test, asked, Some(metadata(&[1], &[])), None);
+            let _ = sent(&receiver);
+            request_after_the_delay(&mut rig, &test);
+            assert_eq!(requested_chunks(&receiver), vec![1]);
+
+            let timeout = rig.aggregate(&test).request_timeout();
+            tokio::time::advance(timeout - early).await;
+            rig.receive(&test, asked, None, Some(test.piece(1, true)));
+            tokio::time::advance(timeout).await;
+            rig.header_passes(&test, asked);
+            assert!(rig.holds_chunk(&test, 1));
+            assert_eq!(
+                rig.service.peers[&asked].unanswered_requests, expected,
+                "{early:?} before the timeout"
+            );
+        }
+    }
+
+    /// A request times out when it was to as it was sent. The first chunk we hold tells how long
+    /// the chunks are, which gives the requests made from then on longer, but not the ones
+    /// pending already: one whose answer arrives in between is late, and is made again when it
+    /// was due to be.
+    #[tokio::test(start_paused = true)]
+    async fn an_accepted_chunk_does_not_extend_the_deadline_of_another_request() {
+        let mut rig = rig();
+        let test = test_aggregate(7, &[0], 0);
+        rig.track(&test);
+        // Each peer has a chunk of its own, which it is asked for.
+        let (prompt, prompt_receiver) = rig.add_peer();
+        let (slow, slow_receiver) = rig.add_peer();
+        rig.receive(&test, prompt, Some(metadata(&[1], &[])), None);
+        rig.receive(&test, slow, Some(metadata(&[2], &[])), None);
+        let timeout = rig.aggregate(&test).request_timeout();
+        request_after_the_delay(&mut rig, &test);
+        let deadline = Instant::now() + timeout;
+        assert_eq!(requested_chunks(&prompt_receiver), vec![1]);
+        assert_eq!(requested_chunks(&slow_receiver), vec![2]);
+
+        // The first answer brings the header, which passes its check just before the other
+        // request times out.
+        rig.receive(&test, prompt, None, Some(test.piece(1, true)));
+        tokio::time::advance(timeout - Duration::from_millis(1)).await;
+        rig.header_passes(&test, prompt);
+        assert!(rig.holds_chunk(&test, 1));
+        assert!(rig.aggregate(&test).request_timeout() > timeout);
+        assert_eq!(rig.aggregate(&test).next_request_at(), Some(deadline));
+        rig.service.request_missing_chunks();
+        assert_eq!(rig.service.peers[&slow].unanswered_requests, 0);
+
+        // At its deadline, it is late.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(Instant::now() < deadline + (rig.aggregate(&test).request_timeout() - timeout));
+        rig.receive(&test, slow, None, Some(test.piece(2, false)));
+        assert!(rig.holds_chunk(&test, 2));
+        assert_eq!(rig.service.peers[&slow].unanswered_requests, 1);
+    }
+
+    /// Each request has its whole timeout from when it was queued, however long the sweep over
+    /// the aggregates before it took.
+    #[tokio::test]
+    async fn a_request_times_out_as_of_when_it_was_queued() {
+        const SWEEP_DELAY: Duration = Duration::from_millis(20);
+
+        let mut rig = rig();
+        let (peer_id, _receiver) = rig.add_peer();
+        let tests = [7, 8].map(|aggregator| test_aggregate(aggregator, &[0], 0));
+        for test in &tests {
+            rig.hold(test, &[0]);
+            announced(rig.aggregate(test), peer_id, &[1]);
+            let aggregate = rig.aggregate(test);
+            aggregate.tracked_since = aggregate.tracked_since.checked_sub(REQUEST_DELAY).unwrap();
+        }
+        rig.state.lock().unwrap().coverage_delay = SWEEP_DELAY;
+
+        let started = Instant::now();
+        rig.service.request_missing_chunks();
+        let ended = Instant::now();
+        let timeout = rig.aggregate(&tests[0]).request_timeout();
+        let mut queued = tests
+            .iter()
+            .map(|test| rig.aggregate(test).next_request_at().expect("requested") - timeout)
+            .collect::<Vec<_>>();
+        queued.sort();
+        // The host is asked about each before its request is made.
+        assert!(queued[0] >= started + SWEEP_DELAY);
+        assert!(queued[1] >= queued[0] + SWEEP_DELAY);
+        assert!(queued[1] <= ended);
+    }
+
+    /// A chunk requested from a peer again, after the request before it timed out, may arrive as
+    /// the late answer to that one. So it makes up for nothing, however soon it arrives, also if
+    /// another peer was asked in between. The peer's answer to the first request of another chunk
+    /// does.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_may_be_to_an_earlier_request_makes_up_for_nothing() {
+        for another_asked_between in [false, true] {
+            let mut rig = rig();
+            let test = test_aggregate(7, &[0], 0);
+            rig.hold(&test, &[0]);
+            let (peer_id, receiver) = rig.add_peer();
+            rig.receive(&test, peer_id, Some(metadata(&[1], &[])), None);
+            let _ = sent(&receiver);
+            request_after_the_delay(&mut rig, &test);
+            assert_eq!(requested_chunks(&receiver), vec![1]);
+            let timeout = rig.aggregate(&test).request_timeout();
+
+            if another_asked_between {
+                // It is asked as the first request times out, does not answer, and leaves.
+                let (other, other_receiver) = rig.add_peer();
+                rig.receive(&test, other, Some(metadata(&[1], &[])), None);
+                let _ = sent(&other_receiver);
+                tokio::time::advance(timeout).await;
+                rig.service.request_missing_chunks();
+                assert_eq!(requested_chunks(&other_receiver), vec![1]);
+                assert!(requested_chunks(&receiver).is_empty());
+                rig.service.peers.remove(&other);
+            }
+            tokio::time::advance(timeout).await;
+            rig.service.request_missing_chunks();
+            assert_eq!(requested_chunks(&receiver), vec![1], "requested again");
+            let unanswered = |rig: &Rig| rig.service.peers[&peer_id].unanswered_requests;
+            assert_eq!(unanswered(&rig), 1);
+
+            tokio::time::advance(Duration::from_millis(1)).await;
+            rig.receive(&test, peer_id, None, Some(test.piece(1, false)));
+            assert!(rig.holds_chunk(&test, 1));
+            assert_eq!(unanswered(&rig), 1, "it may answer the first request");
+
+            rig.receive(&test, peer_id, Some(metadata(&[1, 2], &[])), None);
+            rig.service.request_missing_chunks();
+            assert_eq!(requested_chunks(&receiver), vec![2]);
+            rig.receive(&test, peer_id, None, Some(test.piece(2, false)));
+            assert_eq!(unanswered(&rig), 0, "it answers the only request");
+            assert!(rig.reports().is_empty());
+        }
+    }
+
+    /// Nothing is requested while a header is being checked. Once it failed, and no other header
+    /// is there to check, the chunks other peers announced before are requested from them: they
+    /// told us already, and nothing else makes us ask.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_header_has_the_announced_chunks_requested_from_the_other_peers() {
+        for rejection in [HeaderRejection::Invalid, HeaderRejection::Ignored] {
+            let mut rig = rig();
+            let test = test_aggregate(7, &[0], 0);
+            rig.track(&test);
+            let (sender, _sender_receiver) = rig.add_peer();
+            let (other, other_receiver) = rig.add_peer();
+            rig.receive(&test, sender, None, Some(test.piece(3, true)));
+            rig.receive(&test, other, Some(metadata(&[7], &[])), None);
+            tokio::time::advance(REQUEST_DELAY).await;
+            // As the service does once there is nothing else to do.
+            rig.service.request_and_announce();
+            assert!(requested_chunks(&other_receiver).is_empty());
+            assert!(!rig.service.requests_pending);
+
+            rig.service
+                .on_header_verified(test.id, sender, Err(rejection));
+            assert!(rig.service.requests_pending, "{rejection:?}");
+            rig.service.request_and_announce();
+            assert_eq!(requested_chunks(&other_receiver), vec![7], "{rejection:?}");
+        }
+    }
+
+    /// The first message about an aggregate is kept while the host reads who aggregates at its
+    /// slot, as right after the head moved, rather than dropped: a peer announces what it has
+    /// once. It is handled once the host knows, whatever it carries.
+    #[tokio::test]
+    async fn the_first_message_about_an_aggregate_waits_for_its_aggregators() {
+        let mut rig = rig();
+        let (announcer, announcer_receiver) = rig.add_peer();
+        let (pusher, _pusher_receiver) = rig.add_peer();
+        let announced = test_aggregate(7, &[0], 0);
+        let pushed = test_aggregate(8, &[0], 1);
+        rig.set_eligibility(Some(Eligibility::Pending));
+        rig.receive(&announced, announcer, Some(metadata(&[1, 2], &[])), None);
+        rig.receive(&pushed, pusher, None, Some(pushed.piece(3, true)));
+        assert!(!rig.tracks(&announced) && !rig.tracks(&pushed));
+
+        // Still being read, as when the head moved again: they go on waiting.
+        rig.service.replay_deferred();
+        assert!(!rig.tracks(&announced) && !rig.tracks(&pushed));
+        assert!(rig.work().is_empty());
+
+        rig.set_eligibility(None);
+        rig.service.replay_deferred();
+        assert!(rig.service.deferred.is_empty());
+        assert!(rig.tracks(&announced) && rig.tracks(&pushed));
+        assert_eq!(rig.work(), vec!["header"], "the pushed chunk's");
+        request_after_the_delay(&mut rig, &announced);
+        assert_eq!(requested_chunks(&announcer_receiver).len(), 1);
+        assert!(rig.reports().is_empty());
+
+        // What turns out not to be trackable is dropped then, and not kept any longer.
+        for (index, eligibility) in [Eligibility::Ineligible, Eligibility::Unknown]
+            .into_iter()
+            .enumerate()
+        {
+            let test = test_aggregate(5, &[0], 10 + index as u8);
+            rig.set_eligibility(Some(Eligibility::Pending));
+            rig.receive(&test, announcer, Some(metadata(&[1], &[])), None);
+            assert_eq!(rig.service.deferred.len(), 1);
+            rig.set_eligibility(Some(eligibility));
+            rig.service.replay_deferred();
+            assert!(rig.service.deferred.is_empty() && !rig.tracks(&test));
+        }
+        assert!(rig.reports().is_empty());
+    }
+
+    /// A message that arrives after the host failed to read who aggregates waits as well, and is
+    /// handled if the host can tell by the time the retry ended. If that failed too, it is
+    /// dropped rather than deferred over and over.
+    #[tokio::test]
+    async fn a_message_waits_for_one_read_that_may_fail() {
+        let mut rig = rig();
+        let (announcer, _receiver) = rig.add_peer();
+        let dropped = test_aggregate(7, &[0], 0);
+        rig.state.lock().unwrap().unreadable = true;
+        rig.receive(&dropped, announcer, Some(metadata(&[1], &[])), None);
+        assert_eq!(rig.service.deferred.len(), 1);
+        rig.service.replay_deferred();
+        assert!(rig.service.deferred.is_empty() && !rig.tracks(&dropped));
+
+        // The failed read is not held against what arrives afterwards.
+        let fresh = test_aggregate(8, &[0], 1);
+        rig.receive(&fresh, announcer, Some(metadata(&[1], &[])), None);
+        assert_eq!(rig.service.deferred.len(), 1);
+        rig.state.lock().unwrap().unreadable = false;
+        rig.service.replay_deferred();
+        assert!(rig.service.deferred.is_empty() && rig.tracks(&fresh));
+        assert!(rig.reports().is_empty());
+    }
+
+    /// What a peer says about an aggregate is handled in the order it said it, also when the host
+    /// knows the aggregators by its later messages: an older `have` handled after a newer one
+    /// would look like chunks the peer lost, and a second aggregate of the slot and aggregator
+    /// like its first.
+    #[tokio::test]
+    async fn a_message_waits_behind_a_deferred_one_of_its_peer() {
+        let mut rig = rig();
+        let (peer_id, _receiver) = rig.add_peer();
+        let (other, _other_receiver) = rig.add_peer();
+        let test = test_aggregate(7, &[0], 0);
+        let second = test_aggregate(7, &[0], 1);
+        rig.set_eligibility(Some(Eligibility::Pending));
+        rig.receive(&test, peer_id, Some(metadata(&[1], &[])), None);
+
+        // Known by now, though the deferred message was not handled yet.
+        rig.set_eligibility(None);
+        rig.receive(&test, other, Some(metadata(&[4], &[])), None);
+        assert!(rig.tracks(&test), "another peer's message does not wait");
+        rig.receive(&test, peer_id, Some(metadata(&[1, 2], &[])), None);
+        rig.receive(&second, peer_id, Some(metadata(&[3], &[])), None);
+        assert_eq!(rig.service.deferred.len(), 3);
+        assert!(!rig.aggregate(&test).peers.contains_key(&peer_id));
+
+        rig.service.replay_deferred();
+        assert_eq!(
+            rig.aggregate(&test).peers[&peer_id].has,
+            Some(bitmap(&[1, 2]))
+        );
+        assert!(!rig.tracks(&second));
+        assert_eq!(rig.reports(), vec![(peer_id, "waggle_second_aggregate_id")]);
+    }
+
+    /// How many messages wait is bounded, in all and for each peer, so that one peer can't keep
+    /// the others' from being kept. They are dropped with their slot.
+    #[tokio::test]
+    async fn the_messages_that_wait_for_aggregators_are_bounded() {
+        let mut rig = rig();
+        rig.set_eligibility(Some(Eligibility::Pending));
+        let test = test_aggregate(7, &[0], 0);
+        let kept_of = |rig: &Rig, peer_id| {
+            rig.service
+                .deferred
+                .iter()
+                .filter(|deferred| deferred.peer_id == peer_id)
+                .count()
+        };
+        let flooder = PeerId::random();
+        for _ in 0..2 * MAX_DEFERRED_PER_PEER {
+            rig.receive(&test, flooder, Some(metadata(&[1], &[])), None);
+        }
+        assert_eq!(kept_of(&rig, flooder), MAX_DEFERRED_PER_PEER);
+        let honest = PeerId::random();
+        rig.receive(&test, honest, Some(metadata(&[1], &[])), None);
+        assert_eq!(kept_of(&rig, honest), 1);
+
+        for _ in 0..2 * MAX_DEFERRED_MESSAGES {
+            rig.receive(&test, PeerId::random(), Some(metadata(&[1], &[])), None);
+        }
+        assert_eq!(rig.service.deferred.len(), MAX_DEFERRED_MESSAGES);
+
+        // A message about a slot that is not tracked is not kept in the first place.
+        rig.service.deferred.clear();
+        let mut untracked = test.clone();
+        untracked.id.slot = SLOT + 10;
+        rig.receive(&untracked, honest, Some(metadata(&[1], &[])), None);
+        assert!(rig.service.deferred.is_empty());
+
+        rig.receive(&test, honest, Some(metadata(&[1], &[])), None);
+        rig.set_now(SLOT_DURATION * (SLOT + TRACKED_SLOTS_AFTER_OWN + 1) as u32 + DISPARITY);
+        rig.service.clean_up();
+        assert!(rig.service.deferred.is_empty());
+    }
+
+    /// A peer that connected again while its message waited starts over on its new connection: the
+    /// message only holds it to the aggregate it names.
+    #[tokio::test]
+    async fn a_deferred_message_of_a_previous_connection_only_holds_its_sender() {
+        let mut rig = rig();
+        let (peer_id, _receiver) = rig.add_peer();
+        let test = test_aggregate(7, &[0], 0);
+        let second = test_aggregate(7, &[0], 1);
+        rig.set_eligibility(Some(Eligibility::Pending));
+        rig.receive(&test, peer_id, Some(metadata(&[1], &[])), None);
+        rig.service
+            .handle_waggle_event(TopicEvent::Opened {
+                peer_id,
+                connection_id: connection(1),
+            })
+            .unwrap();
+
+        rig.set_eligibility(None);
+        rig.service.replay_deferred();
+        assert!(!rig.tracks(&test));
+        assert!(rig.reports().is_empty());
+        let message = Message {
+            id: second.id,
+            metadata: Some(metadata(&[1], &[])),
+            piece: None,
+        };
+        rig.service
+            .handle_message(peer_id, connection(1), message)
+            .unwrap();
+        assert!(!rig.tracks(&second));
+        assert_eq!(rig.reports(), vec![(peer_id, "waggle_second_aggregate_id")]);
+    }
+
+    /// The running service handles what waited as soon as the host says that the read ended,
+    /// without any further message: the announced chunk is requested.
+    #[tokio::test]
+    async fn the_service_handles_what_waited_once_the_aggregators_are_read() {
+        let mut rig = rig();
+        let (peer_id, receiver) = rig.add_peer();
+        let test = test_aggregate(7, &[0], 0);
+        rig.set_eligibility(Some(Eligibility::Pending));
+        let (topic_events_send, topic_events) = async_channel::unbounded();
+        rig.service.topic_events = topic_events;
+        let (_message_send, message_recv) = mpsc::channel(1);
+        rig.service.message_recv = message_recv;
+        let (unsubscribe_send, unsubscribe) = oneshot::channel();
+        rig.service.unsubscribe = unsubscribe;
+        let announcement = TopicEvent::Pieces {
+            peer_id,
+            connection_id: connection(0),
+            pieces: ObjectPieces {
+                object_id: Bytes::from(test.id.to_ssz()),
+                metadata: Some(Bytes::from(wire_metadata(&metadata(&[1], &[])).to_ssz())),
+                pieces: None,
+            },
+        };
+        topic_events_send.try_send(announcement).unwrap();
+
+        let Rig { service, state, .. } = rig;
+        let aggregators_read = service.host.aggregators_read();
+        let service = tokio::spawn(service.start());
+        let handled = async {
+            while !topic_events_send.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), handled)
+            .await
+            .expect("the announcement is taken");
+        // Handled, and no request is due for it.
+        tokio::time::sleep(2 * REQUEST_DELAY + Duration::from_millis(20)).await;
+        assert!(receiver.is_empty(), "nothing is known of its aggregator");
+
+        state.lock().unwrap().eligibility = None;
+        aggregators_read.notify_one();
+        let request = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
+            .await
+            .expect("the chunk is requested")
+            .unwrap();
+        let request = Message::try_from(request).unwrap();
+        assert_eq!(request.id, test.id);
+        assert_eq!(request.metadata, Some(metadata(&[], &[1])));
+        assert!(state.lock().unwrap().reports.is_empty());
+
+        drop(unsubscribe_send);
+        service.await.unwrap();
+    }
+
+    /// The first requests, due `REQUEST_DELAY` after we start to track an aggregate, stay due
+    /// until they are made: the service does not miss them for having handled an event as the
+    /// delay ran out. Once they are made, they are not due again.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_requests_stay_due_until_they_are_made() {
+        let mut rig = rig();
+        let test = test_aggregate(7, &[0], 0);
+        rig.track(&test);
+        let (peer_id, receiver) = rig.add_peer();
+        rig.receive(&test, peer_id, Some(metadata(&[1], &[])), None);
+        // What the peer told us was done with before the delay passed. Nothing else is due
+        // until long after.
+        rig.service.requests_pending = false;
+        rig.service.next_clean_up = Instant::now() + 100 * REQUEST_TIMEOUT;
+        let _ = sent(&receiver);
+
+        tokio::time::advance(REQUEST_DELAY + Duration::from_millis(50)).await;
+        let now = Instant::now();
+        assert!(
+            rig.service.next_wake(now) <= now,
+            "the first requests are due"
+        );
+        rig.service.on_wake();
+        assert_eq!(requested_chunks(&receiver), vec![1]);
+        let now = Instant::now();
+        assert!(
+            rig.service.next_wake(now) > now,
+            "nothing is due once they are made"
+        );
+    }
+
+    /// A request timer that ran out while the service did not wake, as when it was busy, is due
+    /// at once: the service wakes for it, and is done with it then. A request that timed out is
+    /// made of another peer, and one that could not be queued is tried again; after either,
+    /// nothing is due until a timer runs out again, so the service does not wake over and over.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_timer_that_ran_out_is_due_once() {
+        // A request that timed out.
+        let mut rig = rig();
+        let test = test_aggregate(7, &[0], 0);
+        rig.hold(&test, &[0]);
+        let (asked, asked_receiver) = rig.add_peer();
+        rig.receive(&test, asked, Some(metadata(&[1], &[])), None);
+        let _ = sent(&asked_receiver);
+        request_after_the_delay(&mut rig, &test);
+        assert_eq!(requested_chunks(&asked_receiver), vec![1]);
+        let (other, other_receiver) = rig.add_peer();
+        rig.receive(&test, other, Some(metadata(&[1], &[])), None);
+        let _ = sent(&other_receiver);
+        let timeout = rig.aggregate(&test).request_timeout();
+        // Nothing else is due until long after.
+        rig.service.next_clean_up = Instant::now() + 100 * timeout;
+        rig.aggregate(&test).announcement_pending = false;
+
+        tokio::time::advance(timeout + Duration::from_millis(50)).await;
+        let now = Instant::now();
+        assert!(
+            rig.service.next_wake(now) <= now,
+            "the timed-out request is due"
+        );
+        rig.service.on_wake();
+        assert_eq!(requested_chunks(&other_receiver), vec![1]);
+        assert_eq!(rig.service.peers[&asked].unanswered_requests, 1);
+        let now = Instant::now();
+        assert!(
+            rig.service.next_wake(now) > now,
+            "nothing is due once it is done"
+        );
+
+        // A request that could not be queued: the peer's send queue is full.
+        let (mut rig, _full_queue) = rig_with_full_queue_peer();
+        let now = Instant::now();
+        let retry_at = rig.service.next_wake(now);
+        assert!(retry_at > now);
+        tokio::time::advance(REQUEST_RETRY_DELAY + Duration::from_millis(50)).await;
+        let now = Instant::now();
+        assert!(rig.service.next_wake(now) <= now, "the retry is due");
+        rig.service.on_wake();
+        let now = Instant::now();
+        assert!(
+            rig.service.next_wake(now) > now,
+            "nothing is due once it is tried"
+        );
+    }
+
+    /// A service holding an aggregate whose one missing chunk a peer with a full send queue
+    /// announced, which therefore could not be requested: it is tried again after
+    /// `REQUEST_RETRY_DELAY`. Nothing else is due for long. Returned with the receiving end of
+    /// the peer's queue, which keeps the queue full rather than closed while held.
+    fn rig_with_full_queue_peer() -> (Rig, async_channel::Receiver<ObjectPieces>) {
+        let mut rig = rig();
+        let test = test_aggregate(7, &[0], 0);
+        let all_but_one = (0..TOTAL_PROOF_CHUNKS)
+            .filter(|index| *index != 1)
+            .collect::<Vec<_>>();
+        rig.hold(&test, &all_but_one);
+        let (sender, receiver) = async_channel::bounded(1);
+        sender
+            .try_send(ObjectPieces {
+                object_id: Bytes::new(),
+                metadata: None,
+                pieces: None,
+            })
+            .unwrap();
+        let full = PeerId::random();
+        rig.service.peers.insert(
+            full,
+            Peer {
+                sender: Some(sender),
+                subscribed: true,
+                ..Peer::new(connection(0))
+            },
+        );
+        announced(rig.aggregate(&test), full, &[1]);
+        let timeout = rig.aggregate(&test).request_timeout();
+        rig.service.next_clean_up = Instant::now() + 100 * timeout;
+        rig.aggregate(&test).announcement_pending = false;
+        request_after_the_delay(&mut rig, &test);
+        assert!(rig.aggregate(&test).request_at.is_some());
+        (rig, receiver)
+    }
+
+    /// A request timer that ran out while peers keep the service busy is done once the service
+    /// handled `MAX_HANDLED_IN_A_ROW` messages in a row, not only once there is nothing left
+    /// to handle: the chunk is requested of another peer while messages still wait.
+    #[tokio::test]
+    async fn a_timed_out_request_is_made_again_while_peers_keep_the_service_busy() {
+        let mut rig = rig();
+        let lacking = test_aggregate(7, &[0], 0);
+        let held = test_aggregate(8, &[0], 1);
+        rig.hold(&lacking, &[0]);
+        rig.hold(&held, &[0]);
+        let (asked, asked_receiver) = rig.add_peer();
+        let (peer_id, receiver) = rig.add_peer();
+        // The peer asked for chunk 1 of `lacking` did not answer in time; another peer has it.
+        announced(rig.aggregate(&lacking), asked, &[1]);
+        announced(rig.aggregate(&lacking), peer_id, &[1]);
+        let timeout = rig.aggregate(&lacking).request_timeout();
+        rig.aggregate(&lacking).tracked_since = Instant::now()
+            .checked_sub(REQUEST_DELAY + 2 * timeout)
+            .unwrap();
+        rig.aggregate(&lacking).chunks[1] = Chunk::Unknown {
+            requested: ChunkRequest::Pending {
+                peer_id: asked,
+                deadline: Instant::now().checked_sub(timeout).unwrap(),
+            },
+        };
+        rig.service.next_clean_up = Instant::now() + 100 * timeout;
+        rig.service.requests_pending = false;
+        let _ = sent(&asked_receiver);
+        let _ = sent(&receiver);
+
+        // More messages than the service handles in a row, about an aggregate of a slot that is
+        // not tracked. With the last one, the peer requests a chunk we hold.
+        let (topic_events_send, topic_events) = async_channel::unbounded();
+        rig.service.topic_events = topic_events;
+        let (_message_send, message_recv) = mpsc::channel(1);
+        rig.service.message_recv = message_recv;
+        let (unsubscribe_send, unsubscribe) = oneshot::channel();
+        rig.service.unsubscribe = unsubscribe;
+        let message = |id: &AggregateId, metadata: Metadata| TopicEvent::Pieces {
+            peer_id,
+            connection_id: connection(0),
+            pieces: ObjectPieces {
+                object_id: Bytes::from(id.to_ssz()),
+                metadata: Some(Bytes::from(wire_metadata(&metadata).to_ssz())),
+                pieces: None,
+            },
+        };
+        let ignored_id = AggregateId {
+            slot: SLOT + 10,
+            ..lacking.id
+        };
+        for _ in 0..10 * MAX_HANDLED_IN_A_ROW {
+            let ignored = message(&ignored_id, metadata(&[1], &[]));
+            topic_events_send.try_send(ignored).unwrap();
+        }
+        let request = message(&held.id, metadata(&[], &[0]));
+        topic_events_send.try_send(request).unwrap();
+
+        let Rig { service, state, .. } = rig;
+        let service = tokio::spawn(service.start());
+        let mut handled = false;
+        for _ in 0..1_000_000 {
+            if topic_events_send.is_empty() && receiver.len() >= 2 {
+                handled = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(handled, "the service handled every message");
+
+        let messages = sent(&receiver);
+        let requested = messages.iter().position(|message| {
+            let request = message.metadata.as_ref().map(|metadata| metadata.request);
+            message.id == lacking.id && request.is_some_and(|request| indices(&request) == [1])
+        });
+        let served = messages.iter().position(|message| {
+            let piece = message.piece.as_ref();
+            message.id == held.id && piece.is_some_and(|piece| piece.chunk.index == 0)
+        });
+        assert!(requested.is_some(), "the chunk is requested again");
+        assert!(served.is_some(), "the request of the peer is served");
+        assert!(
+            requested < served,
+            "requested again before the last message"
+        );
+        assert!(state.lock().unwrap().reports.is_empty());
+
+        drop(unsubscribe_send);
+        service.await.unwrap();
+    }
+
     /// An aggregate crosses a node that did not make it. The aggregator's node pushes every
     /// chunk to its one peer, the node in the middle, which gets them to a third: by pushing
     /// them on during the push phase, and by announcing them and serving the requests they
@@ -5001,7 +5895,9 @@ mod tests {
                 if let Some(metadata) = &message.metadata {
                     requested += indices(&metadata.request).len();
                 }
-                rig.service.handle_message(from, message).unwrap();
+                rig.service
+                    .handle_message(from, connection(0), message)
+                    .unwrap();
                 if rig.work().contains(&"header") {
                     rig.header_passes(test, from);
                 }
@@ -6213,10 +7109,10 @@ mod tests {
         let aggregate = rig.aggregate(&test);
         let timeout = aggregate.request_timeout();
         if let Chunk::Unknown {
-            requested: ChunkRequest::Pending { sent_at, .. },
+            requested: ChunkRequest::Pending { deadline, .. },
         } = &mut aggregate.chunks[3]
         {
-            *sent_at = sent_at.checked_sub(timeout).unwrap();
+            *deadline = deadline.checked_sub(timeout).unwrap();
         }
         rig.service.request_missing_chunks();
         assert_eq!(unanswered(&rig), 1);
@@ -6272,11 +7168,7 @@ mod tests {
         let _ = sent(&receiver);
         request_after_the_delay(&mut rig, &test);
         assert!(requested_chunks(&receiver).is_empty());
-        assert!(
-            rig.aggregate(&test)
-                .next_request_at(Instant::now())
-                .is_none()
-        );
+        assert!(rig.aggregate(&test).next_request_at().is_none());
 
         let (requester, requester_receiver) = rig.add_peer();
         rig.receive(&test, requester, Some(metadata(&[], &[3])), None);
@@ -6308,11 +7200,7 @@ mod tests {
         rig.service.request_missing_chunks();
         assert!(requested_chunks(&receiver).is_empty());
         assert!(rig.aggregate(&test).covered);
-        assert!(
-            rig.aggregate(&test)
-                .next_request_at(Instant::now())
-                .is_none()
-        );
+        assert!(rig.aggregate(&test).next_request_at().is_none());
         assert_eq!(asks(&rig), 2);
     }
 }

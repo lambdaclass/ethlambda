@@ -37,7 +37,8 @@ use crate::{P2PServer, metrics};
 pub(crate) enum PqValidated {
     Aggregate {
         signed: Box<pq::SignedAggregateAndProof>,
-        /// Filled in by [`Self::stateful_checks`] on `Accept`.
+        /// Filled in by [`Self::stateful_checks`] on `Accept`, in committee
+        /// order: the order the proof pairs their signatures with keys in.
         attesting_indices: Vec<ValidatorIndex>,
         topic: String,
         pq_aggregate_id: Option<String>,
@@ -380,11 +381,11 @@ pub(crate) fn report_equivocators(
 /// attesters as broadcast, which this node's own aggregators compare theirs
 /// against before broadcasting (`should_broadcast_aggregate`). Both the
 /// aggregates gossip accepted and the ones this node published come through
-/// here.
+/// here, with `signers`, their attesters in committee order.
 fn pool_aggregate(
     store: &Store,
     signed: &pq::SignedAggregateAndProof,
-    attesting_indices: &[ValidatorIndex],
+    signers: &[ValidatorIndex],
 ) -> Option<ethlambda_storage::pools::PqPoolInsert> {
     let aggregate = &signed.message.aggregate;
     let committees = get_committee_indices(&aggregate.committee_bits);
@@ -394,11 +395,14 @@ fn pool_aggregate(
     };
     store
         .pq_signature_pool()
-        .note_broadcast(&aggregate.data, committee_index, attesting_indices);
+        .note_broadcast(&aggregate.data, committee_index, signers);
+    let mut attesting_indices = signers.to_vec();
+    attesting_indices.sort_unstable();
     let pooled = PooledPqAggregate {
         attestation: aggregate.clone(),
         committee_index,
-        attesting_indices: attesting_indices.to_vec(),
+        attesting_indices,
+        signers: signers.to_vec(),
         proof: signed.message.proof.clone(),
     };
     // Only the `pq` family reads why an aggregate was not kept.

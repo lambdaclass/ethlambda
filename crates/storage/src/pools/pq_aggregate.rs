@@ -44,6 +44,11 @@ pub struct PooledPqAggregate {
     pub committee_index: u64,
     /// The attesters the aggregate was validated with, sorted.
     pub attesting_indices: Vec<ValidatorIndex>,
+    /// The same attesters in the order the proof pairs their signatures with
+    /// keys: their committee's, as the state the aggregate was validated or
+    /// proven with places them. Another branch's committee can hold them in
+    /// another order, where the proof does not verify.
+    pub signers: Vec<ValidatorIndex>,
     /// The proof of their signatures over the attestation's message.
     pub proof: AttestationProof,
 }
@@ -188,6 +193,7 @@ mod tests {
             },
             committee_index: committee,
             attesting_indices: attesters.to_vec(),
+            signers: attesters.to_vec(),
             proof: AttestationProof::default(),
         }
     }

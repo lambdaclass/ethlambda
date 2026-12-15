@@ -17,8 +17,9 @@
 //! different order. This module applies only the lines marked `[Modified in
 //! PQ]` or `[New in PQ]` to the gloas rules the neighbouring modules already
 //! implement, keeping their deliberate departures (the vote block's own
-//! post-state rather than the head's, the pubkey-only signature before any
-//! committee derivation, "post-state is cached" for "passes validation"); see
+//! post-state rather than the head's, except for the header of a Waggle
+//! aggregate, the pubkey-only signature before any committee derivation,
+//! "post-state is cached" for "passes validation"); see
 //! `docs/spec_deviations.md`. The topics with a gloas counterpart that differs
 //! only in the signature (bids, preferences, payload attestation messages)
 //! reuse that module's rules through its fork trait or `*_with` function.
@@ -52,11 +53,13 @@ use crate::beacon::constants::{
     LEAF_OFFSET_AGGREGATE_AND_PROOF, LEAF_OFFSET_PTC_ATTESTER,
 };
 use crate::beacon::containers::proof_chunks::compute_proof_chunks_root;
-use crate::beacon::containers::shared::AttestationData;
+use crate::beacon::containers::shared::{AttestationData, Checkpoint};
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock, pq};
-use crate::beacon::fork_choice::Store;
+use crate::beacon::fork::ForkName;
+use crate::beacon::fork_choice::{Store, checkpoint_state};
 use crate::beacon::helpers::accessors::{
     CommitteeCacheExt, get_current_epoch, get_domain, get_domain_from_schedule,
+    max_committees_per_slot,
 };
 use crate::beacon::helpers::misc::{
     compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
@@ -64,8 +67,9 @@ use crate::beacon::helpers::misc::{
 use crate::beacon::helpers::pq::{
     AggregateStatement, aggregators_window, attestation_message,
     compute_xmss_attestation_leaf_index, compute_xmss_leaf_index, get_aggregation_committee,
-    get_attestation_statements, get_attesting_indices, get_committee_indices,
-    is_valid_indexed_attestation, pubkeys_of, verify_aggregates, xmss_verify,
+    get_attestation_signers, get_attestation_statements, get_attesting_indices,
+    get_committee_indices, is_valid_indexed_attestation, pubkeys_of, slot_aggregators,
+    verify_aggregates, xmss_verify,
 };
 use crate::beacon::helpers::predicates::{is_slashable_attestation_data, is_slashable_validator};
 use crate::beacon::lean_boundary::lean_block_unreachable;
@@ -109,7 +113,8 @@ pub fn compute_subnet_for_attestation(
 }
 
 /// The vote block's post-state, as a PQ state that can name `attestation_epoch`'s
-/// committees and aggregation committees.
+/// committees and aggregation committees. A Waggle header is judged by the
+/// head's instead ([`aggregate_header_checks`]), under the same rules.
 ///
 /// The vote block's own cached post-state when it is a PQ state whose
 /// aggregation-committee window reaches the epoch, else that state advanced to
@@ -131,26 +136,34 @@ fn pq_vote_state(
     let Some(state) = store.cached_state(CacheKey::BlockState(block_root)) else {
         return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     };
-    let state_epoch = get_current_epoch(&state);
-    let window_reaches = attestation_epoch + 1 >= state_epoch
-        && attestation_epoch <= state_epoch + preset::MIN_SEED_LOOKAHEAD;
-    let state = if matches!(*state, BeaconState::Pq(_)) && window_reaches {
-        state
-    } else {
-        // Bounded before anything is advanced: see
-        // `MAX_VOTE_STATE_ADVANCE_EPOCHS`.
-        if attestation_epoch < state_epoch
-            || attestation_epoch - state_epoch > MAX_VOTE_STATE_ADVANCE_EPOCHS
-        {
-            return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
-        }
+    let state = if is_to_be_advanced(&state, attestation_epoch)? {
         cached_checkpoint_state(store, attestation_epoch, block_root)
             .ok_or(Outcome::Ignore(IgnoreReason::StateUnavailable))?
+    } else {
+        state
     };
     if !matches!(*state, BeaconState::Pq(_)) {
         return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     }
     Ok(state)
+}
+
+/// Whether `state`, a block's post-state, has to be advanced to the start of
+/// `epoch` to name that epoch's committees and aggregation committees: it is
+/// of an earlier fork, or its window does not reach the epoch. An epoch
+/// before the window, or more than [`MAX_VOTE_STATE_ADVANCE_EPOCHS`] ahead, is
+/// refused, before anything is advanced.
+fn is_to_be_advanced(state: &BeaconState, epoch: Epoch) -> Result<bool, Outcome> {
+    let state_epoch = get_current_epoch(state);
+    let window_reaches =
+        epoch + 1 >= state_epoch && epoch <= state_epoch + preset::MIN_SEED_LOOKAHEAD;
+    if matches!(state, BeaconState::Pq(_)) && window_reaches {
+        return Ok(false);
+    }
+    if epoch < state_epoch || epoch - state_epoch > MAX_VOTE_STATE_ADVANCE_EPOCHS {
+        return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
+    }
+    Ok(true)
 }
 
 /// The two ancestry rules every attestation topic ends with, against the vote
@@ -308,7 +321,8 @@ fn expand_bits(aggregate: &pq::Attestation) -> Vec<bool> {
 }
 
 /// The rules that need the vote block's state. `Ok` is `Accept`, carrying the
-/// attesting indices the proof covers.
+/// attesting indices the proof covers, in committee order: the order the proof
+/// pairs their signatures with keys in.
 pub fn aggregate_stateful_checks(
     store: &Store,
     signed: &pq::SignedAggregateAndProof,
@@ -331,7 +345,7 @@ pub fn aggregate_stateful_checks(
     aggregate_vote_rules(store, &state, data)?;
     // [Modified in PQ] [REJECT] The aggregate stark is valid.
     verify_aggregate_proof(&checked.statements, &aggregate_and_proof.proof)?;
-    Ok(checked.attesting_indices)
+    Ok(checked.signers)
 }
 
 /// What an aggregator signed, whichever container carries it: an
@@ -349,6 +363,8 @@ struct SignedMessage<'a> {
 struct StateChecked {
     committee_index: CommitteeIndex,
     attesting_indices: Vec<ValidatorIndex>,
+    /// The attesters in committee order, the statements' order.
+    signers: Vec<ValidatorIndex>,
     statements: Vec<AggregateStatement>,
 }
 
@@ -414,9 +430,13 @@ fn aggregate_committee_rules(
         .map_err(|_| Outcome::Reject(RejectReason::AggregateProof))?;
     let attesting_indices = get_attesting_indices(state, aggregate, &committees)
         .map_err(|_| Outcome::Ignore(IgnoreReason::Internal))?;
+    let signers = get_attestation_signers(state, aggregate, &committees)
+        .map_err(|_| Outcome::Ignore(IgnoreReason::Internal))?
+        .concat();
     Ok(StateChecked {
         committee_index,
         attesting_indices,
+        signers,
         statements,
     })
 }
@@ -474,8 +494,11 @@ pub struct CheckedHeader {
     /// the wire with its slot and aggregator.
     pub header_root: Root,
     pub committee_index: CommitteeIndex,
-    /// The attesters, in committee order.
+    /// The attesters, sorted.
     pub attesting_indices: Vec<ValidatorIndex>,
+    /// The attesters in committee order: the order the proof pairs their
+    /// signatures with keys in.
+    pub signers: Vec<ValidatorIndex>,
     /// What the proof is to prove.
     pub statements: Vec<AggregateStatement>,
 }
@@ -484,18 +507,22 @@ impl CheckedHeader {
     /// The header of an aggregate whose header and proof the caller already
     /// checked ([`aggregate_header_checks`], then
     /// [`aggregate_completion_checks`]), rebuilt from what those checks
-    /// resolved. It carries no statements: it is for disseminating the
-    /// aggregate, and no proof is checked against it again.
+    /// resolved: the committee and its `signers`, in committee order. It
+    /// carries no statements: it is for disseminating the aggregate, and no
+    /// proof is checked against it again.
     pub fn proven(
         signed_header: pq::SignedAggregateHeader,
         committee_index: CommitteeIndex,
-        attesting_indices: Vec<ValidatorIndex>,
+        signers: Vec<ValidatorIndex>,
     ) -> Self {
+        let mut attesting_indices = signers.clone();
+        attesting_indices.sort_unstable();
         Self {
             header_root: signed_header.message.hash_tree_root(),
             signed_header,
             committee_index,
             attesting_indices,
+            signers,
             statements: Vec::new(),
         }
     }
@@ -545,12 +572,16 @@ impl CheckedHeader {
 ///
 /// The rest of that validation is [`aggregate_completion_checks`]', once
 /// every chunk is held, and the seen cache's ([`CheckedHeader::seen_check`]).
-/// A `Reject` here is the sender's fault; nothing found later is.
+/// A `Reject` here is the sender's fault, unless a peer whose head is on
+/// another fork can have found the header valid ([`is_invalid_on_every_fork`]);
+/// nothing found later is.
 ///
-/// The committee is read off the vote block's own post-state, as every other
-/// PQ vote's is, and off the head's when the vote block is not imported yet:
-/// the header is all a node needs to check and forward chunks, and whether
-/// the vote itself stands is decided once the proof is whole.
+/// The committee, its aggregators and the keys are read off the head's state,
+/// as the specification's `beacon_aggregate_and_proof` reads them, and not off
+/// the vote block's, whose branch can name other aggregators than the head's
+/// after a reorg. The vote block need not be imported yet: the header is all
+/// a node needs to check and forward chunks, and whether the vote itself
+/// stands, by its own block's ancestry, is decided once the proof is whole.
 pub fn aggregate_header_checks(
     store: &Store,
     signed_header: &pq::SignedAggregateHeader,
@@ -567,13 +598,10 @@ pub fn aggregate_header_checks(
         signature: &signed_header.signature,
     };
     let epoch = compute_epoch_at_slot(data.slot);
-    let state = pq_vote_state(store, data.beacon_block_root, epoch)
-        .or_else(|_| {
-            let (_slot, head_root) = store
-                .beacon_head()
-                .ok_or(Outcome::Ignore(IgnoreReason::StateUnavailable))?;
-            pq_vote_state(store, head_root, epoch)
-        })
+    let state = store
+        .head()
+        .map_err(|_| Outcome::Ignore(IgnoreReason::StateUnavailable))
+        .and_then(|head_root| pq_vote_state(store, head_root, epoch))
         .inspect_err(|_| ethlambda_telemetry::pq_events::gossip::committee_missing_state())?;
     let checked = aggregate_committee_rules(store, &state, &signed)?;
     Ok(CheckedHeader {
@@ -581,8 +609,52 @@ pub fn aggregate_header_checks(
         header_root,
         committee_index: checked.committee_index,
         attesting_indices: checked.attesting_indices,
+        signers: checked.signers,
         statements: checked.statements,
     })
+}
+
+/// Whether a header refused for `reason` ([`aggregate_header_checks`]), that
+/// of `aggregate`, is invalid whichever fork's head it is judged by.
+///
+/// The rules read off the head's committees are not decisive by themselves:
+/// who aggregates for a committee, how large it is and how many a slot has
+/// follow from the RANDAO mix and the active validators of two epochs before,
+/// which another fork can have otherwise. Two limits on them are the same on
+/// every fork: the most bits an aggregate can have ([`max_aggregation_bits`]),
+/// and how many committees a slot of the epoch has at most, which is how many
+/// it has under an `X_COMMITTEE_COUNTS` schedule.
+///
+/// Nor is the aggregator's signature, until the PQ upgrade is final
+/// (`pq_upgrade_finalized`, see [`is_pq_upgrade_finalized`]): the upgrade gives
+/// each validator the XMSS key registered for it on that branch, so two
+/// branches that upgraded apart can hold other keys for one index. Once it is
+/// final every branch has the same, and a signature that fails is forged.
+pub fn is_invalid_on_every_fork(
+    reason: RejectReason,
+    aggregate: &pq::Attestation,
+    pq_upgrade_finalized: bool,
+) -> bool {
+    match reason {
+        RejectReason::NotAggregator => false,
+        RejectReason::AggregatorSignature => pq_upgrade_finalized,
+        RejectReason::BitsLength => aggregate.aggregation_bits.len() > max_aggregation_bits(),
+        RejectReason::CommitteeIndex => {
+            let epoch = compute_epoch_at_slot(aggregate.data.slot);
+            let most = ethlambda_types::beacon::config::x_committee_count_at_epoch(epoch)
+                .unwrap_or_else(|| max_committees_per_slot(ForkName::Pq));
+            get_committee_indices(&aggregate.committee_bits)
+                .iter()
+                .any(|&committee_index| committee_index >= most)
+        }
+        _ => true,
+    }
+}
+
+/// Whether the PQ upgrade is in the finalized chain, which every branch then
+/// shares. It always is on a network that starts at PQ.
+pub fn is_pq_upgrade_finalized(store: &Store) -> bool {
+    store.beacon_finalized_checkpoint().epoch >= store.config().fork_epoch(ForkName::Pq)
 }
 
 /// What is left of PQ's `beacon_aggregate_and_proof` rules for an aggregate
@@ -597,13 +669,16 @@ pub fn aggregate_header_checks(
 /// for a proof that did not come from chunks. The proof is verified last, as
 /// it costs the most.
 ///
+/// `Ok` carries the validators fork choice counts the vote for
+/// ([`fork_choice_voters`]), which need not be the header's attesters.
+///
 /// A `Reject` makes the aggregate invalid, but no peer is to be penalized for
 /// it: peers forward chunks before anyone can verify the proof.
 pub fn aggregate_completion_checks(
     store: &Store,
     header: &CheckedHeader,
     proof: &pq::AttestationProof,
-) -> Result<(), Outcome> {
+) -> Result<Vec<ValidatorIndex>, Outcome> {
     if compute_proof_chunks_root(proof).ok() != Some(header.proof_chunks_root()) {
         return Err(Outcome::Reject(RejectReason::AggregateProof));
     }
@@ -617,21 +692,83 @@ pub fn aggregate_completion_checks(
     )?;
     aggregate_vote_rules(store, &state, data)?;
     // [Modified in PQ] [REJECT] The aggregate stark is valid.
-    verify_aggregate_proof(&header.statements, proof)
+    verify_aggregate_proof(&header.statements, proof)?;
+    Ok(fork_choice_voters(store, header, &state))
 }
 
-/// The head's root, with the aggregators of every slot its state's window
-/// covers ([`aggregators_window`]), empty when the head is not a PQ state.
-/// `None` when the head's state can't be read.
+/// `on_attestation`'s `attesting_indices` (PQ `fork-choice.md`): the validators
+/// the bits of `header`'s aggregate name in its committee as the target
+/// checkpoint's state has it, sorted. Not the header's attesters, which are
+/// the head's: after a reorg the head's branch can have shuffled the slot's
+/// validators otherwise, and the bits then name others there.
 ///
-/// Reads the head's state, which may be a rebuild from storage: a caller on an
-/// async task runs this on a blocking one.
+/// The target's state is taken from the cache, as every gossip rule takes a
+/// state, and only if it is there: the target block's own may be epochs behind
+/// the target, and advancing it would run every slot between. Without it,
+/// `vote_state` answers, the vote block's, which names the same committees: the
+/// target is its ancestor ([`aggregate_vote_rules`]), and an epoch's committees
+/// are settled before it begins, so the two share all they follow from.
+///
+/// Empty when the bits fit no committee there: the specification's handler
+/// refuses such an attestation, and one without attesters.
+fn fork_choice_voters(
+    store: &Store,
+    header: &CheckedHeader,
+    vote_state: &Arc<BeaconState>,
+) -> Vec<ValidatorIndex> {
+    let aggregate = header.aggregate();
+    let (slot, target) = (aggregate.data.slot, &aggregate.data.target);
+    let target_state = CacheKey::CheckpointState {
+        epoch: target.epoch,
+        root: target.root,
+    };
+    let state = store
+        .cached_state(target_state)
+        .unwrap_or_else(|| vote_state.clone());
+    let committees = store.committee_cache();
+    let fits = committees
+        .committees(&state, target.epoch)
+        .committee(slot, header.committee_index)
+        .is_ok_and(|committee| committee.len() <= aggregate.aggregation_bits.len());
+    if !fits {
+        return Vec::new();
+    }
+    get_attesting_indices(&state, aggregate, &committees).unwrap_or_default()
+}
+
+/// The aggregators of every slot the window of the head `head_root`'s state
+/// covers ([`aggregators_window`]), and of the slots of `epoch` if that is past
+/// the window: off the head's state advanced to the epoch's start then
+/// (EIP-8529, "Validation"), under the bound and into the cache a header of
+/// that epoch is judged with ([`aggregate_header_checks`]). A slot neither
+/// state names aggregators for is left out, as every one is for a head before
+/// PQ. `None` when the head's state can't be read, or can't be advanced to
+/// `epoch`: the read failed, rather than found `epoch` out of the head's
+/// reach, and may succeed once tried again.
+///
+/// Reads the head's state, which may be a rebuild from storage, and may run
+/// epochs of slots on it: a caller on an async task runs this on a blocking
+/// one.
 pub fn aggregators_in_head_window(
     store: &Store,
-) -> Option<(Root, HashMap<Slot, Vec<ValidatorIndex>>)> {
-    let head_root = store.head().ok()?;
+    head_root: Root,
+    epoch: Epoch,
+) -> Option<HashMap<Slot, Vec<ValidatorIndex>>> {
     let state = store.get_state(&head_root).ok()??;
-    Some((head_root, aggregators_window(&state).unwrap_or_default()))
+    let mut window = aggregators_window(&state).unwrap_or_default();
+    if is_to_be_advanced(&state, epoch) == Ok(true) {
+        let checkpoint = Checkpoint {
+            epoch,
+            root: head_root,
+        };
+        let advanced = checkpoint_state(store, &checkpoint, &store.config()).ok()?;
+        let start = compute_start_slot_at_epoch(epoch);
+        window.extend(
+            (start..start + preset::slots_per_epoch())
+                .filter_map(|slot| Some((slot, slot_aggregators(&advanced, slot)?))),
+        );
+    }
+    Some(window)
 }
 
 // ---------------------------------------------------------------------------
@@ -1193,8 +1330,7 @@ mod tests {
         LEAF_OFFSET_PROPOSER_PREFERENCES,
     };
     use crate::beacon::containers::gloas;
-    use crate::beacon::containers::shared::{AttestationData, BeaconBlockHeader, Checkpoint, Fork};
-    use crate::beacon::fork::ForkName;
+    use crate::beacon::containers::shared::{BeaconBlockHeader, Fork};
     use crate::beacon::gossip::execution_payload_bid::BidRules;
     use crate::beacon::gossip::proposer_preferences::PreferencesRules;
     use crate::beacon::gossip::test_support::{
@@ -1275,7 +1411,7 @@ mod tests {
             message: pq::BeaconBlock {
                 slot,
                 proposer_index: 0,
-                parent_root: Root::repeat_byte(9),
+                parent_root: COMMON_PARENT,
                 state_root: Root::ZERO,
                 body: pq::BeaconBlockBody::empty(),
             },
@@ -1630,7 +1766,7 @@ mod tests {
         );
         assert_eq!(
             aggregate_completion_checks(&store, &checked, &valid.proof),
-            Ok(())
+            Ok(vec![attester])
         );
 
         // A signature over the `AggregateAndProof`, gossipsub's, is not one
@@ -1702,6 +1838,616 @@ mod tests {
             aggregate_completion_checks(&store, &checked, &unknown.proof),
             Err(Outcome::Ignore(IgnoreReason::UnknownBlock))
         );
+    }
+
+    /// The head of another branch than the vote block's, after a reorg.
+    const HEAD: Root = Root::repeat_byte(0xab);
+
+    /// The parent of every [`pq_block`], so the two branches have a block in
+    /// common.
+    const COMMON_PARENT: Root = Root::repeat_byte(9);
+
+    /// `state` as a branch whose RANDAO named `aggregators` the aggregation
+    /// committee of committee 0 at `slot`, the rest of its window the same.
+    fn with_aggregators(
+        state: &BeaconState,
+        slot: Slot,
+        aggregators: &[ValidatorIndex],
+    ) -> BeaconState {
+        let mut state = state.clone();
+        let window_start = compute_start_slot_at_epoch(get_current_epoch(&state) - 1);
+        let position = usize::try_from(slot - window_start).expect("a slot of the window");
+        let BeaconState::Pq(inner) = &mut state else {
+            panic!("a PQ test state")
+        };
+        inner.aggregation_committee_window[position] =
+            pq::AggregationCommittees::from(vec![pq::AggregationCommittee::from(
+                aggregators.to_vec(),
+            )]);
+        state.apply_pending_mutations();
+        state
+    }
+
+    /// [`store_with`] `vote_state`'s block, then a reorg onto [`HEAD`], whose
+    /// post-state is `head_state`.
+    fn reorged_store(config: &Config, vote_state: &BeaconState, head_state: &BeaconState) -> Store {
+        let mut store = store_with(config, vote_state);
+        store
+            .insert_pending_block(COMMON_PARENT, pq_block(vote_state.slot() - 1))
+            .expect("insert the common parent");
+        store
+            .insert_pending_block(HEAD, pq_block(head_state.slot()))
+            .expect("insert the head");
+        let mut cached = head_state.clone();
+        cached.apply_pending_mutations();
+        store.cache_state(CacheKey::BlockState(HEAD), Arc::new(cached));
+        store
+            .update_checkpoints(ethlambda_storage::ForkCheckpoints::head_only(HEAD))
+            .expect("the head moves");
+        store
+    }
+
+    /// The validators a reorg test needs, with real keys at the leaves they
+    /// sign at in `state`: an attester of committee 0 at the vote's slot, a
+    /// member of its aggregation committee on the vote block's branch, and a
+    /// validator outside it, whom the head's branch names instead.
+    struct ReorgKeys {
+        attester: (ValidatorIndex, lean_xmss::SecretKey),
+        of_vote_branch: (ValidatorIndex, lean_xmss::SecretKey),
+        of_head_branch: (ValidatorIndex, lean_xmss::SecretKey),
+        vote_leaf: u64,
+        aggregate_leaf: u64,
+    }
+
+    fn reorg_keys(state: &mut BeaconState, data: &AttestationData) -> ReorgKeys {
+        let committee = get_beacon_committee(state, data.slot, 0).unwrap();
+        let aggregators = get_aggregation_committee(state, data.slot, 0).unwrap();
+        let attester = committee[0];
+        // Which members aggregate depends on the preset and the committee
+        // count, so one is looked for rather than assumed.
+        let of_vote_branch = aggregators
+            .iter()
+            .copied()
+            .find(|&index| index != attester)
+            .expect("an aggregator besides the attester");
+        let of_head_branch = (0..64)
+            .find(|index| !aggregators.contains(index) && !committee.contains(index))
+            .expect("a validator outside the committee");
+        let vote_leaf = compute_xmss_attestation_leaf_index(data.target.epoch).unwrap();
+        let aggregate_leaf =
+            compute_xmss_leaf_index(data.slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+        let keys = ReorgKeys {
+            attester: (attester, key(attester, vote_leaf, vote_leaf)),
+            of_vote_branch: (
+                of_vote_branch,
+                key(of_vote_branch, aggregate_leaf, aggregate_leaf),
+            ),
+            of_head_branch: (
+                of_head_branch,
+                key(of_head_branch, aggregate_leaf, aggregate_leaf),
+            ),
+            vote_leaf,
+            aggregate_leaf,
+        };
+        for (index, secret) in [&keys.attester, &keys.of_vote_branch, &keys.of_head_branch] {
+            set_key(state, *index, secret);
+        }
+        keys
+    }
+
+    /// The proof of `keys`' attester's signature over `data`.
+    fn attester_proof(
+        config: &Config,
+        state: &BeaconState,
+        data: &AttestationData,
+        keys: &ReorgKeys,
+    ) -> Vec<u8> {
+        let (_, attester_key) = &keys.attester;
+        let vote_root = attestation_root(config, state, data);
+        let vote = sign(attester_key, vote_root, keys.vote_leaf);
+        let statement = stark::AggregateStatement {
+            pubkeys: vec![attester_key.public_key().to_bytes()],
+            leaf_index: keys.vote_leaf,
+            message: vote_root.0,
+        };
+        stark::prove_aggregates(&[statement], &[vec![vote.0.to_vec()]]).unwrap()
+    }
+
+    /// Judges the headers of `keys`' two aggregators on `store`, whose head's
+    /// branch names `of_head_branch` alone: its aggregate passes, header and
+    /// proof, and that of `of_vote_branch`, which only the vote block's
+    /// branch names, is refused at its header.
+    fn judged_by_the_heads_branch(
+        config: &Config,
+        store: &Store,
+        state: &BeaconState,
+        keys: &ReorgKeys,
+        now: u64,
+    ) {
+        let data = data(state);
+        let proof = attester_proof(config, state, &data, keys);
+        let (head_aggregator, head_key) = &keys.of_head_branch;
+        let by_head = (*head_aggregator, head_key);
+        let valid = waggle_aggregate(state, config, by_head, keys.aggregate_leaf, proof.clone());
+        let checked = aggregate_header_checks(store, &valid.signed_aggregate_header, now)
+            .expect("an aggregator of the head's branch passes");
+        assert_eq!(checked.attesting_indices, vec![keys.attester.0]);
+        assert_eq!(
+            aggregate_completion_checks(store, &checked, &valid.proof),
+            Ok(vec![keys.attester.0])
+        );
+        // The ancestry rules stay about the vote block: a target that is not
+        // on its chain is refused, the head though it be.
+        let mut off_chain = checked;
+        let vote = &mut off_chain.signed_header.message.aggregate.data;
+        vote.target.root = HEAD;
+        assert_eq!(
+            aggregate_completion_checks(store, &off_chain, &valid.proof),
+            Err(Outcome::Reject(RejectReason::TargetNotAncestor))
+        );
+
+        let (vote_aggregator, vote_key) = &keys.of_vote_branch;
+        let by_vote = (*vote_aggregator, vote_key);
+        let stale = waggle_aggregate(state, config, by_vote, keys.aggregate_leaf, proof);
+        assert_eq!(
+            aggregate_header_checks(store, &stale.signed_aggregate_header, now).err(),
+            Some(Outcome::Reject(RejectReason::NotAggregator))
+        );
+    }
+
+    /// After a reorg onto a branch whose RANDAO named other aggregators, a
+    /// Waggle header is judged by the head's committees (EIP-8529, as PQ's
+    /// `beacon_aggregate_and_proof`), not by the vote block's, while the
+    /// vote's own rules, its target and the finalized checkpoint among its
+    /// ancestors, are still the vote block's.
+    #[test]
+    fn a_waggle_header_is_judged_by_the_heads_committees_after_a_reorg() {
+        let _verifying = VERIFYING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = config();
+        let mut state = pq_state(&config);
+        let data = data(&state);
+        let keys = reorg_keys(&mut state, &data);
+        let head_state = with_aggregators(&state, data.slot, &[keys.of_head_branch.0]);
+        assert_eq!(
+            get_aggregation_committee(&head_state, data.slot, 0)
+                .unwrap()
+                .to_vec(),
+            vec![keys.of_head_branch.0]
+        );
+        let store = reorged_store(&config, &state, &head_state);
+        let now = slot_start_ms(&store, state.slot());
+        judged_by_the_heads_branch(&config, &store, &state, &keys, now);
+    }
+
+    /// `state` as a branch with another RANDAO history, whose committee 0 at
+    /// `slot` has none of the members it has in `state`.
+    fn reshuffled(state: &BeaconState, slot: Slot) -> BeaconState {
+        let members = get_beacon_committee(state, slot, 0).unwrap();
+        (1u8..)
+            .map(|branch| {
+                let mut state = state.clone();
+                // The mix the epoch's seed is drawn from.
+                let mixes = preset::epochs_per_historical_vector();
+                let seeded_by = get_current_epoch(&state) as usize + mixes
+                    - preset::MIN_SEED_LOOKAHEAD as usize
+                    - 1;
+                state.randao_mixes_mut()[seeded_by % mixes] = Root::repeat_byte(branch);
+                // The block the epoch's committees are keyed by, which the two
+                // branches do not share.
+                state.block_roots_mut()[0] = Root::repeat_byte(branch);
+                state.apply_pending_mutations();
+                let window = initialize_aggregation_committee_window(&state).unwrap();
+                let BeaconState::Pq(inner) = &mut state else {
+                    unreachable!("matched above")
+                };
+                inner.aggregation_committee_window = window;
+                state.apply_pending_mutations();
+                state
+            })
+            .find(|state| {
+                let reshuffled = get_beacon_committee(state, slot, 0).unwrap();
+                reshuffled.iter().all(|index| !members.contains(index))
+            })
+            .expect("some shuffle moves both members")
+    }
+
+    /// After a reorg onto a branch that shuffled the vote's slot otherwise,
+    /// one committee bit names one validator by the head's state and another
+    /// by the target checkpoint's. The header is judged by the head's, whose
+    /// validator's signature the proof proves, while fork choice counts the
+    /// vote for the target's (PQ `fork-choice.md`, `on_attestation`), and for
+    /// no validator of the head's committee.
+    #[test]
+    fn fork_choice_counts_a_vote_by_the_targets_committees_after_a_reorg() {
+        use crate::beacon::fork_choice::apply_verified_aggregate;
+
+        let _verifying = VERIFYING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = config();
+        let mut target_state = pq_state(&config);
+        let data = data(&target_state);
+        let mut head_state = reshuffled(&target_state, data.slot);
+        let by_target = get_beacon_committee(&target_state, data.slot, 0).unwrap();
+        let by_head = get_beacon_committee(&head_state, data.slot, 0).unwrap();
+        assert_eq!(by_target.len(), by_head.len());
+        assert_ne!(by_target[0], by_head[0]);
+
+        // The head's committee signs: its first member votes, its second
+        // aggregates.
+        let (attester, aggregator) = (by_head[0], by_head[1]);
+        let vote_leaf = compute_xmss_attestation_leaf_index(data.target.epoch).unwrap();
+        let aggregate_leaf =
+            compute_xmss_leaf_index(data.slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+        let attester_key = key(attester, vote_leaf, vote_leaf);
+        let aggregator_key = key(aggregator, aggregate_leaf, aggregate_leaf);
+        for state in [&mut target_state, &mut head_state] {
+            set_key(state, attester, &attester_key);
+            set_key(state, aggregator, &aggregator_key);
+        }
+        let mut store = reorged_store(&config, &target_state, &head_state);
+        let now = slot_start_ms(&store, data.slot);
+
+        let vote_root = attestation_root(&config, &head_state, &data);
+        let vote = sign(&attester_key, vote_root, vote_leaf);
+        let statement = stark::AggregateStatement {
+            pubkeys: vec![attester_key.public_key().to_bytes()],
+            leaf_index: vote_leaf,
+            message: vote_root.0,
+        };
+        let proof = stark::prove_aggregates(&[statement], &[vec![vote.0.to_vec()]]).unwrap();
+        let by = (aggregator, &aggregator_key);
+        let signed = waggle_aggregate(&head_state, &config, by, aggregate_leaf, proof);
+
+        let checked = aggregate_header_checks(&store, &signed.signed_aggregate_header, now)
+            .expect("the header passes by the head's committees");
+        assert_eq!(checked.attesting_indices, vec![attester]);
+        let voters = aggregate_completion_checks(&store, &checked, &signed.proof)
+            .expect("the proof is the head's attester's");
+        assert_eq!(voters, vec![by_target[0]]);
+
+        // The vote's block is imported and its slot has passed, so fork choice
+        // takes it.
+        store
+            .insert_signed_block(BLOCK, pq_block(data.slot))
+            .expect("import the vote block");
+        let next_slot = slot_start_ms(&store, data.slot + 1);
+        store.set_time_ms(next_slot).expect("the clock moves");
+        let index = store.block_index();
+        apply_verified_aggregate(&mut store, data, &voters, &config, &index)
+            .expect("a vote fork choice takes");
+        let counted = store.latest_message(by_target[0]).expect("it is counted");
+        assert_eq!((counted.slot, counted.root), (data.slot, BLOCK));
+        for index in by_head {
+            assert_eq!(store.latest_message(index), None, "validator {index}");
+        }
+    }
+
+    /// Without the target's state in the cache, the vote block's answers,
+    /// which names the same committees. Bits its committee is longer than name
+    /// nobody: `on_attestation` refuses them.
+    #[test]
+    fn fork_choice_voters_come_from_the_vote_branch_and_fit_its_committee() {
+        let config = config();
+        let state = pq_state(&config);
+        let data = data(&state);
+        let committee = get_beacon_committee(&state, data.slot, 0).unwrap();
+        let store = store_with(&config, &state);
+        let vote_state = Arc::new(state);
+        let voters = |length: usize, target: Root| {
+            let mut aggregation_bits = pq::AggregationBits::with_length(length);
+            aggregation_bits.set(0, true).unwrap();
+            let mut committee_bits = pq::CommitteeBits::new();
+            committee_bits.set(0, true).unwrap();
+            let mut data = data;
+            data.target.root = target;
+            let signed_header = pq::SignedAggregateHeader {
+                message: pq::AggregateHeader {
+                    aggregator_index: 0,
+                    aggregate: pq::Attestation {
+                        aggregation_bits,
+                        data,
+                        committee_bits,
+                    },
+                    proof_chunks_root: Root::ZERO,
+                },
+                signature: Default::default(),
+            };
+            let header = CheckedHeader::proven(signed_header, 0, Vec::new());
+            fork_choice_voters(&store, &header, &vote_state)
+        };
+        let uncached = Root::repeat_byte(0x77);
+        for target in [BLOCK, uncached] {
+            assert_eq!(voters(committee.len(), target), vec![committee[0]]);
+            assert!(voters(committee.len() - 1, target).is_empty());
+        }
+    }
+
+    /// The PQ upgrade is final once its epoch is, and from the start on a
+    /// network that begins at PQ. Unscheduled, it never is.
+    #[test]
+    fn the_pq_upgrade_is_final_once_its_epoch_is() {
+        for (pq_fork_epoch, finalized_epoch, expected) in [
+            (0, 0, true),
+            (4, 0, false),
+            (4, 3, false),
+            (4, 4, true),
+            (4, 5, true),
+            (crate::beacon::constants::FAR_FUTURE_EPOCH, 5, false),
+        ] {
+            let config = config().with_fork_epoch(ForkName::Pq, pq_fork_epoch);
+            let mut store = store_with_config(0, config);
+            let finalized = ethlambda_types::checkpoint::Checkpoint {
+                root: BLOCK,
+                slot: compute_start_slot_at_epoch(finalized_epoch),
+            };
+            store
+                .update_checkpoints(ethlambda_storage::ForkCheckpoints::new(
+                    BLOCK,
+                    Some(finalized),
+                    Some(finalized),
+                ))
+                .expect("the checkpoints move");
+            assert_eq!(
+                is_pq_upgrade_finalized(&store),
+                expected,
+                "PQ at epoch {pq_fork_epoch}, {finalized_epoch} finalized"
+            );
+        }
+    }
+
+    /// The target block's state, epochs behind the target as after empty ones,
+    /// is not advanced to it for the voters, which would run every slot between
+    /// for one message. The vote block's state answers, unless the target's own
+    /// is already cached.
+    #[test]
+    fn a_target_epochs_past_its_block_is_not_advanced_for_the_voters() {
+        let config = config();
+        let target_state = pq_state(&config);
+        let gap = MAX_VOTE_STATE_ADVANCE_EPOCHS + 2;
+        let mut vote_state = target_state.clone();
+        *vote_state.slot_mut() += gap * preset::slots_per_epoch();
+        vote_state.apply_pending_mutations();
+        let data = AttestationData {
+            beacon_block_root: HEAD,
+            ..data(&vote_state)
+        };
+        assert_eq!(data.target.root, BLOCK);
+        assert_eq!(
+            data.target.epoch,
+            get_current_epoch(&target_state) + gap,
+            "the target is of the vote's epoch"
+        );
+        let store = store_with(&config, &target_state);
+
+        let committee = get_beacon_committee(&vote_state, data.slot, 0).unwrap();
+        let mut aggregation_bits = pq::AggregationBits::with_length(committee.len());
+        aggregation_bits.set(0, true).unwrap();
+        let mut committee_bits = pq::CommitteeBits::new();
+        committee_bits.set(0, true).unwrap();
+        let signed_header = pq::SignedAggregateHeader {
+            message: pq::AggregateHeader {
+                aggregator_index: 0,
+                aggregate: pq::Attestation {
+                    aggregation_bits,
+                    data,
+                    committee_bits,
+                },
+                proof_chunks_root: Root::ZERO,
+            },
+            signature: Default::default(),
+        };
+        let header = CheckedHeader::proven(signed_header, 0, Vec::new());
+        let vote_state = Arc::new(vote_state);
+        let voters = || fork_choice_voters(&store, &header, &vote_state);
+        assert_eq!(voters(), vec![committee[0]]);
+        let target = CacheKey::CheckpointState {
+            epoch: data.target.epoch,
+            root: BLOCK,
+        };
+        assert!(store.cached_state(target).is_none(), "nothing was advanced");
+
+        // Cached, the target's state is the one that answers.
+        let mut reshuffled = reshuffled(&vote_state, data.slot);
+        // The block this epoch's committees are keyed by, the other branch's.
+        let keyed_by = compute_start_slot_at_epoch(data.target.epoch - 1) - 1;
+        reshuffled.block_roots_mut()[keyed_by as usize] = Root::repeat_byte(0xcd);
+        reshuffled.apply_pending_mutations();
+        let of_target = get_beacon_committee(&reshuffled, data.slot, 0).unwrap();
+        assert_ne!(of_target[0], committee[0]);
+        store.cache_state(target, Arc::new(reshuffled));
+        assert_eq!(voters(), vec![of_target[0]]);
+    }
+
+    /// A header is only excused for what another fork's head can have
+    /// otherwise: its aggregator, its committee's size, and a committee count
+    /// below the most a slot can have. Bits past the preset's ceiling, and a
+    /// committee past the configured cap, are valid by no head.
+    #[test]
+    fn a_header_past_a_limit_every_fork_shares_is_invalid_on_all_of_them() {
+        let with = |bits: usize, committee: usize| {
+            let mut committee_bits = pq::CommitteeBits::new();
+            committee_bits.set(committee, true).unwrap();
+            pq::Attestation {
+                aggregation_bits: pq::AggregationBits::with_length(bits),
+                data: Default::default(),
+                committee_bits,
+            }
+        };
+        let last = preset::max_committees_per_slot_pq() - 1;
+        for (reason, aggregate, invalid) in [
+            (RejectReason::NotAggregator, with(2, 0), false),
+            (
+                RejectReason::BitsLength,
+                with(max_aggregation_bits(), 0),
+                false,
+            ),
+            (
+                RejectReason::BitsLength,
+                with(max_aggregation_bits() + 1, 0),
+                true,
+            ),
+            // Every committee the bits can name is below the default cap.
+            (RejectReason::CommitteeIndex, with(2, last), false),
+            (RejectReason::CommitteeBits, with(2, 0), true),
+            (RejectReason::EpochMismatch, with(2, 0), true),
+        ] {
+            let bits = aggregate.aggregation_bits.len();
+            for pq_upgrade_finalized in [false, true] {
+                assert_eq!(
+                    is_invalid_on_every_fork(reason, &aggregate, pq_upgrade_finalized),
+                    invalid,
+                    "{reason:?}, {bits} bits"
+                );
+            }
+        }
+        // The key the signature is checked with is every fork's once the
+        // upgrade that gave it is final.
+        for pq_upgrade_finalized in [false, true] {
+            assert_eq!(
+                is_invalid_on_every_fork(
+                    RejectReason::AggregatorSignature,
+                    &with(2, 0),
+                    pq_upgrade_finalized
+                ),
+                pq_upgrade_finalized
+            );
+        }
+    }
+
+    /// Under an `X_COMMITTEE_COUNTS` schedule, how many committees a slot has
+    /// follows from its epoch alone, so a committee past that count is invalid
+    /// on every fork, in the stage the header's own epoch is in.
+    #[test]
+    fn a_committee_past_the_scheduled_count_is_invalid_on_every_fork() {
+        use ethlambda_types::beacon::config::{
+            PQ_ROTATION_EPOCHS_PER_STAGE, in_own_process_for_test, set_x_committee_counts_for_test,
+        };
+
+        // The counts are one list per process.
+        let name = "beacon::gossip::pq::tests::\
+                    a_committee_past_the_scheduled_count_is_invalid_on_every_fork";
+        if !in_own_process_for_test(name) {
+            return;
+        }
+        set_x_committee_counts_for_test(&[1, 2]);
+
+        let second_stage = compute_start_slot_at_epoch(PQ_ROTATION_EPOCHS_PER_STAGE);
+        for (slot, committee, invalid) in [
+            (second_stage - 1, 0, false),
+            (second_stage - 1, 1, true),
+            (second_stage, 1, false),
+            (second_stage, 2, true),
+        ] {
+            let mut committee_bits = pq::CommitteeBits::new();
+            committee_bits.set(committee, true).unwrap();
+            let mut aggregate = pq::Attestation {
+                aggregation_bits: pq::AggregationBits::with_length(2),
+                data: Default::default(),
+                committee_bits,
+            };
+            aggregate.data.slot = slot;
+            assert_eq!(
+                is_invalid_on_every_fork(RejectReason::CommitteeIndex, &aggregate, true),
+                invalid,
+                "slot {slot}, committee {committee}"
+            );
+            // Another committee size stays another fork's to have.
+            assert!(!is_invalid_on_every_fork(
+                RejectReason::BitsLength,
+                &aggregate,
+                true
+            ));
+        }
+    }
+
+    /// A vote of `state`'s slot, its epoch's first, judged after a reorg onto
+    /// the next epoch's first block on another branch. The head's window holds
+    /// the vote's epoch as its previous one, as that branch computed it: with
+    /// other aggregators at the vote's slot.
+    fn judged_across_an_epoch_boundary(config: &Config, mut state: BeaconState) {
+        let data = data(&state);
+        let keys = reorg_keys(&mut state, &data);
+
+        let slots_per_epoch = preset::slots_per_epoch() as usize;
+        let mut head_state = state.clone();
+        *head_state.slot_mut() += preset::slots_per_epoch();
+        let mut window: Vec<pq::AggregationCommittees> =
+            initialize_aggregation_committee_window(&head_state)
+                .expect("a full window")
+                .iter()
+                .cloned()
+                .collect();
+        let BeaconState::Pq(vote_inner) = &state else {
+            panic!("a PQ test state")
+        };
+        // The vote's epoch, the current one of the vote block's state.
+        let vote_window = &vote_inner.aggregation_committee_window;
+        window[..slots_per_epoch]
+            .clone_from_slice(&vote_window[slots_per_epoch..2 * slots_per_epoch]);
+        let BeaconState::Pq(head_inner) = &mut head_state else {
+            panic!("a PQ test state")
+        };
+        head_inner.aggregation_committee_window = window.try_into().expect("the window's length");
+        let head_state = with_aggregators(&head_state, data.slot, &[keys.of_head_branch.0]);
+        assert_eq!(
+            get_aggregation_committee(&head_state, data.slot, 0)
+                .unwrap()
+                .to_vec(),
+            vec![keys.of_head_branch.0]
+        );
+        let store = reorged_store(config, &state, &head_state);
+        let now = slot_start_ms(&store, head_state.slot());
+        judged_by_the_heads_branch(config, &store, &state, &keys, now);
+    }
+
+    /// A vote of the epoch before the head's is judged by the head's window,
+    /// not by the one of the vote block's branch.
+    #[test]
+    fn a_waggle_header_is_judged_by_the_heads_window_across_an_epoch_boundary() {
+        let _verifying = VERIFYING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = config();
+        let state = pq_state(&config);
+        judged_across_an_epoch_boundary(&config, state);
+    }
+
+    /// The same where `X_COMMITTEE_COUNTS` gives the head's epoch another
+    /// number of committees than the vote's: the window is the head's, while
+    /// the committee's size is that of the vote's own epoch.
+    #[test]
+    fn a_waggle_header_is_judged_by_the_heads_window_across_a_committee_count_rotation() {
+        use crate::beacon::helpers::accessors::get_committee_count_per_slot;
+        use ethlambda_types::beacon::config::{
+            PQ_ROTATION_EPOCHS_PER_STAGE, in_own_process_for_test, set_x_committee_counts_for_test,
+        };
+
+        // The counts are one list per process, so the other tests must not
+        // run beside this one.
+        let name = "beacon::gossip::pq::tests::\
+                    a_waggle_header_is_judged_by_the_heads_window_across_a_committee_count_rotation";
+        if !in_own_process_for_test(name) {
+            return;
+        }
+        set_x_committee_counts_for_test(&[1, 2]);
+
+        let config = config();
+        let mut state = pq_state(&config);
+        // The last epoch of the first stage: the head's is the next one's.
+        let vote_epoch = PQ_ROTATION_EPOCHS_PER_STAGE - 1;
+        *state.slot_mut() = compute_start_slot_at_epoch(vote_epoch);
+        let window = initialize_aggregation_committee_window(&state).expect("a full window");
+        let BeaconState::Pq(inner) = &mut state else {
+            panic!("a PQ test state")
+        };
+        inner.aggregation_committee_window = window;
+        state.apply_pending_mutations();
+        assert_eq!(get_committee_count_per_slot(&state, vote_epoch), 1);
+        assert_eq!(get_committee_count_per_slot(&state, vote_epoch + 1), 2);
+        judged_across_an_epoch_boundary(&config, state);
     }
 
     #[test]
@@ -2296,21 +3042,86 @@ mod tests {
     fn the_head_window_is_read_off_the_head_state() {
         let config = config();
         let state = pq_state(&config);
-        let (head_root, window) =
-            aggregators_in_head_window(&store_with(&config, &state)).expect("the head's state");
-        assert_eq!(head_root, BLOCK);
+        let epoch = get_current_epoch(&state);
+        let window = aggregators_in_head_window(&store_with(&config, &state), BLOCK, epoch)
+            .expect("the head's state");
         assert_eq!(window, aggregators_window(&state).unwrap());
         assert!(window.contains_key(&state.slot()));
 
         let gloas = with_validators_at(ForkName::Gloas, 64);
-        let (head_root, window) =
-            aggregators_in_head_window(&store_with(&config, &gloas)).expect("the head's state");
-        assert_eq!(head_root, BLOCK);
+        let epoch = get_current_epoch(&gloas);
+        let window = aggregators_in_head_window(&store_with(&config, &gloas), BLOCK, epoch)
+            .expect("the head's state");
         assert!(window.is_empty());
 
         assert_eq!(
-            aggregators_in_head_window(&store_with_config(0, config)),
+            aggregators_in_head_window(&store_with_config(0, config), BLOCK, epoch),
             None
+        );
+    }
+
+    /// An epoch past the head's window is read off the head's state advanced
+    /// to the epoch's start (EIP-8529), as a header of that epoch is judged:
+    /// the head's own window stays as it was beside it. An epoch further ahead
+    /// than a header is judged for, or before the window, adds nothing.
+    #[test]
+    fn an_epoch_past_the_head_window_is_read_off_the_advanced_head() {
+        let config = config();
+        let state = pq_state(&config);
+        let state_epoch = get_current_epoch(&state);
+        let own_window = aggregators_window(&state).unwrap();
+        let store = store_with(&config, &state);
+
+        let epoch = state_epoch + MAX_VOTE_STATE_ADVANCE_EPOCHS;
+        let start = compute_start_slot_at_epoch(epoch);
+        assert!(!own_window.contains_key(&start), "past the lookahead");
+        let window = aggregators_in_head_window(&store, BLOCK, epoch).expect("the head's state");
+        let judged_by = pq_vote_state(&store, BLOCK, epoch).expect("within the bound");
+        assert_eq!(judged_by.slot(), start);
+        let slots = start..start + preset::slots_per_epoch();
+        for slot in slots.clone() {
+            assert_eq!(
+                window.get(&slot),
+                slot_aggregators(&judged_by, slot).as_ref()
+            );
+            assert!(window.contains_key(&slot), "slot {slot}");
+        }
+        for (slot, aggregators) in &own_window {
+            assert_eq!(window.get(slot), Some(aggregators), "slot {slot}");
+        }
+        assert_eq!(window.len(), own_window.len() + slots.count());
+
+        for epoch in [epoch + 1, state_epoch - 1] {
+            assert_eq!(
+                aggregators_in_head_window(&store, BLOCK, epoch),
+                Some(own_window.clone()),
+                "epoch {epoch}"
+            );
+        }
+    }
+
+    /// A head whose state can't be advanced to an epoch past its window has
+    /// that epoch read as failed, not as out of its reach: its own window is
+    /// not answered with alone. Here no validator can propose by then, every
+    /// one being slashed, so the epoch processing on the way fails.
+    #[test]
+    fn a_head_that_cant_be_advanced_fails_the_read() {
+        let config = config();
+        let mut state = pq_state(&config);
+        for index in 0..state.validator_count() as ValidatorIndex {
+            state.validator_mut(index).unwrap().slashed = true;
+        }
+        state.apply_pending_mutations();
+        let state_epoch = get_current_epoch(&state);
+        let store = store_with(&config, &state);
+        let epoch = state_epoch + MAX_VOTE_STATE_ADVANCE_EPOCHS;
+        let checkpoint = Checkpoint { epoch, root: BLOCK };
+        assert!(checkpoint_state(&store, &checkpoint, &config).is_err());
+        assert_eq!(aggregators_in_head_window(&store, BLOCK, epoch), None);
+        // The epochs the head's window reaches still read.
+        assert_eq!(
+            aggregators_in_head_window(&store, BLOCK, state_epoch),
+            Some(aggregators_window(&state).unwrap())
         );
     }
 }

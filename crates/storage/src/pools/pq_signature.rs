@@ -447,6 +447,7 @@ mod tests {
             },
             committee_index: 0,
             attesting_indices: vec![10, 11],
+            signers: vec![10, 11],
             proof: Default::default(),
         }));
         assert!(pool.is_proven(&collected(&pool)));

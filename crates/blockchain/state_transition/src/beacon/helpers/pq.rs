@@ -471,8 +471,30 @@ pub fn get_attestation_statements(
     committees: &CommitteeCache,
 ) -> Result<Vec<AggregateStatement>> {
     let (message, leaf_index) = attestation_message(state, &attestation.data)?;
+    get_attestation_signers(state, attestation, committees)?
+        .iter()
+        .map(|attesters| {
+            Ok(AggregateStatement {
+                pubkeys: pubkeys_of(state, attesters)?,
+                leaf_index,
+                message: message.0,
+            })
+        })
+        .collect()
+}
+
+/// For each committee of `attestation` in order, the attesters its bits name
+/// there, in committee order: the order [`get_attestation_statements`] gives
+/// their keys in, which a proof pairs their signatures with. A committee
+/// holding the same attesters in another order on another branch pairs them
+/// otherwise.
+pub fn get_attestation_signers(
+    state: &BeaconState,
+    attestation: &pq::Attestation,
+    committees: &CommitteeCache,
+) -> Result<Vec<Vec<ValidatorIndex>>> {
     let epoch_committees = committees.committees(state, attestation.data.target.epoch);
-    let mut statements = Vec::new();
+    let mut signers = Vec::new();
     let mut committee_offset = 0usize;
     for committee_index in get_committee_indices(&attestation.committee_bits) {
         let committee = epoch_committees.committee(attestation.data.slot, committee_index)?;
@@ -487,14 +509,10 @@ pub fn get_attestation_statements(
             })
             .map(|(_, &validator_index)| validator_index)
             .collect();
-        statements.push(AggregateStatement {
-            pubkeys: pubkeys_of(state, &attesters)?,
-            leaf_index,
-            message: message.0,
-        });
+        signers.push(attesters);
         committee_offset += committee.len();
     }
-    Ok(statements)
+    Ok(signers)
 }
 
 /// `get_attesting_indices`, sorted: the attesters `attestation`'s bits name in

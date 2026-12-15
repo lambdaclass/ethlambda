@@ -2421,7 +2421,8 @@ impl Handler<PublishPqWaggleAggregate> for P2PServer {
             self,
             msg.aggregate,
             msg.committee_index,
-            msg.attesting_indices,
+            msg.signers,
+            msg.voters,
             msg.handoff,
         );
     }
@@ -4022,14 +4023,21 @@ pub(crate) mod test_support {
     use crate::{P2PServer, SwarmConfig, WireConfig, build_swarm};
 
     /// A chain actor stand-in recording what reaches it: each block's
-    /// announcement and each aggregate with its attesting indices. The rest
-    /// of the protocol is accepted and dropped.
+    /// announcement, each aggregate with its attesting indices and each PQ
+    /// vote with its own. The rest of the protocol is accepted and dropped.
     #[derive(Default)]
     pub(crate) struct RecordingChain {
         pub(crate) announcements: std::sync::Mutex<Vec<ethlambda_network_api::BlockAnnouncement>>,
         pub(crate) aggregates: std::sync::Mutex<
             Vec<(
                 ethlambda_types::beacon::containers::SignedAggregateAndProof,
+                Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
+            )>,
+        >,
+        /// Each `new_pq_aggregate`'s vote and attesting indices.
+        pub(crate) pq_votes: std::sync::Mutex<
+            Vec<(
+                ethlambda_types::beacon::containers::AttestationData,
                 Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
             )>,
         >,
@@ -4095,10 +4103,14 @@ pub(crate) mod test_support {
         }
         fn new_pq_aggregate(
             &self,
-            _data: ethlambda_types::beacon::containers::AttestationData,
-            _attesting_indices: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
+            data: ethlambda_types::beacon::containers::AttestationData,
+            attesting_indices: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
             _arrival: ethlambda_network_api::AggregateArrival,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.pq_votes
+                .lock()
+                .unwrap()
+                .push((data, attesting_indices));
             Ok(())
         }
         fn new_attester_slashing(

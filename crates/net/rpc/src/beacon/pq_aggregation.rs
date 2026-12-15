@@ -800,11 +800,14 @@ fn prove_committee(
     if let Some(ref p) = plan {
         p.set_claims(serde_json::json!({ "output_unique": sig_count }));
     }
+    // Read in committee order above, the order the proof pairs them in.
+    let signers = attesting_indices.clone();
     attesting_indices.sort_unstable();
     let aggregate = Arc::new(PooledPqAggregate {
         attestation,
         committee_index: group.committee_index,
         attesting_indices,
+        signers,
         proof: proof
             .try_into()
             .map_err(|_| "the proof exceeds MAX_STARK_PROOF_SIZE".to_string())?,
