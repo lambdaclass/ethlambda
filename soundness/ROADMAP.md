@@ -4,8 +4,8 @@
 
 | Milestone | Scope | Status | Evidence |
 |---|---|---|---|
-| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green at `228668af`; see `CHANGELOG.md` |
-| S0 — Bounded network processing | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002` | done | 63 registered tests pass by exact name, 44 of 44 planted patches killed, at `228668af`; see `CHANGELOG.md` |
+| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green at `0c2fc8a6`; see `CHANGELOG.md` |
+| S0 — Bounded network processing | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002` | done | 63 registered tests pass by exact name, 44 of 44 planted patches killed, at `0c2fc8a6`; see `CHANGELOG.md` |
 | S1 — Peer lifecycle, connection admission and custody fairness | pending-inbound cap (`with_max_pending_incoming`), `Status` fork-digest disconnect, silent-peer liveness, outbound dial pacing, IPv6 /64 diversity, subnet coverage from observed gossipsub subscriptions, fair custody selection | planned | |
 | S2 — Consensus, storage and upstream discovery hardening | discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | planned | |
 | S3 — Protocol models (TLA+) and trace refinement | `PeerLifecycle.tla`, `CustodyLookup.tla`, `RangeSync.tla`, `ColumnParking.tla`, `StateCache.tla`, `ForkChoice.tla`, each checked against traces recorded from the code | planned | |

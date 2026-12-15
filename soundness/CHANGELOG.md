@@ -67,9 +67,9 @@ were run, with the counts they printed, are recorded here.
 
 ### Evidence
 
-All results are for the clean tree at `<CODE_SHA>`.
+All results are for the clean tree at `0c2fc8a6`.
 
-`./soundness/verify.sh --full` exited 0 in `<VERIFY_SECONDS>` s:
+`./soundness/verify.sh --full` exited 0 in `1051` s:
 
 | Gate | Result |
 |---|---|
@@ -135,11 +135,11 @@ FAILED: how many of them failed):
 | `sync-001-unreadable-child-ignored-by-the-veto.patch` | SYNC-001 | KILLED | 10 | 1 | `tests::an_unreadable_child_keeps_a_fetched_parent_from_being_vetoed` |
 | `sync-001-unreadable-parent-state-falls-through.patch` | SYNC-001 | KILLED | 10 | 1 | `tests::a_parent_state_that_fails_to_read_refuses_the_block_before_its_transition` |
 
-The Makefile's two test halves at `<CODE_SHA>`:
+The Makefile's two test halves at `0c2fc8a6`:
 
-- `make test-consensus`: exit 0 in `<TEST_CONSENSUS_SECONDS>` s; 1,833 passed, 0 failed, 88
+- `make test-consensus`: exit 0 in `43` s; 1,833 passed, 0 failed, 88
   ignored, over 20 test binaries (doc tests included).
-- `make test-node`: exit 0 in `<TEST_NODE_SECONDS>` s; 3,519 passed, 0 failed, 9 ignored, over
+- `make test-node`: exit 0 in `211` s; 3,519 passed, 0 failed, 9 ignored, over
   27 test binaries.
 
 ### Remaining limitations
