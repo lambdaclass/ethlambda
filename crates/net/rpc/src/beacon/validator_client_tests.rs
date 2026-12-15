@@ -34,7 +34,7 @@ use ethlambda_types::{
 use ethlambda_validator::{
     Error,
     beacon_node::{
-        AggregateKind, BeaconNodeApi, BlockRequest, SignedAggregates,
+        AggregateKind, AggregateRequest, BeaconNodeApi, BlockRequest, SignedAggregates,
         dto::{
             AttestationDataOutDto, CommitteeSubscriptionDto, ProposerPreparationDto,
             SingleAttestationDto, SyncCommitteeSubscriptionDto, encode_hex,
@@ -479,10 +479,14 @@ async fn the_validator_client_can_attest_through_this_node() {
         .iter()
         .find(|duty| duty.slot == slot)
         .expect("someone attests at the head slot");
-    let aggregate = client
-        .aggregate_attestation(slot, data.hash_tree_root(), duty.committee_index)
-        .await
-        .unwrap();
+    let request = AggregateRequest {
+        slot,
+        fork: ForkName::Fulu,
+        attestation_data_root: data.hash_tree_root(),
+        committee_index: duty.committee_index,
+        committee_length: duty.committee_length,
+    };
+    let aggregate = client.aggregate_attestation(&request).await.unwrap();
     assert_eq!(aggregate.fork, ForkName::Fulu);
     let voters = attestations
         .iter()
@@ -1530,10 +1534,14 @@ mod gloas {
             .iter()
             .find(|duty| duty.slot == slot)
             .expect("someone attests at the head slot");
-        let aggregate = client
-            .aggregate_attestation(slot, data.hash_tree_root(), duty.committee_index)
-            .await
-            .unwrap();
+        let request = AggregateRequest {
+            slot,
+            fork: ForkName::Gloas,
+            attestation_data_root: data.hash_tree_root(),
+            committee_index: duty.committee_index,
+            committee_length: duty.committee_length,
+        };
+        let aggregate = client.aggregate_attestation(&request).await.unwrap();
         assert_eq!(aggregate.fork, ForkName::Gloas);
         let AggregateKind::Gloas(attestation) = aggregate.attestation else {
             panic!("a gloas slot's aggregate is gloas's container");

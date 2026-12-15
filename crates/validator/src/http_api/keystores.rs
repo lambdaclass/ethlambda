@@ -455,6 +455,7 @@ pub async fn import(
     // remove it and answer `deleted`, and the insert below would then load a
     // key the operator was told is gone.
     let mut store = context.store.write().await;
+    let mut registered_pq = Vec::new();
     let data = prepared
         .into_iter()
         .map(|result| match (result, &registration) {
@@ -494,7 +495,8 @@ pub async fn import(
                     // already held keeps the PQ key it has, VRF tree and all
                     // (see `crate::pq::register_prepared`).
                     if let Some(prepared) = prepared_pq {
-                        crate::pq::register_prepared(prepared);
+                        let (handle, _) = crate::pq::register_prepared(prepared);
+                        registered_pq.push(handle);
                     }
                 }
                 status
@@ -509,6 +511,19 @@ pub async fn import(
         .collect();
     drop(store);
     drop(_definitions_guard);
+
+    // A PQ validator key proposes only once it has its VRF tree, which a key
+    // loaded at startup is given then, and an imported one is given now, in
+    // the background, behind the keys asked for before it: without it, the
+    // key's every proposal would be missed until a restart. Asked for after
+    // the guards are released, since the preparation takes neither. One that
+    // holds its tree already, or is deleted before its turn, costs nothing
+    // (see `crate::VrfTrees`).
+    if !registered_pq.is_empty()
+        && let Some(vrf_trees) = &context.vrf_trees
+    {
+        vrf_trees.prepare(registered_pq);
+    }
 
     Json(StatusResponse { data })
 }
@@ -1589,6 +1604,7 @@ mod tests {
             clock,
             definitions_unflushed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             protection: crate::slashing_protection::SlashingProtection::in_memory(),
+            vrf_trees: None,
             default_remote_signer: None,
         }
     }
@@ -1851,15 +1867,28 @@ mod tests {
     /// vector's key is never registered, and these tests register this one.
     fn pq_test_keystore() -> &'static (String, BlsPubkey) {
         static KEYSTORE: std::sync::OnceLock<(String, BlsPubkey)> = std::sync::OnceLock::new();
-        KEYSTORE.get_or_init(|| {
-            let json = crate::keys::keystore::tests::pq_keystore_json(&PQ_TEST_SEED, PASSWORD);
-            let keystore: serde_json::Value = serde_json::from_str(&json).expect("parses");
-            let pubkey = hex::decode(keystore["pubkey"].as_str().expect("a string")).expect("hex");
-            let pubkey = ethlambda_types::beacon::primitives::XmssPubkey(
-                pubkey.try_into().expect("32 bytes"),
-            );
-            (json, pubkey.to_request_key())
-        })
+        KEYSTORE.get_or_init(|| pq_keystore_of(&PQ_TEST_SEED))
+    }
+
+    /// The account seed of [`other_pq_test_keystore`].
+    const OTHER_PQ_TEST_SEED: [u8; 32] = [0x5f; 32];
+
+    /// [`pq_test_keystore`] for a second key, under the same [`PQ_KEYSTORE`]
+    /// guard.
+    fn other_pq_test_keystore() -> &'static (String, BlsPubkey) {
+        static KEYSTORE: std::sync::OnceLock<(String, BlsPubkey)> = std::sync::OnceLock::new();
+        KEYSTORE.get_or_init(|| pq_keystore_of(&OTHER_PQ_TEST_SEED))
+    }
+
+    /// A PQ keystore under [`PASSWORD`] of the account `seed`, and its key's
+    /// handle.
+    fn pq_keystore_of(seed: &[u8; 32]) -> (String, BlsPubkey) {
+        let json = crate::keys::keystore::tests::pq_keystore_json(seed, PASSWORD);
+        let keystore: serde_json::Value = serde_json::from_str(&json).expect("parses");
+        let pubkey = hex::decode(keystore["pubkey"].as_str().expect("a string")).expect("hex");
+        let pubkey =
+            ethlambda_types::beacon::primitives::XmssPubkey(pubkey.try_into().expect("32 bytes"));
+        (json, pubkey.to_request_key())
     }
 
     /// [`pq_test_keystore`]'s key, unregistered, and with the files an import
@@ -1870,7 +1899,12 @@ mod tests {
 
     impl PqTestKey {
         fn new() -> Self {
-            let key = Self(pq_test_keystore().1);
+            Self::of(pq_test_keystore().1)
+        }
+
+        /// The same for the key `handle`.
+        fn of(handle: BlsPubkey) -> Self {
+            let key = Self(handle);
             key.clean();
             key
         }
@@ -1878,6 +1912,7 @@ mod tests {
         fn clean(&self) {
             crate::pq::unregister(&self.0);
             let dir = crate::pq::test_leaf_record_dir();
+            let _ = std::fs::remove_file(pq_vrf_tree_file(self.0));
             let keystore = dir.join(format!("{}.json", encode_hex(&self.0.0)));
             // A keystore file, or the directory a test put in its place.
             let _ = std::fs::remove_file(&keystore);
@@ -1903,22 +1938,120 @@ mod tests {
         context
     }
 
+    /// Where `pubkey`'s VRF tree is stored in the validators directory
+    /// [`pq_context`] imports into.
+    fn pq_vrf_tree_file(pubkey: BlsPubkey) -> std::path::PathBuf {
+        crate::pq::test_leaf_record_dir()
+            .join(crate::pq::VRF_TREE_DIRECTORY)
+            .join(format!("{}.bin", encode_hex(&pubkey.0)))
+    }
+
+    /// The VRF state record [`pq_test_keystore`]'s key gets its tree from.
+    /// Made once, as it takes seconds to hash.
+    fn pq_test_vrf_state() -> &'static [u8] {
+        static RECORD: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        RECORD.get_or_init(|| {
+            let vrf_seed = ethlambda_crypto::pq_keys::vrf_seed(&PQ_TEST_SEED);
+            crate::pq::tests::stand_in_state_record(vrf_seed)
+        })
+    }
+
+    /// [`pq_test_vrf_state`] for [`other_pq_test_keystore`]'s key.
+    fn other_pq_test_vrf_state() -> &'static [u8] {
+        static RECORD: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        RECORD.get_or_init(|| {
+            let vrf_seed = ethlambda_crypto::pq_keys::vrf_seed(&OTHER_PQ_TEST_SEED);
+            crate::pq::tests::stand_in_state_record(vrf_seed)
+        })
+    }
+
+    /// Whether `pubkey`'s VRF tree proves slot 9's secret to the root its
+    /// state `record` holds.
+    fn proves_by_record(pubkey: &BlsPubkey, record: &[u8]) -> bool {
+        let slot = 9;
+        let Ok(proof) = crate::pq::vrf_proof(pubkey, slot) else {
+            return false;
+        };
+        let branch = proof[1..].iter().map(|node| &node.0);
+        ethlambda_crypto::vrf::fold_vrf_branch(&proof[0].0, branch, slot)[..] == record[..32]
+    }
+
+    /// A [`pq_context`] that prepares an imported key's VRF tree, as a
+    /// running client does: from a state file holding [`pq_test_vrf_state`]
+    /// at index 0 and [`other_pq_test_vrf_state`] at index 1, the indices
+    /// [`pq_vrf_node`] gives the two keys. Returns the preparation's handle
+    /// and the directory holding the state file.
+    fn pq_vrf_context(
+        store: SharedStore,
+        secrets: &std::path::Path,
+        node: Arc<crate::beacon_node::mock::MockBeaconNode>,
+    ) -> (KeymanagerContext, crate::VrfTrees, tempfile::TempDir) {
+        let states = tempfile::tempdir().expect("temp dir");
+        let state_file = states.path().join("states.vrf");
+        let records = [pq_test_vrf_state(), other_pq_test_vrf_state()].concat();
+        std::fs::write(&state_file, records).expect("writes the state file");
+        let vrf_trees = crate::VrfTrees::start(
+            crate::pq::test_leaf_record_dir().to_path_buf(),
+            Some(state_file.display().to_string()),
+            node,
+        );
+        let mut context = pq_context(store, secrets);
+        context.vrf_trees = Some(vrf_trees.clone());
+        (context, vrf_trees, states)
+    }
+
+    /// A beacon node that knows [`pq_test_keystore`]'s key as validator 0 and
+    /// [`other_pq_test_keystore`]'s as validator 1, answering their indices
+    /// only as `gate` hands out permits.
+    fn pq_vrf_node(gate: Arc<tokio::sync::Semaphore>) -> crate::beacon_node::mock::MockBeaconNode {
+        let mut node =
+            crate::beacon_node::mock::MockBeaconNode::new().with_validator_indices_gate(gate);
+        node.validators = [pq_test_keystore().1, other_pq_test_keystore().1]
+            .into_iter()
+            .zip(0..)
+            .map(|(pubkey, index)| crate::beacon_node::ValidatorEntry {
+                index,
+                pubkey,
+                status: "active_ongoing".to_string(),
+            })
+            .collect();
+        node
+    }
+
+    /// Waits for `node` to be asked for a key's index: a VRF tree is being
+    /// prepared. Bounded, so a key whose tree is never asked for fails here.
+    async fn vrf_tree_preparation_started(node: &crate::beacon_node::mock::MockBeaconNode) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            node.validator_indices_entered.notified(),
+        )
+        .await
+        .expect("the import asks for the key's VRF tree");
+    }
+
     /// The status of an import of [`pq_test_keystore`] through `app`.
     async fn import_pq_keystore(app: axum::Router) -> serde_json::Value {
-        let (status, body) = send(
-            app,
-            authed(
-                "POST",
-                "/eth/v1/keystores",
-                serde_json::json!({
-                    "keystores": [pq_test_keystore().0.as_str()],
-                    "passwords": [PASSWORD],
-                }),
-            ),
-        )
-        .await;
+        import_pq_keystores(app, &[pq_test_keystore()]).await[0].clone()
+    }
+
+    /// The statuses of one import of `keystores` through `app`.
+    async fn import_pq_keystores(
+        app: axum::Router,
+        keystores: &[&(String, BlsPubkey)],
+    ) -> serde_json::Value {
+        let passwords = vec![PASSWORD; keystores.len()];
+        let keystores: Vec<&str> = keystores.iter().map(|(json, _)| json.as_str()).collect();
+        let body = serde_json::json!({ "keystores": keystores, "passwords": passwords });
+        let (status, body) = send(app, authed("POST", "/eth/v1/keystores", body)).await;
         assert_eq!(status, StatusCode::OK);
-        body["data"][0].clone()
+        body["data"].clone()
+    }
+
+    /// Deletes the key `handle` through `app`.
+    async fn delete_pq_key(app: axum::Router, handle: BlsPubkey) {
+        let body = serde_json::json!({ "pubkeys": [encode_hex(&handle.0)] });
+        let (_, body) = send(app, authed("DELETE", "/eth/v1/keystores", body)).await;
+        assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
     }
 
     /// One PQ signature of `pubkey` at `leaf` over a root of `byte`s.
@@ -2030,7 +2163,8 @@ mod tests {
         let vrf_seed = ethlambda_crypto::pq_keys::vrf_seed(&PQ_TEST_SEED);
         let state = crate::pq::tests::stand_in_state_record(vrf_seed);
         let trees = tempfile::tempdir().expect("temp dir");
-        crate::pq::adopt_vrf_state(&handle, &state, trees.path()).expect("adopts the state");
+        let awaited = crate::pq::AwaitingVrfTree::of(&handle).expect("awaits its tree");
+        crate::pq::adopt_vrf_state(&awaited, &state, trees.path()).expect("adopts the state");
         let proves = || crate::pq::vrf_proof(&handle, 9).is_ok();
         assert!(proves());
 
@@ -2102,6 +2236,263 @@ mod tests {
             pq_sign(handle, leaf, 2),
             Err(crate::pq::PqSignError::LeafUsed(_))
         ));
+    }
+
+    /// A PQ key imported into a client that started with none gets its VRF
+    /// tree without a restart, so it can make the RANDAO reveal of a
+    /// proposal. The tree is stored for the next start, and a restart still
+    /// refuses a second root at the leaf the key signed its block at.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_imported_pq_key_gets_its_vrf_tree_without_a_restart() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let gate = Arc::new(tokio::sync::Semaphore::new(
+            tokio::sync::Semaphore::MAX_PERMITS,
+        ));
+        let node = Arc::new(pq_vrf_node(gate));
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let (context, vrf_trees, _states) = pq_vrf_context(store, secrets.path(), node.clone());
+        let app = router(context, TOKEN.to_string());
+        assert!(matches!(
+            crate::pq::vrf_proof(&handle, 9),
+            Err(crate::pq::PqSignError::UnknownValidator)
+        ));
+
+        let status = import_pq_keystore(app.clone()).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        vrf_tree_preparation_started(&node).await;
+        vrf_trees.settled().await;
+
+        // The RANDAO reveal of a proposal at slot 9: the slot's secret and a
+        // branch to the root the key's state record holds.
+        let slot = 9;
+        let proof = crate::pq::vrf_proof(&handle, slot).expect("the VRF tree is ready");
+        let root: [u8; 32] = pq_test_vrf_state()[..32].try_into().expect("32 bytes");
+        let branch = proof[1..].iter().map(|node| &node.0);
+        assert_eq!(
+            ethlambda_crypto::vrf::fold_vrf_branch(&proof[0].0, branch, slot),
+            root
+        );
+        assert!(
+            pq_vrf_tree_file(handle).exists(),
+            "the tree is stored for the next start"
+        );
+
+        // The block signed at the slot's proposer leaf, then a restart: the
+        // leaf record is read back from disk and the leaf stays spent.
+        let leaf = crate::pq::slot_leaf(slot, crate::pq::LEAF_OFFSET_BEACON_PROPOSER);
+        pq_sign(handle, leaf, 1).expect("signs the block");
+        crate::pq::reopen_leaf_record();
+        assert!(matches!(
+            pq_sign(handle, leaf, 2),
+            Err(crate::pq::PqSignError::LeafUsed(_))
+        ));
+
+        // The key loaded again, as a restart loads it: its tree is read back
+        // from the directory, with no state looked up again.
+        crate::pq::unregister(&handle);
+        let status = import_pq_keystore(app).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        vrf_trees.settled().await;
+        assert!(crate::pq::vrf_proof(&handle, slot).is_ok());
+        assert_eq!(node.validator_indices_call_count(), 1);
+        assert!(matches!(
+            pq_sign(handle, leaf, 2),
+            Err(crate::pq::PqSignError::LeafUsed(_))
+        ));
+    }
+
+    /// A PQ key deleted while its VRF tree is being prepared stays deleted:
+    /// the preparation neither registers it again nor stores a tree for it.
+    /// Imported again, it gets its tree.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pq_key_deleted_while_its_vrf_tree_is_prepared_stays_deleted() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let node = Arc::new(pq_vrf_node(gate.clone()));
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let (context, vrf_trees, _states) =
+            pq_vrf_context(store.clone(), secrets.path(), node.clone());
+        let app = router(context, TOKEN.to_string());
+
+        let status = import_pq_keystore(app.clone()).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        vrf_tree_preparation_started(&node).await;
+        let (_, body) = send(
+            app.clone(),
+            authed(
+                "DELETE",
+                "/eth/v1/keystores",
+                serde_json::json!({ "pubkeys": [encode_hex(&handle.0)] }),
+            ),
+        )
+        .await;
+        assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
+        gate.add_permits(1);
+        vrf_trees.settled().await;
+
+        assert_eq!(crate::pq::request_key(&handle), None);
+        assert!(!store.read().await.contains(&handle));
+        assert!(matches!(
+            crate::pq::vrf_proof(&handle, 9),
+            Err(crate::pq::PqSignError::UnknownValidator)
+        ));
+        assert!(
+            !pq_vrf_tree_file(handle).exists(),
+            "a tree was stored for a deleted key"
+        );
+        let definitions =
+            ValidatorDefinitions::open(crate::pq::test_leaf_record_dir()).expect("opens");
+        assert!(definitions.keyed().all(|(pubkey, _)| pubkey != handle));
+
+        gate.add_permits(1);
+        let status = import_pq_keystore(app).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        vrf_trees.settled().await;
+        assert!(crate::pq::vrf_proof(&handle, 9).is_ok());
+    }
+
+    /// Deleting the key whose VRF state is being looked up ends the lookup,
+    /// so the key imported behind it, whose tree is already on disk, has its
+    /// tree at once. Both where the node knows neither key yet and is asked
+    /// again and again, and where it never answers. The deleted key is not
+    /// registered again, and the leaf it signed at stays spent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_pq_key_ends_its_vrf_state_lookup() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        for answers in [true, false] {
+            let key = PqTestKey::new();
+            let other = PqTestKey::of(other_pq_test_keystore().1);
+            let (handle, other_handle) = (key.0, other.0);
+            let secrets = tempfile::tempdir().expect("temp dir");
+            let permits = if answers {
+                tokio::sync::Semaphore::MAX_PERMITS
+            } else {
+                0
+            };
+            let mut node = pq_vrf_node(Arc::new(tokio::sync::Semaphore::new(permits)));
+            node.validators.clear();
+            node.syncing = true;
+            let node = Arc::new(node);
+            let store = Arc::new(RwLock::new(ValidatorStore::new()));
+            let (context, vrf_trees, _states) =
+                pq_vrf_context(store.clone(), secrets.path(), node.clone());
+            let app = router(context, TOKEN.to_string());
+
+            let status = import_pq_keystore(app.clone()).await;
+            assert_eq!(status["status"], "imported", "got {status}");
+            let leaf = crate::pq::attestation_leaf(u64::from(answers));
+            pq_sign(handle, leaf, 1).expect("signs");
+            vrf_tree_preparation_started(&node).await;
+
+            // The tree an earlier start stored.
+            let tree = ethlambda_crypto::vrf::VrfTree::from_state_record(
+                ethlambda_crypto::pq_keys::vrf_seed(&OTHER_PQ_TEST_SEED),
+                other_pq_test_vrf_state(),
+            )
+            .expect("the key's own record");
+            let tree_file = pq_vrf_tree_file(other_handle);
+            std::fs::create_dir_all(tree_file.parent().expect("a directory")).expect("creates");
+            std::fs::write(&tree_file, tree.to_bytes()).expect("writes the tree");
+            let status = import_pq_keystores(app.clone(), &[other_pq_test_keystore()]).await;
+            assert_eq!(status[0]["status"], "imported", "got {status}");
+            assert!(
+                crate::pq::awaits_vrf_tree(&other_handle),
+                "behind the key being looked up"
+            );
+
+            let registered = crate::pq::times_registered(&handle);
+            delete_pq_key(app.clone(), handle).await;
+            tokio::time::timeout(std::time::Duration::from_secs(10), vrf_trees.settled())
+                .await
+                .unwrap_or_else(|_| panic!("node answers: {answers}: the lookup never ended"));
+            assert!(proves_by_record(&other_handle, other_pq_test_vrf_state()));
+
+            assert_eq!(crate::pq::times_registered(&handle), registered);
+            assert_eq!(crate::pq::request_key(&handle), None);
+            assert!(!store.read().await.contains(&handle));
+            assert!(!pq_vrf_tree_file(handle).exists());
+            // As much whichever way the lookup ended, so checked once.
+            if answers {
+                crate::pq::reopen_leaf_record();
+                let status = import_pq_keystore(app).await;
+                assert_eq!(status["status"], "imported", "got {status}");
+                assert!(matches!(
+                    pq_sign(handle, leaf, 2),
+                    Err(crate::pq::PqSignError::LeafUsed(_))
+                ));
+            }
+        }
+    }
+
+    /// Deleting one of the keys whose VRF states are looked up together does
+    /// not end the lookup for the rest: the other gets its tree once the
+    /// node answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_one_pq_key_keeps_the_vrf_state_lookup_of_the_rest() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let other = PqTestKey::of(other_pq_test_keystore().1);
+        let (handle, other_handle) = (key.0, other.0);
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let node = Arc::new(pq_vrf_node(gate.clone()));
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let (context, vrf_trees, _states) = pq_vrf_context(store, secrets.path(), node.clone());
+        let app = router(context, TOKEN.to_string());
+
+        let keystores = [pq_test_keystore(), other_pq_test_keystore()];
+        let status = import_pq_keystores(app.clone(), &keystores).await;
+        assert_eq!(status[0]["status"], "imported", "got {status}");
+        assert_eq!(status[1]["status"], "imported", "got {status}");
+        vrf_tree_preparation_started(&node).await;
+        delete_pq_key(app, handle).await;
+        gate.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(60), vrf_trees.settled())
+            .await
+            .expect("the other key's tree comes from its state record");
+        assert!(proves_by_record(&other_handle, other_pq_test_vrf_state()));
+        assert_eq!(node.validator_indices_call_count(), 1);
+        assert_eq!(crate::pq::request_key(&handle), None);
+        assert!(!pq_vrf_tree_file(handle).exists());
+    }
+
+    /// A PQ key imported again, while its VRF tree is prepared or once it is
+    /// ready, keeps the key it registered and has its tree prepared once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pq_key_imported_again_has_its_vrf_tree_prepared_once() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let node = Arc::new(pq_vrf_node(gate.clone()));
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let (context, vrf_trees, _states) = pq_vrf_context(store, secrets.path(), node.clone());
+        let app = router(context, TOKEN.to_string());
+
+        let status = import_pq_keystore(app.clone()).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        let registered = crate::pq::times_registered(&handle);
+        vrf_tree_preparation_started(&node).await;
+        let status = import_pq_keystore(app.clone()).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        gate.add_permits(16);
+        vrf_trees.settled().await;
+        assert!(crate::pq::vrf_proof(&handle, 9).is_ok());
+        assert_eq!(node.validator_indices_call_count(), 1);
+
+        let status = import_pq_keystore(app).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        vrf_trees.settled().await;
+        assert!(crate::pq::vrf_proof(&handle, 9).is_ok());
+        assert_eq!(node.validator_indices_call_count(), 1);
+        assert_eq!(crate::pq::times_registered(&handle), registered);
     }
 
     #[tokio::test]

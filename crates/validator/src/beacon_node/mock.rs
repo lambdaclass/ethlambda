@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedValidatorRegistrationV1};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::altair;
-use ethlambda_types::beacon::containers::electra::{Attestation, SignedAggregateAndProof};
+use ethlambda_types::beacon::containers::electra::{
+    AggregationBits, Attestation, CommitteeBits, SignedAggregateAndProof,
+};
 use ethlambda_types::beacon::containers::gloas;
 use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::containers::shared::Checkpoint;
@@ -27,9 +29,10 @@ use crate::beacon_node::dto::{
 };
 use crate::beacon_node::events::{EventSource, EventStream, NodeEvent, Topic};
 use crate::beacon_node::{
-    AggregateAttestation, AggregateKind, AttesterDuties, BeaconNodeApi, BlockRequest, Delivery,
-    Genesis, Liveness, ProposerDuties, PtcDuties, Published, SignedAggregates, ValidatorDetails,
-    ValidatorEntry, validate_sync_contribution,
+    AggregateAttestation, AggregateKind, AggregateRequest, AttesterDuties, BeaconNodeApi,
+    BlockRequest, Delivery, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
+    SignedAggregates, ValidatorDetails, ValidatorEntry, validate_aggregate,
+    validate_sync_contribution,
 };
 use crate::error::{BeaconNodeFailure, Error, Result};
 
@@ -214,6 +217,11 @@ pub struct MockBeaconNode {
     pub attestation_data_forks: Mutex<Vec<ForkName>>,
     pub duties_calls: Mutex<usize>,
     pub validator_indices_calls: Mutex<usize>,
+    /// When set, each `validator_indices` call takes a permit before it
+    /// answers, as a slow node does, for as long as the test holds it back.
+    pub validator_indices_gate: Option<Arc<Semaphore>>,
+    /// Notified when `validator_indices` is called, before the gate.
+    pub validator_indices_entered: Arc<Notify>,
     pub proposer_duties_calls: Mutex<usize>,
     pub proposer_duties_v2_calls: Mutex<usize>,
     pub attestation_data_calls: Mutex<usize>,
@@ -603,6 +611,13 @@ impl MockBeaconNode {
     /// before it records its preparations.
     pub fn with_preparation_gate(mut self, gate: Arc<Semaphore>) -> Self {
         self.preparation_gate = Some(gate);
+        self
+    }
+
+    /// Make each `validator_indices` call wait for a permit from `gate`
+    /// before it answers.
+    pub fn with_validator_indices_gate(mut self, gate: Arc<Semaphore>) -> Self {
+        self.validator_indices_gate = Some(gate);
         self
     }
 
@@ -1008,6 +1023,13 @@ impl BeaconNodeApi for MockBeaconNode {
     async fn validator_indices(&self, pubkeys: &[BlsPubkey]) -> Result<Vec<ValidatorEntry>> {
         self.guard("validator_indices")?;
         *self.validator_indices_calls.lock().expect("lock") += 1;
+        self.validator_indices_entered.notify_one();
+        if let Some(gate) = &self.validator_indices_gate {
+            gate.acquire()
+                .await
+                .expect("the gate is never closed")
+                .forget();
+        }
         // Honours the same contract every real implementation does, so a test
         // cannot pass here and ask a live node for the whole registry.
         if pubkeys.is_empty() {
@@ -1336,14 +1358,12 @@ impl BeaconNodeApi for MockBeaconNode {
 
     async fn pq_aggregate(
         &self,
-        _slot: Slot,
-        _attestation_data_root: Root,
-        committee_index: u64,
+        request: &AggregateRequest,
     ) -> Result<ethlambda_types::beacon::containers::pq::ProvenAggregate> {
         self.pq_aggregate_calls
             .lock()
             .expect("lock")
-            .push((tokio::time::Instant::now(), committee_index));
+            .push((tokio::time::Instant::now(), request.committee_index));
         tokio::time::sleep(self.pq_aggregate_delay).await;
         self.guard("pq_aggregate")?;
         // What a node with nothing to publish for the committee answers.
@@ -1438,51 +1458,55 @@ impl BeaconNodeApi for MockBeaconNode {
         Ok(attestations.len())
     }
 
-    /// Honours the slot contract the real implementation does, so a mock
-    /// configured for another slot behaves like a node on a stale head.
+    /// An aggregate of the committee asked for, with its first member's vote,
+    /// under the contract the real implementation honours, so a mock
+    /// configured for another vote or fork behaves like a node on a stale head
+    /// or another fork schedule.
     async fn aggregate_attestation(
         &self,
-        slot: Slot,
-        attestation_data_root: Root,
-        committee_index: u64,
+        request: &AggregateRequest,
     ) -> Result<AggregateAttestation> {
         self.guard("aggregate_attestation")?;
         self.aggregate_requests.lock().expect("lock").push((
-            slot,
-            attestation_data_root,
-            committee_index,
+            request.slot,
+            request.attestation_data_root,
+            request.committee_index,
         ));
 
         let data = self.aggregate.ok_or_else(|| Error::BeaconNodeStatus {
             status: 404,
             body: "no aggregate available".to_string(),
         })?;
-        if data.slot != slot {
-            return Err(Error::InconsistentResponse(format!(
-                "requested an aggregate for slot {slot}, node answered for slot {}",
-                data.slot
-            )));
-        }
-        if self.aggregate_fork == Some(ForkName::Gloas) {
-            return Ok(AggregateAttestation {
-                fork: ForkName::Gloas,
-                attestation: AggregateKind::Gloas(gloas::Attestation {
-                    aggregation_bits: Default::default(),
-                    data,
-                    signature: Default::default(),
-                    committee_bits: Default::default(),
-                }),
-            });
-        }
-        Ok(AggregateAttestation {
-            fork: ForkName::Electra,
-            attestation: AggregateKind::Electra(Attestation {
-                aggregation_bits: Default::default(),
-                data,
-                signature: Default::default(),
-                committee_bits: Default::default(),
-            }),
-        })
+        let committee_index = request.committee_index;
+        let mut committee_bits = CommitteeBits::default();
+        committee_bits
+            .set(committee_index as usize, true)
+            .map_err(|_| {
+                Error::InconsistentResponse(format!("no slot has a committee {committee_index}"))
+            })?;
+        let mut aggregation_bits = AggregationBits::with_length(request.committee_length as usize)
+            .map_err(|_| Error::InconsistentResponse("no committee is that long".to_string()))?;
+        let _ = aggregation_bits.set(0, true);
+        let attestation = Attestation {
+            aggregation_bits,
+            data,
+            signature: Default::default(),
+            committee_bits,
+        };
+        let (fork, attestation) = if self.aggregate_fork == Some(ForkName::Gloas) {
+            let attestation = gloas::Attestation::from(&attestation);
+            (ForkName::Gloas, AggregateKind::Gloas(attestation))
+        } else {
+            (ForkName::Electra, AggregateKind::Electra(attestation))
+        };
+        validate_aggregate(
+            request,
+            fork,
+            attestation.data(),
+            attestation.committee_bits(),
+            attestation.aggregation_bits(),
+        )?;
+        Ok(AggregateAttestation { fork, attestation })
     }
 
     async fn publish_aggregates(

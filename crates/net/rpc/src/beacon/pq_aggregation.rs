@@ -853,7 +853,7 @@ mod tests {
     use ethlambda_types::beacon::primitives::Root;
 
     use super::*;
-    use crate::test_utils::beacon_store_at;
+    use crate::test_utils::{beacon_store_at, beacon_store_with_config};
 
     /// Held by every test that drives [`prove_seat`], so one proving pass
     /// runs at a time. The metrics are the process's, and the proof size and
@@ -1079,6 +1079,215 @@ mod tests {
         assert_eq!(all.attesting_indices.len(), members.len());
         // The reference proof is the signatures themselves: fewer of them.
         assert!(proved.proof.len() < all.proof.len());
+    }
+
+    /// A committee proved in part, from real signatures, is an aggregate the
+    /// network accepts: its bitfield spans the whole committee with only the
+    /// proved attesters' bits set. Wrapped and signed by one of the
+    /// committee's aggregators, it passes every rule of PQ's
+    /// `beacon_aggregate_and_proof` gossip validation, and its proof the one
+    /// block import checks. The same proof claimed for any more of the
+    /// committee does not, however validly the wrapper is signed.
+    #[tokio::test]
+    async fn a_committee_proved_in_part_verifies_as_the_network_checks_it() {
+        use ethlambda_crypto::lean_xmss;
+        use ethlambda_state_transition::beacon::constants::{
+            DOMAIN_AGGREGATE_AND_PROOF, LEAF_OFFSET_AGGREGATE_AND_PROOF,
+        };
+        use ethlambda_state_transition::beacon::gossip::pq::{
+            aggregate_cheap_checks, aggregate_stateful_checks,
+        };
+        use ethlambda_state_transition::beacon::gossip::{Outcome, RejectReason, SeenAggregates};
+        use ethlambda_state_transition::beacon::helpers::accessors::{
+            get_beacon_committee, get_domain_from_schedule,
+        };
+        use ethlambda_state_transition::beacon::helpers::misc::{
+            compute_signing_root, compute_start_slot_at_epoch,
+        };
+        use ethlambda_state_transition::beacon::helpers::pq::{
+            attestation_message, compute_xmss_attestation_leaf_index, compute_xmss_leaf_index,
+            get_aggregation_committee, get_attesting_indices,
+        };
+        use ethlambda_state_transition::beacon::stf::pq::process_stark;
+        use ethlambda_types::beacon::config::Config;
+        use ethlambda_types::beacon::containers::shared::Fork;
+        use ethlambda_types::beacon::primitives::{ValidatorIndex, XmssPubkey, XmssSignature};
+        use ethlambda_types::primitives::HashTreeRoot as _;
+
+        let _proving = PROVING.lock().await;
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Pq, 0);
+        let mut state = with_validators_at(ForkName::Pq, 256);
+        *state.fork_mut() = Fork {
+            previous_version: config.eip8483_fork_version,
+            current_version: config.pq_fork_version,
+            epoch: 0,
+        };
+        let window = initialize_aggregation_committee_window(&state).unwrap();
+        let BeaconState::Pq(inner) = &mut state else {
+            unreachable!("built at PQ")
+        };
+        inner.aggregation_committee_window = window;
+        let slot = state.slot();
+        let epoch = compute_epoch_at_slot(slot);
+        let committee = 0;
+        let members = get_beacon_committee(&state, slot, committee)
+            .unwrap()
+            .to_vec();
+        let part = 3;
+        assert!(
+            members.len() > part + 1,
+            "a committee to prove a part of, with more than one attester left out"
+        );
+
+        // A key that signs at `leaf` alone, recorded as `validator`'s.
+        let mut give_key = |validator: ValidatorIndex, leaf: u64| {
+            let leaf = u32::try_from(leaf).expect("a leaf of the key");
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&(validator + 1).to_le_bytes());
+            let secret = lean_xmss::range_key(&seed, leaf, leaf);
+            let BeaconState::Pq(inner) = &mut state else {
+                unreachable!("built at PQ")
+            };
+            inner
+                .validators
+                .get_mut(validator as usize)
+                .expect("a validator of the registry")
+                .record
+                .pubkey = XmssPubkey(secret.public_key().to_bytes()).to_request_key();
+            move |message: &Root| {
+                let signature = secret
+                    .sign(&message.0, leaf)
+                    .expect("the key covers the leaf")
+                    .to_bytes();
+                XmssSignature(signature.try_into().expect("XMSS_SIGNATURE_SIZE bytes"))
+            }
+        };
+        // The first `part` members hold real keys for the epoch's attestation
+        // leaf; the rest keep keys no signature verifies against. One of
+        // those, an aggregator, holds a real key for the slot's aggregate.
+        let vote_leaf = compute_xmss_attestation_leaf_index(epoch).unwrap();
+        let sign_vote: Vec<_> = members[..part]
+            .iter()
+            .map(|&member| give_key(member, vote_leaf))
+            .collect();
+        let aggregator = members[part];
+        let aggregate_leaf =
+            compute_xmss_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+        let sign_wrapper = give_key(aggregator, aggregate_leaf);
+        state.apply_pending_mutations();
+        assert!(
+            get_aggregation_committee(&state, slot, committee)
+                .unwrap()
+                .contains(&aggregator)
+        );
+
+        // The vote is for the store's own block, at the first slot of its
+        // epoch and so its target too.
+        let (store, block_root) = beacon_store_with_config(state.clone(), config.clone());
+        assert_eq!(slot, compute_start_slot_at_epoch(epoch));
+        let data = AttestationData {
+            slot,
+            index: 0,
+            beacon_block_root: block_root,
+            source: state.current_justified_checkpoint(),
+            target: Checkpoint {
+                epoch,
+                root: block_root,
+            },
+        };
+        let (message, signed_leaf) = attestation_message(&state, &data).unwrap();
+        assert_eq!(signed_leaf, vote_leaf);
+        // Every member's signature collected, more than the seat has time for:
+        // only the first `part`, which are real, are proved.
+        let mut signatures: std::collections::BTreeMap<_, _> = members
+            .iter()
+            .map(|&member| (member, XmssSignature::default()))
+            .collect();
+        for (sign, member) in sign_vote.iter().zip(&members) {
+            signatures.insert(*member, sign(&message));
+        }
+        let group = CommitteeSignatures {
+            data,
+            committee_index: committee,
+            signatures,
+        };
+
+        let (proved, _, _) = prove_committee(&store, &state, group, part, None).unwrap();
+        let attestation = &proved.attestation;
+        assert_eq!(attestation.aggregation_bits.len(), members.len());
+        for position in 0..members.len() {
+            assert_eq!(
+                attestation.aggregation_bits.get(position).unwrap(),
+                position < part,
+                "bit {position}"
+            );
+        }
+        let committees = store.committee_cache();
+        let mut expected = members[..part].to_vec();
+        expected.sort_unstable();
+        assert_eq!(proved.attesting_indices, expected);
+        assert_eq!(
+            get_attesting_indices(&state, attestation, &committees).unwrap(),
+            expected
+        );
+
+        // Gossip's verdict on `aggregate` with the proof, under the
+        // aggregator's own signature: the rules the network actor runs, on a
+        // seen cache that has seen nothing.
+        let config = store.config();
+        let now_ms = config.genesis_time * 1000 + slot * config.slot_duration_ms;
+        let gossip_verdict = |aggregate: &pq::Attestation| {
+            let message = pq::AggregateAndProof {
+                aggregator_index: aggregator,
+                aggregate: aggregate.clone(),
+                proof: proved.proof.clone(),
+            };
+            let domain =
+                get_domain_from_schedule(&config, &state, DOMAIN_AGGREGATE_AND_PROOF, epoch);
+            let signing_root = compute_signing_root(message.hash_tree_root(), domain);
+            let signed = pq::SignedAggregateAndProof {
+                signature: sign_wrapper(&signing_root),
+                message,
+            };
+            let capacity = std::num::NonZeroUsize::MIN;
+            let seen = SeenAggregates::new(capacity, capacity);
+            aggregate_cheap_checks(&seen, &store, &signed, now_ms)
+                .and_then(|()| aggregate_stateful_checks(&store, &signed))
+        };
+        assert_eq!(gossip_verdict(attestation), Ok(expected));
+        // The same aggregate naming a second committee beside its own is
+        // refused for its committee bits, under the same valid signature.
+        let mut two_committees = attestation.clone();
+        two_committees
+            .committee_bits
+            .set(committee as usize + 1, true)
+            .unwrap();
+        assert_eq!(
+            gossip_verdict(&two_committees),
+            Err(Outcome::Reject(RejectReason::CommitteeBits))
+        );
+        // Block import's: a body carrying it, and its proof as the block's.
+        let mut body = pq::BeaconBlockBody::empty();
+        body.attestations = vec![attestation.clone()].try_into().unwrap();
+        body.proof = proved.proof.clone();
+        process_stark(&state, &body, &committees).expect("the block's proof verifies");
+
+        // The same proof, claimed for one more attester and for every member
+        // of the committee, proves neither.
+        for claimed in [part + 1, members.len()] {
+            let mut more = attestation.clone();
+            for position in part..claimed {
+                more.aggregation_bits.set(position, true).unwrap();
+            }
+            assert_eq!(
+                gossip_verdict(&more),
+                Err(Outcome::Reject(RejectReason::AggregateProof)),
+                "{claimed} attesters claimed"
+            );
+        }
     }
 
     /// A seat's proving pass leaves its work on `/metrics`: the proof's

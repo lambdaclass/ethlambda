@@ -523,6 +523,7 @@ mod tests {
             clock,
             definitions_unflushed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             protection: crate::slashing_protection::SlashingProtection::in_memory(),
+            vrf_trees: None,
         };
         Harness {
             app: router(context.clone(), TOKEN.to_string()),

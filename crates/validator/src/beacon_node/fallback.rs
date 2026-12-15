@@ -23,8 +23,9 @@ use crate::beacon_node::dto::{
     SyncCommitteeSubscriptionDto, SyncDutyDto,
 };
 use crate::beacon_node::{
-    AggregateAttestation, AttesterDuties, BeaconNodeApi, BlockRequest, Delivery, Genesis, Liveness,
-    ProposerDuties, PtcDuties, Published, SignedAggregates, ValidatorDetails, ValidatorEntry,
+    AggregateAttestation, AggregateRequest, AttesterDuties, BeaconNodeApi, BlockRequest, Delivery,
+    Genesis, Liveness, ProposerDuties, PtcDuties, Published, SignedAggregates, ValidatorDetails,
+    ValidatorEntry,
 };
 use crate::error::{Error, Result};
 
@@ -694,17 +695,12 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
     /// that failed may have held the votes.
     async fn pq_aggregate(
         &self,
-        slot: Slot,
-        attestation_data_root: Root,
-        committee_index: u64,
+        request: &AggregateRequest,
     ) -> Result<ethlambda_types::beacon::containers::pq::ProvenAggregate> {
         let mut nothing_to_publish = None;
         let mut failure = None;
         for (position, node) in self.nodes.iter().enumerate() {
-            match node
-                .pq_aggregate(slot, attestation_data_root, committee_index)
-                .await
-            {
+            match node.pq_aggregate(request).await {
                 Ok(aggregate) => return Ok(aggregate),
                 Err(err @ Error::BeaconNodeStatus { status: 404, .. }) => {
                     debug!(what = "pq_aggregate", position, %err, "Beacon node has no PQ aggregate; trying the next");
@@ -782,12 +778,10 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
     /// the subnet when the votes arrived.
     async fn aggregate_attestation(
         &self,
-        slot: Slot,
-        attestation_data_root: Root,
-        committee_index: u64,
+        request: &AggregateRequest,
     ) -> Result<AggregateAttestation> {
         self.try_each("aggregate_attestation", |node| {
-            node.aggregate_attestation(slot, attestation_data_root, committee_index)
+            node.aggregate_attestation(request)
         })
         .await
     }
@@ -1026,9 +1020,16 @@ mod tests {
     /// the votes, which is a failure.
     #[tokio::test]
     async fn a_pq_aggregate_no_node_holds_is_the_404_not_a_failure() {
+        let request = AggregateRequest {
+            slot: 64,
+            fork: ForkName::Pq,
+            attestation_data_root: Root::default(),
+            committee_index: 0,
+            committee_length: 4,
+        };
         let fallback = FallbackBeaconNode::new(vec![MockBeaconNode::new(), MockBeaconNode::new()]);
         let err = fallback
-            .pq_aggregate(64, Root::default(), 0)
+            .pq_aggregate(&request)
             .await
             .expect_err("no node holds one");
         assert!(
@@ -1039,9 +1040,52 @@ mod tests {
         let fallback =
             FallbackBeaconNode::new(vec![MockBeaconNode::failing("down"), MockBeaconNode::new()]);
         let err = fallback
-            .pq_aggregate(64, Root::default(), 0)
+            .pq_aggregate(&request)
             .await
             .expect_err("no node holds one");
+        assert!(matches!(err, Error::AllBeaconNodesFailed(_)), "got {err:?}");
+    }
+
+    /// A node answering an aggregate of another fork than the duty slot's is
+    /// failed over from, so the next node's aggregate of the slot's own fork
+    /// is the one taken rather than the duty failing.
+    #[tokio::test]
+    async fn an_aggregate_of_another_fork_fails_over_to_the_next_node() {
+        use ethlambda_types::beacon::containers::shared::{AttestationData, Checkpoint};
+        use ethlambda_types::primitives::HashTreeRoot as _;
+
+        let data = AttestationData {
+            slot: 64,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(1),
+            source: Checkpoint::default(),
+            target: Checkpoint {
+                epoch: 2,
+                root: Root::repeat_byte(2),
+            },
+        };
+        let request = AggregateRequest {
+            slot: data.slot,
+            fork: ForkName::Gloas,
+            attestation_data_root: data.hash_tree_root(),
+            committee_index: 1,
+            committee_length: 4,
+        };
+        let fallback = FallbackBeaconNode::new(vec![
+            MockBeaconNode::new().with_aggregate(data),
+            MockBeaconNode::new().with_gloas_aggregate(data),
+        ]);
+        let aggregate = fallback
+            .aggregate_attestation(&request)
+            .await
+            .expect("the second node's gloas aggregate");
+        assert_eq!(aggregate.fork, ForkName::Gloas);
+
+        let fallback = FallbackBeaconNode::new(vec![MockBeaconNode::new().with_aggregate(data)]);
+        let err = fallback
+            .aggregate_attestation(&request)
+            .await
+            .expect_err("only an electra aggregate at a gloas slot");
         assert!(matches!(err, Error::AllBeaconNodesFailed(_)), "got {err:?}");
     }
 
