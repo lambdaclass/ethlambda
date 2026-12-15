@@ -783,6 +783,12 @@ async fn fake_execution_client_returning(
                         payload(&attributes, attributes["targetGasLimit"].clone());
                     execution_payload["blockAccessList"] = "0xc0".into();
                     execution_payload["slotNumber"] = attributes["slotNumber"].clone();
+                    execution_payload["blockHash"] = engine_payload_block_hash(
+                        &execution_payload,
+                        &attributes["parentBeaconBlockRoot"],
+                        &execution_requests,
+                    )
+                    .into();
                     serde_json::json!({
                         "executionPayload": execution_payload,
                         "blockValue": "0x2a",
@@ -811,6 +817,80 @@ async fn fake_execution_client_returning(
         ethlambda_engine::JwtSecret::new([0x0f; 32]),
     )
     .unwrap()
+}
+
+/// The `blockHash` an execution client gives `payload`, an
+/// `ExecutionPayloadV4` as engine API JSON: the hash of the header it
+/// describes under `parent_beacon_block_root`, with the `executionRequests`
+/// it returns alongside (EIP-7685 encoded, as `engine_getPayloadV6` hands
+/// them over). The envelope endpoint recomputes it, so a gloas or heze payload
+/// this stand-in builds must carry the real one to be published.
+fn engine_payload_block_hash(
+    payload: &serde_json::Value,
+    parent_beacon_block_root: &serde_json::Value,
+    execution_requests: &[String],
+) -> String {
+    use ethlambda_state_transition::beacon::execution_block_hash::compute_execution_block_hash;
+    use ethlambda_types::beacon::containers::{bellatrix, capella, gloas};
+    use ethlambda_types::beacon::primitives::{H160, Uint256};
+    use ethlambda_types::primitives::H256;
+
+    let bytes = |value: &serde_json::Value| {
+        hex::decode(value.as_str().unwrap().trim_start_matches("0x")).unwrap()
+    };
+    let hash = |value: &serde_json::Value| H256(bytes(value).try_into().unwrap());
+    let quantity = |value: &serde_json::Value| {
+        u64::from_str_radix(value.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    };
+    let address = |value: &serde_json::Value| H160(bytes(value).try_into().unwrap());
+    let transactions: Vec<gloas::Transaction> = payload["transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|transaction| gloas::Transaction::from(bytes(transaction)))
+        .collect();
+    let withdrawals: Vec<capella::Withdrawal> = payload["withdrawals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|withdrawal| capella::Withdrawal {
+            index: quantity(&withdrawal["index"]),
+            validator_index: quantity(&withdrawal["validatorIndex"]),
+            address: address(&withdrawal["address"]),
+            amount: quantity(&withdrawal["amount"]),
+        })
+        .collect();
+    let execution_payload = gloas::ExecutionPayload {
+        parent_hash: hash(&payload["parentHash"]),
+        fee_recipient: address(&payload["feeRecipient"]),
+        state_root: hash(&payload["stateRoot"]),
+        receipts_root: hash(&payload["receiptsRoot"]),
+        logs_bloom: bellatrix::LogsBloom::try_from(bytes(&payload["logsBloom"])).unwrap(),
+        prev_randao: hash(&payload["prevRandao"]),
+        block_number: quantity(&payload["blockNumber"]),
+        gas_limit: quantity(&payload["gasLimit"]),
+        gas_used: quantity(&payload["gasUsed"]),
+        timestamp: quantity(&payload["timestamp"]),
+        extra_data: bellatrix::ExtraData::try_from(bytes(&payload["extraData"])).unwrap(),
+        base_fee_per_gas: Uint256::from_u128(quantity(&payload["baseFeePerGas"]).into()),
+        block_hash: H256::ZERO,
+        transactions: transactions.try_into().unwrap(),
+        withdrawals: withdrawals.try_into().unwrap(),
+        blob_gas_used: quantity(&payload["blobGasUsed"]),
+        excess_blob_gas: quantity(&payload["excessBlobGas"]),
+        block_access_list: bytes(&payload["blockAccessList"]).into(),
+        slot_number: quantity(&payload["slotNumber"]),
+    };
+    let execution_requests: Vec<Vec<u8>> = execution_requests
+        .iter()
+        .map(|request| hex::decode(request.trim_start_matches("0x")).unwrap())
+        .collect();
+    let block_hash = compute_execution_block_hash(
+        &execution_payload,
+        hash(parent_beacon_block_root),
+        &execution_requests,
+    );
+    format!("0x{}", hex::encode(block_hash.0))
 }
 
 /// A proposer's slot through this node up to the produced block: the block

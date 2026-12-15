@@ -706,8 +706,11 @@ recorded for the head. It then asks its execution client to build
 (`forkchoiceUpdatedV4` with `PayloadAttributesV4`, then `getPayloadV6`). The
 fee recipient and gas target of that build come from the proposer's signed
 `ProposerPreferences` for the slot when the market holds them under the slot's
-dependent root, else from `prepare_beacon_proposer` (fee recipient, or the zero
-address with a warning) and the parent bid's gas limit. The body packs the
+dependent root. Without those preferences, the fee recipient comes from
+`prepare_beacon_proposer`, else `--fallback-fee-recipient`, else the zero
+address with a warning; the gas target is the parent bid's gas limit. The fee
+recipient is read once per production and used for both the local build and
+the external bid checks. The body packs the
 attestation pool's best aggregates, the payload attestation pool's votes for
 the parent block, the operation pool's slashings, exits and credential changes
 (through `pack_operations`, run with gloas's own slashing rules) and the sync
@@ -722,10 +725,22 @@ from running the block through `process_block`. The bid is a zero-value
 self-build bid read off the built payload. What was built is cached by `(slot,
 block root)`, for the current and previous slot only.
 
-**Choosing between the local payload and a bid.** The bids considered are the
-market's for `(slot, head root, parent payload hash)` with this build's
-`prev_randao`, packable into a block on the advanced state, and paying the
-preferences' fee recipient when those are held. The best bid is the highest
+**Choosing between the local payload and a bid.** In both gloas and heze, the
+bids considered are the market's for `(slot, head root, parent payload hash)`
+with this build's `prev_randao`, packable into a block on the advanced state,
+and paying the proposer's fee recipient resolved above. Each bid's gas limit
+must also satisfy `is_gas_limit_target_compatible` against the parent payload's
+gas limit and the proposer's gas target.
+
+The parent payload's gas limit comes from the chain: the advanced state's
+latest bid when it identifies that payload, a stored verified envelope from a
+gloas or heze block, or a pre-gloas block's own payload. The builder market
+supplies it only when the chain does not hold that payload (`Absent`). A
+returned read error or a search reaching its bound leaves the gas limit
+unknown. If the parent payload's gas limit or the proposer's fee recipient is
+unknown, no external bid is considered; the local build remains available.
+
+The best bid is the highest
 whose `value + execution_payment` is at least the config's `min_bid`. It wins iff
 `builder_boost_factor * bid_gwei > floor(local_value_wei / 10^7)` (the
 specification's weighting of the local value by 100, in integers), and the local
@@ -765,11 +780,19 @@ The envelope's block is waited for, polling every 50 ms for up to 4 seconds,
 since a validator client publishes the envelope right after the block returns,
 which is before the chain actor has imported it; a block still unknown after
 that is a `400` (`unknown block`). The envelope must fulfill the block's bid
-(builder index and block hash), the blobs must match the bid's commitments, the
-signature must verify under `DOMAIN_BEACON_BUILDER` against the block's
-post-state, and every data column built from the blobs must carry one cell and
-one proof per commitment; when the blobs came in the body, its cell proofs must
-also verify against the commitments. Any failure is a `400`. The cached blobs'
+(builder index, gas limit and block hash). Its signature must verify under
+`DOMAIN_BEACON_BUILDER` against the block's post-state. The node then recomputes
+the payload's block hash with `compute_execution_block_hash`, using the
+envelope's parent beacon block root and its fork's EIP-7685 execution requests,
+including heze's EIP-8483 validator and builder PQ registrations. The result
+must equal the payload's `block_hash`. These checks run at every
+`broadcast_validation` level, including the default `gossip` level, for both
+gloas and heze.
+
+The blobs must match the bid's commitments, and every data column built from
+them must carry one cell and one proof per commitment; when the blobs came in
+the body, its cell proofs must also verify against the commitments. Any
+failure is a `400`. The cached blobs'
 proofs are not verified here: they came from this node's own execution client
 (`engine_getPayload`'s blobs bundle), which checked them when it admitted their
 blob transactions, and Lighthouse and Prysm publish their own columns unverified
@@ -1043,20 +1066,31 @@ the specification's constants, as the Beacon API asks. Validator clients depend
 on it: lighthouse's refuses a beacon node whose `PRESET_BASE` does not match
 its own, and treats an absent key as a mismatch.
 
-The key set is lighthouse's plus gloas's preset and constant keys, read from
-`beacon::preset` and `beacon::constants` rather than typed here: `PTC_SIZE`,
-`MAX_PAYLOAD_ATTESTATIONS`, `MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD`,
+The key set is lighthouse's plus gloas's and heze's preset and constant keys,
+read from `beacon::preset` and `beacon::constants` rather than typed here:
+`PTC_SIZE`, `MAX_PAYLOAD_ATTESTATIONS`,
+`MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD`,
 `MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD`, `MAX_BUILDERS_PER_WITHDRAWALS_SWEEP`,
 the four gloas domains (`DOMAIN_BEACON_BUILDER`, `DOMAIN_PTC_ATTESTER`,
 `DOMAIN_PROPOSER_PREFERENCES`, `DOMAIN_BUILDER_DEPOSIT`), the builder
 withdrawal prefix and request types, and the `BUILDER_INDEX_*`,
-`BUILDER_PAYMENT_THRESHOLD_*` and `PAYLOAD_BUILDER_VERSION` constants. Gloas's
-schedule, timing and churn keys are `Config` fields, so they were already
-reported. Three keys are left out because the specification does not define
-them (`GAS_LIMIT_ADJUSTMENT_FACTOR`, `RESP_TIMEOUT`, `TTFB_TIMEOUT`), and so are
-gloas's `MAX_*_SIZE` preset keys, which bound gossip message sizes the node does
-not run on. Domain types and withdrawal prefixes are `0x`-prefixed hex;
-`VERSIONED_HASH_VERSION_KZG` is a decimal, as lighthouse reports it.
+`BUILDER_PAYMENT_THRESHOLD_*` and `PAYLOAD_BUILDER_VERSION` constants.
+
+Heze's `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` and
+`MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` are both `"1024"` in the
+mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
+`"0x05"` and `BUILDER_PQ_REGISTRATION_REQUEST_TYPE` is `"0x06"`.
+`PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR` and
+`DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
+consensus-specs `v1.7.0-beta.6`.
+
+Gloas's schedule, timing and churn keys are `Config` fields, so they were
+already reported. Three keys are left out because the specification does not
+define them (`GAS_LIMIT_ADJUSTMENT_FACTOR`, `RESP_TIMEOUT`, `TTFB_TIMEOUT`),
+and so are gloas's `MAX_*_SIZE` preset keys, which bound gossip message sizes
+the node does not run on. Domain types, withdrawal prefixes and request types
+are `0x`-prefixed hex; `VERSIONED_HASH_VERSION_KZG` remains the decimal string
+`"1"`, as lighthouse reports it.
 `GENESIS_TIME` is absent: `/eth/v1/beacon/genesis` reports it.
 `GAS_LIMIT_SCHEDULE` (gloas, EIP-8261) is a list of `{"EPOCH", "GAS_LIMIT"}`
 entries with quoted values, ascending by epoch, as `BLOB_SCHEDULE` is and as

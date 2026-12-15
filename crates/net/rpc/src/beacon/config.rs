@@ -26,7 +26,8 @@
 //! carry it empty, and this endpoint echoes every key a `config.yaml` carries.
 //! A validator client takes its default gas limit from it. The preset and constant keys are the ones lighthouse reports
 //! plus gloas's own, from `presets/*/gloas.yaml` and `beacon-chain.md`'s
-//! constants (`PTC_SIZE`, `DOMAIN_BEACON_BUILDER`, ...), less keys the
+//! constants (`PTC_SIZE`, `DOMAIN_BEACON_BUILDER`, ...) and heze's
+//! (`presets/*/heze.yaml` and the EIP-8483 request types), less keys the
 //! specification does not define at all (`GAS_LIMIT_ADJUSTMENT_FACTOR`,
 //! `RESP_TIMEOUT`, `TTFB_TIMEOUT`). Constants lighthouse leaves out, such as
 //! `JUSTIFICATION_BITS_LENGTH`, are left out here too. Gloas's `MAX_*_SIZE`
@@ -226,6 +227,9 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
                 MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,
+                // Heze (EIP-8483), from `presets/*/heze.yaml`.
+                MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
+                MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
             )
         };
     }
@@ -265,6 +269,8 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         BUILDER_WITHDRAWAL_PREFIX,
         BUILDER_DEPOSIT_REQUEST_TYPE,
         BUILDER_EXIT_REQUEST_TYPE,
+        VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
+        BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
     );
 
     // `VERSIONED_HASH_VERSION_KZG` is a `Bytes1` like the withdrawal prefixes,
@@ -281,6 +287,8 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         BUILDER_PAYMENT_THRESHOLD_NUMERATOR,
         BUILDER_PAYMENT_THRESHOLD_DENOMINATOR,
         PAYLOAD_BUILDER_VERSION,
+        PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR,
+        DATA_AVAILABILITY_THRESHOLD_DENOMINATOR,
     );
 
     preset
@@ -506,6 +514,74 @@ mod tests {
         );
         // A `Config` field, so it comes from the config half of the object.
         assert!(data["MIN_BUILDER_WITHDRAWABILITY_DELAY"].is_string());
+    }
+
+    /// Heze's preset keys (`presets/*/heze.yaml`) and the constants
+    /// consensus-specs `v1.7.0-beta.6` defines for it and for the PTC vote
+    /// thresholds, as the specification spells them. Both presets give each
+    /// the same value, so a minimal build (`preset-minimal`) reports the same
+    /// strings.
+    #[tokio::test]
+    async fn the_spec_carries_heze_preset_and_constant_keys() {
+        let json = get_spec_json().await;
+        let data = &json["data"];
+
+        for (key, expected) in [
+            ("MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD", "1024"),
+            ("MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD", "1024"),
+            ("VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE", "0x05"),
+            ("BUILDER_PQ_REGISTRATION_REQUEST_TYPE", "0x06"),
+            ("PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR", "2"),
+            ("DATA_AVAILABILITY_THRESHOLD_DENOMINATOR", "2"),
+        ] {
+            assert_eq!(data[key], expected, "{key}");
+        }
+        // The decimal `Bytes1` keeps the encoding it always had.
+        assert_eq!(data["VERSIONED_HASH_VERSION_KZG"], "1");
+    }
+
+    /// Heze's fork keys come off the `Config` like every other fork's: the
+    /// version as hex and the epoch quoted, `FAR_FUTURE_EPOCH` while heze is
+    /// unscheduled. A custom heze schedule reads back from the reported object
+    /// into the same `Config`, and `/eth/v1/config/fork_schedule` closes on
+    /// the same version and epoch.
+    #[test]
+    fn the_heze_fork_keys_round_trip_through_the_spec() {
+        let mainnet = Config::mainnet();
+        let unscheduled = spec(&mainnet);
+        assert_eq!(
+            unscheduled["HEZE_FORK_EPOCH"],
+            constants::FAR_FUTURE_EPOCH.to_string()
+        );
+        assert_eq!(
+            unscheduled["HEZE_FORK_VERSION"],
+            hex_string(mainnet.fork_version(ForkName::Heze))
+        );
+
+        let mut config = Config::mainnet();
+        config.gloas_fork_epoch = 100;
+        let config = config
+            .with_fork_epoch(ForkName::Heze, 200)
+            .with_fork_version(ForkName::Heze, [0x08, 0x00, 0x00, 0x2a]);
+        let data = spec(&config);
+        assert_eq!(data["HEZE_FORK_EPOCH"], "200");
+        assert_eq!(data["HEZE_FORK_VERSION"], "0x0800002a");
+
+        let schedule = fork_schedule(&config);
+        let last = schedule.last().unwrap();
+        assert_eq!(last["epoch"], data["HEZE_FORK_EPOCH"]);
+        assert_eq!(last["current_version"], data["HEZE_FORK_VERSION"]);
+
+        let decoded: Config = serde_json::from_value(Value::Object(data))
+            .expect("the reported object reads back as a Config");
+        assert_eq!(decoded.fork_epoch(ForkName::Heze), 200);
+        assert_eq!(
+            decoded.fork_version(ForkName::Heze),
+            [0x08, 0x00, 0x00, 0x2a]
+        );
+        assert_eq!(decoded.fork_at_epoch(199), ForkName::Gloas);
+        assert_eq!(decoded.fork_at_epoch(200), ForkName::Heze);
+        assert_eq!(decoded, config);
     }
 
     /// The fixture's `Config::mainnet()` schedules no gas limit, which is
