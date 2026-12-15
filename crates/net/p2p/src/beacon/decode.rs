@@ -1,41 +1,139 @@
 //! Fork-aware decode of every subscribed gossip topic.
 //!
-//! SSZ carries no type tag, so the fork has to come from context. For three
-//! topics the context is inside the payload: the slot sits at a position fixed
-//! by the container's layout, and slot maps to epoch maps to [`ForkName`]. The
-//! other four topics carry containers whose shape has not changed since the
-//! fork that introduced them, so they decode with no fork lookup at all.
-//! `data_column_sidecar_{subnet_id}`, the one family among the subscribed
-//! topics rather than a fixed name, decodes by the fork its topic's digest
-//! names, since fulu and gloas define different containers under the one name
-//! (see [`decode_data_column_sidecar`]).
-//! `beacon_attestation_{subnet_id}` is the exception to reading the fork off
-//! the payload: electra moved its slot, so its fork comes from the topic's
-//! digest instead (see [`decode_attestation`]).
+//! SSZ carries no type tag, so the fork has to come from context. On gossip
+//! that context is the topic: `p2p-interface.md` types every topic by the fork
+//! its digest names, so the gossip handler resolves the digest once
+//! ([`parse_topic`], then the fork schedule) and decodes every fork-dependent
+//! topic in that fork's container ([`decode_block_for_fork`],
+//! [`decode_aggregate_for_fork`], [`decode_attester_slashing`],
+//! [`decode_attestation`], [`decode_data_column_sidecar`]). The other topics
+//! carry containers whose shape has not changed since the fork that introduced
+//! them, so they decode with no fork lookup at all.
+//!
+//! Outside gossip there is no topic. A block or an aggregate read from storage
+//! or a req/resp chunk decodes at the fork its own slot names, which sits at a
+//! position fixed by the container's layout ([`decode_block`],
+//! [`decode_aggregate_and_proof`], and [`decode_gossip`] for both).
 //!
 //! | Topic | Fork-dependent |
 //! |---|---|
 //! | `beacon_block` | Yes, every fork |
 //! | `beacon_aggregate_and_proof` | Yes, at electra |
 //! | `attester_slashing` | Yes, at electra |
-//! | `beacon_attestation_{subnet_id}` | Yes, at electra, by topic digest |
+//! | `beacon_attestation_{subnet_id}` | Yes, at electra |
 //! | `voluntary_exit`, `proposer_slashing` | No |
 //! | `bls_to_execution_change` | No, capella onward |
 //! | `sync_committee_contribution_and_proof` | No, altair onward |
-//! | `data_column_sidecar_{subnet_id}` | Yes, at gloas, by topic digest |
+//! | `data_column_sidecar_{subnet_id}` | Yes, at gloas |
 //! | `execution_payload`, `payload_attestation_message` | No, gloas onward |
 //! | `execution_payload_bid`, `proposer_preferences` | No, gloas onward |
 
 use ethlambda_types::beacon::config::Config;
+use ethlambda_types::beacon::constants::SYNC_COMMITTEE_SUBNET_COUNT;
 use ethlambda_types::beacon::containers::{
     DataColumnSidecar, SignedBeaconBlock, altair, capella, electra, gloas, phase0, shared,
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
-use ethlambda_types::beacon::primitives::Slot;
+use ethlambda_types::beacon::primitives::{ForkDigest, Slot};
 use libssz::SszDecode as _;
 
 use super::topics;
+
+/// A kind of beacon gossip topic this node subscribes to, read from the kind
+/// segment of a topic's name by [`TopicKind::parse`], the one place that says
+/// which names are kinds and which subnets a network has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicKind {
+    /// A topic of one name, out of [`topics::SUBSCRIBED_TOPIC_KINDS`] and
+    /// [`topics::GLOAS_TOPIC_KINDS`].
+    Global(&'static str),
+    /// `beacon_attestation_{subnet_id}`.
+    Attestation { subnet_id: u64 },
+    /// `sync_committee_{subnet_id}`.
+    SyncCommittee { subnet_id: u64 },
+    /// `data_column_sidecar_{subnet_id}`.
+    DataColumn { subnet_id: u64 },
+}
+
+impl TopicKind {
+    /// The kind `kind` spells, if it spells one canonically: a global kind, or
+    /// a subnet family's prefix followed by a subnet id in canonical decimal
+    /// below that family's subnet count. The counts are `config`'s, which a
+    /// network may set, but for the sync committee's, a protocol constant.
+    pub fn parse(kind: &str, config: &Config) -> Option<Self> {
+        if let Some(&global) = topics::SUBSCRIBED_TOPIC_KINDS
+            .iter()
+            .chain(&topics::GLOAS_TOPIC_KINDS)
+            .find(|&&global| global == kind)
+        {
+            return Some(Self::Global(global));
+        }
+        let subnet = |prefix: &str, count: u64| {
+            kind.strip_prefix(prefix)
+                .and_then(canonical_decimal)
+                .filter(|&subnet_id| subnet_id < count)
+        };
+        let attestation = subnet(
+            topics::BEACON_ATTESTATION_PREFIX,
+            config.attestation_subnet_count,
+        )
+        .map(|subnet_id| Self::Attestation { subnet_id });
+        let sync_committee = || {
+            subnet(
+                topics::SYNC_COMMITTEE_PREFIX,
+                SYNC_COMMITTEE_SUBNET_COUNT as u64,
+            )
+            .map(|subnet_id| Self::SyncCommittee { subnet_id })
+        };
+        let data_column = || {
+            subnet(
+                topics::DATA_COLUMN_SIDECAR_PREFIX,
+                config.data_column_sidecar_subnet_count,
+            )
+            .map(|subnet_id| Self::DataColumn { subnet_id })
+        };
+        attestation.or_else(sync_committee).or_else(data_column)
+    }
+}
+
+/// A beacon gossip topic's fork digest and kind, read from its name, if the
+/// name is spelled exactly as `p2p-interface.md` spells it:
+/// `/eth2/{fork_digest}/{kind}/ssz_snappy`, the digest as eight lowercase hex
+/// digits, and `kind` one [`TopicKind::parse`] reads under `config`.
+///
+/// Every topic this node joins is built by [`topics::topic_name`] in exactly
+/// this spelling, so any other spelling names a topic no peer of this node
+/// publishes on. The kind's fork is not checked here: that needs the fork the
+/// digest is scheduled for ([`super::size_bounds::gossip_payload_bound`]).
+pub fn parse_topic(topic: &str, config: &Config) -> Option<(ForkDigest, TopicKind)> {
+    let mut parts = topic.split('/');
+    let (Some(""), Some("eth2"), Some(digest), Some(kind), Some("ssz_snappy"), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    let lowercase_hex = |byte: &u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte);
+    if digest.len() != 8 || !digest.as_bytes().iter().all(lowercase_hex) {
+        return None;
+    }
+    let digest: ForkDigest = hex::decode(digest).ok()?.try_into().ok()?;
+    Some((digest, TopicKind::parse(kind, config)?))
+}
+
+/// `digits` as a `u64`, if it is one spelled canonically: ASCII digits only,
+/// and no leading zero unless the number is zero itself.
+fn canonical_decimal(digits: &str) -> Option<u64> {
+    let canonical = !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && (digits == "0" || !digits.starts_with('0'));
+    if canonical { digits.parse().ok() } else { None }
+}
 
 /// An aggregate attestation with its selection proof, in whichever shape the
 /// slot's fork gives it.
@@ -221,7 +319,9 @@ pub fn fork_at_slot(config: &Config, slot: Slot) -> ForkName {
     config.fork_at_epoch(slot / preset::slots_per_epoch())
 }
 
-/// Decode a `beacon_block` payload, at the fork its own slot names.
+/// Decode a `beacon_block` payload, at the fork its own slot names: a block
+/// out of storage or a req/resp chunk, where no topic names one. Gossip
+/// decodes by its topic's fork instead ([`decode_block_for_fork`]).
 ///
 /// Separate from [`decode_gossip`] because the two topics worth logging in
 /// detail are dispatched by name, and a handler that already knows it is
@@ -233,7 +333,25 @@ pub fn fork_at_slot(config: &Config, slot: Slot) -> ForkName {
 /// an honest peer's block may follow a later one. Bytes too short to name a
 /// slot, and a block at a followed fork, stay `Ssz` or `Truncated`.
 pub fn decode_block(config: &Config, bytes: &[u8]) -> Result<SignedBeaconBlock, DecodeError> {
-    let fork = fork_at_slot(config, block_slot(bytes)?);
+    decode_block_for_fork(fork_at_slot(config, block_slot(bytes)?), bytes)
+}
+
+/// Decode a `beacon_block` payload in `fork`'s container: on gossip, the fork
+/// the topic's digest is scheduled for, which `p2p-interface.md` makes the
+/// payload's type whatever slot the bytes carry. Electra's and fulu's blocks
+/// share a layout, so one decodes as the other; the gossip handler then checks
+/// the block's slot against the topic's digest.
+///
+/// Fails as [`decode_block`] does: `UnsupportedFork` for a fork this node does
+/// not follow (none of the beacon forks today, and lean, which is no beacon
+/// fork), `Ssz` otherwise.
+pub fn decode_block_for_fork(
+    fork: ForkName,
+    bytes: &[u8],
+) -> Result<SignedBeaconBlock, DecodeError> {
+    if fork == ForkName::Lean {
+        return Err(DecodeError::UnsupportedFork);
+    }
     SignedBeaconBlock::from_ssz(fork, bytes).map_err(|_| {
         if fork.is_followed() {
             DecodeError::Ssz
@@ -306,12 +424,26 @@ pub fn decode_sync_committee_contribution(
     altair::SignedContributionAndProof::from_ssz_bytes(bytes).map_err(|_| DecodeError::Ssz)
 }
 
-/// Decode a `beacon_aggregate_and_proof` payload, at the fork its slot names.
+/// Decode a `beacon_aggregate_and_proof` payload, at the fork its slot names,
+/// where no topic names one. Gossip decodes by its topic's fork instead
+/// ([`decode_aggregate_for_fork`]).
 pub fn decode_aggregate_and_proof(
     config: &Config,
     bytes: &[u8],
 ) -> Result<SignedAggregateAndProof, DecodeError> {
-    let fork = fork_at_slot(config, aggregate_slot(bytes)?);
+    decode_aggregate_for_fork(fork_at_slot(config, aggregate_slot(bytes)?), bytes)
+}
+
+/// Decode a `beacon_aggregate_and_proof` payload in `fork`'s container: on
+/// gossip, the fork the topic's digest is scheduled for. Electra's, fulu's and
+/// gloas's aggregates share a layout, so the gossip handler checks the
+/// aggregate's slot against the topic's digest after this.
+///
+/// `UnsupportedFork` under lean, which is no beacon fork.
+pub fn decode_aggregate_for_fork(
+    fork: ForkName,
+    bytes: &[u8],
+) -> Result<SignedAggregateAndProof, DecodeError> {
     match fork {
         ForkName::Electra | ForkName::Fulu => {
             electra::SignedAggregateAndProof::from_ssz_bytes(bytes)
@@ -327,9 +459,7 @@ pub fn decode_aggregate_and_proof(
         | ForkName::Capella
         | ForkName::Deneb => phase0::SignedAggregateAndProof::from_ssz_bytes(bytes)
             .map(SignedAggregateAndProof::Phase0),
-        ForkName::Lean => {
-            unreachable!("fork_at_slot never returns Lean: it is absent from ForkName::ALL")
-        }
+        ForkName::Lean => return Err(DecodeError::UnsupportedFork),
     }
     .map_err(|_| DecodeError::Ssz)
 }
@@ -806,6 +936,199 @@ mod tests {
         assert_eq!(
             decode_gossip(&config, "beacon_attestation_3", &[0u8; 8]),
             Err(DecodeError::UnknownTopic)
+        );
+    }
+
+    const DIGEST: ForkDigest = [0x0a, 0xbc, 0xde, 0xf0];
+
+    #[test]
+    fn a_topic_spelled_as_this_node_spells_it_parses() {
+        let config = Config::mainnet();
+        for kind in topics::SUBSCRIBED_TOPIC_KINDS
+            .into_iter()
+            .chain(topics::GLOAS_TOPIC_KINDS)
+        {
+            assert_eq!(
+                parse_topic(&topics::topic_name(DIGEST, kind), &config),
+                Some((DIGEST, TopicKind::Global(kind)))
+            );
+        }
+        for (name, kind) in [
+            (
+                topics::attestation_topic_name(DIGEST, 0),
+                TopicKind::Attestation { subnet_id: 0 },
+            ),
+            (
+                topics::attestation_topic_name(DIGEST, 63),
+                TopicKind::Attestation { subnet_id: 63 },
+            ),
+            (
+                topics::data_column_topic_name(DIGEST, 127),
+                TopicKind::DataColumn { subnet_id: 127 },
+            ),
+            (
+                topics::sync_committee_topic_name(DIGEST, 3),
+                TopicKind::SyncCommittee { subnet_id: 3 },
+            ),
+        ] {
+            assert_eq!(parse_topic(&name, &config), Some((DIGEST, kind)), "{name}");
+        }
+    }
+
+    /// The attestation and column subnets a name may spell are the network's,
+    /// fewer or more than mainnet's: the last one parses and the one after it
+    /// does not. The sync committee's are the protocol's, whatever the
+    /// network.
+    #[test]
+    fn a_topics_subnet_is_held_to_the_networks_own_count() {
+        for (attestations, columns) in [(32, 64), (100, 256), (1, 1)] {
+            let mut config = Config::mainnet();
+            config.attestation_subnet_count = attestations;
+            config.data_column_sidecar_subnet_count = columns;
+            let parsed = |name: String| parse_topic(&name, &config).map(|(_, kind)| kind);
+
+            let attestation = |id| parsed(topics::attestation_topic_name(DIGEST, id));
+            let subnet_id = attestations - 1;
+            assert_eq!(
+                attestation(subnet_id),
+                Some(TopicKind::Attestation { subnet_id })
+            );
+            assert_eq!(attestation(attestations), None);
+
+            let column = |id| parsed(topics::data_column_topic_name(DIGEST, id));
+            let subnet_id = columns - 1;
+            assert_eq!(column(subnet_id), Some(TopicKind::DataColumn { subnet_id }));
+            assert_eq!(column(columns), None);
+
+            let sync_committee = |id| parsed(topics::sync_committee_topic_name(DIGEST, id));
+            assert_eq!(
+                sync_committee(3),
+                Some(TopicKind::SyncCommittee { subnet_id: 3 })
+            );
+            assert_eq!(sync_committee(4), None);
+        }
+    }
+
+    #[test]
+    fn a_topic_spelled_any_other_way_does_not_parse() {
+        let config = Config::mainnet();
+        for name in [
+            // The digest in uppercase, short, long, or not hex.
+            "/eth2/0ABCDEF0/beacon_block/ssz_snappy",
+            "/eth2/0abcde/beacon_block/ssz_snappy",
+            "/eth2/0abcdef000/beacon_block/ssz_snappy",
+            "/eth2/0abcdefg/beacon_block/ssz_snappy",
+            "/eth2/0x0abcde/beacon_block/ssz_snappy",
+            // A subnet id with a leading zero, a sign, or past its family.
+            "/eth2/0abcdef0/beacon_attestation_01/ssz_snappy",
+            "/eth2/0abcdef0/beacon_attestation_+1/ssz_snappy",
+            "/eth2/0abcdef0/beacon_attestation_64/ssz_snappy",
+            "/eth2/0abcdef0/data_column_sidecar_00/ssz_snappy",
+            "/eth2/0abcdef0/data_column_sidecar_128/ssz_snappy",
+            "/eth2/0abcdef0/sync_committee_4/ssz_snappy",
+            "/eth2/0abcdef0/sync_committee_/ssz_snappy",
+            "/eth2/0abcdef0/beacon_attestation_18446744073709551616/ssz_snappy",
+            // A kind this node never subscribes to.
+            "/eth2/0abcdef0/blob_sidecar_0/ssz_snappy",
+            "/eth2/0abcdef0/Beacon_Block/ssz_snappy",
+            // Another protocol, another encoding, or more segments.
+            "/leanconsensus/0abcdef0/beacon_block/ssz_snappy",
+            "/eth2/0abcdef0/beacon_block/ssz",
+            "/eth2/0abcdef0/beacon_block/ssz_snappy/",
+            "eth2/0abcdef0/beacon_block/ssz_snappy",
+            "",
+        ] {
+            assert_eq!(parse_topic(name, &config), None, "{name}");
+        }
+        assert_eq!(
+            parse_topic("/eth2/0abcdef0/beacon_attestation_0/ssz_snappy", &config),
+            Some((DIGEST, TopicKind::Attestation { subnet_id: 0 }))
+        );
+    }
+
+    fn electra_block(slot: Slot) -> electra::SignedBeaconBlock {
+        electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index: 0,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: BlsSignature::default(),
+        }
+    }
+
+    /// The topic's fork, not the block's slot, sets the container: electra's
+    /// and fulu's blocks share a layout, so each decodes as the other's fork,
+    /// and bytes of another layout are refused.
+    #[test]
+    fn a_block_decodes_in_the_container_of_the_fork_it_is_asked_for() {
+        let config = Config::mainnet();
+        let block = electra_block(slot_of(config.electra_fork_epoch));
+        let bytes = block.to_ssz();
+        assert_eq!(
+            decode_block_for_fork(ForkName::Fulu, &bytes),
+            Ok(SignedBeaconBlock::Fulu(block.clone()))
+        );
+        assert_eq!(
+            decode_block_for_fork(ForkName::Electra, &bytes),
+            Ok(SignedBeaconBlock::Electra(block.clone()))
+        );
+        assert_eq!(
+            decode_block_for_fork(ForkName::Gloas, &bytes),
+            Err(DecodeError::Ssz)
+        );
+        assert_eq!(
+            decode_block_for_fork(ForkName::Lean, &bytes),
+            Err(DecodeError::UnsupportedFork)
+        );
+        // Without a topic, the slot still picks the fork.
+        assert_eq!(
+            decode_block(&config, &bytes),
+            Ok(SignedBeaconBlock::Electra(block))
+        );
+    }
+
+    #[test]
+    fn an_aggregate_decodes_in_the_container_of_the_fork_it_is_asked_for() {
+        let config = Config::mainnet();
+        let aggregate = electra::SignedAggregateAndProof {
+            message: electra::AggregateAndProof {
+                aggregator_index: 3,
+                aggregate: electra::Attestation {
+                    aggregation_bits: Default::default(),
+                    data: shared::AttestationData {
+                        slot: slot_of(config.fulu_fork_epoch),
+                        ..Default::default()
+                    },
+                    signature: BlsSignature::default(),
+                    committee_bits: Default::default(),
+                },
+                selection_proof: BlsSignature::default(),
+            },
+            signature: BlsSignature::default(),
+        };
+        let bytes = aggregate.to_ssz();
+        assert_eq!(
+            decode_aggregate_for_fork(ForkName::Electra, &bytes),
+            Ok(SignedAggregateAndProof::Electra(aggregate.clone()))
+        );
+        assert!(matches!(
+            decode_aggregate_for_fork(ForkName::Gloas, &bytes),
+            Ok(SignedAggregateAndProof::Gloas(_))
+        ));
+        assert_eq!(
+            decode_aggregate_for_fork(ForkName::Deneb, &bytes),
+            Err(DecodeError::Ssz)
+        );
+        assert_eq!(
+            decode_aggregate_for_fork(ForkName::Lean, &bytes),
+            Err(DecodeError::UnsupportedFork)
+        );
+        assert_eq!(
+            decode_aggregate_and_proof(&config, &bytes),
+            Ok(SignedAggregateAndProof::Electra(aggregate))
         );
     }
 
