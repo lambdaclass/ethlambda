@@ -2,21 +2,21 @@
 # Invariant: NET-003
 # Expect: req_resp::handlers::tests::a_beacon_by_root_answer_is_hashed_off_the_calling_thread
 diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
-index a01cf726..c3372ecf 100644
+index 53f17793..c2f52cda 100644
 --- a/crates/net/p2p/src/req_resp/handlers.rs
 +++ b/crates/net/p2p/src/req_resp/handlers.rs
-@@ -1047,7 +1047,7 @@ pub(crate) fn check_beacon_by_root_answer(
+@@ -1087,7 +1087,7 @@ pub(crate) fn check_beacon_by_root_answer(
      let Ok(permit) = std::sync::Arc::clone(permits).try_acquire_owned() else {
          return false;
      };
 -    tokio::task::spawn_blocking(move || {
 +    (move || {
-         let _permit = permit;
-         let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-             blocks
-@@ -1062,7 +1062,7 @@ pub(crate) fn check_beacon_by_root_answer(
-             None
-         });
+         let found = {
+             let _permit = permit;
+             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+@@ -1104,7 +1104,7 @@ pub(crate) fn check_beacon_by_root_answer(
+             })
+         };
          report(found);
 -    });
 +    })();

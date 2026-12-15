@@ -1072,11 +1072,12 @@ const MAX_BUSY_BY_ROOT_RETRIES: u32 = 8;
 /// unsolicited, as it is on the lean wire.
 ///
 /// At most [`crate::BY_ROOT_CHECK_PERMITS`] answers are hashed at once, one
-/// `permits` permit each, held until `report` has run. An answer arriving with
-/// none free is not hashed or queued, so completed answers cannot pile up in
-/// the blocking pool's queue: `report` is not called, and `false` says so, for
-/// the caller to ask for the block again without charging the peer, whose
-/// answer was never judged.
+/// `permits` permit each, held while the answer is hashed and released before
+/// `report` runs, so whatever `report` wakes finds the permit free again. An
+/// answer arriving with none free is not hashed or queued, so completed
+/// answers cannot pile up in the blocking pool's queue: `report` is not
+/// called, and `false` says so, for the caller to ask for the block again
+/// without charging the peer, whose answer was never judged.
 pub(crate) fn check_beacon_by_root_answer(
     permits: &std::sync::Arc<tokio::sync::Semaphore>,
     blocks: Vec<SignedBeaconBlock>,
@@ -1087,19 +1088,21 @@ pub(crate) fn check_beacon_by_root_answer(
         return false;
     };
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            blocks
-                .into_iter()
-                .find(|block| block.message_hash_tree_root() == requested_root)
-        }))
-        .unwrap_or_else(|_| {
-            error!(
-                expected_root = %ethlambda_types::ShortRoot(&requested_root.0),
-                "Hashing a by-root answer panicked; treating it as carrying no block"
-            );
-            None
-        });
+        let found = {
+            let _permit = permit;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                blocks
+                    .into_iter()
+                    .find(|block| block.message_hash_tree_root() == requested_root)
+            }))
+            .unwrap_or_else(|_| {
+                error!(
+                    expected_root = %ethlambda_types::ShortRoot(&requested_root.0),
+                    "Hashing a by-root answer panicked; treating it as carrying no block"
+                );
+                None
+            })
+        };
         report(found);
     });
     true
