@@ -23,6 +23,8 @@ mod beacon;
 mod blocks;
 mod events;
 mod fork_choice;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 mod genesis;
 mod heap_profiling;
 pub mod metrics;
@@ -321,6 +323,56 @@ fn spawn_index_backfill(store: Store, shutdown: CancellationToken) {
     });
 }
 
+/// How long the light client backfill waits, once it has nothing left to do,
+/// before looking again.
+const LIGHT_CLIENT_BACKFILL_IDLE: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// Fill in the light client data of the blocks imported before this node
+/// collected any, in the background and in bounded batches
+/// (`ethlambda_blockchain::light_client::backfill`), until the node shuts
+/// down.
+///
+/// It waits for the chain actor's collector to take the head first, which it
+/// does within a slot of starting. A failed batch is logged and tried again
+/// later, for the reason [`spawn_index_backfill`] gives.
+///
+/// Finishing does not end it: the collector can hand it more to do at any
+/// time (a restart after a long gap, a repaired row), and this server starts
+/// before the chain actor does, so what it first reads can be the last run's
+/// "complete". Once done it looks again every `idle`
+/// ([`LIGHT_CLIENT_BACKFILL_IDLE`]), which costs two metadata reads.
+fn spawn_light_client_backfill(
+    store: Store,
+    idle: std::time::Duration,
+    shutdown: CancellationToken,
+) {
+    use ethlambda_blockchain::light_client::{BACKFILL_BATCH, LightClientBackfill, backfill};
+    tokio::spawn(async move {
+        loop {
+            let reader = store.clone();
+            let progress =
+                tokio::task::spawn_blocking(move || backfill(&reader, BACKFILL_BATCH)).await;
+            let pause = match progress {
+                Ok(Ok(LightClientBackfill::Complete)) => idle,
+                Ok(Ok(LightClientBackfill::Partial(_))) => std::time::Duration::from_millis(50),
+                Ok(Ok(LightClientBackfill::Waiting)) => std::time::Duration::from_secs(5),
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "Light client backfill failed; retrying");
+                    std::time::Duration::from_secs(5)
+                }
+                Err(err) => {
+                    tracing::error!(%err, "Light client backfill task failed");
+                    return;
+                }
+            };
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(pause) => {}
+            }
+        }
+    });
+}
+
 /// The data columns this node custodies, as the chain actor's availability
 /// gate reads them. Empty on a node with nothing to custody.
 #[derive(Clone, Debug, Default)]
@@ -471,6 +523,7 @@ pub async fn start_beacon_rpc_server(
         Err(err) => tracing::error!(%err, "Checking the Beacon API index failed"),
     }
     spawn_index_backfill(store.clone(), shutdown.clone());
+    spawn_light_client_backfill(store.clone(), LIGHT_CLIENT_BACKFILL_IDLE, shutdown.clone());
     let own_version = Arc::new(handles.client_version);
     // Warmed now, so `/eth/v2/node/version` can name the execution client
     // from its first request on without ever waiting for it.
@@ -709,12 +762,13 @@ pub(crate) mod test_utils {
             std::sync::Mutex<Vec<ethlambda_types::beacon::containers::DataColumnSidecar>>,
         /// When set, `publish_beacon_operation` fails as a stopped actor would.
         pub(crate) fail_operations: std::sync::atomic::AtomicBool,
-        /// When set, the attestation, aggregate, bid and payload attestation
-        /// publishes fail as a stopped actor would.
+        /// When set, the attestation, aggregate, bid, payload attestation and
+        /// sync contribution publishes fail as a stopped actor would.
         pub(crate) fail_publishes: std::sync::atomic::AtomicBool,
-        /// How many of the next attestation, aggregate, bid and payload
-        /// attestation publishes fail as a stopped actor's would, whatever
-        /// [`Self::fail_publishes`] says; each failure takes one off.
+        /// How many of the next attestation, aggregate, bid, payload
+        /// attestation and sync contribution publishes fail as a stopped
+        /// actor's would, whatever [`Self::fail_publishes`] says; each failure
+        /// takes one off.
         pub(crate) fail_next_publishes: std::sync::atomic::AtomicUsize,
         /// When set, `publish_beacon_block` fails as a stopped actor would.
         pub(crate) fail_blocks: std::sync::atomic::AtomicBool,
@@ -880,6 +934,7 @@ pub(crate) mod test_utils {
             &self,
             contribution: ethlambda_types::beacon::containers::altair::SignedContributionAndProof,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
             self.sync_contributions.lock().unwrap().push(contribution);
             Ok(())
         }
@@ -1419,6 +1474,51 @@ mod tests {
     use tower::ServiceExt;
 
     use super::test_utils::create_test_state;
+
+    /// The light client backfill goes on when it is handed more after it was
+    /// done: this server starts before the chain actor, so the first thing it
+    /// reads can be the last run's "complete", which the collector takes back
+    /// once it finds a gap behind the head.
+    #[tokio::test]
+    async fn the_light_client_backfill_outlives_the_last_runs_complete() {
+        use ethlambda_storage::{
+            beacon_api_index::IndexState,
+            light_client::{LIGHT_CLIENT_INDEX_REVISION, LightClientBatch},
+        };
+        let store = test_utils::beacon_fixture(64).store;
+        let record = |complete: bool| {
+            let mut batch = LightClientBatch::default();
+            batch.set_collected_from(65);
+            batch
+                .set_index_state(&IndexState {
+                    revision: LIGHT_CLIENT_INDEX_REVISION,
+                    complete,
+                    ..IndexState::default()
+                })
+                .unwrap();
+            store.light_client_writer().commit(batch).unwrap();
+        };
+        record(true);
+        let shutdown = CancellationToken::new();
+        let idle = std::time::Duration::from_millis(5);
+        spawn_light_client_backfill(store.clone(), idle, shutdown.clone());
+        // Long enough for the worker to have found nothing to do.
+        tokio::time::sleep(40 * idle).await;
+        assert_eq!(store.light_client_index_state().unwrap().indexed, 0);
+
+        record(false);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let index = loop {
+            let index = store.light_client_index_state().unwrap();
+            if index.complete {
+                break index;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never taken up");
+            tokio::time::sleep(idle).await;
+        };
+        assert!(index.indexed > 0, "the blocks are visited");
+        shutdown.cancel();
+    }
 
     /// The listener `serve` runs answers HTTP/1.1 and HTTP/2 over cleartext
     /// (prior knowledge) alike, and a cancelled token stops it through the

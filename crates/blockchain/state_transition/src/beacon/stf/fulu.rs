@@ -51,6 +51,7 @@ use crate::beacon::helpers::electra::pending_queue_fields;
 use crate::beacon::helpers::fulu::{fulu_state, fulu_state_ref};
 use crate::beacon::helpers::target_balances::TargetBalanceDelta;
 use crate::beacon::primitives::{Bytes32, HashTreeRoot as _};
+use crate::beacon::rewards::RewardCollector;
 use crate::beacon::stf::signatures::SignatureBatch;
 
 use crate::metrics::{StfPhase, timed, try_for_each_timed};
@@ -75,6 +76,7 @@ pub fn process_block(
     caches: BlockCaches<'_>,
     options: super::block::BlockProcessingOptions,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     // The body's root is an argument, so it is hashed inside the timed span:
     // it is part of what a header costs.
@@ -102,15 +104,15 @@ pub fn process_block(
         caches.pubkey_indices,
         options.target_delta,
         signatures,
+        rewards,
     )?;
-    super::altair::process_sync_aggregate(
+    rewards.sync_aggregate(super::altair::process_sync_aggregate(
         state,
         &block.body.sync_aggregate,
         caches.active_balances,
         caches.pubkey_indices,
         signatures,
-    )?;
-    Ok(())
+    )?)
 }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +257,7 @@ pub fn process_operations(
     pubkey_indices: &PubkeyIndexCache,
     target_delta: Option<&TargetBalanceDelta>,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     // [Modified in Fulu]
     verify(body.deposits.is_empty(), "len(body.deposits) == 0")?;
@@ -263,26 +266,26 @@ pub fn process_operations(
         StfPhase::ProposerSlashings,
         body.proposer_slashings.iter(),
         |slashing| {
-            super::operations::process_proposer_slashing(
+            rewards.proposer_slashing(super::operations::process_proposer_slashing(
                 state,
                 slashing,
                 config,
                 active_balances,
                 signatures,
-            )
+            )?)
         },
     )?;
     try_for_each_timed(
         StfPhase::AttesterSlashings,
         body.attester_slashings.iter(),
         |slashing| {
-            super::electra::process_attester_slashing(
+            rewards.attester_slashing(super::electra::process_attester_slashing(
                 state,
                 slashing,
                 config,
                 active_balances,
                 signatures,
-            )
+            )?)
         },
     )?;
     // `electra::process_attestation` is handed the proposer rather than looking
@@ -295,7 +298,7 @@ pub fn process_operations(
         timed(StfPhase::Attestations, || -> Result<()> {
             let proposer_index = get_beacon_proposer_index(state)?;
             for attestation in body.attestations.iter() {
-                super::electra::process_attestation(
+                let reward = super::electra::process_attestation(
                     state,
                     attestation,
                     proposer_index,
@@ -304,6 +307,7 @@ pub fn process_operations(
                     target_delta,
                     signatures,
                 )?;
+                rewards.attestation(reward)?;
             }
             Ok(())
         })?;

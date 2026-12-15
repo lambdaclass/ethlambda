@@ -14,6 +14,17 @@
 //! finalizes. Under a symbolic id, the single-committee `committees` requests are
 //! rebuilt before each bench step for the epoch that state is in then.
 //!
+//! Rewards and light client requests are built from what the node answers, since a
+//! recently synced one lacks much of it: finalized blocks whose rewards it can still
+//! compute, finalized checkpoints whose bootstraps it kept, and the sync committee
+//! periods it has updates of. Attestation rewards read the state ending the epoch after
+//! theirs, so they follow `--state-id`: the clock-relative `{settled_epoch}` whose state
+//! every node still holds, or, under `root`, the newest settled finalized epoch the node
+//! answers, pinned. Sync committee rewards read the head block, whose parent state is
+//! always held, and name members of its committee: they are rebuilt before each bench
+//! step, since the committee changes with every sync committee period (about 27 hours on
+//! mainnet). What the node lacks is noted, and its target left out.
+//!
 //! Sampling is seeded: the same seed against the same chain state gives the same
 //! workload. Validators are reservoir-sampled while the registry streams through the
 //! parser (the registry is never held as a JSON tree), targeting an 80/10/10 split of
@@ -41,18 +52,35 @@ use crate::beacon::{
     self, BeaconClient, ChainClock, Encoding, Expect, Shape, fingerprint, judge, parse_u64,
 };
 use crate::cli::{parse_count, parse_duration, unix_now};
+use crate::light_client::{Container, DigestSchedule, LightClientSsz, MAX_UPDATES};
 use crate::prng::Prng;
 use crate::stats::Outcome;
 use crate::workload::{
     Anchor, COLD_DIR, DataAvailability, REFRESHED_COMMITTEE_VARIANT, RefreshParams, Request,
-    StateAvailability, StateIdMode, TARGETS, Target, ValidatorSample, Workload, WorkloadMeta,
-    resolve_path,
+    SETTLED_EPOCH_LAG, StateAvailability, StateIdMode, TARGETS, Target, ValidatorSample, Workload,
+    WorkloadMeta, resolve_path,
 };
 
 const MAX_REJECTION_SAMPLES: usize = 5;
 
 /// The most committees a slot can have (`MAX_COMMITTEES_PER_SLOT`).
 const MAX_COMMITTEES_PER_SLOT: u64 = 64;
+
+/// Active validators sampled for attestation reward filters, at the largest filter's
+/// size.
+const REWARD_SAMPLE: usize = 4096;
+/// Compounding validators (`0x02` credentials) sampled for attestation reward filters.
+const COMPOUNDING_SAMPLE: usize = 512;
+/// The first index past any registry (`VALIDATOR_REGISTRY_LIMIT`).
+const FIRST_UNKNOWN_INDEX: u64 = 1 << 40;
+/// Objects probed for in a row without an answer before the search stops.
+const MAX_PROBE_MISSES: usize = 3;
+/// Finalized checkpoints whose bootstraps are requested.
+const MAX_BOOTSTRAPS: usize = 4;
+/// Start periods per update range length.
+const UPDATE_STARTS: usize = 4;
+/// How far past the head's sync committee period an empty update range starts.
+const EMPTY_RANGE_LEAD: u64 = 1024;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct HarvestArgs {
@@ -350,13 +378,30 @@ struct ValidatorEntry {
 #[derive(Deserialize)]
 struct ValidatorKey {
     pubkey: String,
+    #[serde(default)]
+    withdrawal_credentials: String,
 }
 
-/// The registry sample: reservoirs per status class.
+/// The registry sample: reservoirs per status class, and the active validators
+/// attestation reward filters name.
 pub struct RegistrySample {
     pub active: Reservoir<ValidatorRef>,
     pub pending: Reservoir<ValidatorRef>,
     pub exited: Reservoir<ValidatorRef>,
+    /// Active validators, apart from [`Self::active`], which is smaller and whose draws
+    /// must not change with it.
+    rewarded: Reservoir<ValidatorRef>,
+    /// Active validators with compounding credentials.
+    compounding: Reservoir<ValidatorRef>,
+}
+
+/// Validators attestation reward filters are drawn from.
+#[derive(Debug, Clone, Default)]
+pub struct RewardPool {
+    pub active: Vec<ValidatorRef>,
+    /// Compounding validators (`0x02` credentials), whose effective balance reaches 2048
+    /// ETH.
+    pub compounding: Vec<ValidatorRef>,
 }
 
 impl RegistrySample {
@@ -368,6 +413,20 @@ impl RegistrySample {
             active: Reservoir::new(active_k, Prng::derive(seed, "validators-active")),
             pending: Reservoir::new(pending, Prng::derive(seed, "validators-pending")),
             exited: Reservoir::new(exited, Prng::derive(seed, "validators-exited")),
+            rewarded: Reservoir::new(REWARD_SAMPLE, Prng::derive(seed, "validators-rewarded")),
+            compounding: Reservoir::new(
+                COMPOUNDING_SAMPLE,
+                Prng::derive(seed, "validators-compounding"),
+            ),
+        }
+    }
+
+    /// The validators attestation reward filters are drawn from; leaves the counts of
+    /// what was seen in place.
+    pub fn take_reward_pool(&mut self) -> RewardPool {
+        RewardPool {
+            active: std::mem::take(&mut self.rewarded.items),
+            compounding: std::mem::take(&mut self.compounding.items),
         }
     }
 
@@ -380,6 +439,10 @@ impl RegistrySample {
             pubkey: entry.validator.pubkey,
         };
         if entry.status.starts_with("active") {
+            if entry.validator.withdrawal_credentials.starts_with("0x02") {
+                self.compounding.offer(item.clone());
+            }
+            self.rewarded.offer(item.clone());
             self.active.offer(item);
         } else if entry.status.starts_with("pending") {
             self.pending.offer(item);
@@ -406,6 +469,7 @@ impl RegistrySample {
     ) -> (Vec<ValidatorRef>, Vec<ValidatorRef>, ValidatorSample) {
         let (seen_active, seen_pending, seen_exited) =
             (self.active.seen(), self.pending.seen(), self.exited.seen());
+        let seen_compounding = self.compounding.seen();
         let pending = self.pending.into_items();
         let exited = self.exited.into_items();
         // Shuffled before the prefix is taken: on a registry no larger than
@@ -422,6 +486,7 @@ impl RegistrySample {
             seen_active,
             seen_pending,
             seen_exited,
+            seen_compounding,
             sampled_active: active_take,
             sampled_pending: pending.len(),
             sampled_exited: exited.len(),
@@ -674,6 +739,452 @@ fn committees_per_slot_of(pairs: &[(u64, u64)]) -> u64 {
         .max()
         .unwrap_or(0)
         .min(MAX_COMMITTEES_PER_SLOT)
+}
+
+/// The spelling of validators in a reward filter.
+#[derive(Debug, Clone, Copy)]
+enum IdKind {
+    Index,
+    Pubkey,
+    /// Indices and public keys in turn, each validator once.
+    Mixed,
+}
+
+impl IdKind {
+    const ALL: [Self; 3] = [IdKind::Index, IdKind::Pubkey, IdKind::Mixed];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            IdKind::Index => "index",
+            IdKind::Pubkey => "pubkey",
+            IdKind::Mixed => "mixed",
+        }
+    }
+
+    fn spell(self, validators: &[ValidatorRef]) -> Vec<String> {
+        validators
+            .iter()
+            .enumerate()
+            .map(|(i, v)| match self {
+                IdKind::Index => v.index.to_string(),
+                IdKind::Pubkey => v.pubkey.clone(),
+                IdKind::Mixed if i % 2 == 0 => v.index.to_string(),
+                IdKind::Mixed => v.pubkey.clone(),
+            })
+            .collect()
+    }
+}
+
+/// `count` distinct validators for the `list`-th attestation reward filter: one in eight
+/// compounding, and every other single-validator list. `None` when too few were sampled.
+fn draw_rewarded(
+    pool: &RewardPool,
+    count: usize,
+    list: usize,
+    rng: &mut Prng,
+) -> Option<Vec<ValidatorRef>> {
+    let wanted = if count == 1 { list % 2 } else { count / 8 };
+    let mut picked = draw(&pool.compounding, wanted.min(pool.compounding.len()), rng)?;
+    let taken: BTreeSet<u64> = picked.iter().map(|v| v.index).collect();
+    let rest: Vec<ValidatorRef> = pool
+        .active
+        .iter()
+        .filter(|v| !taken.contains(&v.index))
+        .cloned()
+        .collect();
+    picked.extend(draw(&rest, count - picked.len(), rng)?);
+    Some(picked)
+}
+
+/// The last slot of the epoch after `epoch`, whose state settles its attestations.
+fn accounting_slot(epoch: u64, slots_per_epoch: u64) -> Option<u64> {
+    epoch
+        .checked_add(2)?
+        .checked_mul(slots_per_epoch)?
+        .checked_sub(1)
+}
+
+/// What the rewards and light client requests are built from, by asking the node what it
+/// can answer.
+struct Probe<'a> {
+    validator: &'a Validator,
+    /// `/eth/v1/config/spec` data.
+    spec: &'a Value,
+    genesis_validators_root: &'a str,
+    head: &'a BlockInfo,
+    finalized: &'a BlockInfo,
+    finalized_epoch: u64,
+    /// Newest first.
+    window: &'a [BlockInfo],
+    args: &'a HarvestArgs,
+}
+
+impl Probe<'_> {
+    /// Why the node does not usefully answer `request`, if it does not.
+    async fn refusal(&self, request: &Request) -> Option<String> {
+        self.validator.check(request.clone()).await.err()
+    }
+
+    /// Blocks by `head`, `finalized` (both live), and the newest finalized ones of the
+    /// window the node still computes the rewards of, by root and by slot.
+    async fn block_rewards(&self, notes: &mut Vec<String>) -> Vec<Candidate> {
+        let rewards = |variant: &str, id: &str| {
+            Request::get(
+                variant,
+                format!("/eth/v1/beacon/rewards/blocks/{id}"),
+                Expect::json(Shape::BlockRewards),
+            )
+        };
+        let head = rewards("head", "head").live();
+        if let Some(refusal) = self.refusal(&head).await {
+            notes.push(format!(
+                "block_rewards: skipped, the head's rewards are not served ({refusal})"
+            ));
+            return Vec::new();
+        }
+        let mut out = vec![
+            candidate("block_rewards", head),
+            candidate("block_rewards", rewards("finalized", "finalized").live()),
+        ];
+        let mut found = 0;
+        let mut misses = 0;
+        let mut reason = "the window holds none".to_string();
+        let finalized = self.window.iter().filter(|b| b.slot <= self.finalized.slot);
+        for block in finalized {
+            if found >= self.args.blocks || misses >= MAX_PROBE_MISSES {
+                break;
+            }
+            let at = |request: Request| {
+                let mut request = request.at(block.slot);
+                request.block_root = Some(block.root.clone());
+                request
+            };
+            let by_root = at(rewards("root", &block.root));
+            if let Some(refusal) = self.refusal(&by_root).await {
+                misses += 1;
+                reason = refusal;
+                continue;
+            }
+            found += 1;
+            misses = 0;
+            out.push(candidate("block_rewards", by_root));
+            let by_slot = at(rewards("slot", &block.slot.to_string()));
+            out.push(candidate("block_rewards", by_slot));
+        }
+        if found == 0 {
+            notes.push(format!(
+                "block_rewards: no finalized block answers by root ({reason}); only `head` \
+                 and `finalized` are requested"
+            ));
+        }
+        out
+    }
+
+    /// Attestation rewards of a settled epoch: filtered by every id spelling and size,
+    /// by ids of nobody, and unfiltered.
+    async fn attestation_rewards(
+        &self,
+        pool: &RewardPool,
+        notes: &mut Vec<String>,
+    ) -> Vec<Candidate> {
+        let Some(probed) = pool.active.first() else {
+            notes.push("attestation_rewards: skipped, no active validator was sampled".into());
+            return Vec::new();
+        };
+        let expect = |rows: usize| Expect::json(Shape::AttestationRewards).count(rows);
+        let path = |epoch: &str| format!("/eth/v1/beacon/rewards/attestations/{epoch}");
+        // One validator is enough to learn whether the epoch's state is there.
+        let one = |epoch: &str| {
+            Request::post(
+                "probe",
+                path(epoch),
+                json!([probed.index.to_string()]),
+                expect(1),
+            )
+        };
+        let spe = self.validator.clock.slots_per_epoch;
+        let (epoch, settled_at) = if self.args.state_id == StateIdMode::Root {
+            // Settled and finalized: the state ending the next epoch is finalized too.
+            let mut answered = None;
+            let mut reason = "no epoch is settled and finalized yet".to_string();
+            for back in 2..2 + MAX_PROBE_MISSES as u64 {
+                let Some(epoch) = self.finalized_epoch.checked_sub(back) else {
+                    break;
+                };
+                match self.refusal(&one(&epoch.to_string())).await {
+                    None => {
+                        answered = Some(epoch);
+                        break;
+                    }
+                    Some(refusal) => reason = refusal,
+                }
+            }
+            let Some(epoch) = answered else {
+                notes.push(format!(
+                    "attestation_rewards: skipped, no settled finalized epoch is answered \
+                     ({reason})"
+                ));
+                return Vec::new();
+            };
+            (epoch.to_string(), accounting_slot(epoch, spe))
+        } else {
+            let request = one("{settled_epoch}").live();
+            if let Some(refusal) = self.refusal(&request).await {
+                notes.push(format!(
+                    "attestation_rewards: skipped, the epoch {SETTLED_EPOCH_LAG} behind the \
+                     clock's is not answered ({refusal})"
+                ));
+                return Vec::new();
+            }
+            ("{settled_epoch}".to_string(), None)
+        };
+        let path = path(&epoch);
+        let pinned = |request: Request| match settled_at {
+            Some(slot) => request.at(slot),
+            None => request.live(),
+        };
+        let mut rng = Prng::derive(self.args.seed, "attestation-rewards");
+        let mut out = Vec::new();
+        for size in [1usize, 16, 64, 512, 1024, 4096] {
+            let lists = if size <= 64 {
+                self.args.requests
+            } else {
+                self.args.requests.min(16)
+            };
+            'kinds: for kind in IdKind::ALL {
+                for list in 0..lists {
+                    let Some(picked) = draw_rewarded(pool, size, list, &mut rng) else {
+                        notes.push(format!(
+                            "attestation_rewards: only {} active validators sampled; no \
+                             ids{size} lists",
+                            pool.active.len()
+                        ));
+                        break 'kinds;
+                    };
+                    let request = Request::post(
+                        &format!("ids{size}_{}", kind.as_str()),
+                        path.clone(),
+                        json!(kind.spell(&picked)),
+                        expect(size),
+                    );
+                    out.push(candidate("attestation_rewards", pinned(request)));
+                }
+            }
+        }
+        let nobody: Vec<String> = (FIRST_UNKNOWN_INDEX..FIRST_UNKNOWN_INDEX + 4)
+            .map(|index| index.to_string())
+            .collect();
+        let unknown = Request::post("unknown", path.clone(), json!(nobody), expect(0));
+        out.push(candidate("attestation_rewards", pinned(unknown)));
+        let everyone = Expect::json(Shape::AttestationRewards);
+        let empty = Request::post_without_body("empty", path.clone(), everyone.clone());
+        out.push(candidate("attestation_rewards_all", pinned(empty)));
+        let brackets = Request::post("brackets", path, json!([]), everyone);
+        out.push(candidate("attestation_rewards_all", pinned(brackets)));
+        out
+    }
+
+    /// The requests of one light client object, JSON and, when its layout is known, SSZ.
+    fn object_requests(&self, path: &str, container: Container) -> Vec<Request> {
+        let json = Request::get(
+            "json",
+            path,
+            Expect::json(Shape::VersionedObject).versioned(),
+        );
+        let ssz = LightClientSsz::from_spec(container, self.spec)
+            .ok()
+            .map(|ssz| Request::get("ssz", path, Expect::ssz().versioned().light_client(ssz)));
+        std::iter::once(json).chain(ssz).collect()
+    }
+
+    async fn light_client(&self, notes: &mut Vec<String>) -> Vec<Candidate> {
+        let update_ssz = LightClientSsz::from_spec(Container::Update, self.spec)
+            .inspect_err(|e| notes.push(format!("light client data: no SSZ requests ({e:#})")))
+            .ok();
+        let mut out = Vec::new();
+        self.bootstraps(&mut out, notes).await;
+        for (target, route, container) in [
+            (
+                "lc_finality_update",
+                "finality_update",
+                Container::FinalityUpdate,
+            ),
+            (
+                "lc_optimistic_update",
+                "optimistic_update",
+                Container::OptimisticUpdate,
+            ),
+        ] {
+            let path = format!("/eth/v1/beacon/light_client/{route}");
+            let requests: Vec<Request> = self
+                .object_requests(&path, container)
+                .into_iter()
+                .map(Request::live)
+                .collect();
+            match self.refusal(&requests[0]).await {
+                None => out.extend(requests.into_iter().map(|r| candidate(target, r))),
+                Some(refusal) => notes.push(format!("{target}: skipped ({refusal})")),
+            }
+        }
+        self.update_ranges(update_ssz, &mut out, notes).await;
+        out
+    }
+
+    /// Bootstraps of finalized checkpoint blocks, newest first: those are kept for good,
+    /// from the node's checkpoint sync on.
+    async fn bootstraps(&self, out: &mut Vec<Candidate>, notes: &mut Vec<String>) {
+        let spe = self.validator.clock.slots_per_epoch;
+        let mut checkpoints: Vec<(&str, u64)> =
+            vec![(self.finalized.root.as_str(), self.finalized.slot)];
+        for epoch in (0..self.finalized_epoch).rev() {
+            let boundary = epoch.saturating_mul(spe);
+            // A checkpoint's block is the latest at or before its epoch's first slot.
+            let Some(block) = self.window.iter().find(|b| b.slot <= boundary) else {
+                break;
+            };
+            let root = block.root.as_str();
+            if checkpoints.iter().all(|(known, _)| *known != root) {
+                checkpoints.push((root, block.slot));
+            }
+        }
+        let mut found = 0;
+        let mut misses = 0;
+        let mut reason = String::new();
+        for (root, slot) in checkpoints {
+            if found >= MAX_BOOTSTRAPS || misses >= MAX_PROBE_MISSES {
+                break;
+            }
+            let path = format!("/eth/v1/beacon/light_client/bootstrap/{root}");
+            let requests: Vec<Request> = self
+                .object_requests(&path, Container::Bootstrap)
+                .into_iter()
+                .map(|request| {
+                    let mut request = request.at(slot);
+                    request.block_root = Some(root.to_string());
+                    request
+                })
+                .collect();
+            match self.refusal(&requests[0]).await {
+                None => {
+                    found += 1;
+                    misses = 0;
+                    out.extend(requests.into_iter().map(|r| candidate("lc_bootstrap", r)));
+                }
+                Some(refusal) => {
+                    misses += 1;
+                    reason = refusal;
+                }
+            }
+        }
+        if found == 0 {
+            notes.push(format!(
+                "lc_bootstrap: skipped, no finalized checkpoint block's bootstrap is served \
+                 ({reason})"
+            ));
+        }
+    }
+
+    /// Ranges of updates from periods the node holds one of, and a range past them all.
+    /// A range of periods behind finality is fixed and fingerprinted; one reaching
+    /// the head's period is live, since a better update can still replace its best.
+    async fn update_ranges(
+        &self,
+        ssz: Option<LightClientSsz>,
+        out: &mut Vec<Candidate>,
+        notes: &mut Vec<String>,
+    ) {
+        let clock = self.validator.clock;
+        let period_slots = parse_u64(&self.spec["EPOCHS_PER_SYNC_COMMITTEE_PERIOD"])
+            .and_then(|epochs| epochs.checked_mul(clock.slots_per_epoch))
+            .filter(|slots| *slots > 0);
+        let Some(period_slots) = period_slots else {
+            notes.push(
+                "lc_updates: skipped, the spec has no EPOCHS_PER_SYNC_COMMITTEE_PERIOD".into(),
+            );
+            return;
+        };
+        let head_period = self.head.slot / period_slots;
+        let finalized_period = self.finalized.slot / period_slots;
+        let path = |start: u64, count: u64| {
+            format!("/eth/v1/beacon/light_client/updates?start_period={start}&count={count}")
+        };
+        // From period 0 up to the head's: the answer starts at the earliest one held.
+        let held: BTreeSet<u64> = match self
+            .validator
+            .client
+            .get_json(&path(0, head_period + 1))
+            .await
+        {
+            Ok(answer) => answer
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|update| {
+                    let slot = parse_u64(&update["data"]["attested_header"]["beacon"]["slot"])?;
+                    Some(slot / period_slots)
+                })
+                .collect(),
+            Err(e) => {
+                notes.push(format!("lc_updates: skipped, no range is served ({e:#})"));
+                return;
+            }
+        };
+        let held: Vec<u64> = held.into_iter().collect();
+        let Some(&earliest) = held.first() else {
+            notes.push("lc_updates: skipped, the node holds no period's update".into());
+            return;
+        };
+        // A chunk is checked with the digests of the node's schedule.
+        let schedule = DigestSchedule::from_spec(self.spec, self.genesis_validators_root)
+            .inspect_err(|e| notes.push(format!("lc_updates: no SSZ requests ({e:#})")))
+            .ok();
+        let ssz = ssz
+            .zip(schedule)
+            .map(|(ssz, schedule)| ssz.with_schedule(schedule));
+        let range = |variant: &str, start: u64, count: u64, expect: &dyn Fn(Expect) -> Expect| {
+            let json = expect(Expect::json(Shape::VersionedArray));
+            let mut requests = vec![Request::get(
+                &format!("{variant}_json"),
+                path(start, count),
+                json,
+            )];
+            if let Some(ssz) = &ssz {
+                let chunks = Expect {
+                    shape: Shape::LightClientChunks,
+                    ..Expect::ssz()
+                }
+                .light_client(ssz.clone());
+                requests.push(Request::get(
+                    &format!("{variant}_ssz"),
+                    path(start, count),
+                    expect(chunks),
+                ));
+            }
+            requests
+        };
+        let mut rng = Prng::derive(self.args.seed, "lc-updates");
+        for count in [1u64, 8, 32, 128, 129] {
+            let mut starts = BTreeSet::from([earliest]);
+            while starts.len() < UPDATE_STARTS.min(held.len()) {
+                starts.extend(rng.pick(&held).copied());
+            }
+            let most = usize::try_from(count)
+                .unwrap_or(MAX_UPDATES)
+                .min(MAX_UPDATES);
+            for start in starts {
+                let fixed = start.saturating_add(count) <= finalized_period;
+                let requests = range(&format!("n{count}"), start, count, &|e| e.max_count(most));
+                out.extend(requests.into_iter().map(|request| {
+                    let request = request.at(start * period_slots);
+                    candidate("lc_updates", if fixed { request } else { request.live() })
+                }));
+            }
+        }
+        // No update can be there for years: an empty answer, and zero bytes of SSZ.
+        let future = head_period + EMPTY_RANGE_LEAD;
+        let none = range("none", future, 8, &|e| e.count(0));
+        out.extend(none.into_iter().map(|r| candidate("lc_updates", r)));
+    }
 }
 
 pub async fn run(args: HarvestArgs) -> Result<Workload> {
@@ -1078,15 +1589,17 @@ pub async fn run(args: HarvestArgs) -> Result<Workload> {
     let mut sample = RegistrySample::new(args.seed, args.validators);
     sample.read(&registry.body)?;
     drop(registry);
+    let reward_pool = sample.take_reward_pool();
     let (sampled, active_pool, split) = sample.finish(args.validators, args.seed);
     eprintln!(
-        "sampled {} active, {} pending, {} exited (of {} / {} / {})",
+        "sampled {} active, {} pending, {} exited (of {} / {} / {}; {} compounding)",
         split.sampled_active,
         split.sampled_pending,
         split.sampled_exited,
         split.seen_active,
         split.seen_pending,
-        split.seen_exited
+        split.seen_exited,
+        split.seen_compounding
     );
     let mut id_rng = Prng::derive(args.seed, "id-lists");
     for v in sampled.iter().take(args.requests) {
@@ -1485,6 +1998,21 @@ pub async fn run(args: HarvestArgs) -> Result<Workload> {
         notes.push("no sampled block carries blobs: no column or blob requests".to_string());
     }
 
+    let probe = Probe {
+        validator: &validator,
+        spec: &spec["data"],
+        genesis_validators_root: &genesis_validators_root,
+        head: &head,
+        finalized: &finalized,
+        finalized_epoch,
+        window: &window,
+        args: &args,
+    };
+    eprintln!("probing rewards and light client data");
+    candidates.extend(probe.block_rewards(&mut notes).await);
+    candidates.extend(probe.attestation_rewards(&reward_pool, &mut notes).await);
+    candidates.extend(probe.light_client(&mut notes).await);
+
     eprintln!("validating {} candidate requests", candidates.len());
     let targets = into_targets(validator.check_all(candidates).await);
     let meta = WorkloadMeta {
@@ -1526,7 +2054,11 @@ pub async fn run(args: HarvestArgs) -> Result<Workload> {
     // requests depend on the moment of harvest, which would leak into the corpus hash.
     // Building them once here only tells the operator whether the node serves them.
     let mut meta = meta;
-    for name in ["aggregate_attestation", "committees"] {
+    for name in [
+        "aggregate_attestation",
+        "committees",
+        "sync_committee_rewards",
+    ] {
         if !meta.refreshes(name, None) {
             continue;
         }
@@ -1583,6 +2115,7 @@ async fn harvest_cold(
         "data_columns",
         "state_fork",
         "finality_checkpoints",
+        "block_rewards",
     ]
     .iter()
     .map(|name| Target::new(name))
@@ -1603,6 +2136,8 @@ async fn harvest_cold(
     // Blocks: walk slots down, a batch at a time.
     let mut found = 0usize;
     let mut misses = 0usize;
+    // (root, slot) of every cold block, newest first.
+    let mut rewarded: Vec<(String, u64)> = Vec::new();
     let mut slot = below_slot;
     let batch = args.concurrency.max(1) as u64;
     'blocks: while found < args.cold_blocks && slot > 0 {
@@ -1643,6 +2178,7 @@ async fn harvest_cold(
                         )
                         .at(*s),
                     );
+                    rewarded.push((root, *s));
                     if found >= args.cold_blocks {
                         break 'blocks;
                     }
@@ -1668,6 +2204,38 @@ async fn harvest_cold(
             "{found} of {} cold blocks found below slot {below_slot}",
             args.cold_blocks
         ));
+    }
+    // A block's rewards are computed from its parent's state, which a non-archival node
+    // pruned long ago. The oldest block is asked for once, which leaves it out of the
+    // pool: the node may keep what it computed.
+    if let Some((oldest, slot)) = rewarded.pop() {
+        let path = format!("/eth/v1/beacon/rewards/blocks/{oldest}");
+        let refusal = match client.get(&path, Encoding::Json).await {
+            Ok(response) if response.is_success() => None,
+            Ok(response) => Some(format!(
+                "HTTP {}: {}",
+                response.status,
+                beacon::error_summary(&response.body)
+            )),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        match refusal {
+            None => {
+                let requests = rewarded.into_iter().map(|(root, slot)| {
+                    Request::get(
+                        "cold",
+                        format!("/eth/v1/beacon/rewards/blocks/{root}"),
+                        Expect::json(Shape::BlockRewards),
+                    )
+                    .at(slot)
+                });
+                targets[5].requests.extend(requests);
+            }
+            Some(reason) => notes.push(format!(
+                "block_rewards: no cold requests, the node does not answer for the block at \
+                 slot {slot} ({reason})"
+            )),
+        }
     }
 
     // States: one per epoch boundary, walking down.
@@ -1738,6 +2306,7 @@ pub async fn refresh_target(
 ) -> Result<Target> {
     match name {
         "aggregate_attestation" => refresh_aggregates(client, meta).await,
+        "sync_committee_rewards" => refresh_sync_committee_rewards(client, meta).await,
         "committees" if meta.refreshes(name, None) => refresh_committees(client, meta).await,
         other => bail!("{other} is not a refreshed target"),
     }
@@ -1804,6 +2373,122 @@ async fn refresh_committees(client: &BeaconClient, meta: &WorkloadMeta) -> Resul
     };
     let mut targets = into_targets(validator.check_all(candidates).await);
     Ok(targets.pop().unwrap_or_else(|| Target::new("committees")))
+}
+
+/// Sync committee rewards of the head block, whose parent state every node holds: for
+/// every member of its committee, for one by index, for lists of members by each id
+/// spelling, for one holding two seats (if any does), and for a validator that is no
+/// member. Built from the committee the node has now: it changes with every sync
+/// committee period, and each request expects its exact members.
+async fn refresh_sync_committee_rewards(
+    client: &BeaconClient,
+    meta: &WorkloadMeta,
+) -> Result<Target> {
+    const PATH: &str = "/eth/v1/beacon/rewards/sync_committee/head";
+    let answer = client
+        .get_json("/eth/v1/beacon/states/head/sync_committees")
+        .await
+        .context("reading the head's sync committee")?;
+    let mut seats: Vec<u64> = answer["data"]["validators"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(parse_u64)
+        .collect();
+    ensure!(!seats.is_empty(), "the head has no sync committee");
+    seats.sort_unstable();
+    let repeated: BTreeSet<u64> = seats
+        .windows(2)
+        .filter(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0])
+        .collect();
+    seats.dedup();
+    let members = pubkeys(client, &seats)
+        .await
+        .context("reading the members' public keys")?;
+    let post = |variant: &str, ids: Vec<String>, rows: usize| {
+        Request::post(
+            variant,
+            PATH,
+            json!(ids),
+            Expect::json(Shape::SyncCommitteeRewards).count(rows),
+        )
+        .live()
+    };
+    let everyone = Expect::json(Shape::SyncCommitteeRewards).count(members.len());
+    let mut requests = vec![Request::post_without_body("all", PATH, everyone).live()];
+    let mut rng = Prng::derive(meta.seed, "sync-committee-rewards");
+    let wanted = meta.refresh.requests.max(1);
+    for _ in 0..wanted {
+        if let Some(member) = rng.pick(&members) {
+            requests.push(post("index", vec![member.index.to_string()], 1));
+        }
+    }
+    let size = members.len().min(16);
+    for _ in 0..wanted {
+        for (variant, kind) in [("pubkeys", IdKind::Pubkey), ("mixed", IdKind::Mixed)] {
+            if let Some(picked) = draw(&members, size, &mut rng) {
+                requests.push(post(variant, kind.spell(&picked), size));
+            }
+        }
+    }
+    let repeated: Vec<u64> = repeated.into_iter().collect();
+    if let Some(index) = rng.pick(&repeated) {
+        requests.push(post("repeated", vec![index.to_string()], 1));
+    }
+    // One of the first `members.len() + 1` indices is no member; it is a validator as
+    // long as the registry is longer than the committee.
+    if let Some(outsider) = (0..).find(|index| seats.binary_search(index).is_err()) {
+        let path = format!("/eth/v1/beacon/states/head/validators/{outsider}");
+        if client.get(&path, Encoding::Json).await?.is_success() {
+            requests.push(post("nonmember", vec![outsider.to_string()], 0));
+        }
+    }
+    let candidates = requests
+        .into_iter()
+        .map(|request| candidate("sync_committee_rewards", request))
+        .collect();
+    let validator = Validator {
+        client: client.clone(),
+        clock: meta.clock,
+        max_fingerprint_bytes: 0,
+        concurrency: 4,
+    };
+    let mut targets = into_targets(validator.check_all(candidates).await);
+    Ok(targets
+        .pop()
+        .unwrap_or_else(|| Target::new("sync_committee_rewards")))
+}
+
+/// The public key of each of these validators of the head state, in their order.
+async fn pubkeys(client: &BeaconClient, indices: &[u64]) -> Result<Vec<ValidatorRef>> {
+    let ids: Vec<String> = indices.iter().map(u64::to_string).collect();
+    let path = "/eth/v1/beacon/states/head/validators";
+    let response = client.post_json(path, &json!({ "ids": ids })).await?;
+    let answer = response.json(path)?;
+    let mut pubkeys: std::collections::BTreeMap<u64, String> = answer["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some((
+                parse_u64(&entry["index"])?,
+                entry["validator"]["pubkey"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    indices
+        .iter()
+        .map(|index| {
+            let pubkey = pubkeys
+                .remove(index)
+                .with_context(|| format!("validator {index} is not in the answer"))?;
+            Ok(ValidatorRef {
+                index: *index,
+                pubkey,
+            })
+        })
+        .collect()
 }
 
 /// Aggregate requests for attestations in the node's pool over the last few slots.
@@ -2014,6 +2699,84 @@ mod tests {
             "{} indices reached",
             reached.len()
         );
+    }
+
+    /// A registry of `active` validators, every eighth compounding, and five pending ones
+    /// that are compounding too.
+    fn registry_with_credentials(active: usize) -> Vec<u8> {
+        let mut registry: Value = serde_json::from_slice(&registry(active, 5, 0)).unwrap();
+        for entry in registry["data"].as_array_mut().unwrap() {
+            let index = parse_u64(&entry["index"]).unwrap();
+            let pending = entry["status"].as_str().unwrap().starts_with("pending");
+            let prefix = if pending || index % 8 == 5 {
+                "02"
+            } else {
+                "01"
+            };
+            entry["validator"]["withdrawal_credentials"] =
+                json!(format!("0x{prefix}{}", "00".repeat(31)));
+        }
+        serde_json::to_vec(&registry).unwrap()
+    }
+
+    #[test]
+    fn reward_filters_name_attesting_validators_and_the_compounding_among_them() {
+        let mut sample = RegistrySample::new(42, 100);
+        sample.read(&registry_with_credentials(6000)).unwrap();
+        let pool = sample.take_reward_pool();
+        assert_eq!(pool.active.len(), REWARD_SAMPLE);
+        assert_eq!(pool.compounding.len(), COMPOUNDING_SAMPLE);
+        assert!(pool.compounding.iter().all(|v| v.index % 8 == 5));
+        // Pending validators do not attest, compounding or not.
+        assert!(pool.active.iter().all(|v| v.index < 6000));
+        let (_, _, split) = sample.finish(100, 42);
+        assert_eq!(split.seen_compounding, 750);
+
+        let mut rng = Prng::new(7);
+        let compounding =
+            |picked: &[ValidatorRef]| picked.iter().filter(|v| v.index % 8 == 5).count();
+        for size in [16usize, 64, 512, 1024, 4096] {
+            let picked = draw_rewarded(&pool, size, 0, &mut rng).unwrap();
+            let distinct: BTreeSet<u64> = picked.iter().map(|v| v.index).collect();
+            assert_eq!(distinct.len(), size, "{size}");
+            assert!(
+                compounding(&picked) >= (size / 8).min(COMPOUNDING_SAMPLE),
+                "{size}: {}",
+                compounding(&picked)
+            );
+        }
+        // One validator at a time: compounding on every other list.
+        let single = draw_rewarded(&pool, 1, 1, &mut rng).unwrap();
+        assert_eq!(compounding(&single), 1);
+        assert!(
+            draw_rewarded(&pool, REWARD_SAMPLE + COMPOUNDING_SAMPLE + 1, 0, &mut rng).is_none()
+        );
+
+        // A chain without compounding validators still has filters.
+        let mut sample = RegistrySample::new(42, 10);
+        sample.read(&registry(100, 0, 0)).unwrap();
+        let pool = sample.take_reward_pool();
+        assert!(pool.compounding.is_empty());
+        assert_eq!(draw_rewarded(&pool, 64, 0, &mut rng).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn filters_spell_each_validator_once() {
+        let validators: Vec<ValidatorRef> = (0..5)
+            .map(|index| ValidatorRef {
+                index,
+                pubkey: format!("0xkey{index}"),
+            })
+            .collect();
+        assert_eq!(IdKind::Index.spell(&validators), ["0", "1", "2", "3", "4"]);
+        assert_eq!(
+            IdKind::Mixed.spell(&validators),
+            ["0", "0xkey1", "2", "0xkey3", "4"]
+        );
+        assert_eq!(IdKind::Pubkey.spell(&validators)[4], "0xkey4");
+        // Epoch 18's attestations are settled by the last slot of epoch 19.
+        assert_eq!(accounting_slot(18, 8), Some(159));
+        assert_eq!(accounting_slot(u64::MAX - 1, 8), None);
     }
 
     #[test]

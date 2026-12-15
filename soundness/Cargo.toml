@@ -1,0 +1,39 @@
+[package]
+name = "ethlambda-soundness"
+version = "0.0.0"
+edition = "2024"
+publish = false
+authors = ["LambdaClass"]
+license = "MIT"
+description = "Invariant registry, drift guard and planted-bug tooling for ethlambda's soundness checks"
+
+# Standalone workspace, like `fuzz/`: it keeps its own Cargo.lock, so it never
+# touches the root lockfile, and a root `cargo build` or `cargo test` never
+# compiles it. It depends on no ethlambda crate: every invariant's tests live in
+# the crate whose code they check (`#[cfg(test)]`), and this crate only reads
+# the registry, the tracked sources and the planted patches. The lockfile
+# started as a copy of the root one, so the crates both graphs share are pinned
+# at the root's versions (`scripts/check_lock_parity.py` keeps them there).
+[workspace]
+
+[lib]
+name = "ethlambda_soundness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "soundness-registry"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+toml = "0.8.23"
+
+# The root's `release-fast`, which `verify.sh` runs this crate under.
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = "line-tables-only"
+incremental = true
+debug-assertions = true
+overflow-checks = false

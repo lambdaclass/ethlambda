@@ -30,29 +30,53 @@
 //! abandon work its followers wait on. A guard dropped unanswered (a leader
 //! cancelled while still queued for its permit, or a task that panicked)
 //! removes the entry and closes the channel; each follower then goes round
-//! once more, and one of them leads.
+//! once more, and one of them leads. Going round does not restart the wait:
+//! a request's joins share one deadline, set when it first asked.
+//!
+//! Followers take no permit, but each holds a request open and a copy of the
+//! answer's channel, so they are bounded too: at most
+//! [`MAX_FOLLOWERS_PER_KEY`] wait on one key and [`MAX_FOLLOWERS`] on every
+//! key together. A request past either bound is a `503` at once, as one
+//! refused by a full gate is. Each follower's place is released by a guard
+//! however its wait ends (an answer, its deadline, or the request dropped).
 
 use std::{
     collections::{HashMap, VecDeque},
     hash::Hash,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
-use super::ApiError;
+use super::{ApiError, admission::Gate};
 
 /// What a flight publishes: `None` until the leader has an answer.
 type Answer<V> = Option<Result<V, ApiError>>;
 
-/// The flights under way, by key, each with the channel its answer is
-/// published on.
-type InFlight<K, V> = Mutex<HashMap<K, watch::Receiver<Answer<V>>>>;
+/// The flights under way, by key.
+type InFlight<K, V> = Mutex<HashMap<K, FlightEntry<V>>>;
+
+/// One flight under way: the channel its answer is published on, and how many
+/// followers wait on it.
+struct FlightEntry<V> {
+    answer: watch::Receiver<Answer<V>>,
+    followers: Arc<AtomicUsize>,
+}
 
 /// How many times a request joins a key's flight before giving up: its first
 /// try, and one more after a leader that left without answering.
 const MAX_JOINS: usize = 2;
+
+/// How many requests may wait on one key's flight at once.
+pub(crate) const MAX_FOLLOWERS_PER_KEY: usize = 256;
+
+/// How many requests may wait on any of one [`SingleFlight`]'s flights at
+/// once.
+pub(crate) const MAX_FOLLOWERS: usize = 1024;
 
 /// The `503` for a request that found no answer in time.
 fn busy() -> ApiError {
@@ -63,13 +87,15 @@ fn busy() -> ApiError {
 /// while it runs. See the module documentation.
 pub(crate) struct SingleFlight<K, V> {
     in_flight: Arc<InFlight<K, V>>,
+    /// How many followers wait on any flight, against `max_followers`.
+    followers: Arc<AtomicUsize>,
+    max_followers_per_key: usize,
+    max_followers: usize,
 }
 
 impl<K, V> Default for SingleFlight<K, V> {
     fn default() -> Self {
-        Self {
-            in_flight: Arc::new(Mutex::new(HashMap::new())),
-        }
+        Self::with_follower_limits(MAX_FOLLOWERS_PER_KEY, MAX_FOLLOWERS)
     }
 }
 
@@ -80,21 +106,58 @@ pub(crate) enum Joined<K: Eq + Hash, V> {
     Lead(Flight<K, V>),
     /// Another request leads: this one waits for its answer.
     Follow(Follower<V>),
+    /// Another request leads, and its flight, or every flight together,
+    /// already has as many followers as it admits.
+    Full,
+}
+
+impl<K, V> SingleFlight<K, V> {
+    /// A single flight admitting at most `per_key` followers on one key and
+    /// `total` on every key together.
+    pub(crate) fn with_follower_limits(per_key: usize, total: usize) -> Self {
+        Self {
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            followers: Arc::new(AtomicUsize::new(0)),
+            max_followers_per_key: per_key,
+            max_followers: total,
+        }
+    }
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> SingleFlight<K, V> {
     /// Joins `key`'s flight, or starts it. Looked up and registered under one
     /// hold of the lock, so two requests can never both lead one key.
+    ///
+    /// A follower's place is counted under the same hold, so the bounds are
+    /// never overshot: places are only taken under the lock, and giving one
+    /// back (from [`FollowerSlot`]'s drop, without it) only lowers a count.
     pub(crate) fn join(&self, key: K) -> Joined<K, V> {
         let mut in_flight = self
             .in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(answer) = in_flight.get(&key) {
-            return Joined::Follow(Follower(answer.clone()));
+        if let Some(entry) = in_flight.get(&key) {
+            let on_key = entry.followers.load(Ordering::Acquire);
+            let in_total = self.followers.load(Ordering::Acquire);
+            if on_key >= self.max_followers_per_key || in_total >= self.max_followers {
+                return Joined::Full;
+            }
+            entry.followers.fetch_add(1, Ordering::AcqRel);
+            self.followers.fetch_add(1, Ordering::AcqRel);
+            return Joined::Follow(Follower {
+                answer: entry.answer.clone(),
+                _slot: FollowerSlot {
+                    on_key: Arc::clone(&entry.followers),
+                    in_total: Arc::clone(&self.followers),
+                },
+            });
         }
         let (sender, answer) = watch::channel(None);
-        in_flight.insert(key.clone(), answer);
+        let entry = FlightEntry {
+            answer,
+            followers: Arc::new(AtomicUsize::new(0)),
+        };
+        in_flight.insert(key.clone(), entry);
         Joined::Lead(Flight {
             in_flight: Arc::clone(&self.in_flight),
             key,
@@ -104,8 +167,8 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlight<K, V> {
     }
 
     /// `key`'s value: `cached`'s when it has one, otherwise the answer of the
-    /// flight computing it, waited for as a follower for at most `max_wait`
-    /// (a `503` past it), or computed as its leader by `lead`.
+    /// flight computing it, waited for as a follower until `max_wait` after
+    /// this call (a `503` past it), or computed as its leader by `lead`.
     ///
     /// `lead` is handed the [`Flight`] and must answer through it (moving it
     /// into the blocking task that does the work, so the answer outlives this
@@ -113,7 +176,9 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlight<K, V> {
     /// `cached` is asked before each join and again on taking the lead, so
     /// an answer a flight cached just before it ended is taken rather than
     /// computed again. A follower whose leader left without answering joins
-    /// again, once.
+    /// again, once, waiting no later than the deadline its first join set. A
+    /// request finding the key's followers, or every key's, at their bound is
+    /// a `503` at once.
     pub(crate) async fn run<Lead, Fut>(
         &self,
         key: K,
@@ -125,6 +190,7 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlight<K, V> {
         Lead: FnOnce(Flight<K, V>) -> Fut,
         Fut: Future<Output = Result<V, ApiError>>,
     {
+        let deadline = deadline_after(max_wait);
         for _ in 0..MAX_JOINS {
             if let Some(value) = cached() {
                 return Ok(value);
@@ -137,11 +203,12 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlight<K, V> {
                     }
                     return lead(flight).await;
                 }
-                Joined::Follow(follower) => match follower.wait(max_wait).await {
+                Joined::Follow(follower) => match follower.wait(deadline).await {
                     Waited::Answered(answer) => return answer,
                     Waited::TimedOut => return Err(busy()),
                     Waited::Abandoned => continue,
                 },
+                Joined::Full => return Err(busy()),
             }
         }
         Err(busy())
@@ -155,6 +222,21 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlight<K, V> {
             .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
+
+    /// How many followers wait on any flight, for tests.
+    #[cfg(test)]
+    pub(crate) fn followers(&self) -> usize {
+        self.followers.load(Ordering::Acquire)
+    }
+}
+
+/// `max_wait` from now, or, for a wait too long to be represented, a deadline
+/// far enough away to never come (as tokio's own `sleep` takes one).
+fn deadline_after(max_wait: Duration) -> Instant {
+    const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
+    let now = Instant::now();
+    now.checked_add(max_wait)
+        .unwrap_or_else(|| now + FAR_FUTURE)
 }
 
 /// The leader's hold on its flight: answering through it, or dropping it
@@ -190,7 +272,7 @@ impl<K: Eq + Hash, V> Flight<K, V> {
         // anyway, so a removal can only ever take its own entry.
         let ours = in_flight
             .get(&self.key)
-            .is_some_and(|answer| answer.same_channel(&self.sender.subscribe()));
+            .is_some_and(|entry| entry.answer.same_channel(&self.sender.subscribe()));
         if ours {
             in_flight.remove(&self.key);
         }
@@ -206,8 +288,28 @@ impl<K: Eq + Hash, V> Drop for Flight<K, V> {
     }
 }
 
-/// A follower's wait for its leader's answer.
-pub(crate) struct Follower<V>(watch::Receiver<Answer<V>>);
+/// A follower's wait for its leader's answer, holding its place among the
+/// flight's followers until it is dropped.
+pub(crate) struct Follower<V> {
+    answer: watch::Receiver<Answer<V>>,
+    _slot: FollowerSlot,
+}
+
+/// A follower's place, counted on its flight and on its [`SingleFlight`],
+/// given back to both when it is dropped, however the wait ends. It holds the
+/// counters themselves, not the key, so the place it gives back is always its
+/// own flight's, even after a newer flight for the key has started.
+struct FollowerSlot {
+    on_key: Arc<AtomicUsize>,
+    in_total: Arc<AtomicUsize>,
+}
+
+impl Drop for FollowerSlot {
+    fn drop(&mut self) {
+        self.on_key.fetch_sub(1, Ordering::AcqRel);
+        self.in_total.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// How a follower's wait ended.
 pub(crate) enum Waited<V> {
@@ -218,9 +320,9 @@ pub(crate) enum Waited<V> {
 }
 
 impl<V: Clone> Follower<V> {
-    /// Waits at most `max_wait` for the leader's answer.
-    pub(crate) async fn wait(mut self, max_wait: Duration) -> Waited<V> {
-        match tokio::time::timeout(max_wait, self.0.wait_for(Option::is_some)).await {
+    /// Waits for the leader's answer until `deadline`.
+    pub(crate) async fn wait(mut self, deadline: Instant) -> Waited<V> {
+        match tokio::time::timeout_at(deadline, self.answer.wait_for(Option::is_some)).await {
             // Copied out at once: the borrow holds the channel's read lock.
             Ok(Ok(answer)) => match answer.clone() {
                 Some(answer) => Waited::Answered(answer),
@@ -233,23 +335,28 @@ impl<V: Clone> Follower<V> {
 }
 
 /// A least-recently-used map bounded by the total weight of its values (a
-/// count, with every weight one, or a byte budget).
+/// count, with every weight one, or a byte budget) and by how many entries it
+/// holds.
 ///
 /// For a handful to a few hundred entries: a lookup scans them, which at that
-/// size costs less than the requests it saves and needs no second index.
+/// size costs less than the requests it saves and needs no second index. The
+/// entry cap is what keeps the scan that short whatever the weights are.
 pub(crate) struct WeightedLru<K, V> {
     /// Least recently used first.
     entries: VecDeque<(K, V, usize)>,
     weight: usize,
     max_weight: usize,
+    max_entries: usize,
 }
 
 impl<K: PartialEq, V: Clone> WeightedLru<K, V> {
-    pub(crate) fn new(max_weight: usize) -> Self {
+    /// A map holding at most `max_weight` in total and `max_entries` entries.
+    pub(crate) fn new(max_weight: usize, max_entries: usize) -> Self {
         Self {
             entries: VecDeque::new(),
             weight: 0,
             max_weight,
+            max_entries,
         }
     }
 
@@ -262,25 +369,43 @@ impl<K: PartialEq, V: Clone> WeightedLru<K, V> {
         Some(value)
     }
 
-    /// Keeps `value` under `key`, weighing `weight`, replacing what `key`
-    /// held, and evicts the least recently used entries until the total fits
-    /// the budget. A value heavier than the whole budget is not kept.
+    /// Keeps `value` under `key`, weighing `weight` (at least one), replacing
+    /// what `key` held, and evicts the least recently used entries until both
+    /// the total weight and the entry count fit.
+    ///
+    /// A value heavier than the whole budget is not kept, and is refused
+    /// before anything is removed: what `key` held stays, as does every other
+    /// entry. A weight of zero counts as one, so weightless entries cannot
+    /// pile up past the budget, and the total is added with overflow checked,
+    /// so a weight near `usize::MAX` cannot wrap it below the budget.
     pub(crate) fn insert(&mut self, key: K, value: V, weight: usize) {
+        let weight = weight.max(1);
+        if weight > self.max_weight || self.max_entries == 0 {
+            return;
+        }
         if let Some(position) = self.entries.iter().position(|(held, ..)| *held == key)
             && let Some((_, _, replaced)) = self.entries.remove(position)
         {
             self.weight -= replaced;
         }
-        if weight > self.max_weight {
-            return;
-        }
-        while self.weight + weight > self.max_weight {
+        let total = loop {
+            let total = self
+                .weight
+                .checked_add(weight)
+                .filter(|total| *total <= self.max_weight);
+            if let Some(total) = total
+                && self.entries.len() < self.max_entries
+            {
+                break total;
+            }
+            // Empty, a weight within the budget always fits, so this only
+            // returns if that stops being true.
             let Some((_, _, evicted)) = self.entries.pop_front() else {
-                break;
+                return;
             };
             self.weight -= evicted;
-        }
-        self.weight += weight;
+        };
+        self.weight = total;
         self.entries.push_back((key, value, weight));
     }
 
@@ -294,6 +419,112 @@ impl<K: PartialEq, V: Clone> WeightedLru<K, V> {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+}
+
+/// Values that never change under their key, each computed once for every
+/// request that wants it at the same time, the last few kept up to a byte
+/// budget: a [`SingleFlight`] in front of a [`WeightedLru`].
+///
+/// What a response says about a value that can change (whether its block is
+/// finalized, say) is never part of it.
+pub(crate) struct SharedCache<K, V> {
+    kept: Mutex<WeightedLru<K, V>>,
+    flights: SingleFlight<K, V>,
+}
+
+impl<K, V> SharedCache<K, V>
+where
+    K: Eq + Hash + Clone + Send + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    /// A cache keeping at most `max_bytes` in at most `max_entries` values.
+    pub(crate) fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            kept: Mutex::new(WeightedLru::new(max_bytes, max_entries)),
+            flights: SingleFlight::default(),
+        }
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, WeightedLru<K, V>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `key`'s value, if it is kept.
+    pub(crate) fn cached(&self, key: &K) -> Option<V> {
+        self.kept().get(key)
+    }
+
+    /// Keeps a value found elsewhere than by [`Self::get_or_compute`].
+    pub(crate) fn keep(&self, key: K, value: V, bytes: usize) {
+        self.kept().insert(key, value, bytes);
+    }
+
+    /// `key`'s value: the kept one, the answer of whoever is computing it, or
+    /// `compute`'s own.
+    ///
+    /// `prepare` gathers what `compute` needs, taking whatever permits that
+    /// takes; `compute` then runs on the blocking pool under a permit of
+    /// `gate`, which moves into it with the flight, so it finishes and answers
+    /// the others even if this request goes away. Only the request leading
+    /// takes any permit. The others wait for its answer, an error included, at
+    /// most `max_wait`. The value is kept, weighing the bytes `compute` gives
+    /// it, before anyone is answered; an error is kept nowhere.
+    pub(crate) async fn get_or_compute<I, P, C>(
+        self: &Arc<Self>,
+        gate: &Gate,
+        max_wait: Duration,
+        key: K,
+        prepare: P,
+        compute: C,
+    ) -> Result<V, ApiError>
+    where
+        I: Send + 'static,
+        P: Future<Output = Result<I, ApiError>>,
+        C: FnOnce(I) -> Result<(V, usize), ApiError> + Send + 'static,
+    {
+        let lead = |flight: Flight<K, V>| async {
+            let admitted = async { Ok((prepare.await?, gate.enter().await?)) }.await;
+            let (input, permit) = match admitted {
+                Ok(admitted) => admitted,
+                Err(err) => {
+                    let err: ApiError = err;
+                    flight.publish(Err(err.clone()));
+                    return Err(err);
+                }
+            };
+            let cache = Arc::clone(self);
+            let key = key.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let answer = compute(input).map(|(value, bytes)| {
+                    cache.keep(key, value.clone(), bytes);
+                    value
+                });
+                flight.publish(answer.clone());
+                answer
+            })
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "A Beacon API blocking task failed");
+                ApiError::Internal("the request's work did not complete")
+            })?
+        };
+        self.flights
+            .run(key.clone(), max_wait, || self.cached(&key), lead)
+            .await
+    }
+
+    /// How many bytes are kept, for tests.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.kept().weight()
+    }
+
+    /// How many computations are under way, for tests.
+    #[cfg(test)]
+    pub(crate) fn flights(&self) -> usize {
+        self.flights.len()
     }
 }
 
@@ -507,7 +738,7 @@ mod tests {
 
     #[test]
     fn the_lru_evicts_the_least_recently_used_to_fit_its_budget() {
-        let mut lru = WeightedLru::new(10);
+        let mut lru = WeightedLru::new(10, usize::MAX);
         lru.insert(1, "a", 4);
         lru.insert(2, "b", 4);
         assert_eq!(lru.get(&1), Some("a"), "1 is now the most recent");
@@ -534,7 +765,7 @@ mod tests {
 
     #[test]
     fn a_count_bounded_lru_keeps_its_count() {
-        let mut lru = WeightedLru::new(4);
+        let mut lru = WeightedLru::new(4, 4);
         for key in 0..10u32 {
             lru.insert(key, key, 1);
             assert!(lru.len() <= 4);
@@ -542,5 +773,221 @@ mod tests {
         assert_eq!(lru.len(), 4);
         assert_eq!(lru.get(&5), None);
         assert_eq!(lru.get(&9), Some(9));
+    }
+
+    /// The bounds both halves of this module keep, whatever is asked of
+    /// them. The cache: a replacement too heavy for the budget leaves the old
+    /// value in place; weightless values count as one, so the entry cap and
+    /// the budget still hold; one insert evicts as many entries as it must,
+    /// oldest first; and weights near `usize::MAX` neither wrap the total
+    /// nor leave it over the budget. The flights: followers past the per-key
+    /// cap, or past the total cap, are refused at once, and a follower whose
+    /// wait ends gives its place back.
+    #[tokio::test]
+    async fn reward_cache_never_exceeds_its_byte_or_entry_budget() {
+        // A replacement heavier than the whole budget is refused before the
+        // entry it would replace is touched.
+        let mut lru = WeightedLru::new(10, 8);
+        lru.insert(1, "kept", 4);
+        lru.insert(1, "oversized", 11);
+        assert_eq!(lru.get(&1), Some("kept"), "the old value survives");
+        assert_eq!((lru.len(), lru.weight()), (1, 4));
+
+        // Zero weights count as one: the entry cap and the budget both hold.
+        let mut lru = WeightedLru::new(5, 3);
+        for key in 0..100u32 {
+            lru.insert(key, key, 0);
+            assert!(lru.len() <= 3 && lru.weight() <= 5, "after {key}");
+        }
+        assert_eq!((lru.len(), lru.weight()), (3, 3));
+        assert_eq!(lru.get(&96), None);
+        assert_eq!(lru.get(&97), Some(97));
+        let mut lru = WeightedLru::new(2, usize::MAX);
+        for key in 0..100u32 {
+            lru.insert(key, key, 0);
+        }
+        assert_eq!(
+            (lru.len(), lru.weight()),
+            (2, 2),
+            "the budget bounds them too"
+        );
+
+        // One insert evicts every entry it must, least recently used first,
+        // and no more.
+        let mut lru = WeightedLru::new(10, 8);
+        for key in 1..=5u32 {
+            lru.insert(key, key, 2);
+        }
+        assert_eq!(lru.get(&1), Some(1), "1 is now the most recent");
+        lru.insert(6, 6, 7);
+        for gone in [2, 3, 4, 5] {
+            assert_eq!(lru.get(&gone), None, "{gone} was evicted");
+        }
+        assert_eq!(lru.get(&1), Some(1));
+        assert_eq!(lru.get(&6), Some(6));
+        assert_eq!((lru.len(), lru.weight()), (2, 9));
+
+        // The entry cap evicts on its own, with weight to spare.
+        let mut lru = WeightedLru::new(usize::MAX, 2);
+        for key in 0..5u32 {
+            lru.insert(key, key, 1);
+        }
+        assert_eq!((lru.len(), lru.weight()), (2, 2));
+        assert_eq!(lru.get(&2), None);
+        assert_eq!(lru.get(&4), Some(4));
+
+        // Near `usize::MAX`: the total never wraps, so a second heavy value
+        // evicts the first rather than both staying.
+        let mut lru = WeightedLru::new(usize::MAX, 8);
+        lru.insert(1, 1, usize::MAX - 1);
+        lru.insert(2, 2, 5);
+        assert_eq!(lru.get(&1), None, "the heavy entry made room");
+        assert_eq!(lru.get(&2), Some(2));
+        assert_eq!((lru.len(), lru.weight()), (1, 5));
+        lru.insert(3, 3, usize::MAX);
+        assert_eq!(lru.get(&2), None);
+        assert_eq!(lru.get(&3), Some(3));
+        assert_eq!((lru.len(), lru.weight()), (1, usize::MAX));
+        lru.insert(3, 4, usize::MAX);
+        assert_eq!(lru.get(&3), Some(4), "replaced in place at the full budget");
+        assert_eq!((lru.len(), lru.weight()), (1, usize::MAX));
+
+        // Followers: two on one key fill its cap, three in all fill the
+        // total, and either way the next request is refused.
+        let flights = SingleFlight::<u32, u64>::with_follower_limits(2, 3);
+        let Joined::Lead(first) = flights.join(1) else {
+            panic!("the first join leads");
+        };
+        let Joined::Lead(second) = flights.join(2) else {
+            panic!("another key's first join leads");
+        };
+        let Joined::Follow(on_first_a) = flights.join(1) else {
+            panic!("a follower within the caps");
+        };
+        let Joined::Follow(on_first_b) = flights.join(1) else {
+            panic!("a follower within the caps");
+        };
+        assert!(matches!(flights.join(1), Joined::Full), "the key's cap");
+        let Joined::Follow(on_second) = flights.join(2) else {
+            panic!("a follower within the caps");
+        };
+        assert!(matches!(flights.join(2), Joined::Full), "the total cap");
+        assert_eq!(flights.followers(), 3);
+        let refused = tokio::time::timeout(
+            WAIT,
+            flights.run(2, WAIT, || None, |_| async { panic!("never led") }),
+        )
+        .await
+        .expect("refused at once, not after a wait");
+        assert!(matches!(refused, Err(ApiError::ServiceUnavailable(_))));
+
+        // A follower whose wait ends gives its place back.
+        let timed_out = on_first_a.wait(Instant::now()).await;
+        assert!(matches!(timed_out, Waited::TimedOut));
+        assert_eq!(flights.followers(), 2);
+        let Joined::Follow(again) = flights.join(2) else {
+            panic!("the freed place is taken");
+        };
+        first.publish(Ok(10));
+        second.publish(Ok(20));
+        let deadline = deadline_after(WAIT);
+        for (follower, expected) in [(on_first_b, 10), (on_second, 20), (again, 20)] {
+            let Waited::Answered(answer) = follower.wait(deadline).await else {
+                panic!("the leader answered");
+            };
+            assert_eq!(answer.unwrap(), expected);
+        }
+        assert_eq!(flights.followers(), 0, "every place was given back");
+        assert_eq!(flights.len(), 0);
+    }
+
+    /// A follower whose leader left without answering joins again, but no
+    /// later than the deadline its first join set: going round does not
+    /// start a fresh wait.
+    #[tokio::test]
+    async fn a_rejoining_follower_keeps_its_first_deadline() {
+        const MAX_WAIT: Duration = Duration::from_secs(1);
+        let flights = Arc::new(SingleFlight::<u32, u64>::default());
+        let Joined::Lead(abandoned) = flights.join(8) else {
+            panic!("the first join leads");
+        };
+        let started = std::time::Instant::now();
+        let follower = {
+            let flights = flights.clone();
+            tokio::spawn(async move {
+                let answer = flights
+                    .run(8, MAX_WAIT, || None, |_| async { panic!("never led") })
+                    .await;
+                (answer, started.elapsed())
+            })
+        };
+        until(|| flights.followers() == 1).await;
+        tokio::time::sleep(MAX_WAIT * 6 / 10).await;
+        // Within one poll of this task, so the follower can only rejoin once
+        // the new leader holds the key.
+        drop(abandoned);
+        let Joined::Lead(still_working) = flights.join(8) else {
+            panic!("the next join leads");
+        };
+        let (answer, waited) = follower.await.unwrap();
+        assert!(matches!(answer, Err(ApiError::ServiceUnavailable(_))));
+        assert!(
+            waited < MAX_WAIT * 14 / 10,
+            "waited {waited:?}: the rejoin restarted the wait"
+        );
+        assert!(
+            waited >= MAX_WAIT,
+            "gave up at {waited:?}, before its deadline"
+        );
+        drop(still_working);
+        assert_eq!(flights.followers(), 0);
+    }
+
+    /// A burst for one key prepares and computes once; the value is kept for
+    /// the next request, which takes no permit. An error is handed to everyone
+    /// waiting and kept for nobody.
+    #[tokio::test]
+    async fn a_shared_cache_computes_once_and_keeps_no_error() {
+        let cache = Arc::new(SharedCache::<u32, u64>::new(1024, 4));
+        let gate = Gate::new("test", 1, 0, WAIT);
+        let (prepared, computed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let ask = |key: u32, answer: Result<u64, ApiError>| {
+            let (cache, gate) = (cache.clone(), gate.clone());
+            let (prepared, computed) = (prepared.clone(), computed.clone());
+            async move {
+                let prepare = async {
+                    prepared.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(1)
+                };
+                let compute = move |input: u64| {
+                    computed.fetch_add(1, Ordering::SeqCst);
+                    answer.map(|answer| (answer + input, 100))
+                };
+                cache
+                    .get_or_compute(&gate, WAIT, key, prepare, compute)
+                    .await
+            }
+        };
+        let answers = futures_util::future::join_all((0..20).map(|_| ask(1, Ok(6)))).await;
+        assert!(answers.into_iter().all(|answer| answer.unwrap() == 7));
+        assert_eq!(prepared.load(Ordering::SeqCst), 1);
+        assert_eq!(computed.load(Ordering::SeqCst), 1);
+        assert_eq!((cache.bytes(), cache.flights()), (100, 0));
+
+        let held = gate.try_enter().unwrap();
+        assert_eq!(ask(1, Ok(0)).await.unwrap(), 7, "kept");
+        assert!(ask(2, Ok(0)).await.is_err(), "no permit to compute under");
+        drop(held);
+        let refused = || ask(3, Err(ApiError::NotFound("not yet")));
+        let answers = futures_util::future::join_all((0..5).map(|_| refused())).await;
+        assert!(
+            answers
+                .iter()
+                .all(|answer| matches!(answer, Err(ApiError::NotFound(_))))
+        );
+        assert_eq!(cache.cached(&3), None);
+        assert_eq!(ask(3, Ok(1)).await.unwrap(), 2, "asked again");
+        assert_eq!(cache.bytes(), 200);
     }
 }

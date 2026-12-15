@@ -21,6 +21,11 @@
 //! for a request. Concurrent requests for one state share one rebuild or
 //! advance: only the request leading it takes a reconstruction permit, so a
 //! burst for the new finalized state is one rebuild and no `503`s.
+//!
+//! Naming a state is usually a point read or two, done where the request is.
+//! What can be more (walking back over empty slots, decoding a block the
+//! summary index does not cover) runs on the blocking pool under the job gate,
+//! so a slow disk holds up that request and not the others on its thread.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -76,7 +81,11 @@ pub(crate) struct RpcStateCache {
 impl Default for RpcStateCache {
     fn default() -> Self {
         Self {
-            states: Mutex::new(WeightedLru::new(RPC_STATE_CACHE_CAPACITY)),
+            // Every state weighs one, so the count bounds both.
+            states: Mutex::new(WeightedLru::new(
+                RPC_STATE_CACHE_CAPACITY,
+                RPC_STATE_CACHE_CAPACITY,
+            )),
             flights: SingleFlight::default(),
         }
     }
@@ -278,21 +287,7 @@ pub(crate) async fn resolve(
     let location = locate(store, admission, id).await?;
     let state = match location.target_slot {
         None => base_state(store, admission, location.block_root).await?,
-        // A state already advanced and kept needs no base: looked up first,
-        // so an evicted base is not rebuilt only to find it.
-        Some(target) => {
-            let advanced = RpcStateKey {
-                block_root: location.block_root,
-                target_slot: Some(target),
-            };
-            match admission.states.cached(&advanced) {
-                Some(state) => state,
-                None => {
-                    let base = base_state(store, admission, location.block_root).await?;
-                    advance(store, admission, location.block_root, base, target).await?
-                }
-            }
-        }
+        Some(target) => state_at(store, admission, location.block_root, target).await?,
     };
     // Only a `0x` id needs the root now, to check the state is the one it
     // named; everyone else gets it from `canonical_state_root` if they ask.
@@ -319,26 +314,81 @@ pub(crate) async fn resolve(
         }
     };
 
-    let block_slot = store
-        .api_block_summary(&location.block_root)
-        .map_err(storage_failed)?
-        .ok_or(ApiError::NotFound("state not found"))?
-        .slot;
-    let finalized_slot = store.latest_finalized().map_err(storage_failed)?.slot;
-    let finalized = state.slot() <= finalized_slot
-        && store
-            .is_beacon_block_finalized(&location.block_root, block_slot)
-            .map_err(storage_failed)?;
+    let flags = state_flags(store, admission, location.block_root, state.slot()).await?;
     Ok(ResolvedState {
-        execution_optimistic: crate::shared::optimistic::block_is_optimistic(
-            store,
-            location.block_root,
-        ),
-        finalized,
+        execution_optimistic: flags.execution_optimistic,
+        finalized: flags.finalized,
         state,
         known_root,
         block_root: location.block_root,
     })
+}
+
+/// What a response about a state says of it besides its contents. Both change
+/// while the state does not, so they are read for each response and never kept
+/// with anything derived from the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StateFlags {
+    pub(crate) execution_optimistic: bool,
+    pub(crate) finalized: bool,
+}
+
+/// The flags of the state at `state_slot` whose latest block is `block_root`:
+/// finalized when that block is and the checkpoint has passed the state's own
+/// slot too.
+///
+/// Read on the blocking pool, all of it: the block's slot comes off its
+/// summary row, or its block decoded where none is indexed yet, and its
+/// finality and optimism are store reads that can decode blocks too.
+pub(crate) async fn state_flags(
+    store: &Store,
+    admission: &RpcAdmission,
+    block_root: H256,
+    state_slot: u64,
+) -> Result<StateFlags, ApiError> {
+    let reader = store.clone();
+    admission
+        .jobs
+        .run_blocking(move || {
+            let block_slot = reader
+                .api_block_summary(&block_root)
+                .map_err(storage_failed)?
+                .ok_or(ApiError::NotFound("state not found"))?
+                .slot;
+            let finalized_slot = reader.latest_finalized().map_err(storage_failed)?.slot;
+            let finalized = state_slot <= finalized_slot
+                && reader
+                    .is_beacon_block_finalized(&block_root, block_slot)
+                    .map_err(storage_failed)?;
+            Ok(StateFlags {
+                execution_optimistic: crate::shared::optimistic::block_is_optimistic(
+                    &reader, block_root,
+                ),
+                finalized,
+            })
+        })
+        .await?
+}
+
+/// The state of the block at `block_root`, advanced to `target` if it is not
+/// there already.
+pub(crate) async fn state_at(
+    store: &Store,
+    admission: &RpcAdmission,
+    block_root: H256,
+    target: u64,
+) -> Result<Arc<BeaconState>, ApiError> {
+    // A state already advanced and kept needs no base: looked up first, so an
+    // evicted base is not rebuilt only to find it.
+    let advanced = RpcStateKey {
+        block_root,
+        target_slot: Some(target),
+    };
+    if let Some(state) = admission.states.cached(&advanced) {
+        return Ok(state);
+    }
+    let base = base_state(store, admission, block_root).await?;
+    advance(store, admission, block_root, base, target).await
 }
 
 async fn locate(
@@ -349,7 +399,8 @@ async fn locate(
     match id {
         StateId::Head => {
             let (_slot, root) = store
-                .beacon_head()
+                .try_beacon_head()
+                .map_err(storage_failed)?
                 .ok_or(ApiError::NotFound("state not found"))?;
             Ok(Location {
                 block_root: root,
@@ -372,7 +423,11 @@ async fn locate(
             })
         }
         StateId::Genesis => {
-            let root = genesis_root(store)
+            let reader = store.clone();
+            let root = admission
+                .jobs
+                .run_blocking(move || genesis_root(&reader))
+                .await?
                 .map_err(not_found)?
                 .ok_or(ApiError::NotFound("state not found"))?;
             Ok(Location {
@@ -381,7 +436,11 @@ async fn locate(
                 expected_root: None,
             })
         }
-        StateId::Slot(slot) => slot_location(store, admission, slot).await,
+        StateId::Slot(slot) => Ok(Location {
+            block_root: canonical_block_before(store, admission, slot).await?,
+            target_slot: Some(slot),
+            expected_root: None,
+        }),
         StateId::Root(state_root) => {
             if let Some(location) = store
                 .api_state_location(&state_root)
@@ -398,22 +457,27 @@ async fn locate(
             let slot = canonical_slot_of_state_root(store, admission, state_root)
                 .await?
                 .ok_or(ApiError::NotFound("state not found"))?;
-            let mut location = slot_location(store, admission, slot).await?;
-            location.expected_root = Some(state_root);
-            Ok(location)
+            Ok(Location {
+                block_root: canonical_block_before(store, admission, slot).await?,
+                target_slot: Some(slot),
+                expected_root: Some(state_root),
+            })
         }
     }
 }
 
-/// The state at `slot` on the canonical chain: the latest canonical block at
-/// or before it, within [`max_advance_slots`], advanced to `slot`.
-async fn slot_location(
+/// The block whose state, advanced to `slot`, is the canonical chain's there:
+/// the latest canonical block at or before it, within [`max_advance_slots`].
+/// A `404` when there is none, and for a slot past the head's state, which the
+/// chain has not decided yet.
+pub(crate) async fn canonical_block_before(
     store: &Store,
     admission: &RpcAdmission,
     slot: u64,
-) -> Result<Location, ApiError> {
+) -> Result<H256, ApiError> {
     let (head_slot, head_root) = store
-        .beacon_head()
+        .try_beacon_head()
+        .map_err(storage_failed)?
         .ok_or(ApiError::NotFound("state not found"))?;
     if slot > head_slot {
         // The head's own state may sit past its block (an advanced anchor),
@@ -433,24 +497,29 @@ async fn slot_location(
             return Err(ApiError::NotFound("no state at a slot past the head"));
         }
     }
-    let floor = slot.saturating_sub(max_advance_slots());
-    for candidate in (floor..=slot).rev() {
-        let root = BlockId::Slot(candidate).resolve_beacon(store);
-        match root {
-            Ok(root) => {
-                return Ok(Location {
-                    block_root: root,
-                    target_slot: Some(slot),
-                    expected_root: None,
-                });
-            }
-            Err(IdError::NotFound) => continue,
-            Err(err) => return Err(not_found(err)),
-        }
+    // Most slots have a block, which is one read of the canonical index.
+    if let Some(root) = store.canonical_root_at_slot(slot).map_err(storage_failed)? {
+        return Ok(root);
     }
-    Err(ApiError::NotFound(
-        "no retained block within reach of the slot",
-    ))
+    // An empty one, or one the index does not cover, can take a read per slot
+    // and the decode of the checkpoints' blocks.
+    let reader = store.clone();
+    admission
+        .jobs
+        .run_blocking(move || {
+            let floor = slot.saturating_sub(max_advance_slots());
+            for candidate in (floor..=slot).rev() {
+                match BlockId::Slot(candidate).resolve_beacon(&reader) {
+                    Ok(root) => return Ok(root),
+                    Err(IdError::NotFound) => continue,
+                    Err(err) => return Err(not_found(err)),
+                }
+            }
+            Err(ApiError::NotFound(
+                "no retained block within reach of the slot",
+            ))
+        })
+        .await?
 }
 
 /// The slot whose canonical state has `state_root`, from the head state's
@@ -461,7 +530,7 @@ async fn canonical_slot_of_state_root(
     admission: &RpcAdmission,
     state_root: H256,
 ) -> Result<Option<u64>, ApiError> {
-    let Some((_slot, head_root)) = store.beacon_head() else {
+    let Some((_slot, head_root)) = store.try_beacon_head().map_err(storage_failed)? else {
         return Ok(None);
     };
     let head = base_state(store, admission, head_root).await?;
@@ -485,7 +554,7 @@ async fn canonical_slot_of_state_root(
 /// and kept by the API rather than the store (see [`RpcStateCache`]). A `404`
 /// when the block has no state on record (never imported, or pruned below
 /// finality).
-async fn base_state(
+pub(crate) async fn base_state(
     store: &Store,
     admission: &RpcAdmission,
     block_root: H256,

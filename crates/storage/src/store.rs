@@ -13,6 +13,7 @@ use crate::beacon_api_index::{ExecutionVerdict, ProposerTracking, StateLocation}
 use crate::committee_cache::CommitteeCache;
 use crate::error::Error;
 use crate::execution_optimistic::VerdictSource;
+use crate::light_client::LatestLightClientHandle;
 use crate::liveness::ObservedLiveness;
 use crate::pools::{AttestationPool, OperationPool};
 use crate::proto_array::{ProtoArray, ProtoArrayError, RebuildReason, WeightRules};
@@ -2157,6 +2158,94 @@ pub(crate) fn try_block_slot_in(
     })
 }
 
+/// The SSZ value the bootstrap path wrote under the `Metadata` key `key`, read
+/// through a view the caller already holds. An absent key is an error: every
+/// key read this way is written with the directory.
+fn metadata_in<T: SszDecode>(view: &dyn StorageReadView, key: &'static [u8]) -> Result<T, Error> {
+    let name = || std::str::from_utf8(key).unwrap_or("with a binary key");
+    view.read_with(Table::Metadata, key, |bytes| T::from_ssz_bytes(bytes).ok())
+        .map_err(Error::Storage)?
+        .ok_or_else(|| Error::MissingMetadata(name()))?
+        .ok_or_else(|| Error::CorruptMetadata(name()))
+}
+
+/// [`Store::latest_finalized`] through a view the caller already holds.
+pub(crate) fn finalized_checkpoint_in(view: &dyn StorageReadView) -> Result<Checkpoint, Error> {
+    metadata_in(view, KEY_LATEST_FINALIZED)
+}
+
+/// [`Store::canonical_root_at_slot`] through a view the caller already holds.
+pub(crate) fn canonical_root_in(
+    view: &dyn StorageReadView,
+    slot: u64,
+) -> Result<Option<H256>, Error> {
+    match view
+        .read_with(Table::BlockRoots, &encode_block_root_key(slot), |bytes| {
+            H256::from_ssz_bytes(bytes).ok()
+        })
+        .map_err(Error::Storage)?
+    {
+        Some(Some(root)) => Ok(Some(root)),
+        Some(None) => Err(Error::CorruptIndex(format!(
+            "canonical root at slot {slot}"
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// [`Store::has_admitted_block`] through a view the caller already holds.
+pub(crate) fn has_admitted_block_in(
+    view: &dyn StorageReadView,
+    chain: Chain,
+    root: &H256,
+) -> Result<bool, Error> {
+    if crate::beacon_api_index::is_indexed_in(view, root)? {
+        return Ok(true);
+    }
+    let Some(slot) = checked_block_slot_in(view, chain, root)? else {
+        return Ok(false);
+    };
+    let key = encode_slot_root_key(slot, root);
+    for table in [Table::LiveChain, Table::StateDiffs, Table::States] {
+        if view.contains(table, &key).map_err(Error::Storage)? {
+            return Ok(true);
+        }
+    }
+    let canonical = view
+        .read_with(Table::BlockRoots, &encode_block_root_key(slot), |bytes| {
+            bytes == root.0.as_slice()
+        })
+        .map_err(Error::Storage)?;
+    Ok(canonical.unwrap_or(false))
+}
+
+/// A beacon block's slot and parent root, read through `view` out of its
+/// `BlockHeaders` row without decoding it: the fields after
+/// [`try_peek_beacon_block_slot`]'s slot are the proposer index and then the
+/// parent root. `None` when no block is stored under `root`; a row that
+/// cannot name them is [`Error::CorruptBlock`].
+pub(crate) fn beacon_block_link_in(
+    view: &dyn StorageReadView,
+    root: &H256,
+) -> Result<Option<(u64, H256)>, Error> {
+    let peek = |value: &[u8]| {
+        let slot = try_peek_beacon_block_slot(value)?;
+        let ssz = value.get(1..)?;
+        let offset = u32::from_le_bytes(ssz.get(..4)?.try_into().ok()?) as usize;
+        let at = offset.checked_add(16)?;
+        let parent = ssz.get(at..at.checked_add(32)?)?;
+        Some((slot, H256(parent.try_into().ok()?)))
+    };
+    match view
+        .read_with(Table::BlockHeaders, &root.to_ssz(), peek)
+        .map_err(Error::Storage)?
+    {
+        Some(Some(link)) => Ok(Some(link)),
+        Some(None) => Err(Error::CorruptBlock(*root)),
+        None => Ok(None),
+    }
+}
+
 /// Fork choice store backed by a pluggable storage backend.
 ///
 /// The Store maintains all state required for fork choice and block processing:
@@ -2338,6 +2427,12 @@ pub struct Store {
     /// The chain's `genesis_validators_root`, read once from the anchor
     /// state and kept: it never changes for a directory's whole life.
     genesis_validators_root: Arc<std::sync::OnceLock<H256>>,
+    /// The latest light client updates, already encoded. See
+    /// [`Store::latest_light_client`].
+    pub(crate) latest_light_client: LatestLightClientHandle,
+    /// Held by whoever changes the light client rows. See
+    /// [`Store::light_client_writer`].
+    pub(crate) light_client_turn: Arc<Mutex<()>>,
 }
 
 /// A block's `(slot, parent_root, state_root)`, as [`Store::block_fields`]
@@ -3012,6 +3107,8 @@ impl Store {
                 NonZeroUsize::new(RECENT_STATE_LOCATIONS).expect("non-zero capacity"),
             ))),
             genesis_validators_root: Default::default(),
+            latest_light_client: Default::default(),
+            light_client_turn: Default::default(),
         }
     }
 
@@ -3074,19 +3171,18 @@ impl Store {
     /// Names the key on the way out: the lean and beacon paths seed different
     /// key sets, so an absent key means the wrong chain's accessor was reached
     /// on this store, and the key is what says which one.
-    pub(crate) fn get_metadata<T: SszDecode>(&self, key: &[u8]) -> T {
-        let view = self.backend.begin_read().expect("read view");
-        view.read_with(Table::Metadata, key, |bytes| {
-            T::from_ssz_bytes(bytes).expect("valid encoding")
-        })
-        .expect("read")
-        .unwrap_or_else(|| {
-            panic!(
-                "metadata key {:?} is absent on a {:?} store",
-                String::from_utf8_lossy(key),
-                self.chain
-            )
-        })
+    pub(crate) fn get_metadata<T: SszDecode>(&self, key: &'static [u8]) -> T {
+        self.try_get_metadata(key)
+            .unwrap_or_else(|err| panic!("{err} (a {:?} store)", self.chain))
+    }
+
+    /// [`Self::get_metadata`] for an accessor that returns a `Result`: a failed
+    /// read, a value that does not decode and a key that is absent are errors
+    /// for the caller to answer. The Beacon API answers them with a `500`,
+    /// where a panic would take the request's task down.
+    pub(crate) fn try_get_metadata<T: SszDecode>(&self, key: &'static [u8]) -> Result<T, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        metadata_in(view.as_ref(), key)
     }
 
     pub(crate) fn set_metadata<T: SszEncode>(&self, key: &[u8], value: &T) {
@@ -3126,7 +3222,7 @@ impl Store {
     /// wants the specification's number divides; see
     /// [`Self::ms_since_genesis`] for the callers that want an offset instead.
     pub fn time_ms(&self) -> Result<u64, Error> {
-        Ok(self.get_metadata(KEY_TIME))
+        self.try_get_metadata(KEY_TIME)
     }
 
     /// Sets the store clock. See [`Self::time_ms`] for the unit.
@@ -3288,14 +3384,14 @@ impl Store {
 
     /// Returns the current head block root.
     pub fn head(&self) -> Result<H256, Error> {
-        Ok(self.get_metadata(KEY_HEAD))
+        self.try_get_metadata(KEY_HEAD)
     }
 
     // ============ Safe Target ============
 
     /// Returns the safe target block root for attestations.
     pub fn safe_target(&self) -> Result<H256, Error> {
-        Ok(self.get_metadata(KEY_SAFE_TARGET))
+        self.try_get_metadata(KEY_SAFE_TARGET)
     }
 
     /// Sets the safe target block root.
@@ -3308,12 +3404,12 @@ impl Store {
 
     /// Returns the latest justified checkpoint.
     pub fn latest_justified(&self) -> Result<Checkpoint, Error> {
-        Ok(self.get_metadata(KEY_LATEST_JUSTIFIED))
+        self.try_get_metadata(KEY_LATEST_JUSTIFIED)
     }
 
     /// Returns the latest finalized checkpoint.
     pub fn latest_finalized(&self) -> Result<Checkpoint, Error> {
-        Ok(self.get_metadata(KEY_LATEST_FINALIZED))
+        self.try_get_metadata(KEY_LATEST_FINALIZED)
     }
 
     /// [`Store::latest_finalized`] for a caller that must not panic: `None`
@@ -3830,7 +3926,7 @@ impl Store {
     /// extend it with a root and so sort after it (see
     /// [`prune_old_block_proofs`](Self::prune_old_block_proofs)).
     pub fn prune_finalized_states(&mut self) -> Result<Option<Range<u64>>, Error> {
-        let watermark = self.states_pruned_below();
+        let watermark = self.states_pruned_below()?;
         let finalized = self.latest_finalized()?;
 
         // The checkpoint's slot is never below its block's, so if even that
@@ -3873,13 +3969,18 @@ impl Store {
 
     /// The slot below which finalized states have already been deleted; zero
     /// before the first prune.
-    fn states_pruned_below(&self) -> u64 {
-        let view = self.backend.begin_read().expect("read view");
-        view.read_with(Table::Metadata, KEY_STATES_PRUNED_BELOW, |bytes| {
-            u64::from_ssz_bytes(bytes).expect("valid states pruned below")
-        })
-        .expect("read")
-        .unwrap_or(0)
+    pub fn states_pruned_below(&self) -> Result<u64, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        match view
+            .read_with(Table::Metadata, KEY_STATES_PRUNED_BELOW, |bytes| {
+                u64::from_ssz_bytes(bytes).ok()
+            })
+            .map_err(Error::Storage)?
+        {
+            Some(Some(slot)) => Ok(slot),
+            Some(None) => Err(Error::CorruptMetadata("states_pruned_below")),
+            None => Ok(0),
+        }
     }
 
     /// The snapshot interval of the fork in force at `slot`.
@@ -4313,12 +4414,21 @@ impl Store {
     /// its root (see the `head_block_fields` field), so asking again while
     /// the head stays put costs the `KEY_HEAD` read alone.
     pub fn beacon_head(&self) -> Option<(u64, H256)> {
-        let root = self.head().expect("head block exists");
-        let fields = self.block_fields(&root)?;
+        self.try_beacon_head().expect("head block reads")
+    }
+
+    /// [`Self::beacon_head`] for a request path: a failed read and a block row
+    /// that does not decode are errors for the caller to answer (the Beacon
+    /// API's `500`), never a panic.
+    pub fn try_beacon_head(&self) -> Result<Option<(u64, H256)>, Error> {
+        let root = self.head()?;
+        let Some(fields) = self.try_block_fields(&root)? else {
+            return Ok(None);
+        };
         if self.chain == Chain::Beacon {
             *self.head_block_fields.lock().unwrap() = Some((root, fields));
         }
-        Some((fields.0, root))
+        Ok(Some((fields.0, root)))
     }
 
     /// `root`'s slot and parent root, without decoding its body.
@@ -4338,6 +4448,13 @@ impl Store {
     pub fn block_entry(&self, root: &H256) -> Option<(u64, H256)> {
         self.block_fields(root)
             .map(|(slot, parent_root, _)| (slot, parent_root))
+    }
+
+    /// [`Self::block_entry`] for a request path, with errors as
+    /// [`Self::try_beacon_head`] has them.
+    pub fn try_block_entry(&self, root: &H256) -> Result<Option<(u64, H256)>, Error> {
+        let fields = self.try_block_fields(root)?;
+        Ok(fields.map(|(slot, parent_root, _)| (slot, parent_root)))
     }
 
     /// `root`'s slot and state root, without decoding its body on lean.
@@ -4381,28 +4498,40 @@ impl Store {
     /// from the block row itself, never from an RPC index that could disagree
     /// with it.
     fn block_fields(&self, root: &H256) -> Option<BlockFields> {
+        self.try_block_fields(root).expect("block row reads")
+    }
+
+    /// [`Self::block_fields`], with a failed read as [`Error::Storage`] and a
+    /// row that does not decode as [`Error::CorruptBlock`].
+    fn try_block_fields(&self, root: &H256) -> Result<Option<BlockFields>, Error> {
         if self.chain == Chain::Beacon {
             let cached = *self.head_block_fields.lock().unwrap();
             if let Some((cached_root, fields)) = cached
                 && cached_root == *root
             {
-                return Some(fields);
+                return Ok(Some(fields));
             }
         }
-        let view = self.backend.begin_read().expect("read view");
-        view.read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
-            match self.chain {
-                Chain::Lean => {
-                    let header = BlockHeader::from_ssz_bytes(bytes).expect("valid header");
-                    (header.slot, header.parent_root, header.state_root)
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        let fields = view
+            .read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
+                match self.chain {
+                    Chain::Lean => {
+                        let header = BlockHeader::from_ssz_bytes(bytes).ok()?;
+                        Some((header.slot, header.parent_root, header.state_root))
+                    }
+                    Chain::Beacon => {
+                        let block = try_decode_beacon_block_value(bytes)?;
+                        Some((block.slot(), block.parent_root(), block.state_root()))
+                    }
                 }
-                Chain::Beacon => {
-                    let block = decode_beacon_block_value(bytes);
-                    (block.slot(), block.parent_root(), block.state_root())
-                }
-            }
-        })
-        .expect("read")
+            })
+            .map_err(Error::Storage)?;
+        match fields {
+            Some(Some(fields)) => Ok(Some(fields)),
+            Some(None) => Err(Error::CorruptBlock(*root)),
+            None => Ok(None),
+        }
     }
 
     /// Whether a block is stored under `root`.
@@ -4418,6 +4547,68 @@ impl Store {
         let view = self.backend.begin_read().map_err(Error::Storage)?;
         view.contains(Table::BlockHeaders, &root.to_ssz())
             .map_err(Error::Storage)
+    }
+
+    /// Whether the block stored under `root` was admitted to fork choice.
+    ///
+    /// [`Self::has_block`] answers for a parked block too:
+    /// [`Self::insert_pending_block`] writes the same row an import does, for a
+    /// block still waiting for its parent or its columns, whose state
+    /// transition has not run. It may be invalid, and may never be imported, so
+    /// nothing outside this node may be told it exists.
+    ///
+    /// Told apart by what only an import leaves behind: the Beacon API's
+    /// summary row, or, for a block imported before that index existed, what
+    /// its backfill goes by (a `LiveChain` entry, the canonical index naming
+    /// it, or a stored state). All of it is read through one view, since
+    /// opening a second while holding one can deadlock against a writer queued
+    /// between the two.
+    pub fn has_admitted_block(&self, root: &H256) -> Result<bool, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        has_admitted_block_in(view.as_ref(), self.chain, root)
+    }
+
+    /// The block stored under `root`, if it was admitted to fork choice: what a
+    /// request naming a block by root is answered from, where
+    /// [`Self::get_signed_block`] would hand out a parked one. See
+    /// [`Self::has_admitted_block`].
+    pub fn get_admitted_block(&self, root: &H256) -> Result<Option<SignedBeaconBlock>, Error> {
+        if !self.has_admitted_block(root)? {
+            return Ok(None);
+        }
+        self.get_signed_block(root)
+    }
+
+    /// [`Self::get_signed_block_raw_ssz`] of an admitted block, as
+    /// [`Self::get_admitted_block`] is of [`Self::get_signed_block`].
+    pub fn get_admitted_block_raw_ssz(
+        &self,
+        root: &H256,
+    ) -> Result<Option<(ForkName, Vec<u8>)>, Error> {
+        if !self.has_admitted_block(root)? {
+            return Ok(None);
+        }
+        self.get_signed_block_raw_ssz(root)
+    }
+
+    /// How long the SSZ of the admitted beacon block stored under `root` is,
+    /// without copying or decoding it: what a response carrying the block is
+    /// admitted by before any of it is built.
+    ///
+    /// `None` for a block parked before import as for one never stored, as
+    /// [`Self::get_admitted_block`] answers: a request about a parked block is
+    /// then refused the way an unknown root is, never by a gate that only a
+    /// long stored row reaches. Admission and length come out of one view.
+    pub fn admitted_block_ssz_len(&self, root: &H256) -> Result<Option<usize>, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        if !has_admitted_block_in(view.as_ref(), self.chain, root)? {
+            return Ok(None);
+        }
+        // One byte of the row is the fork's tag.
+        view.read_with(Table::BlockHeaders, &root.to_ssz(), |row| {
+            row.len().saturating_sub(1)
+        })
+        .map_err(Error::Storage)
     }
 
     /// Every stored beacon block as `root -> (slot, parent_root)`.
@@ -4675,18 +4866,46 @@ impl Store {
     /// treat `None` as "unknown" rather than "not canonical".
     pub fn canonical_root_at_slot(&self, slot: u64) -> Result<Option<H256>, Error> {
         let view = self.backend.begin_read().map_err(Error::Storage)?;
-        match view
-            .read_with(Table::BlockRoots, &encode_block_root_key(slot), |bytes| {
-                H256::from_ssz_bytes(bytes).ok()
-            })
-            .map_err(Error::Storage)?
-        {
-            Some(Some(root)) => Ok(Some(root)),
-            Some(None) => Err(Error::CorruptIndex(format!(
-                "canonical root at slot {slot}"
-            ))),
-            None => Ok(None),
+        canonical_root_in(view.as_ref(), slot)
+    }
+
+    /// The canonical blocks at the slots in `[from, until)`, as `(slot, root)`
+    /// in slot order, at most `limit` of them.
+    ///
+    /// One seek per block rather than a read per slot: the index has no row
+    /// for an empty slot, so a run of them costs nothing however long it is.
+    /// Read off one snapshot, so every block is of one branch.
+    pub fn canonical_blocks_in(
+        &self,
+        from: u64,
+        until: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, H256)>, Error> {
+        let view = self.backend.begin_snapshot_read().map_err(Error::Storage)?;
+        let mut blocks = Vec::new();
+        let mut next = from;
+        while next < until && blocks.len() < limit {
+            let Some((key, value)) = view
+                .first_at_or_after(Table::BlockRoots, &encode_block_root_key(next))
+                .map_err(Error::Storage)?
+            else {
+                break;
+            };
+            let slot = <[u8; 8]>::try_from(key.as_ref())
+                .map(u64::from_be_bytes)
+                .map_err(|_| Error::CorruptIndex("canonical root key".to_owned()))?;
+            if slot >= until {
+                break;
+            }
+            let root = H256::from_ssz_bytes(&value)
+                .map_err(|_| Error::CorruptIndex(format!("canonical root at slot {slot}")))?;
+            blocks.push((slot, root));
+            let Some(after) = slot.checked_add(1) else {
+                break;
+            };
+            next = after;
         }
+        Ok(blocks)
     }
 
     /// The lowest slot the canonical `BlockRoots` index has a row for, or
@@ -15299,7 +15518,7 @@ mod tests {
     mod beacon_api_index {
         use super::*;
         use crate::beacon_api_index::{
-            BackfillProgress, BlockSummary, ExecutionVerdict, PREFIX, StateLocation,
+            BackfillProgress, BlockStatus, BlockSummary, ExecutionVerdict, PREFIX, StateLocation,
             StateLocationKind,
         };
 
@@ -15313,6 +15532,202 @@ mod tests {
                 .delete_range(Table::Metadata, PREFIX, &end)
                 .expect("delete index rows");
             batch.commit().expect("commit");
+        }
+
+        /// A parked block has the same row an imported one has, and is told
+        /// apart by what only an import leaves: its summary row, or, in a
+        /// directory written before that index, each thing the backfill goes by.
+        #[test]
+        fn only_an_imported_block_is_admitted() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let mut store = beacon_test_store(Arc::clone(&backend));
+            let block = beacon_test_block(9, H256::repeat_byte(0xee));
+            let root = block.message_hash_tree_root();
+            assert!(!store.has_admitted_block(&root).unwrap(), "never stored");
+
+            store.insert_pending_block(root, block.clone()).unwrap();
+            assert!(store.has_block(&root), "parked blocks are stored");
+            assert!(!store.has_admitted_block(&root).unwrap());
+            assert_eq!(store.get_admitted_block(&root).unwrap(), None);
+            assert_eq!(store.get_admitted_block_raw_ssz(&root).unwrap(), None);
+            assert_eq!(store.admitted_block_ssz_len(&root).unwrap(), None);
+            assert_eq!(store.api_block_summary(&root).unwrap(), None);
+
+            store.insert_signed_block(root, block.clone()).unwrap();
+            assert!(store.has_admitted_block(&root).unwrap());
+            assert_eq!(
+                store.get_admitted_block(&root).unwrap(),
+                Some(block.clone())
+            );
+            assert_eq!(
+                store.get_admitted_block_raw_ssz(&root).unwrap(),
+                Some((block.fork_name(), block.to_ssz()))
+            );
+            assert_eq!(
+                store.admitted_block_ssz_len(&root).unwrap(),
+                Some(block.to_ssz().len())
+            );
+            assert!(store.api_block_summary(&root).unwrap().is_some());
+
+            // With the summary gone, its `LiveChain` entry still answers, and
+            // once finality pruned that, the canonical index or a state does.
+            forget_index(backend.as_ref());
+            assert!(store.has_admitted_block(&root).unwrap());
+            store.delete_live_chain_entries(&[(9, root)]);
+            assert!(!store.has_admitted_block(&root).unwrap());
+            for (table, key, value) in [
+                (Table::BlockRoots, encode_block_root_key(9), root.0.to_vec()),
+                (Table::StateDiffs, encode_slot_root_key(9, &root), vec![1]),
+                (Table::States, encode_slot_root_key(9, &root), vec![1]),
+            ] {
+                let write = |change: &dyn Fn(&mut dyn StorageWriteBatch)| {
+                    let mut batch = backend.begin_write().unwrap();
+                    change(batch.as_mut());
+                    batch.commit().unwrap();
+                };
+                write(&|batch| {
+                    batch
+                        .put_batch(table, vec![(key.clone(), value.clone())])
+                        .unwrap()
+                });
+                assert!(store.has_admitted_block(&root).unwrap(), "{table:?}");
+                write(&|batch| batch.delete_batch(table, vec![key.clone()]).unwrap());
+                assert!(!store.has_admitted_block(&root).unwrap(), "{table:?}");
+            }
+            // A sibling the canonical index names instead is no evidence.
+            let mut batch = backend.begin_write().unwrap();
+            let sibling = vec![(encode_block_root_key(9), vec![7; 32])];
+            batch.put_batch(Table::BlockRoots, sibling).unwrap();
+            batch.commit().unwrap();
+            assert!(!store.has_admitted_block(&root).unwrap());
+        }
+
+        /// The statuses of a list all describe one chain, even while the head
+        /// moves between two branches.
+        #[test]
+        fn block_statuses_never_mix_two_chains() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(Arc::clone(&backend));
+            let roots = insert_consistent_chain(&mut store, 1..=2, anchor);
+            let branch = |store: &mut Store, seed: u8| {
+                let SignedBeaconBlock::Phase0(mut block) = beacon_test_block(3, roots[1]) else {
+                    unreachable!("built as phase0")
+                };
+                block.message.proposer_index = seed.into();
+                let block = SignedBeaconBlock::Phase0(block);
+                let root = block.message_hash_tree_root();
+                store.insert_signed_block(root, block).unwrap();
+                root
+            };
+            let (left, right) = (branch(&mut store, 1), branch(&mut store, 2));
+            store
+                .update_checkpoints(ForkCheckpoints::new(
+                    left,
+                    None,
+                    Some(Checkpoint {
+                        root: roots[0],
+                        slot: 1,
+                    }),
+                ))
+                .unwrap();
+            let blocks = [(roots[0], 1), (roots[1], 2), (left, 3), (right, 3)];
+            let status = |canonical, finalized| BlockStatus {
+                canonical,
+                finalized,
+            };
+            assert_eq!(
+                store.beacon_block_statuses(&blocks).unwrap(),
+                [
+                    status(true, true),
+                    status(true, false),
+                    status(true, false),
+                    status(false, false)
+                ]
+            );
+
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let mut writer = store.clone();
+                let done = &done;
+                scope.spawn(move || {
+                    for turn in 0..500 {
+                        let head = if turn % 2 == 0 { right } else { left };
+                        writer
+                            .update_checkpoints(ForkCheckpoints::head_only(head))
+                            .unwrap();
+                    }
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                });
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let statuses = store.beacon_block_statuses(&blocks).unwrap();
+                    assert_ne!(statuses[2].canonical, statuses[3].canonical);
+                }
+            });
+        }
+
+        /// The accessors that return a `Result` return one for a row that is
+        /// missing or does not decode, where they used to panic.
+        #[test]
+        fn unreadable_metadata_is_an_error_and_not_a_panic() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let store = beacon_test_store(Arc::clone(&backend));
+            type Read = fn(&Store) -> Result<(), Error>;
+            let reads: [(&[u8], Read); 5] = [
+                (KEY_TIME, |store| store.time_ms().map(drop)),
+                (KEY_HEAD, |store| store.head().map(drop)),
+                (KEY_HEAD, |store| store.try_beacon_head().map(drop)),
+                (KEY_LATEST_JUSTIFIED, |store| {
+                    store.latest_justified().map(drop)
+                }),
+                (KEY_LATEST_FINALIZED, |store| {
+                    store.latest_finalized().map(drop)
+                }),
+            ];
+            for (key, read) in reads {
+                let held = backend
+                    .begin_read()
+                    .unwrap()
+                    .get(Table::Metadata, key)
+                    .unwrap()
+                    .expect("written at bootstrap");
+                let write = |value: Vec<u8>| {
+                    let mut batch = backend.begin_write().unwrap();
+                    batch
+                        .put_batch(Table::Metadata, vec![(key.to_vec(), value)])
+                        .unwrap();
+                    batch.commit().unwrap();
+                };
+                write(vec![1; held.len() + 1]);
+                assert!(matches!(read(&store), Err(Error::CorruptMetadata(_))));
+                let mut batch = backend.begin_write().unwrap();
+                batch
+                    .delete_batch(Table::Metadata, vec![key.to_vec()])
+                    .unwrap();
+                batch.commit().unwrap();
+                assert!(matches!(read(&store), Err(Error::MissingMetadata(_))));
+                write(held);
+            }
+        }
+
+        /// A block row that does not decode is an error for a request path, and
+        /// a head naming no stored block is an absence.
+        #[test]
+        fn the_heads_block_row_is_read_without_a_panic() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let mut store = beacon_test_store(Arc::clone(&backend));
+            assert_eq!(store.try_beacon_head().unwrap(), None, "no block row yet");
+            let roots = insert_consistent_chain(&mut store, 1..=1, H256::ZERO);
+            store.set_metadata(KEY_HEAD, &roots[0]);
+            let mut batch = backend.begin_write().unwrap();
+            let corrupt = vec![(roots[0].to_ssz(), vec![0xff; 4])];
+            batch.put_batch(Table::BlockHeaders, corrupt).unwrap();
+            batch.commit().unwrap();
+            assert!(matches!(
+                store.try_beacon_head(),
+                Err(Error::CorruptBlock(root)) if root == roots[0]
+            ));
+            assert!(store.try_block_entry(&roots[0]).is_err());
+            assert!(store.has_admitted_block(&roots[0]).is_ok(), "never panics");
         }
 
         #[test]
@@ -15727,6 +16142,124 @@ mod tests {
             assert!(store.is_beacon_block_finalized(&roots[2], 3).unwrap());
             assert!(!store.is_beacon_block_finalized(&sibling_root, 2).unwrap());
             assert!(!store.is_beacon_block_finalized(&roots[3], 4).unwrap());
+        }
+
+        /// A summary row naming its own block as parent, met while the
+        /// finalized chain is walked because the head is not on it yet, is a
+        /// corrupt index: an error at once, not a walk that never ends.
+        #[test]
+        fn a_self_parent_link_ends_the_finalized_walk_with_an_error() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(Arc::clone(&backend));
+            let head_branch = insert_consistent_chain(&mut store, 1..=4, anchor);
+            let mut finalized_branch = Vec::new();
+            let mut parent = head_branch[0];
+            for slot in 2..=4 {
+                let mut block = beacon_test_block(slot, parent);
+                if let SignedBeaconBlock::Phase0(block) = &mut block {
+                    block.message.proposer_index = 9;
+                }
+                parent = block.message_hash_tree_root();
+                store.insert_signed_block(parent, block).unwrap();
+                finalized_branch.push(parent);
+            }
+            let finalized = Checkpoint {
+                root: parent,
+                slot: 4,
+            };
+            store
+                .update_checkpoints(ForkCheckpoints::new(head_branch[3], None, Some(finalized)))
+                .unwrap();
+            let shared = head_branch[0];
+            assert!(store.is_beacon_block_finalized(&shared, 1).unwrap());
+
+            // The finalized block's parent, at slot 3, above the slot asked
+            // about, now names itself as its parent.
+            let looping = finalized_branch[1];
+            let summary =
+                crate::beacon_api_index::block_entries(&looping, &beacon_test_block(3, looping))
+                    .into_iter()
+                    .next()
+                    .expect("the summary row comes first");
+            let mut batch = backend.begin_write().unwrap();
+            batch.put_batch(Table::Metadata, vec![summary]).unwrap();
+            batch.commit().unwrap();
+
+            let (answered, answer) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let outcome = (
+                    store.is_beacon_block_finalized(&shared, 1),
+                    store.beacon_block_statuses(&[(shared, 1)]),
+                );
+                let _ = answered.send(outcome);
+            });
+            let (finalized, statuses) = answer
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the walk ends");
+            assert!(
+                matches!(finalized, Err(Error::CorruptIndex(_))),
+                "{finalized:?}"
+            );
+            assert!(
+                matches!(statuses, Err(Error::CorruptIndex(_))),
+                "{statuses:?}"
+            );
+        }
+
+        /// The finalized chain is walked over the block rows alone when no
+        /// summary is indexed, right after finality moved to a branch the head
+        /// is not on yet: the same answers as with the index, and the parent
+        /// read off a row is the block's own, in every shape of block.
+        #[test]
+        fn the_finalized_chain_is_walked_without_an_index() {
+            let backend = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(backend.clone());
+            let head_branch = insert_consistent_chain(&mut store, 1..=4, anchor);
+            let mut finalized_branch = Vec::new();
+            let mut parent = head_branch[0];
+            for slot in 2..=4 {
+                let mut block = beacon_test_block(slot, parent);
+                if let SignedBeaconBlock::Phase0(block) = &mut block {
+                    block.message.proposer_index = 9;
+                }
+                parent = block.message_hash_tree_root();
+                store.insert_signed_block(parent, block).unwrap();
+                finalized_branch.push(parent);
+            }
+            let finalized = Checkpoint {
+                root: parent,
+                slot: 4,
+            };
+            store
+                .update_checkpoints(ForkCheckpoints::new(head_branch[3], None, Some(finalized)))
+                .unwrap();
+            let check = |store: &Store| {
+                for (slot, root) in (2..=4).zip(&finalized_branch) {
+                    assert!(store.is_beacon_block_finalized(root, slot).unwrap());
+                }
+                for (slot, root) in (1..=4).zip(&head_branch) {
+                    let shared = slot == 1;
+                    assert_eq!(store.is_beacon_block_finalized(root, slot).unwrap(), shared);
+                }
+            };
+            check(&store);
+            forget_index(backend.as_ref());
+            assert_eq!(store.api_indexed_block_summary(&parent).unwrap(), None);
+            check(&store);
+
+            let named = H256::repeat_byte(0x5a);
+            for block in [beacon_test_block(7, named), gloas_test_block(8, named)] {
+                let root = block.message_hash_tree_root();
+                let slot = block.slot();
+                store.insert_signed_block(root, block).unwrap();
+                let view = backend.begin_read().unwrap();
+                assert_eq!(
+                    beacon_block_link_in(view.as_ref(), &root).unwrap(),
+                    Some((slot, named))
+                );
+            }
+            let view = backend.begin_read().unwrap();
+            assert_eq!(beacon_block_link_in(view.as_ref(), &named).unwrap(), None);
         }
 
         /// A `VALID` record survives the `NOT_VALIDATED` a restart reseeds,

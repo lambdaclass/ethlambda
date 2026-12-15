@@ -1,0 +1,81 @@
+# The reviewed `unsafe` in the tracked Rust sources: how many `unsafe` keyword
+# tokens each file holds, and why. `tests/drift_guard.rs` counts them with a
+# lexer that skips comments, strings and character literals (so "judged this
+# block unsafe" in a log line is not one), and fails on any file whose count
+# differs from this list: a new `unsafe` needs a reviewed entry here, and a
+# removed one needs its entry lowered.
+#
+# Regenerate the counts with
+#   cargo run --locked --manifest-path soundness/Cargo.toml --profile release-fast \
+#     --bin soundness-registry -- unsafe-scan
+# and review every changed line before committing it.
+
+[[file]]
+path = "bin/ethlambda/src/benchmark/import/process.rs"
+count = 1
+reason = "getrusage FFI for the import benchmark's resource report"
+
+[[file]]
+path = "bin/ethlambda/src/fd_limit.rs"
+count = 2
+reason = "sysctl/getrlimit/setrlimit FFI to raise RLIMIT_NOFILE at startup (macOS and Linux arms)"
+
+[[file]]
+path = "bin/ethlambda/src/main.rs"
+count = 2
+reason = "#[unsafe(export_name = \"malloc_conf\")] for jemalloc's profiling configuration, and gethostname FFI"
+
+[[file]]
+path = "bin/ethlambda/tests/shutdown.rs"
+count = 1
+reason = "test only: kill(2) to send SIGTERM to the spawned node"
+
+[[file]]
+path = "crates/common/types/tests/tree_bench.rs"
+count = 7
+reason = "test only: a counting GlobalAlloc wrapper around System"
+
+[[file]]
+path = "crates/net/p2p/src/req_resp/encoding.rs"
+count = 7
+reason = "test only (#[cfg(test)]): an allocation-probe GlobalAlloc wrapper around System"
+
+[[file]]
+path = "crates/net/rpc/src/heap_profiling.rs"
+count = 2
+reason = "jemalloc mallctl raw read of opt.prof and write of prof.dump"
+
+[[file]]
+path = "crates/validator/src/attestation.rs"
+count = 1
+reason = "test only: geteuid to skip a permission test under root"
+
+[[file]]
+path = "crates/validator/src/client_health.rs"
+count = 1
+reason = "test only: geteuid to skip a permission test under root"
+
+[[file]]
+path = "crates/validator/src/graffiti_file.rs"
+count = 1
+reason = "test only: mkfifo to build a FIFO the graffiti reader must refuse"
+
+[[file]]
+path = "crates/validator/src/http_api/proposer.rs"
+count = 1
+reason = "test only: geteuid to skip a permission test under root"
+
+[[file]]
+path = "crates/validator/src/secure_fs.rs"
+count = 1
+reason = "fsync of the directory descriptor after an atomic replace (durability of slashing protection and keys)"
+
+[[file]]
+path = "crates/validator/src/slashing_protection/mod.rs"
+count = 1
+reason = "test only: geteuid to skip a permission test under root"
+
+[[file]]
+path = "shadow/quinn-udp-patch/src/fallback.rs"
+count = 1
+reason = "shadow simulator build only: reinterpret IoSliceMut as socket2::MaybeUninitSlice (same layout) for recv_from_vectored"

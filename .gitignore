@@ -25,6 +25,9 @@ target
 
 /target
 
+# Where soundness/planted/run.sh builds its patched trees
+/target-planted
+
 # Used by makefile to run local devnets
 /lean-quickstart
 

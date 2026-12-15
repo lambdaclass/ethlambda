@@ -1080,9 +1080,8 @@ Each check is also logged, at info when canonical and at warn otherwise.
 
 These series count what the client attempted, not what the chain did with it:
 an accepted attestation that was never included, or was included with the wrong
-head, reads `published`. That answer needs the standard rewards endpoints
-(`/eth/v1/beacon/rewards/attestations/{epoch}`), which ethlambda's beacon node
-does not serve yet.
+head, reads `published`. That answer is in the standard rewards endpoints
+(`/eth/v1/beacon/rewards/attestations/{epoch}`; see [`rpc.md`](./rpc.md#rewards)).
 
 The same cap governs the log. When the first outcome of an epoch is recorded,
 every earlier epoch is summarized at info: one `Validator epoch summary` line
