@@ -395,7 +395,7 @@ The leak flag is read once per step rather than once per validator, which fails
 some states the specification accepts; see
 [Spec Deviations](spec_deviations.md#the-inactivity-leak-check-runs-once-per-epoch-step-not-once-per-validator).
 
-Electra and fulu go further (`stf::epoch::single_pass`): steps 2-9 (inactivity,
+Electra, fulu and gloas go further (`stf::epoch::single_pass`): steps 2-9 (inactivity,
 rewards, registry updates, slashings, pending deposits, effective-balance
 updates) run in one loop over the registry, each validator on a local copy, with
 the changes written back afterwards. What depends on more than one validator is
@@ -403,10 +403,23 @@ handled outside the loop: the exit-churn cursor is advanced locally in index
 order, the pending-deposit queue is planned before the loop (top-ups of existing
 validators inside it, deposits that create validators after it), and pending
 consolidations run after it, with the effective-balance update of every
-validator they name deferred until they are done. The genesis epoch and states
+validator they name deferred until they are done. Gloas differs twice: ejections
+and deposits spend separate churn limits (EIP-8061), and its builder payments
+(EIP-7732) are settled between the consolidations and the effective-balance
+updates, against the total active balance scanned before the loop, since the
+loop has applied most of those updates by then. The genesis epoch and states
 whose registry-sized lists differ in length fall back to the step-by-step path.
 The debug oracle runs the specification-shaped steps on a clone and asserts the
 two full states hash equal.
+
+Gloas's `process_ptc_window` fills an epoch decided by the block at the state's
+own slot, which the state cannot name yet, so `CommitteeCache` cannot key that
+epoch's shuffle: the step builds its committees itself, once for all its slots,
+rather than through the cache, which would rebuild the shuffle for each one. It
+reads effective balances from one walk of the registry. The balance-weighted
+draw behind it, the proposer lookahead and the sync committee
+(`compute_balance_weighted_selection`) reads the effective balance of only the
+candidates it visits, after checking that every candidate is in the registry.
 
 ### Participation lists and pending deposits
 
