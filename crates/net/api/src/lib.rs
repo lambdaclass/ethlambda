@@ -383,7 +383,8 @@ pub trait P2PToBlockChain: Send + Sync {
     fn new_proposer_preferences(&self, proposal_slot: u64) -> Result<(), ActorError>;
     /// A PQ aggregate that passed gossip validation (its aggregator's XMSS
     /// signature and its STARK proof included), as the vote it carries and
-    /// the attesting indices validation resolved: what fork choice applies.
+    /// the attesting indices validation resolved for fork choice, by the
+    /// committees of the vote's own branch: what fork choice applies.
     /// Not the aggregate itself, whose proof and leanXMSS signature nothing
     /// past gossip reads.
     fn new_pq_aggregate(
@@ -465,7 +466,8 @@ pub enum PqGossipObject {
         attestation: Box<PqSingleAttestation>,
     },
     /// For `beacon_aggregate_and_proof`, with the attesting indices
-    /// validation resolved, which fork choice applies.
+    /// validation resolved, which fork choice applies, in committee order:
+    /// the order the proof pairs their signatures with keys in.
     ///
     /// `handoff` is the `pq` measurement family's reading of the moment the
     /// caller gave the aggregate up for publication, before this message
@@ -527,8 +529,12 @@ pub trait RpcToP2P: Send + Sync {
     fn publish_pq_gossip(&self, object: PqGossipObject) -> Result<(), ActorError>;
     /// Broadcast one of a validator client's PQ aggregates over Waggle rather
     /// than gossipsub: its signed header and the proof the header commits to,
-    /// both already checked by the caller, with the committee and attesters
-    /// those checks resolved. The network splits the proof into chunks for
+    /// both already checked by the caller, with the committee and its
+    /// `signers` those checks resolved, in committee order (the order the
+    /// proof pairs their signatures with keys in), and the `voters` fork
+    /// choice counts the vote
+    /// for, which the target checkpoint's state names and the attesters need
+    /// not be. The network splits the proof into chunks for
     /// the aggregate topic's dissemination service, and hands the aggregate to
     /// the chain actor as [`Self::publish_pq_gossip`] does. `handoff` is when
     /// the caller let go of the whole aggregate, for telemetry's publication
@@ -537,7 +543,8 @@ pub trait RpcToP2P: Send + Sync {
         &self,
         aggregate: SignedPqAggregate,
         committee_index: u64,
-        attesting_indices: Vec<ValidatorIndex>,
+        signers: Vec<ValidatorIndex>,
+        voters: Vec<ValidatorIndex>,
         handoff: Option<Point>,
     ) -> Result<(), ActorError>;
     /// Join attestation subnets a validator client's aggregators need, each

@@ -685,6 +685,7 @@ mod tests {
             },
             committee_index: 0,
             attesting_indices: Vec::new(),
+            signers: Vec::new(),
             proof: Default::default(),
         })
     }
@@ -891,6 +892,7 @@ mod tests {
         }
         let mut committee_bits = pq::CommitteeBits::new();
         committee_bits.set(committee as usize, true).unwrap();
+        let signers = members.clone();
         let mut attesting_indices = members;
         attesting_indices.sort_unstable();
         PooledPqAggregate {
@@ -901,6 +903,7 @@ mod tests {
             },
             committee_index: committee,
             attesting_indices,
+            signers,
             proof: vec![committee as u8; 4].try_into().unwrap(),
         }
     }

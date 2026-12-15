@@ -171,16 +171,19 @@ Validation is split as the EIP splits it:
 
 - **The header**, when it arrives with a chunk (`gossip::pq::aggregate_header_checks`):
   the slot's window, one committee, the bits' length, the aggregator's seat in
-  the aggregation committee and its signature over the header. An invalid
-  header costs its sender a penalty; a valid one lets the node keep and
-  forward the aggregate's chunks. The committees come from the vote block's
-  state when the node has it and from the head's otherwise, so a header ahead
-  of its block is still forwarded.
+  the aggregation committee and its signature over the header. A
+  fork-independent violation costs its sender a penalty; a valid header
+  lets the node keep and forward the aggregate's chunks. The committee,
+  its aggregators and their keys come from the head's state, as in
+  consensus-specs' `beacon_aggregate_and_proof`, so a header ahead of its
+  vote block is still forwarded.
 - **The aggregate**, once all 64 chunks are held (`aggregate_completion_checks`):
   the seen cache, the vote block, its ancestry and payload status, and the
   proof. Nobody is penalized for an aggregate that fails here, since every
   chunk of it matched its signed header. One whose vote block is not imported
-  yet is checked again, up to five times 500 ms apart.
+  yet is checked again, up to five times 500 ms apart. Completion resolves
+  fork-choice voters against the target checkpoint's cached state, falling
+  back to the vote block's state.
 
 A peer sends one aggregate per slot and aggregator, the EIP's `[REJECT]` of a
 second `AggregateID`: the service remembers the first one each peer sent a
@@ -192,10 +195,17 @@ ignored but for that: the aggregate it names is remembered too. The node
 keeps to the rule itself: once it holds the header of an aggregate, it sends
 nothing about that aggregate to the peers that sent it another one of the
 slot and aggregator, before or after it came to hold the header, since it
-may have asked them for chunks of theirs. The one
-deliberate departure from the EIP's penalties is an aggregate whose
-aggregator is not eligible, which is dropped without one (peers on another
-fork see other aggregators).
+may have asked them for chunks of theirs. The deliberate departure from
+the EIP's penalties is to ignore fork-dependent header mismatches without
+penalizing the peer: a committee index within the preset ceiling when
+`X_COMMITTEE_COUNTS` does not fix the count, a committee bit length within
+preset bounds, aggregator membership, or an aggregator signature before
+the PQ upgrade is finalized. Violations of preset ceilings or fixed
+committee-count bounds, and bad signatures after finalization, penalize
+the sender per EIP-8529.
+
+EIP-8529 frame size bounds include the unsigned varint length prefix;
+non-canonical or overflowing prefixes are rejected.
 
 An accepted aggregate goes to the pool block production packs from and to
 fork choice, as an accepted gossip aggregate did.

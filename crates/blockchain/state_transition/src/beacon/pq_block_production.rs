@@ -19,13 +19,15 @@ use crate::beacon::containers::{BeaconState, gloas, pq};
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::gloas_block_production::GloasPayloadInputs;
 use crate::beacon::helpers::accessors::{
-    ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, get_beacon_proposer_index,
-    get_block_root, get_current_epoch, get_previous_epoch, get_randao_mix,
+    ActiveBalanceCache, CommitteeCache, CommitteeCacheExt as _, PubkeyIndexCache,
+    get_beacon_proposer_index, get_block_root, get_current_epoch, get_previous_epoch,
+    get_randao_mix,
 };
 use crate::beacon::helpers::gloas::{get_attestation_participation_flag_indices, gloas_state_ref};
 use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::helpers::pq::{
-    AggregateStatement, get_attestation_statements, get_attesting_indices, get_committee_indices,
+    AggregateStatement, get_attestation_signers, get_attestation_statements, get_attesting_indices,
+    get_committee_indices,
 };
 use crate::beacon::preset;
 use crate::beacon::primitives::{
@@ -410,10 +412,14 @@ struct DataGroup {
 /// least `MIN_ATTESTATION_INCLUSION_DELAY_PQ` after its own slot, targeting
 /// the current or previous epoch, sourced from the justified checkpoint that
 /// target implies, a payload vote of `0` or `1` and `0` for its own slot's
-/// block), whose target root is this chain's, and whose committee here names
-/// exactly the attesters it was validated with: a proof proves a fixed signer
-/// set, so an aggregate read against another branch's committees would fail
-/// `process_stark` for the whole block.
+/// block), whose target root is this chain's, and whose committee here exists,
+/// is as long as its bits, and names exactly the attesters it was validated
+/// with, in the order its proof pairs their signatures with keys: a proof
+/// proves a fixed signer list, so an aggregate read against another branch's
+/// committees would fail `process_stark` for the whole block, as bits of
+/// another length fail `process_attestation` even where they name the same
+/// attesters, and a committee holding them in another order pairs them
+/// otherwise.
 ///
 /// Aggregates sharing data become one attestation over their committees
 /// (`compute_on_chain_aggregate`). Up to `MAX_ATTESTATIONS_PQ` are taken
@@ -447,9 +453,26 @@ pub fn select_pq_attestations(
         if !includable {
             continue;
         }
+        // An index past the slot's committees would be read as a committee of
+        // a later slot, so it is checked on its own.
+        let epoch_committees = committees.committees(state, target_epoch);
+        let fits_committee = candidate.committee_index < epoch_committees.committees_per_slot()
+            && epoch_committees
+                .committee(data.slot, candidate.committee_index)
+                .is_ok_and(|committee| {
+                    committee.len() == candidate.attestation.aggregation_bits.len()
+                });
+        if !fits_committee {
+            continue;
+        }
         let same_signers = get_attesting_indices(state, &candidate.attestation, committees)
             .is_ok_and(|indices| indices == candidate.attesting_indices);
         if !same_signers {
+            continue;
+        }
+        let same_order = get_attestation_signers(state, &candidate.attestation, committees)
+            .is_ok_and(|signers| signers.concat() == candidate.signers);
+        if !same_order {
             continue;
         }
         // Errs on a same-slot vote for the payload, which `process_attestation`
@@ -546,7 +569,7 @@ mod tests {
     use super::*;
     use crate::beacon::containers::shared::{AttestationData, Checkpoint};
     use crate::beacon::fork::ForkName;
-    use crate::beacon::helpers::accessors::{CommitteeCacheExt as _, get_block_root_at_slot};
+    use crate::beacon::helpers::accessors::get_block_root_at_slot;
     use crate::beacon::helpers::test_state::with_validators_at;
     use crate::beacon::primitives::Slot;
     use ethlambda_crypto::lean_xmss;
@@ -574,10 +597,13 @@ mod tests {
         }
         let mut committee_bits = pq::CommitteeBits::new();
         committee_bits.set(committee as usize, true).unwrap();
-        let mut attesting_indices: Vec<ValidatorIndex> = positions
+        let mut positions = positions.to_vec();
+        positions.sort_unstable();
+        let signers: Vec<ValidatorIndex> = positions
             .iter()
             .map(|&position| members[position])
             .collect();
+        let mut attesting_indices = signers.clone();
         attesting_indices.sort_unstable();
         Arc::new(PooledPqAggregate {
             attestation: pq::Attestation {
@@ -587,6 +613,7 @@ mod tests {
             },
             committee_index: committee,
             attesting_indices,
+            signers,
             proof: vec![marker; 4].try_into().unwrap(),
         })
     }
@@ -692,6 +719,116 @@ mod tests {
         assert_eq!(packed.merge().unwrap(), [vec![1; 4], vec![2; 4]].concat());
         // Spanning two committees, it has no unmerged fallback.
         assert!(packed.first_unmerged().is_none());
+    }
+
+    /// An aggregate validated on another branch can name the attesters this
+    /// one's committees name and still be none this block can carry: its
+    /// committee there was longer or shorter, or there were more committees a
+    /// slot. One such attestation would have the whole block refused, so it is
+    /// left out, and the others are packed.
+    #[test]
+    fn an_aggregate_of_another_branchs_committee_shape_is_not_packed() {
+        let state = with_validators_at(ForkName::Pq, two_committees_per_slot());
+        let committees = CommitteeCache::default();
+        let data_slot = state.slot() - preset::MIN_ATTESTATION_INCLUSION_DELAY_PQ - 1;
+        let data = data_at(&state, data_slot);
+        let epoch_committees = committees.committees(&state, data.target.epoch);
+        assert_eq!(epoch_committees.committees_per_slot(), 2);
+        let candidate = aggregate(&state, &committees, data, 0, &[0], 1);
+        let length = candidate.attestation.aggregation_bits.len();
+
+        let of_length = |length: usize| {
+            let mut other = (*candidate).clone();
+            let mut aggregation_bits = pq::AggregationBits::with_length(length);
+            aggregation_bits.set(0, true).unwrap();
+            other.attestation.aggregation_bits = aggregation_bits;
+            other
+        };
+        // The third committee of the slot reads as the next slot's first.
+        let next_slots = epoch_committees.committee(data_slot + 1, 0).unwrap();
+        assert_eq!(
+            epoch_committees.committee(data_slot, 2).unwrap(),
+            next_slots
+        );
+        let mut past_the_count = of_length(next_slots.len());
+        past_the_count.committee_index = 2;
+        past_the_count.attesting_indices = vec![next_slots[0]];
+        past_the_count.signers = vec![next_slots[0]];
+        let mut committee_bits = pq::CommitteeBits::new();
+        committee_bits.set(2, true).unwrap();
+        past_the_count.attestation.committee_bits = committee_bits;
+
+        let packs = |candidates: Vec<Arc<PooledPqAggregate>>| {
+            select_pq_attestations(&state, candidates, &committees).unwrap()
+        };
+        assert_eq!(
+            packs(vec![Arc::new(of_length(length))]).attestations.len(),
+            1
+        );
+        for (case, misfit) in [
+            ("longer", of_length(length + 1)),
+            ("shorter", of_length(length - 1)),
+            ("past the count", past_the_count),
+        ] {
+            // Not told apart by the attesters its bits name here.
+            assert_eq!(
+                get_attesting_indices(&state, &misfit.attestation, &committees).unwrap(),
+                misfit.attesting_indices,
+                "{case}"
+            );
+            let misfit = Arc::new(misfit);
+            assert!(
+                packs(vec![misfit.clone()]).attestations.is_empty(),
+                "{case}"
+            );
+            let other = aggregate(&state, &committees, data, 1, &[0], 2);
+            let packed = packs(vec![misfit, other.clone()]);
+            assert_eq!(
+                packed.attestations,
+                vec![other.attestation.clone()],
+                "{case}"
+            );
+            assert_eq!(packed.children.len(), 1, "{case}");
+        }
+    }
+
+    /// An aggregate validated on another branch, whose committee of the same
+    /// length held the same attesters in the opposite order, has a proof that
+    /// pairs their signatures with this committee's keys in reverse. The
+    /// attesters its bits name here are the same, so only the order tells it
+    /// apart: it is left out, and the others are packed.
+    #[test]
+    fn an_aggregate_of_another_branchs_signer_order_is_not_packed() {
+        let state = with_validators_at(ForkName::Pq, two_committees_per_slot());
+        let committees = CommitteeCache::default();
+        let data_slot = state.slot() - preset::MIN_ATTESTATION_INCLUSION_DELAY_PQ - 1;
+        let data = data_at(&state, data_slot);
+        let ordered = aggregate(&state, &committees, data, 0, &[0, 1], 1);
+        let members = committees
+            .committees(&state, data.target.epoch)
+            .committee(data_slot, 0)
+            .unwrap()
+            .to_vec();
+        assert_eq!(ordered.signers, vec![members[0], members[1]]);
+
+        let mut reversed = (*ordered).clone();
+        reversed.signers.reverse();
+        assert_eq!(
+            get_attesting_indices(&state, &reversed.attestation, &committees).unwrap(),
+            reversed.attesting_indices,
+            "the same attesters"
+        );
+        let packs = |candidates: Vec<Arc<PooledPqAggregate>>| {
+            select_pq_attestations(&state, candidates, &committees).unwrap()
+        };
+        assert_eq!(packs(vec![ordered.clone()]).attestations.len(), 1);
+        let reversed = Arc::new(reversed);
+        assert!(packs(vec![reversed.clone()]).attestations.is_empty());
+
+        let other = aggregate(&state, &committees, data, 1, &[0], 2);
+        let packed = packs(vec![reversed, other.clone()]);
+        assert_eq!(packed.attestations, vec![other.attestation.clone()]);
+        assert_eq!(packed.children.len(), 1);
     }
 
     /// An aggregate whose attesters already hold every flag it would set adds

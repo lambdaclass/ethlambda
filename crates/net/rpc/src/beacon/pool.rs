@@ -627,9 +627,9 @@ fn post_pq_aggregate_and_proofs(
                 pq_gossip::aggregate_header_checks(store, header, now_ms)
                     .and_then(|checked| {
                         pq_gossip::aggregate_completion_checks(store, &checked, &aggregate.proof)
-                            .map(|()| checked)
+                            .map(|voters| (checked, voters))
                     })
-                    .map(|checked| (aggregate, checked))
+                    .map(|(checked, voters)| (aggregate, checked, voters))
                     .map_err(|outcome| format!("{outcome:?}"))
             });
         let published = match checked {
@@ -637,11 +637,12 @@ fn post_pq_aggregate_and_proofs(
                 refused("invalid");
                 Err(message)
             }
-            Ok((aggregate, checked)) => p2p
+            Ok((aggregate, checked, voters)) => p2p
                 .publish_pq_waggle_aggregate(
                     aggregate,
                     checked.committee_index,
-                    checked.attesting_indices,
+                    checked.signers,
+                    voters,
                     // The publication's handoff: the whole aggregate leaves
                     // the application for the network actor here.
                     ethlambda_telemetry::pq_events::point(),

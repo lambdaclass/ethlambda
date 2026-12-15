@@ -1102,7 +1102,10 @@ gossip modules implement, so their deliberate departures carry over:
   on any peer's say-so, and a node that does not follow PQ has every head
   far behind a PQ slot. A vote block further behind is ignored. PQ proposer
   preferences bound the advance of their dependent block's state the same
-  way.
+  way. Waggle aggregate headers (`aggregate_header_checks`) instead read
+  the head's state under the same advance bound. Completion retains the
+  vote block's ancestry checks and resolves fork-choice voters against the
+  target checkpoint's cached state, falling back to the vote block's state.
 - **The pubkey-only XMSS signature before any committee derivation.**
 - **"Passes validation" is "post-state is cached".**
 - **The newer master's bid rules are not taken**: the builder bid limit
