@@ -262,7 +262,7 @@ The bookkeeping an import triggers (chain-event emission, the finality eviction 
 
 On the beacon wire, `decode` for `source="gossip"` spans more than its name says. `BlockArrival::decode_start` is still the wire arrival, but `handed_off` is stamped only once the block has a gossip verdict, so the section also covers the cheap, stateless checks, the stateful check's own `spawn_blocking` task, and the verdict's trip back through the p2p actor's mailbox. There is no wait for a free validation slot to attribute here either: `try_acquire_owned` never blocks, and a message arriving with none free is reported `Ignore(Overloaded)` rather than queued. A block reported that way never reaches the chain actor, so it contributes no import timing at all. A rising `decode` on the beacon wire alone therefore does not mean decoding got slower; check `lean_beacon_gossip_validation_seconds` before assuming so.
 
-`el_wait` and `fcu` are execution-client waits. They are I/O waits rather than work, so a node whose import time is dominated by them is waiting on its execution client, not spending CPU. `el_wait` is only the part of the `engine_newPayload` question the import could not hide behind its own state transition: building the request (a copy of the payload), plus whatever of the round trip was left once that transition finished. For a block whose answer arrived first it is the request's construction alone; how often that is the case depends on the execution client being faster than the transition. The round trip itself is `lean_engine_new_payload_seconds`. The transition that ran meanwhile is `cl` whether or not the import used it, and the log line's `speculation` field says which (`used`, `discarded_invalidated`, `discarded_held` or `discarded_mismatch`), so a block whose `store` holds a second transition says so.
+`el_wait` and `fcu` are execution-client waits. They are I/O waits rather than work, so a node whose import time is dominated by `el_wait` is waiting on its execution client, not spending CPU; `fcu` runs off the chain actor on the ordered forkchoice sender task, so it does not hold the actor or extend `arrival`. `el_wait` is only the part of the `engine_newPayload` question the import could not hide behind its own state transition: building the request (a copy of the payload), plus whatever of the round trip was left once that transition finished. For a block whose answer arrived first it is the request's construction alone; how often that is the case depends on the execution client being faster than the transition. The round trip itself is `lean_engine_new_payload_seconds`. The transition that ran meanwhile is `cl` whether or not the import used it, and the log line's `speculation` field says which (`used`, `discarded_invalidated`, `discarded_held` or `discarded_mismatch`), so a block whose `store` holds a second transition says so.
 
 Before lambdaclass/ethlambda#917 a beacon block reported `engine` where it now reports `el_wait`, and one `stf` section where it now reports `cl` and `store` (`stf` was `cl` plus `store`, less `writer_wait`). A query over both needs both names; lean's `stf` is unchanged.
 
@@ -306,11 +306,11 @@ Per-arrival phases, charged once per arriving message however many blocks its ca
 
 | Phase | What it covers |
 |-------|----------------|
-| `arrival` | The whole handler call: the cascade plus everything after it |
+| `arrival` | The whole handler call on the chain actor: the cascade plus everything synchronous after it (`prune` or `get_head`; excludes asynchronous `fcu`) |
 | `cascade` | The block drain alone |
 | `prune` | `prune_old_data` after the cascade (lean) |
 | `get_head` | `fork_choice::get_head` (beacon) |
-| `fcu` | The `engine_forkchoiceUpdated` round trip (beacon) |
+| `fcu` | The asynchronous `engine_forkchoiceUpdated` round trip on the ordered sender task, retries included (beacon; omitted if a newer announcement supersedes the update before it finishes) |
 
 ### Block Telemetry
 

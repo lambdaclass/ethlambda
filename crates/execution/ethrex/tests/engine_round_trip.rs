@@ -19,7 +19,8 @@ use std::time::Duration;
 use clap::Parser;
 use ethlambda_engine::building::{PayloadAttributesV3, PayloadAttributesV4};
 use ethlambda_engine::{
-    ETHLAMBDA_ENGINE_CAPABILITIES, EngineClient, EngineError, ForkchoiceStateV1, PayloadStatusValue,
+    ETHLAMBDA_ENGINE_CAPABILITIES, EngineClient, EngineError, ForkchoiceCall, ForkchoiceStateV1,
+    PayloadStatusValue,
 };
 use ethlambda_ethrex::{EmbeddedEthrex, EthrexArgs, StartError};
 use ethlambda_types::beacon::containers::bellatrix;
@@ -202,6 +203,26 @@ async fn an_osaka_payload_round_trips_through_the_in_process_engine() {
         .expect("an answer");
     assert_eq!(status.status, PayloadStatusValue::Valid, "{status:?}");
 
+    // Single-attempt V3 API matches the retrying path over the in-process transport.
+    let once = engine
+        .forkchoice_updated_once(&head(payload.block_hash), ForkchoiceCall::V3(None))
+        .await
+        .expect("single-attempt V3");
+    assert_eq!(once.payload_status.status, PayloadStatusValue::Valid);
+    assert!(once.payload_id.is_none());
+    let once_build = engine
+        .forkchoice_updated_once(
+            &head(payload.block_hash),
+            ForkchoiceCall::V3(Some(&attributes(
+                genesis_time + 24,
+                parent_beacon_block_root,
+            ))),
+        )
+        .await
+        .expect("single-attempt V3 with attributes");
+    assert_eq!(once_build.payload_status.status, PayloadStatusValue::Valid);
+    assert!(once_build.payload_id.is_some());
+
     node.shutdown().await.expect("the store flushes");
 }
 
@@ -291,6 +312,28 @@ async fn an_amsterdam_payload_round_trips_through_the_v4_v5_v6_methods() {
         .await
         .expect("an answer");
     assert_eq!(status.status, PayloadStatusValue::Valid, "{status:?}");
+
+    // Single-attempt V4 API matches the retrying path over the in-process transport.
+    let once = engine
+        .forkchoice_updated_once(&head(payload.block_hash), ForkchoiceCall::V4(None, None))
+        .await
+        .expect("single-attempt V4");
+    assert_eq!(once.payload_status.status, PayloadStatusValue::Valid);
+    assert!(once.payload_id.is_none());
+    let next_attrs = PayloadAttributesV4 {
+        v3: self::attributes(genesis_time + 24, parent_beacon_block_root),
+        slot_number: 2,
+        target_gas_limit: 30_000_000,
+    };
+    let once_build = engine
+        .forkchoice_updated_once(
+            &head(payload.block_hash),
+            ForkchoiceCall::V4(Some(&next_attrs), None),
+        )
+        .await
+        .expect("single-attempt V4 with attributes");
+    assert_eq!(once_build.payload_status.status, PayloadStatusValue::Valid);
+    assert!(once_build.payload_id.is_some());
 
     node.shutdown().await.expect("the store flushes");
 }

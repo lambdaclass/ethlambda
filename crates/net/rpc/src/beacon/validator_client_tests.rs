@@ -191,6 +191,9 @@ async fn spawn_server_sharing(
     let network = Arc::new(RecordingNetwork::default());
     let p2p: RpcToP2PRef = network.clone();
     let payload_pool = SharedPayloadAttestationPool::default();
+    let forkchoice = engine.as_ref().map(|engine| {
+        ethlambda_blockchain::ForkchoiceUpdates::standalone(engine.clone(), store.clone(), None)
+    });
     let router = crate::build_beacon_api_router(store, "ethlambda/test", "peer".into())
         .layer(Extension(SyncStatusController::new(SyncStatus::Synced)))
         .layer(Extension(p2p))
@@ -205,6 +208,10 @@ async fn spawn_server_sharing(
         .layer(Extension(crate::beacon::graffiti::OwnVersion(Arc::new(
             own_version(),
         ))));
+    let router = match forkchoice {
+        Some(forkchoice) => router.layer(Extension(forkchoice)),
+        None => router,
+    };
     let router = match builder {
         Some(builder) => router.layer(Extension(builder)),
         None => router,

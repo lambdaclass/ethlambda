@@ -47,11 +47,12 @@ Two method families a full client would have are deliberately absent:
   `engine_getPayloadV6` (`ExecutionPayloadV4`, with `blockAccessList` and
   `slotNumber`) from gloas on. The handshake warns when a gloas network's
   execution client does not advertise `engine_getPayloadV6`. The chain actor
-  sends that `forkchoiceUpdated` with attributes a third of a slot ahead, for
-  a proposer a validator client registered (every proposer with
-  `--always-prepare-payload`), with the same safe and finalized hashes as the
-  head's own update, and block production collects the build with
-  `getPayload`; see the `payload_attributes` event in [`rpc.md`](rpc.md).
+  holds that early build a third of a slot ahead, for a proposer a validator
+  client registered (every proposer with `--always-prepare-payload`), so it
+  rides on the ordered `forkchoiceUpdated` sender task's next update for that
+  head with the same safe and finalized hashes, and block production collects
+  the build with `getPayload`; see the `payload_attributes` event in
+  [`rpc.md`](rpc.md).
 - **`engine_getPayloadBodies*`.** Nothing consumes them.
 
 Blocks before electra are not asked about at all. This node checkpoint-syncs onto
@@ -487,24 +488,40 @@ That is normal while the execution client is syncing.
 
 ## `forkchoiceUpdated`
 
-Sent once after every head recompute, which is once per import cascade and once
-per tick, not once per block. It is sent even when nothing moved: an execution
-client doing state sync needs to keep being fed a recent head or its sync cannot
-converge.
+Every `forkchoiceUpdated` in the node (head announcements after each import
+cascade and tick, early payload builds ahead of a slot, and on-demand payload
+builds from Beacon API block production) goes through one ordered sender task,
+off the chain actor. The chain actor never awaits `forkchoiceUpdated`: it
+publishes the newest forkchoice state (plus any matching held early build) into
+a watch channel and moves on, so a slow or stalled execution client cannot
+stall block import, ticks, or attestation handling. It publishes even when
+nothing moved: an execution client doing state sync needs to keep being fed a
+recent head or its sync cannot converge.
+
+Because the watch channel holds only the latest announcement, bursts of head
+moves coalesce to the newest state while one attempt is in flight. The sender
+task owns the retry ladder (`ENGINE_MAX_ATTEMPTS`, doubling from
+`ENGINE_INITIAL_BACKOFF`): it never cancels an in-flight single attempt, and
+between retries it drops a failed update immediately if a newer announcement
+arrives, restarting attempt 1 with the newest state. On-demand payload builds
+from `produceBlockV3` and `produceBlockV4` serialize through the same task and
+are refused (HTTP 503) if the canonical head, or on gloas the head's payload
+status, moved before the call or between retries.
 
 Its three hashes come from the cached execution hash of the head, the root of
 the block the Fast Confirmation Rule last confirmed (see
 [`beacon_stf.md`](beacon_stf.md#fast-confirmation-rule)) and the finalized
 checkpoint's root. The rule's confirmed root starts at the finalized block and
-is updated once per slot, in the same tick, before this call. Between two runs
-an import can move the head off the confirmed block's chain, and the finalized
-block is sent as safe until the head is back on it (see `docs/spec_deviations.md`,
-"`forkchoiceUpdated` for a gloas head"; the rule applies on every fork). A root with no
-cached hash contributes the zero hash, which is a meaningful value here rather
-than an absence: EIP-3675 requires `finalized_block_hash` to be zero before a
-post-transition block is finalized, and a confirmed block before the merge has
-no payload. A follower whose *head* has no cached hash is still sitting on its
-checkpoint anchor and sends nothing at all.
+is updated once per slot, in the same tick, before this announcement. Between
+two runs an import can move the head off the confirmed block's chain, and the
+finalized block is sent as safe until the head is back on it (see
+`docs/spec_deviations.md`, "`forkchoiceUpdated` for a gloas head"; the rule
+applies on every fork). A root with no cached hash contributes the zero hash,
+which is a meaningful value here rather than an absence: EIP-3675 requires
+`finalized_block_hash` to be zero before a post-transition block is finalized,
+and a confirmed block before the merge has no payload. A follower whose *head*
+has no cached hash is still sitting on its checkpoint anchor and announces
+nothing at all.
 
 The cache is pruned to the unfinalized window on every tick and every import,
 with the finalized checkpoint's own root exempted by name. The slot bound alone
@@ -521,20 +538,21 @@ hash: the head node's `bid.block_hash` when it is FULL and its
 the safe hash (the specification's gloas `get_safe_execution_block_hash`: only
 the parent payload of a confirmed beacon block is safe). The call is V4 with
 the node's custody columns. A head whose payload status has not been computed
-yet (the first moments after a restart) sends nothing.
+yet (the first moments after a restart) announces nothing.
 
 The response carries a `PayloadStatusV1` of its own, and that is the channel by
 which a block imported on `SYNCING` later becomes `VALID` or is found to be
-`INVALID`. An invalidation reaching the follower this way can remove the head
+`INVALID`. The sender task posts each verdict back to the chain actor as a
+message. Because verdicts arrive asynchronously, the actor ignores stale
+verdicts for roots (and on gloas, payload holders) that have already left live
+fork choice. An invalidation reaching the follower this way can remove the head
 itself, unlike one reaching it through `newPayload`, because the block in
-question has already been imported and *is* in the index. When it does, fork
-choice is re-run and the head rewritten before the response handler returns:
-`KEY_HEAD` and `Table::BlockRoots` still name the removed roots otherwise, and
-the req/resp handlers read both, so a peer would be advertised and served a
-block this node has just refused. Only the head is rewritten there, not
-announced: telling the execution client from inside its own response would
-re-enter the call being answered, so the new head goes out on the next cascade
-or tick.
+question has already been imported and *is* in the index. When it does, the
+actor clears any stale held early build, re-runs fork choice to rewrite
+`KEY_HEAD` and `Table::BlockRoots` (so req/resp handlers never advertise or
+serve a block this node has just refused), announces the new head immediately
+through the watch channel unless head computation failed, and publishes the
+resulting chain events.
 
 ## Configuration
 
