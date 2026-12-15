@@ -812,7 +812,15 @@ pub fn get_indexed_payload_attestation(
 /// `/` [`constants::BUILDER_PAYMENT_THRESHOLD_DENOMINATOR`] of one slot's
 /// share of the total active balance.
 pub fn get_builder_payment_quorum_threshold(state: &BeaconState) -> Result<Gwei> {
-    let per_slot_balance = get_total_active_balance(state)? / preset::slots_per_epoch();
+    builder_payment_quorum_threshold_for(get_total_active_balance(state)?)
+}
+
+/// [`get_builder_payment_quorum_threshold`] for a caller that already holds
+/// the total active balance: the epoch's single pass, which has it from its
+/// registry scan and must use the total from before the effective-balance
+/// updates it has already applied by the time it settles the payments.
+pub(crate) fn builder_payment_quorum_threshold_for(total_active_balance: Gwei) -> Result<Gwei> {
+    let per_slot_balance = total_active_balance / preset::slots_per_epoch();
     let quorum = per_slot_balance
         .checked_mul(constants::BUILDER_PAYMENT_THRESHOLD_NUMERATOR)
         .ok_or(Error::ArithmeticOverflow(
@@ -830,11 +838,17 @@ pub fn get_builder_payment_quorum_threshold(state: &BeaconState) -> Result<Gwei>
 /// and capped at [`Config::max_per_epoch_activation_churn_limit_gloas`].
 pub fn get_activation_churn_limit(state: &BeaconState, config: &Config) -> Result<Gwei> {
     let total_active_balance = get_total_active_balance(state)?;
+    Ok(activation_churn_limit_for(total_active_balance, config))
+}
+
+/// [`get_activation_churn_limit`] for a caller that already holds the total
+/// active balance.
+pub(crate) fn activation_churn_limit_for(total_active_balance: Gwei, config: &Config) -> Gwei {
     let churn = config
         .min_per_epoch_churn_limit_electra
         .max(total_active_balance / config.churn_limit_quotient_gloas);
     let churn = churn - churn % preset::EFFECTIVE_BALANCE_INCREMENT;
-    Ok(config.max_per_epoch_activation_churn_limit_gloas.min(churn))
+    config.max_per_epoch_activation_churn_limit_gloas.min(churn)
 }
 
 /// The per-epoch churn limit for exits, in Gwei.

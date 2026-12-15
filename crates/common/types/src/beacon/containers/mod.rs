@@ -1661,9 +1661,10 @@ impl BeaconState {
     /// caller then changes it: write only when the value differs, so an
     /// unchanged score leaves the list shared with its parent.
     ///
-    /// `stf::epoch::altair::process_inactivity_updates` (shared by every fork
-    /// from altair on, gloas included) is the one caller: it only ever writes
-    /// scores in place, never grows or replaces the list, which
+    /// Its callers, the epoch's inactivity updates in every form (the
+    /// standalone step shared by every fork from altair on, gloas included,
+    /// the single pass and its specification-shaped reference), only ever
+    /// write scores in place, never grow or replace the list, which
     /// `add_validator_to_registry` and `process_participation_flag_updates`
     /// do instead (see [`Self::altair_validator_lists_mut`]'s own doc for
     /// where each of those goes).

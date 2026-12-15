@@ -74,6 +74,7 @@ use crate::beacon::helpers::gloas::{
 };
 use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
 use crate::beacon::preset;
+use crate::beacon::primitives::Gwei;
 
 /// Gloas's epoch-boundary driver, in the specification's own order
 /// (`beacon-chain.md`'s "Modified `process_epoch`"): fulu's own step list,
@@ -82,19 +83,13 @@ use crate::beacon::preset;
 /// and [`process_ptc_window`] appended after `process_proposer_lookahead`. See
 /// this module's own doc for which steps below are shared and which are
 /// gloas's own copy.
+///
+/// The steps from justification through the effective-balance updates, the
+/// builder payments and this module's [`process_pending_deposits`] included,
+/// run as one registry pass where the state allows it, the same driver
+/// electra and fulu use; see `super::single_pass`.
 pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
-    super::altair::process_justification_and_finalization(state)?;
-    super::altair::process_inactivity_updates(state, config)?;
-    super::altair::process_rewards_and_penalties(state, config)?;
-    super::electra::process_registry_updates(state, config)?;
-    super::electra::process_slashings(state, config)?;
-    super::process_eth1_data_reset(state)?;
-    // [Modified in Gloas:EIP8061]
-    process_pending_deposits(state, config)?;
-    super::electra::process_pending_consolidations(state, config)?;
-    // [New in Gloas:EIP7732]
-    process_builder_pending_payments(state)?;
-    super::electra::process_effective_balance_updates(state)?;
+    super::single_pass::process_steps_through_effective_balances(state, config)?;
     super::process_slashings_reset(state)?;
     super::process_randao_mixes_reset(state)?;
     super::capella::process_historical_summaries_update(state)?;
@@ -174,6 +169,20 @@ pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Res
 /// whole.
 pub fn process_builder_pending_payments(state: &mut BeaconState) -> Result<()> {
     let quorum = get_builder_payment_quorum_threshold(state)?;
+    settle_builder_pending_payments(state, quorum)
+}
+
+/// [`process_builder_pending_payments`] against a `quorum` the caller has
+/// already computed.
+///
+/// The single pass needs this split: by the time it reaches this step it has
+/// already applied most of the epoch's effective-balance updates, which the
+/// specification runs only after it, so `get_total_active_balance` would no
+/// longer give the total the quorum is defined over. It passes the quorum of
+/// the total it scanned before the loop instead, which equals the
+/// specification's here: nothing between the start of the epoch and this
+/// step changes an effective balance or who is active this epoch.
+pub(super) fn settle_builder_pending_payments(state: &mut BeaconState, quorum: Gwei) -> Result<()> {
     let inner = gloas_state(state, "process_builder_pending_payments")?;
     let epoch_len = preset::slots_per_epoch() as usize;
 
@@ -992,6 +1001,15 @@ mod bench {
         best_of("state_root after process_epoch", 1, || {
             processed.apply_pending_mutations();
             processed.hash_tree_root()
+        });
+        best_of("steps 1-9 as process_epoch runs them", 2, || {
+            let mut epoch_state = state.clone();
+            super::super::single_pass::process_steps_through_effective_balances(
+                &mut epoch_state,
+                &config,
+            )
+            .unwrap();
+            epoch_state
         });
 
         // Epoch processing, step by step in the specification's order.
