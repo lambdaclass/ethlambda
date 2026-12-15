@@ -453,19 +453,22 @@ impl ProjectedState {
                 &mut self.justified_slots,
                 self.finalized_slot,
                 att_data.target.slot,
-            );
+            )
+            .expect("a scored target fits the projected justification window");
             justified_slots_ops::set_justified(
                 &mut self.justified_slots,
                 self.finalized_slot,
                 att_data.target.slot,
-            );
+            )
+            .expect("the projected window covers the scored target");
             // Justified target's voter bucket is no longer relevant for
             // scoring (no further entry can target it: filter rejects).
             self.current_votes.remove(&target_root);
         }
         if tier == Tier::Finalize {
             let new_finalized = att_data.source.slot;
-            let delta = new_finalized.saturating_sub(self.finalized_slot) as usize;
+            let delta = usize::try_from(new_finalized.saturating_sub(self.finalized_slot))
+                .unwrap_or(usize::MAX);
             justified_slots_ops::shift_window(&mut self.justified_slots, delta);
             self.finalized_slot = new_finalized;
         }
@@ -1742,8 +1745,10 @@ mod tests {
         const TARGET_SLOT: u64 = 3;
 
         let mut justified_slots = JustifiedSlots::new();
-        justified_slots_ops::extend_to_slot(&mut justified_slots, FINALIZED_SLOT, TARGET_SLOT);
-        justified_slots_ops::set_justified(&mut justified_slots, FINALIZED_SLOT, TARGET_SLOT);
+        justified_slots_ops::extend_to_slot(&mut justified_slots, FINALIZED_SLOT, TARGET_SLOT)
+            .unwrap();
+        justified_slots_ops::set_justified(&mut justified_slots, FINALIZED_SLOT, TARGET_SLOT)
+            .unwrap();
 
         let att_data = AttestationData {
             slot: 5,
@@ -1803,10 +1808,12 @@ mod tests {
         const TARGET_SLOT: u64 = 2;
 
         let mut justified_slots = JustifiedSlots::new();
-        justified_slots_ops::extend_to_slot(&mut justified_slots, FINALIZED_SLOT, TARGET_SLOT);
-        justified_slots_ops::set_justified(&mut justified_slots, FINALIZED_SLOT, TARGET_SLOT);
+        justified_slots_ops::extend_to_slot(&mut justified_slots, FINALIZED_SLOT, TARGET_SLOT)
+            .unwrap();
+        justified_slots_ops::set_justified(&mut justified_slots, FINALIZED_SLOT, TARGET_SLOT)
+            .unwrap();
         // Source at slot 1 must read as justified for the filter to get past it.
-        justified_slots_ops::set_justified(&mut justified_slots, FINALIZED_SLOT, 1);
+        justified_slots_ops::set_justified(&mut justified_slots, FINALIZED_SLOT, 1).unwrap();
 
         let roots: Vec<H256> = (0..4u8).map(|i| H256([i + 1; 32])).collect();
         let att_data = AttestationData {
@@ -1855,8 +1862,10 @@ mod tests {
         const HEAD_SLOT: u64 = 3;
 
         let mut justified_slots = JustifiedSlots::new();
-        justified_slots_ops::extend_to_slot(&mut justified_slots, FINALIZED_SLOT, JUSTIFIED_SLOT);
-        justified_slots_ops::set_justified(&mut justified_slots, FINALIZED_SLOT, JUSTIFIED_SLOT);
+        justified_slots_ops::extend_to_slot(&mut justified_slots, FINALIZED_SLOT, JUSTIFIED_SLOT)
+            .unwrap();
+        justified_slots_ops::set_justified(&mut justified_slots, FINALIZED_SLOT, JUSTIFIED_SLOT)
+            .unwrap();
 
         let roots: Vec<H256> = (0..5u8).map(|i| H256([i + 1; 32])).collect();
         let justified = Checkpoint {
@@ -2869,8 +2878,8 @@ mod tests {
         let hashes: Vec<H256> = (0..HEAD_SLOT).map(|i| H256([(i + 1) as u8; 32])).collect();
 
         let mut justified_slots = JustifiedSlots::new();
-        justified_slots_ops::extend_to_slot(&mut justified_slots, 0, JUSTIFIED_SLOT);
-        justified_slots_ops::set_justified(&mut justified_slots, 0, JUSTIFIED_SLOT);
+        justified_slots_ops::extend_to_slot(&mut justified_slots, 0, JUSTIFIED_SLOT).unwrap();
+        justified_slots_ops::set_justified(&mut justified_slots, 0, JUSTIFIED_SLOT).unwrap();
 
         let head_header = BlockHeader {
             slot: HEAD_SLOT,
