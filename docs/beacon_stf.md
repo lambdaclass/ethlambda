@@ -533,8 +533,8 @@ lists are libssz's `ProgressiveList`. The exceptions stay tree-backed, through
 `ethlambda_ssz_tree::ProgressiveList`, which has the same persistent nodes,
 update buffer and rebase as the bounded `List` and the same method set, so a
 gloas state shares subtrees with its parent the way earlier ones do: `validators`
-and `balances`, the two participation lists and `pending_deposits`. (The
-inactivity scores are still a flat progressive list.)
+and `balances`, the two participation lists, the inactivity scores and
+`pending_deposits`.
 
 The registry therefore has two list types across the forks, and an accessor
 cannot return either one. The whole-registry accessors were replaced by

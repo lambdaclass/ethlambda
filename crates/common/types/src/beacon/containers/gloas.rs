@@ -16,10 +16,11 @@
 //! `ExecutionPayload`, `ExecutionRequests`, `NewPayloadRequest`, and their
 //! nested attestation containers), progressive: an EIP-7916 `ProgressiveList`
 //! or an EIP-7495 progressive container in place of a bounded `SszList` or a
-//! fixed field layout. `BeaconState.validators` and `.balances` are the one
-//! exception that stays tree-backed rather than becoming a plain
-//! `libssz_types::ProgressiveList`: see [`super::shared::ProgressiveValidators`]
-//! and [`super::shared::ProgressiveBalances`].
+//! fixed field layout. The registry-sized lists of `BeaconState`
+//! (`validators`, `balances`, both participation lists and
+//! `inactivity_scores`) and `pending_deposits` are the exceptions that stay
+//! tree-backed rather than becoming a plain `libssz_types::ProgressiveList`:
+//! see [`super::shared::ProgressiveValidators`] and the aliases after it.
 //!
 //! EIP-8282 adds builder deposit and exit requests to [`ExecutionRequests`],
 //! the execution-layer-triggered path [`Builder`]s are onboarded and retired
@@ -125,7 +126,7 @@ pub type BuilderExitRequests = ProgressiveList<BuilderExitRequest>;
 /// the registry.
 pub type EpochParticipation = super::shared::ProgressiveEpochParticipation;
 /// Per-validator inactivity scores, positionally parallel to the registry.
-pub type InactivityScores = ProgressiveList<u64>;
+pub type InactivityScores = super::shared::ProgressiveInactivityScores;
 /// Deposits known but not yet credited to the validator registry.
 pub type PendingDeposits = ethlambda_ssz_tree::ProgressiveList<
     PendingDeposit,

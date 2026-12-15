@@ -15,9 +15,9 @@
 //! `current_epoch_participation`, `inactivity_scores`, `pending_deposits`,
 //! and `pending_consolidations` progressive lists on a gloas state, each a
 //! different Rust type from the same field's bounded list on every earlier
-//! fork: the two participation lists and `pending_deposits` are tree-backed
-//! `ethlambda_ssz_tree::ProgressiveList`s, `inactivity_scores` and
-//! `pending_consolidations` flat `libssz_types::ProgressiveList`s. Each step
+//! fork: the two participation lists, `inactivity_scores` and
+//! `pending_deposits` are tree-backed `ethlambda_ssz_tree::ProgressiveList`s,
+//! `pending_consolidations` a flat `libssz_types::ProgressiveList`. Each step
 //! was checked against the real code rather than assumed, and falls into one
 //! of three groups:
 //!
