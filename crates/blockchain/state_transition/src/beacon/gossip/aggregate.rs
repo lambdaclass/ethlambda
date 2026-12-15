@@ -12,16 +12,12 @@
 //! [`stateful_checks`] for why this reads the aggregate's own vote block's
 //! post-state instead.
 //!
-//! **"Block passes validation" becomes "post-state is cached".** The
-//! specification's `block_root not in store.block_states` REJECT assumes a
-//! bad-block cache: a block that failed its own validation is known but has
-//! no post-state, and so is a block that is merely still importing or was
-//! queued. Telling those apart needs remembering which failed, which this
-//! node does not do (see `gossip::block`'s and `gossip::column`'s own copies
-//! of this same limitation). So a vote block with no cached post-state is
-//! [`IgnoreReason::StateUnavailable`] here rather than a REJECT; the spec
-//! vector that depends on that distinction
-//! (`reject_block_failed_validation`) is skipped, not made to pass.
+//! **"Block passes validation" via [`Store::bad_blocks`] and cached state.**
+//! A vote block recorded in [`Store::bad_blocks`] is rejected with
+//! [`RejectReason::FailedBlock`]. A vote block that has been seen without a
+//! cached post-state and is not recorded as failed (for instance, still
+//! importing, or evicted from the state cache and not read back by
+//! [`recheck_with_evicted_state`]) is [`IgnoreReason::StateUnavailable`].
 //!
 //! **Signatures before committees.** The specification checks the committee
 //! index range, the committee itself, and the aggregator's membership before
@@ -59,7 +55,7 @@ use lru::LruCache;
 use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
-    verify_attestation_payload_status,
+    passes_validation, verify_attestation_payload_status,
 };
 use crate::beacon::bls;
 use crate::beacon::config::Config;
@@ -463,6 +459,8 @@ fn aggregator_checks_with(
     let data = aggregate.data();
     let beacon_block_root = data.beacon_block_root;
 
+    // [REJECT] The block being voted for passes validation.
+    passes_validation(store, beacon_block_root)?;
     // [IGNORE] The block being voted for has been seen.
     if !store.has_block(&beacon_block_root) {
         return Err(Outcome::Ignore(IgnoreReason::UnknownBlock));

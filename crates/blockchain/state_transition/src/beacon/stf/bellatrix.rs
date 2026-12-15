@@ -156,10 +156,7 @@ pub fn process_execution_payload(
         payload.timestamp == compute_timestamp_at_slot(state, state.slot(), config),
         "payload.timestamp == compute_timestamp_at_slot(state, state.slot, config)",
     )?;
-    verify(
-        engine.execution_valid,
-        "verify_and_notify_new_payload(NewPayloadRequest(execution_payload=payload))",
-    )?;
+    verify(engine.execution_valid, super::NEW_PAYLOAD_BELLATRIX)?;
 
     let header = bellatrix::ExecutionPayloadHeader {
         parent_hash: payload.parent_hash,

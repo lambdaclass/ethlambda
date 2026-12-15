@@ -329,10 +329,7 @@ pub fn process_execution_payload(
             == super::bellatrix::compute_timestamp_at_slot(state, state.slot(), config),
         "payload.timestamp == compute_time_at_slot(state, state.slot)",
     )?;
-    verify(
-        engine.execution_valid,
-        "verify_and_notify_new_payload(NewPayloadRequest(execution_payload=payload))",
-    )?;
+    verify(engine.execution_valid, super::NEW_PAYLOAD_BELLATRIX)?;
 
     let header = capella::ExecutionPayloadHeader {
         parent_hash: payload.parent_hash,
