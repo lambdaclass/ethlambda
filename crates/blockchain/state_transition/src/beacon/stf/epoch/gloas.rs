@@ -68,9 +68,10 @@
 use crate::beacon::config::Config;
 use crate::beacon::containers::{BeaconState, gloas};
 use crate::beacon::error::{Error, Result};
-use crate::beacon::helpers::accessors::{CommitteeCache, get_current_epoch};
+use crate::beacon::helpers::accessors::{build_epoch_committees, get_current_epoch};
 use crate::beacon::helpers::gloas::{
-    compute_ptc, get_activation_churn_limit, get_builder_payment_quorum_threshold, gloas_state,
+    compute_ptc_from_balances, get_activation_churn_limit, get_builder_payment_quorum_threshold,
+    gloas_state, registry_effective_balances,
 };
 use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
 use crate::beacon::preset;
@@ -213,17 +214,20 @@ pub(super) fn settle_builder_pending_payments(state: &mut BeaconState, quorum: G
 /// (`preset::PTC_WINDOW_LENGTH` slots long: the previous, current, and
 /// `MIN_SEED_LOOKAHEAD`-epochs-ahead committees) down by one epoch, the same
 /// fixed-window shift `super::fulu::process_proposer_lookahead` performs, and
-/// fills the newly-visible epoch's slice with [`compute_ptc`], one committee
-/// per slot. Draws every one of that epoch's committees through one shared
-/// [`CommitteeCache`], the same reason [`compute_ptc`]'s own doc gives for why
-/// its caller should hold one across a whole epoch's worth of calls rather
-/// than letting each shuffle the active set on its own.
+/// fills the newly-visible epoch's slice with
+/// [`compute_ptc`](crate::beacon::helpers::gloas::compute_ptc), one committee
+/// per slot. The epoch's committees and the registry's effective balances are
+/// built once and shared by every slot's draw; see `compute_ptc_from_balances`
+/// for why neither goes through a
+/// [`CommitteeCache`](crate::beacon::helpers::accessors::CommitteeCache) or the
+/// registry's tree.
 pub fn process_ptc_window(state: &mut BeaconState) -> Result<()> {
     let next_epoch = get_current_epoch(state) + preset::MIN_SEED_LOOKAHEAD + 1;
     let start_slot = compute_start_slot_at_epoch(next_epoch);
     let slots_per_epoch = preset::slots_per_epoch() as usize;
 
-    let committees = CommitteeCache::default();
+    let committees = build_epoch_committees(state, next_epoch);
+    let effective_balances = registry_effective_balances(state);
     let mut new_slice = Vec::with_capacity(slots_per_epoch);
     for offset in 0..preset::slots_per_epoch() {
         let slot = start_slot
@@ -231,7 +235,12 @@ pub fn process_ptc_window(state: &mut BeaconState) -> Result<()> {
             .ok_or(Error::ArithmeticOverflow(
                 "process_ptc_window: start_slot + offset",
             ))?;
-        new_slice.push(compute_ptc(state, slot, &committees)?);
+        new_slice.push(compute_ptc_from_balances(
+            state,
+            slot,
+            &committees,
+            &effective_balances,
+        )?);
     }
 
     let inner = gloas_state(state, "process_ptc_window")?;
@@ -251,8 +260,9 @@ mod tests {
     use crate::beacon::constants::{self, FAR_FUTURE_EPOCH};
     use crate::beacon::containers::electra;
     use crate::beacon::fork::ForkName;
+    use crate::beacon::helpers::accessors::CommitteeCache;
     use crate::beacon::helpers::accessors::get_total_active_balance;
-    use crate::beacon::helpers::gloas::{get_ptc, gloas_state_ref};
+    use crate::beacon::helpers::gloas::{compute_ptc, get_ptc, gloas_state_ref};
     use crate::beacon::primitives::ValidatorIndex;
 
     /// A gloas state with `count` fully active, full-balance validators,

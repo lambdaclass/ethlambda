@@ -26,7 +26,7 @@ use crate::beacon::containers::{
 };
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
-use crate::beacon::helpers::accessors::{CommitteeCache, get_current_epoch};
+use crate::beacon::helpers::accessors::{CommitteeCache, CommitteeCacheExt, get_current_epoch};
 use crate::beacon::helpers::attestation::get_attesting_indices;
 use crate::beacon::helpers::misc::{
     compute_activation_exit_epoch, compute_epoch_at_slot, compute_start_slot_at_epoch,
@@ -855,6 +855,7 @@ fn initialize_ptc_window(state: &BeaconState) -> Result<gloas::PayloadTimeliness
     let mut window = vec![empty_ptc(); preset::slots_per_epoch() as usize];
 
     let committees = CommitteeCache::default();
+    let effective_balances = crate::beacon::helpers::gloas::registry_effective_balances(state);
     let current_epoch = get_current_epoch(state);
     for offset in 0..=preset::MIN_SEED_LOOKAHEAD {
         let epoch = current_epoch
@@ -863,16 +864,18 @@ fn initialize_ptc_window(state: &BeaconState) -> Result<gloas::PayloadTimeliness
                 "initialize_ptc_window: current_epoch + offset",
             ))?;
         let start_slot = compute_start_slot_at_epoch(epoch);
+        let epoch_committees = committees.committees(state, epoch);
         for slot_offset in 0..preset::slots_per_epoch() {
             let slot = start_slot
                 .checked_add(slot_offset)
                 .ok_or(Error::ArithmeticOverflow(
                     "initialize_ptc_window: start_slot + slot_offset",
                 ))?;
-            window.push(crate::beacon::helpers::gloas::compute_ptc(
+            window.push(crate::beacon::helpers::gloas::compute_ptc_from_balances(
                 state,
                 slot,
-                &committees,
+                &epoch_committees,
+                &effective_balances,
             )?);
         }
     }
