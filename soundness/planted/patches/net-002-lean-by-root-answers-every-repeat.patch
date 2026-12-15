@@ -1,0 +1,19 @@
+# Planted bug: a lean by-root answer plans a root once for every time the request names it
+# Invariant: NET-002
+# Expect: req_resp::handlers::tests::a_lean_by_root_answer_names_a_repeated_root_once
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 2c95ac71..342aa9b4 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -853,11 +853,9 @@ async fn handle_lean_blocks_by_root_request(
+ /// `MAX_REQUEST_BLOCKS` today; the cap keeps the answer bounded by the
+ /// protocol's constant rather than by the decoder's.
+ fn lean_blocks_by_root(store: &Store, roots: &[H256]) -> StoredBlocks {
+-    let mut seen = HashSet::new();
+     let roots = roots
+         .iter()
+         .take(MAX_REQUEST_BLOCKS as usize)
+-        .filter(|root| seen.insert(**root))
+         .copied();
+     store.blocks_of(roots)
+ }

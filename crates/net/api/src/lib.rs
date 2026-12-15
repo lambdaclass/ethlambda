@@ -136,8 +136,20 @@ pub struct FetchRequest {
 pub enum BlockSource {
     /// Received on the block gossip topic.
     Gossip,
-    /// Fetched via req/resp (`BlocksByRoot` / `BlocksByRange`).
+    /// Fetched via req/resp `BlocksByRange`, by range sync.
     Sync,
+    /// Fetched via req/resp `BlocksByRoot`: the answer to this node's own
+    /// fetch of that root, which it asks for because a block it holds names
+    /// the root as its parent.
+    ///
+    /// Kept apart from [`Self::Sync`] because the chain actor may refuse such
+    /// a block when every block waiting on it contradicts it (see
+    /// `refuse_before_transition`): the blocks it was fetched for cannot use
+    /// it, and the next block that names it fetches it again. A range-synced
+    /// block was asked for by slot, not for any waiting block, so no waiting
+    /// block may veto it. Measured as `sync`, like a range-synced block: both
+    /// are req/resp arrivals.
+    ByRoot,
     /// Re-delivered by the chain actor to itself, for a block it received
     /// before that block's own slot had started and held until it did.
     ///
@@ -156,6 +168,24 @@ pub enum BlockSource {
     /// under `gossip` or `sync` they would pass for arrivals that crossed a
     /// wire.
     Replay,
+}
+
+/// Whether data column sidecars handed over to be parked
+/// ([`P2PToBlockChain::data_column_sidecars_awaiting_parent`]) had their
+/// signed header's signature verified against a recent state first.
+///
+/// Copies parked under one `(slot, block_root, index)` key can differ only in
+/// that signature: the header's message is the block root itself, and the
+/// cells and proofs were verified against the commitments before parking. So
+/// a verified copy replaces an unverified one, and a second unverified copy
+/// under another signature marks the one held as possibly forged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderSignature {
+    /// A recent state verified it: the proposer's own signature.
+    Verified,
+    /// Nothing checked it: no cached state names its proposer, or the
+    /// sidecar carries no signature (gloas).
+    Unverified,
 }
 
 /// Whether the chain actor announces a block on the `block_gossip` chain
@@ -313,10 +343,13 @@ pub trait P2PToBlockChain: Send + Sync {
     /// the block they are judged against has no post-state (a fulu sidecar's
     /// parent, a gloas sidecar's own block): the chain actor parks them and
     /// sends them back through [`BlockChainToP2P::check_data_column_sidecars`]
-    /// once that block imports.
+    /// once that block imports. `signature` says whether every one of them
+    /// had its header signature verified first, which decides what a copy
+    /// does to another already parked under the same key.
     fn data_column_sidecars_awaiting_parent(
         &self,
         sidecars: Vec<DataColumnSidecar>,
+        signature: HeaderSignature,
     ) -> Result<(), ActorError>;
     /// An aggregate that passed every `beacon_aggregate_and_proof` condition,
     /// `attesting_indices` included: either `ethlambda-p2p`'s beacon gossip

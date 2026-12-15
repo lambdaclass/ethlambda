@@ -1,0 +1,43 @@
+# Planted bug: the column chain checks advance the parent state past its lookahead with their own process_slots, outside the store's checkpoint single flight
+# Invariant: STATE-001
+# Expect: beacon::gossip::column::tests::past_the_lookahead_the_parent_is_advanced_through_the_stores_single_flight
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+index 3a0cae97..29717508 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -798,30 +798,11 @@ fn advanced_proposer(
+     parent_state: &BeaconState,
+     slot: Slot,
+ ) -> Result<ValidatorIndex, Outcome> {
+-    let config = store.config();
+-    let epoch = compute_epoch_at_slot(slot);
+-    if compute_epoch_at_slot(parent_state.slot()) == epoch {
+-        return proposer_in_epoch(parent_state, slot, &config)
+-            .ok_or(Outcome::Ignore(IgnoreReason::Internal));
+-    }
+-    let key = CacheKey::CheckpointState {
+-        epoch,
+-        root: parent_root,
+-    };
+-    let mut advanced_here = false;
+-    let advanced = store.advance_checkpoint_state(key, || {
+-        advanced_here = true;
+-        let mut state = parent_state.clone();
+-        stf::process_slots(&mut state, compute_start_slot_at_epoch(epoch), &config).ok()?;
+-        Some(std::sync::Arc::new(state))
+-    });
+-    match advanced {
+-        Some(state) => {
+-            proposer_in_epoch(&state, slot, &config).ok_or(Outcome::Ignore(IgnoreReason::Internal))
+-        }
+-        None if advanced_here => Err(Outcome::Ignore(IgnoreReason::Internal)),
+-        None => Err(Outcome::Ignore(IgnoreReason::Overloaded)),
+-    }
++    let _ = parent_root;
++    let mut state = parent_state.clone();
++    stf::process_slots(&mut state, slot, &store.config())
++        .map_err(|_| Outcome::Ignore(IgnoreReason::Internal))?;
++    get_beacon_proposer_index(&state).map_err(|_| Outcome::Ignore(IgnoreReason::Internal))
+ }
+ 
+ /// The proposer `state`, a state of `slot`'s own epoch at or before `slot`,

@@ -475,8 +475,8 @@ Data availability moves with the payload: a gloas block's commitments are in its
 bid, so the columns gate the envelope that reveals the payload, not the block's
 own import. A held block's parent envelope is requested through
 `FetchRequest.needs_envelope` the moment the block is held, whatever its source:
-`BlockSource::Sync` also marks by-root answers and pending children a cascade
-released, so no range batch can be assumed to bring the envelope, and p2p dedups
+a synced block may be a by-root answer (`BlockSource::ByRoot`) or a pending
+child a cascade released, so no range batch can be assumed to bring the envelope, and p2p dedups
 in-flight roots. The tick re-asks once a slot for every parent still missing
 one, which is only what recovers a fetch that gave up; catch-up does not wait
 for it.

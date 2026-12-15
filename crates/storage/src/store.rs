@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use lru::LruCache;
@@ -1692,6 +1692,84 @@ impl std::fmt::Debug for CanonicalEnvelopes {
     }
 }
 
+/// One block out of [`StoredBlocks`], as it goes on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlock {
+    pub root: H256,
+    /// The fork its row is tagged with, which its bytes decode as.
+    pub fork: ForkName,
+    /// The `SignedBeaconBlock`'s SSZ encoding, exactly as stored.
+    pub ssz: Vec<u8>,
+}
+
+/// This node's answer to a block request, by range or by root, on either
+/// chain, planned as the roots to send and read from the store one block per
+/// [`Iterator::next`].
+///
+/// The plan is made up front ([`Store::canonical_beacon_blocks`],
+/// [`Store::beacon_blocks_of`], and on lean [`Store::canonical_blocks`],
+/// [`Store::blocks_of`]) and holds roots only, so the answer is never
+/// in memory whole: a block is read, through
+/// [`Store::get_signed_block_raw_ssz`], only when its turn comes, and a
+/// caller that stops early (a closed stream) never reads the rest. A block is
+/// content-addressed by its root, so the rows read later are the blocks the
+/// plan named, whatever the canonical index says by then. A root with no row
+/// is passed over, as a request naming a block this node does not hold
+/// allows (on lean, so is a block whose proof was pruned). A beacon row that
+/// fails to read, or whose bytes do not decode as the fork they are tagged
+/// with, comes out as an `Err`, never a panic: an answer is read on the
+/// stream's own task. Lean's reassembly still panics on a row that does not
+/// decode, so its reader runs each read where a panic ends only that answer.
+#[derive(Clone)]
+pub struct StoredBlocks {
+    store: Store,
+    roots: VecDeque<H256>,
+}
+
+impl StoredBlocks {
+    /// How many blocks are still to be looked at: the most this can still
+    /// yield.
+    pub fn remaining(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// The rest of the plan, leaving this one empty: for a caller that moves
+    /// the plan to a blocking task for one read and back.
+    pub fn take_remaining(&mut self) -> Self {
+        Self {
+            store: self.store.clone(),
+            roots: std::mem::take(&mut self.roots),
+        }
+    }
+}
+
+impl Iterator for StoredBlocks {
+    type Item = Result<StoredBlock, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(root) = self.roots.pop_front() {
+            match self.store.get_signed_block_raw_ssz(&root) {
+                Ok(Some((fork, ssz))) => return Some(Ok(StoredBlock { root, fork, ssz })),
+                Ok(None) => continue,
+                Err(err) => return Some(Err(err)),
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.remaining()))
+    }
+}
+
+impl std::fmt::Debug for StoredBlocks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredBlocks")
+            .field("remaining", &self.remaining())
+            .finish_non_exhaustive()
+    }
+}
+
 /// One stored data column sidecar, as it goes on the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDataColumn {
@@ -2302,6 +2380,12 @@ pub struct Store {
     /// States read back from storage for gossip checks: the one kept, the
     /// read under way and the pace; see [`Self::read_back_gossip_state`].
     gossip_reads: Arc<GossipReads>,
+    /// The block states [`Self::get_state_rationed`] is rebuilding from
+    /// storage, by root, with how many callers wait on each.
+    cold_state_reads: Arc<ColdStateReads>,
+    /// The checkpoint states [`Self::advance_checkpoint_state`] is advancing,
+    /// by key, each shared by every caller that asks for it meanwhile.
+    checkpoint_advances: Arc<CheckpointAdvances>,
     /// Beacon fork-choice scratch. Empty and untouched on a lean chain.
     pub(crate) beacon: Arc<Mutex<BeaconScratch>>,
     /// The last head [`Store::beacon_head`] resolved, as its root and its
@@ -3003,6 +3087,8 @@ impl Store {
             target_balance_cache: Arc::new(TargetBalanceCache::default()),
             pubkey_index_cache: Arc::new(PubkeyIndexCache::default()),
             gossip_reads: Default::default(),
+            cold_state_reads: Default::default(),
+            checkpoint_advances: Default::default(),
             beacon: Default::default(),
             head_block_fields: Default::default(),
             validated_raw_blocks: Default::default(),
@@ -4740,68 +4826,80 @@ impl Store {
         Ok(())
     }
 
-    /// Return canonical signed blocks for the slot range `[start_slot, end_slot]`.
+    /// Beacon: the plan of a `BeaconBlocksByRange` answer, the canonical
+    /// blocks of `start_slot..=end_slot` in ascending slot order, read one at
+    /// a time out of the returned [`StoredBlocks`].
     ///
-    /// Missing slots or blocks are skipped, which is what both chains'
-    /// `BlocksByRange` wants: "In cases where a slot is empty for a given slot
-    /// number, no block is returned."
-    ///
-    /// Canonical by construction rather than by filtering: `BlockRoots` holds
-    /// one root per slot on the branch ending at the current head, maintained by
-    /// [`update_checkpoints`](Self::update_checkpoints), so a sibling block at a
-    /// slot the head does not descend from is never read. Blocks come back in
-    /// ascending slot order because the loop walks the range in it.
-    ///
-    /// One method for both chains, split inline the same way
-    /// [`get_signed_block`](Self::get_signed_block) is. The index walk above the
-    /// split is identical: `BlockRoots` is written for either chain and keyed by
-    /// slot alone, so only the read of the row it points at differs.
-    pub fn get_signed_blocks_by_slot_range(
+    /// The plan comes from one snapshot view of the canonical index
+    /// ([`StorageBackend::begin_snapshot_read`]), so a head change while it is
+    /// made cannot splice two branches into it, and the view is released
+    /// before this returns: nothing is held while the answer is written. A
+    /// head change after it cannot splice one in either, since the plan names
+    /// blocks by root. A skipped slot has no index row and is left out. Only
+    /// the index is read here; no block is.
+    pub fn canonical_beacon_blocks(
         &self,
         start_slot: u64,
         end_slot: u64,
-    ) -> Result<Vec<SignedBeaconBlock>, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        let mut blocks = Vec::new();
-        for slot in start_slot..=end_slot {
-            // Read the index through this range's own view rather than via
-            // `canonical_root_at_slot`, which opens a fresh one per call: a
-            // range must be served from a single snapshot so a head change
-            // partway through cannot splice two branches into one response.
-            let Some(root) = view
-                .read_with(Table::BlockRoots, &encode_block_root_key(slot), |bytes| {
-                    H256::from_ssz_bytes(bytes).expect("valid block root")
-                })
-                .expect("read block root")
-            else {
-                continue;
-            };
-            match self.chain {
-                Chain::Lean => {
-                    if let Some(block) = Self::signed_block_from_view(view.as_ref(), &root) {
-                        blocks.push(SignedBeaconBlock::Lean(block));
-                    }
-                }
-                // A beacon block is one row, so there is no equivalent of the
-                // lean arm's "header found but proof pruned" `None`: the row is
-                // there or the slot is skipped.
-                Chain::Beacon => {
-                    if let Some(block) = view
-                        .read_with(
-                            Table::BlockHeaders,
-                            &root.to_ssz(),
-                            decode_beacon_block_value,
-                        )
-                        .expect("read")
-                    {
-                        blocks.push(block);
-                    }
-                }
-            }
-        }
-        Ok(blocks)
+    ) -> Result<StoredBlocks, Error> {
+        assert!(
+            self.chain == Chain::Beacon,
+            "canonical_beacon_blocks is beacon-only and was called on a lean store"
+        );
+        self.canonical_blocks(start_slot, end_slot)
     }
 
+    /// The plan of a `BlocksByRange` answer on this store's chain: what
+    /// [`canonical_beacon_blocks`](Self::canonical_beacon_blocks) plans, on
+    /// either chain. Lean's `blocks_by_range` answers come from here; each
+    /// block is read when its turn comes through
+    /// [`get_signed_block_raw_ssz`](Self::get_signed_block_raw_ssz), whose
+    /// lean arm reassembles the block from its header, body and proof rows.
+    pub fn canonical_blocks(&self, start_slot: u64, end_slot: u64) -> Result<StoredBlocks, Error> {
+        let view = self.backend.begin_snapshot_read().map_err(Error::Storage)?;
+        let mut roots = VecDeque::new();
+        for slot in start_slot..=end_slot {
+            let root = view
+                .get(Table::BlockRoots, &encode_block_root_key(slot))
+                .map_err(Error::Storage)?;
+            if let Some(bytes) = root {
+                let root = H256::from_ssz_bytes(&bytes).map_err(|_| {
+                    Error::Storage(format!("the index row of slot {slot} is not a root").into())
+                })?;
+                roots.push_back(root);
+            }
+        }
+        Ok(StoredBlocks {
+            store: self.clone(),
+            roots,
+        })
+    }
+
+    /// Beacon: the plan of a `BeaconBlocksByRoot` answer, `roots` in the
+    /// order given, read one at a time out of the returned [`StoredBlocks`].
+    /// Reads nothing here: a root this node holds no block for is passed over
+    /// when its turn comes. A root named twice is planned twice; a caller
+    /// that wants each block once passes each root once.
+    pub fn beacon_blocks_of(&self, roots: impl IntoIterator<Item = H256>) -> StoredBlocks {
+        assert!(
+            self.chain == Chain::Beacon,
+            "beacon_blocks_of is beacon-only and was called on a lean store"
+        );
+        self.blocks_of(roots)
+    }
+
+    /// The plan of a `BlocksByRoot` answer on this store's chain: what
+    /// [`beacon_blocks_of`](Self::beacon_blocks_of) plans, on either chain.
+    /// Lean's `blocks_by_root` answers come from here. Reads nothing here,
+    /// and a root named twice is planned twice, as there.
+    pub fn blocks_of(&self, roots: impl IntoIterator<Item = H256>) -> StoredBlocks {
+        StoredBlocks {
+            store: self.clone(),
+            roots: roots.into_iter().collect(),
+        }
+    }
+
+    // ============ States ============
     // ============ States ============
 
     /// Returns the state for the given block root.
@@ -5112,6 +5210,98 @@ impl Store {
         };
         lead.found = read();
         lead.found.clone()
+    }
+
+    /// The state cached under `key`, or else `advance`'s result, cached under
+    /// `key`, with every caller that asks for `key` while it is being
+    /// advanced sharing that one call of `advance`.
+    ///
+    /// For gossip checks that advance a cached block state to an epoch
+    /// boundary (`process_slots`, an epoch transition) to read a proposer
+    /// lookahead. Each such check used to run its own advancement on a miss,
+    /// so a burst of messages naming one `(epoch, root)` ran the same epoch
+    /// transition once per message, at once.
+    ///
+    /// - A caller that finds `key` cached returns it at once.
+    /// - Otherwise it joins the advancement of `key` under way, or leads a
+    ///   new one: the leader looks in the cache once more (an advancement
+    ///   that ended just before may have filled it), then runs `advance`
+    ///   with no lock held, caches what it returns, and every caller waiting
+    ///   on it returns the same `Arc`.
+    /// - At most [`MAX_CHECKPOINT_ADVANCES`] keys are advanced at once. A
+    ///   caller for another key gets `None` without running `advance`: to a
+    ///   gossip check, a state not available, which is a miss and nothing
+    ///   worse.
+    /// - Nothing outlives an advancement. Once `advance` has given a state or
+    ///   `None`, its entry is removed by the first caller to leave, so the
+    ///   next caller for `key` advances again rather than inheriting a
+    ///   failure. An `advance` that panicked (the panic still reaches the
+    ///   caller that ran it) settles nothing: a caller already waiting runs
+    ///   its own `advance` in its place, and the entry stays, still counted
+    ///   under the cap, until the last caller inside it leaves. So a caller
+    ///   arriving after the panic joins that advancement rather than starting
+    ///   a second one beside it, and a panic with no one waiting leaves no
+    ///   entry behind.
+    pub fn advance_checkpoint_state(
+        &self,
+        key: CacheKey,
+        advance: impl FnOnce() -> Option<Arc<BeaconState>>,
+    ) -> Option<Arc<BeaconState>> {
+        if let Some(state) = self.cached_state(key) {
+            return Some(state);
+        }
+        let joined = self.checkpoint_advances.join(key)?;
+        joined
+            .cell
+            .get_or_init(|| {
+                if let Some(state) = self.cached_state(key) {
+                    return Some(state);
+                }
+                let state = advance();
+                if let Some(state) = &state {
+                    self.cache_state(key, Arc::clone(state));
+                }
+                state
+            })
+            .clone()
+    }
+
+    /// `root`'s post-state for a check that would rather give up than queue
+    /// behind other rebuilds: the state when it is cached or in the write
+    /// buffer, [`RationedState::Absent`] when none is stored, and otherwise
+    /// [`Self::get_state`]'s rebuild, unless [`MAX_COLD_STATE_READS`] other
+    /// roots are being rebuilt for such checks already, which is
+    /// [`RationedState::Busy`].
+    ///
+    /// A rebuild reads a snapshot and folds a diff into it, about a second of
+    /// CPU and several hundred megabytes at its peak on mainnet (see
+    /// `StateRebuilds`). Misses on one root already share one rebuild, but
+    /// misses on distinct roots each ran their own, so data column sidecars
+    /// naming many cold parents rebuilt that many states at once. A caller
+    /// asking for a root already being rebuilt here joins that rebuild and
+    /// takes no slot of its own.
+    ///
+    /// Never waits for a slot: its callers hold a validation permit, which
+    /// the rest of their pool needs, so a busy answer is returned at once and
+    /// what was being checked is dropped rather than held. Block import does
+    /// not come through here and is never refused.
+    pub fn get_state_rationed(&self, root: &H256) -> Result<RationedState, Error> {
+        let cached = self
+            .cached_state(CacheKey::BlockState(*root))
+            .or_else(|| self.pending_states.get(root));
+        if let Some(state) = cached {
+            return Ok(RationedState::Found(state));
+        }
+        if !self.has_state(root)? {
+            return Ok(RationedState::Absent);
+        }
+        let Some(_read) = self.cold_state_reads.admit(*root) else {
+            return Ok(RationedState::Busy);
+        };
+        Ok(match self.get_state(root)? {
+            Some(state) => RationedState::Found(state),
+            None => RationedState::Absent,
+        })
     }
 
     /// Returns whether a state is available for the given block root.
@@ -5888,7 +6078,7 @@ impl Store {
     /// the answer never sees. A window that ends before gloas reads nothing.
     ///
     /// The plan itself is made from one view, like
-    /// [`get_signed_blocks_by_slot_range`](Self::get_signed_blocks_by_slot_range):
+    /// [`canonical_blocks`](Self::canonical_blocks):
     /// canonical blocks come from `BlockRoots`, each paired with the
     /// `parent_block_hash` its successor builds on. The successor of the last
     /// block in the window may lie past `end_slot`, so the index is sought
@@ -7584,8 +7774,8 @@ impl Store {
     /// fork can leave both siblings' columns stored at one slot, and an
     /// orphaned sidecar would otherwise leak into every range answer covering
     /// that slot until it is pruned. `Table::BlockRoots` is the canonical
-    /// slot-to-root index [`Self::get_signed_blocks_by_slot_range`] and the
-    /// block-range handler already key off, kept current by
+    /// slot-to-root index [`Self::canonical_blocks`] and the block-range
+    /// handlers already key off, kept current by
     /// [`Self::update_checkpoints`] on both chains; a slot with no entry
     /// there has no canonical block, and per the same "no block is returned
     /// for an empty slot" rule the block-range handler applies, it contributes
@@ -7916,6 +8106,151 @@ fn write_signed_block(
 /// A block root and its post-state, read back for a gossip check; see
 /// [`Store::keep_gossip_loaded_state`].
 type LoadedState = (H256, Arc<BeaconState>);
+
+/// How many distinct block states [`Store::get_state_rationed`] rebuilds from
+/// storage at once, across every clone of the store.
+pub const MAX_COLD_STATE_READS: usize = 2;
+
+/// How many distinct checkpoint states [`Store::advance_checkpoint_state`]
+/// advances at once, across every clone of the store.
+pub const MAX_CHECKPOINT_ADVANCES: usize = 4;
+
+/// One checkpoint advancement's result, shared by every caller of its key.
+type AdvanceCell = OnceLock<Option<Arc<BeaconState>>>;
+
+/// The checkpoint states [`Store::advance_checkpoint_state`] is advancing,
+/// by key.
+#[derive(Default)]
+struct CheckpointAdvances(Mutex<HashMap<CacheKey, Advance>>);
+
+/// One key's advancement under way: its shared result, and how many callers
+/// have joined it and not left yet.
+struct Advance {
+    cell: Arc<AdvanceCell>,
+    callers: usize,
+}
+
+impl CheckpointAdvances {
+    fn lock(&self) -> MutexGuard<'_, HashMap<CacheKey, Advance>> {
+        // Every operation leaves the map consistent, so a poisoned lock still
+        // holds the advancements under way.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A place in the advancement of `key`: the one under way, or a new one
+    /// while fewer than [`MAX_CHECKPOINT_ADVANCES`] keys are being advanced;
+    /// `None` otherwise. An advancement counts under the cap for as long as
+    /// its entry stands, a panicked one that a waiter took over included.
+    fn join(&self, key: CacheKey) -> Option<JoinedAdvance<'_>> {
+        let mut advances = self.lock();
+        if !advances.contains_key(&key) && advances.len() >= MAX_CHECKPOINT_ADVANCES {
+            return None;
+        }
+        let advance = advances.entry(key).or_insert_with(|| Advance {
+            cell: Arc::new(AdvanceCell::new()),
+            callers: 0,
+        });
+        advance.callers += 1;
+        Some(JoinedAdvance {
+            advances: self,
+            key,
+            cell: Arc::clone(&advance.cell),
+        })
+    }
+}
+
+/// A caller's place in one key's advancement, given up when dropped: on
+/// every way out of [`Store::advance_checkpoint_state`], a panic in
+/// `advance` included.
+struct JoinedAdvance<'a> {
+    advances: &'a CheckpointAdvances,
+    key: CacheKey,
+    cell: Arc<AdvanceCell>,
+}
+
+impl Drop for JoinedAdvance<'_> {
+    /// Leave the advancement: remove its entry once it has settled (the first
+    /// caller out), or when this was the last caller in it (an `advance` that
+    /// panicked with no one left to take over). A later caller may have
+    /// started a fresh advancement under the key, which this must not touch.
+    fn drop(&mut self) {
+        let mut advances = self.advances.lock();
+        let Some(advance) = advances.get_mut(&self.key) else {
+            return;
+        };
+        if !Arc::ptr_eq(&advance.cell, &self.cell) {
+            return;
+        }
+        advance.callers -= 1;
+        if advance.callers == 0 || self.cell.get().is_some() {
+            advances.remove(&self.key);
+        }
+    }
+}
+
+/// What [`Store::get_state_rationed`] found for a root.
+#[derive(Debug, Clone)]
+pub enum RationedState {
+    /// The post-state: cached, in the write buffer, or rebuilt from storage.
+    Found(Arc<BeaconState>),
+    /// No post-state is stored for the root.
+    Absent,
+    /// A post-state is stored but not cached, and [`MAX_COLD_STATE_READS`]
+    /// other roots are being rebuilt already.
+    Busy,
+}
+
+/// The roots [`Store::get_state_rationed`] is rebuilding, each with how many
+/// callers hold a [`ColdStateRead`] for it.
+#[derive(Default)]
+struct ColdStateReads(Mutex<HashMap<H256, usize>>);
+
+impl ColdStateReads {
+    fn lock(&self) -> MutexGuard<'_, HashMap<H256, usize>> {
+        // Every operation leaves the map consistent, so a poisoned lock is
+        // still a correct count.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A hold on `root`'s rebuild: a new slot when fewer than
+    /// [`MAX_COLD_STATE_READS`] roots are held, a share of the existing one
+    /// when `root` is, and `None` otherwise.
+    fn admit(&self, root: H256) -> Option<ColdStateRead<'_>> {
+        let mut held = self.lock();
+        let roots = held.len();
+        match held.entry(root) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => *entry.get_mut() += 1,
+            std::collections::hash_map::Entry::Vacant(entry) if roots < MAX_COLD_STATE_READS => {
+                entry.insert(1);
+            }
+            std::collections::hash_map::Entry::Vacant(_) => return None,
+        }
+        Some(ColdStateRead { reads: self, root })
+    }
+}
+
+/// One caller's hold on a root's rebuild. Released on drop, a panic in the
+/// rebuild included, so a slot is never kept by a caller that is gone.
+struct ColdStateRead<'a> {
+    reads: &'a ColdStateReads,
+    root: H256,
+}
+
+impl Drop for ColdStateRead<'_> {
+    fn drop(&mut self) {
+        let mut held = self.reads.lock();
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = held.entry(self.root) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
 
 /// How many checks may wait at once on a state being read back for gossip
 /// ([`Store::read_back_gossip_state`]). Each holds a blocking thread and its
@@ -8835,7 +9170,7 @@ mod tests {
         let block = signed_block(1, store.head().expect("head root"));
         let block_root = block.message.hash_tree_root();
         store
-            .insert_signed_block(block_root, SignedBeaconBlock::Lean(block))
+            .insert_signed_block(block_root, SignedBeaconBlock::Lean(block.clone()))
             .expect("insert block");
         store
             .update_checkpoints(ForkCheckpoints::head_only(block_root))
@@ -8844,11 +9179,19 @@ mod tests {
         let restored = Store::from_db_state(backend)
             .expect("restore store")
             .expect("store exists");
-        let blocks = restored
-            .get_signed_blocks_by_slot_range(1, 1)
-            .expect("get blocks by slot range");
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].message_hash_tree_root(), block_root);
+        let served: Vec<_> = restored
+            .canonical_blocks(1, 1)
+            .expect("plan the slot range")
+            .map(|block| block.expect("read the block"))
+            .collect();
+        assert_eq!(served.len(), 1, "one block at slot 1");
+        // The bytes served, not only the root the plan named: they decode as
+        // the block inserted, and hash to its root.
+        assert_eq!(served[0].root, block_root);
+        assert_eq!(served[0].fork, ForkName::Lean);
+        let decoded = SignedBlock::from_ssz_bytes(&served[0].ssz).expect("the stored bytes decode");
+        assert_eq!(decoded.message.hash_tree_root(), block_root);
+        assert_eq!(served[0].ssz, block.to_ssz());
     }
 
     /// A lean chain rooted at a real anchor, up to `head_slot`. Every block
@@ -16837,5 +17180,485 @@ mod tests {
             assert!(store.has_beacon_block_payload_status(keep));
             assert!(store.has_beacon_block_payload_status(at_bound));
         }
+    }
+
+    /// A backend whose `States` reads wait until [`Self::open`], recording the
+    /// most that waited at once. Every other read, existence checks of
+    /// `States` included, goes straight through.
+    #[derive(Default)]
+    struct HeldStateReads {
+        inner: InMemoryBackend,
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
+        waiting: std::sync::atomic::AtomicUsize,
+        most_waiting: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HeldStateReads {
+        fn hold(&self) {
+            let now = self.waiting.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_waiting.fetch_max(now, Ordering::SeqCst);
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+            drop(open);
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    /// Opens the held reads when dropped, so a failed assertion that unwinds
+    /// past it does not leave the thread scope waiting on them forever.
+    struct OpenStateReadsOnDrop<'a>(&'a HeldStateReads);
+
+    impl Drop for OpenStateReadsOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    struct HeldStateView<'a> {
+        inner: Box<dyn StorageReadView + 'a>,
+        backend: &'a HeldStateReads,
+    }
+
+    impl StorageBackend for HeldStateReads {
+        fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+            Ok(Box::new(HeldStateView {
+                inner: self.inner.begin_read()?,
+                backend: self,
+            }))
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+            self.inner.begin_write()
+        }
+    }
+
+    impl StorageReadView for HeldStateView<'_> {
+        fn read(
+            &self,
+            table: Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+        ) -> Result<bool, BackendError> {
+            if table == Table::States {
+                self.backend.hold();
+            }
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn contains(&self, table: Table, key: &[u8]) -> Result<bool, BackendError> {
+            self.inner.contains(table, key)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: Table,
+            prefix: &[u8],
+        ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, BackendError> {
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: Table,
+            key: &[u8],
+        ) -> Result<Option<crate::api::Entry>, BackendError> {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// Callers asking for the states of more distinct roots than
+    /// [`MAX_COLD_STATE_READS`], none of them cached, rebuild at most that
+    /// many at once: the rest are told the store is busy at once rather than
+    /// queued behind the rebuilds. A slot is given back when its rebuild
+    /// ends, so every root reads afterwards.
+    #[test]
+    fn rationed_state_reads_rebuild_a_bounded_number_of_distinct_roots_at_once() {
+        const CALLERS: usize = 6;
+        let backend = Arc::new(HeldStateReads::default());
+        let store = Store::from_parts(
+            backend.clone(),
+            Arc::new(Config::lean(0, DEFAULT_MILLISECONDS_PER_SLOT)),
+            Chain::Lean,
+            0,
+        );
+        let roots: Vec<H256> = (1..=CALLERS as u8).map(|byte| H256([byte; 32])).collect();
+        let state = State::from_genesis(0, vec![]);
+        for root in &roots {
+            insert_header(backend.as_ref(), *root, 0, H256::ZERO);
+            insert_snapshot(backend.as_ref(), *root, &state);
+        }
+        let busy = std::sync::atomic::AtomicUsize::new(0);
+
+        let answers: Vec<RationedState> = std::thread::scope(|scope| {
+            let _open = OpenStateReadsOnDrop(&backend);
+            let callers: Vec<_> = roots
+                .iter()
+                .map(|root| {
+                    let (store, busy) = (&store, &busy);
+                    scope.spawn(move || {
+                        let answer = store.get_state_rationed(root).expect("the reads succeed");
+                        if matches!(answer, RationedState::Busy) {
+                            busy.fetch_add(1, Ordering::SeqCst);
+                        }
+                        answer
+                    })
+                })
+                .collect();
+            // Every caller that was not admitted has its answer before any
+            // rebuild is let through.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while busy.load(Ordering::SeqCst) < CALLERS - MAX_COLD_STATE_READS
+                || backend.waiting.load(Ordering::SeqCst) < MAX_COLD_STATE_READS
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{} callers refused and {} rebuilds waiting, after 10 s",
+                    busy.load(Ordering::SeqCst),
+                    backend.waiting.load(Ordering::SeqCst)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            backend.open();
+            callers
+                .into_iter()
+                .map(|caller| caller.join().expect("no caller panics"))
+                .collect()
+        });
+
+        let found = answers
+            .iter()
+            .filter(|answer| matches!(answer, RationedState::Found(_)))
+            .count();
+        assert_eq!(found, MAX_COLD_STATE_READS);
+        assert_eq!(busy.load(Ordering::SeqCst), CALLERS - MAX_COLD_STATE_READS);
+        assert_eq!(
+            backend.most_waiting.load(Ordering::SeqCst),
+            MAX_COLD_STATE_READS,
+            "more distinct rebuilds ran at once than the bound"
+        );
+        for root in &roots {
+            assert!(
+                matches!(store.get_state_rationed(root), Ok(RationedState::Found(_))),
+                "every slot was given back"
+            );
+        }
+        assert!(matches!(
+            store.get_state_rationed(&H256([0xee; 32])),
+            Ok(RationedState::Absent)
+        ));
+    }
+
+    /// A fresh lean state behind its own `Arc`, so two advancements' results
+    /// are told apart by pointer.
+    fn fresh_checkpoint_state() -> Arc<BeaconState> {
+        Arc::new(BeaconState::Lean(State::from_genesis(0, vec![])))
+    }
+
+    fn lean_test_store() -> Store {
+        Store::from_parts(
+            Arc::new(InMemoryBackend::new()),
+            Arc::new(Config::lean(0, DEFAULT_MILLISECONDS_PER_SLOT)),
+            Chain::Lean,
+            0,
+        )
+    }
+
+    /// Callers asking for one checkpoint state while it is being advanced
+    /// share one advancement: `advance` runs once, and every caller gets the
+    /// same state, which is cached. The advancement is held open until every
+    /// caller has asked, so they all ask while it is under way; one that
+    /// asks after it ended finds the state cached, which is the same `Arc`.
+    #[test]
+    fn a_checkpoint_state_is_advanced_once_however_many_ask() {
+        const CALLERS: usize = 8;
+        let store = lean_test_store();
+        let key = CacheKey::CheckpointState {
+            epoch: 3,
+            root: H256([7u8; 32]),
+        };
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let advances = std::sync::atomic::AtomicUsize::new(0);
+
+        let states: Vec<Arc<BeaconState>> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    let (store, asked, advances) = (&store, &asked, &advances);
+                    scope.spawn(move || {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        store.advance_checkpoint_state(key, || {
+                            advances.fetch_add(1, Ordering::SeqCst);
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(10);
+                            while asked.load(Ordering::SeqCst) < CALLERS
+                                && std::time::Instant::now() < deadline
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            Some(fresh_checkpoint_state())
+                        })
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .map(|caller| {
+                    caller
+                        .join()
+                        .expect("no caller panics")
+                        .expect("every caller gets the state")
+                })
+                .collect()
+        });
+
+        assert_eq!(
+            advances.load(Ordering::SeqCst),
+            1,
+            "one advancement for every caller of the key"
+        );
+        let cached = store.cached_state(key).expect("the state is cached");
+        assert!(
+            states.iter().all(|state| Arc::ptr_eq(state, &cached)),
+            "every caller got the one advanced state"
+        );
+    }
+
+    /// An advancement that fails, or panics, leaves nothing behind: the next
+    /// caller for its key advances again, and its slot under the cap is
+    /// given back, so as many advancements as the cap allows can still run.
+    #[test]
+    fn a_failed_or_panicking_checkpoint_advance_is_not_remembered() {
+        let store = lean_test_store();
+        let key = |epoch| CacheKey::CheckpointState {
+            epoch,
+            root: H256([9u8; 32]),
+        };
+
+        assert!(store.advance_checkpoint_state(key(1), || None).is_none());
+        for epoch in 1..=MAX_CHECKPOINT_ADVANCES as u64 + 1 {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.advance_checkpoint_state(key(epoch), || panic!("the advancement failed"))
+            }));
+            assert!(
+                panicked.is_err(),
+                "the panic reaches the caller that ran it"
+            );
+        }
+
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let state = store.advance_checkpoint_state(key(1), || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Some(fresh_checkpoint_state())
+        });
+        assert!(state.is_some(), "a later caller advances again");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(
+            store.checkpoint_advances.lock().is_empty(),
+            "no advancement outlives its callers"
+        );
+    }
+
+    /// With [`MAX_CHECKPOINT_ADVANCES`] keys being advanced, a caller for
+    /// another key gets `None` at once, without running its advancement; once
+    /// they end, it advances.
+    #[test]
+    fn distinct_checkpoint_advances_are_capped() {
+        let store = lean_test_store();
+        let held = |epoch| CacheKey::CheckpointState {
+            epoch,
+            root: H256([3u8; 32]),
+        };
+        let other = CacheKey::CheckpointState {
+            epoch: 99,
+            root: H256([4u8; 32]),
+        };
+        let gate = (Mutex::new(false), std::sync::Condvar::new());
+        let open = || {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        };
+        struct OpenOnDrop<F: Fn()>(F);
+        impl<F: Fn()> Drop for OpenOnDrop<F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        let entered = std::sync::atomic::AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            let _open = OpenOnDrop(open);
+            for epoch in 0..MAX_CHECKPOINT_ADVANCES as u64 {
+                let (store, gate, entered) = (&store, &gate, &entered);
+                scope.spawn(move || {
+                    store.advance_checkpoint_state(held(epoch), || {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        let mut open = gate.0.lock().unwrap();
+                        while !*open {
+                            open = gate.1.wait(open).unwrap();
+                        }
+                        None
+                    })
+                });
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while entered.load(Ordering::SeqCst) < MAX_CHECKPOINT_ADVANCES {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the held advancements did not start"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let ran = std::sync::atomic::AtomicBool::new(false);
+            let refused = store.advance_checkpoint_state(other, || {
+                ran.store(true, Ordering::SeqCst);
+                Some(fresh_checkpoint_state())
+            });
+            assert!(refused.is_none(), "a key past the cap is a miss");
+            assert!(!ran.load(Ordering::SeqCst), "and its advancement never ran");
+        });
+
+        assert!(
+            store
+                .advance_checkpoint_state(other, || Some(fresh_checkpoint_state()))
+                .is_some(),
+            "once the held advancements end, another key advances"
+        );
+    }
+
+    /// An advancement whose leader panics while a waiter is inside keeps its
+    /// entry for that waiter, which runs its own `advance`: a third caller
+    /// arriving meanwhile joins it rather than advancing beside it, the key
+    /// still counts under the cap (with three other keys held, a fifth is
+    /// refused), and nothing is left once every caller is out.
+    #[test]
+    fn a_leaders_panic_keeps_the_single_flight_and_the_cap_for_its_waiters() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let store = lean_test_store();
+        let key = |epoch| CacheKey::CheckpointState {
+            epoch,
+            root: H256([5u8; 32]),
+        };
+        let contested = key(0);
+        let callers_of = |key| {
+            store
+                .checkpoint_advances
+                .lock()
+                .get(&key)
+                .map_or(0, |advance| advance.callers)
+        };
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let released = AtomicBool::new(false);
+        let held = AtomicUsize::new(0);
+        let runs = AtomicUsize::new(0);
+        let running = AtomicUsize::new(0);
+        let most_running = AtomicUsize::new(0);
+        let hold = || {
+            while !released.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+
+        let advance = || {
+            let run = runs.fetch_add(1, Ordering::SeqCst);
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            most_running.fetch_max(now, Ordering::SeqCst);
+            if run == 0 {
+                // The leader: unwinds once the waiter is inside.
+                wait_until("the waiter never joined", &|| callers_of(contested) == 2);
+                running.fetch_sub(1, Ordering::SeqCst);
+                panic!("the advancement failed");
+            }
+            // The waiter that took over: holds until the test lets it go.
+            hold();
+            running.fetch_sub(1, Ordering::SeqCst);
+            Some(fresh_checkpoint_state())
+        };
+        // Released on every way out of the scope, a failed assertion
+        // included, so a held advancement never keeps the scope waiting.
+        struct ReleaseOnDrop<'a>(&'a AtomicBool);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        std::thread::scope(|scope| {
+            let _release = ReleaseOnDrop(&released);
+            // Three other keys, held until the end: the contested key is the
+            // fourth advancement under the cap.
+            for epoch in 1..MAX_CHECKPOINT_ADVANCES as u64 {
+                let (store, held, hold) = (&store, &held, &hold);
+                scope.spawn(move || {
+                    store.advance_checkpoint_state(key(epoch), || {
+                        held.fetch_add(1, Ordering::SeqCst);
+                        hold();
+                        Some(fresh_checkpoint_state())
+                    })
+                });
+            }
+            wait_until("the other keys did not start", &|| {
+                held.load(Ordering::SeqCst) == MAX_CHECKPOINT_ADVANCES - 1
+            });
+
+            let leader = scope.spawn(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    store.advance_checkpoint_state(contested, advance)
+                }))
+            });
+            // Inside its advance, not only registered: a waiter spawned before
+            // that could take the lead itself.
+            wait_until("the leader never started", &|| {
+                runs.load(Ordering::SeqCst) == 1
+            });
+            let waiter = scope.spawn(|| store.advance_checkpoint_state(contested, advance));
+            assert!(
+                leader.join().expect("caught").is_err(),
+                "the leader's panic reaches the leader"
+            );
+            wait_until("the waiter never took over", &|| {
+                runs.load(Ordering::SeqCst) == 2
+            });
+            assert_eq!(callers_of(contested), 1, "the waiter keeps the entry");
+
+            let late = scope.spawn(|| store.advance_checkpoint_state(contested, advance));
+            wait_until("the late caller never joined", &|| {
+                callers_of(contested) == 2
+            });
+            let fifth = AtomicBool::new(false);
+            let refused = store.advance_checkpoint_state(key(99), || {
+                fifth.store(true, Ordering::SeqCst);
+                Some(fresh_checkpoint_state())
+            });
+            assert!(refused.is_none(), "the cap still counts the contested key");
+            assert!(!fifth.load(Ordering::SeqCst));
+
+            released.store(true, Ordering::SeqCst);
+            let from_waiter = waiter.join().unwrap().expect("the waiter advanced");
+            let from_late = late.join().unwrap().expect("the late caller shared it");
+            assert!(Arc::ptr_eq(&from_waiter, &from_late));
+        });
+
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "the late caller ran nothing"
+        );
+        assert_eq!(most_running.load(Ordering::SeqCst), 1);
+        assert!(
+            store.checkpoint_advances.lock().is_empty(),
+            "no advancement outlives its callers"
+        );
     }
 }

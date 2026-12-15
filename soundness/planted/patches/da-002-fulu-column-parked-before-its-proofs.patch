@@ -1,0 +1,18 @@
+# Planted bug: a fulu sidecar whose parent has no state is parked before its KZG proofs are checked, so an altered copy can hold the parking key against the authentic one
+# Invariant: DA-002
+# Expect: beacon::gossip::column::tests::an_altered_fulu_column_is_refused_before_it_can_take_a_parking_place
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+index f9c8bfc3..04d79d66 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -445,7 +445,9 @@ impl<'a> ChainPrechecks<'a> {
+             // refused here, rather than parked ahead of the authentic one and
+             // keeping it out. The parent-dependent rules run again when the
+             // parked sidecar is replayed.
+-            Err(ChainVerdict::AwaitParent(signature)) => Some(signature),
++            Err(ChainVerdict::AwaitParent(signature)) => {
++                return Err(ChainVerdict::AwaitParent(signature));
++            }
+             Err(verdict) => return Err(verdict),
+         };
+         Ok(PendingKzg {

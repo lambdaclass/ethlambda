@@ -1,0 +1,16 @@
+# Planted bug: the first caller out of a checkpoint advancement removes its entry even when its advance panicked with a waiter inside, so a later caller starts a second advancement beside the waiter's and past the cap
+# Invariant: STATE-001
+# Expect: store::tests::a_leaders_panic_keeps_the_single_flight_and_the_cap_for_its_waiters
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 850a9f01..7331205d 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -8184,7 +8184,7 @@ impl Drop for JoinedAdvance<'_> {
+             return;
+         }
+         advance.callers -= 1;
+-        if advance.callers == 0 || self.cell.get().is_some() {
++        if advance.callers < usize::MAX {
+             advances.remove(&self.key);
+         }
+     }

@@ -2176,6 +2176,8 @@ impl SignedBeaconBlock {
     /// the same `HashTreeRoot` blanket impl as every beacon fork's `message`
     /// does, re-exported under this module's own `Root` alias.
     pub fn message_hash_tree_root(&self) -> Root {
+        #[cfg(feature = "root-counter")]
+        message_roots_computed::count();
         dispatch_block_including_lean!(self, |block| block.message.hash_tree_root())
     }
 
@@ -3112,5 +3114,32 @@ mod tests {
                 Err(Error::UnsupportedForFork { fork: got, .. }) if got == fork
             ));
         }
+    }
+}
+
+/// With the test-only `root-counter` feature: how many signed blocks' message
+/// roots this thread has computed through
+/// [`SignedBeaconBlock::message_hash_tree_root`].
+///
+/// A block's root merkleizes its whole body, execution payload included,
+/// which costs enough that where it is computed matters. A test reads this
+/// before and after a call to show the call computed no root on its own
+/// thread (the p2p actor's gossip triage, say) or exactly one. A build
+/// without the feature, every shipped one, compiles none of it.
+#[cfg(feature = "root-counter")]
+pub mod message_roots_computed {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+
+    /// How many message roots the calling thread has computed so far.
+    pub fn on_this_thread() -> u64 {
+        COUNT.with(Cell::get)
     }
 }

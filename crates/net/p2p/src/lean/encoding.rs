@@ -13,6 +13,8 @@
 
 use std::io;
 
+use ethlambda_storage::StoredBlocks;
+use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::SignedBeaconBlock;
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::block::SignedBlock;
@@ -22,10 +24,13 @@ use tracing::{error, warn};
 
 use super::messages::{BlocksByRootRequest, LeanBlocksByRangeRequest, Status};
 use super::protocols;
-use crate::req_resp::codec::write_success_chunk;
-use crate::req_resp::encoding::{ChunkLimits, MAX_PAYLOAD_SIZE, invalid, read_chunked_response};
+use crate::beacon::encoding::read_next_stored_block;
+use crate::req_resp::codec::{write_error_chunk, write_success_chunk};
+use crate::req_resp::encoding::{
+    ChunkLimits, ChunkedResponse, ErrorChunk, fits_one_chunk, invalid, read_chunked_response,
+};
 use crate::req_resp::messages::BlocksByRangeRequest;
-use crate::req_resp::messages::{Request, Response, ResponsePayload};
+use crate::req_resp::messages::{Request, Response, ResponseCode, ResponsePayload, error_message};
 
 /// This chain's chunks carry no context bytes. Named rather than written as a
 /// bare `0`/`&[]` at each call site, so the reason travels with the value.
@@ -113,14 +118,29 @@ where
         max_chunks: protocols::MAX_REQUEST_BLOCKS as usize,
         max_bytes: None,
     };
-    let blocks = read_chunked_response(io, protocol_label, limits, |_, payload| {
+    let answer = read_chunked_response(io, protocol_label, limits, |_, payload| {
         SignedBlock::from_ssz_bytes(payload)
             .map(SignedBeaconBlock::Lean)
             .map_err(|err| invalid(format!("{err:?}")))
     })
     .await?;
 
-    Ok(Response::success(ResponsePayload::Blocks(blocks)))
+    Ok(blocks_response(answer))
+}
+
+/// The response a block answer reads as: the blocks it carried, unless it
+/// carried an error chunk, in which case it is that error, whatever blocks came
+/// before it. Shared with beacon's block answers.
+///
+/// A range answer that ends in an error did not serve the slots after its last
+/// block, so handing over its blocks as the answer would have range sync take
+/// the rest of the range as empty and move past it; as an error, the batch
+/// fails and is asked of another peer.
+pub(crate) fn blocks_response(answer: ChunkedResponse<SignedBeaconBlock>) -> Response {
+    match answer.error {
+        Some(ErrorChunk { code, message }) => Response::error(code, message),
+        None => Response::success(ResponsePayload::Blocks(answer.items)),
+    }
 }
 
 /// Write a block response: one result code and one payload per block.
@@ -151,7 +171,7 @@ where
             continue;
         }
         let encoded = block.to_ssz();
-        if encoded.len() > MAX_PAYLOAD_SIZE - 1024 {
+        if !fits_one_chunk(encoded.len()) {
             warn!(
                 size = encoded.len(),
                 "Skipping oversized block in block response"
@@ -159,6 +179,63 @@ where
             continue;
         }
         write_success_chunk(io, label, NO_CONTEXT, encoded).await?;
+    }
+    Ok(())
+}
+
+/// Write one of this node's own block answers (by range or by root), reading
+/// each block out of the store just before its chunk goes out.
+///
+/// The same chunks as [`write_blocks_response`], without the answer ever being
+/// in memory whole: one block is held at a time, and the next is read only
+/// once the peer has taken this one. An answer may name `MAX_REQUEST_BLOCKS`
+/// blocks, and building it first put every one of them in memory, read on the
+/// p2p actor, per request.
+///
+/// Each read is beacon's ([`crate::beacon::encoding::read_next_stored_block`]):
+/// on the blocking pool, under one of the stored block reader permits both
+/// chains share. A lean block is reassembled from its header, body and proof
+/// rows, and that reassembly panics on a row that does not decode, so a
+/// panicking read ends this answer alone instead of the actor. A read that
+/// fails ends the answer: the blocks before it go out, then one
+/// `SERVER_ERROR` chunk, and the stream closes. A block of another fork and a
+/// block too large for one chunk are skipped, as [`write_blocks_response`]
+/// skips them. A root this node does not hold is left out, as the protocols
+/// allow.
+pub async fn write_stored_blocks_response<T>(
+    io: &mut T,
+    label: &'static str,
+    answer: &mut StoredBlocks,
+) -> io::Result<()>
+where
+    T: AsyncWrite + Unpin + Send,
+{
+    while let Some(next) = read_next_stored_block(answer).await {
+        let block = match next {
+            Ok(block) => block,
+            Err(failure) => {
+                error!(%failure, "Failed to serve a stored lean block; ending the answer");
+                let message = error_message("failed to read blocks");
+                return write_error_chunk(io, label, ResponseCode::SERVER_ERROR, &message).await;
+            }
+        };
+        if block.fork != ForkName::Lean {
+            error!(
+                block_root = %ShortRoot(&block.root.0),
+                fork = %block.fork,
+                "Refusing to write a non-lean block to a lean block response"
+            );
+            continue;
+        }
+        if !fits_one_chunk(block.ssz.len()) {
+            warn!(
+                block_root = %ShortRoot(&block.root.0),
+                size = block.ssz.len(),
+                "Skipping oversized block in block response"
+            );
+            continue;
+        }
+        write_success_chunk(io, label, NO_CONTEXT, block.ssz).await?;
     }
     Ok(())
 }

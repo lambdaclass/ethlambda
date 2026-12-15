@@ -1,0 +1,16 @@
+# Planted bug: a retry scheduled after a by-root request a later one superseded still goes ahead, putting another request on the wire over the later one or giving the fetch up
+# Invariant: NET-003
+# Expect: req_resp::handlers::tests::a_retry_scheduled_after_a_superseded_by_root_request_does_nothing
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index aa628eae..01b32753 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2204,7 +2204,7 @@ fn retire_failed_root_request(
+ /// on the wire over (its answer would then be dropped as stale) nor give up
+ /// on. The later request's own failure schedules the next retry.
+ pub(crate) async fn retry_block_fetch(server: &mut P2PServer, root: H256, after: ReqRespRequestId) {
+-    if !by_root_answer_is_current(server, root, after) {
++    if !server.pending_root_requests.contains_key(&root) {
+         trace!(%root, "Block fetch completed or asked again during backoff, skipping retry");
+         return;
+     }

@@ -1,0 +1,16 @@
+# Planted bug: a parked copy a second unverified copy disputed is replayed without its column being asked for again, so a forged first copy keeps the authentic one out until the block's import finds the column missing
+# Invariant: DA-002
+# Expect: beacon_columns::tests::a_contested_unverified_copy_has_its_column_asked_for_again_on_replay
+diff --git a/crates/blockchain/src/beacon_columns.rs b/crates/blockchain/src/beacon_columns.rs
+index fce7128c..ede2f50e 100644
+--- a/crates/blockchain/src/beacon_columns.rs
++++ b/crates/blockchain/src/beacon_columns.rs
+@@ -458,7 +458,7 @@ impl BlockChainServer {
+                 .column_parking
+                 .copies
+                 .remove(parked)
+-                .is_some_and(|copy| copy.contested)
++                .is_some_and(|copy| copy.contested && copy.verified)
+             {
+                 contested
+                     .entry(parked.block_root)

@@ -182,7 +182,7 @@ update: ## 📦 Update dependencies under the publish-age cooldown (UPDATE_ARGS=
 cooldown-check: ## 🔎 Fail if a lockfile pins crates younger than the publish-age cooldown
 	@rustup toolchain install $(RESOLVER_TOOLCHAIN) --profile minimal > /dev/null && \
 	status=0; \
-	for manifest in Cargo.toml tooling/event-monitor/Cargo.toml tooling/heap-profile/Cargo.toml fuzz/Cargo.toml; do \
+	for manifest in Cargo.toml tooling/event-monitor/Cargo.toml tooling/heap-profile/Cargo.toml fuzz/Cargo.toml soundness/Cargo.toml; do \
 		if ! out=$$(cargo +$(RESOLVER_TOOLCHAIN) update --dry-run -Z min-publish-age --manifest-path $$manifest 2>&1); then \
 			echo "WARNING: publish-age cooldown probe failed for $$manifest:"; echo "$$out" | grep -v "^ *Updating " | head -20; continue; \
 		fi; \
@@ -191,8 +191,8 @@ cooldown-check: ## 🔎 Fail if a lockfile pins crates younger than the publish-
 	done; \
 	exit $$status
 
-# The lockfiles of the root workspace and of the four standalone ones that
-# declare their own [workspace] (fuzz/, tooling/event-monitor/,
+# The lockfiles of the root workspace and of the five standalone ones that
+# declare their own [workspace] (fuzz/, soundness/, tooling/event-monitor/,
 # tooling/heap-profile/ and tooling/rpc_bench/). `cargo metadata` resolves
 # conservatively: it changes only what the manifests no longer match, which
 # after a `[workspace.package]` version bump is the `ethlambda-*` entries, and
@@ -203,6 +203,7 @@ cooldown-check: ## 🔎 Fail if a lockfile pins crates younger than the publish-
 update-cargo-lock: ## 📦 Update the Cargo.lock files to match their manifests, upgrading no dependency
 	cargo metadata --format-version 1 > /dev/null
 	cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
+	cargo metadata --format-version 1 --manifest-path soundness/Cargo.toml > /dev/null
 	cargo metadata --format-version 1 --manifest-path tooling/event-monitor/Cargo.toml > /dev/null
 	cargo metadata --format-version 1 --manifest-path tooling/heap-profile/Cargo.toml > /dev/null
 	cargo metadata --format-version 1 --manifest-path tooling/rpc_bench/Cargo.toml > /dev/null
@@ -212,6 +213,7 @@ update-cargo-lock: ## 📦 Update the Cargo.lock files to match their manifests,
 check-cargo-lock: ## 🔍 Fail if a Cargo.lock file is out of sync with its manifest
 	cargo metadata --locked --format-version 1 > /dev/null
 	cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
+	cargo metadata --locked --format-version 1 --manifest-path soundness/Cargo.toml > /dev/null
 	cargo metadata --locked --format-version 1 --manifest-path tooling/event-monitor/Cargo.toml > /dev/null
 	cargo metadata --locked --format-version 1 --manifest-path tooling/heap-profile/Cargo.toml > /dev/null
 	cargo metadata --locked --format-version 1 --manifest-path tooling/rpc_bench/Cargo.toml > /dev/null

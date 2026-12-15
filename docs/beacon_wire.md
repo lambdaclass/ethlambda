@@ -428,15 +428,27 @@ per peer or per RPC, because neither is worth its cost:
   score penalty or disconnect, so any connected peer could write error lines
   at will. What it saves is the length of one stall, not the work. Before the
   allowlist sees an RPC's subscriptions, gossipsub copies every topic name in
-  it into a map, on the swarm task: about 0.15 µs an entry, so some 0.2 s for
-  an RPC filled to `max_control_message_size` (12 MB here) with a million
-  short names (measured on a copy of that pass, not in a running node). A
-  limit would refuse that RPC after one length check, but the same names split
-  over RPCs under the limit cost the same in total, so what a peer can make
-  the swarm task spend is bounded by the bytes it sends either way. A lower
-  `max_control_message_size` is what would shorten the stall; it is set to the
-  frame bound, since an honest hello around a boundary and a large IHAVE both
-  pass gossipsub's 16 KiB default (`gossipsub_config`). A filter of our own
+  it into a map, on the swarm task: about 0.15 µs an entry (measured on a copy
+  of that pass, not in a running node), so some 0.2 s for a million short
+  names in a 12 MB RPC. `max_control_message_size` is 1 MiB
+  (`MAX_CONTROL_MESSAGE_SIZE`), which holds about 85,000 such names, some
+  13 ms at the same cost per entry. A limit would refuse that RPC after one
+  length check, but the same names split over RPCs under the limit cost the
+  same in total, so what a peer can make the swarm task spend is bounded by
+  the bytes it sends either way. The cap is what bounds one stall, and it
+  cannot go much lower: an honest hello around a boundary and a large IHAVE
+  both pass gossipsub's 16 KiB default, and a go-libp2p-pubsub peer (Prysm's
+  stack) sends every topic's IHAVE of a heartbeat in one RPC, split at
+  512 KiB of control from v0.17.0 on, so the cap is set to twice that
+  (`gossipsub_config`). Before v0.17.0 that RPC was split only at the
+  router's maximum message size, and Prysm v5.3.3 configures its older
+  router with the Ethereum gossip frame size, larger than the cap: a
+  heartbeat of such a peer naming full IHAVEs (5,000 ids, about 110 KB each)
+  on more than nine topics at once would be refused. It used
+  to be the frame bound (about 12 MB); it was lowered because gossipsub
+  copies each cached message an IWANT names before checking how often the
+  peer asked for it, so one RPC at the frame bound could name over 556,000
+  ids, and under the cap fewer than 48,000. A filter of our own
   that drops an over-limit RPC quietly is not possible, since the method it
   would override takes gossipsub's `Subscription`, which the crate does not
   export.
@@ -1255,9 +1267,12 @@ one outside any session, whose answer is only forwarded); and
 `fetch_block_from_peer`, which picks its protocol from the wire so a beacon
 node cannot put a lean-framed `BlocksByRoot` on its beacon streams.
 
-Both paths now import. A fetched block reaches the chain actor as
-`BlockSource::Sync`, keeping every per-block range and root check on the way in,
-and the by-root path is what resolves a gossiped block's missing parent.
+Both paths now import. A range-fetched block reaches the chain actor as
+`BlockSource::Sync` and a by-root answer as `BlockSource::ByRoot`, keeping every
+per-block range and root check on the way in, and the by-root path is what
+resolves a gossiped block's missing parent. Only a `ByRoot` block may be refused
+because every pending block waiting on it contradicts it (it was fetched for
+them); a range-synced one is never vetoed by its waiting children.
 
 Range sync is paced by `P2PServer::range_fetched_through`, the highest slot
 handed to the actor, not by the store's head. Delivery is a message and import

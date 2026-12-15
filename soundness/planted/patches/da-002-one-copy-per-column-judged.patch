@@ -1,0 +1,16 @@
+# Planted bug: only the first copy of a column in one answer is judged, so an altered first copy keeps a valid second one out before the proofs say which is which
+# Invariant: DA-002
+# Expect: beacon::column_checks::tests::an_altered_first_copy_does_not_keep_out_a_valid_second_one
+diff --git a/crates/net/p2p/src/beacon/column_checks.rs b/crates/net/p2p/src/beacon/column_checks.rs
+index a86b2e18..da37fdb8 100644
+--- a/crates/net/p2p/src/beacon/column_checks.rs
++++ b/crates/net/p2p/src/beacon/column_checks.rs
+@@ -442,7 +442,7 @@ impl GroupVerdicts {
+ }
+ 
+ /// How many distinct copies of one `(block, index)` one call judges.
+-const MAX_COPIES_PER_COLUMN: usize = 2;
++const MAX_COPIES_PER_COLUMN: usize = 1;
+ 
+ /// Group `sidecars` by block, in the order each block first appears, keeping
+ /// at most [`MAX_COPIES_PER_COLUMN`] distinct copies of each `(block, index)`.

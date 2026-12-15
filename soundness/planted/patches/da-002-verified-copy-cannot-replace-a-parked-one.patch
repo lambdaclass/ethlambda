@@ -1,0 +1,16 @@
+# Planted bug: the chain actor treats every parked copy as unverified, so a forged copy parked first keeps the parking key against the authentic one whose signature was verified
+# Invariant: DA-002
+# Expect: beacon_columns::tests::an_unverified_parked_copy_gives_way_to_a_verified_one
+diff --git a/crates/blockchain/src/beacon_columns.rs b/crates/blockchain/src/beacon_columns.rs
+index b440604b..f7d9bddc 100644
+--- a/crates/blockchain/src/beacon_columns.rs
++++ b/crates/blockchain/src/beacon_columns.rs
+@@ -293,7 +293,7 @@ impl BlockChainServer {
+         };
+         let copy = ParkedCopy {
+             identity: copy_identity(&sidecar),
+-            verified: signature == HeaderSignature::Verified,
++            verified: false,
+             contested: false,
+         };
+ 
