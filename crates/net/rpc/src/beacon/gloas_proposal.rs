@@ -1731,11 +1731,10 @@ impl BlobSource {
 }
 
 pub(crate) fn parse_root(text: &str) -> Option<H256> {
-    let bytes: [u8; 32] = hex::decode(text.strip_prefix("0x")?)
-        .ok()?
-        .try_into()
-        .ok()?;
-    Some(H256(bytes))
+    if !text.starts_with("0x") {
+        return None;
+    }
+    H256::from_hex_str(text).ok()
 }
 
 /// The block and its post-state for `root`, waiting up to `timeout` for the

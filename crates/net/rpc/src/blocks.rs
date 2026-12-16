@@ -59,24 +59,14 @@ pub(crate) async fn get_block_header(
 /// canonical blocks are reachable by slot — blocks on side forks must be
 /// addressed by their root.
 fn resolve_block_id(store: &Store, block_id: &str) -> Result<H256, BlockIdError> {
-    if let Some(hex_body) = block_id.strip_prefix("0x") {
-        parse_root(hex_body)
+    if block_id.starts_with("0x") {
+        H256::from_hex_str(block_id).map_err(|_| BlockIdError::Invalid)
     } else if block_id.chars().all(|c| c.is_ascii_digit()) {
         let slot: u64 = block_id.parse().map_err(|_| BlockIdError::Invalid)?;
         resolve_slot(store, slot)
     } else {
         Err(BlockIdError::Invalid)
     }
-}
-
-fn parse_root(hex_body: &str) -> Result<H256, BlockIdError> {
-    let bytes = hex::decode(hex_body).map_err(|_| BlockIdError::Invalid)?;
-    if bytes.len() != 32 {
-        return Err(BlockIdError::Invalid);
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    Ok(H256(arr))
 }
 
 fn resolve_slot(store: &Store, slot: u64) -> Result<H256, BlockIdError> {
