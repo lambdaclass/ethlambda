@@ -86,7 +86,7 @@ fixed.
 | Target | What it feeds | What must hold |
 |---|---|---|
 | `ssz_roundtrip` | SSZ bytes of 37 container kinds, phase0 through gloas: blocks and states per fork, data column sidecars, attestations, slashings, exits, credential changes, envelopes, bids, proposer preferences, sync committee messages, `Status`, `MetaData`, the five light client containers from altair on; and whole SSZ `light_client/updates` responses | Bytes that decode are the value's canonical encoding: re-encoding gives the input back, decoding again gives the same value and merkle root. Light client data also survives the Beacon API's JSON, decoded as its own fork. A response splits into the chunks a reading of the Beacon API's framing finds, and no others, and they frame back to it |
-| `p2p_gossip_decode` | A gossip payload (raw snappy or not) on any beacon topic, bounded and decompressed as the gossip handler does (`beacon::size_bounds::gossip_payload_bound`, `decompress_message_within`), through `ethlambda_p2p::beacon::decode` | No panic; the slot readers the handler routes by (`block_slot`, `aggregate_slot`, `attester_slashing_slot`) agree with the full decode, and a block decodes at its slot's fork |
+| `p2p_gossip_decode` | A gossip payload (raw snappy or not) on any beacon topic, bounded and decompressed as the gossip handler does (`beacon::size_bounds::gossip_payload_bound`, `decompress_message_within`), through `ethlambda_p2p::beacon::decode` | No panic; the slot readers (`block_slot`, `aggregate_slot`, `attester_slashing_slot`) agree with the full decode; a block decodes at its slot's fork, and in the container of the topic's fork as that fork's |
 | `p2p_reqresp_decode` | `Status`/`MetaData`/`Ping`/`Goodbye` and request bodies; whole block, data column and envelope response streams through the node's chunk reader (`ethlambda_p2p::beacon::encoding::decode_*_response`: result byte, fork-digest context, varint length, snappy frames) | Bodies re-encode to their bytes; whatever a response stream yields, the node's writer writes back to a stream that reads to the same items, less those over the writer's own cut (`MAX_PAYLOAD_SIZE - 1024`, which it skips; the reader takes up to `MAX_PAYLOAD_SIZE`) |
 | `rpc_parsers` | The shared `ethlambda-types` Beacon API request containers, as the JSON bodies of its submission endpoints (single and array); the public `ethlambda-validator` keymanager and DTO parsers: builder preferences and config, keymanager requests, keystores, `validator_definitions.yml`, hex and `Uint64` parameters, the graffiti file, HTTP dates; and, through `ethlambda_rpc::fuzzing`, the parsers `ethlambda-rpc`'s handlers keep to themselves: the rewards routes' validator filter, strict unsigned integers, the light client updates query, `Accept` and `Content-Type` negotiation. Not its block and state IDs or epochs | No panic; a parsed value survives JSON and SSZ round trips; an accepted `Uint64` is its canonical decimal; each of `ethlambda-rpc`'s parsers answers what a reading of the API's rules does, with the status the API gives a refusal, so a list naming any validator never asks for all of them, and every canonical decimal is taken (and leading zeros, as in `01`) |
 | `stf_block_fuzz` | A production-assembled electra or fulu block, up to 32 slots ahead of its minimal-preset pre-state, then edited: header, RANDAO, eth1 vote, payload and withdrawals, execution requests, sync aggregate, operations (some honestly signed) | No panic and no overflow; a block that applies unvalidated, once sealed with its post-state root and signed, applies validated to the same root |
@@ -132,11 +132,15 @@ tests/generate_corpus.rs   writes corpus/ (ignored test)
 - **Production code where it is public, the harness where it is not.** The
   gossip target bounds and decompresses a payload with the gossip handler's
   own functions, which `ethlambda-p2p` makes public for it:
-  `beacon::size_bounds::gossip_payload_bound` (gloas's type-specific bounds,
-  at the fork of the topic's digest) and `decompress_message_within` (that
-  bound or `MAX_PAYLOAD_SIZE`, checked against the length snappy declares
-  before allocating). A raw payload is held to the same bound, so no decoder
-  sees a payload the node refuses before decoding. The `Codec` request path
+  `beacon::size_bounds::gossip_payload_bound` (every topic's bound at the
+  fork of its digest, `None` for a topic that fork does not have) and
+  `decompress_message_within` (the compressed bytes held to
+  `max_compressed_len(MAX_PAYLOAD_SIZE)`, then that bound checked against the
+  length snappy declares, both before allocating). A raw payload is held to
+  the same bound, so no decoder sees a payload the node refuses for its size.
+  A topic with no bound, which the node refuses outright, is still decoded
+  under `MAX_PAYLOAD_SIZE`, so the decoders meet those inputs too. The
+  `Codec` request path
   lives in a private module of `ethlambda-p2p`, so the request bodies are fed
   after their framing. The response path is the node's own, framing
   included. `ethlambda-rpc`'s handlers are private too. Most of their bodies
