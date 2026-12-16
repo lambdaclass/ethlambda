@@ -157,6 +157,7 @@ impl<T> Value for T where
 
 /// Whether `T` is packed several to a chunk (an SSZ basic type) rather than
 /// stored one per leaf (a composite).
+#[inline]
 pub(crate) fn is_packed<T: Value>() -> bool {
     T::is_basic_type()
 }
@@ -169,6 +170,7 @@ pub(crate) fn is_packed<T: Value>() -> bool {
 /// `libssz_types::SszList` packs those across chunk boundaries, which a tree
 /// with one chunk per leaf cannot reproduce, so accepting one would silently
 /// produce a different root.
+#[inline]
 pub(crate) fn packing_factor<T: Value>() -> usize {
     if !is_packed::<T>() {
         return 1;

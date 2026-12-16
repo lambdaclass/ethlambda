@@ -589,10 +589,13 @@ pub mod mainnet {
 
     use crate::beacon::primitives::{ADDRESS_SIZE, BLS_SIGNATURE_SIZE, HASH_SIZE, KZG_POINT_SIZE};
 
+    /// Fixed 32-byte non-CL-root fields (`ExecutionBlockHash`, `Bytes32`).
+    const BYTES32_SIZE: usize = 32;
+
     /// Fixed SSZ size of `AttestationData`: `slot` (8) + `index` (8) +
     /// `beacon_block_root` (`HASH_SIZE`) + two `Checkpoint`s (`8 + HASH_SIZE`
     /// each).
-    const ATTESTATION_DATA_SIZE: usize = 32 + 3 * HASH_SIZE;
+    const ATTESTATION_DATA_SIZE: usize = 4 * 8 + 3 * HASH_SIZE;
 
     /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
     pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
@@ -607,8 +610,13 @@ pub mod mainnet {
         8 + 2 * (4 + ATTESTATION_DATA_SIZE + BLS_SIGNATURE_SIZE + MAX_VALIDATORS_PER_SLOT * 8);
 
     /// The most bytes a `SignedExecutionPayloadBid` may encode to.
+    ///
+    /// `ExecutionPayloadBid` carries two CL roots (`parent_block_root`,
+    /// `execution_requests_root`), two EL block hashes (`parent_block_hash`,
+    /// `block_hash`), and `prev_randao` (`Bytes32`).
     pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
-        + (5 * HASH_SIZE
+        + (2 * HASH_SIZE
+            + 3 * BYTES32_SIZE
             + ADDRESS_SIZE
             + 5 * 8
             + 4
@@ -1126,10 +1134,13 @@ pub mod minimal {
 
     use crate::beacon::primitives::{ADDRESS_SIZE, BLS_SIGNATURE_SIZE, HASH_SIZE, KZG_POINT_SIZE};
 
+    /// Fixed 32-byte non-CL-root fields (`ExecutionBlockHash`, `Bytes32`).
+    const BYTES32_SIZE: usize = 32;
+
     /// Fixed SSZ size of `AttestationData`: `slot` (8) + `index` (8) +
     /// `beacon_block_root` (`HASH_SIZE`) + two `Checkpoint`s (`8 + HASH_SIZE`
     /// each).
-    const ATTESTATION_DATA_SIZE: usize = 32 + 3 * HASH_SIZE;
+    const ATTESTATION_DATA_SIZE: usize = 4 * 8 + 3 * HASH_SIZE;
 
     /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
     /// Smaller than mainnet's because `MAX_COMMITTEES_PER_SLOT` is.
@@ -1146,8 +1157,13 @@ pub mod minimal {
         8 + 2 * (4 + ATTESTATION_DATA_SIZE + BLS_SIGNATURE_SIZE + MAX_VALIDATORS_PER_SLOT * 8);
 
     /// The most bytes a `SignedExecutionPayloadBid` may encode to.
+    ///
+    /// `ExecutionPayloadBid` carries two CL roots (`parent_block_root`,
+    /// `execution_requests_root`), two EL block hashes (`parent_block_hash`,
+    /// `block_hash`), and `prev_randao` (`Bytes32`).
     pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
-        + (5 * HASH_SIZE
+        + (2 * HASH_SIZE
+            + 3 * BYTES32_SIZE
             + ADDRESS_SIZE
             + 5 * 8
             + 4

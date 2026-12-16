@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::tree::Tree;
 use crate::update_map::UpdateMap;
-use crate::{Value, child_height, packing_factor};
+use crate::{BYTES_PER_CHUNK, Value, child_height, packing_factor};
 
 /// Walks a tree's elements left to right from a given index.
 pub(crate) struct TreeIter<'a, T> {
@@ -43,7 +43,7 @@ impl<'a, T: Value> TreeIter<'a, T> {
                 // is its offset in the leaf's aligned run.
                 Tree::Leaf(leaf) => {
                     let span = packing << height;
-                    let offset = if packing.is_power_of_two() {
+                    let offset = if BYTES_PER_CHUNK.is_power_of_two() || packing.is_power_of_two() {
                         start & (span - 1)
                     } else {
                         start % span

@@ -10,8 +10,8 @@ use rayon::prelude::*;
 
 use crate::batch::{hash_layer, merkleize};
 use crate::{
-    Hash256, NODE_LEVELS, Value, child_height, is_packed, leaf_height, max_leaf_height,
-    packing_factor,
+    BYTES_PER_CHUNK, Hash256, NODE_LEVELS, Value, child_height, is_packed, leaf_height,
+    max_leaf_height, packing_factor,
 };
 
 /// Height at or above which a node with no cached hash hashes its children in
@@ -281,7 +281,7 @@ impl<T: Value> Tree<T> {
                 // power of two) is the offset in it.
                 Tree::Leaf(leaf) => {
                     let span = packing << height;
-                    let offset = if packing.is_power_of_two() {
+                    let offset = if BYTES_PER_CHUNK.is_power_of_two() || packing.is_power_of_two() {
                         index & (span - 1)
                     } else {
                         index % span
@@ -312,7 +312,7 @@ impl<T: Value> Tree<T> {
                 }
                 Tree::Leaf(leaf) => {
                     let span = packing << height;
-                    let first = if packing.is_power_of_two() {
+                    let first = if BYTES_PER_CHUNK.is_power_of_two() || packing.is_power_of_two() {
                         index & !(span - 1)
                     } else {
                         index - (index % span)
