@@ -552,3 +552,7 @@ For more details, please refer to our [Security Policy](./.github/SECURITY.md).
 ## Contributing
 
 We welcome contributions! Please read our [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines on how to get involved.
+
+## License
+
+Dual-licensed under [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE), at your option.
