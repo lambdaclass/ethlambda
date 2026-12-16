@@ -397,9 +397,15 @@ protection, the RANDAO reveal), and `not_exposed` once it had.
 attestation's signatures passed, even if the block then broke another rule, and
 `failed` when another rule ended the attestations after some had passed.
 `input_signatures` is exact once every attestation was visited, `not_exposed`
-otherwise. `started` and `finished` are always `not_applicable`: each
-attestation's signatures are checked between its own committee, participation
-and reward steps, so no interval of a block is its signatures' alone. A block
+otherwise. `started` is when the first attestation's signature checks begin,
+and `finished` when the check that settles the outcome ends: the last
+attestation's for `valid`, the bad signature's for `invalid`. Each
+attestation's signatures are checked between its own committee, participation,
+builder payment and reward steps, so the interval holds those steps for the
+attestations between the first check and the last. Both come from the import's last transition run, so a speculation the
+import discards and runs again is never timed across the wait for the
+execution client. A block with no attestations is `not_applicable`; a phase no
+check settled (`failed`) has `finished` `not_exposed`. A block
 held for its parent, for its parent's payload, or for its slot to start (early
 by no more than clock disparity) is a `not_reached` / `deferred` record, and
 each later try one of its own. One refused before its import could check

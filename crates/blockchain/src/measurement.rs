@@ -6,6 +6,7 @@ use ethlambda_state_transition::beacon::observation::{
     AttestationSignatureObserver, SignatureOutcome, SignaturePhase,
 };
 use ethlambda_telemetry::pq_events::{
+    Stamp,
     cl::{self, Correlation},
     orbit::{self, Phase, PhaseEnd, Verification},
 };
@@ -100,6 +101,8 @@ fn phase(observed: SignaturePhase) -> Phase {
     Phase {
         input_signatures: observed.input_signatures,
         fresh_verifications: observed.fresh_verifications,
+        started: observed.started.map(Stamp::from),
+        finished: observed.finished.map(Stamp::from),
         end: match observed.outcome {
             SignatureOutcome::NotReached => PhaseEnd::NotReached,
             SignatureOutcome::Valid => PhaseEnd::Valid,

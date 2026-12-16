@@ -191,10 +191,14 @@ async fn a_beacon_node_records_construction_and_verification() {
     let linked = recorder.cl_processing_attempt(correlation);
     assert!(matches!(linked, CausalAttempt::Known(_)));
 
+    // An interval for a phase that checked something; a bound no check
+    // settled (cut short, could not run) is left out.
     let phase = |input: Option<u64>, fresh: u64, end: PhaseEnd| Phase {
         input_signatures: input,
         fresh_verifications: fresh,
         end,
+        started: (fresh > 0).then(stamp),
+        finished: (fresh > 0 && matches!(end, PhaseEnd::Valid | PhaseEnd::Invalid)).then(stamp),
     };
     let verify = |slot: u64, cl_processing: CausalAttempt, phase: Phase, deferred: bool| {
         recorder.orbit_block_verification(&Verification {
@@ -370,16 +374,30 @@ async fn a_beacon_node_records_construction_and_verification() {
         );
     }
     assert_ne!(verifications[0]["attempt"], verifications[1]["attempt"]);
-    // No interval of a block is its signatures' alone.
-    for (index, verification) in verifications.iter().enumerate() {
-        let marker = if [0, 5].contains(&index) {
-            "not_reached"
-        } else {
-            "not_applicable"
-        };
-        assert_eq!(verification["started"]["missing"], marker, "{index}");
-        assert_eq!(verification["finished"]["missing"], marker, "{index}");
+    // Timed where a check ran; an empty block has no verification call.
+    let timing = |index: usize, field: &str| {
+        let point = &verifications[index][field];
+        point["missing"]
+            .as_str()
+            .map_or("point", |marker| marker)
+            .to_owned()
+    };
+    let expected = [
+        ("not_reached", "not_reached"),
+        ("point", "point"),
+        ("point", "point"),
+        ("point", "not_exposed"),
+        ("not_applicable", "not_applicable"),
+        ("not_reached", "not_reached"),
+        ("not_exposed", "not_exposed"),
+        ("point", "point"),
+    ];
+    for (index, (started, finished)) in expected.into_iter().enumerate() {
+        assert_eq!(timing(index, "started"), started, "{index}");
+        assert_eq!(timing(index, "finished"), finished, "{index}");
     }
+    let mono = |point: &Value| point["mono_ns"].as_str().unwrap().parse::<u64>().unwrap();
+    assert!(mono(&verifications[1]["started"]) <= mono(&verifications[1]["finished"]));
     assert_eq!(verifications[1]["input_signatures"], 256);
     assert_eq!(verifications[1]["cache_hits"], 0);
     assert_eq!(

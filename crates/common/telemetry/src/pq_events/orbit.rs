@@ -543,6 +543,11 @@ pub struct Phase {
     /// Distinct positions whose XMSS verification began.
     pub fresh_verifications: u64,
     pub end: PhaseEnd,
+    /// When the first attestation's signature checks began.
+    pub started: Option<Stamp>,
+    /// When the phase's result was known: the end of the check that settled
+    /// it.
+    pub finished: Option<Stamp>,
 }
 
 /// One PQ block import's ordinary attestation signature verification.
@@ -571,15 +576,14 @@ impl Recorder {
             PhaseEnd::BackendError => ("failed", "backend_error"),
         };
         let reached = phase.end != PhaseEnd::NotReached;
-        // Each attestation's signatures are checked between its own committee,
-        // participation and reward steps, so no interval of the block is the
-        // signatures' alone.
-        let timing = || {
-            missing(if reached {
-                "not_applicable"
-            } else {
-                "not_reached"
-            })
+        // A block with no signature to check has no verification call, and so
+        // no interval; one whose bound no check settled (another rule ended
+        // the step, a check could not run) has none exposed.
+        let timing = |stamp: Option<Stamp>| match stamp {
+            _ if !reached => missing("not_reached"),
+            Some(stamp) => json!(self.point_at(stamp)),
+            None if phase.input_signatures == Some(0) => missing("not_applicable"),
+            None => missing("not_exposed"),
         };
         let cl_processing = match &verification.cl_processing {
             CausalAttempt::Known(attempt) => json!(attempt),
@@ -594,8 +598,8 @@ impl Recorder {
             "closed": { "at": at, "cause": "resolved" },
             "outcome": outcome,
             "reason": reason,
-            "started": timing(),
-            "finished": timing(),
+            "started": timing(phase.started),
+            "finished": timing(phase.finished),
             "counts_coverage": if reached { "complete" } else { "not_reached" },
             "input_signatures": count_or(phase.input_signatures, "not_exposed"),
             "fresh_verifications": count_or(
@@ -1128,7 +1132,7 @@ fn completed((slot, proposer_index): DutyKey, duty: &Duty, at: &Point, closure: 
 pub(crate) mod hooks {
     pub(crate) const BN_DUTY: &str = "A beacon node schedules no proposer duty: the validator client owns duty discovery and closure and announces them under its own context. Construction records name their duty as not_exposed, since the produce request carries no duty reference.";
     pub(crate) const PACKING: &str = "ethlambda_rpc::beacon::gloas_proposal produce_block_response at a PQ slot (produceBlockV3 and V4): an attempt is allocated when construction starts, after the request's own checks; at most 256 are tracked at once, one past that being built and counted lost. parent_root is fork choice's head when prepare reads it and proposer_index comes from the head state advanced to the slot, noted as soon as it is computed, before the payload attributes and the RANDAO reveal check; an attempt that fails before the proposer is known is counted lost. selection_cut is read in body_candidates, which copies the slashing pool and then the vote pool, under the vote pool's lock: nothing either pool takes after it reaches the attempt, and the bid path's fallback packs the same copy; not_exposed if no reading was taken. started/finished bracket, in pack_pq, the choice of the attester slashings within their signature budget (choose_pq_attester_slashings) and compute_block_attestations: ranking, inclusion and participation filters, core/orbit classification by the target epoch's attesting set, the budget left by the chosen slashings' signatures (no separate reservation) and grouping. Proposer slashings, state preparation, payload build, signing and publication are outside. eligible counts the candidates found valid and useful, selected or left out by the group cap; scope is snapshot when every ranked candidate was assessed, examined when the total budget or the orbit cap left some unassessed, not_reached when ranking failed. When the bid path falls back to the local build, the last packer call to return is reported; a packing failure builds without attestations. candidate_root is the unsigned block root the payload cache computes, not_exposed for a block on a bid. built when a block response is produced, failed/construction otherwise; a request abandoned mid-way is cancelled, with what it had established, its packing unknown if the packer was still running.";
-    pub(crate) const VERIFICATION: &str = "ethlambda_blockchain::BlockChainServer::process_block for a PQ block: one record per call, closed when the import resolves; one not_reached/deferred when a block is held before that call, for its parent, its parent's payload or its slot to start (early within clock disparity), and one not_reached/early_gate when it is refused before that call (its slot further ahead than clock disparity allows, or a precheck before it waits for its parent); each later try is a record of its own. Observed inside ethlambda_state_transition stf::pq::process_operations through an observer only this import passes. started and finished are not_applicable on every path: each attestation's signatures are checked between its committee, participation, builder payment and reward steps, so no interval of the block is the signatures' alone. input_signatures is summed as that loop visits each attestation: exact once all were visited (0 for a block with none), not_exposed when an earlier failure left some unvisited. fresh_verifications counts the distinct positions whose XMSS verification began. There is no verified-signature cache: cache_hits is 0 and every position is verified at import even when gossip verified the vote. Positions are checked in block order, so a transition run again after an unusable speculation counts only positions past those the first run reached. outcome is the signatures' own: valid once every attestation's passed, even if the block then failed another rule; invalid/invalid_signature on the first that did not; failed/other when another rule ended the loop after some passed; failed/backend_error when a check could not run; not_reached/early_gate when the import ended before the first check. Proposer, bid, RANDAO and slashing signatures are outside. cl_processing links the gossip processing attempt when the cl profile is on; not_exposed otherwise or for request deliveries, not_applicable for this node's own blocks.";
+    pub(crate) const VERIFICATION: &str = "ethlambda_blockchain::BlockChainServer::process_block for a PQ block: one record per call, closed when the import resolves; not_reached/deferred when the block is held before that call (for its parent, its parent's payload or its slot within clock disparity), not_reached/early_gate when refused before it (slot beyond clock disparity, a precheck); each later try is its own record. Observed in ethlambda_state_transition stf::pq::process_operations through an observer only this import passes. started: the first attestation's signature checks begin, signing root still to compute; finished: the check that settles the outcome ends (the last attestation's for valid, the bad signature's for invalid). Both from the import's last transition run, so never across the wait for the execution client. Checks are interleaved per attestation, so the interval also holds the committee, participation, builder payment and reward steps of the attestations between the first and last check. not_applicable for a block with no attestations; finished not_exposed when no check settled the outcome. input_signatures is summed as the loop visits each attestation: exact once all were visited, not_exposed when a failure left some unvisited. fresh_verifications counts distinct positions whose XMSS verification began; a rerun after an unusable speculation counts only positions past those an earlier run reached. No verified-signature cache: cache_hits is 0, every position is verified at import. outcome is the signatures' own: valid once every attestation's passed, even if the block then failed another rule; invalid/invalid_signature on the first that did not; failed/other when another rule ended the loop after some passed; failed/backend_error when a check could not run; not_reached/early_gate when the import ended before the first check. Proposer, bid, RANDAO and slashing signatures are outside. cl_processing links the gossip processing attempt when cl is on; not_exposed otherwise or for request deliveries, not_applicable for own blocks.";
     pub(crate) const VC_DUTY: &str = "ethlambda_validator pq::duties PqDutyService. Scheduled when refresh commits an epoch's proposer duties for this client's keys; known is the commit time, scheduled_publish_unix_ns the slot start. An answer naming another dependent root than the held duties' cancels (reorg) the epoch's open duties not yet begun as the client drops them, before they are fetched again; a commit under another root supersedes a duty still open and ours (reorg) with its next revision, and cancels (reorg) one no longer ours. A cancelled duty is scheduled afresh if a later commit gives it back. A proposal closes only the revision it began. No outcome here is ever published: POST /eth/v2/beacon/blocks answers 2xx once the block is handed to the beacon node's gossip path, before the network's answer, so a 2xx, like a request with no answer, closes as unknown (closed.cause expired) with the signed block_root; published_at, proposal_attempt and cl_publication are not_exposed. The beacon node's eth.cl.object_publication has the result: join by block_root. failed/publication, with the root, when every node asked answered with an HTTP refusal; failed/construction when produceBlockV3 fails or its answer is refused; failed/signing when slashing protection, the leaf reservation, the RANDAO proof or the signature fails, proposal_attempt not_reached if that was before produceBlockV3 was asked; failed/other on a registry VRF key mismatch; cancelled/other when the schedule no longer holds the duty, its signer is withheld or every node is syncing. Settled when the block request resolves, before the payload envelope is revealed. missed_deadline at the slot's end, the cutoff of the slot's duties, with the root if the block was signed; unknown/expired instead if the block was already sent, or when a later slot finds the duty open; unknown/interrupted at shutdown.";
 }
 
