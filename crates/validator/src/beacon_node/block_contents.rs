@@ -114,6 +114,7 @@
 //! thirty-two blobs would fail to decode, in a client that had been correct for
 //! months.
 
+use ethlambda_telemetry::pq_events::Reference;
 use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedBlindedBeaconBlock};
 use ethlambda_types::beacon::constants::BUILDER_INDEX_SELF_BUILD;
 use ethlambda_types::beacon::containers::deneb::Blob;
@@ -370,6 +371,9 @@ pub struct PqProducedBlock {
     pub payload: Option<PqPayload>,
     /// Which configured node produced it: the envelope goes there first.
     pub producer: Producer,
+    /// The node's proposal attempt that built it, when the node named one to
+    /// a request that named a duty ([`super::PqBlockRequest::duty`]).
+    pub attempt: Option<Reference>,
 }
 
 impl PqProducedBlock {
@@ -399,6 +403,7 @@ impl PqProducedBlock {
                     blobs: contents.blobs,
                 }),
                 producer: Producer::default(),
+                attempt: None,
             });
         }
         let block: pq::BeaconBlock = body.decode("pq block", ForkName::Pq)?;
@@ -406,6 +411,7 @@ impl PqProducedBlock {
             block,
             payload: None,
             producer: Producer::default(),
+            attempt: None,
         })
     }
 

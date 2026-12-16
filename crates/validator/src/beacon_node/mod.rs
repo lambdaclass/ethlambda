@@ -24,6 +24,7 @@ use crate::beacon_node::dto::{
 };
 use crate::beacon_node::health::SyncStatus;
 use crate::error::{BeaconNodeFailure, Error, Result};
+use ethlambda_telemetry::pq_events::link::{DutyRevision, PublicationEvidence};
 use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra;
@@ -416,6 +417,10 @@ pub struct PqBlockRequest {
     /// told not to take one still may, and an implementation that checks the
     /// answer itself lets the next node be asked instead.
     pub self_build_only: bool,
+    /// The duty revision a measured proposal (`--telemetry-events=orbit`)
+    /// serves: named to the node, whose proposal attempt then names it back
+    /// (see `ethlambda_telemetry::pq_events::link`). `None` sends nothing.
+    pub duty: Option<DutyRevision>,
 }
 
 /// Whether the node saw one validator act in the epoch asked about. See
@@ -688,6 +693,22 @@ pub trait BeaconNodeApi: Send + Sync {
     /// a `Vec` here would be cloned once per configured node on every
     /// proposal, whether or not the first one succeeded.
     async fn publish_block(&self, fork: ForkName, body: &[u8]) -> Result<Published>;
+
+    /// [`Self::publish_block`] for a PQ block whose `duty` is measured
+    /// (`--telemetry-events=orbit`): the node is told the duty, and may answer
+    /// with what its own record says of the block's publication (see
+    /// `ethlambda_telemetry::pq_events::link`). A node that names none, any
+    /// but an ethlambda beacon node measuring its publications, answers
+    /// `None`, as does this default.
+    async fn publish_pq_block_measured(
+        &self,
+        body: &[u8],
+        duty: &DutyRevision,
+    ) -> Result<(Published, Option<PublicationEvidence>)> {
+        let _ = duty;
+        let published = self.publish_block(ForkName::Pq, body).await?;
+        Ok((published, None))
+    }
 
     /// Publish a signed blinded block, produced under `fork` by `producer`
     /// (the [`ProducedBlock::producer`] of the block it was signed from), to

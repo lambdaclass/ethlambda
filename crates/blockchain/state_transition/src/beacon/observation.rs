@@ -45,6 +45,14 @@ pub struct SignaturePhase {
     /// Distinct positions whose XMSS verification began.
     pub fresh_verifications: u64,
     pub outcome: SignatureOutcome,
+    /// When the deciding run's first attestation's signature checks began,
+    /// its signing root still to compute. `None` when that run checked none.
+    pub started: Option<Reading>,
+    /// When the deciding run's outcome became known: the end of the check
+    /// that found a bad signature, or of the last attestation's checks. `None`
+    /// for an outcome no check settled (cut short by another rule, or a
+    /// check that could not run).
+    pub finished: Option<Reading>,
 }
 
 /// One run of a block's attestations step.
@@ -62,6 +70,10 @@ struct Run {
     /// An attestation's checks began and have no result yet.
     checking: bool,
     invalid: bool,
+    /// When the run's first checks began.
+    started: Option<Reading>,
+    /// When its latest checks ended.
+    ended: Option<Reading>,
 }
 
 #[derive(Debug, Default)]
@@ -138,7 +150,10 @@ impl AttestationSignatureObserver {
 
     /// The attestation's signature checks start.
     pub(crate) fn checks_started(&self) {
-        self.in_run(|run| run.checking = true);
+        self.in_run(|run| {
+            run.checking = true;
+            run.started.get_or_insert_with(now);
+        });
     }
 
     /// One position's XMSS verification is about to begin.
@@ -155,12 +170,17 @@ impl AttestationSignatureObserver {
     /// The attestation's signature checks have their result.
     pub(crate) fn checks_ended(&self, valid: bool) {
         self.in_run(|run| {
+            run.ended = Some(now());
             run.checking = false;
             run.invalid |= !valid;
             run.passed += usize::from(valid);
         });
     }
 
+    /// The phase as the latest run decided it. Its interval is that run's
+    /// alone: a run the import repeats (a discarded speculation) is the other
+    /// side of the wait for the execution client's verdict, which no interval
+    /// of the signatures may span.
     pub fn phase(&self) -> SignaturePhase {
         self.with(|observed| {
             let outcome = match &observed.run {
@@ -171,10 +191,14 @@ impl AttestationSignatureObserver {
                 Some(_) if observed.furthest == 0 => SignatureOutcome::NotReached,
                 Some(_) => SignatureOutcome::CutShort,
             };
+            let run = observed.run.unwrap_or_default();
+            let settled = matches!(outcome, SignatureOutcome::Valid | SignatureOutcome::Invalid);
             SignaturePhase {
                 input_signatures: observed.input_signatures,
                 fresh_verifications: observed.furthest,
                 outcome,
+                started: run.started,
+                finished: run.ended.filter(|_| settled),
             }
         })
     }
@@ -249,6 +273,15 @@ mod tests {
         }
     }
 
+    /// The phase's counts and outcome, its interval left out.
+    fn counted(observer: &AttestationSignatureObserver) -> SignaturePhase {
+        SignaturePhase {
+            started: None,
+            finished: None,
+            ..observer.phase()
+        }
+    }
+
     fn phase(
         input_signatures: Option<u64>,
         fresh_verifications: u64,
@@ -258,6 +291,8 @@ mod tests {
             input_signatures,
             fresh_verifications,
             outcome,
+            started: None,
+            finished: None,
         }
     }
 
@@ -265,23 +300,23 @@ mod tests {
     fn a_phase_is_judged_by_its_signatures_alone() {
         use SignatureOutcome::*;
         let observer = AttestationSignatureObserver::default();
-        assert_eq!(observer.phase(), phase(None, 0, NotReached));
+        assert_eq!(counted(&observer), phase(None, 0, NotReached));
         observer.step_started(0);
-        assert_eq!(observer.phase(), phase(Some(0), 0, Valid));
+        assert_eq!(counted(&observer), phase(Some(0), 0, Valid));
 
         // Every attestation passed: what fails after changes nothing.
         let observer = AttestationSignatureObserver::default();
         observer.step_started(2);
         check(&observer, 3, 3, Some(true));
-        assert_eq!(observer.phase(), phase(None, 3, CutShort));
+        assert_eq!(counted(&observer), phase(None, 3, CutShort));
         check(&observer, 2, 2, Some(true));
-        assert_eq!(observer.phase(), phase(Some(5), 5, Valid));
+        assert_eq!(counted(&observer), phase(Some(5), 5, Valid));
 
         // The second signature of the first attestation is bad.
         let observer = AttestationSignatureObserver::default();
         observer.step_started(2);
         check(&observer, 3, 2, Some(false));
-        assert_eq!(observer.phase(), phase(None, 2, Invalid));
+        assert_eq!(counted(&observer), phase(None, 2, Invalid));
 
         // Another rule ends the step at the last attestation: every position
         // is known, and the first attestation's were checked.
@@ -289,13 +324,13 @@ mod tests {
         observer.step_started(2);
         check(&observer, 3, 3, Some(true));
         observer.attestation_visited(4);
-        assert_eq!(observer.phase(), phase(Some(7), 3, CutShort));
+        assert_eq!(counted(&observer), phase(Some(7), 3, CutShort));
 
         // It does so at the first: nothing was checked.
         let observer = AttestationSignatureObserver::default();
         observer.step_started(2);
         observer.attestation_visited(4);
-        assert_eq!(observer.phase(), phase(None, 0, NotReached));
+        assert_eq!(counted(&observer), phase(None, 0, NotReached));
 
         // A check that could not run, with and without one before it.
         for verified in [0, 1] {
@@ -303,8 +338,70 @@ mod tests {
             observer.step_started(1);
             check(&observer, 2, verified, None);
             let expected = phase(Some(2), verified as u64, Unavailable);
-            assert_eq!(observer.phase(), expected);
+            assert_eq!(counted(&observer), expected);
         }
+    }
+
+    /// The interval runs from the first attestation's checks to the check
+    /// that settled the outcome, and is known only for an outcome a check
+    /// settled.
+    #[test]
+    fn a_phase_spans_its_checks_to_the_one_that_settled_it() {
+        let ordered = |phase: SignaturePhase| {
+            let (started, finished) = (phase.started.unwrap(), phase.finished.unwrap());
+            assert!(started.1 <= finished.1);
+        };
+        // Valid: from the first check to the last one's end.
+        let observer = AttestationSignatureObserver::default();
+        observer.step_started(2);
+        let before = Instant::now();
+        check(&observer, 3, 3, Some(true));
+        assert_eq!(observer.phase().finished, None, "not settled yet");
+        check(&observer, 2, 2, Some(true));
+        let after = Instant::now();
+        let valid = observer.phase();
+        ordered(valid);
+        assert!(before <= valid.started.unwrap().1 && valid.finished.unwrap().1 <= after);
+
+        // Invalid: settled by the bad signature's check.
+        let observer = AttestationSignatureObserver::default();
+        observer.step_started(2);
+        check(&observer, 3, 2, Some(false));
+        ordered(observer.phase());
+
+        // An empty block runs no check: no interval.
+        let observer = AttestationSignatureObserver::default();
+        observer.step_started(0);
+        assert_eq!(observer.phase().started, None);
+        assert_eq!(observer.phase().finished, None);
+
+        // Cut short by another rule, and a check that could not run: begun,
+        // with no check that settled the outcome.
+        for result in [Some(true), None] {
+            let observer = AttestationSignatureObserver::default();
+            observer.step_started(2);
+            check(&observer, 3, 3, result);
+            observer.attestation_visited(2);
+            let phase = observer.phase();
+            assert!(phase.started.is_some());
+            assert_eq!(phase.finished, None);
+        }
+    }
+
+    /// A rerun's interval is its own: the first run's start is not kept.
+    #[test]
+    fn a_rerun_is_timed_on_its_own() {
+        let observer = AttestationSignatureObserver::default();
+        observer.step_started(1);
+        check(&observer, 2, 2, Some(true));
+        let first = observer.phase().started.unwrap();
+        observer.step_started(1);
+        assert_eq!(observer.phase().started, None);
+        let rerun_began = Instant::now();
+        check(&observer, 2, 2, Some(true));
+        let rerun = observer.phase();
+        assert!(first.1 <= rerun_began && rerun_began <= rerun.started.unwrap().1);
+        assert!(rerun.finished.is_some());
     }
 
     /// A second run repeats the first one's positions before it reaches any
@@ -317,19 +414,19 @@ mod tests {
         observer.step_started(2);
         check(&observer, 3, 3, Some(true));
         observer.attestation_visited(2);
-        assert_eq!(observer.phase(), phase(Some(5), 3, CutShort));
+        assert_eq!(counted(&observer), phase(Some(5), 3, CutShort));
         // The rerun stops earlier, then another completes.
         observer.step_started(2);
         check(&observer, 3, 1, None);
-        assert_eq!(observer.phase(), phase(Some(5), 3, Unavailable));
+        assert_eq!(counted(&observer), phase(Some(5), 3, Unavailable));
         observer.step_started(2);
         check(&observer, 3, 3, Some(true));
         check(&observer, 2, 2, Some(true));
-        assert_eq!(observer.phase(), phase(Some(5), 5, Valid));
+        assert_eq!(counted(&observer), phase(Some(5), 5, Valid));
         // A whole repeat adds nothing.
         observer.step_started(2);
         check(&observer, 3, 3, Some(true));
         check(&observer, 2, 2, Some(true));
-        assert_eq!(observer.phase(), phase(Some(5), 5, Valid));
+        assert_eq!(counted(&observer), phase(Some(5), 5, Valid));
     }
 }

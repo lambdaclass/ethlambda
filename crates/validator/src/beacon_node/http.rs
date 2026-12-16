@@ -29,6 +29,10 @@
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use ethlambda_telemetry::pq_events::{
+    Reference,
+    link::{self, DutyRevision, PublicationEvidence},
+};
 use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::constants::{VRF_ROOT_SIZE, XMSS_PUBLIC_KEY_SIZE};
@@ -172,6 +176,9 @@ struct SszResponse {
     blinded: Option<bool>,
     /// `Eth-Execution-Payload-Included`, sent by `produceBlockV4` only.
     payload_included: Option<bool>,
+    /// The proposal attempt an ethlambda node names to a request that named
+    /// a duty ([`link::ATTEMPT_HEADER`]), when it is well formed.
+    attempt: Option<Reference>,
     body: Vec<u8>,
 }
 
@@ -451,16 +458,67 @@ impl HttpBeaconNode {
         String,
         std::result::Result<reqwest::Response, reqwest::Error>,
     ) {
+        self.post_ssz_body_for(path, fork, body, None).await
+    }
+
+    /// [`Self::post_ssz_body`], naming the measured duty the body serves
+    /// ([`link::DUTY_HEADER`]) when there is one.
+    async fn post_ssz_body_for(
+        &self,
+        path: &str,
+        fork: ForkName,
+        body: &[u8],
+        duty: Option<&DutyRevision>,
+    ) -> (
+        String,
+        std::result::Result<reqwest::Response, reqwest::Error>,
+    ) {
         let url = format!("{}{path}", self.base_url);
-        let sent = self
+        let mut request = self
             .client
             .post(&url)
             .header("Eth-Consensus-Version", fork.as_str())
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(body.to_vec())
-            .send()
-            .await;
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
+        if let Some(duty) = duty {
+            request = request.header(link::DUTY_HEADER, duty.to_header());
+        }
+        let sent = request.body(body.to_vec()).send().await;
         (url, sent)
+    }
+
+    /// `publishBlockV2`, read as [`BeaconNodeApi::publish_block`] says, with
+    /// the publication an ethlambda node names to a request that named
+    /// `duty` ([`link::PUBLICATION_HEADER`]), when it is well formed.
+    async fn publish_block_for(
+        &self,
+        fork: ForkName,
+        body: &[u8],
+        duty: Option<&DutyRevision>,
+    ) -> Result<(Published, Option<PublicationEvidence>)> {
+        let (url, sent) = self
+            .post_ssz_body_for("/eth/v2/beacon/blocks", fork, body, duty)
+            .await;
+        let response = sent.map_err(|err| Error::BeaconNode {
+            url: without_credentials(&url),
+            failure: BeaconNodeFailure::classify(&err),
+            detail: err.to_string(),
+        })?;
+
+        let status = response.status();
+        let evidence = duty
+            .and_then(|_| Self::header(&response, link::PUBLICATION_HEADER))
+            .and_then(|value| PublicationEvidence::parse(&value));
+        if status == StatusCode::ACCEPTED {
+            return Ok((Published::BroadcastNotImported, evidence));
+        }
+        if status.is_success() {
+            return Ok((Published::Imported, evidence));
+        }
+        let body = error_body(response).await;
+        Err(Error::BeaconNodeStatus {
+            status: status.as_u16(),
+            body,
+        })
     }
 
     /// Fetch a body as SSZ, returning the fork the node named alongside it.
@@ -491,12 +549,21 @@ impl HttpBeaconNode {
     /// enum is lowercase but nothing in the specification says a client must
     /// match it that way.
     async fn get_ssz(&self, path: &str) -> Result<SszResponse> {
+        self.get_ssz_for(path, None).await
+    }
+
+    /// [`Self::get_ssz`], naming the measured duty the request serves
+    /// ([`link::DUTY_HEADER`]) when there is one.
+    async fn get_ssz_for(&self, path: &str, duty: Option<&DutyRevision>) -> Result<SszResponse> {
         let url = format!("{}{path}", self.base_url);
         debug!(%url, "Beacon API GET (ssz)");
-        let request = self
+        let mut request = self
             .client
             .get(&url)
             .header(reqwest::header::ACCEPT, "application/octet-stream");
+        if let Some(duty) = duty {
+            request = request.header(link::DUTY_HEADER, duty.to_header());
+        }
         Self::read_ssz(url, request).await
     }
 
@@ -589,12 +656,16 @@ impl HttpBeaconNode {
         let blinded = Self::bool_header(header("eth-execution-payload-blinded"), "Blinded")?;
         let payload_included =
             Self::bool_header(header("eth-execution-payload-included"), "Included")?;
+        // Telemetry only: a value that does not parse is ignored, never an
+        // error on the proposal's path.
+        let attempt = header(link::ATTEMPT_HEADER).and_then(|value| link::parse_attempt(&value));
 
         let body = Self::answer_bytes(url, response).await?;
         Ok(SszResponse {
             fork,
             blinded,
             payload_included,
+            attempt,
             body,
         })
     }
@@ -1315,27 +1386,19 @@ impl BeaconNodeApi for HttpBeaconNode {
     /// 202 is not an error and not a clean success, so it is neither mapped to
     /// `Err` nor flattened into `Ok(())`. See [`Published`].
     async fn publish_block(&self, fork: ForkName, body: &[u8]) -> Result<Published> {
-        let (url, sent) = self
-            .post_ssz_body("/eth/v2/beacon/blocks", fork, body)
-            .await;
-        let response = sent.map_err(|err| Error::BeaconNode {
-            url: without_credentials(&url),
-            failure: BeaconNodeFailure::classify(&err),
-            detail: err.to_string(),
-        })?;
+        self.publish_block_for(fork, body, None)
+            .await
+            .map(|(published, _)| published)
+    }
 
-        let status = response.status();
-        if status == StatusCode::ACCEPTED {
-            return Ok(Published::BroadcastNotImported);
-        }
-        if status.is_success() {
-            return Ok(Published::Imported);
-        }
-        let body = error_body(response).await;
-        Err(Error::BeaconNodeStatus {
-            status: status.as_u16(),
-            body,
-        })
+    /// Names the duty, and reads the node's publication back from its
+    /// answer, whatever the status: a failed publication is still a 200.
+    async fn publish_pq_block_measured(
+        &self,
+        body: &[u8],
+        duty: &DutyRevision,
+    ) -> Result<(Published, Option<PublicationEvidence>)> {
+        self.publish_block_for(ForkName::Pq, body, Some(duty)).await
     }
 
     /// Maps the answer as the trait's contract says: 2xx is handed to the
@@ -2045,7 +2108,7 @@ impl BeaconNodeApi for HttpBeaconNode {
             encode_hex(&request.randao_reveal.to_ssz()),
             request.builder_boost_factor,
         );
-        let response = self.get_ssz(&path).await?;
+        let response = self.get_ssz_for(&path, request.duty.as_ref()).await?;
         if response.fork != ForkName::Pq {
             return Err(Error::InconsistentResponse(format!(
                 "asked for a pq block for slot {}, node answered with a {} one",
@@ -2066,8 +2129,9 @@ impl BeaconNodeApi for HttpBeaconNode {
                     .to_string(),
             )
         })?;
-        let block = PqProducedBlock::from_ssz(included, &response.body)?;
+        let mut block = PqProducedBlock::from_ssz(included, &response.body)?;
         validate_produced_pq_block(request, &block)?;
+        block.attempt = response.attempt.filter(|_| request.duty.is_some());
         Ok(block)
     }
 
@@ -2566,6 +2630,53 @@ mod tests {
         );
     }
 
+    /// A measured PQ block names its duty, and reads the node's publication
+    /// back from a 200 (a malformed one is ignored); an unmeasured one does
+    /// neither.
+    #[tokio::test]
+    async fn a_measured_pq_block_names_its_duty_and_reads_its_publication() {
+        const EVIDENCE: &str = concat!(
+            r#"{"publication":{"process_id":"8b888888-8888-4888-8888-888888888888","id":"83"},"#,
+            r#""invoked":{"process_id":"8b888888-8888-4888-8888-888888888888","#,
+            r#""unix_ns":"1800000000061000000","mono_ns":"200061000000"},"outcome":"accepted"}"#
+        );
+        let duty = DutyRevision {
+            duty: Reference {
+                process_id: "7c777777-7777-4777-8777-777777777777".into(),
+                id: "5".into(),
+            },
+            revision: 1,
+        };
+        let served = serve(200, vec![(link::PUBLICATION_HEADER, EVIDENCE)], vec![]).await;
+        let (published, evidence) = served
+            .node
+            .publish_pq_block_measured(b"block", &duty)
+            .await
+            .expect("taken");
+        assert_eq!(published, Published::Imported);
+        assert_eq!(evidence, PublicationEvidence::parse(EVIDENCE));
+        assert!(evidence.is_some());
+        let published = served
+            .node
+            .publish_block(ForkName::Pq, b"block")
+            .await
+            .expect("taken");
+        assert_eq!(published, Published::Imported);
+        let named: Vec<_> = served
+            .seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|(_, _, headers)| headers.get(link::DUTY_HEADER).cloned())
+            .collect();
+        assert_eq!(named[0].as_ref().unwrap(), duty.to_header().as_str());
+        assert_eq!(named[1], None);
+
+        let served = serve(200, vec![(link::PUBLICATION_HEADER, "{\"x\":1}")], vec![]).await;
+        let answer = served.node.publish_pq_block_measured(b"block", &duty).await;
+        assert_eq!(answer.expect("taken"), (Published::Imported, None));
+    }
+
     #[tokio::test]
     async fn a_pq_block_request_carries_the_boost_factor() {
         use ethlambda_types::beacon::constants::VRF_TREE_DEPTH;
@@ -2584,6 +2695,7 @@ mod tests {
                 graffiti,
                 builder_boost_factor: factor,
                 self_build_only: factor == 0,
+                duty: None,
             };
             let _ = served.node.produce_pq_block(&request).await;
             let seen = served.seen.lock().expect("lock");

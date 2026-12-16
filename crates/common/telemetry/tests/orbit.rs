@@ -18,12 +18,15 @@ use std::{
 };
 
 use ethlambda_telemetry::pq_events::{
-    ChainClock, Config, Context, Event, Profile, Protocol, Record, Recorder, Role, Stamp,
+    ChainClock, Config, Context, ContextChain, Event, Profile, Protocol, Record, Recorder, Role,
+    Stamp,
     cl::{self, CausalAttempt, Correlation, Disposition, Object, ObjectKind},
+    link,
     orbit::{
         self, AttemptEnd, DutyEnd, Eligible, MAX_TRACKED_DUTIES, MAX_TRACKED_PROPOSAL_ATTEMPTS,
         Packing, Phase, PhaseEnd, ProposalAttempt, SignatureLimits, Verification,
     },
+    publication::{Handoff, PublishResult},
 };
 use serde_json::Value;
 use support::{chain, http_collector, settings};
@@ -40,7 +43,22 @@ const LIMITS: SignatureLimits = SignatureLimits {
 };
 
 async fn start(endpoint: String, role: Role, profiles: &[Profile]) -> Arc<Recorder> {
-    let (chain, genesis_time) = chain(Duration::from_secs(60), SLOT);
+    start_on(
+        endpoint,
+        role,
+        profiles,
+        chain(Duration::from_secs(60), SLOT),
+    )
+    .await
+}
+
+/// [`start`] on a given chain, which two processes of one deployment share.
+async fn start_on(
+    endpoint: String,
+    role: Role,
+    profiles: &[Profile],
+    (chain, genesis_time): (ContextChain, u64),
+) -> Arc<Recorder> {
     let service = role.default_service_name();
     let contexts = profiles
         .iter()
@@ -117,6 +135,10 @@ async fn a_beacon_node_records_construction_and_verification() {
     // Construction: built with a complete eligibility count, and with a cap
     // leaving candidates unassessed.
     let mut built = construction(&recorder, 40, 4, Some([0xa1; 32]));
+    let cut = stamp();
+    built.construction().input_fixed(cut);
+    // A second reading never moves the cut: the pools are read once.
+    built.construction().input_fixed(stamp());
     built.construction().packed(packing(224, 32, true));
     built.set_candidate_root([0x40; 32]);
     built.finish(AttemptEnd::Built);
@@ -127,6 +149,7 @@ async fn a_beacon_node_records_construction_and_verification() {
     // and one before packing, whose parent and proposer were known all the
     // same.
     let failed_after = construction(&recorder, 42, 6, Some([0xa3; 32]));
+    failed_after.construction().input_fixed(stamp());
     failed_after.construction().packed(packing(10, 1, true));
     failed_after.finish(AttemptEnd::FailedConstruction);
     let failed_packer = construction(&recorder, 43, 6, Some([0xa4; 32]));
@@ -136,12 +159,16 @@ async fn a_beacon_node_records_construction_and_verification() {
         ..Packing::default()
     });
     failed_packer.finish(AttemptEnd::FailedConstruction);
-    construction(&recorder, 44, 7, Some([0xa5; 32])).finish(AttemptEnd::FailedConstruction);
+    // Its pools read, its packer never called: no cut is claimed.
+    let unpacked = construction(&recorder, 44, 7, Some([0xa5; 32]));
+    unpacked.construction().input_fixed(stamp());
+    unpacked.finish(AttemptEnd::FailedConstruction);
     // Abandoned before packing, while the packer runs, and after it returned:
     // what was established is kept.
     drop(construction(&recorder, 45, 8, None));
     let running = construction(&recorder, 46, 8, Some([0xa6; 32]));
     let packer = running.construction();
+    packer.input_fixed(stamp());
     packer.packing_started(stamp());
     drop(running);
     // The packer, on a task of its own, outlives the request it ran for.
@@ -182,10 +209,14 @@ async fn a_beacon_node_records_construction_and_verification() {
     let linked = recorder.cl_processing_attempt(correlation);
     assert!(matches!(linked, CausalAttempt::Known(_)));
 
+    // An interval for a phase that checked something; a bound no check
+    // settled (cut short, could not run) is left out.
     let phase = |input: Option<u64>, fresh: u64, end: PhaseEnd| Phase {
         input_signatures: input,
         fresh_verifications: fresh,
         end,
+        started: (fresh > 0).then(stamp),
+        finished: (fresh > 0 && matches!(end, PhaseEnd::Valid | PhaseEnd::Invalid)).then(stamp),
     };
     let verify = |slot: u64, cl_processing: CausalAttempt, phase: Phase, deferred: bool| {
         recorder.orbit_block_verification(&Verification {
@@ -297,10 +328,22 @@ async fn a_beacon_node_records_construction_and_verification() {
     assert_eq!(ranking["selected"]["core"]["missing"], "not_reached");
     assert_eq!(ranking["attester_slashing"]["selected"], 6);
     assert_eq!(ranking["ordinary_limit"], 1_018);
-    assert!(
-        attempts[..4]
-            .iter()
-            .all(|d| d["packing"]["selection_cut"]["missing"] == "not_applicable")
+    // The cut is the instant the pools were read, before the packer ran.
+    let cut_at = &attempts[0]["packing"]["selection_cut"];
+    assert_eq!(cut_at["unix_ns"], recorder.point_at(cut).unix_ns);
+    assert_eq!(cut_at["mono_ns"], recorder.point_at(cut).mono_ns);
+    let mono = |point: &Value| point["mono_ns"].as_str().unwrap().parse::<u64>().unwrap();
+    assert!(mono(cut_at) <= mono(&attempts[0]["packing"]["finished"]));
+    assert!(attempts[2]["packing"]["selection_cut"]["mono_ns"].is_string());
+    assert!(attempts[6]["packing"]["selection_cut"]["mono_ns"].is_string());
+    // A construction whose cut was not read, and one that never packed.
+    assert_eq!(
+        attempts[1]["packing"]["selection_cut"]["missing"],
+        "not_exposed"
+    );
+    assert_eq!(
+        attempts[4]["packing"]["selection_cut"]["missing"],
+        "not_reached"
     );
     assert!(
         attempts
@@ -349,16 +392,30 @@ async fn a_beacon_node_records_construction_and_verification() {
         );
     }
     assert_ne!(verifications[0]["attempt"], verifications[1]["attempt"]);
-    // No interval of a block is its signatures' alone.
-    for (index, verification) in verifications.iter().enumerate() {
-        let marker = if [0, 5].contains(&index) {
-            "not_reached"
-        } else {
-            "not_applicable"
-        };
-        assert_eq!(verification["started"]["missing"], marker, "{index}");
-        assert_eq!(verification["finished"]["missing"], marker, "{index}");
+    // Timed where a check ran; an empty block has no verification call.
+    let timing = |index: usize, field: &str| {
+        let point = &verifications[index][field];
+        point["missing"]
+            .as_str()
+            .map_or("point", |marker| marker)
+            .to_owned()
+    };
+    let expected = [
+        ("not_reached", "not_reached"),
+        ("point", "point"),
+        ("point", "point"),
+        ("point", "not_exposed"),
+        ("not_applicable", "not_applicable"),
+        ("not_reached", "not_reached"),
+        ("not_exposed", "not_exposed"),
+        ("point", "point"),
+    ];
+    for (index, (started, finished)) in expected.into_iter().enumerate() {
+        assert_eq!(timing(index, "started"), started, "{index}");
+        assert_eq!(timing(index, "finished"), finished, "{index}");
     }
+    let mono = |point: &Value| point["mono_ns"].as_str().unwrap().parse::<u64>().unwrap();
+    assert!(mono(&verifications[1]["started"]) <= mono(&verifications[1]["finished"]));
     assert_eq!(verifications[1]["input_signatures"], 256);
     assert_eq!(verifications[1]["cache_hits"], 0);
     assert_eq!(
@@ -775,5 +832,138 @@ async fn hooks_with_no_installed_recorder_do_nothing() {
     assert_eq!(
         cl::processing_attempt(Some(Correlation::Local)),
         CausalAttempt::Unavailable
+    );
+}
+
+/// A validator client and its beacon node join their records as the spec's
+/// fixtures do: the node's attempt names the duty revision the request named,
+/// the duty names the attempt and the node's publication, and a published
+/// duty's `published_at` is that publication's invocation, on the node's
+/// clock. The values travel as the private headers carry them.
+#[tokio::test]
+async fn a_duty_names_the_beacon_nodes_attempt_and_publication() {
+    let (collector, endpoint) = http_collector().await;
+    let chain = chain(Duration::from_secs(60), SLOT);
+    let node = start_on(
+        endpoint.clone(),
+        Role::BeaconNode,
+        &[Profile::Cl, Profile::Orbit],
+        chain.clone(),
+    )
+    .await;
+    let client = start_on(endpoint, Role::ValidatorClient, &[Profile::Orbit], chain).await;
+    client.orbit_duties_committed(16..24, &[(17, 3), (18, 3), (19, 3)], [0xc0; 32], 16);
+
+    // One proposal, through the node's construction and publication.
+    let propose = |slot: u64, result: PublishResult| {
+        let (node, client) = (node.clone(), client.clone());
+        async move {
+            let token = client
+                .orbit_duty_begun((slot, 3), [0xc0; 32])
+                .expect("an open duty");
+            client.orbit_construction_started(&token);
+            let duty = link::DutyRevision::parse(&token.revision().to_header()).unwrap();
+            let root = [slot as u8; 32];
+
+            let mut attempt = construction(&node, slot, 3, Some([0xc1; 32]));
+            attempt.serves(duty);
+            attempt.construction().packed(packing(8, 1, true));
+            attempt.set_candidate_root(root);
+            let built = attempt.reference().clone();
+            assert!(attempt.finish(AttemptEnd::Built));
+            let named = link::parse_attempt(&link::attempt_header(&built)).unwrap();
+            client.orbit_attempt_named(&token, named);
+            client.orbit_block_signed(&token, root);
+            client.orbit_block_submitted(&token);
+
+            let object = Object::Block {
+                slot,
+                root: Some(root),
+                proposer_index: 3,
+            };
+            let handoff = Handoff::new(node.cl_publication(object).unwrap());
+            let evidence = handoff.evidence().expect("not handed on yet");
+            handoff
+                .take()
+                .unwrap()
+                .on_topic(BLOCK_TOPIC, FORK_DIGEST)
+                .finish(stamp(), stamp(), result, Some(&[slot as u8; 20]));
+            let evidence = evidence.await.expect("the record was queued");
+            let evidence = link::PublicationEvidence::parse(&evidence.to_header()).unwrap();
+            client.orbit_duty_completed(
+                &token,
+                DutyEnd::Answered {
+                    block_root: root,
+                    publication: evidence,
+                },
+            );
+            built
+        }
+    };
+    let accepted = propose(17, PublishResult::Accepted).await;
+    propose(18, PublishResult::Failed("no_peers")).await;
+    propose(19, PublishResult::Duplicate).await;
+
+    for recorder in [&node, &client] {
+        recorder.close_open_work();
+        assert!(recorder.shutdown(Duration::from_secs(2)).await);
+    }
+    collector.dump("orbit-pair");
+    let records = collector.records();
+    let attempts = data(&records, "eth.orbit.proposal_attempt");
+    let publications = data(&records, "eth.cl.object_publication");
+    let duties = data(&records, "eth.orbit.duty_completed");
+    let schedules = data(&records, "eth.orbit.duty_scheduled");
+    assert_eq!(
+        (attempts.len(), publications.len(), duties.len()),
+        (3, 3, 3)
+    );
+
+    let outcomes: Vec<(&str, &str, &str)> = duties
+        .iter()
+        .map(|d| {
+            (
+                d["outcome"].as_str().unwrap(),
+                d["reason"].as_str().unwrap(),
+                d["closed"]["cause"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("published", "none", "resolved"),
+            ("failed", "publication", "resolved"),
+            ("unknown", "none", "expired"),
+        ]
+    );
+    for ((duty, attempt), publication) in duties.iter().zip(&attempts).zip(&publications) {
+        // The attempt names the revision the duty closes.
+        let schedule = schedules
+            .iter()
+            .find(|schedule| schedule["slot"] == duty["slot"])
+            .unwrap();
+        assert_eq!(attempt["duty"]["duty"], schedule["duty"]);
+        assert_eq!(attempt["duty"]["revision"], schedule["revision"]);
+        // The duty names the attempt and the publication, the node's own.
+        assert_eq!(duty["proposal_attempt"], attempt["attempt"]);
+        assert_eq!(duty["cl_publication"], publication["publication"]);
+        assert_eq!(duty["block_root"], attempt["candidate_root"]);
+        assert_eq!(
+            duty["cl_publication"]["process_id"],
+            node.process_id().to_string()
+        );
+    }
+    assert_eq!(duties[0]["proposal_attempt"], serde_json::json!(accepted));
+    // Published at the node's invocation of the network API, exactly.
+    assert_eq!(duties[0]["published_at"], publications[0]["invoked"]);
+    assert_eq!(duties[1]["published_at"]["missing"], "not_reached");
+    assert_eq!(duties[2]["published_at"]["missing"], "not_exposed");
+    assert_eq!(
+        publications
+            .iter()
+            .map(|p| p["result"]["outcome"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["accepted", "failed", "duplicate_suppressed"]
     );
 }

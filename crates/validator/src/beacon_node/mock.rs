@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use ethlambda_telemetry::pq_events::link::{DutyRevision, PublicationEvidence};
 use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedValidatorRegistrationV1};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::altair;
@@ -185,6 +186,11 @@ pub struct MockBeaconNode {
     pub blinded_publish_refusal: Option<u16>,
     /// When set, `publish_block` refuses every block with this status.
     pub publish_refusal: Option<u16>,
+    /// What `publish_pq_block_measured` names of the block's publication, as
+    /// an ethlambda node measuring its publications does. `None` names none.
+    pub publication_evidence: Option<PublicationEvidence>,
+    /// The duty revisions `publish_pq_block_measured` was told, in order.
+    pub measured_duties: Mutex<Vec<DutyRevision>>,
     /// When set, `publish_blinded_block` takes a permit before it records the
     /// block and answers, as a node waiting on a slow relay does, for as long
     /// as the test holds the permit back.
@@ -914,6 +920,13 @@ impl MockBeaconNode {
         self
     }
 
+    /// Answer a measured PQ block, once taken, naming `evidence` as its
+    /// publication.
+    pub fn with_publication_evidence(mut self, evidence: PublicationEvidence) -> Self {
+        self.publication_evidence = Some(evidence);
+        self
+    }
+
     /// Make `publish_blinded_block` fail as a node that definitely refused the
     /// block, with `status`.
     pub fn with_refused_blinded_publish(mut self, status: u16) -> Self {
@@ -1467,6 +1480,19 @@ impl BeaconNodeApi for MockBeaconNode {
             .expect("lock")
             .push((fork, body.to_vec()));
         Ok(self.publish_outcome.unwrap_or(Published::Imported))
+    }
+
+    async fn publish_pq_block_measured(
+        &self,
+        body: &[u8],
+        duty: &DutyRevision,
+    ) -> Result<(Published, Option<PublicationEvidence>)> {
+        self.measured_duties
+            .lock()
+            .expect("lock")
+            .push(duty.clone());
+        let published = self.publish_block(ForkName::Pq, body).await?;
+        Ok((published, self.publication_evidence.clone()))
     }
 
     async fn publish_blinded_block(

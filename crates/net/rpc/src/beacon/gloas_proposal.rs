@@ -125,7 +125,11 @@ use ethlambda_state_transition::beacon::{
 use ethlambda_storage::{
     ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, Store, pools::VerifiedVote,
 };
-use ethlambda_telemetry::pq_events::{Stamp, orbit};
+use ethlambda_telemetry::pq_events::{
+    Reference, Stamp,
+    link::{self, DutyRevision},
+    orbit,
+};
 use ethlambda_types::{
     beacon::{
         config::Config,
@@ -815,9 +819,20 @@ async fn produce_block_response(
     // is read and advanced. Each step notes what it establishes as it does,
     // from whichever task runs it, so a later failure, or a caller that gives
     // up on the request, loses none of it.
-    let attempt = (slot_fork == ForkName::Pq)
+    let mut attempt = (slot_fork == ForkName::Pq)
         .then(|| orbit::ProposalAttempt::start(slot))
         .flatten();
+    // A measuring validator client names the duty revision it asks for (an
+    // ethlambda-private header): the attempt's record names it back, and the
+    // answer names the attempt, so the two processes' records join.
+    let serves = headers
+        .get(link::DUTY_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(DutyRevision::parse);
+    let name_attempt = serves.is_some();
+    if let (Some(attempt), Some(duty)) = (attempt.as_mut(), serves) {
+        attempt.serves(duty);
+    }
     let construction = attempt.as_ref().map(orbit::ProposalAttempt::construction);
     let attempt: SharedAttempt = Arc::new(Mutex::new(attempt));
     let answer = AnswerPlan {
@@ -854,6 +869,7 @@ async fn produce_block_response(
         included,
         payload_value,
         fork,
+        named,
     } = match produced {
         Ok(answer) => answer,
         Err(err) => {
@@ -891,6 +907,11 @@ async fn produce_block_response(
             HeaderValue::from_static(if blinded { "true" } else { "false" }),
         );
     }
+    if let Some(attempt) = named.filter(|_| name_attempt)
+        && let Ok(value) = HeaderValue::from_str(&link::attempt_header(&attempt))
+    {
+        response_headers.insert(link::ATTEMPT_HEADER, value);
+    }
     with_consensus_version(response, fork)
 }
 
@@ -920,18 +941,20 @@ fn measured_packing(observed: &PackingObservation) -> orbit::Packing {
 type SharedAttempt = Arc<Mutex<Option<orbit::ProposalAttempt>>>;
 
 /// Close `attempt` as built, with the candidate's root when the path computed
-/// one (the bid path computes no unsigned block root).
-fn attempt_built(attempt: &SharedAttempt, candidate_root: Option<H256>) {
-    let open = attempt
+/// one (the bid path computes no unsigned block root). The attempt's
+/// reference once its record is queued, for the answer to name.
+fn attempt_built(attempt: &SharedAttempt, candidate_root: Option<H256>) -> Option<Reference> {
+    let mut attempt = attempt
         .lock()
         .expect("proposal attempt lock poisoned")
-        .take();
-    if let Some(mut attempt) = open {
-        if let Some(root) = candidate_root {
-            attempt.set_candidate_root(root.0);
-        }
-        attempt.finish(orbit::AttemptEnd::Built);
+        .take()?;
+    if let Some(root) = candidate_root {
+        attempt.set_candidate_root(root.0);
     }
+    let reference = attempt.reference().clone();
+    attempt
+        .finish(orbit::AttemptEnd::Built)
+        .then_some(reference)
 }
 
 /// How a production endpoint answers once the block is built: what it is
@@ -958,6 +981,9 @@ struct Answer {
     payload_value: String,
     /// The block's fork, gloas, heze or PQ, which the response is tagged with.
     fork: ForkName,
+    /// The Orbit proposal attempt the answer closed as built, once its record
+    /// is queued: named back to a measuring validator client.
+    named: Option<Reference>,
 }
 
 /// The answer for `production`, encoded as `plan` says. A self-built
@@ -966,7 +992,7 @@ struct Answer {
 fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> {
     match production {
         Production::Bid { block, bid } => {
-            attempt_built(&plan.attempt, None);
+            let named = attempt_built(&plan.attempt, None);
             let payload_value = bid_payload_value(&bid);
             let fork = block.fork();
             let body = match plan.encoding {
@@ -978,6 +1004,7 @@ fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> 
                 included: false,
                 payload_value,
                 fork,
+                named,
             })
         }
         Production::Local(Produced {
@@ -987,7 +1014,7 @@ fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> 
             payload_value,
         }) => {
             let block_root = block.block_root();
-            attempt_built(&plan.attempt, Some(block_root));
+            let named = attempt_built(&plan.attempt, Some(block_root));
             let fork = block.fork();
             let cached = Arc::new(CachedPayload {
                 envelope,
@@ -1047,6 +1074,7 @@ fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> 
                 included,
                 payload_value,
                 fork,
+                named,
             })
         }
     }
@@ -1993,13 +2021,27 @@ fn body_candidates(
     let slot = prepared.state.slot();
     match (prepared.state.fork_name(), randao_reveal) {
         (ForkName::Pq, RandaoReveal::Vrf(randao_reveal)) => {
-            let votes = store.single_attestation_pool().votes();
-            let pool = store.operation_pool();
+            // The slashings first and the votes last, so the instant the vote
+            // pool is copied, under its lock, is the one that fixes the whole
+            // input: nothing either pool takes after it reaches this block.
+            // That instant is the measured construction's selection cut.
+            let (proposer_slashings, attester_slashings) = {
+                let pool = store.operation_pool();
+                (pool.pq_proposer_slashings(), pool.pq_attester_slashings())
+            };
+            let votes = {
+                let pool = store.single_attestation_pool();
+                let votes = pool.votes();
+                if let Some(construction) = &construction {
+                    construction.input_fixed(Stamp::now());
+                }
+                votes
+            };
             Ok(BodyCandidates::Pq {
                 candidates: PqCandidates {
                     votes,
-                    proposer_slashings: pool.pq_proposer_slashings(),
-                    attester_slashings: pool.pq_attester_slashings(),
+                    proposer_slashings,
+                    attester_slashings,
                     construction,
                 },
                 randao_reveal,

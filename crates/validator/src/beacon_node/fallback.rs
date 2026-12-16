@@ -51,6 +51,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use ethlambda_telemetry::pq_events::link::{DutyRevision, PublicationEvidence};
 use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
@@ -143,9 +144,26 @@ impl BlockAnswers {
         fork: ForkName,
         body: &'p [u8],
     ) -> BoxFuture<'p, Result<Published>> {
+        self.counted(node.publish_block(fork, body))
+    }
+
+    /// `node`'s answer to a measured PQ block, counted.
+    fn publish_measured<'p, B: BeaconNodeApi>(
+        &'p self,
+        node: &'p B,
+        body: &'p [u8],
+        duty: &'p DutyRevision,
+    ) -> BoxFuture<'p, Result<(Published, Option<PublicationEvidence>)>> {
+        self.counted(node.publish_pq_block_measured(body, duty))
+    }
+
+    fn counted<'p, T: Send + 'p>(
+        &'p self,
+        answer: BoxFuture<'p, Result<T>>,
+    ) -> BoxFuture<'p, Result<T>> {
         Box::pin(async move {
             self.asked.fetch_add(1, Ordering::Relaxed);
-            let answer = node.publish_block(fork, body).await;
+            let answer = answer.await;
             if answer.as_ref().is_err_and(Error::refuses_block) {
                 self.refused.fetch_add(1, Ordering::Relaxed);
             }
@@ -153,7 +171,7 @@ impl BlockAnswers {
         })
     }
 
-    fn classify(&self, published: Result<Published>) -> Result<Published> {
+    fn classify<T>(&self, published: Result<T>) -> Result<T> {
         let asked = self.asked.load(Ordering::Relaxed);
         match published {
             Err(Error::AllBeaconNodesFailed(detail))
@@ -1315,6 +1333,43 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
     /// accepted is logged at `debug!`, since a node down for a while would
     /// otherwise warn on every message; none accepting is warned about as
     /// [`Self::try_each`] warns about it.
+    /// A signed block to one node after another, or with `--broadcast
+    /// blocks` to every node at once, keeping the answer `rank` puts highest.
+    /// [`Self::publish_block`]'s rules, for either way of asking.
+    async fn publish_to_nodes<'p, T, F>(
+        &'p self,
+        what: &'static str,
+        asked: &BlockAnswers,
+        call: F,
+        rank: impl Fn(&T) -> u8,
+    ) -> Result<T>
+    where
+        T: std::fmt::Debug,
+        F: Fn(&'p B) -> BoxFuture<'p, Result<T>>,
+    {
+        if !self.broadcast.blocks {
+            let published = self.try_each(what, call).await;
+            return asked.classify(published);
+        }
+        let answers = self.broadcast_to_all(what, Sent::Nothing, call).await;
+        let accepted = answers.iter().any(|(_, answer)| answer.is_ok());
+        for (position, answer) in &answers {
+            match answer {
+                Ok(published) => debug!(%what, position, ?published, "Beacon node took the block"),
+                Err(err) if accepted => warn!(
+                    %what,
+                    position,
+                    %err,
+                    "Beacon node did not take the block; another node did"
+                ),
+                Err(_) => {}
+            }
+        }
+        asked.classify(Self::best_answer(what, answers, |published, held| {
+            rank(published) > rank(held)
+        }))
+    }
+
     fn best_answer<T>(
         what: &'static str,
         answers: Vec<(usize, Result<T>)>,
@@ -1535,33 +1590,27 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
     /// block, however the others answered, so one of those leaves it
     /// [`Error::AllBeaconNodesFailed`].
     async fn publish_block(&self, fork: ForkName, body: &[u8]) -> Result<Published> {
-        let what = "publish_block";
         let asked = BlockAnswers::default();
-        if !self.broadcast.blocks {
-            let published = self
-                .try_each(what, |node| asked.publish(node, fork, body))
-                .await;
-            return asked.classify(published);
-        }
-        let answers = self
-            .broadcast_to_all(what, Sent::Nothing, |node| asked.publish(node, fork, body))
-            .await;
-        let accepted = answers.iter().any(|(_, answer)| answer.is_ok());
-        for (position, answer) in &answers {
-            match answer {
-                Ok(published) => debug!(%what, position, ?published, "Beacon node took the block"),
-                Err(err) if accepted => warn!(
-                    %what,
-                    position,
-                    %err,
-                    "Beacon node did not take the block; another node did"
-                ),
-                Err(_) => {}
-            }
-        }
-        asked.classify(Self::best_answer(what, answers, |published, held| {
-            publish_rank(*published) > publish_rank(*held)
-        }))
+        let call = |node| asked.publish(node, fork, body);
+        self.publish_to_nodes("publish_block", &asked, call, |published| {
+            publish_rank(*published)
+        })
+        .await
+    }
+
+    /// As [`Self::publish_block`]. Under broadcast, of the answers that rank
+    /// best, one naming its publication is kept: the evidence is that node's.
+    async fn publish_pq_block_measured(
+        &self,
+        body: &[u8],
+        duty: &DutyRevision,
+    ) -> Result<(Published, Option<PublicationEvidence>)> {
+        let asked = BlockAnswers::default();
+        let call = |node| asked.publish_measured(node, body, duty);
+        self.publish_to_nodes("publish_block", &asked, call, |(published, evidence)| {
+            2 * publish_rank(*published) + u8::from(evidence.is_some())
+        })
+        .await
     }
 
     /// Only on the node that produced the block, with no failover, whatever
