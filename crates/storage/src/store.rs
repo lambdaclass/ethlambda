@@ -46,7 +46,7 @@ use ethlambda_types::{
         Block, BlockBody, BlockHeader, MultiMessageAggregate, SignedBlock, SingleMessageAggregate,
     },
     checkpoint::Checkpoint,
-    primitives::{H256, HashTreeRoot as _},
+    primitives::{H256, HASH_SIZE, HashTreeRoot as _},
     state::{State, anchor_pair_is_consistent},
 };
 use libssz::{SszDecode, SszEncode};
@@ -1339,7 +1339,7 @@ fn encode_block_root_key(slot: u64) -> Vec<u8> {
 }
 
 /// The length of every [`data_column_key`]: slot, root, column index.
-const DATA_COLUMN_KEY_LEN: usize = 8 + 32 + 8;
+const DATA_COLUMN_KEY_LEN: usize = 8 + HASH_SIZE + 8;
 
 /// The key one sidecar is stored under: slot, then block root, then column.
 ///
