@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-7057b378.js";
+            window.path_to_searchindex_js = "searchindex-23f3b07c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1249,17 +1249,26 @@ sync committee votes have no fork-choice effect.</p>
 <ul>
 <li><strong><code>POST /eth/v1/beacon/pool/sync_committees</code></strong> takes a JSON array of
 <code>SyncCommitteeMessage</code>s and needs no <code>Eth-Consensus-Version</code>. Each is
-checked against the head state with the rules <code>sync_committee_{subnet_id}</code>
-gossip applies (the current slot; the validator holds a seat in the
-committee its slot names, which is the next committee at a period’s last
-slot; the signature), then pooled once per seat and published on every
-distinct subnet its seats sit on. The checks run on the blocking pool under
-the submission gate, every signature of the batch verified together. Not
-gated on syncing, like <code>pool/attestations</code>. A refused
-message comes back in an <code>IndexedErrorMessage</code> (<code>400</code>) as
-<code>{outcome}: {reason}</code> with its position, and the rest still go out. A body
-that is not a list of messages is a <code>400</code> with no <code>failures</code>; a dead network
-actor is a per-item failure.</li>
+checked against the head state and the shared <code>SharedSyncCommitteePool</code>
+seen cache with the rules <code>sync_committee_{subnet_id}</code> gossip applies (the
+current slot; the validator holds a seat in the committee its slot names,
+which is the next committee at a period’s last slot; the signature). The
+seen key is <code>(slot, validator_index, subnet)</code>; first valid wins across HTTP
+and gossip. The checks run on the blocking pool under the submission gate,
+every signature of the request verified together. Each valid message is
+judged and published per distinct subnet in ascending order, waiting for
+gossipsub’s publish outcome. It is pooled once per seat even if publishing
+fails or times out, so aggregators and block production still see it.
+Resubmitting an identical message retries publishing without re-pooling
+only if it is still valid and the network actor has settled the prior
+attempt as unsent; a 5-second HTTP timeout leaves publishing in flight,
+so an immediate retry is refused as seen.
+Not gated on syncing, like <code>pool/attestations</code>. Seen or invalid
+messages, publish failures and 5-second timeouts are per-item failures,
+reported for the lowest failing subnet as <code>{outcome}: {reason}</code> in an
+<code>IndexedErrorMessage</code> (<code>400</code>) with the message’s position; the rest still go
+out. A body that is not a list of messages is a <code>400</code> with no <code>failures</code>; a
+dead network actor is a per-item failure.</li>
 <li><strong><code>GET /eth/v1/validator/sync_committee_contribution?slot=&amp;subcommittee_index=&amp;beacon_block_root=</code></strong>
 answers <code>{data: SyncCommitteeContribution}</code> (no <code>version</code>): the best pooled
 contribution for the key, extended by every pooled direct message at a
@@ -1275,10 +1284,22 @@ released, on the blocking pool under that gate.</li>
 <code>sync_committee_contribution_and_proof</code> gossip applies (current slot,
 subcommittee in range, a participant, the selection proof selects the
 aggregator, aggregator is in the subcommittee, and the selection proof,
-envelope and aggregate signatures) against a fresh seen cache, since P2P’s
-holds what peers sent, under the submission gate, every signature of the
-batch verified together. A valid one is pooled and gossiped, and once the
-network actor took it, reported on the <code>contribution_and_proof</code> event; the
+envelope and aggregate signatures) against the pool’s shared seen cache,
+under the submission gate, every signature of the request verified
+together. The cache first checks whether a single admitted mask for
+<code>(slot, beacon_block_root, subcommittee_index)</code> holds every bit, then
+whether the aggregator was already seen for <code>(slot, subcommittee_index)</code>
+across any root. First valid wins across HTTP and gossip. A valid
+contribution is pooled and gossiped, waiting for gossipsub’s publish
+outcome. If publishing fails or times out after 5 seconds, it stays pooled
+and is returned in <code>failures</code>.
+Resubmitting an identical contribution retries publishing without
+re-pooling only if it is still valid and the network actor has settled
+the prior attempt as unsent; a 5-second HTTP timeout leaves publishing
+in flight, so an immediate retry is refused as seen. The
+<code>contribution_and_proof</code> SSE event is emitted only when the response reports
+it as published. Refused, failed or timed-out submissions emit no event,
+even if a late publish or relayed peer copy later reaches the network. The
 failure shape is the same as above.</li>
 <li><strong><code>POST /eth/v1/validator/sync_committee_subscriptions</code></strong> takes
 <code>[{validator_index, sync_committee_indices, until_epoch}]</code>. The subnet of a
@@ -2114,7 +2135,7 @@ these are ever sent:</p>
 <tr><td><code>proposer_preferences</code></td><td><code>{"version":"gloas", "data":&lt;SignedProposerPreferences&gt;}</code></td><td>Preferences passed the <code>proposer_preferences</code> gossip rules, or were accepted by <code>POST /eth/v1/validator/proposer_preferences</code></td></tr>
 <tr><td><code>payload_attributes</code></td><td><code>{"version":"fulu", "data":{"proposer_index":"…", "proposal_slot":"…", "parent_block_number":"…", "parent_block_root":"0x…", "parent_block_hash":"0x…", "payload_attributes":{…}}}</code>; from gloas, <code>parent_block_number</code> is gone and <code>safe_block_hash</code>/<code>finalized_block_hash</code> are added</td><td>The next slot’s attributes, a third of a slot before it, for a proposer registered through <code>prepare_beacon_proposer</code> (every proposer with <code>--always-prepare-payload</code>); again when an input to them changes after that point (see below)</td></tr>
 <tr><td><code>voluntary_exit</code>, <code>proposer_slashing</code>, <code>attester_slashing</code>, <code>bls_to_execution_change</code></td><td>The <code>SignedVoluntaryExit</code>, <code>ProposerSlashing</code>, <code>AttesterSlashing</code> or <code>SignedBLSToExecutionChange</code> as is, with no version wrapper</td><td>The operation passed its topic’s gossip rules, or was accepted by its <code>pool/*</code> POST route. An attester slashing’s JSON is the same at electra and gloas</td></tr>
-<tr><td><code>contribution_and_proof</code></td><td>The <code>SignedContributionAndProof</code> as is, with no version wrapper</td><td>A contribution passed the <code>sync_committee_contribution_and_proof</code> gossip rules, or was accepted by <code>POST /eth/v1/validator/contribution_and_proofs</code> and handed to the network actor. Copied only while a client follows <code>contribution_and_proof</code> (or every event)</td></tr>
+<tr><td><code>contribution_and_proof</code></td><td>The <code>SignedContributionAndProof</code> as is, with no version wrapper</td><td>Gossip validated and admitted the contribution itself, excluding peer copies relayed in place of HTTP submissions, or <code>POST /eth/v1/validator/contribution_and_proofs</code> confirmed it was published. Refused, failed or timed-out HTTP submissions emit no event, even if a late publish or relayed peer copy later reaches the network; admitted contributions stay pooled. Emitted at most once across both paths. Copied only while a client follows <code>contribution_and_proof</code> (or every event)</td></tr>
 <tr><td><code>light_client_finality_update</code></td><td><code>{"version":"fulu", "data":&lt;LightClientFinalityUpdate&gt;}</code></td><td>The canonical chain’s finalized header changed, or the update proving it gained a two-thirds supermajority. Once each</td></tr>
 <tr><td><code>light_client_optimistic_update</code></td><td><code>{"version":"fulu", "data":&lt;LightClientOptimisticUpdate&gt;}</code></td><td>The last canonical header a sync committee signed changed, a reorg included</td></tr>
 </tbody>
