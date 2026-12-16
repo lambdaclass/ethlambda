@@ -1,0 +1,16 @@
+# Planted bug: a by-root answer carrying a block again takes over the source a range batch or gossip recorded for it while it waits, so the blocks waiting on it can veto a block range sync will not ask for again
+# Invariant: SYNC-001
+# Expect: tests::a_by_root_redelivery_does_not_make_a_parked_range_block_vetoable
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+index a670a6aa..10714e0a 100644
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -4130,7 +4130,7 @@ impl BlockChainServer {
+     /// same block arriving again in a by-root answer must not make it one they
+     /// can veto: range sync does not ask for it again, so a veto would lose it.
+     fn hold_timings(&mut self, block_root: H256, mut timings: ImportTimings) {
+-        if timings.source == Some(BlockSource::ByRoot)
++        if timings.source != Some(BlockSource::ByRoot)
+             && let Some(held) = self.held_timings.get(&block_root)
+             && held
+                 .source

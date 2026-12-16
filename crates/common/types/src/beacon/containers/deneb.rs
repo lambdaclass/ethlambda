@@ -174,6 +174,36 @@ pub struct ExecutionPayloadHeader {
     pub excess_blob_gas: u64,
 }
 
+impl ExecutionPayloadHeader {
+    /// The specification's `ExecutionPayloadHeader.empty()`: every field zero,
+    /// the list roots included, so not the header of an empty payload.
+    ///
+    /// Not `#[derive(Default)]`: `logs_bloom` is a vector, which can never
+    /// validly be empty, so its type has no `Default` impl.
+    pub fn empty() -> Self {
+        Self {
+            parent_hash: ExecutionBlockHash::ZERO,
+            fee_recipient: ExecutionAddress::ZERO,
+            state_root: Bytes32::ZERO,
+            receipts_root: Bytes32::ZERO,
+            logs_bloom: LogsBloom::try_from(vec![0u8; preset::BYTES_PER_LOGS_BLOOM])
+                .expect("BYTES_PER_LOGS_BLOOM zeros fit LogsBloom's exact length"),
+            prev_randao: Bytes32::ZERO,
+            block_number: 0,
+            gas_limit: 0,
+            gas_used: 0,
+            timestamp: 0,
+            extra_data: Default::default(),
+            base_fee_per_gas: Uint256::ZERO,
+            block_hash: ExecutionBlockHash::ZERO,
+            transactions_root: Root::ZERO,
+            withdrawals_root: Root::ZERO,
+            blob_gas_used: 0,
+            excess_blob_gas: 0,
+        }
+    }
+}
+
 /// The header the state caches for `payload`, and what a blinded block carries
 /// in its place: every field copied, the two lists replaced by their roots.
 /// Built the same way `process_execution_payload` builds the cached header, so

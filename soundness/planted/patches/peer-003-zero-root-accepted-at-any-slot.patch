@@ -1,0 +1,16 @@
+# Planted bug: a lean Status naming the zero root is accepted whatever slot it claims to have finalized, so any peer passes by naming it
+# Invariant: PEER-003
+# Expect: req_resp::handlers::tests::a_lean_status_is_judged_by_the_finality_both_sides_know
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index eba554a6..b2357110 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -895,7 +895,7 @@ fn lean_finality_conflicts(store: &Store, status: &Status) -> bool {
+     if head.root == H256::ZERO {
+         return true;
+     }
+-    let unfilled_genesis = finalized.slot == 0 && finalized.root == H256::ZERO;
++    let unfilled_genesis = finalized.root == H256::ZERO;
+     if finalized.root == H256::ZERO && !unfilled_genesis {
+         return true;
+     }

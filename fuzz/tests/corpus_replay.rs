@@ -83,3 +83,18 @@ fn stf_block_fuzz() {
 fn stf_forkchoice_diff() {
     replay("stf_forkchoice_diff");
 }
+
+#[test]
+fn light_client_proofs() {
+    replay("light_client_proofs");
+}
+
+#[test]
+fn light_client_ranking() {
+    replay("light_client_ranking");
+}
+
+#[test]
+fn rewards_diff() {
+    replay("rewards_diff");
+}

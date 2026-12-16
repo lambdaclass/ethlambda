@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,7 @@ use hyper::{Method, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
@@ -31,13 +32,38 @@ pub const FINALIZED: u64 = 160;
 pub const JUSTIFIED: u64 = 176;
 pub const SLOTS_PER_EPOCH: u64 = 8;
 pub const SECONDS_PER_SLOT: u64 = 12;
-pub const ACTIVE: u64 = 2200;
+/// More than the longest attestation reward filter names.
+pub const ACTIVE: u64 = 4400;
 pub const PENDING: u64 = 200;
 pub const EXITED: u64 = 200;
+/// Distinct members of every sync committee, each holding two of its seats.
 pub const SYNC_MEMBERS: u64 = 16;
+pub const SYNC_COMMITTEE_SIZE: u64 = 32;
+pub const EPOCHS_PER_SYNC_COMMITTEE_PERIOD: u64 = 4;
 pub const FORK: &str = "fulu";
+/// The node kept no light client update of the period before this one.
+pub const FIRST_HELD_PERIOD: u64 = 1;
+/// The blob parameters change at this epoch, and with them the fork digest.
+pub const BLOB_CHANGE_EPOCH: u64 = 12;
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
+
+/// One way a node answers rewards or light client requests wrongly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Update chunks whose length is one byte long.
+    BadFraming,
+    /// Update chunks under a digest of no fork.
+    UnknownDigest,
+    /// More update chunks than one answer may carry, for a request of 128 or more.
+    TooManyChunks,
+    /// A bootstrap of no bytes.
+    EmptyBootstrap,
+    /// A block's total one Gwei off its components.
+    TotalNotSum,
+    /// A filter naming only unknown validators answered with everyone.
+    UnknownExpands,
+}
 
 #[derive(Debug, Clone)]
 pub struct MockConfig {
@@ -65,6 +91,11 @@ pub struct MockConfig {
     /// The finalized checkpoint moves this many epochs forward right after the
     /// harvest's registry read, as when an epoch finalizes mid-harvest.
     pub finalize_during_harvest: u64,
+    /// Paths starting with one of these are a `404`: what a node does not have.
+    pub missing: Vec<&'static str>,
+    /// `/eth/v1/config/spec` keys the node does not publish.
+    pub spec_without: Vec<&'static str>,
+    pub fault: Option<Fault>,
 }
 
 impl Default for MockConfig {
@@ -81,6 +112,9 @@ impl Default for MockConfig {
             slow_genesis: Duration::ZERO,
             prune_states: false,
             finalize_during_harvest: 0,
+            missing: Vec::new(),
+            spec_without: Vec::new(),
+            fault: None,
         }
     }
 }
@@ -108,6 +142,8 @@ pub struct Mock {
     finality_moves_on_read: Mutex<Option<(String, String)>>,
     /// Single-committee lookups (a `slot` filter) answer `503`.
     busy_committee_lookups: AtomicBool,
+    /// The lowest member of the head's sync committee.
+    first_sync_member: AtomicU64,
     scrapes: AtomicU64,
     subscribers: Arc<AtomicUsize>,
     events: broadcast::Sender<(String, String)>,
@@ -164,6 +200,118 @@ fn pubkey(index: u64) -> String {
     format!("0x{index:096x}")
 }
 
+/// One validator in ten compounds.
+pub fn is_compounding(index: u64) -> bool {
+    index % 10 == 3
+}
+
+/// The seats of a sync committee whose members start at `first`: each of them twice.
+fn sync_seats(first: u64) -> Vec<u64> {
+    (0..SYNC_COMMITTEE_SIZE)
+        .map(|i| first + i % SYNC_MEMBERS)
+        .collect()
+}
+
+/// SSZ of a container: fixed fields in place, variable ones (`true`) after them, behind
+/// their offsets.
+fn container(fields: &[(bool, Vec<u8>)]) -> Vec<u8> {
+    let fixed: usize = fields
+        .iter()
+        .map(|(variable, bytes)| if *variable { 4 } else { bytes.len() })
+        .sum();
+    let mut out = Vec::new();
+    let mut tail = Vec::new();
+    for (variable, bytes) in fields {
+        if *variable {
+            let offset = u32::try_from(fixed + tail.len()).unwrap();
+            out.extend_from_slice(&offset.to_le_bytes());
+            tail.extend_from_slice(bytes);
+        } else {
+            out.extend_from_slice(bytes);
+        }
+    }
+    out.extend_from_slice(&tail);
+    out
+}
+
+/// A fulu light client header at `slot`: the beacon header, deneb's execution payload
+/// header with a little extra data, and a branch of four.
+fn lc_header_ssz(slot: u64) -> Vec<u8> {
+    let mut beacon = slot.to_le_bytes().to_vec();
+    beacon.extend(bytes_of(&format!("lc-beacon-{slot}"), 8 + 3 * 32));
+    let payload = container(&[
+        (
+            false,
+            bytes_of(
+                &format!("lc-payload-{slot}"),
+                32 + 20 + 2 * 32 + 256 + 32 + 4 * 8,
+            ),
+        ),
+        (true, b"mock".to_vec()),
+        (
+            false,
+            bytes_of(&format!("lc-payload-end-{slot}"), 4 * 32 + 2 * 8),
+        ),
+    ]);
+    container(&[
+        (false, beacon),
+        (true, payload),
+        (false, bytes_of(&format!("lc-branch-{slot}"), 4 * 32)),
+    ])
+}
+
+fn lc_committee_ssz() -> Vec<u8> {
+    bytes_of("lc-committee", 48 * (SYNC_COMMITTEE_SIZE as usize + 1))
+}
+
+/// A sync aggregate and the slot it was made in.
+fn lc_signature_ssz(signature_slot: u64) -> Vec<u8> {
+    let mut out = bytes_of("lc-aggregate", SYNC_COMMITTEE_SIZE as usize / 8 + 96);
+    out.extend_from_slice(&signature_slot.to_le_bytes());
+    out
+}
+
+/// The fork digest at `epoch`, from fulu's version and the blob parameters of the epoch.
+pub fn fork_digest(epoch: u64) -> [u8; 4] {
+    let genesis_validators_root = root("gvr", 0);
+    let mut fork_data = Sha256::new();
+    fork_data.update([6, 0, 0, 0]);
+    fork_data.update([0u8; 28]);
+    fork_data.update(ethlambda_rpc_bench::harvest::decode_hex(&genesis_validators_root).unwrap());
+    let fork_data = fork_data.finalize();
+    let (from, max_blobs) = if epoch < BLOB_CHANGE_EPOCH {
+        (0u64, 9u64)
+    } else {
+        (BLOB_CHANGE_EPOCH, 12)
+    };
+    let mut parameters = Sha256::new();
+    parameters.update(from.to_le_bytes());
+    parameters.update(max_blobs.to_le_bytes());
+    let parameters = parameters.finalize();
+    std::array::from_fn(|i| fork_data[i] ^ parameters[i])
+}
+
+fn lc_header_json(slot: u64) -> Value {
+    json!({
+        "beacon": {
+            "slot": slot.to_string(), "proposer_index": "1",
+            "parent_root": root("lc-parent", slot), "state_root": state_root(slot),
+            "body_root": root("body", slot),
+        },
+        "execution": {"block_number": slot.to_string(), "extra_data": "0x6d6f636b"},
+        "execution_branch": [root("lc-branch", slot)],
+    })
+}
+
+/// `(attested slot, signature slot)` of the best update of `period`: the last block of
+/// the period whose next slot is in it too, or the last before the head.
+fn best_update(period: u64) -> (u64, u64) {
+    let period_slots = EPOCHS_PER_SYNC_COMMITTEE_PERIOD * SLOTS_PER_EPOCH;
+    let last = ((period + 1) * period_slots - 2).min(HEAD - 1);
+    let attested = block_at_or_before(last);
+    (attested, attested + 1)
+}
+
 fn commitment(slot: u64, i: usize) -> String {
     format!(
         "0x{}{}",
@@ -174,6 +322,22 @@ fn commitment(slot: u64, i: usize) -> String {
 
 fn checkpoint(slot: u64) -> Value {
     json!({"epoch": (slot / SLOTS_PER_EPOCH).to_string(), "root": block_root(slot)})
+}
+
+/// Rewards of one epoch for `index`: what it earned, or missed.
+fn attestation_reward(index: u64) -> Value {
+    let (head, target, source) = if index.is_multiple_of(4) {
+        (0, -4641, -2499)
+    } else {
+        (2499, 4641, 2499)
+    };
+    json!({
+        "validator_index": index.to_string(),
+        "head": head.to_string(),
+        "target": target.to_string(),
+        "source": source.to_string(),
+        "inactivity": "0",
+    })
 }
 
 fn attestation_data(slot: u64) -> Value {
@@ -243,6 +407,9 @@ fn error(code: u16, message: &str) -> Response<Body> {
     )
 }
 
+/// The status and message of a request a node refuses.
+type Refusal = (u16, &'static str);
+
 /// What one route answers: a JSON value, and the SSZ bytes when the route has them.
 struct Answer {
     json: Value,
@@ -274,11 +441,13 @@ impl Mock {
             finalized_during_harvest: AtomicBool::new(false),
             finality_moves_on_read: Mutex::new(None),
             busy_committee_lookups: AtomicBool::new(false),
+            first_sync_member: AtomicU64::new(0),
             scrapes: AtomicU64::new(0),
             subscribers: Arc::new(AtomicUsize::new(0)),
             events,
         });
-        // Events: a head, a block and an attestation per period.
+        // Events: a head, a block, an attestation and both light client updates per
+        // period.
         let emitter = mock.clone();
         tokio::spawn(async move {
             let mut slot = HEAD;
@@ -294,10 +463,25 @@ impl Mock {
                 });
                 let block =
                     json!({"slot": slot.to_string(), "block": root, "execution_optimistic": false});
+                let light_client = json!({
+                    "attested_header": lc_header_json(slot - 1),
+                    "finalized_header": lc_header_json(FINALIZED),
+                    "finality_branch": [],
+                    "sync_aggregate": {},
+                    "signature_slot": slot.to_string(),
+                });
                 for (topic, data) in [
                     ("head", head),
                     ("block", block),
                     ("attestation", attestation(slot)),
+                    (
+                        "light_client_finality_update",
+                        json!({"version": FORK, "data": light_client}),
+                    ),
+                    (
+                        "light_client_optimistic_update",
+                        json!({"version": FORK, "data": light_client}),
+                    ),
                 ] {
                     let _ = emitter.events.send((topic.to_string(), data.to_string()));
                 }
@@ -370,6 +554,16 @@ impl Mock {
     /// finality one epoch forward.
     pub fn move_finality_on_read(&self, path: &str, query: &str) {
         *self.finality_moves_on_read.lock().unwrap() = Some((path.to_string(), query.to_string()));
+    }
+
+    /// Makes another sync committee current, as at a period's start: its members start
+    /// at `first`.
+    pub fn rotate_sync_committee(&self, first: u64) {
+        self.first_sync_member.store(first, Ordering::SeqCst);
+    }
+
+    fn sync_seats(&self) -> Vec<u64> {
+        sync_seats(self.first_sync_member.load(Ordering::SeqCst))
     }
 
     pub fn busy_committee_lookups(&self, busy: bool) {
@@ -465,6 +659,17 @@ impl Mock {
         }
         if let Some(refusal) = self.refusal(&path, &query) {
             return refusal;
+        }
+        if self
+            .config
+            .missing
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+        {
+            return error(404, &format!("{path} is not available"));
+        }
+        if let Some(response) = self.rewards(&method, &path, &body) {
+            return response;
         }
         let Some(answer) = self.route(&method, &path, &query, &body) else {
             return error(404, &format!("{path} not found"));
@@ -675,7 +880,11 @@ impl Mock {
             "status": status_of(index),
             "validator": {
                 "pubkey": pubkey(index),
-                "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
+                "withdrawal_credentials": format!(
+                    "0x{}{}",
+                    if is_compounding(index) { "02" } else { "01" },
+                    "01".repeat(31)
+                ),
                 "effective_balance": "32000000000",
                 "slashed": false,
                 "activation_eligibility_epoch": "0",
@@ -688,10 +897,281 @@ impl Mock {
 
     fn resolve_validator(&self, id: &str) -> Option<u64> {
         let total = ACTIVE + PENDING + EXITED;
-        if let Ok(index) = id.parse::<u64>() {
-            return (index < total).then_some(index);
+        let index = match id.strip_prefix("0x") {
+            Some(digits) => u64::from_str_radix(digits.trim_start_matches('0'), 16)
+                .ok()
+                .filter(|index| pubkey(*index) == id)
+                .or_else(|| (digits == "0".repeat(96)).then_some(0))?,
+            None => id.parse::<u64>().ok()?,
+        };
+        (index < total).then_some(index)
+    }
+
+    /// Whether a state at `slot` is kept: a non-archival node keeps two epochs below
+    /// finality for its rewards.
+    fn state_held(&self, slot: u64) -> bool {
+        !self.config.prune_states || slot + 2 * SLOTS_PER_EPOCH >= self.finalized_slot()
+    }
+
+    /// The rewards routes: `None` for any other path.
+    fn rewards(&self, method: &Method, path: &str, body: &Value) -> Option<Response<Body>> {
+        let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let ["eth", "v1", "beacon", "rewards", route, id] = parts.as_slice() else {
+            return None;
+        };
+        let answer = match *route {
+            "blocks" => self.block_rewards(id),
+            "attestations" if method == Method::POST => self.attestation_rewards(id, body),
+            "sync_committee" if method == Method::POST => self.sync_rewards(id, body),
+            _ => Err((405, "use another method")),
+        };
+        Some(match answer {
+            Ok(data) => full(
+                StatusCode::OK,
+                "application/json",
+                None,
+                serde_json::to_vec(&json!({
+                    "execution_optimistic": false, "finalized": true, "data": data,
+                }))
+                .unwrap(),
+            ),
+            Err((code, message)) => error(code, message),
+        })
+    }
+
+    /// The validators a rewards body names, ascending and once each; `None` for
+    /// everyone.
+    fn reward_filter(&self, body: &Value) -> Result<Option<Vec<u64>>, Refusal> {
+        let ids: Vec<&str> = match body {
+            Value::Null => return Ok(None),
+            Value::Array(ids) => ids
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<_>>()
+                .ok_or((400, "invalid validator id"))?,
+            _ => return Err((400, "the body is not a list of validator ids")),
+        };
+        if ids.is_empty() {
+            return Ok(None);
         }
-        (0..total).find(|i| pubkey(*i) == id)
+        let distinct: BTreeSet<&str> = ids.iter().copied().collect();
+        if distinct.len() != ids.len() {
+            return Err((400, "the same validator id twice"));
+        }
+        let mut named: Vec<u64> = ids
+            .iter()
+            .filter_map(|id| self.resolve_validator(id))
+            .collect();
+        named.sort_unstable();
+        named.dedup();
+        if named.is_empty() && self.config.fault == Some(Fault::UnknownExpands) {
+            return Ok(None);
+        }
+        Ok(Some(named))
+    }
+
+    fn block_rewards(&self, id: &str) -> Result<Value, Refusal> {
+        let slot = self
+            .block_slot(id)
+            .filter(|slot| *slot > 0)
+            .ok_or((404, "block not found"))?;
+        let parent = parent_slot(slot).unwrap_or(0);
+        if !self.state_held(parent) {
+            return Err((
+                404,
+                "the state these rewards are computed from is no longer held",
+            ));
+        }
+        let (attestations, sync_aggregate, slashings) = (1000 + slot, 500 + slot % 16, slot % 5);
+        let mut total = attestations + sync_aggregate + slashings;
+        if self.config.fault == Some(Fault::TotalNotSum) {
+            total += 1;
+        }
+        Ok(json!({
+            "proposer_index": (slot % 64).to_string(),
+            "total": total.to_string(),
+            "attestations": attestations.to_string(),
+            "sync_aggregate": sync_aggregate.to_string(),
+            "proposer_slashings": slashings.to_string(),
+            "attester_slashings": "0",
+        }))
+    }
+
+    fn attestation_rewards(&self, epoch: &str, body: &Value) -> Result<Value, Refusal> {
+        let epoch: u64 = epoch.parse().map_err(|_| (400, "invalid epoch"))?;
+        let filter = self.reward_filter(body)?;
+        // The last slot of the next epoch settles the epoch.
+        let settled_at = (epoch + 2) * SLOTS_PER_EPOCH - 1;
+        if settled_at > HEAD || !self.state_held(settled_at) {
+            return Err((404, "the epoch's attestations are not settled"));
+        }
+        let total: Vec<Value> = match filter {
+            Some(named) => named.into_iter().map(attestation_reward).collect(),
+            None => (0..ACTIVE).map(attestation_reward).collect(),
+        };
+        let ideal: Vec<Value> = (1..=32u64)
+            .map(|eth| {
+                json!({
+                    "effective_balance": (eth * 1_000_000_000).to_string(),
+                    "head": (eth * 78).to_string(), "target": (eth * 145).to_string(),
+                    "source": (eth * 78).to_string(), "inactivity": "0",
+                })
+            })
+            .collect();
+        Ok(json!({"ideal_rewards": ideal, "total_rewards": total}))
+    }
+
+    fn sync_rewards(&self, id: &str, body: &Value) -> Result<Value, Refusal> {
+        self.block_slot(id).ok_or((404, "block not found"))?;
+        let filter = self.reward_filter(body)?;
+        let mut seats: BTreeMap<u64, i64> = BTreeMap::new();
+        for seat in self.sync_seats() {
+            *seats.entry(seat).or_default() += if seat % 3 == 0 { -21_789 } else { 21_789 };
+        }
+        let rows: Vec<Value> = seats
+            .into_iter()
+            .filter(|(index, _)| filter.as_ref().is_none_or(|named| named.contains(index)))
+            .map(|(index, reward)| {
+                json!({"validator_index": index.to_string(), "reward": reward.to_string()})
+            })
+            .collect();
+        Ok(Value::Array(rows))
+    }
+
+    /// The light client routes: `None` for a resource the node does not have.
+    fn light_client(&self, rest: &[&str], query: &BTreeMap<String, String>) -> Option<Answer> {
+        let finalized_header = block_at_or_before(self.finalized_slot());
+        let versioned = |data: Value, ssz: Vec<u8>| {
+            Some(Answer {
+                json: json!({"version": FORK, "data": data}),
+                ssz: Some(ssz),
+                version: Some(FORK),
+            })
+        };
+        match rest {
+            ["bootstrap", id] => {
+                // Kept for the finalized checkpoints' blocks.
+                let epoch = (0..=self.finalized_slot() / SLOTS_PER_EPOCH)
+                    .rev()
+                    .find(|epoch| block_root(block_at_or_before(epoch * SLOTS_PER_EPOCH)) == *id)?;
+                let slot = block_at_or_before(epoch * SLOTS_PER_EPOCH);
+                let ssz = if self.config.fault == Some(Fault::EmptyBootstrap) {
+                    Vec::new()
+                } else {
+                    container(&[
+                        (true, lc_header_ssz(slot)),
+                        (
+                            false,
+                            [lc_committee_ssz(), bytes_of("lc-committee-branch", 6 * 32)].concat(),
+                        ),
+                    ])
+                };
+                versioned(
+                    json!({"header": lc_header_json(slot), "current_sync_committee": {}}),
+                    ssz,
+                )
+            }
+            ["finality_update"] => {
+                let (attested, signature) =
+                    best_update(HEAD / (EPOCHS_PER_SYNC_COMMITTEE_PERIOD * SLOTS_PER_EPOCH));
+                versioned(
+                    json!({
+                        "attested_header": lc_header_json(attested),
+                        "finalized_header": lc_header_json(finalized_header),
+                        "signature_slot": signature.to_string(),
+                    }),
+                    container(&[
+                        (true, lc_header_ssz(attested)),
+                        (true, lc_header_ssz(finalized_header)),
+                        (
+                            false,
+                            [
+                                bytes_of("lc-finality-branch", 7 * 32),
+                                lc_signature_ssz(signature),
+                            ]
+                            .concat(),
+                        ),
+                    ]),
+                )
+            }
+            ["optimistic_update"] => {
+                let (attested, signature) =
+                    best_update(HEAD / (EPOCHS_PER_SYNC_COMMITTEE_PERIOD * SLOTS_PER_EPOCH));
+                versioned(
+                    json!({
+                        "attested_header": lc_header_json(attested),
+                        "signature_slot": signature.to_string(),
+                    }),
+                    container(&[
+                        (true, lc_header_ssz(attested)),
+                        (false, lc_signature_ssz(signature)),
+                    ]),
+                )
+            }
+            ["updates"] => {
+                let start: u64 = query.get("start_period")?.parse().ok()?;
+                let count: u64 = query.get("count")?.parse().ok()?;
+                let head_period = HEAD / (EPOCHS_PER_SYNC_COMMITTEE_PERIOD * SLOTS_PER_EPOCH);
+                let first = start.max(FIRST_HELD_PERIOD);
+                let limit = count.min(128);
+                let periods: Vec<u64> = (first..=head_period)
+                    .filter(|period| period - start < count)
+                    .take(limit as usize)
+                    .collect();
+                let mut json = Vec::new();
+                let mut ssz = Vec::new();
+                for period in &periods {
+                    let (attested, signature) = best_update(*period);
+                    json.push(json!({"version": FORK, "data": {
+                        "attested_header": lc_header_json(attested),
+                        "next_sync_committee": {},
+                        "finalized_header": lc_header_json(attested.saturating_sub(16)),
+                        "signature_slot": signature.to_string(),
+                    }}));
+                    let update = container(&[
+                        (true, lc_header_ssz(attested)),
+                        (
+                            false,
+                            [lc_committee_ssz(), bytes_of("lc-next-branch", 6 * 32)].concat(),
+                        ),
+                        (true, lc_header_ssz(attested.saturating_sub(16))),
+                        (
+                            false,
+                            [
+                                bytes_of("lc-finality-branch", 7 * 32),
+                                lc_signature_ssz(signature),
+                            ]
+                            .concat(),
+                        ),
+                    ]);
+                    let mut length = 4 + update.len() as u64;
+                    let mut digest = fork_digest(attested / SLOTS_PER_EPOCH);
+                    match self.config.fault {
+                        Some(Fault::BadFraming) => length += 1,
+                        Some(Fault::UnknownDigest) => digest = [0xde, 0xad, 0xbe, 0xef],
+                        _ => {}
+                    }
+                    ssz.extend_from_slice(&length.to_le_bytes());
+                    ssz.extend_from_slice(&digest);
+                    ssz.extend_from_slice(&update);
+                }
+                if self.config.fault == Some(Fault::TooManyChunks)
+                    && count >= 128
+                    && !periods.is_empty()
+                {
+                    let chunk = ssz.len() / periods.len();
+                    let first = ssz[..chunk].to_vec();
+                    ssz = first.repeat(129);
+                    json = vec![json[0].clone(); 129];
+                }
+                Some(Answer {
+                    json: Value::Array(json),
+                    ssz: Some(ssz),
+                    version: None,
+                })
+            }
+            _ => None,
+        }
     }
 
     fn ids_from(query: &BTreeMap<String, String>, body: &Value) -> Option<Vec<String>> {
@@ -720,11 +1200,33 @@ impl Mock {
                 "genesis_validators_root": root("gvr", 0),
                 "genesis_fork_version": "0x00000000",
             }})),
-            ["eth", "v1", "config", "spec"] => answer(json!({"data": {
-                "CONFIG_NAME": "mock",
-                "SECONDS_PER_SLOT": SECONDS_PER_SLOT.to_string(),
-                "SLOTS_PER_EPOCH": SLOTS_PER_EPOCH.to_string(),
-            }})),
+            ["eth", "v1", "config", "spec"] => {
+                let mut data = json!({
+                    "CONFIG_NAME": "mock",
+                    "SECONDS_PER_SLOT": SECONDS_PER_SLOT.to_string(),
+                    "SLOTS_PER_EPOCH": SLOTS_PER_EPOCH.to_string(),
+                    "SYNC_COMMITTEE_SIZE": SYNC_COMMITTEE_SIZE.to_string(),
+                    "EPOCHS_PER_SYNC_COMMITTEE_PERIOD": EPOCHS_PER_SYNC_COMMITTEE_PERIOD.to_string(),
+                    "GENESIS_FORK_VERSION": "0x00000000",
+                    "GLOAS_FORK_VERSION": "0x07000000",
+                    "GLOAS_FORK_EPOCH": u64::MAX.to_string(),
+                    "MAX_BLOBS_PER_BLOCK_ELECTRA": "9",
+                    "BLOB_SCHEDULE": [
+                        {"EPOCH": BLOB_CHANGE_EPOCH.to_string(), "MAX_BLOBS_PER_BLOCK": "12"},
+                    ],
+                });
+                // Every fork up to fulu from genesis.
+                for (version, fork) in
+                    (1u8..).zip(["ALTAIR", "BELLATRIX", "CAPELLA", "DENEB", "ELECTRA", "FULU"])
+                {
+                    data[format!("{fork}_FORK_VERSION")] = json!(format!("0x0{version}000000"));
+                    data[format!("{fork}_FORK_EPOCH")] = json!("0");
+                }
+                for key in &self.config.spec_without {
+                    data.as_object_mut().unwrap().remove(*key);
+                }
+                answer(json!({ "data": data }))
+            }
             ["eth", "v1", "config", "fork_schedule"] => answer(json!({"data": [
                 {"previous_version": "0x00000000", "current_version": "0x06000000", "epoch": "0"}
             ]})),
@@ -909,6 +1411,7 @@ impl Mock {
                     version: None,
                 })
             }
+            ["eth", "v1", "beacon", "light_client", rest @ ..] => self.light_client(rest, query),
             ["eth", "v1", "debug", "fork_choice"] => answer(json!({
                 "justified_checkpoint": checkpoint(JUSTIFIED),
                 "finalized_checkpoint": checkpoint(FINALIZED),
@@ -1037,7 +1540,7 @@ impl Mock {
                 answer(json!({"execution_optimistic": false, "finalized": finalized, "data": data}))
             }
             ["sync_committees"] => {
-                let members: Vec<String> = (0..SYNC_MEMBERS).map(|i| i.to_string()).collect();
+                let members: Vec<String> = self.sync_seats().iter().map(u64::to_string).collect();
                 answer(
                     json!({"execution_optimistic": false, "finalized": finalized, "data": {
                     "validators": members, "validator_aggregates": [members]}}),

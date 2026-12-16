@@ -1,0 +1,14 @@
+# Planted bug: an insertion evicts at most one entry, however much room it needs
+# Invariant: API-004
+# Expect: beacon::coalesce::tests::reward_cache_never_exceeds_its_byte_or_entry_budget
+diff --git a/crates/net/rpc/src/beacon/coalesce.rs b/crates/net/rpc/src/beacon/coalesce.rs
+--- a/crates/net/rpc/src/beacon/coalesce.rs
++++ b/crates/net/rpc/src/beacon/coalesce.rs
+@@ -404,6 +404,7 @@
+                 return;
+             };
+             self.weight -= evicted;
++            break self.weight.saturating_add(weight);
+         };
+         self.weight = total;
+         self.entries.push_back((key, value, weight));

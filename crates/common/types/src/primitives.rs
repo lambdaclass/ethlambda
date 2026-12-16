@@ -5,6 +5,8 @@
 /// a hasher explicitly.
 pub trait HashTreeRoot: libssz_merkle::HashTreeRoot {
     fn hash_tree_root(&self) -> H256 {
+        #[cfg(feature = "root-counter")]
+        hash_tree_roots_computed::count();
         H256(libssz_merkle::HashTreeRoot::hash_tree_root(
             self,
             &libssz_merkle::Sha2Hasher,
@@ -13,6 +15,32 @@ pub trait HashTreeRoot: libssz_merkle::HashTreeRoot {
 }
 
 impl<T: libssz_merkle::HashTreeRoot> HashTreeRoot for T {}
+
+/// With the test-only `root-counter` feature: how many roots of any type this
+/// thread has computed through [`HashTreeRoot::hash_tree_root`].
+///
+/// The counterpart of `beacon::containers::message_roots_computed`, which sees
+/// only a `SignedBeaconBlock`'s message root. A lean `Block` is merkleized
+/// through this trait directly, so a test showing a lean code path computes
+/// no root on its thread reads this one. A build without the feature, every
+/// shipped one, compiles none of it.
+#[cfg(feature = "root-counter")]
+pub mod hash_tree_roots_computed {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+
+    /// How many roots the calling thread has computed so far.
+    pub fn on_this_thread() -> u64 {
+        COUNT.with(Cell::get)
+    }
+}
 
 pub type ByteList<const N: usize> = libssz_types::SszList<u8, N>;
 

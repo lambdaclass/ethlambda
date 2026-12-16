@@ -1,0 +1,16 @@
+# Planted bug: a dial to a bootnode counts against the place left for others too, so none of them can be dialed beside it
+# Invariant: PEER-005
+# Expect: admission_limits::tests::a_bootnodes_prefix_keeps_a_place_for_the_bootnode
+diff --git a/crates/net/p2p/src/admission_limits.rs b/crates/net/p2p/src/admission_limits.rs
+index 305f4eb5..4ba37701 100644
+--- a/crates/net/p2p/src/admission_limits.rs
++++ b/crates/net/p2p/src/admission_limits.rs
+@@ -372,7 +372,7 @@ impl AdmissionLimits {
+         if held.pending_outbound >= MAX_PENDING_OUTBOUND_PER_PREFIX {
+             return true;
+         }
+-        let others = held.pending_outbound - held.pending_bootnode;
++        let others = held.pending_outbound;
+         class != DialClass::Bootnode
+             && self.bootnode_prefixes.contains(prefix)
+             && others >= MAX_PENDING_OUTBOUND_PER_PREFIX - 1

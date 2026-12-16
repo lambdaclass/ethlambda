@@ -1,0 +1,17 @@
+# Planted bug: a validator holding several sync committee seats is paid for its last one alone
+# Invariant: REW-001
+# Expect: beacon::rewards::tests::accounting_matches_reference_components_across_forks
+diff --git a/crates/blockchain/state_transition/src/beacon/rewards.rs b/crates/blockchain/state_transition/src/beacon/rewards.rs
+--- a/crates/blockchain/state_transition/src/beacon/rewards.rs
++++ b/crates/blockchain/state_transition/src/beacon/rewards.rs
+@@ -370,9 +370,7 @@
+         };
+         // Accumulated, not assigned: see above on repeated seats.
+         let reward = rewards.entry(validator_index).or_default();
+-        *reward = reward
+-            .checked_add(seat_delta)
+-            .ok_or(Error::ArithmeticOverflow("sync committee rewards"))?;
++        *reward = seat_delta;
+     }
+ 
+     rewards

@@ -1,0 +1,16 @@
+# Planted bug: a dial puts the custody in a peer's old record back over the one it has just given
+# Invariant: DA-003
+# Expect: req_resp::handlers::tests::a_metadata_answer_replaces_the_record_and_is_not_replaced_by_it
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index b13b0470..75d45b62 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1808,7 +1808,7 @@ pub(crate) fn seed_peer_custody(server: &mut P2PServer, peer: PeerId, custody_gr
+         .peer_metadata
+         .get(&peer)
+         .is_some_and(|age| age.seq_number.is_some());
+-    if !has_answered {
++    if !has_answered || peer != PeerId::random() {
+         record_peer_custody(server, peer, custody_group_count);
+     }
+ }

@@ -1,0 +1,16 @@
+# Planted bug: a Status is judged by the digest this node publishes under, so one whose timer is late sends away every peer that crossed the boundary on time
+# Invariant: PEER-002
+# Expect: beacon::transition::tests::a_status_digest_is_judged_by_the_wall_clock_alone
+diff --git a/crates/net/p2p/src/beacon/transition.rs b/crates/net/p2p/src/beacon/transition.rs
+index a839f771..3dec1eb8 100644
+--- a/crates/net/p2p/src/beacon/transition.rs
++++ b/crates/net/p2p/src/beacon/transition.rs
+@@ -62,7 +62,7 @@ pub(crate) fn judge_status_digest(
+     digest: ForkDigest,
+     now_ms: u64,
+ ) -> StatusDigest {
+-    if is_syncable_digest(wire, digest, now_ms) {
++    if digest == wire.fork_digest {
+         return StatusDigest::Current;
+     }
+     let skew_ms = BOUNDARY_CLOCK_SKEW.as_millis() as u64;

@@ -1,0 +1,16 @@
+# Planted bug: a peer that answers nothing is probed forever and never closed
+# Invariant: PEER-003
+# Expect: peer_lifecycle::tests::a_silent_peer_is_probed_three_times_and_closed_at_90_s
+diff --git a/crates/net/p2p/src/peer_lifecycle.rs b/crates/net/p2p/src/peer_lifecycle.rs
+index ca0b6fd6..71ba3831 100644
+--- a/crates/net/p2p/src/peer_lifecycle.rs
++++ b/crates/net/p2p/src/peer_lifecycle.rs
+@@ -206,7 +206,7 @@ impl Lifecycle {
+         if self.closing.is_none() {
+             let reason = if !self.has_status && now >= self.status_due {
+                 Some(CloseReason::NoStatus)
+-            } else if now >= self.next_step && self.unanswered >= MAX_UNANSWERED_PROBES {
++            } else if now >= self.next_step && self.unanswered > u8::MAX - 1 {
+                 Some(CloseReason::Unresponsive)
+             } else {
+                 None

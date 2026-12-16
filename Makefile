@@ -122,8 +122,10 @@ test-ethrex: ## 🧪 Run the embedded-ethrex tests (include-ethrex feature)
 # The spec binary selects its preset at runtime from BEACON_SPEC_PRESET, so both
 # presets run off one build of it.
 #
-# `ethlambda-blockchain` is selected as well, in both targets, although only
-# `test-beacon-mainnet` runs its tests. Cargo resolves features per invocation,
+# `ethlambda-blockchain` is selected as well, in both targets. Its `--lib` tests
+# run in `test-beacon-mainnet` alone, and its light client collection vectors,
+# which the release ships for minimal only, in `test-beacon-minimal` (the
+# mainnet run of that binary has no case). Cargo resolves features per invocation,
 # over the packages it selects, and the two CI jobs share one cache entry that
 # only the mainnet job saves (`run-beacon-spec-tests`). Selecting the spec
 # suite's package alone resolves the shared dependency graph differently, from
@@ -139,7 +141,7 @@ test-ethrex: ## 🧪 Run the embedded-ethrex tests (include-ethrex feature)
 # changes what the state transition or the crypto does (a mock, a skipped
 # verification) must therefore never be enabled from `ethlambda-blockchain`, or
 # the spec suite would run with it and still pass.
-BEACON_SPEC_TEST=cargo test -p ethlambda-state-transition -p ethlambda-blockchain --test beacon_spec_tests --profile release-fast --features ethlambda-state-transition/beacon-spec-tests,ethlambda-blockchain/beacon-spec-tests
+BEACON_SPEC_TEST=cargo test -p ethlambda-state-transition -p ethlambda-blockchain --test beacon_spec_tests --test light_client_collection --profile release-fast --features ethlambda-state-transition/beacon-spec-tests,ethlambda-blockchain/beacon-spec-tests
 
 # A run walks its own preset's fixture tree and nothing else; the BLS and KZG
 # vectors are a separate, preset-independent download (`cryptography-specs`).
@@ -182,7 +184,7 @@ update: ## 📦 Update dependencies under the publish-age cooldown (UPDATE_ARGS=
 cooldown-check: ## 🔎 Fail if a lockfile pins crates younger than the publish-age cooldown
 	@rustup toolchain install $(RESOLVER_TOOLCHAIN) --profile minimal > /dev/null && \
 	status=0; \
-	for manifest in Cargo.toml tooling/event-monitor/Cargo.toml tooling/heap-profile/Cargo.toml fuzz/Cargo.toml; do \
+	for manifest in Cargo.toml tooling/event-monitor/Cargo.toml tooling/heap-profile/Cargo.toml fuzz/Cargo.toml soundness/Cargo.toml; do \
 		if ! out=$$(cargo +$(RESOLVER_TOOLCHAIN) update --dry-run -Z min-publish-age --manifest-path $$manifest 2>&1); then \
 			echo "WARNING: publish-age cooldown probe failed for $$manifest:"; echo "$$out" | grep -v "^ *Updating " | head -20; continue; \
 		fi; \
@@ -191,8 +193,8 @@ cooldown-check: ## 🔎 Fail if a lockfile pins crates younger than the publish-
 	done; \
 	exit $$status
 
-# The lockfiles of the root workspace and of the four standalone ones that
-# declare their own [workspace] (fuzz/, tooling/event-monitor/,
+# The lockfiles of the root workspace and of the five standalone ones that
+# declare their own [workspace] (fuzz/, soundness/, tooling/event-monitor/,
 # tooling/heap-profile/ and tooling/rpc_bench/). `cargo metadata` resolves
 # conservatively: it changes only what the manifests no longer match, which
 # after a `[workspace.package]` version bump is the `ethlambda-*` entries, and
@@ -203,6 +205,7 @@ cooldown-check: ## 🔎 Fail if a lockfile pins crates younger than the publish-
 update-cargo-lock: ## 📦 Update the Cargo.lock files to match their manifests, upgrading no dependency
 	cargo metadata --format-version 1 > /dev/null
 	cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
+	cargo metadata --format-version 1 --manifest-path soundness/Cargo.toml > /dev/null
 	cargo metadata --format-version 1 --manifest-path tooling/event-monitor/Cargo.toml > /dev/null
 	cargo metadata --format-version 1 --manifest-path tooling/heap-profile/Cargo.toml > /dev/null
 	cargo metadata --format-version 1 --manifest-path tooling/rpc_bench/Cargo.toml > /dev/null
@@ -212,6 +215,7 @@ update-cargo-lock: ## 📦 Update the Cargo.lock files to match their manifests,
 check-cargo-lock: ## 🔍 Fail if a Cargo.lock file is out of sync with its manifest
 	cargo metadata --locked --format-version 1 > /dev/null
 	cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
+	cargo metadata --locked --format-version 1 --manifest-path soundness/Cargo.toml > /dev/null
 	cargo metadata --locked --format-version 1 --manifest-path tooling/event-monitor/Cargo.toml > /dev/null
 	cargo metadata --locked --format-version 1 --manifest-path tooling/heap-profile/Cargo.toml > /dev/null
 	cargo metadata --locked --format-version 1 --manifest-path tooling/rpc_bench/Cargo.toml > /dev/null

@@ -12,8 +12,8 @@
 //! line. Requests come from three pools:
 //! - **immutable**: pinned to finalized roots and fingerprinted at harvest;
 //! - **live**: head-relative, never fingerprinted; a path may hold `{slot}`,
-//!   `{prev_slot}`, `{epoch}` or `{next_epoch}`, resolved from the wall clock at send
-//!   time so it never goes stale mid-step;
+//!   `{prev_slot}`, `{epoch}`, `{next_epoch}` or `{settled_epoch}`, resolved from the
+//!   wall clock at send time so it never goes stale mid-step;
 //! - **cold**: distinct roots from older retained history, each sent at most once.
 //!
 //! State-level requests name their state as [`StateIdMode`] says. By default they use
@@ -21,6 +21,11 @@
 //! older finalized state, so a root pinned at harvest stops being served once a later
 //! epoch finalizes (about every 6.4 minutes on mainnet). Only `root` mode pins and
 //! fingerprints them.
+//!
+//! Attestation rewards read a state too, the one at the end of the next epoch, so they
+//! follow the same rule: `{settled_epoch}`, whose state every node still holds, unless
+//! `root` mode pins an epoch. Sync committee rewards read the head block, whose parent
+//! state is the one a node always holds, and are rebuilt before each step in every mode.
 //!
 //! The corpus hash covers the request content only (no URL, no timestamps), so two runs
 //! of the same bundle against different nodes share it, and reports from different
@@ -70,6 +75,9 @@ pub enum Group {
     Da,
     StateExport,
     ForkChoice,
+    Rewards,
+    LightClient,
+    LightClientLatest,
 }
 
 impl Group {
@@ -86,6 +94,10 @@ impl Group {
             Group::Da => &[1.0, 5.0, 20.0, 100.0],
             Group::StateExport => &[0.05, 0.1, 0.25, 0.5],
             Group::ForkChoice => &[1.0, 5.0, 20.0],
+            Group::Rewards => &[10.0, 100.0, 500.0, 2000.0],
+            Group::LightClient => &[5.0, 50.0, 200.0, 500.0],
+            // Two bodies held encoded in memory.
+            Group::LightClientLatest => &[1000.0, 5000.0, 10000.0, 25000.0, 50000.0],
         }
     }
 }
@@ -125,11 +137,20 @@ pub const TARGETS: &[(&str, Group)] = &[
     ("debug_state", Group::StateExport),
     ("fork_choice", Group::ForkChoice),
     ("debug_heads", Group::ForkChoice),
+    ("block_rewards", Group::Rewards),
+    ("attestation_rewards", Group::Rewards),
+    ("attestation_rewards_all", Group::Registry),
+    ("sync_committee_rewards", Group::Rewards),
+    ("lc_bootstrap", Group::LightClient),
+    ("lc_updates", Group::LightClient),
+    ("lc_finality_update", Group::LightClientLatest),
+    ("lc_optimistic_update", Group::LightClientLatest),
 ];
 
 /// Targets rebuilt against the node right before each step, because their requests
-/// name objects that only live for a few slots.
-pub const REFRESHED_TARGETS: &[&str] = &["aggregate_attestation"];
+/// name objects that only live for a few slots (aggregates), or members of the head's
+/// sync committee, which changes with every sync committee period.
+pub const REFRESHED_TARGETS: &[&str] = &["aggregate_attestation", "sync_committee_rewards"];
 
 /// The `committees` variant rebuilt before each step when states are read by a symbolic
 /// id: one `(epoch, slot, index)` committee of the epoch that state is in at the time.
@@ -340,6 +361,13 @@ impl Request {
         request
     }
 
+    /// A POST with no body at all, which a filtering route reads as "everything".
+    pub fn post_without_body(variant: &str, path: impl Into<String>, expect: Expect) -> Self {
+        let mut request = Self::get(variant, path, expect);
+        request.method = "POST".to_string();
+        request
+    }
+
     pub fn live(mut self) -> Self {
         self.live = true;
         self
@@ -385,7 +413,19 @@ impl Request {
     }
 }
 
-const PLACEHOLDERS: &[&str] = &["{slot}", "{prev_slot}", "{epoch}", "{next_epoch}"];
+const PLACEHOLDERS: &[&str] = &[
+    "{slot}",
+    "{prev_slot}",
+    "{epoch}",
+    "{next_epoch}",
+    "{settled_epoch}",
+];
+
+/// How many epochs behind the clock `{settled_epoch}` is. An epoch's attestations are
+/// settled by the last slot of the next one; three back, that slot is a whole epoch
+/// behind the clock, so it is behind the head even while the head trails the clock, and
+/// above finality, so its state is held.
+pub const SETTLED_EPOCH_LAG: u64 = 3;
 
 pub fn is_templated(path: &str) -> bool {
     PLACEHOLDERS.iter().any(|p| path.contains(p))
@@ -398,6 +438,10 @@ pub fn resolve_path(template: &str, clock: &ChainClock, slot: u64) -> String {
         .replace("{prev_slot}", &slot.saturating_sub(1).to_string())
         .replace("{slot}", &slot.to_string())
         .replace("{next_epoch}", &(epoch + 1).to_string())
+        .replace(
+            "{settled_epoch}",
+            &epoch.saturating_sub(SETTLED_EPOCH_LAG).to_string(),
+        )
         .replace("{epoch}", &epoch.to_string())
 }
 
@@ -452,6 +496,9 @@ pub struct ValidatorSample {
     pub seen_active: u64,
     pub seen_pending: u64,
     pub seen_exited: u64,
+    /// Active validators with compounding (`0x02`) credentials.
+    #[serde(default)]
+    pub seen_compounding: u64,
     pub sampled_active: usize,
     pub sampled_pending: usize,
     pub sampled_exited: usize,
@@ -1070,6 +1117,46 @@ mod tests {
     }
 
     #[test]
+    fn reward_and_light_client_targets_are_rated_by_their_cost() {
+        for (target, group) in [
+            ("block_rewards", Group::Rewards),
+            ("attestation_rewards", Group::Rewards),
+            ("sync_committee_rewards", Group::Rewards),
+            // A row per validator of the registry.
+            ("attestation_rewards_all", Group::Registry),
+            ("lc_bootstrap", Group::LightClient),
+            ("lc_updates", Group::LightClient),
+            ("lc_finality_update", Group::LightClientLatest),
+            ("lc_optimistic_update", Group::LightClientLatest),
+        ] {
+            assert_eq!(group_of(target), Some(group), "{target}");
+            // A committee of the harvest's period goes stale, a settled epoch does not.
+            assert_eq!(is_refreshed(target), target == "sync_committee_rewards");
+        }
+        assert_eq!(
+            Group::Rewards.default_rates(),
+            &[10.0, 100.0, 500.0, 2000.0]
+        );
+        assert_eq!(
+            Group::LightClient.default_rates(),
+            &[5.0, 50.0, 200.0, 500.0]
+        );
+        assert_eq!(
+            Group::LightClientLatest.default_rates(),
+            &[1000.0, 5000.0, 10000.0, 25000.0, 50000.0]
+        );
+        let everyone = Request::post_without_body(
+            "empty",
+            "/eth/v1/beacon/rewards/attestations/{settled_epoch}",
+            Expect::json(Shape::AttestationRewards),
+        );
+        let http = everyone.to_http().unwrap();
+        assert_eq!(http.method, Method::POST);
+        assert!(http.body.is_empty());
+        assert!(everyone.is_templated());
+    }
+
+    #[test]
     fn target_weights_split_across_variants() {
         let pools = vec![
             Pool::from_target(&target("block", &[("json", 3), ("ssz", 1)])).unwrap(),
@@ -1250,6 +1337,15 @@ mod tests {
             resolve_path("/a/{epoch}/{next_epoch}/{prev_slot}", &clock, 64),
             "/a/2/3/63"
         );
+        assert_eq!(
+            resolve_path("/rewards/{settled_epoch}/{epoch}", &clock, 10 * 32 + 5),
+            "/rewards/7/10"
+        );
+        assert_eq!(
+            resolve_path("/rewards/{settled_epoch}", &clock, 33),
+            "/rewards/0"
+        );
+        assert!(is_templated("/rewards/{settled_epoch}"));
         assert!(is_templated("/x/{epoch}"));
         assert!(!is_templated("/eth/v1/beacon/headers/head"));
         let mut t = Target::new("proposer_duties");

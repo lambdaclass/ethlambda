@@ -25,6 +25,12 @@ libssz-types.workspace = true
 lru.workspace = true
 xdelta3.workspace = true
 
+# The latest light client updates, encoded once and handed to every reader
+# without a lock or a copy (`light_client::LatestLightClient`). Both are
+# already in the lockfile through other crates.
+arc-swap = "1.9.2"
+bytes = "1.12.1"
+
 # The cached fork-choice weights look a block root up once per vote batch, and
 # once per latest message on a rebuild; std's SipHash was one of the largest
 # costs of the head computation's tally. Already in the lockfile through other

@@ -17,8 +17,11 @@
 //! and minimal keeps states small enough to clone per input.
 
 mod input;
+mod light_client_proofs;
+mod light_client_ranking;
 mod p2p_gossip_decode;
 mod p2p_reqresp_decode;
+mod rewards_diff;
 mod rpc_parsers;
 mod ssz_roundtrip;
 mod stf_block_fuzz;
@@ -28,8 +31,11 @@ use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset::Preset;
 
+pub use light_client_proofs::fuzz_light_client_proofs;
+pub use light_client_ranking::fuzz_light_client_ranking;
 pub use p2p_gossip_decode::fuzz_p2p_gossip_decode;
 pub use p2p_reqresp_decode::fuzz_p2p_reqresp_decode;
+pub use rewards_diff::fuzz_rewards_diff;
 pub use rpc_parsers::fuzz_rpc_parsers;
 pub use ssz_roundtrip::fuzz_ssz_roundtrip;
 pub use stf_block_fuzz::fuzz_stf_block_fuzz;
@@ -62,13 +68,16 @@ impl Outcome {
 pub type Target = fn(&[u8]) -> Outcome;
 
 /// Every target, by the name its corpus directory and binary carry.
-pub const TARGETS: [(&str, Target); 6] = [
+pub const TARGETS: [(&str, Target); 9] = [
     ("ssz_roundtrip", fuzz_ssz_roundtrip),
     ("p2p_gossip_decode", fuzz_p2p_gossip_decode),
     ("p2p_reqresp_decode", fuzz_p2p_reqresp_decode),
     ("rpc_parsers", fuzz_rpc_parsers),
     ("stf_block_fuzz", fuzz_stf_block_fuzz),
     ("stf_forkchoice_diff", fuzz_stf_forkchoice_diff),
+    ("light_client_proofs", fuzz_light_client_proofs),
+    ("light_client_ranking", fuzz_light_client_ranking),
+    ("rewards_diff", fuzz_rewards_diff),
 ];
 
 /// Selects the minimal preset for this process. Every target calls it first;

@@ -241,8 +241,16 @@ on a lean directory, and by `index_beacon_anchor` (called from the beacon
 rather than the anchor state's. A beacon directory bootstrapped before
 `index_beacon_anchor` existed has no row for its anchor.
 
-Backs `get_signed_blocks_by_slot_range`, which serves BlocksByRange requests
-over req/resp (`crates/net/p2p/src/req_resp/handlers.rs`). It does **not**
+Backs the plans of both chains' BlocksByRange answers over req/resp
+(`Store::canonical_beacon_blocks`, and `Store::canonical_blocks` on lean,
+called from `crates/net/p2p/src/req_resp/handlers.rs`): the window's roots are
+read from one snapshot view of this index, which is released before the answer
+is written, and each block is then read by root as its chunk goes out
+(`StoredBlocks`), on the blocking pool, so no answer is ever held whole. A
+head change while an answer is written cannot splice two branches into it,
+since the plan names blocks by root. BlocksByRoot answers are planned the same
+way from the roots asked for (`beacon_blocks_of`, `blocks_of`), each root once.
+It does **not**
 back the RPC `GET /lean/v0/blocks/:slot` endpoint: that handler resolves a
 slot through the head state's `historical_block_hashes` instead
 (`resolve_slot` in `crates/net/rpc/src/blocks.rs`), so a block on a side fork
@@ -468,6 +476,9 @@ directory and never reads them, and no existing row changes.
 | `beacon_api/v1/pending_proposer_tracked` | `1` when the directory was created with the `pending_proposer` rows; otherwise the slot (8 bytes, big-endian) through which blocks an older build parked may have none | with the first metadata of a new beacon directory; at the first resume of a directory an older build wrote |
 | `beacon_api/v1/index_state` | revision, completeness, the backfill cursor, rows indexed | by the backfill |
 
+| `beacon_api/v1/rewards/block/<root>` | the proposer and what each kind of operation earned it (40 bytes) | when the Beacon API first computes a canonical block's rewards; never pruned |
+| `beacon_api/v1/lc/…` | light client data | see [Light client data](#light-client-data) |
+
 The state-root row is keyed by the state's **canonical** root
 (`BeaconState::compute_state_root`), never by the stored representation's
 plain merkle root, which differs whenever import cached the root in the
@@ -487,8 +498,9 @@ columns on a known parent has one and was never imported. Left out, then, is
 every parked block, and also a block on a branch that lost whose `LiveChain`
 entry and state finality pruned before the index existed; a block imported
 since is indexed by its import's own batch. A reader of a block summary falls back to
-decoding the block row when the summary is missing, so an unindexed block is
-never reported absent. `Store::block_entry` and
+decoding the block row when the summary is missing and the block passes that
+same test (`Store::has_admitted_block`), so an unindexed block is
+never reported absent and a parked one is never served. `Store::block_entry` and
 `Store::block_slot_and_state_root`, which fork choice and block import read,
 never use the summary: they decode the block row, so a summary row that
 disagrees with its block cannot reach consensus. Only the head's own fields
@@ -525,6 +537,50 @@ without it (it counts as the one unfinished promotion), the gate stays open,
 and the promotion resumes once the row reads again. An
 `invalid` record is read before the slot rule, so an invalidated block above
 finality is never reported validated.
+
+#### Light client data
+
+`crates/storage/src/light_client.rs`, additive `Metadata` rows under
+`beacon_api/v1/lc/`, written by the chain actor's collector
+(`crates/blockchain/src/light_client.rs`). They have a revision of their own
+(`LIGHT_CLIENT_INDEX_REVISION`), so changing their encoding rebuilds them and
+nothing else.
+
+| Key | Value | Kept |
+|---|---|---|
+| `bootstrap/<root>` | fork, slot, `LightClientBootstrap` SSZ (about 25 KiB) | for the last block before each epoch; once finality passes it, only if it is that epoch's finalized checkpoint block, and then for good |
+| `best/<period be>` | provenance, `LightClientUpdate` SSZ | one per sync committee period, for good |
+| `candidate/<period be>/<signature root>` | the same | every update that beat all those before it in its period, while a reorg can still make it the best |
+| `latest_finality`, `latest_optimistic` | provenance, the update's SSZ | one each |
+| `unfinalized/<slot be>/<root>` | empty: a bootstrap finality has not judged | until it has |
+| `collected`, `collected_from` | the last head collected; the slot every canonical block since which was collected as it came | one each |
+| `index_state` | as the other index's: revision, completeness, cursor, count | one |
+
+The provenance is the update's fork, the signature block's, attested and
+finalized roots and slots, and everything its ranking compares, so a kept
+update is checked against the canonical chain, or against a candidate, without
+decoding it. An update is canonical when its signature block is.
+
+After each head computation the collector walks from the last head it collected
+to the current one, takes what the newly canonical blocks give, drops what a
+reorg displaced however it ranked, and commits all of it in one batch. The
+candidates of a period rank in slot order, so the best one a reorg leaves is the
+last one left. The latest updates are then swapped in memory as a pair and only
+after that announced on the event stream.
+
+A directory written before these rows, or by a build without them since, is
+filled in by a background task of the RPC server
+(`ethlambda_blockchain::light_client::backfill`), 32 blocks at a time from the
+oldest one whose parent's state can still be held, with its cursor in
+`index_state`. Data of periods whose states are gone is not recoverable, so
+the rows are only deleted together when they are of another revision. A row
+that does not decode is deleted alone (`index_state` is restarted at the
+current revision instead) and collected again while its states are held, and a
+read that fails changes nothing and is tried again. A restart too far behind
+the head to go on from the last head collected restarts `index_state` and
+clears `collected_from`, so the backfill waits for the collector's first head
+and then covers the gap; it never stops for good, since the collector can hand
+it more at any time.
 
 On resume, every pre-gloas block at or above the finalized block (the
 finalized block included) whose record is still `not validated` goes back
@@ -729,9 +785,16 @@ dropped, and sent back through the chain checks when the parent gains a
 post-state.
 
 Two tables rather than one, and that is the whole point of this one. A parked
-sidecar has passed only the cheap structural checks — not its inclusion proof,
-not its KZG batch, not its proposer signature, which are held back so a replay
-pays for them once rather than once per attempt. `data_column_indices_for`
+sidecar has not passed every check: its proposer signature against its
+parent's state, the expected proposer and the finalized ancestry wait for the
+parent's post-state, so a replay pays for them once. What needs no parent
+state is settled before a sidecar takes a row. A fulu sidecar's inclusion
+proof and KZG cell proofs read nothing but the sidecar, so both are verified
+before it is parked: a row is kept per `(slot, block_root, index)`, and an
+altered copy (a cell, a proof or a commitment changed) is refused rather than
+left to hold the key against the authentic one. A gloas sidecar, whose
+commitments are in its block's bid, is parked without them, its proofs
+checked when it is sent back. `data_column_indices_for`
 reads `DataColumns` and nothing else, and that read is what the data
 availability gate believes; an unverified row there would let a peer satisfy
 the gate with a column nothing ever judged. A row moves from here to
@@ -928,6 +991,30 @@ they never made. The first caller out removes the rebuild's entry; a miss
 arriving before that takes the settled result (or, for a failed read, goes
 round again), and any later miss reads storage again. A rebuild that panics
 hands the waiting callers nothing, and one of them rebuilds for the rest.
+
+Misses on *distinct* roots are bounded too, for p2p's column checks.
+They read a parent state through `get_state_rationed`, which answers from
+the cache or the write buffer, and otherwise rebuilds only while fewer than
+`MAX_COLD_STATE_READS` (2) other roots are being rebuilt for such checks
+(`ColdStateReads`); a caller asking for a root already being rebuilt there
+joins it. Past that it answers `Busy` at once rather than waiting, since its
+caller holds a validation permit the rest of its pool needs, and the column
+is dropped as overloaded, to be fetched again. The column checks are its only
+caller: block import and every other reader go through `get_state`, and are
+never refused.
+
+A checkpoint state (a block's post-state advanced to an epoch's first slot,
+cached under `CacheKey::CheckpointState { epoch, root }` beside the block
+states) is advanced for gossip checks through `advance_checkpoint_state`:
+every caller asking for one key while it is being advanced shares that one
+`process_slots`, and at most `MAX_CHECKPOINT_ADVANCES` (4) distinct keys are
+advanced at once, a caller for another one getting `None` without advancing.
+Bids, proposer preferences and the column checks' proposer lookup past a
+parent's lookahead go through it; the last reads the proposer of a pre-fulu
+slot, which has no lookahead, by running the epoch-start state on to the slot
+outside it. Nothing outlives an advancement: whether it
+gave a state, gave `None` or panicked, its entry is removed, so the next
+caller advances again rather than inheriting the failure.
 
 ## Write Paths: What a Block Import Persists
 

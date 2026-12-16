@@ -8,18 +8,19 @@
 //!
 //! The case's `value.yaml` is deliberately unused. Reading it would mean a serde
 //! implementation for every container, and it tests nothing the other two files
-//! do not already pin down.
+//! do not already pin down. The light client containers are the exception: they
+//! all deserialize, so [`check_light_client`] reads it too, which is what checks
+//! their JSON field names against the specification's.
 //!
 //! Containers this crate has not defined yet fail their own case instead of
 //! being passed over quietly, so the output never implies more coverage than
-//! there is. `LightClient*` is a special case within that: this crate
-//! deliberately does not implement it, so those cases are marked ignored
-//! instead of failed, distinct from a genuine gap. See [`trials`] for both.
+//! there is.
 
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::containers::{
     altair, bellatrix, capella, deneb, electra, fulu, gloas, phase0, shared,
 };
+use ethlambda_state_transition::beacon::light_client;
 use ethlambda_state_transition::beacon::primitives::{HashTreeRoot, Root};
 use libssz::{SszDecode, SszEncode};
 use libtest_mimic::Trial;
@@ -35,11 +36,21 @@ where
 
     let value = T::from_ssz_bytes(&bytes).map_err(|err| format!("decode failed: {err:?}"))?;
 
-    let expected: RootFile = case.yaml("roots");
-    let expected_root: Root = parse_root(&expected.root);
     // Disambiguated because the generic bound brings both this crate's
     // convenience trait and libssz's underlying one into scope.
-    let actual = HashTreeRoot::hash_tree_root(&value);
+    compare(
+        case,
+        &bytes,
+        HashTreeRoot::hash_tree_root(&value),
+        value.to_ssz(),
+    )
+}
+
+/// Checks a decoded value's root against `roots.yaml`, and its re-encoding
+/// against the bytes it was decoded from.
+fn compare(case: &Case, bytes: &[u8], actual: Root, reencoded: Vec<u8>) -> Result<(), String> {
+    let expected: RootFile = case.yaml("roots");
+    let expected_root: Root = parse_root(&expected.root);
     if actual != expected_root {
         return Err(format!(
             "hash_tree_root 0x{} != expected {}",
@@ -48,7 +59,6 @@ where
         ));
     }
 
-    let reencoded = value.to_ssz();
     if reencoded != bytes {
         return Err(format!(
             "re-encoding produced {} bytes, fixture has {}",
@@ -58,6 +68,31 @@ where
     }
 
     Ok(())
+}
+
+/// [`check`] for a light client container, through the enum that picks the
+/// case's fork, plus the same value read back from `value.yaml`.
+macro_rules! check_light_client {
+    ($name:ident, $case:expr) => {{
+        let case: &Case = $case;
+        let bytes = case.ssz_bytes("serialized");
+        let value = light_client::$name::from_ssz(case.fork, &bytes)
+            .map_err(|err| format!("decode failed: {err:?}"))?;
+        compare(case, &bytes, value.hash_tree_root(), value.to_ssz())?;
+
+        let path = case.path.join("value.yaml");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|err| format!("reading {}: {err}", path.display()))?;
+        let from_yaml = light_client::$name::deserialize_for_fork(
+            case.fork,
+            serde_yaml_ng::Deserializer::from_str(&text),
+        )
+        .map_err(|err| format!("value.yaml does not deserialize: {err}"))?;
+        if from_yaml != value {
+            return Err("value.yaml deserialized to a different value".to_string());
+        }
+        Ok(())
+    }};
 }
 
 #[derive(serde::Deserialize)]
@@ -76,19 +111,6 @@ pub fn trials() -> Vec<Trial> {
     let mut trials = vec![super::discovery_trial("ssz_static", cases.len())];
 
     for (handler, case) in cases {
-        // `LightClient*` is deliberately out of scope for this crate, so a
-        // pair with this prefix is marked ignored directly rather than run
-        // through `case_trial`: `case_trial`'s own ignored flag answers a
-        // different question (whether the case's *fork* is implemented), and
-        // every one of these pairs has a fork this crate does implement. The
-        // name still matches `case_trial`'s own shape so the two stay uniform
-        // in the test list.
-        if handler.starts_with("LightClient") {
-            let name = format!("ssz_static/{}", case.id());
-            trials.push(Trial::test(name, || Ok(())).with_ignored_flag(true));
-            continue;
-        }
-
         trials.push(super::case_trial("ssz_static", case, move |case| {
             let fork = case.fork;
 
@@ -486,12 +508,18 @@ pub fn trials() -> Vec<Trial> {
                 "ProposerPreferences" => check::<gloas::ProposerPreferences>(case),
                 "SignedProposerPreferences" => check::<gloas::SignedProposerPreferences>(case),
 
+                "LightClientHeader" => check_light_client!(LightClientHeader, case),
+                "LightClientBootstrap" => check_light_client!(LightClientBootstrap, case),
+                "LightClientUpdate" => check_light_client!(LightClientUpdate, case),
+                "LightClientFinalityUpdate" => check_light_client!(LightClientFinalityUpdate, case),
+                "LightClientOptimisticUpdate" => {
+                    check_light_client!(LightClientOptimisticUpdate, case)
+                }
+
                 // No arm matched, so this crate has no container for this
-                // handler/fork pair, and this is not `LightClient*` (that
-                // prefix is filtered out above before this trial is even
-                // built). That makes this a genuine gap: a handler this crate
-                // should cover has gone unmapped, so the case fails loudly
-                // instead of being silently skipped.
+                // handler/fork pair: a handler this crate should cover has gone
+                // unmapped, so the case fails loudly instead of being silently
+                // skipped.
                 _ => Err(format!("no container is mapped for {fork}/{handler}")),
             }
         }));
