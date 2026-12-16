@@ -10,8 +10,8 @@ use rayon::prelude::*;
 
 use crate::batch::{hash_layer, merkleize};
 use crate::{
-    Hash256, NODE_LEVELS, Value, child_height, is_packed, leaf_height, max_leaf_height,
-    packing_factor,
+    BYTES_PER_CHUNK, Hash256, NODE_LEVELS, Value, child_height, is_packed, leaf_height,
+    max_leaf_height, packing_factor,
 };
 
 /// Height at or above which a node with no cached hash hashes its children in
@@ -277,8 +277,17 @@ impl<T: Value> Tree<T> {
                     height = below;
                 }
                 // The leaf covers an aligned run of `packing << height`
-                // elements, so the low bits of `index` are the offset in it.
-                Tree::Leaf(leaf) => return leaf.values.get(index & ((packing << height) - 1)),
+                // elements, so `index % span` (a bitmask when `packing` is a
+                // power of two) is the offset in it.
+                Tree::Leaf(leaf) => {
+                    let span = packing << height;
+                    let offset = if BYTES_PER_CHUNK.is_power_of_two() || packing.is_power_of_two() {
+                        index & (span - 1)
+                    } else {
+                        index % span
+                    };
+                    return leaf.values.get(offset);
+                }
                 Tree::Zero(_) => return None,
             }
         }
@@ -302,7 +311,12 @@ impl<T: Value> Tree<T> {
                     height = below;
                 }
                 Tree::Leaf(leaf) => {
-                    let first = index & !((packing << height) - 1);
+                    let span = packing << height;
+                    let first = if BYTES_PER_CHUNK.is_power_of_two() || packing.is_power_of_two() {
+                        index & !(span - 1)
+                    } else {
+                        index - (index % span)
+                    };
                     return Some((first, &leaf.values));
                 }
                 Tree::Zero(_) => return None,

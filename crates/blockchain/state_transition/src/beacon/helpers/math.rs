@@ -20,13 +20,9 @@ pub fn integer_squareroot(n: u64) -> u64 {
     x
 }
 
-/// The exclusive-or of two 32-byte strings.
+/// The exclusive-or of two [`Bytes32`] digests.
 pub fn xor(a: Bytes32, b: Bytes32) -> Bytes32 {
-    let mut out = [0u8; 32];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = a.0[index] ^ b.0[index];
-    }
-    H256(out)
+    H256(std::array::from_fn(|i| a.0[i] ^ b.0[i]))
 }
 
 /// Interprets up to eight bytes as a little-endian integer, which is the
