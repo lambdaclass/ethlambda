@@ -1056,8 +1056,8 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
 - **Status:** all nine forks phase0 through heze have containers, fork
   upgrades, state transitions, and epoch processing, and every fixture case
   that is not ignored passes on both presets at consensus-specs
-  `v1.7.0-beta.6`. `make test-beacon-minimal` passes 60,062 tests (10,245
-  heze); `make test-beacon-mainnet` passes 10,656 (1,629 heze), including
+  `v1.7.0-beta.6`. `make test-beacon-minimal` passes 65,115 tests (10,860
+  heze); `make test-beacon-mainnet` passes 11,064 (1,655 heze), including
   both `--lib` suites. Both have 0 failures. The breakdown lives in the
   Status section of [`docs/beacon_stf.md`](docs/beacon_stf.md).
   Fork choice is fixture-verified too, including bellatrix's terminal-PoW

@@ -868,17 +868,20 @@ that is not ignored passes on both presets:
 
 | Command | Passed | Failed | Ignored | Heze passed | Heze ignored |
 |---------|--------|--------|---------|-------------|--------------|
-| `make test-beacon-mainnet` | 10,656 | 0 | 967 | 1,629 | 38 |
-| `make test-beacon-minimal` | 60,062 | 0 | 7,174 | 10,245 | 824 |
+| `make test-beacon-mainnet` | 11,064 | 0 | 768 | 1,655 | 13 |
+| `make test-beacon-minimal` | 65,115 | 0 | 2,254 | 10,860 | 209 |
 
 These are the full target counts at `v1.7.0-beta.6`, pinned by
-`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,353 spec
-cases, 827 state-transition `--lib` tests and 476 blockchain `--lib` tests.
-Minimal runs the spec binary alone.
+`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,581 spec
+cases, 901 state-transition `--lib` tests and 582 blockchain `--lib` tests.
+Minimal runs the spec binary and the chain actor's light client
+`data_collection` runner (`light_client_collection`, 18 cases), whose vectors
+ship for minimal alone.
 
-Heze's 824 ignored minimal cases are 615 `LightClient*` `ssz_static` cases,
-196 `fast_confirmation` cases with `bls_setting: 2`, and 13 gossip skips.
-Its 38 ignored mainnet cases are 25 `LightClient*` cases and 13 gossip skips.
+Heze's 209 ignored minimal cases are 196 `fast_confirmation` cases with
+`bls_setting: 2` and 13 gossip skips. Its 13 ignored mainnet cases are the
+gossip skips. Heze's `LightClient*` cases run: heze keeps gloas's light client
+containers.
 
 Minimal runs more cases because the release ships more fixtures for it, and it
 runs two runners mainnet does not. `genesis`'s `initialization` and `validity`:
@@ -926,6 +929,12 @@ The release also changes the following rules:
 - Unknown attached validator indices add no balance but still require the
   validator custody floor; only an empty attached set has no requirement
   (#5918).
+- Light client data takes genesis, finalized by its own root when a chain's
+  first blocks skip a whole epoch, as an update's finalized header. The zero
+  checkpoint root, not a block at slot 0, is what the empty header stands for:
+  in `create_light_client_update`, `validate_light_client_update`, gloas's
+  `get_lc_execution_root`, and the collector, whose finalized checkpoint also
+  moves on to a later epoch that names the same block.
 
 The bid-selection preference re-check (#5916) remains a separate follow-up.
 Bid gossip validation already requires matching held preferences and checks
