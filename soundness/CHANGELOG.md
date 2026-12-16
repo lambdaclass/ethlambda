@@ -84,8 +84,96 @@ were run, with the counts they printed, are recorded here.
 
 ### Evidence
 
-The network bounds and the Beacon API bounds were each verified on their
-own clean commit before the two met in one tree.
+The merged tree, which carries all 16 enforced invariants, was verified at
+`903bf770`. Before the merge, the network bounds and the Beacon API bounds were
+each verified on their own clean commit.
+
+#### Merged tree, at `903bf770`
+
+All results are for the clean merge commit `903bf770d58de233a0f7bc9912025a8fb9265700`.
+
+`./soundness/verify.sh --full` exited 0 in `1383` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 23 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0 table matches the registry's 13 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 72 passed, by exact name, in 23 groups: NET-001 2, NET-002 13, NET-003 9, CPU-001 5, STATE-001 10, SYNC-001 10, DA-001 6, DA-002 8, API-001 1, API-002 1, API-003 2, API-004 1, LC-003 1, LC-001 1, LC-002 1, REW-001 1 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 53 of 53 killed, every test of each invariant run for each patch (baseline: the same 72 tests passed in the disposable worktree first) |
+
+Kill matrix (RAN: tests of the invariant run with the patch applied;
+FAILED: how many of them failed). The 44 network rows are the same, row by
+row, as at `0c2fc8a6`, and the nine Beacon API rows as at `a4b68e21`:
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `api-001-updates-cap-129.patch` | API-001 | KILLED | 1 | 1 | `beacon::light_client::tests::updates_are_bounded_consecutive_and_overflow_safe` |
+| `api-002-filter-empty-widens.patch` | API-002 | KILLED | 1 | 1 | `beacon::rewards::tests::invalid_filters_never_expand_to_the_registry` |
+| `api-003-permit-dropped-early.patch` | API-003 | KILLED | 2 | 1 | `beacon::admission::tests::reward_body_owns_memory_until_the_final_retained_chunk_drops` |
+| `api-004-lru-single-eviction.patch` | API-004 | KILLED | 1 | 1 | `beacon::coalesce::tests::reward_cache_never_exceeds_its_byte_or_entry_budget` |
+| `cpu-001-api-slashing-without-its-own-gate.patch` | CPU-001 | KILLED | 5 | 2 | `beacon::operations::tests::an_attester_slashing_takes_its_own_gate_before_a_submission_permit` |
+| `cpu-001-dropped-slashing-frees-its-gate.patch` | CPU-001 | KILLED | 5 | 1 | `beacon::operations::tests::a_dropped_attester_slashing_keeps_its_gate_until_its_checks_return` |
+| `cpu-001-slashing-keys-on-the-global-pool.patch` | CPU-001 | KILLED | 5 | 1 | `beacon::gossip::operations::tests::an_attester_slashing_is_checked_while_rayons_global_pool_is_busy` |
+| `cpu-001-slashings-share-the-attestation-pool.patch` | CPU-001 | KILLED | 5 | 1 | `beacon::verdict::tests::an_attester_slashing_burst_leaves_block_and_attestation_permits_free` |
+| `da-001-actor-rebuilds-a-cold-parent-state.patch` | DA-001 | KILLED | 6 | 1 | `beacon_columns::tests::a_cold_parent_state_is_not_rebuilt_on_the_actor_to_park_a_sidecar` |
+| `da-001-cold-state-reads-unbounded.patch` | DA-001 | KILLED | 6 | 1 | `store::tests::rationed_state_reads_rebuild_a_bounded_number_of_distinct_roots_at_once` |
+| `da-001-inclusion-proof-after-parent-state.patch` | DA-001 | KILLED | 6 | 1 | `beacon::gossip::column::tests::a_bad_inclusion_proof_is_refused_before_any_parent_state_read` |
+| `da-001-overloaded-column-settles-reconstruction.patch` | DA-001 | KILLED | 6 | 1 | `beacon_blobs::tests::an_overloaded_column_leaves_the_attempt_to_be_retried` |
+| `da-001-panicked-rebuild-entry-left-behind.patch` | DA-001 | KILLED | 6 | 1 | `state_writer::tests::a_rebuild_that_panics_alone_leaves_no_entry` |
+| `da-001-panicked-rebuild-released-by-its-first-caller.patch` | DA-001 | KILLED | 6 | 1 | `state_writer::tests::a_miss_after_a_leaders_panic_joins_the_waiter_that_took_over` |
+| `da-002-contested-copy-not-asked-again.patch` | DA-002 | KILLED | 8 | 2 | `beacon_columns::tests::a_contested_unverified_copy_has_its_column_asked_for_again_on_replay` |
+| `da-002-fulu-column-parked-before-its-proofs.patch` | DA-002 | KILLED | 8 | 1 | `beacon::gossip::column::tests::an_altered_fulu_column_is_refused_before_it_can_take_a_parking_place` |
+| `da-002-gloas-copies-read-as-one.patch` | DA-002 | KILLED | 8 | 1 | `beacon_columns::tests::a_second_different_gloas_copy_has_its_column_asked_for_again_on_replay` |
+| `da-002-one-copy-per-column-judged.patch` | DA-002 | KILLED | 8 | 1 | `beacon::column_checks::tests::an_altered_first_copy_does_not_keep_out_a_valid_second_one` |
+| `da-002-verified-copy-cannot-replace-a-parked-one.patch` | DA-002 | KILLED | 8 | 1 | `beacon_columns::tests::an_unverified_parked_copy_gives_way_to_a_verified_one` |
+| `da-002-verified-header-parked-as-unverified.patch` | DA-002 | KILLED | 8 | 1 | `beacon::gossip::column::tests::only_checks_that_park_unverified_headers_park_one_no_state_can_check` |
+| `lc-001-wrong-gloas-execution-index.patch` | LC-001 | KILLED | 1 | 1 | `beacon::light_client::tests::every_fork_branch_proves_only_its_committed_leaf` |
+| `lc-002-reversed-attested-slot.patch` | LC-002 | KILLED | 1 | 1 | `beacon::light_client::tests::better_update_is_strict_and_obeys_every_tiebreaker` |
+| `lc-003-reserialize-latest-json.patch` | LC-003 | KILLED | 1 | 1 | `beacon::light_client::tests::latest_hits_do_no_storage_hashing_or_encoding` |
+| `net-001-control-cap-is-frame-bound.patch` | NET-001 | KILLED | 2 | 2 | `tests::a_hello_over_the_control_cap_is_refused_whole` |
+| `net-002-block-answer-read-whole.patch` | NET-002 | KILLED | 13 | 3 | `req_resp::codec::tests::a_stored_block_answer_reads_one_block_ahead_of_a_stalled_peer` |
+| `net-002-error-chunk-read-as-short-answer.patch` | NET-002 | KILLED | 13 | 1 | `req_resp::codec::tests::a_block_answer_that_stops_on_an_error_chunk_reads_as_that_error` |
+| `net-002-failed-block-read-keeps-its-permit.patch` | NET-002 | KILLED | 13 | 2 | `req_resp::codec::tests::a_block_answer_ending_on_a_failed_or_panicking_read_gives_every_permit_back` |
+| `net-002-lean-block-answer-read-whole.patch` | NET-002 | KILLED | 13 | 1 | `req_resp::codec::tests::a_stored_lean_block_answer_reads_one_block_ahead_of_a_stalled_peer` |
+| `net-002-lean-by-root-answers-every-repeat.patch` | NET-002 | KILLED | 13 | 1 | `req_resp::handlers::tests::a_lean_by_root_answer_names_a_repeated_root_once` |
+| `net-002-lean-by-root-uncapped.patch` | NET-002 | KILLED | 13 | 1 | `req_resp::handlers::tests::a_lean_by_root_answer_looks_at_no_more_than_max_request_blocks_roots` |
+| `net-002-writer-cuts-below-the-readers-limit.patch` | NET-002 | KILLED | 13 | 1 | `req_resp::encoding::tests::the_writer_sends_exactly_the_payloads_the_reader_accepts` |
+| `net-003-by-root-answer-hashed-on-the-actor.patch` | NET-003 | KILLED | 9 | 1 | `req_resp::handlers::tests::a_beacon_by_root_answer_is_hashed_off_the_calling_thread` |
+| `net-003-by-root-hashing-unbounded.patch` | NET-003 | KILLED | 9 | 1 | `req_resp::handlers::tests::by_root_answers_are_hashed_under_a_bounded_number_of_permits` |
+| `net-003-exported-by-root-request-untracked.patch` | NET-003 | KILLED | 9 | 3 | `req_resp::handlers::tests::an_answer_to_the_exported_by_root_request_is_taken` |
+| `net-003-lean-gossip-block-hashed-on-the-actor.patch` | NET-003 | KILLED | 9 | 1 | `gossipsub::handler::tests::a_lean_gossip_block_reaches_the_chain_with_no_root_computed_on_the_actor` |
+| `net-003-stale-by-root-answer-taken.patch` | NET-003 | KILLED | 9 | 3 | `req_resp::handlers::tests::a_by_root_answer_is_taken_only_while_its_request_is_in_flight` |
+| `net-003-stale-retry-supersedes-the-fetch.patch` | NET-003 | KILLED | 9 | 1 | `req_resp::handlers::tests::a_retry_scheduled_after_a_superseded_by_root_request_does_nothing` |
+| `net-003-superseded-by-root-failure-spends-the-fetch.patch` | NET-003 | KILLED | 9 | 1 | `req_resp::handlers::tests::a_superseded_by_root_requests_failure_spends_and_cancels_nothing` |
+| `net-003-triage-hashes-before-cheap-checks.patch` | NET-003 | KILLED | 9 | 1 | `gossipsub::handler::tests::triage_computes_no_block_root_on_the_actor` |
+| `rew-001-per-block-attestation-division.patch` | REW-001 | KILLED | 1 | 1 | `beacon::rewards::tests::accounting_matches_reference_components_across_forks` |
+| `rew-001-sync-seat-overwrite.patch` | REW-001 | KILLED | 1 | 1 | `beacon::rewards::tests::accounting_matches_reference_components_across_forks` |
+| `state-001-column-proposer-advanced-outside-the-single-flight.patch` | STATE-001 | KILLED | 10 | 3 | `beacon::gossip::column::tests::past_the_lookahead_the_parent_is_advanced_through_the_stores_single_flight` |
+| `state-001-each-caller-advances-alone.patch` | STATE-001 | KILLED | 10 | 2 | `store::tests::a_checkpoint_state_is_advanced_once_however_many_ask` |
+| `state-001-gossip-advances-outside-the-single-flight.patch` | STATE-001 | KILLED | 10 | 1 | `beacon::gossip::proposer_preferences::tests::checkpoint_states_advance_through_the_stores_single_flight` |
+| `state-001-panicked-advance-released-by-its-first-caller.patch` | STATE-001 | KILLED | 10 | 1 | `store::tests::a_leaders_panic_keeps_the_single_flight_and_the_cap_for_its_waiters` |
+| `sync-001-by-root-redelivery-takes-over-the-source.patch` | SYNC-001 | KILLED | 10 | 2 | `tests::a_by_root_redelivery_does_not_make_a_parked_range_block_vetoable` |
+| `sync-001-child-slot-read-decodes-the-block.patch` | SYNC-001 | KILLED | 10 | 2 | `tests::an_unreadable_pending_child_does_not_stop_its_parents_import` |
+| `sync-001-children-never-contradict-a-parent.patch` | SYNC-001 | KILLED | 10 | 5 | `tests::a_fetched_parent_every_waiting_child_contradicts_is_refused_before_its_transition` |
+| `sync-001-failed-parent-lookup-panics.patch` | SYNC-001 | KILLED | 10 | 1 | `tests::a_failed_parent_state_lookup_refuses_the_block_instead_of_panicking` |
+| `sync-001-no-precheck-before-multi-slot-transition.patch` | SYNC-001 | KILLED | 10 | 1 | `tests::a_block_far_past_its_parent_is_prechecked_before_its_transition` |
+| `sync-001-range-synced-parent-vetoed.patch` | SYNC-001 | KILLED | 10 | 2 | `tests::a_range_synced_parent_is_not_vetoed_by_the_children_waiting_on_it` |
+| `sync-001-unreadable-child-ignored-by-the-veto.patch` | SYNC-001 | KILLED | 10 | 1 | `tests::an_unreadable_child_keeps_a_fetched_parent_from_being_vetoed` |
+| `sync-001-unreadable-parent-state-falls-through.patch` | SYNC-001 | KILLED | 10 | 1 | `tests::a_parent_state_that_fails_to_read_refuses_the_block_before_its_transition` |
+
+The Makefile's two test halves at `903bf770`:
+
+- `make test-consensus`: exit 0 in `46` s; 1,894 passed, 0 failed, 89
+  ignored, over 20 test binaries (doc tests included).
+- `make test-node`: exit 0 in `159` s; 3,597 passed, 0 failed, 13 ignored,
+  over 27 test binaries (doc tests included).
 
 #### Network bounds, at `0c2fc8a6`
 
