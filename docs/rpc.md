@@ -1145,9 +1145,13 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   `400`). An epoch before the gloas fork answers `200` with an empty `data`, so
   a client can ask every epoch. A gloas head state answers from its
   `ptc_window`; an epoch the head has not caught up to, or the first gloas epoch
-  under a fulu head, is answered from a copy of the head state advanced to the
-  epoch's first slot, crossing the gloas upgrade where it falls, on a blocking
-  thread. A gloas epoch more than one before the head state's is a `400`. An
+  under a fulu head, is answered from a copy of the head state advanced only to
+  the first epoch whose window covers it, `epoch - MIN_SEED_LOOKAHEAD` or the
+  gloas fork epoch when that is later, crossing the gloas upgrade where it
+  falls: a head one epoch behind the clock asked for the clock's next epoch
+  crosses one boundary, not two, and reads the state the epoch precompute and
+  the attestation data for the clock's epoch use. A gloas epoch more than one
+  before the head state's is a `400`. An
   older pre-gloas epoch is still an empty `200` while its `dependent_root` is
   in the head state's root window, and a `400` once it is not.
   The gloas fork epoch is a `400` until its first slot has started by the wall
@@ -1158,7 +1162,10 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   attester duties, except for the fork epoch, whose root is the block root at
   the last slot before the fork (the genesis block's when gloas starts at
   genesis).
-  There is no `503`.
+  The body's indices are parsed, and the duties computed and encoded, on the
+  blocking pool under the duty gate (`duty_jobs`), as the other duties are: a
+  `503` when it and its queue are full, a malformed body's too. A node that is
+  syncing answers `503` before the gate.
 - **`GET /eth/v1/validator/payload_attestation_data?slot=`** answers
   `{version: "gloas", data: {beacon_block_root, slot, payload_present,
   blob_data_available}}` as JSON, or the SSZ `PayloadAttestationData` on
@@ -1191,8 +1198,12 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   and `PayloadAttestationData`, a bit per seat of that slot's committee
   (`get_ptc` on the head state) and the seats' signatures aggregated, the way
   block production packs them. The pool itself keeps the individual messages.
-  JSON only; a vote whose slot falls outside the head state's committee window
-  is left out.
+  JSON by default, or the SSZ `ProgressiveList[PayloadAttestation]` on `Accept:
+  application/octet-stream`; both carry `Eth-Consensus-Version: gloas`. A vote
+  whose slot falls outside the head state's committee window is left out. The
+  pool is copied, aggregated and encoded on the blocking pool under the job
+  gate, and the body held under the medium-response gate until sent, a chunk
+  the connection still holds included: a `503` when either is full.
 
 The payload attestation pool is shared with P2P, which fills it from accepted
 gossip, so a block this node builds carries the votes its peers sent too.

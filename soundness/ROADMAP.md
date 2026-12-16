@@ -4,10 +4,10 @@
 
 | Milestone | Scope | Status | Evidence |
 |---|---|---|---|
-| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 23 invariants at `1a38037a`, and before that with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
-| S0 — Bounded network processing and Beacon API resource use | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002`, `API-001`, `API-002`, `API-003`, `API-004`, `LC-003` | enforced | 69 registered tests pass by exact name, 49 of 49 planted patches killed, at `1a38037a`; see `CHANGELOG.md` |
-| S1 — Peer lifecycle, connection admission and custody fairness | `PEER-001`, `PEER-002`, `PEER-003`, `PEER-004`, `PEER-005`, `PEER-006`, `DA-003` | enforced | 108 registered tests pass by exact name, 81 of 81 planted patches killed, at `1a38037a`; see `CHANGELOG.md` |
-| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`: 3 registered tests pass by exact name, 4 of 4 planted patches killed, at `1a38037a`; see `CHANGELOG.md` |
+| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 24 invariants at `0d0af9cc`, and before that with all 23 at `1a38037a` and with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
+| S0 — Bounded network processing and Beacon API resource use | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002`, `API-001`, `API-002`, `API-003`, `API-004`, `API-005`, `LC-003` | enforced | 78 registered tests pass by exact name, 56 of 56 planted patches killed, at `0d0af9cc`; see `CHANGELOG.md` |
+| S1 — Peer lifecycle, connection admission and custody fairness | `PEER-001`, `PEER-002`, `PEER-003`, `PEER-004`, `PEER-005`, `PEER-006`, `DA-003` | enforced | 108 registered tests pass by exact name, 81 of 81 planted patches killed, at `0d0af9cc`; see `CHANGELOG.md` |
+| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`: 3 registered tests pass by exact name, 4 of 4 planted patches killed, at `0d0af9cc`; see `CHANGELOG.md` |
 | S3 — Protocol models (TLA+) and trace refinement | `PeerLifecycle.tla`, `CustodyLookup.tla`, `RangeSync.tla`, `ColumnParking.tla`, `StateCache.tla`, `ForkChoice.tla`, each checked against traces recorded from the code | planned | |
 | S4 — Continuous resilience and interop burn-in | the soundness gates in CI, long-running multi-client devnet and mainnet follower soaks with the S0–S3 invariants watched | planned | |
 
@@ -26,7 +26,9 @@ Network processing:
 - Give attester slashing checks their own permits and their own two-thread
   pool, for gossip and Beacon API submissions alike (`CPU-001`).
 - Advance a checkpoint state once per `(epoch, root)` however many callers
-  ask, a bounded number of keys at once (`STATE-001`).
+  ask, gossip checks a bounded number of keys at once, with the Beacon API's
+  duty requests and the epoch precompute sharing the same advancements and
+  never refused for that cap (`STATE-001`).
 - Judge a fetched parent before its multi-slot state transition runs, and let
   only a parent fetched by root be vetoed by its children (`SYNC-001`).
 - Check a column's own inclusion proof before its parent state is read, and
@@ -44,6 +46,9 @@ Beacon API resource use:
   a chunk the connection retains keeps it held (`API-003`).
 - Bound the response caches by bytes and entries, and the shared flights by
   followers per key and in total, under one deadline per request (`API-004`).
+- Answer PTC duties from the head advanced only to the first epoch whose
+  window covers the one asked, under the duty gate, and list the payload
+  attestation pool under the job and medium-response gates (`API-005`).
 - Serve a repeated latest light client update from kept bytes, with no
   storage read, hashing or encoding (`LC-003`).
 
@@ -127,6 +132,7 @@ rule each chain's own path enforces).
 | `API-002` | S0 | Beacon | enforced | A reward validator filter never widens to the whole registry |
 | `API-003` | S0 | Beacon | enforced | A response body holds its memory permit until its last chunk is dropped |
 | `API-004` | S0 | Beacon | enforced | The response caches and shared flights stay within their bounds |
+| `API-005` | S0 | Beacon | enforced | PTC duties advance at most to the lookahead boundary and run under RPC admission |
 | `LC-003` | S0 | Beacon | enforced | A warm latest light client read does no storage, hashing or encoding |
 | `PEER-001` | S1 | Shared | enforced | Connections are bounded from their first byte |
 | `PEER-002` | S1 | Beacon | enforced | A peer on another fork digest is told why and disconnected |
